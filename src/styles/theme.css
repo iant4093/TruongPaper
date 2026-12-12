@@ -102,6 +102,8 @@ input.button, textarea.button { background: var(--surface-input); font-weight: 4
 input.button { cursor: text; }
 .badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px; color: #bdbdbd; background: #323232; font-size: 11px; line-height: 1.6; white-space: nowrap; }
 .badge-warn { color: #d0b881; background: #39352c; }
+.badge-cyan { color: #a9d8dd; background: #26393b; }
+.badge-muted { color: #8a8a8a; background: #2a2a2a; }
 .thumbnail { position: relative; overflow: hidden; border-radius: 5px; background: #2a2a2a; }
 .thumbnail img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .thumbnail-contain { display: flex; align-items: center; justify-content: center; background: transparent; }
@@ -113,6 +115,8 @@ input.button { cursor: text; }
 .toggle-switch::after { content: ''; width: 11px; height: 11px; border-radius: 50%; background: #aaa; position: absolute; top: 2px; left: 2px; transition: transform .12s; }
 .toggle-switch:checked { background: #d0d0d0; border-color: #d0d0d0; }
 .toggle-switch:checked::after { background: #252525; transform: translateX(12px); }
+.toggle-switch:disabled { cursor: not-allowed; opacity: .45; }
+.toggle-row:has(.toggle-switch:disabled) { opacity: .6; }
 .segmented-control { display: inline-flex; flex-wrap: wrap; gap: 3px; padding: 3px; border: 1px solid #363636; border-radius: 7px; background: #1e1e1e; }
 .segmented-control .button { border: 0; min-height: 28px; background: transparent; color: var(--text-secondary); box-shadow: none; padding: 5px 10px; }
 .segmented-control .button[aria-pressed='true'] { color: #fff; background: #4a4a4a; box-shadow: inset 0 0 0 1px #6a6a6a; }
@@ -305,11 +309,18 @@ input.button { cursor: text; }
 .dropdown-trigger.button { width: 100%; justify-content: space-between; text-align: left; padding: 5px 8px; background: var(--surface-input); }
 .dropdown-trigger > span, .dropdown-menu li > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dropdown-trigger[aria-expanded='true'] { border-color: #757575; }
-.dropdown-menu { position: fixed; z-index: 1000; margin: 0; padding: 4px; overflow: auto; overscroll-behavior: contain; list-style: none; color: var(--text-primary); background: #2a2a2a; border: 1px solid #4c4c4c; border-radius: 8px; box-shadow: 0 8px 24px #0008; font-size: 12px; }
+.dropdown-menu { position: fixed; z-index: 1550; margin: 0; padding: 4px; overflow: auto; overscroll-behavior: contain; list-style: none; color: var(--text-primary); background: #2a2a2a; border: 1px solid #4c4c4c; border-radius: 8px; box-shadow: 0 8px 24px #0008; font-size: 12px; }
 .dropdown-menu li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 30px; padding: 5px 8px; border-radius: 4px; cursor: pointer; }
-.dropdown-menu li:hover, .dropdown-menu .is-highlighted { background: #444; }
+.dropdown-menu li:hover:not(.is-disabled):not([aria-disabled='true']) { background: #3a3a3a; }
+.dropdown-menu .is-highlighted:not(.is-disabled):not([aria-disabled='true']) { background: #444; }
+.dropdown-menu li:hover.is-highlighted:not(.is-disabled):not([aria-disabled='true']) { background: #505050; }
+/* Keyboard is driving the active row: a stationary cursor resting on a
+   different row must not paint that row hovered alongside the active one. */
+.dropdown-menu[data-keyboard-active='true'] li:hover:not(.is-highlighted):not(.is-disabled):not([aria-disabled='true']) { background: transparent; }
+.dropdown-menu li.is-disabled:hover, .dropdown-menu li.is-disabled.is-highlighted,
+.dropdown-menu li[aria-disabled='true']:hover, .dropdown-menu li[aria-disabled='true'].is-highlighted { background: transparent; }
 .dropdown-menu li svg { flex-shrink: 0; }
-.context-menu { min-width: 180px; outline: none; }
+.context-menu { min-width: 180px; outline: none; z-index: 1600; }
 .context-menu .context-menu-label { display: flex; align-items: center; gap: 8px; }
 .context-menu li.is-disabled { color: var(--text-muted); cursor: default; }
 .context-menu li.is-disabled:hover { background: transparent; }
@@ -341,7 +352,7 @@ input.button { cursor: text; }
 .library-sort .dropdown-trigger { min-height: 28px; padding: 4px 10px; font-size: 12px; }
 .settings-field { display: grid; gap: 4px; font-size: 13px; margin-bottom: 12px; }
 .settings-field input[type='text'] { text-align: left; cursor: text; }
-.tray-load-error { display: grid; gap: 6px; color: var(--danger-text); font-size: 12px; overflow-wrap: anywhere; }
+.tray-load-error { display: grid; gap: 6px; color: var(--danger-text); font-size: 12px; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; }
 .tray-load-error .load-error-actions .button { min-height: 28px; font-size: 12px; }
 
 /* Buttons and states added with the feedback system. */
@@ -358,8 +369,8 @@ input.button { cursor: text; }
 .toast-undo { min-height: 26px; padding: 3px 10px; }
 .toast-close { width: 24px; height: 24px; flex-shrink: 0; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
-.modal-backdrop { position: fixed; inset: 0; z-index: 1500; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .65); }
-.confirm-dialog { width: min(400px, calc(100vw - 32px)); padding: 20px; }
+.modal-backdrop { position: fixed; inset: 0; z-index: 1500; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .65); max-height: 100%; overflow-y: auto; }
+.confirm-dialog { width: min(400px, calc(100vw - 32px)); padding: 20px; max-height: calc(100vh - 32px); overflow-y: auto; }
 .confirm-dialog h3 { margin: 0 0 8px; font-size: 16px; }
 .confirm-dialog p { margin: 0 0 16px; color: var(--text-secondary); font-size: 13px; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
@@ -403,7 +414,7 @@ input.button { cursor: text; }
 .tray-actions { display: flex; flex-direction: column; gap: 8px; margin-top: auto; }
 .tray-actions .button { min-height: 32px; font-size: 12px; }
 .tray-display { max-width: 100%; }
-.tray-wallpaper-preview { min-height: 160px; }
+.tray-wallpaper-preview { min-height: 0; }
 .tray-offline { display: flex; align-items: center; justify-content: center; gap: 6px; }
 
 /* Sidebar status line (replaces floating toasts in Studio). */
@@ -419,6 +430,15 @@ input.button { cursor: text; }
 .status-banner-close:hover { color: var(--text-primary); background: #333; }
 @keyframes status-in { from { opacity: 0; } to { opacity: 1; } }
 @media (max-width: 799px) { .status-banner-slot { position: fixed; left: 60px; bottom: 76px; width: 240px; z-index: 2000; } }
+/* Tray: the banner is in-flow (not the Studio narrow-window fixed rule above,
+   which would float it over the popover at sidebar offsets). The tray root is a
+   flex column so the banner takes a slice of the 480px popover instead of
+   being clipped below the fixed-height shell. */
+#tray-root { display: flex; flex-direction: column; }
+#tray-root .status-banner-slot { position: static; width: auto; flex-shrink: 0; margin: 0 10px 8px; }
+/* The shell is height:480px inline; as a flex item it must be able to give the
+   banner's slice back instead of pushing it below the popover's clipped edge. */
+#tray-root .tray-shell { flex: 1 1 auto; min-height: 0; }
 
 
 /* Shared text and number fields. */

@@ -14,7 +14,11 @@ pub const fn application_wallpapers_supported() -> bool {
 /// `true` when a Wallpaper Engine `project.json` `type` can be played on this OS.
 /// Only `application` is OS-restricted; every other type is cross-platform.
 pub fn is_wallpaper_type_supported_on_this_os(wallpaper_type: &str) -> bool {
-    if wallpaper_type.eq_ignore_ascii_case("application") {
+    // Trim like `from_project_type` (the canonical classifier): an
+    // untrimmed `" application "` must not slip past the OS restriction
+    // on non-Windows hosts while the runtime kind resolves it as an
+    // application.
+    if wallpaper_type.trim().eq_ignore_ascii_case("application") {
         application_wallpapers_supported()
     } else {
         true
@@ -32,6 +36,28 @@ pub fn application_launch_args(width: i32, height: i32) -> Vec<String> {
         "-screen-height".into(),
         height.to_string(),
     ]
+}
+
+/// One edge (`right`/`bottom`) of a monitor `RECT` built from an OS-reported
+/// origin and size: `origin + size` saturating at the `i32` bounds instead of
+/// the unchecked `i32` add, which panics in debug builds and wraps to a
+/// bogus (possibly negative-size) rect in release builds when a foreign
+/// monitor origin/size pair overflows. In-range values are unchanged.
+pub(crate) fn monitor_rect_edge(origin: i32, size: i32) -> i32 {
+    origin.saturating_add(size)
+}
+
+/// Area of a foreign window `RECT`, computed without `i32` subtraction: the
+/// edges are widened to `i64` *before* subtracting (an extreme rect such as
+/// `left == i32::MIN, right == i32::MAX` overflows `i32`, panicking in debug
+/// inside the `EnumWindows` callback — an abort — and wrapping the area in
+/// release), and the product is taken in `i128` (two maximal `i64` spans
+/// overflow `i64` when multiplied). Ordering by this area is exact for every
+/// representable rect.
+pub(crate) fn window_rect_area(left: i32, right: i32, top: i32, bottom: i32) -> i128 {
+    let width = i64::from(right) - i64::from(left);
+    let height = i64::from(bottom) - i64::from(top);
+    i128::from(width) * i128::from(height)
 }
 
 #[cfg(target_os = "windows")]
@@ -52,7 +78,7 @@ mod imp {
     //!
     //! Pause: `NtSuspendProcess` / `NtResumeProcess` (ntdll) on every process of the job.
 
-    use super::application_launch_args;
+    use super::{application_launch_args, monitor_rect_edge, window_rect_area};
     use parking_lot::Mutex;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
@@ -62,16 +88,17 @@ mod imp {
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
     use windows::core::{s, w, BOOL, PCSTR, PCWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, NTSTATUS, RECT};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, NTSTATUS, RECT};
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicProcessIdList,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, CREATE_SUSPENDED, PROCESS_SUSPEND_RESUME,
+        GetProcessId, GetProcessTimes, OpenProcess, WaitForSingleObject, CREATE_SUSPENDED,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -97,8 +124,8 @@ mod imp {
             RECT {
                 left: self.x,
                 top: self.y,
-                right: self.x + self.width,
-                bottom: self.y + self.height,
+                right: monitor_rect_edge(self.x, self.width),
+                bottom: monitor_rect_edge(self.y, self.height),
             }
         }
     }
@@ -126,8 +153,12 @@ mod imp {
             }
         }
 
-        /// Ids of the processes currently in the job.
-        fn process_ids(&self) -> Vec<u32> {
+        /// Ids of the processes currently in the job, or `Err` when the query
+        /// failed or the job holds more than [`MAX_JOB_PIDS`] processes. An
+        /// empty-on-failure list must never be treated as authoritative (it
+        /// would make callers forget confirmed state for pids that are merely
+        /// unreported); callers that retain/forget by membership use this.
+        fn process_ids_result(&self) -> Result<Vec<u32>, String> {
             // Header (two u32) + the id array; `usize` keeps the array aligned.
             let mut buf = vec![0usize; MAX_JOB_PIDS + 2];
             let bytes = (buf.len() * std::mem::size_of::<usize>()) as u32;
@@ -135,21 +166,65 @@ mod imp {
             // SAFETY: `buf` is large enough for the header plus `MAX_JOB_PIDS` ids and is
             // suitably aligned; the kernel writes at most `bytes`.
             unsafe {
-                if QueryInformationJobObject(
+                QueryInformationJobObject(
                     Some(self.0),
                     JobObjectBasicProcessIdList,
                     list.cast(),
                     bytes,
                     None,
                 )
-                .is_err()
-                {
-                    return Vec::new();
+                .map_err(|e| format!("QueryInformationJobObject failed: {e}"))?;
+                let total = (*list).NumberOfProcessIdsInList as usize;
+                if total > MAX_JOB_PIDS {
+                    return Err(format!(
+                        "job holds {total} processes, over the {MAX_JOB_PIDS} list cap"
+                    ));
                 }
-                let n = ((*list).NumberOfProcessIdsInList as usize).min(MAX_JOB_PIDS);
                 let ids = std::ptr::addr_of!((*list).ProcessIdList).cast::<usize>();
-                (0..n).map(|i| *ids.add(i) as u32).collect()
+                Ok((0..total).map(|i| *ids.add(i) as u32).collect())
             }
+        }
+
+        /// Ids of the processes currently in the job (empty on query failure —
+        /// for best-effort callers only; authoritative callers use
+        /// [`Self::process_ids_result`]).
+        fn process_ids(&self) -> Vec<u32> {
+            self.process_ids_result().unwrap_or_default()
+        }
+
+        /// `(pid, creation time)` for every job process (creation time in
+        /// 100ns units since 1601, 0 when unreadable). Pids are recycled, so
+        /// suspend confirmation is keyed by this pair, not the pid alone.
+        /// The creation time is read from a handle verified to be this pid
+        /// and a job member, so a recycled pid belonging to an unrelated
+        /// process (not in the job) yields 0 rather than a foreign identity.
+        fn process_ids_with_creation(&self) -> Result<Vec<(u32, u64)>, String> {
+            let ids = self.process_ids_result()?;
+            Ok(ids
+                .into_iter()
+                .map(|pid| {
+                    // SAFETY: the opened handle is closed before returning.
+                    let created = unsafe {
+                        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                            Ok(h) => {
+                                let mut in_job = BOOL::default();
+                                let verified = GetProcessId(h) == pid
+                                    && IsProcessInJob(h, Some(self.0), &mut in_job).is_ok()
+                                    && in_job.as_bool();
+                                let created = if verified {
+                                    process_creation_100ns(h).unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                let _ = CloseHandle(h);
+                                created
+                            }
+                            Err(_) => 0,
+                        }
+                    };
+                    (pid, created)
+                })
+                .collect())
         }
 
         fn terminate(&self) -> bool {
@@ -202,15 +277,105 @@ mod imp {
         f.is_some_and(|f| unsafe { f(process) }.is_ok())
     }
 
-    fn suspend_pid(pid: u32, suspend: bool) -> bool {
+    /// Creation time of the process behind `process` (100ns since 1601).
+    fn process_creation_100ns(process: HANDLE) -> Option<u64> {
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: all out-pointers valid for the call; `process` is a live handle.
+        let ok =
+            unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+        ok.ok()?;
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
+    /// Whether `confirmed` (keyed by `(pid, creation time)`) covers `pid`.
+    /// Exact identity match only: an unknown (0) creation time on either
+    /// side never matches — fail-closed, so a pid whose creation could not
+    /// be read is re-verified (and, for suspend, re-suspended only through
+    /// [`suspend_pid`]'s handle validation) rather than trusted on the pid
+    /// alone, which a recycled pid could inherit.
+    fn confirmed_contains(
+        confirmed: &std::collections::HashSet<(u32, u64)>,
+        pid: u32,
+        created: u64,
+    ) -> bool {
+        created != 0 && confirmed.contains(&(pid, created))
+    }
+
+    /// Removes exactly the `(pid, created)` entry. No wildcard: removing
+    /// by an unknown/other identity must never drop a different process's
+    /// confirmed entry (callers pass the creation captured from the
+    /// verified handle they just resumed).
+    fn confirmed_remove(
+        confirmed: &mut std::collections::HashSet<(u32, u64)>,
+        pid: u32,
+        created: u64,
+    ) {
+        confirmed.remove(&(pid, created));
+    }
+
+    /// Suspends/resumes `pid`, returning the creation time read from the
+    /// *verified* opened handle on success, `None` on any failure (the
+    /// process is then not touched at all). The handle's creation time must
+    /// establish the caller's snapshot identity: when the caller knows the
+    /// snapshot creation (`expected_created != 0`) the handle must report
+    /// exactly it, and when the caller does not, the handle must at least
+    /// yield a known creation time to key confirmation by. A mismatch (or
+    /// an unreadable handle creation time) fails before any suspend/resume
+    /// call — fail-closed as not-suspended / not-resumed, never acting on a
+    /// pid recycled between the snapshot and the open.
+    fn suspend_pid(job: &Job, pid: u32, suspend: bool, expected_created: u64) -> Option<u64> {
+        // Identity check immediately before opening by pid: the pid must still
+        // be a member of this job. Without it, a pid that exited and was
+        // recycled by an unrelated process between snapshot and open would be
+        // suspended/resumed by mistake (and then marked confirmed here).
+        match job.process_ids_result() {
+            Ok(ids) if ids.contains(&pid) => {}
+            _ => return None,
+        }
         // SAFETY: the opened handle is closed before returning.
+        // `PROCESS_QUERY_LIMITED_INFORMATION` is required in addition to
+        // `PROCESS_SUSPEND_RESUME`: `GetProcessId` and `IsProcessInJob` below
+        // both need query access, and with suspend/resume alone they fail
+        // (access denied), so verification would reject every pid.
         unsafe {
-            let Ok(process) = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) else {
-                return false;
+            let Ok(process) = OpenProcess(
+                PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            ) else {
+                return None;
             };
-            let ok = suspend_handle(process, suspend);
+            // Verify-then-open still races: the member process can exit and
+            // its pid be recycled between the membership query above and this
+            // open, leaving us holding an unrelated process's handle. Verify
+            // the *opened handle* before touching it: it must report the same
+            // pid and still be a member of this job (`IsProcessInJob` is
+            // handle-based, so a recycled pid that was never in the job fails
+            // here). Only a verified handle is suspended/resumed — and only
+            // then does the caller mark the pid confirmed (keyed by the
+            // creation time read from this same verified handle).
+            let mut in_job = BOOL::default();
+            let verified = GetProcessId(process) == pid
+                && IsProcessInJob(process, Some(job.0), &mut in_job).is_ok()
+                && in_job.as_bool();
+            let created = if verified {
+                process_creation_100ns(process).unwrap_or(0)
+            } else {
+                0
+            };
+            // Identity validation against the caller's snapshot (see the
+            // doc comment): a known snapshot creation must match the
+            // handle's exactly, and an unknown one still requires a known
+            // handle creation. Either way the creation is proven before
+            // the process is touched.
+            let identity_ok =
+                verified && created != 0 && (expected_created == 0 || created == expected_created);
+            let ok = identity_ok && suspend_handle(process, suspend);
             let _ = CloseHandle(process);
-            ok
+            ok.then_some(created)
         }
     }
 
@@ -218,7 +383,9 @@ mod imp {
     fn find_window_of(pids: &[u32]) -> Option<HWND> {
         struct Ctx<'a> {
             pids: &'a [u32],
-            best: Option<(HWND, i64)>,
+            // `i128`: see `window_rect_area` — an extreme foreign rect's area
+            // exceeds `i64` when its two maximal spans are multiplied.
+            best: Option<(HWND, i128)>,
         }
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam.0 as *mut Ctx);
@@ -231,13 +398,15 @@ mod imp {
                 return BOOL(1);
             }
             let mut class = [0u16; 64];
-            let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            // Clamp both ends: a negative return is an error (not a huge
+            // length), and a return above the buffer must never slice past it.
+            let len = (GetClassNameW(hwnd, &mut class).max(0) as usize).min(class.len());
             if String::from_utf16_lossy(&class[..len]) == "ConsoleWindowClass" {
                 return BOOL(1);
             }
             let mut r = RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
-            let area = i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+            let area = window_rect_area(r.left, r.right, r.top, r.bottom);
             if ctx.best.is_none_or(|(_, a)| area > a) {
                 ctx.best = Some((hwnd, area));
             }
@@ -265,6 +434,25 @@ mod imp {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
     }
 
+    /// On the raised (24H2) desktop the parent is Progman and the window must
+    /// also be `WS_EX_LAYERED` (alpha 255): parent/order alone would accept an
+    /// unlayered window Explorer renders incorrectly there. Under any other
+    /// parent (classic WorkerW) layered is not required.
+    ///
+    /// # Safety
+    /// `hwnd` must be a window handle value; read-only queries only.
+    unsafe fn layered_ok(hwnd: HWND) -> bool {
+        match GetParent(hwnd) {
+            Ok(parent)
+                if !parent.0.is_null()
+                    && crate::win_desktop::window_class_is(parent, "Progman") =>
+            {
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0
+            }
+            _ => true,
+        }
+    }
+
     /// State shared with the window attach helper threads.
     struct Shared {
         job: Job,
@@ -273,6 +461,21 @@ mod imp {
         rect: Mutex<MonitorRect>,
         stopped: AtomicBool,
         suspended: AtomicBool,
+        /// Latest suspended state requested via `set_suspended`. Distinct from
+        /// `suspended` (the confirmed/applied state): when the attach-lock
+        /// timeout defers a request, the desired state is recorded here and
+        /// applied on the next sync / attach completion instead of being lost
+        /// (the host only re-syncs on its own state changes, so a dropped
+        /// request would otherwise never be retried).
+        requested_suspended: AtomicBool,
+        /// Processes confirmed suspended, keyed by `(pid, creation time)` —
+        /// not the pid alone, so a recycled pid never inherits a dead
+        /// process's confirmed mark (NtSuspendProcess counts stackings: an
+        /// entry already here is never suspended again, and a failed pid is
+        /// retried on the next sync). Entries are only ever inserted with a
+        /// known (nonzero) creation time read from the verified handle (see
+        /// `suspend_pid` / `confirmed_contains`).
+        suspended_pids: Mutex<std::collections::HashSet<(u32, u64)>>,
         /// A re-attach was requested while suspended (or Explorer was not ready); done on resume.
         reattach_pending: AtomicBool,
         /// Serializes attach passes.
@@ -281,26 +484,324 @@ mod imp {
 
     impl Shared {
         fn pids(&self) -> Vec<u32> {
-            let mut pids = self.job.process_ids();
-            if !pids.contains(&self.child_pid) {
-                pids.push(self.child_pid);
-            }
-            pids
+            // The job is the source of truth: its current members only. (The root
+            // pid used to be reinserted unconditionally, which kept "owning" /
+            // suspending a dead — possibly recycled — pid after the job exited.)
+            self.job.process_ids()
         }
 
-        /// The stored window if it still exists, else a fresh search.
-        fn current_window(&self) -> Option<HWND> {
+        /// Job pids with failure propagated (see
+        /// [`Job::process_ids_result`]): `Err` on a failed query or when
+        /// the job holds more processes than the list cap (overflow). An
+        /// `Err` is *unknown* membership — never an authoritative empty
+        /// list — so HWND ownership callers must not treat it as "no
+        /// processes", which would clear a stored HWND that may still
+        /// belong to the job.
+        fn pids_result(&self) -> Result<Vec<u32>, String> {
+            self.job.process_ids_result()
+        }
+
+        /// Job membership with creation times and failure propagated (see
+        /// [`Job::process_ids_with_creation`]); authoritative callers
+        /// (suspend sync) must use this so a failed query cannot forget
+        /// confirmed pids, and so confirmation can key by (pid, creation).
+        fn entries_result(&self) -> Result<Vec<(u32, u64)>, String> {
+            self.job.process_ids_with_creation()
+        }
+
+        /// Whether the confirmed set already matches the desired state for
+        /// the *current* job snapshot: every current process confirmed
+        /// suspended (for suspend), or none of them confirmed (for resume).
+        /// A failed membership query is never complete. This — not the
+        /// mirrored `suspended` flag, which is also true after a partial
+        /// suspend — is the deferred-apply completion test.
+        fn suspended_state_complete(&self, requested: bool) -> bool {
+            match self.entries_result() {
+                Ok(entries) => {
+                    let confirmed = self.suspended_pids.lock();
+                    entries.iter().all(|&(pid, created)| {
+                        confirmed_contains(&confirmed, pid, created) == requested
+                            // A resume is not complete while a known
+                            // confirmed entry for this pid is still held
+                            // back only by an unreadable snapshot creation
+                            // time (its process is still suspended).
+                            && (requested
+                                || !(created == 0
+                                    && confirmed
+                                        .iter()
+                                        .any(|&(p, c)| p == pid && c != 0)))
+                    })
+                }
+                Err(_) => false,
+            }
+        }
+
+        /// A deferred suspend/resume is outstanding: the requested state
+        /// differs from the applied flag, or the confirmed set does not yet
+        /// match the requested state for the current snapshot.
+        fn deferred_suspend_pending(&self) -> bool {
+            let requested = self.requested_suspended.load(Ordering::Acquire);
+            requested != self.suspended.load(Ordering::Acquire)
+                || !self.suspended_state_complete(requested)
+        }
+
+        /// Applies `suspend` to every job process. The caller must hold
+        /// `attach_lock` (so no attach pass is touching the windows while this
+        /// suspends/resumes their owner). Returns
+        /// `(failed pid count, last snapshot, membership-stable)`. On a failed
+        /// membership query the pass aborts without touching the confirmed set
+        /// (no retain-forget), and the `suspended` flag is left mirroring the
+        /// confirmed set so the next sync retries.
+        fn apply_suspended_locked(&self, suspend: bool) -> (usize, Vec<u32>, bool) {
+            let mut pids: Vec<u32> = Vec::new();
+            // `(pid, creation)` snapshot of the last pass, for the stability
+            // check: comparing pids alone would call a recycled pid (same
+            // pid, new process) stable.
+            let mut entries_snapshot: Vec<(u32, u64)> = Vec::new();
+            let mut failed = 0usize;
+            let mut stable = false;
+            {
+                let mut confirmed = self.suspended_pids.lock();
+                // Re-snapshot until the job membership is stable (bounded): a child
+                // spawned while earlier pids were being suspended would otherwise
+                // escape unsuspended. Once its parents are suspended it can spawn
+                // no more, so a few passes converge.
+                for _pass in 0..8 {
+                    let entries = match self.entries_result() {
+                        Ok(entries) => entries,
+                        Err(err) => {
+                            tracing::warn!(
+                                "application wallpaper: job membership query failed ({err}); \
+                                 skipping suspend sync without forgetting confirmed pids"
+                            );
+                            failed += 1;
+                            break;
+                        }
+                    };
+                    pids = entries.iter().map(|&(pid, _)| pid).collect();
+                    entries_snapshot = entries.clone();
+                    // Forget processes that left the job (or exited): keyed by
+                    // (pid, creation time), so a recycled pid never inherits a
+                    // confirmed-suspended mark (or skips a needed resume).
+                    // Only entries with a known creation are kept, and only
+                    // while the snapshot still identifies the same process
+                    // (an unreadable snapshot creation keeps a known entry
+                    // for this pass — acting on it still requires an exact
+                    // known match, and a later readable snapshot with a
+                    // different creation drops it).
+                    confirmed.retain(|&(pid, created)| {
+                        created != 0
+                            && entries
+                                .iter()
+                                .any(|&(ep, ec)| ep == pid && (ec == 0 || ec == created))
+                    });
+                    failed = 0;
+                    if suspend {
+                        for &(pid, created) in &entries {
+                            if confirmed_contains(&confirmed, pid, created) {
+                                continue;
+                            }
+                            if created == 0 && confirmed.iter().any(|&(p, c)| p == pid && c != 0) {
+                                // Snapshot creation unreadable but this pid
+                                // is already confirmed under a known
+                                // creation: suspending again would stack
+                                // (NtSuspendProcess counts), so leave it to
+                                // a later sync with a readable snapshot.
+                                continue;
+                            }
+                            match suspend_pid(&self.job, pid, true, created) {
+                                Some(captured) => {
+                                    confirmed.insert((pid, captured));
+                                }
+                                None => failed += 1,
+                            }
+                        }
+                    } else {
+                        for &(pid, created) in &entries {
+                            if !confirmed_contains(&confirmed, pid, created) {
+                                if created == 0
+                                    && confirmed.iter().any(|&(p, c)| p == pid && c != 0)
+                                {
+                                    // Still confirmed suspended under a
+                                    // known creation, but the snapshot
+                                    // cannot verify this pid right now:
+                                    // report failure so the flag keeps
+                                    // mirroring reality and a later sync
+                                    // (with a readable creation) resumes it.
+                                    failed += 1;
+                                }
+                                continue;
+                            }
+                            match suspend_pid(&self.job, pid, false, created) {
+                                Some(captured) => {
+                                    confirmed_remove(&mut confirmed, pid, captured);
+                                }
+                                None => failed += 1,
+                            }
+                        }
+                    }
+                    match self.entries_result() {
+                        Ok(now) => {
+                            // Compare `(pid, creation)` pairs (order-free):
+                            // a pid-only comparison would call a recycled
+                            // pid stable even though it is a new process
+                            // that this pass never suspended/resumed.
+                            let mut now_pairs = now;
+                            now_pairs.sort_unstable();
+                            let mut then_pairs = entries_snapshot.clone();
+                            then_pairs.sort_unstable();
+                            if now_pairs == then_pairs {
+                                stable = true;
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "application wallpaper: job membership query failed ({err}); \
+                                 treating suspend sync as unstable"
+                            );
+                            failed += 1;
+                            break;
+                        }
+                    }
+                }
+                if suspend && !stable && failed == 0 {
+                    // Membership never settled: a newborn may have escaped this
+                    // call; report failure so the flag is not marked clean and the
+                    // next sync re-checks (and suspends it).
+                    failed = 1;
+                }
+                if failed == 0 && (stable || !suspend) {
+                    self.suspended.store(suspend, Ordering::Release);
+                } else {
+                    // Partial state: the flag must reflect reality — while any pid
+                    // remains confirmed-suspended the wallpaper *is* suspended
+                    // (attach passes defer instead of blocking on it), and the
+                    // confirmed set lets the next sync retry exactly the rest.
+                    self.suspended
+                        .store(!confirmed.is_empty(), Ordering::Release);
+                }
+            }
+            (failed, pids, stable)
+        }
+
+        /// Applies a deferred `requested_suspended` change (recorded by
+        /// `set_suspended` when it could not take the attach lock). The caller
+        /// must hold `attach_lock`. Re-reads the request after each apply
+        /// until it is *complete* for the current snapshot (see
+        /// `suspended_state_complete`) — a request can flip again *while* an
+        /// apply is running (the requester only stores the atomic, then times
+        /// out on the lock this pass holds), and the mirrored `suspended`
+        /// flag alone is not completion: it is also true after a partial or
+        /// membership-unstable suspend, which the old equality check treated
+        /// as done and dropped the remaining pids. Bounded so a request
+        /// flip-flopping under us cannot spin here forever; `requested_suspended`
+        /// is only ever overwritten by a newer request (never cleared here),
+        /// so anything still outstanding is retried by the next sync.
+        /// Returns whether the (last-read) requested state is complete.
+        fn apply_deferred_suspended_locked(&self) -> bool {
+            for _ in 0..4 {
+                let requested = self.requested_suspended.load(Ordering::Acquire);
+                if self.suspended_state_complete(requested) {
+                    // Flag mirrors confirmed reality once complete.
+                    self.suspended.store(requested, Ordering::Release);
+                    return true;
+                }
+                let _ = self.apply_suspended_locked(requested);
+            }
+            self.suspended_state_complete(self.requested_suspended.load(Ordering::Acquire))
+        }
+
+        /// Owning pid of `hwnd` (0 when the window is gone/invalid).
+        fn window_owner_pid(hwnd: HWND) -> u32 {
+            let mut pid = 0u32;
+            // SAFETY: `pid` outlives the call; the API accepts any handle value.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            pid
+        }
+
+        /// Ownership of `hwnd`: `Some(true)` when it exists and is owned
+        /// by a process still in the job, `Some(false)` when it is provably
+        /// not ours (gone, or its owner is not in a successfully queried
+        /// job list), and `None` when ownership is *unknown* because the
+        /// job pid query failed/overflowed. `None` must never be treated
+        /// as proven-not-ours: the fail-empty pid list says nothing about
+        /// the window, so callers keep the stored HWND and skip this pass
+        /// instead of clearing it and re-finding against an empty list.
+        fn window_ownership(&self, hwnd: HWND) -> Option<bool> {
+            // SAFETY: `IsWindow` accepts any value.
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                return Some(false);
+            }
+            match self.pids_result() {
+                Ok(pids) => Some(pids.contains(&Self::window_owner_pid(hwnd))),
+                Err(_) => None,
+            }
+        }
+
+        /// `true` when `hwnd` exists and is owned by a process still in the job.
+        /// Stored HWNDs must pass this before being stripped/attached: after a
+        // setup gap a recycled HWND value could point at another process's window.
+        /// Unknown ownership (failed/overflowing pid query) is not ours
+        /// for acting purposes — fail-closed — but it is also not proven
+        /// foreign: see [`Self::window_ownership`].
+        fn window_is_ours(&self, hwnd: HWND) -> bool {
+            self.window_ownership(hwnd) == Some(true)
+        }
+
+        /// The stored window if it still exists, still belongs to the job,
+        /// and is visible (a hidden stored window with a visible
+        /// replacement candidate is superseded by that candidate), else
+        /// a fresh search (which filters by job pid the same way). A failed/
+        /// overflowing pid query is unknown: keep the stored HWND untouched
+        /// and skip the re-find entirely for this pass (returning `None`
+        /// here, retrying next pass) rather than searching with a
+        /// fail-empty list and overwriting the stored HWND with `None`.
+        /// The second return value distinguishes that pid-query-failure
+        /// `None` from a genuine no-window-found `None`, so `attach` can
+        /// treat the former like its other ownership-unknown (`None`)
+        /// branches and mark a reattach pending for the retry.
+        fn current_window(&self) -> (Option<HWND>, bool) {
+            let pids = match self.pids_result() {
+                Ok(pids) => pids,
+                Err(err) => {
+                    tracing::warn!(
+                        "application wallpaper: job pid query failed ({err}); \
+                         keeping the stored window and skipping the re-find this pass"
+                    );
+                    return (None, true);
+                }
+            };
             let stored = *self.hwnd.lock();
             if let Some(h) = stored {
                 let hwnd = HWND(h as *mut _);
-                // SAFETY: `IsWindow` accepts any value.
-                if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-                    return Some(hwnd);
+                // SAFETY: `IsWindow`/`IsWindowVisible` accept any value.
+                if unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                    && pids.contains(&Self::window_owner_pid(hwnd))
+                {
+                    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                        return (Some(hwnd), false);
+                    }
+                    // The stored window still exists and is ours, but it
+                    // is hidden: the app may have hidden the old window
+                    // and shown a replacement. Reusing the hidden handle
+                    // on existence+ownership alone would never adopt the
+                    // replacement. If another visible candidate exists
+                    // (the search only returns visible windows), adopt
+                    // it; with none, keep the hidden stored window (it
+                    // may simply be temporarily hidden).
+                    if let Some(found) = find_window_of(&pids) {
+                        *self.hwnd.lock() = Some(found.0 as isize);
+                        return (Some(found), false);
+                    }
+                    return (Some(hwnd), false);
                 }
             }
-            let found = find_window_of(&self.pids());
+            let found = find_window_of(&pids);
             *self.hwnd.lock() = found.map(|h| h.0 as isize);
-            found
+            (found, false)
         }
 
         /// Puts the wallpaper window behind the desktop icons on its monitor. `false` when there
@@ -311,21 +812,94 @@ mod imp {
                 return false;
             }
             if self.suspended.load(Ordering::Acquire) {
-                // Window calls on a suspended process would block until it resumes.
-                self.reattach_pending.store(true, Ordering::Release);
-                return false;
+                // A resume deferred by the attach-lock timeout is recorded in
+                // `requested_suspended`: apply it here (under the lock this
+                // pass already holds) and fall through to the attach once the
+                // processes are actually resumed.
+                self.apply_deferred_suspended_locked();
+                if self.suspended.load(Ordering::Acquire) {
+                    // Window calls on a suspended process would block until it resumes.
+                    self.reattach_pending.store(true, Ordering::Release);
+                    return false;
+                }
             }
-            let Some(hwnd) = self.current_window() else {
+            let (current_window, pid_query_failed) = self.current_window();
+            let Some(hwnd) = current_window else {
+                if pid_query_failed {
+                    // Unknown ownership (failed/overflowing pid query):
+                    // same treatment as the ownership-`None` branches
+                    // below — keep the stored HWND, skip acting this
+                    // pass, and mark a reattach pending so the retry
+                    // (next sync/resume) re-runs this attach instead of
+                    // believing the window is still attached. A genuine
+                    // no-window-found result does not set it here.
+                    self.reattach_pending.store(true, Ordering::Release);
+                }
+                // No window to attach, but this pass holds the attach lock:
+                // consume any deferred suspend/resume request now instead of
+                // bypassing the completion hook below via this early return.
+                self.apply_deferred_suspended_locked();
                 return false;
             };
+            // Re-verify ownership immediately before stripping/attaching: the stored
+            // HWND was pid-checked by `current_window`, but never act on a window
+            // whose owner is no longer in the job. Only a proven-not-ours
+            // result clears the stored HWND: a failed/overflowing pid query
+            // is unknown (`None`) — keep the stored HWND, skip acting this
+            // pass, and retry next pass.
+            match self.window_ownership(hwnd) {
+                Some(true) => {}
+                Some(false) => {
+                    let mut slot = self.hwnd.lock();
+                    if *slot == Some(hwnd.0 as isize) {
+                        *slot = None;
+                    }
+                    drop(slot);
+                    self.reattach_pending.store(true, Ordering::Release);
+                    // Consume a deferred suspend/resume before leaving (see above).
+                    self.apply_deferred_suspended_locked();
+                    return false;
+                }
+                None => {
+                    self.reattach_pending.store(true, Ordering::Release);
+                    self.apply_deferred_suspended_locked();
+                    return false;
+                }
+            }
             let rect = *self.rect.lock();
             // SAFETY: Win32 window calls on an existing window; may block while the target is
             // busy, which is why this runs on a helper thread.
             let attached = unsafe {
                 let Some(desktop) = crate::win_desktop::setup_desktop_layer() else {
                     self.reattach_pending.store(true, Ordering::Release);
+                    // Consume a deferred suspend/resume before leaving (see above).
+                    self.apply_deferred_suspended_locked();
                     return false;
                 };
+                // The desktop lookup is slow (message + enumeration): re-verify
+                // ownership after it, before hiding/stripping/reparenting, so a
+                // window whose owner left the job meanwhile is never touched.
+                // As above, only proven-not-ours clears the stored HWND; an
+                // unknown (failed pid query) keeps it and skips this pass.
+                match self.window_ownership(hwnd) {
+                    Some(true) => {}
+                    Some(false) => {
+                        let mut slot = self.hwnd.lock();
+                        if *slot == Some(hwnd.0 as isize) {
+                            *slot = None;
+                        }
+                        drop(slot);
+                        self.reattach_pending.store(true, Ordering::Release);
+                        // Consume a deferred suspend/resume before leaving.
+                        self.apply_deferred_suspended_locked();
+                        return false;
+                    }
+                    None => {
+                        self.reattach_pending.store(true, Ordering::Release);
+                        self.apply_deferred_suspended_locked();
+                        return false;
+                    }
+                }
                 // Hidden while the styles change so the taskbar drops its button.
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 strip_window_chrome(hwnd);
@@ -349,6 +923,12 @@ mod imp {
                     hwnd.0
                 );
             }
+            // A suspend/resume requested while this attach pass held the lock
+            // was deferred (recorded in `requested_suspended`); apply it now
+            // that the attach is complete, still under the lock, instead of
+            // waiting for a host sync that may never come. The helper loops
+            // re-reading the request until stable (bounded).
+            self.apply_deferred_suspended_locked();
             attached
         }
     }
@@ -406,6 +986,8 @@ mod imp {
                 rect: Mutex::new(monitor),
                 stopped: AtomicBool::new(false),
                 suspended: AtomicBool::new(false),
+                requested_suspended: AtomicBool::new(false),
+                suspended_pids: Mutex::new(std::collections::HashSet::new()),
                 reattach_pending: AtomicBool::new(false),
                 attach_lock: Mutex::new(()),
             });
@@ -414,7 +996,27 @@ mod imp {
                 while !s.stopped.load(Ordering::Acquire) && Instant::now() < deadline {
                     if s.suspended.load(Ordering::Acquire) {
                         s.reattach_pending.store(true, Ordering::Release);
-                        return;
+                        // Consume a deferred suspend/resume before leaving
+                        // (this thread holds no lock, so take it briefly —
+                        // the same apply `attach` would do under it):
+                        // returning on the suspended flag alone would drop a
+                        // deferred resume until some unrelated sync.
+                        if s.deferred_suspend_pending() {
+                            if let Some(_guard) = s.attach_lock.try_lock() {
+                                s.apply_deferred_suspended_locked();
+                            }
+                        }
+                        if s.suspended.load(Ordering::Acquire) {
+                            // Still suspended (or the deferred apply could
+                            // not take the lock): `reattach_pending` above
+                            // retries on resume; abandoning the search now
+                            // would lose a window that has not appeared yet.
+                            return;
+                        }
+                        // Resumed by the deferred apply: do not abandon the
+                        // search — continue polling for the window instead
+                        // of returning on the suspended flag we entered with.
+                        continue;
                     }
                     if find_window_of(&s.pids()).is_some() {
                         s.attach();
@@ -473,6 +1075,13 @@ mod imp {
             }
             if self.shared.suspended.load(Ordering::Acquire) {
                 self.shared.reattach_pending.store(true, Ordering::Release);
+                // Consume a deferred suspend/resume before returning, as
+                // the `keep_in_place` suspended fast path does: the flag
+                // alone (e.g. a partial suspend with a deferred resume
+                // outstanding) must not shortcut past the deferred apply.
+                if self.shared.deferred_suspend_pending() {
+                    self.consume_deferred_suspended_async();
+                }
                 return;
             }
             on_helper_thread(&self.shared, |s| {
@@ -484,51 +1093,231 @@ mod imp {
             self.shared.suspended.load(Ordering::Acquire)
         }
 
+        /// Spawns a helper that applies any deferred suspend/resume under
+        /// the attach lock (used by `keep_in_place` fast-path exits, which
+        /// otherwise return without ever consuming the deferred request).
+        fn consume_deferred_suspended_async(&self) {
+            on_helper_thread(&self.shared, |s| {
+                let mut should_attach = false;
+                if let Some(_guard) = s.attach_lock.try_lock() {
+                    if !s.stopped.load(Ordering::Acquire) {
+                        s.apply_deferred_suspended_locked();
+                        // A reattach requested while suspended (recorded in
+                        // `reattach_pending` by `reattach`/`keep_in_place`)
+                        // is discharged here: once the deferred resume is
+                        // complete, spawn the attach it was waiting for
+                        // instead of leaving the flag set for a sync that
+                        // may never come (mirrors the `set_suspended`
+                        // completion hook).
+                        let requested_now = s.requested_suspended.load(Ordering::Acquire);
+                        should_attach = !requested_now
+                            && s.suspended_state_complete(false)
+                            && s.reattach_pending.load(Ordering::Acquire);
+                    }
+                }
+                // The attach lock is released by here, so `attach` can
+                // retake it on this helper thread without deadlocking.
+                if should_attach && !s.stopped.load(Ordering::Acquire) {
+                    s.attach();
+                }
+            });
+        }
+
         /// Checks that the window is still behind the desktop icons on its monitor (Explorer
         /// can move or drop its desktop window after sign-in or a restart) and fixes it on a
         /// helper thread when not. The check itself only reads window state, so it never
         /// blocks on the wallpaper's process.
         pub fn keep_in_place(&self) {
             let s = &self.shared;
-            if s.stopped.load(Ordering::Acquire) || s.suspended.load(Ordering::Acquire) {
+            if s.stopped.load(Ordering::Acquire) {
                 return;
             }
-            let Some(h) = *s.hwnd.lock() else {
+            if s.suspended.load(Ordering::Acquire) {
+                // Suspended: no window work, but a deferred resume (or an
+                // incomplete suspend) must still be consumed here — this
+                // fast-path exit must not shortcut past the deferred apply.
+                // Record the pending reattach first (as `reattach` does
+                // while suspended), so the resume — consumed here, or by a
+                // later `set_suspended(false)` — spawns the attach that
+                // re-verifies placement instead of assuming it still holds.
+                s.reattach_pending.store(true, Ordering::Release);
+                if s.deferred_suspend_pending() {
+                    self.consume_deferred_suspended_async();
+                }
                 return;
-            };
-            let hwnd = HWND(h as *mut _);
+            }
+            // No window yet (slow starter whose one-shot search timed out) or a stale HWND
+            // (the app replaced its splash window): both are attach-needed, not terminal —
+            // the helper thread below re-searches via `attach()` instead of giving up.
+            // Fast path is strict: pid ownership, visibility, exact placement, and the
+            // desktop parent (Progman/WorkerW) with correct sibling order — merely
+            // having *a* live parent at the right rect is not "in place".
+            let stored = *s.hwnd.lock();
             let rect = s.rect.lock().to_rect();
             // SAFETY: read-only queries; they accept any handle value.
-            let (exists, attached, placed) = unsafe {
-                let mut current = RECT::default();
-                (
-                    IsWindow(Some(hwnd)).as_bool(),
-                    GetParent(hwnd).is_ok_and(|p| IsWindow(Some(p)).as_bool()),
-                    GetWindowRect(hwnd, &mut current).is_ok() && current == rect,
-                )
+            let in_place = match stored {
+                Some(h) => {
+                    let hwnd = HWND(h as *mut _);
+                    unsafe {
+                        let mut current = RECT::default();
+                        // On the raised (24H2) desktop the parent is Progman and
+                        // the window must also be WS_EX_LAYERED (alpha 255) —
+                        // parent/order alone would accept an unlayered window
+                        // Explorer renders incorrectly there.
+                        let layered_ok = layered_ok(hwnd);
+                        s.window_is_ours(hwnd)
+                            && IsWindowVisible(hwnd).as_bool()
+                            && GetWindowRect(hwnd, &mut current).is_ok()
+                            && current == rect
+                            && layered_ok
+                            && crate::win_desktop::desktop_parent_order_ok(hwnd)
+                    }
+                }
+                None => false,
             };
-            if !exists || (attached && placed) {
+            if in_place {
+                // Fast-path short-circuit: still consume any deferred
+                // suspend/resume instead of returning past it (the window
+                // being in place does not apply a pending request).
+                if s.deferred_suspend_pending() {
+                    self.consume_deferred_suspended_async();
+                }
                 return;
             }
+            // Capture nothing stale: the helper re-reads the current HWND/rect under
+            // the attach lock and aborts/re-searches if they changed meanwhile.
             on_helper_thread(&self.shared, move |s| {
                 // An attach (or an earlier pass stuck on a hung window) is running: leave it
                 // to that one rather than piling up threads.
                 let Some(guard) = s.attach_lock.try_lock() else {
                     return;
                 };
-                if s.stopped.load(Ordering::Acquire) || s.suspended.load(Ordering::Acquire) {
+                if s.stopped.load(Ordering::Acquire) {
                     return;
                 }
+                if s.suspended.load(Ordering::Acquire) {
+                    // Held lock + suspended flag: a deferred resume/incomplete
+                    // suspend is exactly what this pass can consume now.
+                    // This pass abandons its window work either way, so
+                    // record a pending reattach first: if the deferred
+                    // apply resumes, the next resume/attach hook retries
+                    // the placement this pass never verified.
+                    s.reattach_pending.store(true, Ordering::Release);
+                    s.apply_deferred_suspended_locked();
+                    return;
+                }
+                let current_stored = *s.hwnd.lock();
+                let current_rect = s.rect.lock().to_rect();
+                let Some(h) = current_stored else {
+                    drop(guard);
+                    s.attach();
+                    return;
+                };
                 // Window handles are not `Send`: rebuild it from the raw value.
                 let hwnd = HWND(h as *mut _);
+                // Only proven-not-ours clears the stored HWND: a failed/
+                // overflowing pid query is unknown, so keep it and let
+                // `attach()` skip this pass (its `current_window` likewise
+                // keeps the slot on query failure).
+                match s.window_ownership(hwnd) {
+                    Some(true) => {}
+                    Some(false) => {
+                        let mut slot = s.hwnd.lock();
+                        if *slot == current_stored {
+                            *slot = None;
+                        }
+                        drop(slot);
+                        drop(guard);
+                        s.attach();
+                        return;
+                    }
+                    None => {
+                        drop(guard);
+                        s.attach();
+                        return;
+                    }
+                }
                 // Checked again under the lock: an attach may have finished meanwhile.
                 // SAFETY: read-only queries.
-                let attached_now =
-                    unsafe { GetParent(hwnd).is_ok_and(|p| IsWindow(Some(p)).as_bool()) };
+                let (attached_now, placed_now) = unsafe {
+                    let mut current = RECT::default();
+                    (
+                        IsWindowVisible(hwnd).as_bool()
+                            // Same WS_EX_LAYERED recheck as the fast path above:
+                            // without it this helper accepted an unlayered
+                            // Progman child at the right rect as "in place" and
+                            // skipped the drift repair entirely.
+                            && layered_ok(hwnd)
+                            && crate::win_desktop::desktop_parent_order_ok(hwnd),
+                        GetWindowRect(hwnd, &mut current).is_ok() && current == current_rect,
+                    )
+                };
+                if attached_now && placed_now {
+                    // Consume a deferred request recorded while this pass
+                    // held the lock before leaving (still under the lock).
+                    s.apply_deferred_suspended_locked();
+                    return;
+                }
                 if attached_now {
                     // SAFETY: a window of the wallpaper's process; may block, hence the
                     // helper thread (the lock keeps later passes from waiting behind it).
-                    unsafe { crate::win_desktop::keep_over_monitor(hwnd, rect) };
+                    // Fresh handles: drift repair needs current parent/order state, and this
+                    // only runs on the rare drift path.
+                    let desktop = unsafe { crate::win_desktop::setup_desktop_layer() };
+                    // No desktop handles: skip the repair this pass instead of
+                    // falling back to the rect-only `keep_over_monitor(None)`
+                    // move, which acts on the window's *current* parent with
+                    // no ownership re-verification (blind repair). The next
+                    // `keep_in_place` sync retries the repair once Explorer is
+                    // back — but a suspend/resume deferred during the slow
+                    // lookup is consumed now, still under the lock, instead
+                    // of returning past it.
+                    let Some(desktop) = desktop else {
+                        // Repair abandoned this pass: mark reattach pending
+                        // so the retry is not lost if a deferred resume is
+                        // consumed before the next `keep_in_place` sync.
+                        s.reattach_pending.store(true, Ordering::Release);
+                        s.apply_deferred_suspended_locked();
+                        return;
+                    };
+                    // The lookup above is slow: re-verify ownership after it,
+                    // before moving/reparenting the window. As above, only
+                    // proven-not-ours clears the stored HWND; unknown
+                    // ownership (failed pid query) keeps it for the next pass.
+                    match s.window_ownership(hwnd) {
+                        Some(true) => {}
+                        Some(false) => {
+                            let mut slot = s.hwnd.lock();
+                            if *slot == current_stored {
+                                *slot = None;
+                            }
+                            drop(slot);
+                            drop(guard);
+                            s.attach();
+                            return;
+                        }
+                        None => {
+                            drop(guard);
+                            s.attach();
+                            return;
+                        }
+                    }
+                    let repaired = unsafe {
+                        crate::win_desktop::keep_over_monitor(hwnd, Some(&desktop), current_rect)
+                    };
+                    if !repaired {
+                        // Drift repair failed (or was not needed by the
+                        // time it ran): mark reattach pending so a
+                        // deferred resume consumed below still retries
+                        // the placement instead of dropping this pass.
+                        s.reattach_pending.store(true, Ordering::Release);
+                    }
+                    // This pass holds `attach_lock` across the repair, so a
+                    // suspend/resume requested meanwhile was deferred into
+                    // `requested_suspended`: consume it now, still under the
+                    // lock, instead of leaving it for a host sync that may
+                    // never come.
+                    s.apply_deferred_suspended_locked();
                 } else {
                     drop(guard);
                     s.attach();
@@ -536,37 +1325,63 @@ mod imp {
             });
         }
 
-        /// Suspends (`true`) or resumes every process of the job. Repeated calls with the same
-        /// state are no-ops (suspend counts would stack otherwise).
+        /// Suspends (`true`) or resumes every process of the job. Confirmed pids are tracked
+        /// so suspend never stacks twice on one process; the job is re-snapshotted until
+        /// membership is stable so newborns cannot escape, and on partial failure the
+        /// state flag mirrors the confirmed set so the periodic sync retries the rest.
         pub fn set_suspended(&self, suspend: bool) {
             let s = &self.shared;
-            if s.stopped.load(Ordering::Acquire)
-                || s.suspended.swap(suspend, Ordering::AcqRel) == suspend
-            {
+            if s.stopped.load(Ordering::Acquire) {
                 return;
             }
+            // Record the requested state first: if the lock below times out,
+            // this is what the attach-completion hook in `Shared::attach`
+            // (and the next sync) applies — the host only re-syncs on its own
+            // state changes, so an unrecorded timeout deferral would be lost
+            // forever once this call returns.
+            s.requested_suspended.store(suspend, Ordering::Release);
             // Let a running attach pass finish first (its window calls would block on the
-            // suspended process), but never stall the caller on a hung wallpaper window.
-            let guard = s.attach_lock.try_lock_for(Duration::from_millis(200));
-            let pids = s.pids();
-            let failed = pids
-                .iter()
-                .filter(|&&pid| !suspend_pid(pid, suspend))
-                .count();
+            // suspended process), but never stall the caller on a hung wallpaper window:
+            // if the lock is not acquired in time, change nothing (flag and confirmed
+            // set untouched; only the requested-state record above is updated).
+            let Some(guard) = s.attach_lock.try_lock_for(Duration::from_millis(200)) else {
+                tracing::warn!(
+                    "application wallpaper: attach in progress; deferring {} to next sync",
+                    if suspend { "suspend" } else { "resume" }
+                );
+                return;
+            };
+            let (failed, pids, _stable) = s.apply_suspended_locked(suspend);
+            // Still under the lock: re-read the requested state — an opposite
+            // request may have been recorded (and timed out returning) while
+            // this apply ran. Consume it now (bounded, completeness-checked
+            // by `apply_deferred_suspended_locked`) instead of dropping it
+            // past this call's captured argument. `requested_suspended` is
+            // never cleared on partial failure, so anything still incomplete
+            // stays recorded for the next sync.
+            let _ = s.apply_deferred_suspended_locked();
             drop(guard);
-            tracing::debug!(
-                "application wallpaper {} {} process(es) ({failed} failed)",
-                if suspend { "suspended" } else { "resumed" },
-                pids.len()
-            );
-            if !suspend && s.reattach_pending.load(Ordering::Acquire) {
+            let requested_now = s.requested_suspended.load(Ordering::Acquire);
+            if failed > 0 && !s.suspended_state_complete(requested_now) {
+                tracing::warn!(
+                    "application wallpaper: {} {} process(es) failed to {} (will retry on next sync)",
+                    failed,
+                    pids.len(),
+                    if suspend { "suspend" } else { "resume" }
+                );
+            }
+            if !requested_now
+                && s.suspended_state_complete(false)
+                && s.reattach_pending.load(Ordering::Acquire)
+            {
                 on_helper_thread(s, |s| {
                     s.attach();
                 });
             }
         }
 
-        /// Terminates the whole process tree and waits (bounded) for the main process to exit.
+        /// Terminates the whole process tree and waits (bounded) for the main process
+        /// *and every remaining job member* to exit.
         pub fn stop(&mut self) {
             self.shared.stopped.store(true, Ordering::Release);
             let Some(mut child) = self.child.take() else {
@@ -587,6 +1402,39 @@ mod imp {
                 );
             } else {
                 let _ = child.try_wait();
+            }
+            // Wait for the job to drain, not just the main process: grandchildren
+            // can outlive the root briefly after TerminateJobObject, and callers
+            // (and the job-kill test) rely on `process_ids()` being empty on return.
+            let deadline = Instant::now() + STOP_WAIT;
+            loop {
+                // A failed membership query is not "drained": keep waiting
+                // until the deadline instead of reporting an empty job.
+                let remaining = match self.shared.job.process_ids_result() {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        if Instant::now() >= deadline {
+                            tracing::warn!(
+                                "application wallpaper job membership query failed ({err}) \
+                                 after {STOP_WAIT:?}; cannot confirm the job drained"
+                            );
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                };
+                if remaining.is_empty() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    tracing::warn!(
+                        "application wallpaper job still has {} process(es) after {STOP_WAIT:?}: {remaining:?}",
+                        remaining.len()
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
     }
@@ -634,6 +1482,27 @@ mod tests {
                 "-screen-height",
                 "1440"
             ]
+        );
+    }
+
+    #[test]
+    fn monitor_edges_saturate_and_window_area_widens_before_subtracting() {
+        // In-range edges are unchanged.
+        assert_eq!(monitor_rect_edge(0, 1920), 1920);
+        assert_eq!(monitor_rect_edge(-1920, 1920), 0);
+        // Overflow saturates instead of panicking (debug) / wrapping (release).
+        assert_eq!(monitor_rect_edge(i32::MAX, 1), i32::MAX);
+        assert_eq!(monitor_rect_edge(i32::MAX - 5, 100), i32::MAX);
+        assert_eq!(monitor_rect_edge(i32::MIN, -1), i32::MIN);
+
+        assert_eq!(window_rect_area(0, 10, 0, 10), 100);
+        assert_eq!(window_rect_area(10, 0, 0, 10), -100);
+        // Extreme foreign rect: the `i32` subtractions would overflow; the
+        // widened spans and their `i128` product are exact.
+        let span = i128::from(i64::from(i32::MAX) - i64::from(i32::MIN));
+        assert_eq!(
+            window_rect_area(i32::MIN, i32::MAX, i32::MIN, i32::MAX),
+            span * span
         );
     }
 
@@ -699,7 +1568,7 @@ mod tests {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let parent = GetParent(hwnd).unwrap_or_default();
             let mut class = [0u16; 64];
-            let len = GetClassNameW(parent, &mut class).max(0) as usize;
+            let len = (GetClassNameW(parent, &mut class).max(0) as usize).min(class.len());
             let parent_class = String::from_utf16_lossy(&class[..len]);
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));

@@ -23,7 +23,7 @@ use crate::desktop_host::{
 use crate::host::{ActiveRuntime, MonitorRuntime, WallpaperHost, WebviewKind};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -45,6 +45,13 @@ const IDLE_TICK: Duration = Duration::from_millis(250);
 /// the bridge immediately, this only covers state without a signal (display sleep).
 const WINDOW_TICK: Duration = Duration::from_secs(1);
 const GEOMETRY_REFRESH: Duration = Duration::from_secs(5);
+/// Grace period for a queued home navigation: a load that hangs or fails
+/// without Finished past this is re-navigated (bridge 1b / reuse recovery).
+/// Must stay >= `show`'s 12 s ready gate: re-navigating inside that window
+/// would restart a load `show` is still legitimately waiting on (the load
+/// handler's token/script retries run on the same clock), destroying a
+/// load that would have finished inside its gate.
+const HOME_LOAD_GRACE: Duration = Duration::from_secs(12);
 #[cfg(target_os = "macos")]
 const REVEAL_DURATION: Duration = Duration::from_millis(210);
 #[cfg(target_os = "macos")]
@@ -71,11 +78,23 @@ pub fn wallpaper_window_label(monitor_id: &str) -> String {
     format!("wallpaper-{sanitized}")
 }
 
-/// Script that pauses / resumes a webview wallpaper.
-pub fn pause_script(kind: WebviewKind, paused: bool) -> String {
+/// JS string literal for a host token (hex from `next_ready_token`, quoted for embedding).
+fn token_js(token: &str) -> String {
+    serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// Script that pauses / resumes a webview wallpaper. The Web preload's host controls are
+/// token-gated (`web-wallpaper-playback.js`), so the per-window token travels with the call;
+/// Video host pages have no token gate.
+pub fn pause_script(kind: WebviewKind, paused: bool, token: &str) -> String {
     match kind {
         WebviewKind::Video => video_set_paused_js(paused),
-        WebviewKind::Web => format!("window.__truongpaper_set_paused?.({paused});"),
+        WebviewKind::Web => {
+            format!(
+                "window.__truongpaper_set_paused?.({}, {paused});",
+                token_js(token)
+            )
+        }
     }
 }
 
@@ -86,23 +105,165 @@ pub fn pause_script(kind: WebviewKind, paused: bool) -> String {
 /// iframes (`WKWebView`; `WebView2` only reports top-level navigations): ordinary web, `data:`
 /// and `blob:` documents stay allowed there so embedded players keep working, while every other
 /// scheme (`file:`, `tel:`, app-launching schemes) is refused.
+/// `true` when `url` is on `host` at the *expected origin including port*:
+/// the host must match and carry no non-default port. The JS guard
+/// ([`WALLPAPER_ORIGIN_JS`]) compares `location.host`, which includes a
+/// non-default port, so a host-only Rust check passed pages on
+/// `wpe.localhost:<port>` that the in-page guard then no-opped — eval
+/// still succeeded, and the foreign page was recorded loaded. `Url::port`
+/// is `None` for an absent or scheme-default port (mirroring
+/// `location.host`/`location.port` normalization), so this rejects
+/// exactly the origins the JS guard rejects; the expected origins have
+/// no port at all.
+fn origin_host_allowed(url: &tauri::Url, host: &str) -> bool {
+    url.host_str() == Some(host) && url.port().is_none()
+}
+
 fn wallpaper_navigation_allowed(url: &tauri::Url, subframes_possible: bool) -> bool {
     match url.scheme() {
-        "wpe" => url.host_str() == Some("localhost"),
-        "http" | "https" => subframes_possible || url.host_str() == Some("wpe.localhost"),
+        "wpe" => origin_host_allowed(url, "localhost"),
+        "http" | "https" => subframes_possible || origin_host_allowed(url, "wpe.localhost"),
         "about" => url.as_str() == "about:blank",
         "data" | "blob" => subframes_possible,
         _ => false,
     }
 }
 
-pub fn web_volume_script(volume: f32, muted: bool) -> String {
+/// `true` only for our own wallpaper origins — the strict form of
+/// [`wallpaper_navigation_allowed`] with no subframe widening. This is the gate for running
+/// backend scripts in a window: a top-level navigation to any other origin (possible on
+/// WKWebView, whose navigation callback cannot tell embedded frames from the main frame)
+/// must never receive property/audio dispatches meant for the wallpaper page.
+fn wallpaper_origin_allowed(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "wpe" => origin_host_allowed(url, "localhost"),
+        "http" | "https" => origin_host_allowed(url, "wpe.localhost"),
+        _ => false,
+    }
+}
+
+/// JS condition mirroring [`wallpaper_origin_allowed`] (including its port
+/// check) at the page itself. Checked via `location.protocol`/`host`
+/// rather than `location.origin`, which is opaque (`null`) for custom
+/// schemes in some engines. `location.host` already carries a
+/// non-default port where the engine exposes one; the explicit
+/// `!location.port` keeps the expected-origin-including-port rule aligned
+/// with the Rust side on engines whose custom-scheme `host` drops it.
+const WALLPAPER_ORIGIN_JS: &str = "((location.protocol === 'wpe:' && location.host === 'localhost' && !location.port) || ((location.protocol === 'http:' || location.protocol === 'https:') && location.host === 'wpe.localhost' && !location.port))";
+
+/// Wraps a backend script so it executes only on a wallpaper origin. This is the
+/// enforcement point that travels with the script itself: even if a stale/foreign document
+/// is current when the script arrives, it evaluates to a no-op there. All scripts sent to
+/// wallpaper windows are plain statements, so block-wrapping is safe.
+pub fn guarded_script(js: &str) -> String {
+    format!("if ({WALLPAPER_ORIGIN_JS}) {{ {js} }}")
+}
+
+static NEXT_READY_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A fresh, unguessable-enough token for one window's page-load handshake (hex only, so it
+/// can be embedded in JS/URL text verbatim).
+fn next_ready_token() -> String {
+    let n = NEXT_READY_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "{:x}{:x}{:x}",
+        std::process::id(),
+        nanos,
+        n.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    )
+}
+
+/// Initialization script (macOS) replacing the stage script's `__truongpaper_signal_ready`
+/// with a token-carrying version of the same double-animation-frame signal. The token itself
+/// is NOT embedded in this script's source: it lives in the closure and is handed over by
+/// the backend (non-enumerable setter) once the page has loaded, so a page reading its own
+/// init scripts learns nothing. A signal fired before the token arrives polls briefly for
+/// it (the video host can signal before the load-finished callback runs). The signal stays
+/// tied to this window's build, so a stale document's leftover signal cannot complete a
+/// later load.
+fn ready_token_script() -> String {
+    "(() => { let scheduled = false, sent = false, token = null, locked = false; \
+     const setToken = (t) => { if (!locked && typeof t === 'string' && t) { token = t; locked = true; } }; \
+     try { Object.defineProperty(window, '__truongpaper_set_ready_token', \
+       { configurable: false, writable: false, enumerable: false, value: setToken }); } \
+     catch { window.__truongpaper_set_ready_token = setToken; } \
+     window.__truongpaper_signal_ready = () => { \
+       if (scheduled) return; scheduled = true; let tries = 0; \
+       const send = () => { \
+         if (sent) return; \
+         if (!token) { if (++tries < 240) setTimeout(send, 50); return; } \
+         sent = true; \
+         window.location.href = 'wpe://localhost/__truongpaper_ready__?t=' + token; \
+       }; \
+       requestAnimationFrame(() => requestAnimationFrame(send)); setTimeout(send, 200); \
+     }; })();"
+        .to_string()
+}
+
+/// Stable per-wallpaper key for webview storage isolation: FNV-1a over the wallpaper id,
+/// expanded by a SplitMix64-style step into 16 bytes. All wallpaper windows share the
+/// `wpe://localhost` / `wpe.localhost` origin, so a single shared data store would let one
+/// wallpaper's persisted permission grants (which bypass the deny handler) apply to every
+/// other wallpaper; keying the store (WebView2 data directory / WKWebView data-store
+/// identifier) by wallpaper keeps grants inside the wallpaper that earned them.
+fn wallpaper_data_key(wallpaper_id: &str) -> [u8; 16] {
+    let mut hash =
+        0xcbf2_9ce4_8422_2325u64 ^ (wallpaper_id.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for byte in wallpaper_id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut out = [0u8; 16];
+    let mut state = hash;
+    for chunk in out.chunks_mut(8) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn wallpaper_data_key_hex(wallpaper_id: &str) -> String {
+    wallpaper_data_key(wallpaper_id)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `true` for the ready-signal path on our origin, with or without a valid token. Such
+/// navigations are always cancelled (they are a handshake, not a page); only
+/// [`is_ready_signal`] additionally completes the handshake.
+fn is_ready_path(url: &tauri::Url) -> bool {
+    url.scheme() == "wpe"
+        && origin_host_allowed(url, "localhost")
+        && url.path() == "/__truongpaper_ready__"
+}
+
+/// `true` when `url` is this build's ready signal: our ready path carrying `token`.
+fn is_ready_signal(url: &tauri::Url, token: &str) -> bool {
+    url.scheme() == "wpe"
+        && origin_host_allowed(url, "localhost")
+        && url.path() == "/__truongpaper_ready__"
+        && url.query_pairs().any(|(k, v)| k == "t" && v == token)
+}
+
+pub fn web_volume_script(volume: f32, muted: bool, token: &str) -> String {
     let level = if muted || !volume.is_finite() {
         0.0
     } else {
         volume.clamp(0.0, 1.0)
     };
-    format!("window.__truongpaper_set_volume?.({level});")
+    format!(
+        "window.__truongpaper_set_volume?.({}, {level});",
+        token_js(token)
+    )
 }
 
 /// Pause state of one webview window as tracked by the bridge.
@@ -115,6 +276,11 @@ pub struct WindowPauseState {
     pub loaded: bool,
     /// Last pause state sent to the page (`None` = never sent since load).
     pub paused_sent: Option<bool>,
+    /// Per-window host token gating the preload's controls (see `web-wallpaper-playback.js`).
+    pub host_token: String,
+    /// Page-load generation the snapshot was taken from (sent-state recording is
+    /// gated on it still being current).
+    pub load_generation: u64,
 }
 
 /// `(label, script, paused)` for every loaded window whose desired pause state differs from the
@@ -128,8 +294,13 @@ pub fn plan_pause_updates(
         .filter(|w| w.loaded)
         .filter_map(|w| {
             let paused = !playing(&w.monitor_id);
-            (w.paused_sent != Some(paused))
-                .then(|| (w.label.clone(), pause_script(w.kind, paused), paused))
+            (w.paused_sent != Some(paused)).then(|| {
+                (
+                    w.label.clone(),
+                    pause_script(w.kind, paused, &w.host_token),
+                    paused,
+                )
+            })
         })
         .collect()
 }
@@ -142,13 +313,19 @@ pub struct WindowAudioState {
     pub kind: WebviewKind,
     pub loaded: bool,
     pub audio_sent: Option<String>,
+    /// Per-window host token gating the preload's controls (see `web-wallpaper-playback.js`).
+    pub host_token: String,
+    /// Page-load generation the snapshot was taken from (see [`WindowPauseState`]).
+    pub load_generation: u64,
 }
 
 /// Script that sets the sound of a webview wallpaper from its effective adjustments (volume
-/// already scaled by the display volume, `muted` set for non-owners).
+/// already scaled by the display volume, `muted` set for non-owners). `token` gates the Web
+/// preload's controls; Video host pages ignore it.
 pub fn audio_script(
     kind: WebviewKind,
     adjustments: &crate::models::UniversalAdjustments,
+    token: &str,
 ) -> String {
     match kind {
         // Volume plus playback speed and picture controls; any change resends the script.
@@ -164,14 +341,15 @@ pub fn audio_script(
                 "hueShift": adjustments.hue_shift,
             });
             format!(
-                "{}window.__truongpaper_apply_web_adjustments?.({picture});",
-                web_volume_script(adjustments.volume, adjustments.muted)
+                "{}window.__truongpaper_apply_web_adjustments?.({}, {picture});",
+                web_volume_script(adjustments.volume, adjustments.muted, token),
+                token_js(token)
             )
         }
         WebviewKind::Video => serde_json::to_string(adjustments)
             .map_err(|e| e.to_string())
             .and_then(|json| truongpaper_renderer::video_adjustments_js(&json))
-            .unwrap_or_else(|_| web_volume_script(0.0, true)),
+            .unwrap_or_else(|_| web_volume_script(0.0, true, token)),
     }
 }
 
@@ -184,7 +362,7 @@ pub fn plan_audio_updates(
         .iter()
         .filter(|w| w.loaded)
         .filter_map(|w| {
-            let script = audio_script(w.kind, adjustments.get(&w.monitor_id)?);
+            let script = audio_script(w.kind, adjustments.get(&w.monitor_id)?, &w.host_token);
             (w.audio_sent.as_deref() != Some(script.as_str())).then(|| (w.label.clone(), script))
         })
         .collect()
@@ -241,10 +419,20 @@ pub type LogicalRect = (f64, f64, f64, f64);
 #[derive(Debug, Clone, PartialEq)]
 pub enum GeometryUpdate {
     /// Its monitor is gone: close the window (restored when the monitor comes back).
-    Close { monitor_id: String },
+    /// Carries the planned incarnation's host token: a replacement window
+    /// inserted under the same monitor id between planning and applying
+    /// must not be closed by a stale plan.
+    Close {
+        monitor_id: String,
+        host_token: String,
+    },
     /// Move / resize it to the monitor's current rect and attach it to the desktop again.
+    /// Carries the planned incarnation's host token like [`Self::Close`]: a
+    /// replacement inserted under the same monitor id between planning and
+    /// applying must not be moved/recorded by a stale plan.
     Place {
         monitor_id: String,
+        host_token: String,
         logical: LogicalRect,
         physical: (i32, i32, u32, u32),
     },
@@ -255,7 +443,7 @@ pub enum GeometryUpdate {
 /// otherwise only windows whose rect changed are placed. An empty `live` list (the monitor
 /// query failed) changes nothing.
 pub fn plan_geometry_updates(
-    windows: &[(String, LogicalRect)],
+    windows: &[(String, LogicalRect, String)],
     live: &[LiveMonitor],
     force: bool,
 ) -> Vec<GeometryUpdate> {
@@ -264,15 +452,17 @@ pub fn plan_geometry_updates(
     }
     windows
         .iter()
-        .filter_map(|(monitor_id, rect)| {
+        .filter_map(|(monitor_id, rect, host_token)| {
             let Some(m) = live.iter().find(|m| &m.id == monitor_id) else {
                 return Some(GeometryUpdate::Close {
                     monitor_id: monitor_id.clone(),
+                    host_token: host_token.clone(),
                 });
             };
             let logical = m.logical_rect();
             (force || logical != *rect).then(|| GeometryUpdate::Place {
                 monitor_id: monitor_id.clone(),
+                host_token: host_token.clone(),
                 logical,
                 physical: (m.x, m.y, m.width, m.height),
             })
@@ -325,9 +515,19 @@ pub fn suspend_gate_open(not_before: Option<Instant>, now: Instant) -> bool {
     not_before.is_none_or(|t| now >= t)
 }
 
+/// Per-window outcome of the last queued suspend/resume closure: the closure runs
+/// later on the main thread, so its result cannot be read synchronously after
+/// dispatch — it records into this atomic and the bridge polls it each pass.
+const SUSPEND_PENDING: u8 = 0;
+const SUSPEND_OK: u8 = 1;
+const SUSPEND_FAILED: u8 = 2;
+
 /// Per window: sequence number of the last suspend / resume request (a late completion of an
-/// older request is ignored) and the earliest time the next suspend may be requested.
-type SuspendGate = (u64, Option<Instant>);
+/// older request is ignored), the earliest time the next suspend may be requested, the
+/// queued closure's outcome atomic, whether that request was a suspend (`true`) or a
+/// resume (`false`), and the earliest time the next resume may be requested (the
+/// failed-resume backoff: a failed resume used to retry on every bridge pass).
+type SuspendGate = (u64, Option<Instant>, Arc<AtomicU8>, bool, Option<Instant>);
 static SUSPEND_GATE: LazyLock<Mutex<HashMap<String, SuspendGate>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -337,15 +537,116 @@ fn suspend_allowed(label: &str) -> bool {
     suspend_gate_open(gate.get(label).and_then(|g| g.1), Instant::now())
 }
 
-/// Registers a new request for `label` and returns its sequence number. A suspend closes the gate
-/// until its completion (or [`SUSPEND_RETRY`]); a resume opens it.
+/// Whether a resume request for `label` may go out now (its failed-resume
+/// backoff has elapsed).
+fn resume_allowed(label: &str) -> bool {
+    let gate = SUSPEND_GATE.lock();
+    suspend_gate_open(gate.get(label).and_then(|g| g.4), Instant::now())
+}
+
+/// Resets the suspend gate for `label` at a fresh page load: clears both
+/// backoffs (unconfirmed-suspend retry and failed-resume backoff) *and*
+/// invalidates every pre-reload request — the sequence advances (so a late
+/// `TrySuspend` completion for the old page fails `is_latest_suspend` and
+/// cannot flip the new page's `os_suspended`) and the outcome atomic is
+/// replaced with a fresh pending one (so a pre-reload failed-resume outcome
+/// cannot be consumed by `sync_suspend_outcomes` and re-arm its backoff
+/// against the fresh page, delaying its first resume).
+fn clear_suspend_backoff(label: &str) {
+    if let Some(entry) = SUSPEND_GATE.lock().get_mut(label) {
+        entry.0 = entry.0.wrapping_add(1);
+        entry.1 = None;
+        entry.2 = Arc::new(AtomicU8::new(SUSPEND_PENDING));
+        entry.3 = false;
+        entry.4 = None;
+    }
+}
+
+/// Registers a new request for `label` and returns its sequence number and outcome
+/// atomic. A suspend closes the gate until its completion (or [`SUSPEND_RETRY`]); a
+/// resume opens it.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn next_suspend_seq(label: &str, suspend: bool) -> u64 {
+fn next_suspend_request(label: &str, suspend: bool) -> (u64, Arc<AtomicU8>) {
     let mut gate = SUSPEND_GATE.lock();
-    let entry = gate.entry(label.to_string()).or_insert((0, None));
+    let outcome = Arc::new(AtomicU8::new(SUSPEND_PENDING));
+    let entry = gate.entry(label.to_string()).or_insert_with(|| {
+        (
+            0,
+            None,
+            Arc::new(AtomicU8::new(SUSPEND_PENDING)),
+            false,
+            None,
+        )
+    });
     entry.0 += 1;
     entry.1 = suspend.then(|| Instant::now() + SUSPEND_RETRY);
-    entry.0
+    entry.2 = Arc::clone(&outcome);
+    entry.3 = suspend;
+    (entry.0, outcome)
+}
+
+/// Polls every window's queued suspend/resume outcome and applies confirmed
+/// resumes to the recorded state (`os_suspended = false`): a resume closure only
+/// *records* its result into the outcome atomic, and this sync is what turns it
+/// into bridge state, one pass after the closure ran. A recorded failure leaves
+/// the state untouched and reports `true` ("dirty") so the next pass replans the
+/// retry (the gate still paces suspends). A started suspend (`OK` for a suspend
+/// request) is not applied here — its `TrySuspend` completion callback confirms
+/// the suspended state as before.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn sync_suspend_outcomes() -> bool {
+    let snapshot: Vec<(String, Arc<AtomicU8>, bool, u64)> = SUSPEND_GATE
+        .lock()
+        .iter()
+        .map(|(label, (seq, _, outcome, suspend, _))| {
+            (label.clone(), Arc::clone(outcome), *suspend, *seq)
+        })
+        .collect();
+    let mut dirty = false;
+    for (label, outcome, suspend, seq) in snapshot {
+        let result = outcome.load(Ordering::Acquire);
+        // Same currency check as the consume branch below: this snapshot may
+        // predate a load-finish reset (or a newer request) that advanced the
+        // sequence and replaced the outcome atomic. Applying its OK by label
+        // alone would clear `os_suspended` on the fresh page after a newer
+        // suspend already confirmed, delaying the re-suspend to the reassert
+        // interval.
+        let current = SUSPEND_GATE
+            .lock()
+            .get(&label)
+            .is_some_and(|entry| entry.0 == seq && Arc::ptr_eq(&entry.2, &outcome));
+        match result {
+            SUSPEND_OK if !suspend && current => {
+                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+                    w.os_suspended = false;
+                }
+            }
+            SUSPEND_FAILED => dirty = true,
+            _ => {}
+        }
+        // Clear every consumed outcome: a FAILED (or OK) left in the gate
+        // re-dirtied every subsequent pass forever, and re-applied a stale
+        // resume. A failed *resume* also arms its backoff timestamp, so the
+        // retry is rate-limited instead of firing on every pass. Only the
+        // still-latest request generation may do any of this: a load-finish
+        // reset (or a newer request) advancing the sequence makes this
+        // snapshot's outcome stale, and consuming it would re-arm the
+        // failed-resume backoff against the fresh page.
+        if result != SUSPEND_PENDING {
+            let mut gate = SUSPEND_GATE.lock();
+            if let Some(entry) = gate.get_mut(&label) {
+                if entry.0 == seq && Arc::ptr_eq(&entry.2, &outcome) {
+                    entry.2.store(SUSPEND_PENDING, Ordering::Release);
+                    if result == SUSPEND_FAILED && !suspend {
+                        entry.4 = Some(Instant::now() + SUSPEND_RETRY);
+                    } else if result == SUSPEND_OK && !suspend {
+                        entry.4 = None;
+                    }
+                }
+            }
+        }
+    }
+    dirty
 }
 
 /// Whether `seq` is still the newest request for `label`.
@@ -365,19 +666,49 @@ fn set_os_suspended(app: &AppHandle, label: &str, suspend: bool) {
     use webview2_com::TrySuspendCompletedHandler;
     use windows::core::Interface;
 
+    // `with_webview` queues the closure on the main thread: its outcome cannot be
+    // read back synchronously (the old `started_ok` read a flag the queued closure
+    // had not set yet, so every call reported failure). The closure records its
+    // result into the gate's outcome atomic instead, wakes the bridge, and the
+    // bridge's per-pass sync (`sync_suspend_outcomes`) derives the recorded state
+    // from it; this function therefore returns nothing.
     let Some(window) = app.get_webview_window(label) else {
         return;
     };
-    let seq = next_suspend_seq(label, suspend);
+    let (seq, gate_outcome) = next_suspend_request(label, suspend);
+    let outcome_flag = Arc::clone(&gate_outcome);
     let name = label.to_string();
     let result = window.with_webview(move |webview| unsafe {
+        // Currency recheck at execution time, before touching the
+        // controller: this closure sat in the main-thread queue while a
+        // load-finish `clear_suspend_backoff` (or a newer request)
+        // superseded its sequence. Executing anyway would hide/suspend
+        // (or resume/show) the *fresh* page while the stale completion
+        // checks below refuse to record it — `os_suspended` stays false
+        // for a page that is actually suspended until the reassert
+        // safety net replans it. A superseded request does nothing.
+        if !is_latest_suspend(&name, seq) {
+            return;
+        }
+        let record = |ok: bool| {
+            if is_latest_suspend(&name, seq) {
+                gate_outcome.store(
+                    if ok { SUSPEND_OK } else { SUSPEND_FAILED },
+                    Ordering::Release,
+                );
+            }
+        };
         let controller = webview.controller();
         let Ok(core) = controller.CoreWebView2() else {
             tracing::debug!("webview {name}: CoreWebView2 unavailable (suspend={suspend})");
+            record(false);
+            wake_bridge();
             return;
         };
         let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
             tracing::debug!("webview {name}: ICoreWebView2_3 unavailable (suspend={suspend})");
+            record(false);
+            wake_bridge();
             return;
         };
         if suspend {
@@ -392,6 +723,12 @@ fn set_os_suspended(app: &AppHandle, label: &str, suspend: bool) {
                     if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == done_name) {
                         w.os_suspended = ok;
                     }
+                    if !ok {
+                        // Wake the bridge so the failed suspend is re-planned (and the
+                        // reassert safety net runs) instead of waiting for an unrelated
+                        // host change; the gate still paces the actual retry.
+                        wake_bridge();
+                    }
                 }
                 Ok(())
             }));
@@ -399,14 +736,32 @@ fn set_os_suspended(app: &AppHandle, label: &str, suspend: bool) {
             tracing::debug!(
                 "webview {name}: SetIsVisible(false)={hidden:?} TrySuspend={started:?}"
             );
+            record(started.is_ok());
+            if started.is_err() {
+                wake_bridge();
+            }
         } else {
             let resumed = core3.Resume();
             let shown = controller.SetIsVisible(true);
             tracing::debug!("webview {name}: Resume={resumed:?} SetIsVisible(true)={shown:?}");
+            let ok = resumed.is_ok() && shown.is_ok();
+            record(ok);
+            // Wake either way: success must reach the bridge's outcome sync (it
+            // clears the recorded suspended state), failure must replan the retry.
+            wake_bridge();
         }
     });
     if let Err(err) = result {
         tracing::debug!("webview suspend on {label} failed: {err}");
+        // Same currency rule as the closure: never record a failure for a
+        // request a load-finish reset or a newer request superseded (the
+        // outcome atomic may still be the gate's current one when only the
+        // sequence moved is impossible — both move together — but the
+        // stale store must not arm a retry against the fresh page).
+        if is_latest_suspend(label, seq) {
+            outcome_flag.store(SUSPEND_FAILED, Ordering::Release);
+        }
+        wake_bridge();
     }
 }
 
@@ -424,8 +779,45 @@ struct WebWindow {
     wallpaper_id: String,
     audio_reactive: bool,
     loaded: bool,
+    /// macOS stage cover already removed for the current page load. Reset on
+    /// every fresh load; set when a reveal dispatch succeeds, so recovery
+    /// and reuse paths know whether another removable cover is up.
+    revealed: bool,
+    /// A navigation home is owed for this window (its load-handler
+    /// navigation home exhausted retries, or a reuse-failure reload was
+    /// queued): the bridge navigates home for it (it stays `!loaded`
+    /// meanwhile). Cleared only when a load finishes successfully (the load
+    /// handler), never when a navigation is merely queued — a queued
+    /// navigation can still fail to load.
+    awaiting_home: bool,
+    /// The load generation for which a home navigation is already in
+    /// flight (queued by the bridge, a load-handler failure branch, or a
+    /// reuse-failure reload): the bridge must not restart that in-flight
+    /// load. A load finishing bumps `load_generation`, which stale-matches
+    /// this marker and re-arms the bridge retry if the load failed.
+    home_queued_generation: Option<u64>,
+    /// When the queued home navigation for `home_queued_generation` was
+    /// dispatched: a load that hangs or fails without a finish past the
+    /// grace period is re-navigated by the bridge instead of trusting the
+    /// in-flight marker forever.
+    home_queued_at: Option<Instant>,
+    /// Consecutive Finished-failure home navigations (off-origin / token /
+    /// scripts) inside the current grace window, and when the last one
+    /// navigated: caps the load-handler's immediate re-navigation loop
+    /// (see `home_after_finished_failure`) so repeated finished failures
+    /// are paced by the bridge grace instead of spinning load-to-load.
+    finished_home_failures: u32,
+    finished_home_at: Option<Instant>,
+    /// Load scripts of the *latest* spec applied to this window (updated on
+    /// every reuse): a recovery reload's load handler delivers these, not
+    /// the scripts captured when the window was built.
+    on_load_scripts: Vec<String>,
     preview_ready_at: Instant,
     paused_sent: Option<bool>,
+    /// Bumped on every page-load state reset (off-origin, token failure, fresh
+    /// load): bridge sent-state recorded against an older generation must not
+    /// land on the new page (the reset wins).
+    load_generation: u64,
     /// The OS webview is suspended (covered / hidden only, see [`os_suspend_wanted`]).
     os_suspended: bool,
     /// Last volume / mute script sent to the page (`None` = never sent since load).
@@ -435,6 +827,38 @@ struct WebWindow {
     /// CSS pixel size of the page (logical monitor size) for cursor coordinates.
     css_size: (f64, f64),
     last_cursor: Option<CursorSample>,
+    /// Per-window token gating the preload's host controls (set after each page load).
+    host_token: String,
+}
+
+/// Finished-failure home-navigation pacing streaks, keyed by window label
+/// *outside* `WINDOWS`: a failure can land while the window has no entry
+/// yet (pre-insert first load) or after its entry was removed, and a
+/// streak tied to the entry reset with it — the pacing then never engaged
+/// and the load-to-load re-navigation spun unpaced. Entries are dropped
+/// on `destroy` (and on a successful load-finish).
+static HOME_FAILURE_STREAK: LazyLock<Mutex<HashMap<String, (u32, Option<Instant>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Forwarded scripts whose live eval failed, retried on the bridge's next
+/// pass: recording them pre-eval (for recovery replay) must not also mean
+/// "delivered" — a failed eval otherwise strands the live page without
+/// the update until some later reload. `(label, host token, js)`; the
+/// token recheck at retry keeps a replacement window from receiving a
+/// stale incarnation's script.
+static EVAL_RETRIES: LazyLock<Mutex<Vec<(String, String, String)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn queue_eval_retry(label: &str, token: &str, js: &str) {
+    let mut retries = EVAL_RETRIES.lock();
+    let entry = (label.to_string(), token.to_string(), js.to_string());
+    if retries.contains(&entry) {
+        return;
+    }
+    if retries.len() >= 128 {
+        retries.remove(0);
+    }
+    retries.push(entry);
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -462,20 +886,253 @@ pub fn bridge_wait(live_pages: bool, has_windows: bool) -> Duration {
 static WINDOWS: LazyLock<Mutex<HashMap<String, WebWindow>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn eval(app: &AppHandle, label: &str, js: &str) {
-    if let Some(window) = app.get_webview_window(label) {
-        if let Err(err) = window.eval(js) {
-            tracing::debug!("eval on {label} failed: {err}");
+/// Runs `js` in `window` only when the window is on a wallpaper origin: the Rust-side
+/// check drops the common stale-page case outright (and a failed `url()` lookup outright
+/// too — the origin is then unverifiable), and [`guarded_script`] re-checks at the page
+/// itself (covering the race between the check and execution).
+/// Returns whether the script was actually dispatched, so callers that record "sent" state
+/// (bridge pause/audio) only record success: a swallowed failure used to leave the bridge
+/// believing the page had the state while it kept the previous one forever.
+fn eval_window(window: &tauri::WebviewWindow, js: &str) -> bool {
+    // The origin gate is checked synchronously here: when the URL lookup fails the origin
+    // cannot be verified, so report failure (callers that record "sent" state retry next
+    // pass) instead of claiming a merely *queued* script was dispatched. Residual: a
+    // token the page rejects in-page is unobservable from here — the token is handed over
+    // on load-finish before the bridge wakes, and the in-page guard drops foreign pages.
+    match window.url() {
+        Ok(url) => {
+            if !wallpaper_origin_allowed(&url) {
+                tracing::debug!(
+                    "not evaluating on {}: not a wallpaper origin ({url})",
+                    window.label()
+                );
+                return false;
+            }
+        }
+        Err(err) => {
+            tracing::debug!(
+                "url lookup on {} failed ({err}); not evaluating",
+                window.label()
+            );
+            return false;
+        }
+    }
+    match window.eval(guarded_script(js)) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::debug!("eval on {} failed: {err}", window.label());
+            false
         }
     }
 }
 
+fn eval(app: &AppHandle, label: &str, js: &str) -> bool {
+    app.get_webview_window(label)
+        .is_some_and(|window| eval_window(&window, js))
+}
+
+/// Load-time eval with one immediate retry: at page-load finish the origin check can
+/// still lose a transient URL-lookup race, and the token/load scripts have no later
+/// retry point — a swallowed failure there strands the page tokenless forever.
+fn eval_with_retry(window: &tauri::WebviewWindow, js: &str) -> bool {
+    eval_window(window, js) || eval_window(window, js)
+}
+
+/// Removes the macOS stage cover (`wallpaper-stage.js` conceals the root
+/// until reveal) for a loaded page, checking the dispatch result with one
+/// retry (like [`eval_with_retry`]): an unchecked failure left the desktop
+/// permanently concealed because no later path dispatched reveal again.
+/// Returns whether the reveal was dispatched.
+#[cfg(target_os = "macos")]
+fn reveal_window(window: &tauri::WebviewWindow) -> bool {
+    let delivered = eval_with_retry(window, "window.__truongpaper_reveal?.();");
+    if !delivered {
+        tracing::warn!(
+            "reveal eval on {} failed repeatedly; the page may stay concealed until it reloads",
+            window.label()
+        );
+    }
+    delivered
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_label(app: &AppHandle, label: &str) -> bool {
+    app.get_webview_window(label)
+        .is_some_and(|window| reveal_window(&window))
+}
+
+/// Marks the registered window `label` not loaded (fresh-page sent-state
+/// reset) and wakes the bridge so the next pass replans against it.
+fn mark_not_loaded(label: &str) {
+    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+        w.loaded = false;
+        w.paused_sent = None;
+        w.audio_sent = None;
+        w.os_suspended = false;
+        w.last_cursor = None;
+        w.load_generation = w.load_generation.wrapping_add(1);
+        // The load handler's navigation home exhausted its retries (this is
+        // its only caller): flag the window so the bridge pass re-navigates
+        // home for it instead of stranding it logged-only.
+        w.awaiting_home = true;
+        w.home_queued_generation = None;
+        w.home_queued_at = None;
+    }
+    wake_bridge();
+}
+
+/// Records that a home navigation for `label`'s current load generation is
+/// in flight (queued): the bridge must not restart that load, and
+/// `awaiting_home` stays set until a load actually finishes (see the field).
+fn mark_home_queued(label: &str) {
+    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+        // A queued home navigation is owed until a load finishes
+        // successfully (the load handler clears this there) or the recovery
+        // lands on a terminal failed state (`mark_not_loaded`, which sets
+        // it again for the bridge retry). Without this the bridge's 1b
+        // filter (which keys on `awaiting_home`) skipped handler-queued
+        // recoveries whose load then hung/failed without Finished.
+        w.awaiting_home = true;
+        w.home_queued_generation = Some(w.load_generation);
+        w.home_queued_at = Some(Instant::now());
+    }
+}
+
+/// Navigates a window back to its wallpaper page, retrying a transient
+/// navigation failure a few times (the load handler runs outside any
+/// supervisor that would notice a silently stranded foreign/tokenless page).
+fn navigate_home(window: &tauri::WebviewWindow, home_url: &tauri::Url) -> bool {
+    for attempt in 0..3 {
+        match window.navigate(home_url.clone()) {
+            Ok(()) => return true,
+            Err(err) => {
+                tracing::warn!(
+                    "returning {} to its wallpaper page (attempt {}): {err}",
+                    window.label(),
+                    attempt + 1
+                );
+            }
+        }
+    }
+    false
+}
+
+/// Home navigation after a *Finished* load failed (off-origin, token or
+/// load scripts undeliverable), with backoff/cap pacing: the first
+/// failures in a grace window navigate home immediately (the fresh load
+/// re-runs the token/scripts), but a load that finishes-fails on every
+/// attempt must not spin load-to-load re-navigating instantly — after
+/// [`MAX_FINISHED_HOME_FAILURES`] such navigations inside
+/// [`HOME_LOAD_GRACE`], further failures arm the bridge's grace-paced
+/// retry instead (`awaiting_home` with the in-flight marker timestamped
+/// at the last actual navigation, so the bridge re-navigates only once
+/// the grace since that navigation has elapsed). A successful load
+/// resets the streak (Finished handler).
+fn home_after_finished_failure(window: &tauri::WebviewWindow, home_url: &tauri::Url) {
+    let label = window.label();
+    // Currency snapshot for the recheck after the navigation below: a load
+    // starting/finishing (or a replacement) during it bumps the generation
+    // (or changes the token), making this failure's streak writes stale.
+    let currency_before = WINDOWS
+        .lock()
+        .values()
+        .find(|w| w.label == label)
+        .map(|w| (w.host_token.clone(), w.load_generation));
+    // The streak lives outside `WINDOWS` (see `HOME_FAILURE_STREAK`): this
+    // handler can run before the first-load entry is inserted or after it
+    // was removed, and the pacing must survive both.
+    let (streak, last_at) = HOME_FAILURE_STREAK
+        .lock()
+        .get(label)
+        .copied()
+        .unwrap_or_default();
+    let within_grace = last_at.is_some_and(|at| at.elapsed() < HOME_LOAD_GRACE);
+    if within_grace && streak >= MAX_FINISHED_HOME_FAILURES {
+        // Paced out: stay not-loaded and home-awaiting, but keep the
+        // grace anchor at the last real navigation — `mark_not_loaded`
+        // would clear the marker and let the bridge restart the load on
+        // its very next pass, bypassing the pacing entirely.
+        if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+            w.awaiting_home = true;
+            w.home_queued_generation = Some(w.load_generation);
+            w.home_queued_at = last_at;
+        }
+        wake_bridge();
+        return;
+    }
+    let navigated = navigate_home(window, home_url);
+    let currency_now = WINDOWS
+        .lock()
+        .values()
+        .find(|w| w.label == label)
+        .map(|w| (w.host_token.clone(), w.load_generation));
+    if currency_before.is_some() && currency_now != currency_before {
+        // The window's currency changed while navigating (a new load
+        // started/finished, or a replacement took the label): inserting the
+        // streak computed from the pre-navigation snapshot (or marking the
+        // new page not-loaded) would corrupt the new page's state. The new
+        // load's own handlers own its streak/state from here.
+        return;
+    }
+    // Recompute from the streak entry as it stands now (another failure may
+    // have updated it during the navigation), rather than inserting counts
+    // derived from the stale snapshot read at entry.
+    let at = Instant::now();
+    let failures = {
+        let mut streaks = HOME_FAILURE_STREAK.lock();
+        let (current_streak, current_last) = streaks.get(label).copied().unwrap_or_default();
+        let failures = if current_last.is_some_and(|last| last.elapsed() < HOME_LOAD_GRACE) {
+            current_streak + 1
+        } else {
+            1
+        };
+        streaks.insert(label.to_string(), (failures, Some(at)));
+        failures
+    };
+    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+        w.finished_home_failures = failures;
+        w.finished_home_at = Some(at);
+    }
+    if navigated {
+        mark_home_queued(label);
+    } else {
+        // Stay not loaded and dirty: the bridge replans this registered
+        // window instead of stranding it logged-only.
+        mark_not_loaded(label);
+    }
+}
+
+/// Consecutive finished-failure home navigations allowed inside one
+/// [`HOME_LOAD_GRACE`] window before the bridge grace pacing takes over
+/// (matches `navigate_home`'s immediate retry count).
+const MAX_FINISHED_HOME_FAILURES: u32 = 3;
+
 fn destroy(app: &AppHandle, label: &str) {
+    // Labels are unique per build, so a destroyed window's suspend gate would
+    // otherwise accumulate in `SUSPEND_GATE` forever.
+    SUSPEND_GATE.lock().remove(label);
+    HOME_FAILURE_STREAK.lock().remove(label);
     if let Some(window) = app.get_webview_window(label) {
         if let Err(err) = window.destroy() {
             tracing::warn!("closing wallpaper window {label}: {err}");
         }
     }
+}
+
+/// Destroys `label` only when no *different* window now owns it: a captured stale entry
+/// (identified by its per-build `host_token`) must not destroy a replacement `show()`
+/// inserted under the same label while the stale cleanup was in flight. An absent entry
+/// (or the captured one) means the old window is still the current one to close.
+fn destroy_if_still_current(app: &AppHandle, label: &str, captured_token: &str) {
+    let replaced = WINDOWS
+        .lock()
+        .values()
+        .any(|w| w.label == label && w.host_token != captured_token);
+    if replaced {
+        tracing::debug!("not destroying {label}: a replacement window owns the label now");
+        return;
+    }
+    destroy(app, label);
 }
 
 /// What [`show`] creates for one monitor.
@@ -489,6 +1146,37 @@ pub struct WebviewSpec {
     pub audio_reactive: bool,
     /// Sent after every page load: full property set (Web) / adjustments (Video).
     pub on_load_scripts: Vec<String>,
+}
+
+/// A consistent `(started, finished, loaded)` snapshot of one window-build's
+/// load atomics, read sequence-lock style: the counters only ever increase
+/// and `loaded` flips around their bumps, so two identical triple reads
+/// cannot straddle a Started/Finished landing. A single non-atomic triple
+/// read could bake in a Started/Finished pair that landed between the
+/// reads (e.g. `loaded=false` recorded before a finish that the started/
+/// finished reads then observe), stranding the window `loaded=false` with
+/// no home retry owed — the bridge neither dispatches nor reloads it.
+fn stable_load_snapshot(
+    started: &std::sync::atomic::AtomicU64,
+    finished: &std::sync::atomic::AtomicU64,
+    loaded: &std::sync::atomic::AtomicBool,
+) -> (u64, u64, bool) {
+    use std::sync::atomic::Ordering;
+    loop {
+        let first = (
+            started.load(Ordering::Acquire),
+            finished.load(Ordering::Acquire),
+            loaded.load(Ordering::Acquire),
+        );
+        let second = (
+            started.load(Ordering::Acquire),
+            finished.load(Ordering::Acquire),
+            loaded.load(Ordering::Acquire),
+        );
+        if first == second {
+            return second;
+        }
+    }
 }
 
 /// Creates (or reuses) the desktop webview window of `spec.monitor_id`. Fails when the monitor is
@@ -510,49 +1198,229 @@ pub async fn show(
         .ok_or_else(|| format!("Monitor '{}' is not connected", spec.monitor_id))?;
 
     // Same wallpaper already open: just resend the scripts.
+    // Capture the load generation (and reveal state) with the label: a reload
+    // or replacement landing between this snapshot and the script evals /
+    // `emit_loaded` below must not be treated as the snapshot page (the same
+    // snapshot-token discipline the bridge uses for sent-state recording).
     let reuse = WINDOWS
         .lock()
         .get(&spec.monitor_id)
         .filter(|w| w.kind == spec.kind && w.wallpaper_id == spec.wallpaper_id && w.url == spec.url)
-        .map(|w| w.label.clone())
-        .filter(|label| app.get_webview_window(label).is_some());
-    if let Some(label) = reuse {
+        .map(|w| (w.label.clone(), w.load_generation, w.revealed))
+        .filter(|(label, _, _)| app.get_webview_window(label).is_some());
+    if let Some((label, mut reuse_generation, reuse_revealed)) = reuse {
         host.set_webview_vfs(&label, &spec.wallpaper_id, vfs);
         activate(label.clone())?;
         if let Some(w) = WINDOWS.lock().get_mut(&spec.monitor_id) {
-            // The page keeps its volume, but re-sent scripts may reset it: resend ours.
-            w.audio_sent = None;
+            // Only the snapshot instance: a replacement under the same
+            // monitor id (different label) is not ours to reset. The load
+            // *generation* must not gate this: `activate` above may have
+            // started/bumped a load, and this spec's scripts are exactly
+            // what that in-flight load's handler must deliver on finish —
+            // skipping the update on a generation bump left the reload
+            // running the previous spec's scripts.
+            if w.label == label {
+                // The page keeps its volume, but re-sent scripts may reset it: resend ours.
+                w.audio_sent = None;
+                // The reused window must follow the new spec's audio-reactivity
+                // (the previous value was recorded for the earlier application).
+                w.audio_reactive = spec.audio_reactive;
+                // A reload triggered below (or by the bridge) must deliver
+                // *this* spec's scripts, not the build-captured ones.
+                w.on_load_scripts = spec.on_load_scripts.clone();
+            }
         }
-        for js in &spec.on_load_scripts {
-            eval(app, &label, js);
+        // The store above already covers an *in-flight* reload: its load
+        // handler reads the stored scripts at finish. But a reload that
+        // *finished* (new generation, loaded) between the capture and the
+        // store delivered the previous spec's scripts on its fresh page —
+        // adopt its generation so the eval below re-delivers this spec's
+        // scripts to that page instead of treating the reuse as a
+        // generation mismatch and silently returning with the stale
+        // scripts running.
+        if let Some(w) = WINDOWS.lock().values().find(|w| w.label == label) {
+            if w.loaded && w.load_generation != reuse_generation {
+                reuse_generation = w.load_generation;
+            }
         }
-        emit_loaded(app, &spec.monitor_id, Some(spec.wallpaper_id.clone()));
-        wake_bridge();
+        // Same retry discipline as the load handler: a script that fails both
+        // attempts marks the window not loaded and reloads home (the load
+        // handler re-runs the scripts on the fresh page).
+        // Re-check the snapshot before evaling: scripts sent into a page that
+        // reloaded/replaced since the capture would be lost while
+        // `scripts_delivered` claimed success (and `emit_loaded` below would
+        // announce a page that never got them).
+        let reuse_still_current = WINDOWS
+            .lock()
+            .values()
+            .find(|w| w.label == label)
+            .is_some_and(|w| w.load_generation == reuse_generation && w.loaded);
+        let mut scripts_delivered = reuse_still_current;
+        match app.get_webview_window(&label) {
+            Some(window) if reuse_still_current => {
+                for js in &spec.on_load_scripts {
+                    scripts_delivered &= eval_with_retry(&window, js);
+                }
+            }
+            Some(_) => {}
+            None => scripts_delivered = false,
+        }
+        // And again after the evals, before success is claimed below: a load
+        // completing during dispatch bumps the generation, and the load
+        // handler re-delivers token + its own load scripts onto the fresh
+        // page (the reload-home branch below re-runs this spec's scripts).
+        scripts_delivered &= WINDOWS
+            .lock()
+            .values()
+            .find(|w| w.label == label)
+            .is_some_and(|w| w.load_generation == reuse_generation && w.loaded);
+        if !scripts_delivered {
+            tracing::warn!(
+                "reused wallpaper window {label}: load scripts could not be delivered; \
+                 marking it not loaded and reloading home"
+            );
+            // Recovery already in flight for this generation (a home
+            // navigation queued and not yet finished): do not reset or
+            // restart it. The load handler delivers this spec's scripts
+            // (stored on the entry above) when that load finishes, and
+            // the bridge's grace-period retry re-arms it if it hangs.
+            // In flight only while still owed (`awaiting_home`) and within
+            // the grace period: a queued load older than that is stale
+            // (hung/failed without Finished), so fall through and
+            // re-navigate instead of returning Ok into a stranded window.
+            let recovery_in_flight = WINDOWS
+                .lock()
+                .values()
+                .find(|w| w.label == label && w.load_generation == reuse_generation)
+                .is_some_and(|w| {
+                    w.awaiting_home
+                        && w.home_queued_generation == Some(reuse_generation)
+                        && w.home_queued_at
+                            .is_some_and(|at| at.elapsed() < HOME_LOAD_GRACE)
+                });
+            if recovery_in_flight {
+                return Ok(());
+            }
+            // Generation-gated reset: a fresh load completing during the
+            // evals above bumped the generation and is already being handled
+            // by the load handler (which delivers this spec's scripts from
+            // the entry updated above) — resetting/navigating here would
+            // clobber that fresh page. Only the still-current generation is
+            // ours to reset and reload.
+            let queued_generation = if let Some(w) = WINDOWS
+                .lock()
+                .values_mut()
+                .find(|w| w.label == label && w.load_generation == reuse_generation)
+            {
+                w.loaded = false;
+                w.paused_sent = None;
+                w.audio_sent = None;
+                w.os_suspended = false;
+                w.last_cursor = None;
+                w.load_generation = w.load_generation.wrapping_add(1);
+                // The reload queued below owes the bridge a home load: flag
+                // it (cleared by the load handler on load-finish) so a failed
+                // recovery load is retried home instead of stranded. The
+                // in-flight marker is recorded only after the navigation
+                // below actually succeeds — setting it here stranded the
+                // window when the navigate failed (bridge retry skipped
+                // the marked generation forever).
+                w.awaiting_home = true;
+                w.home_queued_generation = None;
+                w.home_queued_at = None;
+                Some(w.load_generation)
+            } else {
+                None
+            };
+            let Some(queued_generation) = queued_generation else {
+                // Distinguish why the snapshot generation is gone: the
+                // entry still present means a fresh load bumped the
+                // generation and its handler is delivering these scripts
+                // (retry/Ok) — but a *removed* entry means the reused
+                // window is gone, and reporting Ok would strand the
+                // monitor not-loaded with no rebuild queued.
+                if WINDOWS.lock().values().any(|w| w.label == label) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "wallpaper window {label} is no longer available (not loaded)"
+                ));
+            };
+            wake_bridge();
+            match app.get_webview_window(&label) {
+                Some(window) => {
+                    if let Err(err) = window.navigate(url.clone()) {
+                        // No reload is coming to recover this window: leave
+                        // the in-flight marker clear so the bridge retries
+                        // home, and surface the failure to the caller (the
+                        // window stays visibly not-loaded above) instead of
+                        // reporting a successful show.
+                        tracing::warn!("returning {label} to its wallpaper page: {err}");
+                        return Err(format!("could not reload wallpaper window {label}: {err}"));
+                    }
+                }
+                // The reused window vanished between the reuse check and the
+                // reload: reporting Ok would strand the monitor not-loaded
+                // with no rebuild queued — surface it so the caller rebuilds.
+                None => {
+                    return Err(format!(
+                        "wallpaper window {label} is no longer available (not loaded)"
+                    ));
+                }
+            }
+            // Navigation queued: only now record the in-flight generation
+            // (still current — a load starting meanwhile bumps it).
+            if let Some(w) = WINDOWS
+                .lock()
+                .values_mut()
+                .find(|w| w.label == label && w.load_generation == queued_generation)
+            {
+                w.home_queued_generation = Some(queued_generation);
+                w.home_queued_at = Some(Instant::now());
+            }
+            return Ok(());
+        }
+        // Reveal covers reuse too, not only new builds: a recovered (or
+        // never-revealed) page is still concealed when this path is reached.
+        #[cfg(target_os = "macos")]
+        if !reuse_revealed && reveal_label(app, &label) {
+            if let Some(w) = WINDOWS
+                .lock()
+                .values_mut()
+                .find(|w| w.label == label && w.load_generation == reuse_generation)
+            {
+                w.revealed = true;
+            }
+        }
+        // Recheck after the reveal eval above: a reload completing during
+        // it bumps the generation, and announcing loaded for the snapshot
+        // page would credit a page that is no longer showing. The new
+        // load's handler performs its own reveal + emit on finish.
+        let still_current = WINDOWS
+            .lock()
+            .values()
+            .find(|w| w.label == label && w.load_generation == reuse_generation)
+            .is_some_and(|w| w.loaded);
+        if still_current {
+            emit_loaded(app, &spec.monitor_id, Some(spec.wallpaper_id.clone()));
+            wake_bridge();
+        }
         return Ok(());
     }
 
-    #[cfg(target_os = "macos")]
+    // Every build gets a fresh label and the previous window is only destroyed after the
+    // replacement built and activated successfully (below): a build/activate failure
+    // keeps the old wallpaper on screen instead of leaving the display bare. (Previously
+    // non-macOS destroyed the old window *before* building — it needed the label free —
+    // so any failure after that point lost the old wallpaper too. Labels are stored per
+    // runtime/window entry and never matched against `base_label` elsewhere, so the
+    // unique suffix is safe on every platform.)
     let label = {
         static NEXT_WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         format!(
             "{base_label}-{}",
             NEXT_WINDOW.fetch_add(1, Ordering::Relaxed)
         )
-    };
-    #[cfg(not(target_os = "macos"))]
-    let label = {
-        WINDOWS.lock().remove(&spec.monitor_id);
-        if app.get_webview_window(&base_label).is_some() {
-            destroy(app, &base_label);
-            // Destroy completes on the event loop before this label can be reused.
-            for _ in 0..40 {
-                if app.get_webview_window(&base_label).is_none() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-        base_label
     };
 
     let (lx, ly, lw, lh) = monitor.logical_rect();
@@ -561,11 +1429,39 @@ pub async fn show(
     let load_scripts = spec.on_load_scripts.clone();
     let loaded = Arc::new(AtomicBool::new(false));
     let page_loaded = loaded.clone();
-    #[cfg(target_os = "macos")]
+    // Atomic load-start sequence for the window inserted below: a Started
+    // landing before (or during) the insert (no `WINDOWS` entry yet) must
+    // survive it as `awaiting_home` (see the insert), not be lost with the
+    // lookup. A boolean loses a Started+Finished pair landing during the
+    // insert; the sequence (bumped per Started, with the last Finished
+    // start recorded separately) does not.
+    let load_started = Arc::new(AtomicU64::new(0));
+    let page_started = load_started.clone();
+    let load_finished = Arc::new(AtomicU64::new(0));
+    let page_finished = load_finished.clone();
     let kind = spec.kind;
+    // Per-window token gating the preload's host controls; handed to the page closure after
+    // each load finishes (see the page-load handler) and sent with every bridge script.
+    let host_token = next_ready_token();
+    let load_host_token = host_token.clone();
+    let home_url = url.clone();
+    #[cfg(target_os = "macos")]
+    let ready_token = next_ready_token();
+    #[cfg(target_os = "macos")]
+    let ready_token_signal = ready_token.clone();
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::CustomProtocol(url))
         // Wallpaper pages are untrusted: no popups or extra windows.
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        // Deny every permission prompt (camera/mic/geolocation/notifications/…) instead of
+        // letting the platform ask the user or use a persisted grant silently. Note the
+        // documented limit: a permission already allowed persistently for this wallpaper's
+        // own data store bypasses the handler (the store is per-wallpaper, so grants cannot
+        // leak across wallpapers that share the origin — see `wallpaper_data_key`); the
+        // handler stays the deny path for every new request.
+        .on_permission_request(|_, _| tauri::webview::PermissionResponse::Deny)
+        // No downloads: a wallpaper page must never escape into a download manager or a
+        // file of its choosing on disk (`false` cancels the download on Requested).
+        .on_download(|_, _| false)
         .title("TruongPaper Wallpaper")
         .decorations(false)
         .skip_taskbar(true)
@@ -576,25 +1472,310 @@ pub async fn show(
         .position(lx, ly)
         .inner_size(lw, lh)
         .on_page_load(move |window, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                // Any load start bumps the generation: snapshots recorded
+                // against the dying page must not land on the new one, and
+                // a home navigation queued for the old generation is
+                // superseded by this load actually starting. EVERY started
+                // load (home-awaiting or spontaneous/page-initiated) clears
+                // the stale loaded/sent state — the dying page is gone, so
+                // dispatching token-gated scripts into it (or claiming the
+                // new page loaded) is wrong — and re-arms the watchdog
+                // (`awaiting_home` + in-flight marker with a fresh grace
+                // timestamp): a load that now hangs without Finished
+                // still gets the bridge's timed retry, which keys on
+                // `awaiting_home` and would otherwise miss a spontaneous
+                // reload entirely. A load that finishes clears
+                // `awaiting_home` in the Finished handler below.
+                page_started.fetch_add(1, Ordering::AcqRel);
+                page_loaded.store(false, Ordering::Release);
+                // Invalidate every suspend request queued against the dying
+                // page, exactly like the load-finish reset below: without the
+                // sequence bump a queued suspend closure passes its
+                // execution-time `is_latest_suspend` recheck, hides and
+                // TrySuspends this still-loading page, and the finish then
+                // clears `os_suspended` over a controller that is actually
+                // suspended (black until the reassert safety net replans).
+                clear_suspend_backoff(&load_label);
+                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                    w.load_generation = w.load_generation.wrapping_add(1);
+                    w.loaded = false;
+                    w.paused_sent = None;
+                    w.audio_sent = None;
+                    w.os_suspended = false;
+                    w.last_cursor = None;
+                    w.revealed = false;
+                    w.awaiting_home = true;
+                    w.home_queued_generation = Some(w.load_generation);
+                    w.home_queued_at = Some(Instant::now());
+                }
+                // Wake the bridge so its next pass re-evaluates the
+                // home-queued generation against the bumped load generation
+                // (the timed retry after the grace period keys on this).
+                wake_bridge();
+                return;
+            }
             if payload.event() != tauri::webview::PageLoadEvent::Finished {
                 return;
             }
+            // A finished load on a foreign origin is not our wallpaper page (top-level
+            // navigation away, stale document): it gets no load scripts, no ready signal,
+            // and the bridge never marks the window loaded for it. Whether or not this
+            // window had finished a good load before (WKWebView's navigation callback
+            // cannot tell main frame from subframe, so the macOS gate cannot block
+            // top-level escapes — WebView2's can and does), clear the loaded state so the
+            // bridge stops dispatching to the foreign page, and navigate back home so the
+            // wallpaper recovers instead of leaving a foreign page on the desktop. A
+            // window whose very first load finished off-origin recovers the same way.
+            if !wallpaper_origin_allowed(payload.url()) {
+                tracing::debug!(
+                    "page load on {} finished off-origin ({}); not dispatching",
+                    window.label(),
+                    payload.url()
+                );
+                page_loaded.store(false, Ordering::Release);
+                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                    w.loaded = false;
+                    w.paused_sent = None;
+                    w.audio_sent = None;
+                    w.os_suspended = false;
+                    w.last_cursor = None;
+                    w.load_generation = w.load_generation.wrapping_add(1);
+                }
+                wake_bridge();
+                home_after_finished_failure(&window, &home_url);
+                return;
+            }
+            // Hand the page its host token before anything wakes the bridge: bridge scripts
+            // are token-gated and would be ignored until the token lands. A token eval
+            // that still fails after one retry surfaces as not-loaded (the bridge must
+            // not dispatch token-gated scripts into a page that never got its token,
+            // and the load scripts must not run ahead of it).
+            let mut token_delivered = true;
+            if kind == WebviewKind::Web {
+                token_delivered &= eval_with_retry(
+                    &window,
+                    &format!(
+                        "window.__truongpaper_set_host_token?.({});",
+                        token_js(&load_host_token)
+                    ),
+                );
+            }
+            #[cfg(target_os = "macos")]
+            {
+                token_delivered &= eval_with_retry(
+                    &window,
+                    &format!(
+                        "window.__truongpaper_set_ready_token?.({});",
+                        token_js(&ready_token_signal)
+                    ),
+                );
+            }
+            if !token_delivered {
+                tracing::warn!(
+                    "page load on {} finished but its host token could not be delivered; \
+                     marking it not loaded and reloading home",
+                    window.label()
+                );
+                page_loaded.store(false, Ordering::Release);
+                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                    w.loaded = false;
+                    w.paused_sent = None;
+                    w.audio_sent = None;
+                    w.os_suspended = false;
+                    w.last_cursor = None;
+                    w.load_generation = w.load_generation.wrapping_add(1);
+                }
+                wake_bridge();
+                // Reload home (like the off-origin path above): the token arrives
+                // via the init script, so a fresh load can deliver it — leaving
+                // the tokenless page loaded-but-not-loaded strands it forever.
+                home_after_finished_failure(&window, &home_url);
+                return;
+            }
+            // Load scripts that still fail after the retry are not stranded
+            // loaded-but-unconfigured: mark not loaded and reload home (like
+            // the token path), so a fresh load re-runs them. The loaded flag
+            // and the bridge wake happen only *after* the scripts succeed
+            // (below): setting them here let a bridge pass dispatch pause/
+            // audio state into a page that had not yet received its load
+            // scripts (e.g. the silent on-load adjustments).
+            // Latest spec's scripts for an already-registered window (a reuse
+            // updated them; recovery reloads must not re-run the scripts the
+            // window was originally built with). The first load has no entry
+            // yet and uses the build-captured scripts.
+            let mut handler_scripts = WINDOWS
+                .lock()
+                .values()
+                .find(|w| w.label == load_label)
+                .map(|w| w.on_load_scripts.clone())
+                .unwrap_or_else(|| load_scripts.clone());
+            // A reuse landing *during* the eval loop updates the stored
+            // scripts (adopting the reuse store): recheck after the loop
+            // and redeliver when they changed, or this fresh page runs
+            // the previous spec's scripts while the reuse's own delivery
+            // went to the dying page. Only a fully delivered set loops —
+            // a failed eval takes the reload-home path below instead.
+            let mut scripts_delivered;
+            // Bounded adoption: a reuse landing during every eval round
+            // would otherwise loop forever re-delivering scripts. After
+            // the cap, mark loaded with the latest store in `WINDOWS`
+            // (the reuse's own delivery/replay covers the newest spec);
+            // the delivered set is the last fully evaled round.
+            let mut adoption_rounds = 0u32;
+            loop {
+                adoption_rounds += 1;
+                let mut delivered = true;
+                for js in &handler_scripts {
+                    delivered &= eval_with_retry(&window, js);
+                }
+                scripts_delivered = delivered;
+                if !delivered || adoption_rounds >= 8 {
+                    break;
+                }
+                let current = WINDOWS
+                    .lock()
+                    .values()
+                    .find(|w| w.label == load_label)
+                    .map(|w| w.on_load_scripts.clone());
+                match current {
+                    Some(current) if current != handler_scripts => {
+                        handler_scripts = current;
+                    }
+                    _ => break,
+                }
+            }
+            // Final re-read after the cap: a reuse landing during the last
+            // capped round updated the store after that round's delivery, so
+            // one last bounded round delivers the latest scripts to this
+            // page instead of marking it loaded on the stale set.
+            if scripts_delivered && adoption_rounds >= 8 {
+                let current = WINDOWS
+                    .lock()
+                    .values()
+                    .find(|w| w.label == load_label)
+                    .map(|w| w.on_load_scripts.clone());
+                if let Some(current) = current {
+                    if current != handler_scripts {
+                        handler_scripts = current;
+                        let mut delivered = true;
+                        for js in &handler_scripts {
+                            delivered &= eval_with_retry(&window, js);
+                        }
+                        scripts_delivered = delivered;
+                    }
+                }
+            }
+            if !scripts_delivered {
+                tracing::warn!(
+                    "page load on {} finished but its load scripts could not be delivered; \
+                     marking it not loaded and reloading home",
+                    window.label()
+                );
+                page_loaded.store(false, Ordering::Release);
+                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                    w.loaded = false;
+                    w.paused_sent = None;
+                    w.audio_sent = None;
+                    w.os_suspended = false;
+                    w.last_cursor = None;
+                    w.load_generation = w.load_generation.wrapping_add(1);
+                }
+                wake_bridge();
+                home_after_finished_failure(&window, &home_url);
+                return;
+            }
+            // Ready means token *and* load scripts delivered: only now may the
+            // non-macOS gate in `show` (and anything reading this flag) treat the
+            // page as loaded. Setting it at load-finish, before the token/scripts
+            // below, passed that gate for a page that then failed both.
             page_loaded.store(true, Ordering::Release);
+            page_finished.store(page_started.load(Ordering::Acquire), Ordering::Release);
+            // Any successful finish clears the pacing streak, even a
+            // pre-insert first load whose handler found no `WINDOWS`
+            // entry yet (the streak lives outside it): tying the clear
+            // to the entry block below left pre-insert failures pacing
+            // a page that had since loaded fine.
+            HOME_FAILURE_STREAK.lock().remove(&load_label);
+            clear_suspend_backoff(&load_label);
             if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
                 w.loaded = true;
-                // The bridge re-sends the pause state for the fresh page.
+                // Fresh page: its stage cover is up again (reveal pending) and
+                // no bridge home navigation is owed for it any more. This
+                // load-finish is where `awaiting_home` clears (never at
+                // navigation-queue time).
+                w.revealed = false;
+                w.awaiting_home = false;
+                w.home_queued_generation = None;
+                w.home_queued_at = None;
+                w.finished_home_failures = 0;
+                w.finished_home_at = None;
+                // The bridge re-sends the pause and audio state for the fresh page.
                 w.paused_sent = None;
+                w.audio_sent = None;
                 w.os_suspended = false;
+                // Fresh page: cursor transitions restart from no known position, or
+                // the enter edge is computed against the previous page's cursor.
+                w.last_cursor = None;
+                w.load_generation = w.load_generation.wrapping_add(1);
             }
             wake_bridge();
-            for js in &load_scripts {
-                if let Err(err) = window.eval(js) {
-                    tracing::debug!("initial script on {}: {err}", window.label());
+            // A recovered load of an already-registered window (the reuse and
+            // token/scripts failure paths above navigate home and land here):
+            // announce it, since the `show` that dispatched the recovery returned
+            // without emitting (or is the original build, which emits itself for
+            // a first load — no registry entry exists yet then, so no duplicate).
+            // Extract the entry first and drop the guard before any handler
+            // work: an `if let` scrutinee temporary lives through the whole
+            // consequent on edition 2021, and the macOS reveal below
+            // re-locks the non-reentrant `WINDOWS` — holding the guard
+            // across it self-deadlocks.
+            let recovered_entry = {
+                WINDOWS
+                    .lock()
+                    .iter()
+                    .find(|(_, w)| w.label == load_label)
+                    .map(|(id, w)| (id.clone(), w.wallpaper_id.clone(), w.load_generation))
+            };
+            if let Some((monitor_id, wallpaper_id, generation)) = recovered_entry {
+                emit_loaded(window.app_handle(), &monitor_id, Some(wallpaper_id));
+                // Recovery loads are loaded paths too: the fresh page's stage
+                // cover must come down here as well, not only on the new-build
+                // path in `show` (which never runs for a recovered window).
+                // Generation-tagged like the other reveal recordings: only
+                // mark revealed if this load is still the current one when
+                // the eval completes.
+                #[cfg(target_os = "macos")]
+                if reveal_window(&window) {
+                    if let Some(w) = WINDOWS
+                        .lock()
+                        .values_mut()
+                        .find(|w| w.label == load_label && w.load_generation == generation)
+                    {
+                        w.revealed = true;
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
             if kind == WebviewKind::Web {
-                let _ = window.eval("window.__truongpaper_signal_ready?.()");
+                // The result is not ignored: a failed signal eval is retried
+                // here, and `show`'s ready gate keeps polling/retrying within
+                // its timeout instead of destroying this loaded window on a
+                // single eval failure.
+                let mut signalled = false;
+                for _ in 0..3 {
+                    signalled = eval_with_retry(&window, "window.__truongpaper_signal_ready?.()");
+                    if signalled {
+                        break;
+                    }
+                }
+                if !signalled {
+                    tracing::warn!(
+                        "ready signal eval on {} failed repeatedly; \
+                         the show gate will keep retrying it",
+                        window.label()
+                    );
+                }
             }
         });
     #[cfg(target_os = "macos")]
@@ -602,16 +1783,26 @@ pub async fn show(
     #[cfg(target_os = "macos")]
     {
         let ready_sender = Mutex::new(Some(ready_sender));
+        let nav_token = ready_token.clone();
         builder = builder
             .transparent(true)
-            .initialization_script(STAGE_SCRIPT)
+            // Per-wallpaper WKWebView data store: persisted permission grants are keyed by
+            // origin, and every wallpaper shares `wpe://localhost`, so one shared store
+            // would apply one wallpaper's grants to all others.
+            .data_store_identifier(wallpaper_data_key(&spec.wallpaper_id))
+            // Origin-guarded like the Web preload: on a foreign page these must not install.
+            .initialization_script(guarded_script(STAGE_SCRIPT))
+            // After the stage script: swaps its tokenless ready signal for this build's
+            // token-carrying one (see `ready_token_script`).
+            .initialization_script(guarded_script(&ready_token_script()))
             .on_navigation(move |url| {
-                if url.scheme() == "wpe"
-                    && url.host_str() == Some("localhost")
-                    && url.path() == "/__truongpaper_ready__"
-                {
-                    if let Some(sender) = ready_sender.lock().take() {
-                        let _ = sender.send(());
+                if is_ready_path(url) {
+                    // Always cancel the handshake navigation; only this build's token
+                    // completes it, so a stale page's signal cannot ready a later load.
+                    if is_ready_signal(url, &nav_token) {
+                        if let Some(sender) = ready_sender.lock().take() {
+                            let _ = sender.send(());
+                        }
                     }
                     return false;
                 }
@@ -624,9 +1815,17 @@ pub async fn show(
         builder = builder.on_navigation(|url| wallpaper_navigation_allowed(url, false));
     }
     if spec.kind == WebviewKind::Web {
-        builder = builder
-            .initialization_script(WEB_PLAYBACK_PRELOAD_JS)
-            .initialization_script(truongpaper_platform::WEB_WALLPAPER_PRELOAD_JS);
+        // One combined, origin-guarded initialization script: the preload hooks must never
+        // install on a foreign page the window navigated to (see `guarded_script`). The
+        // per-window host token rides *inside* this init script (runs before any page
+        // script): the preload consumes and deletes it during its own init, locking its
+        // setter to the backend token before page code can call it — closing the
+        // first-set-wins race the load-finish eval delivery had (see the preload).
+        builder = builder.initialization_script(guarded_script(&format!(
+            "window.__truongpaper_injected_host_token = {};\n{WEB_PLAYBACK_PRELOAD_JS}\n{}",
+            token_js(&host_token),
+            truongpaper_platform::WEB_WALLPAPER_PRELOAD_JS
+        )));
     }
     #[cfg(target_os = "windows")]
     {
@@ -635,9 +1834,17 @@ pub async fn show(
             .additional_browser_args(truongpaper_platform::WEBVIEW2_WALLPAPER_BROWSER_ARGS)
             // WebView2 paints white until the page draws; black blends with the wallpaper.
             .background_color(tauri::window::Color(0, 0, 0, 255));
-        // Same folder as the rest of the app data (Local AppData; see `lib.rs::data_dir`).
+        // Per-wallpaper WebView2 profile under the app data folder (Local AppData; see
+        // `lib.rs::data_dir`): persisted permission grants are per-origin and every
+        // wallpaper shares `wpe.localhost`, so a shared profile would let one wallpaper's
+        // grants apply to all others (see `wallpaper_data_key`).
         if let Some(state) = app.try_state::<crate::state::AppState>() {
-            builder = builder.data_directory(state.app_data_dir.join("wallpaper-webview"));
+            builder = builder.data_directory(
+                state
+                    .app_data_dir
+                    .join("wallpaper-webview")
+                    .join(wallpaper_data_key_hex(&spec.wallpaper_id)),
+            );
         }
     }
     host.set_webview_vfs(&label, &spec.wallpaper_id, vfs);
@@ -653,10 +1860,55 @@ pub async fn show(
     #[cfg(target_os = "macos")]
     {
         attach_to_desktop(app, window.clone(), physical);
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(12), ready).await,
-            Ok(Ok(()))
-        ) {
+        // Poll the ready handshake within the timeout instead of one shot:
+        // a single failed ready-signal eval (load handler) must not destroy
+        // an otherwise loaded window, so while the page is loaded the
+        // signal is re-evaled each slice. Only a page that never loaded at
+        // all (token/scripts never landed) fails the build.
+        let mut ready = ready;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut handshake = false;
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), &mut ready).await {
+                Ok(Ok(())) => {
+                    handshake = true;
+                    break;
+                }
+                // Sender dropped (window gone): no handshake is coming.
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    if loaded.load(Ordering::Acquire) && spec.kind == WebviewKind::Web {
+                        eval(app, &label, "window.__truongpaper_signal_ready?.()");
+                    }
+                }
+            }
+        }
+        if !handshake && !loaded.load(Ordering::Acquire) {
+            host.remove_webview_vfs(&label);
+            destroy(app, &label);
+            return Err(
+                "The new wallpaper could not load. The previous wallpaper is still active.".into(),
+            );
+        }
+        if !handshake {
+            tracing::warn!(
+                "wallpaper window {label} loaded but its ready handshake timed out; keeping it"
+            );
+        }
+    }
+    // Non-macOS ready gate (mirrors the macOS handshake wait above): the
+    // previous window is only destroyed and `wallpaper://loaded` only emitted
+    // after this build's first load finished successfully — destroying the
+    // previous window (and announcing loaded) before that left a black display
+    // on any load/token failure. `page_loaded` is set by the load handler only
+    // after the token and load scripts landed.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !loaded.load(Ordering::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !loaded.load(Ordering::Acquire) {
             host.remove_webview_vfs(&label);
             destroy(app, &label);
             return Err(
@@ -674,6 +1926,15 @@ pub async fn show(
     let preview_ready_at = Instant::now() + REVEAL_DURATION;
     #[cfg(not(target_os = "macos"))]
     let preview_ready_at = Instant::now();
+    // A load that Started before this insert (its handler found no entry)
+    // but has not Finished successfully by now is owed a home retry:
+    // derive `awaiting_home` from a *stable* snapshot of the load atomics
+    // (see `stable_load_snapshot`) instead of inserting a clean `false`
+    // that strands a hung reload — or a torn triple that strands the
+    // window unloaded with no retry owed.
+    let (started_before_insert, finished_before_insert, inserted_loaded) =
+        stable_load_snapshot(&load_started, &load_finished, &loaded);
+    let awaiting_home = started_before_insert != finished_before_insert && !inserted_loaded;
     let _previous = WINDOWS.lock().insert(
         spec.monitor_id.clone(),
         WebWindow {
@@ -682,25 +1943,94 @@ pub async fn show(
             kind: spec.kind,
             wallpaper_id: spec.wallpaper_id.clone(),
             audio_reactive: spec.audio_reactive,
-            loaded: loaded.load(Ordering::Acquire),
+            loaded: inserted_loaded,
+            revealed: false,
+            awaiting_home,
+            home_queued_generation: awaiting_home.then_some(0),
+            home_queued_at: awaiting_home.then_some(Instant::now()),
+            finished_home_failures: 0,
+            finished_home_at: None,
+            on_load_scripts: spec.on_load_scripts.clone(),
             preview_ready_at,
             paused_sent: None,
+            load_generation: 0,
             os_suspended: false,
             audio_sent: None,
             logical: (lx, ly, lw, lh),
             css_size: (lw, lh),
             last_cursor: None,
+            host_token,
         },
     );
+    // Recheck the whole load triple after the insert, under the `WINDOWS`
+    // lock: a load that Started *and* Finished (either half alone, too)
+    // during the insert (its handler found no entry and could only move
+    // the atomics) must not be masked by the snapshot inserted above.
+    // Any triple differing from the inserted snapshot re-derives the
+    // entry state from the current triple — an unfinished latest start
+    // marks it awaiting-home (with `loaded` cleared), a finished+loaded
+    // triple syncs it to loaded. A change landing after this recheck
+    // finds the entry and sets the state itself (its handler takes the
+    // same lock).
+    {
+        let mut windows = WINDOWS.lock();
+        let now = stable_load_snapshot(&load_started, &load_finished, &loaded);
+        if now
+            != (
+                started_before_insert,
+                finished_before_insert,
+                inserted_loaded,
+            )
+        {
+            let (started_now, finished_now, loaded_now) = now;
+            if let Some(w) = windows.values_mut().find(|w| w.label == label) {
+                if started_now != finished_now {
+                    w.loaded = false;
+                    w.awaiting_home = true;
+                    w.home_queued_generation = Some(w.load_generation);
+                    w.home_queued_at = Some(Instant::now());
+                } else if loaded_now {
+                    w.loaded = true;
+                    w.awaiting_home = false;
+                    w.home_queued_generation = None;
+                    w.home_queued_at = None;
+                }
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     {
-        attach_to_desktop(app, window, physical);
-        eval(app, &label, "window.__truongpaper_reveal?.()");
+        if !attach_to_desktop(app, window, physical) {
+            invalidate_recorded_geometry(&label);
+        }
+        // Checked dispatch with one retry (was an ignored eval): a failed
+        // reveal left the page concealed with no later retry point, and the
+        // recovery/reuse paths now re-dispatch when `revealed` stayed false.
+        // Generation-tagged: a reload landing during the eval bumps the
+        // generation and re-conceals the fresh page, so only record the
+        // reveal if the generation is still the one dispatched against.
+        let reveal_generation = WINDOWS
+            .lock()
+            .values()
+            .find(|w| w.label == label)
+            .map(|w| w.load_generation);
+        if reveal_label(app, &label) {
+            if let Some(w) = WINDOWS
+                .lock()
+                .values_mut()
+                .find(|w| w.label == label && Some(w.load_generation) == reveal_generation)
+            {
+                w.revealed = true;
+            }
+        }
         if let Some(previous) = _previous {
             eval(
                 app,
                 &previous.label,
-                "window.__truongpaper_set_volume?.(0); document.querySelectorAll('audio,video').forEach(el => { el.muted = true; })",
+                &format!(
+                    "window.__truongpaper_set_volume?.({}, 0); document.querySelectorAll('audio,video').forEach(el => {{ el.muted = true; }})",
+                    token_js(&previous.host_token)
+                ),
             );
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -710,10 +2040,27 @@ pub async fn show(
         }
     }
     #[cfg(not(target_os = "macos"))]
-    attach_to_desktop(app, window, physical);
+    {
+        if !attach_to_desktop(app, window, physical) {
+            invalidate_recorded_geometry(&label);
+        }
+        // The replacement is live now: destroy the previous window (kept until this
+        // point so a failed build/activate above left it showing).
+        if let Some(previous) = _previous {
+            destroy(app, &previous.label);
+        }
+    }
     emit_loaded(app, &spec.monitor_id, Some(spec.wallpaper_id));
     wake_bridge();
     Ok(())
+}
+
+/// Clears the recorded geometry of `label` so the next geometry plan re-places
+/// it (a failed attach must not leave the new rect recorded as placed).
+fn invalidate_recorded_geometry(label: &str) {
+    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+        w.logical = (0.0, 0.0, 0.0, 0.0);
+    }
 }
 
 pub fn can_show_preview(label: &str) -> bool {
@@ -723,32 +2070,60 @@ pub fn can_show_preview(label: &str) -> bool {
         .any(|window| window.label == label && Instant::now() >= window.preview_ready_at)
 }
 
-/// Moves the window behind the desktop icons (main thread).
+/// Whether `label`'s reveal window is still closed (the window exists but its
+/// `preview_ready_at` is in the future) — as opposed to no such window at
+/// all, where waiting cannot help. The desktop renderer retries a deferred
+/// preview only while this holds, so a vanished label cannot spin its loop.
+pub fn preview_reveal_pending(label: &str) -> bool {
+    WINDOWS
+        .lock()
+        .values()
+        .any(|window| window.label == label && Instant::now() < window.preview_ready_at)
+}
+
+/// Moves the window behind the desktop icons (main thread). Returns whether the
+/// attach closure itself succeeded (not merely whether the dispatch queued):
+/// the closure records its outcome in a flag the caller reads after dispatch.
 #[cfg(target_os = "macos")]
 fn attach_to_desktop(
     app: &AppHandle,
     window: tauri::WebviewWindow,
     _physical: (i32, i32, u32, u32),
-) {
+) -> bool {
+    // `run_on_main_thread` queues the closure: reading a flag right after dispatch
+    // would always see the pre-closure value. The closure reports its result over
+    // a channel and this waits (bounded) for it instead.
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
     let dispatched = app.run_on_main_thread(move || {
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
-            return;
-        };
-        match window.ns_window() {
-            Ok(ptr) if !ptr.is_null() => {
-                // SAFETY: Tauri returns the live NSWindow of this webview window; we are on the
-                // main thread and only borrow it for the duration of the call.
-                let ns_window: &objc2_app_kit::NSWindow =
-                    unsafe { &*(ptr as *const objc2_app_kit::NSWindow) };
-                truongpaper_platform::mac_desktop::attach_window_to_desktop(mtm, ns_window);
+        let result = (|| {
+            let mtm = objc2::MainThreadMarker::new()?;
+            match window.ns_window() {
+                Ok(ptr) if !ptr.is_null() => {
+                    // SAFETY: Tauri returns the live NSWindow of this webview window; we are on the
+                    // main thread and only borrow it for the duration of the call.
+                    let ns_window: &objc2_app_kit::NSWindow =
+                        unsafe { &*(ptr as *const objc2_app_kit::NSWindow) };
+                    truongpaper_platform::mac_desktop::attach_window_to_desktop(mtm, ns_window);
+                    Some(true)
+                }
+                Ok(_) => {
+                    tracing::warn!("wallpaper window has no NSWindow");
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!("wallpaper window NSWindow: {err}");
+                    None
+                }
             }
-            Ok(_) => tracing::warn!("wallpaper window has no NSWindow"),
-            Err(err) => tracing::warn!("wallpaper window NSWindow: {err}"),
-        }
+        })()
+        .unwrap_or(false);
+        let _ = tx.send(result);
     });
     if let Err(err) = dispatched {
         tracing::warn!("could not attach the wallpaper window: {err}");
+        return false;
     }
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
 }
 
 #[cfg(target_os = "windows")]
@@ -756,37 +2131,41 @@ fn attach_to_desktop(
     app: &AppHandle,
     window: tauri::WebviewWindow,
     physical: (i32, i32, u32, u32),
-) {
+) -> bool {
     let (x, y, w, h) = physical;
+    // Same queued-closure discipline as the macOS twin: wait (bounded) on the
+    // channel the closure reports through instead of reading a flag it has not
+    // had a chance to set.
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
     let dispatched = app.run_on_main_thread(move || {
-        let Ok(tauri_hwnd) = window.hwnd() else {
-            tracing::warn!("wallpaper window has no HWND");
-            return;
-        };
-        let hwnd = windows::Win32::Foundation::HWND(tauri_hwnd.0);
-        let rect = windows::Win32::Foundation::RECT {
-            left: x,
-            top: y,
-            right: x + w as i32,
-            bottom: y + h as i32,
-        };
-        // SAFETY: `hwnd` belongs to this process; desktop handles are freshly queried.
-        unsafe {
-            match truongpaper_platform::win_desktop::setup_desktop_layer() {
-                Some(desktop) => {
-                    if !truongpaper_platform::win_desktop::attach_hwnd_to_desktop(
-                        hwnd, &desktop, rect,
-                    ) {
-                        tracing::warn!("attaching the wallpaper window to the desktop failed");
-                    }
+        let result = (|| {
+            let tauri_hwnd = window.hwnd().ok()?;
+            let hwnd = windows::Win32::Foundation::HWND(tauri_hwnd.0);
+            let rect = windows::Win32::Foundation::RECT {
+                left: x,
+                top: y,
+                right: x + w as i32,
+                bottom: y + h as i32,
+            };
+            // SAFETY: `hwnd` belongs to this process; desktop handles are freshly queried.
+            unsafe {
+                let desktop = truongpaper_platform::win_desktop::setup_desktop_layer()?;
+                if truongpaper_platform::win_desktop::attach_hwnd_to_desktop(hwnd, &desktop, rect) {
+                    Some(true)
+                } else {
+                    tracing::warn!("attaching the wallpaper window to the desktop failed");
+                    None
                 }
-                None => tracing::warn!("Progman/WorkerW not found for the wallpaper window"),
             }
-        }
+        })()
+        .unwrap_or(false);
+        let _ = tx.send(result);
     });
     if let Err(err) = dispatched {
         tracing::warn!("could not attach the wallpaper window: {err}");
+        return false;
     }
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -794,8 +2173,8 @@ fn attach_to_desktop(
     _app: &AppHandle,
     window: tauri::WebviewWindow,
     _physical: (i32, i32, u32, u32),
-) {
-    let _ = window.show();
+) -> bool {
+    window.show().is_ok()
 }
 
 /// Applies `updates` to the open windows: closes windows whose monitor is gone, moves / resizes
@@ -804,25 +2183,40 @@ fn attach_to_desktop(
 fn apply_geometry_updates(app: &AppHandle, updates: Vec<GeometryUpdate>) {
     for update in updates {
         match update {
-            GeometryUpdate::Close { monitor_id } => {
-                tracing::info!("monitor {monitor_id} disconnected; closing its wallpaper window");
-                close_monitor(&monitor_id);
-                // Restored by the scheduler when the monitor is seen again, even if it comes
-                // back before the scheduler's next monitor refresh.
-                crate::scheduler::note_monitor_disconnected(&monitor_id);
+            GeometryUpdate::Close {
+                monitor_id,
+                host_token,
+            } => {
+                if close_monitor_matching(&monitor_id, &host_token) {
+                    tracing::info!(
+                        "monitor {monitor_id} disconnected; closing its wallpaper window"
+                    );
+                    // Restored by the scheduler when the monitor is seen again, even if it comes
+                    // back before the scheduler's next monitor refresh.
+                    crate::scheduler::note_monitor_disconnected(&monitor_id);
+                }
+                // Token mismatch: the planned incarnation was already
+                // replaced under this monitor id — leave the replacement
+                // (and the scheduler's view of the monitor) alone.
             }
             GeometryUpdate::Place {
                 monitor_id,
+                host_token,
                 logical,
                 physical,
             } => {
                 let label = {
-                    let mut windows = WINDOWS.lock();
-                    let Some(w) = windows.get_mut(&monitor_id) else {
+                    let windows = WINDOWS.lock();
+                    let Some(w) = windows.get(&monitor_id) else {
                         continue;
                     };
-                    w.logical = logical;
-                    w.css_size = (logical.2, logical.3);
+                    // Token mismatch: the planned incarnation was replaced
+                    // under this monitor id — moving/recording the
+                    // replacement from a stale plan would fight its own
+                    // placement; leave it to its own plans.
+                    if w.host_token != host_token {
+                        continue;
+                    }
                     w.label.clone()
                 };
                 let Some(window) = app.get_webview_window(&label) else {
@@ -830,28 +2224,45 @@ fn apply_geometry_updates(app: &AppHandle, updates: Vec<GeometryUpdate>) {
                 };
                 // Windows: `attach_hwnd_to_desktop` positions the child window in physical
                 // pixels itself; elsewhere the top-level window is moved here.
+                let mut placed = true;
                 #[cfg(not(target_os = "windows"))]
                 {
                     let (x, y, w, h) = logical;
                     if let Err(err) = window.set_position(tauri::LogicalPosition::new(x, y)) {
                         tracing::warn!("moving wallpaper window {label}: {err}");
+                        placed = false;
                     }
                     if let Err(err) = window.set_size(tauri::LogicalSize::new(w, h)) {
                         tracing::warn!("resizing wallpaper window {label}: {err}");
+                        placed = false;
                     }
                 }
-                attach_to_desktop(app, window, physical);
+                placed &= attach_to_desktop(app, window, physical);
+                // Record the new geometry only after positioning succeeded (and only
+                // onto the same window instance): recording it upfront made a failed
+                // move look placed, so the next plan diffed clean and never retried.
+                // On failure clear the recorded rect so the next pass re-places.
+                if let Some(w) = WINDOWS.lock().get_mut(&monitor_id) {
+                    if w.label == label && w.host_token == host_token {
+                        if placed {
+                            w.logical = logical;
+                            w.css_size = (logical.2, logical.3);
+                        } else {
+                            w.logical = (0.0, 0.0, 0.0, 0.0);
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-/// Current `(monitor id, logical rect)` of every open window.
-fn window_rects() -> Vec<(String, LogicalRect)> {
+/// Current `(monitor id, logical rect, host token)` of every open window.
+fn window_rects() -> Vec<(String, LogicalRect, String)> {
     WINDOWS
         .lock()
         .iter()
-        .map(|(id, w)| (id.clone(), w.logical))
+        .map(|(id, w)| (id.clone(), w.logical, w.host_token.clone()))
         .collect()
 }
 
@@ -963,6 +2374,10 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
                     );
                     crate::scheduler::note_monitor_disconnected(&id);
                 }
+                // Funnel through `destroy` (its window lookup no-ops for the
+                // already-gone window) so the label's `SUSPEND_GATE` entry is
+                // cleaned up instead of leaking per Explorer-killed window.
+                destroy(&handle, &label);
                 continue;
             };
             let Ok(hwnd) = window.hwnd() else {
@@ -987,7 +2402,13 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
                 continue;
             }
             // SAFETY: as above.
-            if unsafe { truongpaper_platform::win_desktop::keep_over_monitor(hwnd, rect) } {
+            if unsafe {
+                truongpaper_platform::win_desktop::keep_over_monitor(
+                    hwnd,
+                    desktop.as_ref().map(|d| &d.0),
+                    rect,
+                )
+            } {
                 tracing::info!("wallpaper window {label} had moved off its display; moved back");
             }
         }
@@ -998,8 +2419,29 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
 pub fn close_monitor(monitor_id: &str) {
     let removed = WINDOWS.lock().remove(monitor_id);
     if let (Some(app), Some(w)) = (APP.get(), removed) {
-        destroy(app, &w.label);
+        // A replacement may have inserted itself under the same label by now.
+        destroy_if_still_current(app, &w.label, &w.host_token);
     }
+}
+
+/// Closes `monitor_id`'s window only when the registered entry is still
+/// the incarnation carrying `host_token` (a geometry plan's snapshot).
+/// Returns whether that entry was closed.
+fn close_monitor_matching(monitor_id: &str, host_token: &str) -> bool {
+    let removed = {
+        let mut windows = WINDOWS.lock();
+        match windows.get(monitor_id) {
+            Some(w) if w.host_token == host_token => windows.remove(monitor_id),
+            _ => None,
+        }
+    };
+    let Some(w) = removed else {
+        return false;
+    };
+    if let Some(app) = APP.get() {
+        destroy_if_still_current(app, &w.label, &w.host_token);
+    }
+    true
 }
 
 /// Closes every wallpaper window (shutdown).
@@ -1012,23 +2454,193 @@ pub fn close_all() {
     }
 }
 
-/// Labels of the open windows showing `wallpaper_id` with `kind`.
-fn labels_for(wallpaper_id: &str, kind: WebviewKind) -> Vec<String> {
-    WINDOWS
-        .lock()
-        .values()
-        .filter(|w| w.wallpaper_id == wallpaper_id && w.kind == kind)
-        .map(|w| w.label.clone())
-        .collect()
+/// Hard bound on recorded load-script history per window (see
+/// [`record_on_load_script`]): per-key merging keeps real property histories
+/// far below this — distinct property keys are finite — so the cap only
+/// ever sheds the oldest forward-shaped scripts for pathological inputs.
+const MAX_ON_LOAD_HISTORY: usize = 64;
+
+/// The property payload object (and general-settings argument verbatim) of
+/// a `__truongpaper_dispatch_properties` script, when `js` is one and its
+/// payload parses as a JSON object.
+fn dispatch_payload(js: &str) -> Option<(serde_json::Map<String, serde_json::Value>, String)> {
+    let rest = js.strip_prefix("window.__truongpaper_dispatch_properties(")?;
+    let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+    let value = stream.next()?.ok()?;
+    let obj = value.as_object()?.clone();
+    // The call shape is `(<props>, <general|null>);` — require the comma so a
+    // coincidental prefix match elsewhere is not treated as a dispatch.
+    let tail = rest[stream.byte_offset()..].strip_prefix(',')?.trim();
+    let general = tail.strip_suffix(");").unwrap_or(tail).trim().to_string();
+    Some((obj, general))
+}
+
+/// Whether `js` is an actual `__truongpaper_files_by_prop` assignment script
+/// (the only shape its builder emits: `window.__truongpaper_files_by_prop =
+/// {...};`), parsed structurally. A mere mention of the token — e.g. inside a
+/// property-dispatch JSON payload — is not a files snapshot and must never
+/// supersede (or be pinned as) one.
+fn is_files_by_prop_script(js: &str) -> bool {
+    let Some(rest) = js.trim().strip_prefix("window.__truongpaper_files_by_prop") else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix('=') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+    let Some(value) = stream.next() else {
+        return false;
+    };
+    let Ok(value) = value else {
+        return false;
+    };
+    value.is_object() && rest[stream.byte_offset()..].trim() == ";"
+}
+
+/// Rewrites a dispatch script carrying only `payload` (used when earlier
+/// forwards are shrunk by a newer one, see [`record_on_load_script`]).
+fn dispatch_script(payload: &serde_json::Map<String, serde_json::Value>, general: &str) -> String {
+    let json = serde_json::Value::Object(payload.clone())
+        .to_string()
+        .replace("</", "<\\/");
+    format!("window.__truongpaper_dispatch_properties({json}, {general});")
+}
+
+/// Records a forwarded script into a window's load-script history, bounded:
+/// exact duplicates (consecutive or not) collapse to the latest position,
+/// a `__truongpaper_files_by_prop` assignment supersedes earlier ones (it
+/// is a full snapshot), and a property dispatch strips its keys from every
+/// earlier dispatch (the latest value per property key wins, so a replay
+/// converges to the current values without re-sending superseded ones).
+/// Non-property scripts keep their order; the total is capped at
+/// [`MAX_ON_LOAD_HISTORY`].
+fn record_on_load_script(scripts: &mut Vec<String>, js: &str) {
+    scripts.retain(|existing| existing != js);
+    // Classify structurally, dispatch first: a property dispatch whose JSON
+    // payload merely mentions the files token is a dispatch (its keys strip
+    // earlier dispatches), never a files snapshot superseding earlier files
+    // assignments — classifying by substring first stripped the real files
+    // assignment from history and lost it on recovery replay.
+    if let Some((new_payload, _)) = dispatch_payload(js) {
+        let new_keys: Vec<String> = new_payload.keys().cloned().collect();
+        let mut rewritten: Vec<String> = Vec::new();
+        for existing in scripts.iter_mut() {
+            let Some((mut payload, general)) = dispatch_payload(existing) else {
+                continue;
+            };
+            if !payload.keys().any(|k| new_keys.contains(k)) {
+                continue;
+            }
+            payload.retain(|k, _| !new_keys.contains(k));
+            if payload.is_empty() {
+                rewritten.push(existing.clone());
+            } else {
+                // Each earlier script keeps its own general argument.
+                *existing = dispatch_script(&payload, &general);
+            }
+        }
+        scripts.retain(|existing| !rewritten.contains(existing));
+    } else if is_files_by_prop_script(js) {
+        scripts.retain(|existing| !is_files_by_prop_script(existing));
+    }
+    scripts.push(js.to_string());
+    while scripts.len() > MAX_ON_LOAD_HISTORY {
+        // Pin the latest `files_by_prop` snapshot: it is a full snapshot
+        // (earlier ones are superseded on record), so shedding the sole
+        // remaining one would lose the window's file assignments on a
+        // recovery reload with no later script to restore them. Dispatch
+        // scripts shed first (per-key merging keeps their replay
+        // convergent), then the oldest entry that is not the pinned
+        // snapshot.
+        let pinned = scripts.iter().rposition(|s| is_files_by_prop_script(s));
+        let dispatch_positions: Vec<usize> = scripts
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| dispatch_payload(s).is_some())
+            .map(|(i, _)| i)
+            .collect();
+        // Shed a dispatch script only when another dispatch remains to
+        // merge its per-key values into (below): shedding the sole
+        // dispatch loses its keys' latest values outright.
+        let idx = if dispatch_positions.len() > 1 {
+            dispatch_positions[0]
+        } else {
+            scripts
+                .iter()
+                .enumerate()
+                .find(|(i, _)| Some(*i) != pinned)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        // Merge the shed dispatch's per-key values into the next retained
+        // dispatch (its own keys win): replay order is preserved (the
+        // merged script still replays before every later dispatch), so
+        // no property key loses its latest recorded value to the cap.
+        if dispatch_positions.len() > 1 {
+            if let Some((shed_payload, _)) = dispatch_payload(&scripts[idx]) {
+                let target = dispatch_positions[1];
+                if let Some((mut target_payload, target_general)) =
+                    dispatch_payload(&scripts[target])
+                {
+                    for (key, value) in shed_payload {
+                        target_payload.entry(key).or_insert(value);
+                    }
+                    scripts[target] = dispatch_script(&target_payload, &target_general);
+                }
+            }
+        }
+        scripts.remove(idx);
+    }
 }
 
 /// Runs `js` in every Web (`kind = Web`) or Video window showing `wallpaper_id`.
+///
+/// The script is also recorded on each window's stored load scripts
+/// *before* the eval: property forwards are the only callers, and a
+/// recovery reload's load handler replays the stored scripts — without
+/// recording, it re-ran the build-time property snapshot and lost every
+/// forward since. (Reuse writes the latest spec's scripts first the same
+/// way, in `show`.) Recording is bounded and per-key deduplicated (see
+/// [`record_on_load_script`]).
 pub fn eval_for_wallpaper(wallpaper_id: &str, kind: WebviewKind, js: &str) {
     let Some(app) = APP.get() else {
         return;
     };
-    for label in labels_for(wallpaper_id, kind) {
-        eval(app, &label, js);
+    // Snapshot and record under one lock: the recorded set and the eval
+    // set must be the same window incarnations. (The eval itself runs
+    // after the lock drops — it dispatches to the webview thread, whose
+    // load handler needs this lock — so each target's host token captured
+    // with the record is rechecked before evaling: a replacement inserted
+    // under the same monitor since the snapshot is not evaled into, and
+    // its own latest-spec scripts/replay cover it instead.)
+    let targets: Vec<(String, String)> = {
+        let mut windows = WINDOWS.lock();
+        let mut targets = Vec::new();
+        for w in windows
+            .values_mut()
+            .filter(|w| w.wallpaper_id == wallpaper_id && w.kind == kind)
+        {
+            record_on_load_script(&mut w.on_load_scripts, js);
+            targets.push((w.label.clone(), w.host_token.clone()));
+        }
+        targets
+    };
+    for (label, token) in targets {
+        let current = WINDOWS
+            .lock()
+            .values()
+            .find(|w| w.label == label)
+            .is_some_and(|w| w.host_token == token);
+        if current {
+            if !eval(app, &label, js) {
+                // Not delivered: retry on the bridge's next pass instead
+                // of relying on the recorded replay alone (which only a
+                // recovery reload would deliver).
+                queue_eval_retry(&label, &token, js);
+                wake_bridge();
+            }
+        }
     }
 }
 
@@ -1052,9 +2664,14 @@ pub fn start(app: AppHandle, host: Arc<WallpaperHost>) {
 struct LiveWebPage {
     monitor_id: String,
     label: String,
+    /// Host token captured with the snapshot: cursor state advances only onto the
+    /// exact window instance the snapshot was taken from, never a replacement that
+    /// reused the monitor id meanwhile.
+    host_token: String,
     audio_reactive: bool,
     css_size: (f64, f64),
     last_cursor: Option<CursorSample>,
+    load_generation: u64,
 }
 
 fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
@@ -1066,48 +2683,265 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
     let mut last_epoch = u64::MAX;
     let mut last_suspended = false;
     let mut reassert_at = Instant::now();
+    // A pause/audio dispatch that failed (off-origin, eval error) left `paused_sent` /
+    // `audio_sent` unset, but with no host change the gated block below would not run
+    // again to retry it. Any failure dirties the next pass so it re-runs promptly.
+    let mut dispatch_dirty = false;
 
     while !host.is_shutting_down() {
         let epoch = host.epoch();
         let suspended = crate::power::rendering_suspended();
         // Pause / audio / source bookkeeping only runs when the host changed (or the display
-        // slept); a live Web page below still ticks on its own.
-        let changed = epoch != last_epoch || suspended != last_suspended;
+        // slept); a live Web page below still ticks on its own. Bridge 1b
+        // (home re-navigation) must also run when !changed but a queued home
+        // load has gone stale (generation moved on, or its grace period
+        // elapsed on the timer tick): otherwise a hung/failed queued load
+        // strands the window until some unrelated host change.
+        let home_due = WINDOWS.lock().values().any(|w| {
+            w.awaiting_home
+                && !w.loaded
+                && (w.home_queued_generation != Some(w.load_generation)
+                    || w.home_queued_at
+                        .is_some_and(|at| at.elapsed() >= HOME_LOAD_GRACE))
+        });
+        let changed =
+            epoch != last_epoch || suspended != last_suspended || dispatch_dirty || home_due;
+        dispatch_dirty = false;
         last_epoch = epoch;
         last_suspended = suspended;
         let mut has_windows = !WINDOWS.lock().is_empty();
         if changed {
+            // 0. Retry forwarded scripts whose live eval failed last pass
+            // (see `EVAL_RETRIES`): token-checked per incarnation; a
+            // failure re-queues and dirties the next pass. Sequence-checked
+            // against the window's recorded load-script history: a retry
+            // whose exact script is still recorded retries as-is; a retry
+            // superseded only in part (a newer forward landed for some of
+            // its property keys, and `record_on_load_script` stripped those
+            // keys from the recorded copy) retries the retained dispatch
+            // scripts carrying its non-overlapping keys — replaying the
+            // original would revert the newer values, and dropping it would
+            // lose the retained keys' live delivery. A retry with no
+            // retained keys left was fully superseded: drop it.
+            {
+                let pending: Vec<(String, String, String)> =
+                    std::mem::take(&mut *EVAL_RETRIES.lock());
+                for (label, token, js) in pending {
+                    let recorded_scripts = {
+                        let windows = WINDOWS.lock();
+                        windows
+                            .values()
+                            .find(|w| w.label == label && w.host_token == token)
+                            .map(|w| w.on_load_scripts.clone())
+                    };
+                    let Some(recorded_scripts) = recorded_scripts else {
+                        continue;
+                    };
+                    let mut effective: Vec<String> = Vec::new();
+                    if recorded_scripts.iter().any(|recorded| recorded == &js) {
+                        effective.push(js.clone());
+                    } else if let Some((payload, _general)) = dispatch_payload(&js) {
+                        for recorded in &recorded_scripts {
+                            if let Some((recorded_payload, _)) = dispatch_payload(recorded) {
+                                if !recorded_payload.is_empty()
+                                    && recorded_payload
+                                        .iter()
+                                        .all(|(key, value)| payload.get(key) == Some(value))
+                                {
+                                    effective.push(recorded.clone());
+                                }
+                            }
+                        }
+                    }
+                    for script in effective {
+                        if !eval(&app, &label, &script) {
+                            queue_eval_retry(&label, &token, &script);
+                            dispatch_dirty = true;
+                        }
+                    }
+                }
+            }
             // 1. Close windows whose monitor switched to another source.
             let stale = {
                 // Host locks are taken before `WINDOWS` everywhere else, so query the host
                 // first and only then lock `WINDOWS`.
-                let ids: Vec<String> = WINDOWS.lock().keys().cloned().collect();
-                let runtimes: HashMap<String, Option<MonitorRuntime>> = ids
+                // Snapshot each window's host token together with its runtime: the
+                // judged entry must be the same instance the runtime was read for.
+                // Judging a *replacement* window (inserted under the same monitor id
+                // since the snapshot) against the snapshot runtime could condemn the
+                // new window — its token would even pass the destroy recheck below,
+                // since the token was captured from it during the retain.
+                let ids: Vec<(String, String)> = WINDOWS
+                    .lock()
+                    .iter()
+                    .map(|(id, w)| (id.clone(), w.host_token.clone()))
+                    .collect();
+                let runtimes: HashMap<String, (Option<MonitorRuntime>, String)> = ids
                     .into_iter()
-                    .map(|id| {
+                    .map(|(id, token)| {
                         let rt = host.monitor(&id);
-                        (id, rt)
+                        (id.clone(), (rt, token))
                     })
                     .collect();
                 let attached = host.live_renderer_attached();
+                // Candidates judged stale by the snapshot runtime. The
+                // destroy decision below re-reads the runtime (with no
+                // `WINDOWS` lock held, preserving the host-before-WINDOWS
+                // lock order) so a runtime change landing between the
+                // snapshot and the removal cannot condemn a window that
+                // matches again now.
+                let candidates: Vec<(String, String, String)> = WINDOWS
+                    .lock()
+                    .iter()
+                    .filter_map(|(id, window)| {
+                        // A window added since the snapshot is judged on the next pass.
+                        let (_, token) = runtimes.get(id)?;
+                        // Replaced since the snapshot: keep it for a later pass, where it
+                        // is judged against a fresh runtime read.
+                        if window.host_token != *token {
+                            return None;
+                        }
+                        let rt = runtimes[id].0.as_ref();
+                        (!(window_matches_host(window, rt) || keep_outgoing_window(rt, attached)))
+                            .then(|| (id.clone(), window.label.clone(), window.host_token.clone()))
+                    })
+                    .collect();
                 let mut stale = Vec::new();
-                WINDOWS.lock().retain(|id, window| {
-                    // A window added since the snapshot is judged on the next pass.
-                    let Some(rt) = runtimes.get(id) else {
-                        return true;
+                for (id, label, token) in candidates {
+                    // Re-read the runtime at the destroy decision.
+                    let rt = host.monitor(&id);
+                    let attached_now = host.live_renderer_attached();
+                    let mut windows = WINDOWS.lock();
+                    let Some(window) = windows.get_mut(&id) else {
+                        continue;
                     };
-                    let rt = rt.as_ref();
-                    if window_matches_host(window, rt) || keep_outgoing_window(rt, attached) {
-                        true
-                    } else {
-                        stale.push(window.label.clone());
-                        false
+                    if window.host_token != token || window.label != label {
+                        continue;
                     }
-                });
+                    if window_matches_host(window, rt.as_ref())
+                        || keep_outgoing_window(rt.as_ref(), attached_now)
+                    {
+                        continue;
+                    }
+                    windows.remove(&id);
+                    stale.push((label, token));
+                }
                 stale
             };
-            for label in stale {
-                destroy(&app, &label);
+            for (label, token) in stale {
+                // Identity recheck: a replacement inserted under this label since the
+                // snapshot must not be destroyed by this cleanup.
+                destroy_if_still_current(&app, &label, &token);
+            }
+
+            // 1b. Re-navigate home for registered windows whose load-handler
+            // navigation home exhausted its retries (`awaiting_home`, set by
+            // `mark_not_loaded` / a reuse-failure reload): without this they
+            // stay `!loaded` forever, since every other bridge dispatch
+            // filters loaded windows out. A home navigation already in flight
+            // for the current generation (`home_queued_generation`) is not
+            // restarted within the grace period — but a load that hangs or
+            // fails without Finished past that grace is re-navigated here
+            // (its queued generation re-arms on every Started dispatch, so
+            // the in-flight marker alone can never strand it). `awaiting_home`
+            // itself clears only when a load finishes (the load handler),
+            // not when a navigation merely queues — a failed attempt
+            // dirties the next pass for a retry.
+            {
+                let stranded: Vec<(String, String, String, u64)> = WINDOWS
+                    .lock()
+                    .iter()
+                    .filter(|(_, w)| {
+                        w.awaiting_home
+                            && !w.loaded
+                            && (w.home_queued_generation != Some(w.load_generation)
+                                || w.home_queued_at
+                                    .is_some_and(|at| at.elapsed() >= HOME_LOAD_GRACE))
+                    })
+                    .map(|(_, w)| {
+                        (
+                            w.label.clone(),
+                            w.url.clone(),
+                            w.host_token.clone(),
+                            w.load_generation,
+                        )
+                    })
+                    .collect();
+                for (label, url, token, generation) in stranded {
+                    // Snapshot-token recheck: a replacement entry under the
+                    // same monitor (new token/generation) is not ours.
+                    let current = WINDOWS
+                        .lock()
+                        .values()
+                        .find(|w| w.label == label)
+                        .map(|w| (w.host_token.clone(), w.load_generation, w.awaiting_home));
+                    if current != Some((token.clone(), generation, true)) {
+                        continue;
+                    }
+                    let Ok(home_url) = tauri::Url::parse(&url) else {
+                        tracing::warn!("wallpaper window {label} has an unparseable home URL");
+                        continue;
+                    };
+                    let Some(window) = app.get_webview_window(&label) else {
+                        // The window is gone but its entry remains: drop the
+                        // entry (this incarnation only) instead of dirty-
+                        // spinning every pass on a home navigation that can
+                        // never land — the monitor rebuilds from no entry.
+                        // Then the full `destroy` cleanup path (suspend gate
+                        // + failure streak + window close attempt), not a
+                        // partial manual copy: a hand-rolled removal here
+                        // leaked the label's `SUSPEND_GATE` entry forever.
+                        WINDOWS
+                            .lock()
+                            .retain(|_, w| !(w.label == label && w.host_token == token));
+                        destroy(&app, &label);
+                        continue;
+                    };
+                    if navigate_home(&window, &home_url) {
+                        // Queue success only: record the in-flight generation
+                        // so the next pass does not restart this load, but
+                        // leave `awaiting_home` set — the load handler clears
+                        // it on load-finish, and a load that never finishes
+                        // (or fails) must stay retryable here.
+                        if let Some(w) = WINDOWS.lock().values_mut().find(|w| {
+                            w.label == label
+                                && w.host_token == token
+                                && w.load_generation == generation
+                        }) {
+                            w.home_queued_generation = Some(generation);
+                            w.home_queued_at = Some(Instant::now());
+                        }
+                    } else {
+                        dispatch_dirty = true;
+                    }
+                }
+            }
+
+            // 1c. Re-dispatch reveal for loaded windows whose stage cover
+            // never came down (a one-shot reveal eval failed at build /
+            // recovery / reuse time): checked eval with retry, recorded
+            // generation-tagged; a failure dirties the next pass.
+            #[cfg(target_os = "macos")]
+            {
+                let unrevealed: Vec<(String, u64)> = WINDOWS
+                    .lock()
+                    .iter()
+                    .filter(|(_, w)| w.loaded && !w.revealed)
+                    .map(|(_, w)| (w.label.clone(), w.load_generation))
+                    .collect();
+                for (label, generation) in unrevealed {
+                    if reveal_label(&app, &label) {
+                        if let Some(w) = WINDOWS
+                            .lock()
+                            .values_mut()
+                            .find(|w| w.label == label && w.load_generation == generation)
+                        {
+                            w.revealed = true;
+                        }
+                    } else {
+                        dispatch_dirty = true;
+                    }
+                }
             }
 
             // 2. Audio loopback worker runs only while an audio-reactive wallpaper plays.
@@ -1127,50 +2961,106 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     kind: w.kind,
                     loaded: w.loaded,
                     paused_sent: w.paused_sent,
+                    host_token: w.host_token.clone(),
+                    load_generation: w.load_generation,
                 })
                 .collect();
             let playing = |id: &str| !suspended && host.monitor_should_render(id);
             // 3a. Wake pages that are no longer covered / hidden before the JS pause state goes
-            // out, then suspend the covered ones after it.
+            // out, then suspend the covered ones after it. First fold in the queued
+            // suspend/resume closures' recorded outcomes (a confirmed resume clears
+            // `os_suspended` here); a recorded failure dirties this pass for a retry.
+            if sync_suspend_outcomes() {
+                dispatch_dirty = true;
+            }
             let suspend_plan: Vec<(String, bool)> = {
-                let windows: Vec<(String, bool, bool, bool)> = WINDOWS
+                // Snapshot under `WINDOWS`, then query the host *after* dropping it:
+                // holding `WINDOWS` while taking the host's monitors lock inverts the
+                // established host-before-WINDOWS lock order.
+                let snapshot: Vec<(String, String, bool, bool)> = WINDOWS
                     .lock()
                     .iter()
-                    .map(|(id, w)| {
+                    .map(|(id, w)| (id.clone(), w.label.clone(), w.loaded, w.os_suspended))
+                    .collect();
+                let windows: Vec<(String, bool, bool, bool)> = snapshot
+                    .into_iter()
+                    .map(|(id, label, loaded, os_suspended)| {
                         let policy = host
-                            .monitor(id)
+                            .monitor(&id)
                             .map_or(MonitorPlaybackPolicy::Playing, |rt| rt.policy);
                         let wanted = os_suspend_wanted(policy, suspended);
-                        (w.label.clone(), w.loaded, wanted, w.os_suspended)
+                        (label, loaded, wanted, os_suspended)
                     })
                     .collect();
                 plan_os_suspend(&windows)
             };
+            let mut resumed_labels: Vec<String> = Vec::new();
             for (label, suspend) in suspend_plan.iter().filter(|(_, s)| !*s) {
+                // Rate-limit resume retries like suspends: a failed resume
+                // arms a backoff in the gate (see `sync_suspend_outcomes`),
+                // and dirtying the pass keeps the retry coming once it opens.
+                if cfg!(target_os = "windows") && !resume_allowed(label) {
+                    dispatch_dirty = true;
+                    continue;
+                }
                 set_os_suspended(&app, label, *suspend);
+                // On Windows the queued closure records into the gate outcome and
+                // the sync at the top of the next pass clears the recorded state
+                // (a failed resume leaves it set so the plan retries); only the
+                // synchronous non-Windows stub records here.
+                if !cfg!(target_os = "windows") {
+                    resumed_labels.push(label.clone());
+                }
             }
             for (label, js, paused) in plan_pause_updates(&states, playing) {
-                eval(&app, &label, &js);
-                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
-                    w.paused_sent = Some(paused);
+                // Record the pause state only when the script really dispatched; a failed
+                // or off-origin eval must be retried next pass, not remembered as sent.
+                // Gated on the snapshot's load generation: a reload that reset the
+                // sent-state while this eval was dispatching wins — recording onto
+                // the new page would strand it without the state.
+                if eval(&app, &label, &js) {
+                    let generation = states
+                        .iter()
+                        .find(|state| state.label == label)
+                        .map(|state| state.load_generation);
+                    if let Some(w) = WINDOWS
+                        .lock()
+                        .values_mut()
+                        .find(|w| w.label == label && Some(w.load_generation) == generation)
+                    {
+                        w.paused_sent = Some(paused);
+                    }
+                } else {
+                    dispatch_dirty = true;
                 }
             }
 
             for (label, suspend) in suspend_plan.iter().filter(|(_, s)| *s) {
                 // A suspend that was not confirmed yet (or failed) is retried after a delay,
-                // not on every pass.
+                // not on every pass. Dirty the next pass so the retry actually runs when
+                // the gate opens: without a host change the gated block above would
+                // never re-run, and the suspend would stay unretried forever.
                 if cfg!(target_os = "windows") && !suspend_allowed(label) {
+                    dispatch_dirty = true;
                     continue;
                 }
                 set_os_suspended(&app, label, *suspend);
+                // A failed start is recorded into the gate outcome by the queued
+                // closure, whose failure wakes the bridge and whose sync above
+                // dirties the retry pass (the gate still paces it). On Windows a
+                // successful start is confirmed by the completion callback; the
+                // non-Windows stub has neither, so record it here.
                 if !cfg!(target_os = "windows") {
                     if let Some(w) = WINDOWS.lock().values_mut().find(|w| &w.label == label) {
                         w.os_suspended = true;
                     }
                 }
             }
-            // A resume is recorded at once; a suspend is recorded by its completion callback.
-            for (label, _) in suspend_plan.iter().filter(|(_, s)| !*s) {
+            // A resume is recorded at once on non-Windows (above); on Windows the
+            // outcome sync records it (a failed resume keeps `os_suspended` set so
+            // the plan retries it); a suspend is recorded by its completion
+            // callback.
+            for label in &resumed_labels {
                 if let Some(w) = WINDOWS.lock().values_mut().find(|w| &w.label == label) {
                     w.os_suspended = false;
                 }
@@ -1186,15 +3076,29 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     kind: w.kind,
                     loaded: w.loaded,
                     audio_sent: w.audio_sent.clone(),
+                    host_token: w.host_token.clone(),
+                    load_generation: w.load_generation,
                 })
                 .collect();
             has_windows = !audio_states.is_empty();
             if audio_states.iter().any(|w| w.loaded) {
                 let adjustments = host.webview_audio_adjustments(playing);
                 for (label, script) in plan_audio_updates(&audio_states, &adjustments) {
-                    eval(&app, &label, &script);
-                    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
-                        w.audio_sent = Some(script);
+                    if eval(&app, &label, &script) {
+                        // Load-generation gated like the pause recording above.
+                        let generation = audio_states
+                            .iter()
+                            .find(|state| state.label == label)
+                            .map(|state| state.load_generation);
+                        if let Some(w) = WINDOWS
+                            .lock()
+                            .values_mut()
+                            .find(|w| w.label == label && Some(w.load_generation) == generation)
+                        {
+                            w.audio_sent = Some(script);
+                        }
+                    } else {
+                        dispatch_dirty = true;
                     }
                 }
             }
@@ -1217,41 +3121,62 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
         // `TrySuspend` after the page was hidden) must not leave the wallpaper black.
         if cfg!(target_os = "windows") && reassert_at.elapsed() >= REASSERT_INTERVAL {
             reassert_at = Instant::now();
-            let windows: Vec<(String, bool, bool)> = WINDOWS
+            // Snapshot first, host queries after dropping `WINDOWS` (lock order above).
+            let snapshot: Vec<(String, String, bool)> = WINDOWS
                 .lock()
                 .iter()
-                .map(|(id, w)| {
+                .map(|(id, w)| (id.clone(), w.label.clone(), w.loaded))
+                .collect();
+            let windows: Vec<(String, bool, bool)> = snapshot
+                .into_iter()
+                .map(|(id, label, loaded)| {
                     let policy = host
-                        .monitor(id)
+                        .monitor(&id)
                         .map_or(MonitorPlaybackPolicy::Playing, |rt| rt.policy);
-                    (
-                        w.label.clone(),
-                        w.loaded,
-                        os_suspend_wanted(policy, suspended),
-                    )
+                    (label, loaded, os_suspend_wanted(policy, suspended))
                 })
                 .collect();
             for label in plan_reassert(&windows) {
+                if cfg!(target_os = "windows") && !resume_allowed(&label) {
+                    continue;
+                }
                 set_os_suspended(&app, &label, false);
-                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
-                    w.os_suspended = false;
+                // Recorded through the gate outcome sync on Windows (a confirmed
+                // resume clears the state; a failure leaves it for the next
+                // reassert and dirties a retry pass) and directly elsewhere.
+                if !cfg!(target_os = "windows") {
+                    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+                        w.os_suspended = false;
+                    }
                 }
             }
         }
 
         let playing = |id: &str| !suspended && host.monitor_should_render(id);
-        // 4. Audio frames + cursor events for playing Web pages.
-        let live: Vec<LiveWebPage> = WINDOWS
-            .lock()
-            .iter()
-            .filter(|(id, w)| w.kind == WebviewKind::Web && w.loaded && playing(id))
-            .map(|(id, w)| LiveWebPage {
-                monitor_id: id.clone(),
-                label: w.label.clone(),
-                audio_reactive: w.audio_reactive,
-                css_size: w.css_size,
-                last_cursor: w.last_cursor,
-            })
+        // 4. Audio frames + cursor events for playing Web pages. Snapshot under
+        // `WINDOWS`, drop the guard, then filter by the host's per-monitor pause:
+        // the guard temporary of a single chained expression would otherwise stay
+        // held across `playing()` (host lock), inverting the host-before-WINDOWS
+        // lock order used everywhere else.
+        let snapshot: Vec<LiveWebPage> = {
+            let windows = WINDOWS.lock();
+            windows
+                .iter()
+                .filter(|(_, w)| w.kind == WebviewKind::Web && w.loaded)
+                .map(|(id, w)| LiveWebPage {
+                    monitor_id: id.clone(),
+                    label: w.label.clone(),
+                    host_token: w.host_token.clone(),
+                    audio_reactive: w.audio_reactive,
+                    css_size: w.css_size,
+                    last_cursor: w.last_cursor,
+                    load_generation: w.load_generation,
+                })
+                .collect()
+        };
+        let live: Vec<LiveWebPage> = snapshot
+            .into_iter()
+            .filter(|page| playing(&page.monitor_id))
             .collect();
         if !live.is_empty() {
             let now = Instant::now();
@@ -1271,14 +3196,33 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             for page in &live {
                 let sample = cursor.poll(&geoms, &page.monitor_id);
                 let (w, h) = page.css_size;
+                // Advance `last_cursor` only when every transition actually dispatched:
+                // a failed/off-origin eval must be retried next pass, not recorded as
+                // delivered (the page would miss the enter/leave edge forever).
+                let mut all_dispatched = true;
                 for (kind, pos) in cursor_transitions(page.last_cursor, sample) {
                     match cursor_event_js(kind, f64::from(pos[0]) * w, f64::from(pos[1]) * h) {
-                        Ok(js) => eval(&app, &page.label, &js),
-                        Err(err) => tracing::debug!("cursor event: {err}"),
+                        Ok(js) => {
+                            all_dispatched &= eval(&app, &page.label, &js);
+                        }
+                        Err(err) => {
+                            tracing::debug!("cursor event: {err}");
+                            all_dispatched = false;
+                        }
                     }
                 }
-                if let Some(win) = WINDOWS.lock().get_mut(&page.monitor_id) {
-                    win.last_cursor = sample;
+                if all_dispatched {
+                    // Key by label + the snapshot's host token, not the monitor id:
+                    // a replacement window under the same monitor id must not inherit
+                    // this page's cursor state (its transitions would be computed
+                    // against a cursor position it never saw).
+                    if let Some(win) = WINDOWS.lock().values_mut().find(|w| {
+                        w.label == page.label
+                            && w.host_token == page.host_token
+                            && w.load_generation == page.load_generation
+                    }) {
+                        win.last_cursor = sample;
+                    }
                 }
             }
         }
@@ -1292,6 +3236,26 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
 mod tests {
     use super::*;
     use crate::models::UniversalAdjustments;
+
+    #[test]
+    fn data_keys_are_stable_and_per_wallpaper() {
+        assert_eq!(
+            wallpaper_data_key("workshop:1"),
+            wallpaper_data_key("workshop:1")
+        );
+        assert_ne!(
+            wallpaper_data_key("workshop:1"),
+            wallpaper_data_key("workshop:2")
+        );
+        assert_ne!(
+            wallpaper_data_key_hex("workshop:1"),
+            wallpaper_data_key_hex("local:1")
+        );
+        // The ready-token init script must not contain a literal token.
+        let script = ready_token_script();
+        assert!(!script.contains("__truongpaper_ready__?t=") || script.contains("?t=' + token"));
+        assert!(script.contains("__truongpaper_set_ready_token"));
+    }
 
     #[test]
     fn navigation_is_limited_to_our_own_origin() {
@@ -1308,6 +3272,11 @@ mod tests {
         for bad in [
             "https://example.com/",
             "http://wpe.localhost.evil.example/",
+            // A non-default port is a different origin: the JS guard's
+            // `location.host` includes it, so Rust must reject it too.
+            "http://wpe.localhost:9090/index.html",
+            "https://wpe.localhost:9090/a/b.html",
+            "wpe://localhost:9090/index.html",
             "wpe://evil/index.html",
             "file:///etc/passwd",
             "data:text/html,hi",
@@ -1334,6 +3303,153 @@ mod tests {
         ] {
             assert!(!wallpaper_navigation_allowed(&url(bad), true), "{bad}");
         }
+    }
+
+    #[test]
+    fn eval_origin_is_strict_and_scripts_are_guarded() {
+        let url = |s: &str| tauri::Url::parse(s).unwrap();
+        for ok in [
+            "wpe://localhost/index.html",
+            "http://wpe.localhost/index.html",
+            "https://wpe.localhost/a/b.html",
+        ] {
+            assert!(wallpaper_origin_allowed(&url(ok)), "{ok}");
+        }
+        for bad in [
+            "https://example.com/",
+            "http://wpe.localhost.evil.example/",
+            // Port-bearing hosts: `location.host` in the page includes a
+            // non-default port, so the guarded scripts no-op there — the
+            // Rust gate must refuse the same origins instead of passing
+            // the page and recording it loaded on eval success.
+            "http://wpe.localhost:9090/index.html",
+            "https://wpe.localhost:8443/a/b.html",
+            "wpe://localhost:9090/index.html",
+            "wpe://evil/index.html",
+            "wpe://localhost@evil/x",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "about:blank",
+        ] {
+            assert!(!wallpaper_origin_allowed(&url(bad)), "{bad}");
+        }
+        // Ready handshake needs this build's token on our origin.
+        let token = next_ready_token();
+        assert!(is_ready_path(&url("wpe://localhost/__truongpaper_ready__")));
+        assert!(is_ready_signal(
+            &url(&format!("wpe://localhost/__truongpaper_ready__?t={token}")),
+            &token
+        ));
+        assert!(!is_ready_signal(
+            &url("wpe://localhost/__truongpaper_ready__"),
+            &token
+        ));
+        assert!(!is_ready_signal(
+            &url("wpe://localhost/__truongpaper_ready__?t=stale-token"),
+            &token
+        ));
+        assert!(!is_ready_path(&url(
+            "https://example.com/__truongpaper_ready__"
+        )));
+        // Tokens are unique per call and JS/URL-safe.
+        let other = next_ready_token();
+        assert_ne!(token, other);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        // Guarded scripts keep the payload verbatim inside the origin block.
+        let guarded = guarded_script("window.__x?.(1);");
+        assert!(guarded.starts_with("if (((location.protocol === 'wpe:'"));
+        assert!(
+            guarded.contains("!location.port"),
+            "JS guard must carry the same port rule as the Rust origin check: {guarded}"
+        );
+        assert!(guarded.contains("window.__x?.(1);"));
+        assert!(guarded.trim_end().ends_with('}'));
+        // The ready-token script carries no literal token: the backend hands it over
+        // through the setter after load, and the signal polls for it.
+        let ready_script = ready_token_script();
+        assert!(!ready_script.contains(&token), "token must not be embedded");
+        assert!(ready_script.contains("__truongpaper_set_ready_token"));
+        assert!(ready_script.contains("?t=' + token"));
+    }
+
+    #[test]
+    fn on_load_history_keeps_latest_value_per_property_key() {
+        fn dispatch(props: &str) -> String {
+            format!("window.__truongpaper_dispatch_properties({props}, null);")
+        }
+        let mut scripts = vec![dispatch(r#"{"a":{"value":1},"b":{"value":2}}"#)];
+        // A later forward for `a` shrinks the earlier one to just `b`.
+        record_on_load_script(&mut scripts, &dispatch(r#"{"a":{"value":3}}"#));
+        assert_eq!(
+            scripts,
+            vec![
+                dispatch(r#"{"b":{"value":2}}"#),
+                dispatch(r#"{"a":{"value":3}}"#),
+            ]
+        );
+        // Re-forwarding an identical script collapses to one (latest) copy.
+        record_on_load_script(&mut scripts, &dispatch(r#"{"a":{"value":3}}"#));
+        assert_eq!(scripts.len(), 2);
+        // A files snapshot supersedes earlier files snapshots entirely.
+        record_on_load_script(
+            &mut scripts,
+            "window.__truongpaper_files_by_prop = {\"d\":[\"x\"]};",
+        );
+        record_on_load_script(
+            &mut scripts,
+            "window.__truongpaper_files_by_prop = {\"d\":[\"y\"]};",
+        );
+        assert_eq!(
+            scripts
+                .iter()
+                .filter(|s| s.contains("files_by_prop"))
+                .count(),
+            1
+        );
+        // The history stays bounded under a forward flood.
+        for i in 0..(MAX_ON_LOAD_HISTORY * 3) {
+            record_on_load_script(&mut scripts, &format!("forward({i});"));
+        }
+        assert!(scripts.len() <= MAX_ON_LOAD_HISTORY);
+    }
+
+    #[test]
+    fn dispatch_mentioning_files_token_is_not_a_files_snapshot() {
+        let files = "window.__truongpaper_files_by_prop = {\"d\":[\"x\"]};";
+        let mut scripts = vec![files.to_string()];
+        // A property dispatch whose JSON payload mentions the files token:
+        // it strips earlier dispatch keys, but must not supersede the real
+        // files assignment recorded before it.
+        record_on_load_script(
+            &mut scripts,
+            r#"window.__truongpaper_dispatch_properties({"note":{"value":"__truongpaper_files_by_prop"}, "a":{"value":1}}, null);"#,
+        );
+        assert!(
+            scripts.iter().any(|s| s == files),
+            "real files assignment survives a token-mentioning dispatch: {scripts:?}"
+        );
+        assert!(is_files_by_prop_script(files));
+        assert!(!is_files_by_prop_script(
+            r#"window.__truongpaper_dispatch_properties({"note":"window.__truongpaper_files_by_prop = {};"}, null);"#
+        ));
+        assert!(!is_files_by_prop_script(
+            "window.__truongpaper_files_by_prop;"
+        ));
+        // A later genuine files snapshot still supersedes the earlier one only.
+        record_on_load_script(
+            &mut scripts,
+            "window.__truongpaper_files_by_prop = {\"d\":[\"y\"]};",
+        );
+        assert_eq!(
+            scripts
+                .iter()
+                .filter(|s| is_files_by_prop_script(s))
+                .count(),
+            1
+        );
+        assert!(scripts
+            .iter()
+            .any(|s| s.contains("__truongpaper_dispatch_properties")));
     }
 
     #[test]
@@ -1365,20 +3481,20 @@ mod tests {
     #[test]
     fn pause_scripts_per_kind() {
         assert_eq!(
-            pause_script(WebviewKind::Video, true),
+            pause_script(WebviewKind::Video, true, "tok"),
             "window.__truongpaper_set_paused(true);"
         );
         assert_eq!(
-            pause_script(WebviewKind::Video, false),
+            pause_script(WebviewKind::Video, false, "tok"),
             "window.__truongpaper_set_paused(false);"
         );
         assert_eq!(
-            pause_script(WebviewKind::Web, true),
-            "window.__truongpaper_set_paused?.(true);"
+            pause_script(WebviewKind::Web, true, "tok"),
+            "window.__truongpaper_set_paused?.(\"tok\", true);"
         );
         assert_eq!(
-            pause_script(WebviewKind::Web, false),
-            "window.__truongpaper_set_paused?.(false);"
+            pause_script(WebviewKind::Web, false, "tok"),
+            "window.__truongpaper_set_paused?.(\"tok\", false);"
         );
     }
 
@@ -1390,6 +3506,8 @@ mod tests {
             kind,
             loaded,
             paused_sent: sent,
+            host_token: format!("tok-{id}"),
+            load_generation: 0,
         };
         let windows = [
             w("A", WebviewKind::Video, true, None),
@@ -1406,7 +3524,7 @@ mod tests {
                 ("wallpaper-A".to_string(), video_set_paused_js(false), false),
                 (
                     "wallpaper-B".to_string(),
-                    pause_script(WebviewKind::Web, true),
+                    pause_script(WebviewKind::Web, true, "tok-B"),
                     true
                 ),
                 ("wallpaper-D".to_string(), video_set_paused_js(false), false),
@@ -1447,9 +3565,21 @@ mod tests {
             is_primary: x == 0,
         };
         let windows = vec![
-            ("BUILTIN".to_string(), (0.0, 0.0, 1920.0, 1080.0)),
-            ("EXT".to_string(), (1920.0, 0.0, 3840.0, 2160.0)),
-            ("GONE".to_string(), (0.0, 0.0, 1920.0, 1080.0)),
+            (
+                "BUILTIN".to_string(),
+                (0.0, 0.0, 1920.0, 1080.0),
+                "tok-builtin".to_string(),
+            ),
+            (
+                "EXT".to_string(),
+                (1920.0, 0.0, 3840.0, 2160.0),
+                "tok-ext".to_string(),
+            ),
+            (
+                "GONE".to_string(),
+                (0.0, 0.0, 1920.0, 1080.0),
+                "tok-gone".to_string(),
+            ),
         ];
         // BUILTIN switched from 2x to 1x scaling; EXT is unchanged; GONE was unplugged.
         let live = vec![
@@ -1462,21 +3592,28 @@ mod tests {
             vec![
                 GeometryUpdate::Place {
                     monitor_id: "BUILTIN".into(),
+                    host_token: "tok-builtin".into(),
                     logical: (0.0, 0.0, 3840.0, 2160.0),
                     physical: (0, 0, 3840, 2160),
                 },
                 GeometryUpdate::Place {
                     monitor_id: "EXT".into(),
+                    host_token: "tok-ext".into(),
                     logical: (3840.0, 0.0, 3840.0, 2160.0),
                     physical: (3840, 0, 3840, 2160),
                 },
                 GeometryUpdate::Close {
-                    monitor_id: "GONE".into()
+                    monitor_id: "GONE".into(),
+                    host_token: "tok-gone".into(),
                 },
             ]
         );
         // Unchanged windows are left alone unless the desktop surfaces were recreated.
-        let settled = vec![("EXT".to_string(), live[1].logical_rect())];
+        let settled = vec![(
+            "EXT".to_string(),
+            live[1].logical_rect(),
+            "tok-ext".to_string(),
+        )];
         assert!(plan_geometry_updates(&settled, &live, false).is_empty());
         assert_eq!(plan_geometry_updates(&settled, &live, true).len(), 1);
         // A failed monitor query never closes everything.
@@ -1492,13 +3629,22 @@ mod tests {
             wallpaper_id: "w1".into(),
             audio_reactive: false,
             loaded: true,
+            revealed: false,
+            awaiting_home: false,
+            home_queued_generation: None,
+            home_queued_at: None,
+            finished_home_failures: 0,
+            finished_home_at: None,
+            on_load_scripts: vec![],
             preview_ready_at: Instant::now(),
             paused_sent: None,
+            load_generation: 0,
             os_suspended: false,
             audio_sent: None,
             logical: (0.0, 0.0, 100.0, 100.0),
             css_size: (100.0, 100.0),
             last_cursor: None,
+            host_token: "tok".into(),
         };
         let host = WallpaperHost::new();
         host.set_source(
@@ -1564,6 +3710,8 @@ mod tests {
             kind,
             loaded,
             audio_sent: sent,
+            host_token: format!("tok-{id}"),
+            load_generation: 0,
         };
         let windows = [
             state("A", WebviewKind::Web, true, None),
@@ -1577,17 +3725,21 @@ mod tests {
             vec![
                 (
                     "wallpaper-A".to_string(),
-                    audio_script(WebviewKind::Web, &adj["A"])
+                    audio_script(WebviewKind::Web, &adj["A"], "tok-A")
                 ),
                 (
                     "wallpaper-B".to_string(),
-                    audio_script(WebviewKind::Web, &adj["B"])
+                    audio_script(WebviewKind::Web, &adj["B"], "tok-B")
                 ),
             ],
             "unloaded windows and windows without host state are skipped"
         );
-        assert!(plan[0].1.starts_with(&web_volume_script(0.5, false)));
-        assert!(plan[1].1.starts_with(&web_volume_script(0.5, true)));
+        assert!(plan[0]
+            .1
+            .starts_with(&web_volume_script(0.5, false, "tok-A")));
+        assert!(plan[1]
+            .1
+            .starts_with(&web_volume_script(0.5, true, "tok-B")));
         assert!(plan[0].1.contains("__truongpaper_apply_web_adjustments"));
         // A speed change alone resends the script.
         let mut faster = adj.clone();
@@ -1631,10 +3783,10 @@ mod tests {
     #[test]
     fn suspend_requests_are_sequenced_and_retried_after_a_delay() {
         let label = "seq-test-window";
-        let first = next_suspend_seq(label, true);
+        let (first, _) = next_suspend_request(label, true);
         assert!(is_latest_suspend(label, first));
         assert!(!suspend_allowed(label), "a pending suspend closes the gate");
-        let resume = next_suspend_seq(label, false);
+        let (resume, _) = next_suspend_request(label, false);
         assert!(
             !is_latest_suspend(label, first),
             "a late completion is ignored"
@@ -1645,6 +3797,32 @@ mod tests {
         assert!(suspend_gate_open(None, now));
         assert!(!suspend_gate_open(Some(now + SUSPEND_RETRY), now));
         assert!(suspend_gate_open(Some(now), now + SUSPEND_RETRY));
+    }
+
+    #[test]
+    fn load_finish_reset_invalidates_stale_suspend_outcomes() {
+        let label = "load-reset-test-window";
+        let (seq, outcome) = next_suspend_request(label, false);
+        outcome.store(SUSPEND_FAILED, Ordering::Release);
+        // Load finish for a fresh page.
+        clear_suspend_backoff(label);
+        assert!(
+            !is_latest_suspend(label, seq),
+            "a late pre-reload completion must not flip the fresh page"
+        );
+        assert!(resume_allowed(label), "fresh page gate starts open");
+        // Consuming outcomes after the reset must not re-arm the stale
+        // failed-resume backoff against the fresh page.
+        let _ = sync_suspend_outcomes();
+        assert!(
+            resume_allowed(label),
+            "stale failed outcome must not re-arm the resume backoff"
+        );
+        // Even a late store into the pre-reload outcome atomic is inert:
+        // the gate now holds a fresh pending atomic.
+        outcome.store(SUSPEND_FAILED, Ordering::Release);
+        let _ = sync_suspend_outcomes();
+        assert!(resume_allowed(label));
     }
 
     #[test]

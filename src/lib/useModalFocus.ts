@@ -1,11 +1,1717 @@
 // src/lib/useModalFocus.ts
 // Keyboard behaviour shared by modal dialogs: focus moves in, Tab stays inside,
 // Escape closes, and focus returns to the opener.
-import { useEffect, useRef, type RefObject } from 'react';
-import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from './escapeStack';
+import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
+import { captureEscapeLayerBatchStart, escapeLayerOrder, hasNewerEscapeLayer, insertEscapeLayerBefore, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer, pushEscapeLayerBelowNewerThan, setEscapeLayerPrePushFlush } from './escapeStack';
 
 const FOCUSABLE =
-  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])';
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], area[href], [tabindex]:not([tabindex="-1"]), summary, details, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls], iframe';
+
+/** Realm-safe element checks: elements from an iframe's document fail
+ *  `instanceof` against this realm's constructors, so resolve the constructor
+ *  from the element's own `ownerDocument.defaultView`. */
+function isInputElement(el: HTMLElement): el is HTMLInputElement {
+  const Ctor = el.ownerDocument?.defaultView?.HTMLInputElement
+    ?? (typeof HTMLInputElement !== 'undefined' ? HTMLInputElement : undefined);
+  return Ctor ? el instanceof Ctor : false;
+}
+
+function isIframeElement(el: HTMLElement): el is HTMLIFrameElement {
+  const Ctor = el.ownerDocument?.defaultView?.HTMLIFrameElement
+    ?? (typeof HTMLIFrameElement !== 'undefined' ? HTMLIFrameElement : undefined);
+  return Ctor ? el instanceof Ctor : false;
+}
+
+/** Strict integer parse of the `tabindex` attribute: only an optional sign and
+ *  digits (HTML ASCII whitespace may surround them) is a valid integer; anything
+ *  else (`""`, `"abc"`, `"1.5"`, `"2x"`) is invalid and counts as absent, exactly
+ *  like a missing attribute — never trust the reflected `tabIndex` for it. */
+function parsedTabIndex(el: HTMLElement): number | null {
+  const attr = el.getAttribute('tabindex');
+  if (attr === null || !/^[ \t\n\f\r]*[+-]?\d+[ \t\n\f\r]*$/.test(attr)) return null;
+  const value = Number.parseInt(attr, 10);
+  return Number.isFinite(value) ? value : null;
+}
+
+/** The shadow root `node` sits in, or null for document/fragment roots. */
+function shadowRootOf(node: Node): ShadowRoot | null {
+  try {
+    const root = node.getRootNode() as ShadowRoot | null;
+    return root && 'host' in root ? root : null;
+  } catch { return null; }
+}
+
+/** Composed-tree parent: an assigned slot wins over the light parent, and a shadow
+ *  root's host continues the walk — so shadow/slot boundaries are transparent. */
+function composedParent(node: Element): Element | null {
+  try {
+    const slot = (node as HTMLElement).assignedSlot as Element | null | undefined;
+    if (slot) return slot;
+  } catch { /* fall through to the parent chain */ }
+  try {
+    if (node.parentElement) return node.parentElement;
+  } catch { /* fall through to the host chain */ }
+  return shadowRootOf(node)?.host ?? null;
+}
+
+/** Whether `ancestor` composed-contains `el` (crossing shadow/slot boundaries,
+ *  which `Node.contains` does not). */
+function composedContains(ancestor: Element, el: Element): boolean {
+  let node: Element | null = el;
+  const seen = new Set<Element>();
+  while (node && !seen.has(node)) {
+    if (node === ancestor) return true;
+    seen.add(node);
+    node = composedParent(node);
+  }
+  return false;
+}
+
+/** The deepest active element in `doc`, descending through open shadow roots:
+ *  `document.activeElement` stops at the host, so shadow focus is otherwise
+ *  invisible to flat-tree comparisons. */
+function deepActiveElement(doc: Document | null | undefined): Element | null {
+  try {
+    let el: Element | null = doc?.activeElement ?? null;
+    const seen = new Set<Element>();
+    while (el && !seen.has(el)) {
+      seen.add(el);
+      let inner: Element | null = null;
+      try { inner = (el as HTMLElement).shadowRoot?.activeElement ?? null; } catch { inner = null; }
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  } catch {
+    try { return doc?.activeElement ?? null; } catch { return null; }
+  }
+}
+
+/** Every element of the flat (composed) tree under `root`, in flat-tree order:
+ *  shadow-root children for hosts, assigned nodes for slots. */
+function flatElements(root: Element): Element[] {
+  const out: Element[] = [];
+  const seen = new Set<Element>();
+  const visit = (node: Element): void => {
+    if (seen.has(node)) return;
+    seen.add(node);
+    out.push(node);
+    const el = node as HTMLElement;
+    if (el.tagName === 'SLOT') {
+      let assigned: Node[] = [];
+      try {
+        const slot = el as unknown as HTMLSlotElement;
+        if (typeof slot.assignedNodes === 'function') assigned = slot.assignedNodes({ flatten: true });
+      } catch { assigned = []; }
+      if (assigned.length > 0) {
+        for (const child of assigned) {
+          if (child.nodeType === 1) visit(child as Element);
+        }
+        return;
+      }
+    }
+    let shadow: ShadowRoot | null = null;
+    try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
+    if (shadow) {
+      for (const child of [...shadow.children]) visit(child);
+      return;
+    }
+    for (const child of [...el.children]) visit(child);
+  };
+  visit(root);
+  return out;
+}
+
+/** The topmost composed ancestor of `el` (its flat-tree root element). */
+function topmostComposedAncestor(el: Element): Element {
+  let node: Element = el;
+  const seen = new Set<Element>();
+  for (;;) {
+    if (seen.has(node)) return node;
+    seen.add(node);
+    const parent = composedParent(node);
+    if (!parent || parent === node) return node;
+    node = parent;
+  }
+}
+
+/** Whether `el` is a reading-flow container: a `reading-flow` declaration other
+ *  than the default `normal` (inline style text first — jsdom drops the unknown
+ *  property from computed style — then the computed value where supported). */
+/** Strip a trailing `!important` priority (and normalize case/whitespace) so
+ *  an inline `reading-flow: normal !important` is judged by its VALUE —
+ *  comparing the raw captured text misclassified it as a reading-flow
+ *  container. */
+function stripImportantPriority(value: string): string {
+  return value.trim().toLowerCase().replace(/\s*!\s*important\s*$/, '').trim();
+}
+
+function isReadingFlowContainer(el: Element): boolean {
+  try {
+    const styleAttr = (el as HTMLElement).getAttribute?.('style') ?? '';
+    // Parse declarations properly: only a real `reading-flow` property at a
+    // declaration boundary counts (a `--reading-flow` custom property must
+    // not match), and among duplicate declarations the last one of the
+    // winning priority wins (!important beats normal, as in the cascade) —
+    // a first-match regex misclassified both duplicates and customs.
+    let chosen: string | null = null;
+    let chosenImportant = false;
+    for (const match of styleAttr.matchAll(/(?:^|;)\s*reading-flow\s*:\s*([^;]*)/gi)) {
+      const rawValue = match[1] ?? '';
+      const important = /!\s*important\s*$/i.test(rawValue);
+      if (chosen === null || important === chosenImportant || (important && !chosenImportant)) {
+        chosen = stripImportantPriority(rawValue);
+        chosenImportant = important;
+      }
+    }
+    // Only a VALID explicit inline value is authoritative: CSS-wide
+    // keywords (inherit/initial/unset/revert…), var()/calc() references,
+    // empty declarations (dropped at parse) and invalid values all fall
+    // through to the computed style, which resolves what the stylesheet
+    // actually applies. Treating any non-'normal' captured text as a
+    // reading-flow container misclassified all of those.
+    if (chosen !== null && chosen !== '') {
+      // The complete valid set is SINGLE keywords only (incl. the hyphenated
+      // layout keywords): space-separated combos are invalid declarations
+      // and must fall through to the computed style, and a lone hyphenated
+      // keyword is a real container the computed style may not report.
+      const tokens = chosen.split(/\s+/).filter(Boolean);
+      // The spec's reading-flow keyword set ONLY (CSS Reading Flow): values
+      // like `columns` / `rows` / `flex-source-order` are not valid
+      // keywords — keeping them made an invalid declaration count as a
+      // reading-flow container from the inline text alone. `source-order`
+      // IS in the current keyword set and must validate inline.
+      const validValues = new Set([
+        'normal', 'source-order',
+        'flex-visual', 'flex-flow',
+        'grid-rows', 'grid-columns', 'grid-order',
+      ]);
+      if (tokens.length === 1 && validValues.has(tokens[0])) {
+        return tokens[0] !== 'normal';
+      }
+    }
+  } catch { /* fall through to computed style */ }
+  try {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingFlow?: string }).readingFlow;
+      const value = raw ? stripImportantPriority(raw) : raw;
+      if (value && value !== 'normal') return true;
+    }
+  } catch { /* not a reading-flow container */ }
+  return false;
+}
+
+/** The element's `reading-order` value (integer, default 0): the inline
+ *  style declaration wins (last winning declaration, like the cascade for
+ *  duplicates), then the computed value where the engine reports it.
+ *  Only meaningful inside a reading-flow container — the tab-order sort
+ *  applies it there as the PRIMARY key (before rect and DOM order), per
+ *  the reading-flow spec's simplified traversal. */
+/** An element's explicit INLINE integer declaration for `property`
+ *  (last winning declaration, !important beats normal like the cascade),
+ *  or null when no valid inline declaration exists — distinguishing an
+ *  explicit `0` from "not specified", which the computed style's default
+ *  makes indistinguishable. */
+function parseInlineIntegerDeclaration(el: Element, property: string): number | null {
+  try {
+    const styleAttr = (el as HTMLElement).getAttribute?.('style') ?? '';
+    let chosen: string | null = null;
+    let chosenImportant = false;
+    const pattern = new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;]*)`, 'gi');
+    for (const match of styleAttr.matchAll(pattern)) {
+      const rawValue = match[1] ?? '';
+      const important = /!\s*important\s*$/i.test(rawValue);
+      if (chosen === null || important === chosenImportant || (important && !chosenImportant)) {
+        chosen = rawValue;
+        chosenImportant = important;
+      }
+    }
+    if (chosen !== null) {
+      const value = stripImportantPriority(chosen);
+      if (/^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
+      // An invalid inline value drops the declaration: no explicit value.
+    }
+  } catch { /* no explicit inline value */ }
+  return null;
+}
+
+function readingOrderOf(el: Element | null): number {
+  if (!el) return 0;
+  const inline = parseInlineIntegerDeclaration(el, 'reading-order');
+  if (inline !== null) return inline;
+  try {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingOrder?: string }).readingOrder;
+      const value = raw ? stripImportantPriority(raw) : raw;
+      if (value && /^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
+    }
+  } catch { /* not a reading-order item */ }
+  return 0;
+}
+
+/** Effective reading-order for flow sorting: the nearest ancestor-or-self
+ *  (within `scopeEl`, exclusive) carrying an explicit reading-order
+ *  decides — a wrapper's reading-order positions ALL its descendant stops
+ *  (the wrapper is the reading-flow item), not just the wrapper itself.
+ *  Falls back to the element's own (computed) reading-order. */
+/** Explicit reading-order of ONE element: inline declaration, else the
+ *  COMPUTED value when the engine reports a non-empty integer (a stylesheet
+ *  rule on a wrapper counts; an absent/empty computed value does not). */
+function explicitReadingOrderOf(el: Element | null): number | null {
+  if (!el) return null;
+  const inline = parseInlineIntegerDeclaration(el, 'reading-order');
+  if (inline !== null) return inline;
+  try {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingOrder?: string }).readingOrder;
+      const value = raw ? stripImportantPriority(raw) : raw;
+      if (value && /^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
+    }
+  } catch { /* no computed value */ }
+  return null;
+}
+
+function effectiveReadingOrderOf(el: Element | null, scopeEl: Element | null): number {
+  if (!el) return 0;
+  let node: Element | null = el;
+  const seen = new Set<Element>();
+  while (node && node !== scopeEl && !seen.has(node)) {
+    seen.add(node);
+    const explicit = explicitReadingOrderOf(node);
+    if (explicit !== null) return explicit;
+    node = composedParent(node);
+  }
+  return readingOrderOf(el);
+}
+
+/** The element's own CSS `order` value (integer, default 0) for the
+ *  order-modified tie-break in reading-flow scopes. */
+function cssOrderOf(el: Element | null): number {
+  if (!el) return 0;
+  const inline = parseInlineIntegerDeclaration(el, 'order');
+  if (inline !== null) return inline;
+  try {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { order?: string }).order;
+      const value = raw ? stripImportantPriority(raw) : raw;
+      if (value && /^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
+    }
+  } catch { /* default order */ }
+  return 0;
+}
+
+function isPopoverElement(node: Element): boolean {
+  try { return (node as HTMLElement).hasAttribute?.('popover') ?? false; } catch { return false; }
+}
+
+/** The element a popover declares as its target — the native
+ *  `popoverTargetElement` (the actual invoker for popover-target buttons),
+ *  where the engine/fixture exposes it. */
+function popoverTargetElementOf(el: Element): Element | null {
+  try {
+    const target = (el as HTMLElement & { popoverTargetElement?: unknown }).popoverTargetElement;
+    return target && typeof target === 'object' ? (target as Element) : null;
+  } catch { return null; }
+}
+
+/** Actual-invoker cache, recorded AT TOGGLE TIME: a capture-phase click on
+ *  a popover target (the invoker element itself, even when the click lands
+ *  on its contents or inside a shadow tree) and a `toggle` event carrying
+ *  the native `popoverTargetElement` both pin WHICH trigger opened a given
+ *  popover, instead of guessing the first `popovertarget` match in tree
+ *  order when several triggers name the same popover. */
+const popoverInvokerCache = new WeakMap<Element, Element>();
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  const rememberPopoverInvoker = (invoker: Element, popover: Element): void => {
+    try { popoverInvokerCache.set(popover, invoker); } catch { /* gone */ }
+  };
+  document.addEventListener('click', (event) => {
+    try {
+      // composedPath is a FUNCTION: its `.length` is its arity (0), never the
+      // path length — calling it (guarded) is the only way to see the actual
+      // path, so contents/shadow clicks cache the real invoker instead of
+      // only ever examining the retargeted target.
+      let path: Array<EventTarget | null>;
+      try {
+        path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+      } catch { path = [event.target]; }
+      if (!Array.isArray(path) || path.length === 0) path = [event.target];
+      for (const node of path) {
+        if (!node || typeof node !== 'object' || !('getAttribute' in node)) continue;
+        const candidate = node as HTMLElement;
+        let popover: Element | null = popoverTargetElementOf(candidate);
+        if (!popover) {
+          const targetId = candidate.getAttribute?.('popovertarget');
+          if (targetId) popover = elementByIdInTreeRoot(candidate, targetId);
+        }
+        if (popover) { rememberPopoverInvoker(candidate, popover); break; }
+      }
+    } catch { /* invoker tracking is best-effort */ }
+  }, true);
+  document.addEventListener('toggle', (event) => {
+    try {
+      const popover = event.target as Element | null;
+      if (!popover) return;
+      // Clear the cached invoker on close: a detached/repointed trigger from
+      // a previous open must never preempt the next open's scan.
+      const newState = (event as unknown as { newState?: unknown }).newState;
+      if (newState === 'closed') {
+        try { popoverInvokerCache.delete(popover); } catch { /* gone */ }
+        return;
+      }
+      const invoker = popoverTargetElementOf(popover);
+      if (invoker) rememberPopoverInvoker(invoker, popover);
+    } catch { /* invoker tracking is best-effort */ }
+  }, true);
+}
+
+/** Every element in the composed tree under `root`, PLUS light-DOM children
+ *  a shadow host short-circuits in the flat tree (unassigned light children,
+ *  e.g. an unassigned popover) — deduped, shadow subtree first. */
+function allTreeElements(root: Element): Element[] {
+  const out: Element[] = [];
+  const seen = new Set<Element>();
+  const visit = (node: Element): void => {
+    if (seen.has(node)) return;
+    seen.add(node);
+    out.push(node);
+    const el = node as HTMLElement;
+    if (el.tagName === 'SLOT') {
+      let assigned: Node[] = [];
+      try {
+        const slot = el as unknown as HTMLSlotElement;
+        if (typeof slot.assignedNodes === 'function') assigned = slot.assignedNodes({ flatten: true });
+      } catch { assigned = []; }
+      for (const child of assigned) {
+        if (child.nodeType === 1) visit(child as Element);
+      }
+    }
+    let shadow: ShadowRoot | null = null;
+    try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
+    if (shadow) {
+      for (const child of [...shadow.children]) visit(child);
+    }
+    for (const child of [...el.children]) visit(child);
+  };
+  visit(root);
+  return out;
+}
+
+/** Resolve `id` in the tree root `el` actually lives in (its document or
+ *  shadow root), never the bare ownerDocument: duplicate ids across shadow
+ *  roots must resolve to the candidate's own tree, first-in-tree there. */
+function elementByIdInTreeRoot(el: Element, id: string): Element | null {
+  if (!id) return null;
+  try {
+    const root = el.getRootNode?.() as (Node & { getElementById?: unknown }) | null;
+    if (root && typeof root.getElementById === 'function') {
+      const hit = (root.getElementById as (id: string) => unknown)(id);
+      return hit && typeof hit === 'object' ? hit as Element : null;
+    }
+    const searchRoot: Element = root && typeof root === 'object' && 'tagName' in (root as object)
+      ? root as unknown as Element : el;
+    for (const candidate of allTreeElements(searchRoot)) {
+      if ((candidate as HTMLElement).id === id) return candidate;
+    }
+    return null;
+  } catch { return null; }
+}
+
+/** Whether a cached invoker still targets `popover`: still connected, and
+ *  its declared target (native back-pointer, its popover's own
+ *  popoverTargetElement, or its tree-root-resolved `popovertarget`) still
+ *  names this popover. A detached or repointed trigger fails here so the
+ *  caller rescans instead of splicing after a stale invoker. */
+function cachedInvokerStillTargets(cached: Element, popover: Element): boolean {
+  try {
+    if ((cached as HTMLElement).isConnected === false) return false;
+  } catch { return false; }
+  try {
+    if (popoverTargetElementOf(popover) === cached) return true;
+    const direct = popoverTargetElementOf(cached);
+    if (direct) return direct === popover;
+    const attr = (cached as HTMLElement).getAttribute?.('popovertarget');
+    if (attr) {
+      const resolved = elementByIdInTreeRoot(cached, attr);
+      if (resolved) return resolved === popover;
+      return attr === (popover as HTMLElement).id && !!(popover as HTMLElement).id;
+    }
+    return false;
+  } catch { return false; }
+}
+
+/** The actual invoker for `popover`, in authority order: its own
+ *  `popoverTargetElement`, a still-valid toggle-time cached invoker, then
+ *  (preferred candidates first, then the whole document) an element whose
+ *  `popoverTargetElement` is this popover, then a `popovertarget` match
+ *  resolved in the CANDIDATE's tree root (duplicate ids across shadow
+ *  roots never misresolve to this popover). */
+function findPopoverTrigger(popover: Element, preferredCandidates: Iterable<Element> = []): HTMLElement | null {
+  try {
+    const direct = popoverTargetElementOf(popover);
+    if (direct) return direct as HTMLElement;
+    const cached = popoverInvokerCache.get(popover);
+    if (cached) {
+      if (cachedInvokerStillTargets(cached, popover)) return cached as HTMLElement;
+      try { popoverInvokerCache.delete(popover); } catch { /* gone */ }
+    }
+    const id = (popover as HTMLElement).id;
+    const seen = new Set<Element>();
+    // Candidate lists in authority order (preferred, document, own tree),
+    // deduped across lists. Lists are taken lazily, in order, so an early
+    // exact hit still short-circuits the wider scans.
+    const lists: Element[][] = [];
+    const takeList = (candidates: Iterable<Element>): Element[] => {
+      const list = [...candidates].filter((c) => {
+        if (seen.has(c)) return false;
+        seen.add(c);
+        return true;
+      });
+      lists.push(list);
+      return list;
+    };
+    const scanNative = (list: Element[]): HTMLElement | null => {
+      for (const candidate of list) {
+        try { if (popoverTargetElementOf(candidate) === popover) return candidate as HTMLElement; } catch { /* keep scanning */ }
+      }
+      return null;
+    };
+    // `exact` pass: the candidate's `popovertarget` resolves (in the
+    // CANDIDATE's tree root) to THIS popover. Unresolved pass (below): no
+    // resolution in the candidate's tree at all, but the attribute still
+    // names this popover's id (cross-tree/portaled). Exact candidates must
+    // win over unresolved ones wherever they sit in the lists — an
+    // unresolved match earlier in tree order previously preempted a later
+    // exact same-tree candidate.
+    const scanAttr = (list: Element[], exact: boolean): HTMLElement | null => {
+      if (!id) return null;
+      for (const candidate of list) {
+        try {
+          if ((candidate as HTMLElement).getAttribute?.('popovertarget') !== id) continue;
+          const resolved = elementByIdInTreeRoot(candidate, id);
+          if (exact ? resolved === popover : !resolved) return candidate as HTMLElement;
+        } catch { /* keep scanning */ }
+      }
+      return null;
+    };
+    const scanExact = (list: Element[]): HTMLElement | null =>
+      scanNative(list) ?? scanAttr(list, true);
+    const fromPreferred = scanExact(takeList(preferredCandidates));
+    if (fromPreferred) return fromPreferred;
+    const docRoot = popover.ownerDocument?.documentElement;
+    if (docRoot) {
+      const fromDoc = scanExact(takeList(allTreeElements(docRoot)));
+      if (fromDoc) return fromDoc;
+    }
+    try {
+      const fromTree = scanExact(takeList(allTreeElements(topmostComposedAncestor(popover))));
+      if (fromTree) return fromTree;
+    } catch { /* no detached-tree candidates */ }
+    // No exact candidate anywhere: fall back to unresolved matches, in the
+    // same list order.
+    for (const list of lists) {
+      const fromUnresolved = scanAttr(list, false);
+      if (fromUnresolved) return fromUnresolved;
+    }
+    return null;
+  } catch { return null; }
+}
+
+/** Focus-navigation scope owner: the innermost scope boundary met walking the
+ *  COMPOSED ancestors — a `<slot>` element for assigned nodes (the slot's own
+ *  tabindex positions its assigned nodes, and the slot itself is not a stop
+ *  when assigned), a popover element for its contents (flattened after the
+ *  trigger), a reading-flow container for its children (reading order), else
+ *  the host of the innermost shadow tree, else the document. Positive tabindex
+ *  sorts within this scope. The shadow host is DEFERRED while walking to the
+ *  top of that shadow tree so a slot/popover/reading-flow boundary inside the
+ *  same shadow tree wins over the host. */
+function focusScopeOwner(el: Element, startNode: Element | null = el): object {
+  let node: Element | null = startNode;
+  const seen = new Set<Element>();
+  // The innermost shadow host is only a CANDIDATE: it is deferred while the
+  // walk continues to the top of the composed tree, so a slot/popover/
+  // reading-flow ancestor BEYOND the host's immediate parent (in the outer
+  // tree) still wins — returning the host at the first parent in the same
+  // tree missed those ancestors and put the shadow items in the wrong
+  // scope/order. Only when no such boundary exists up to the top does the
+  // innermost shadow host own the scope.
+  let shadowCandidate: object | null = null;
+  while (node && !seen.has(node)) {
+    seen.add(node);
+    if (node !== el) {
+      try {
+        if (node.tagName === 'SLOT') return node;
+        if (isPopoverElement(node)) return node;
+        if (isReadingFlowContainer(node)) return node;
+      } catch { /* keep walking */ }
+    }
+    const root = shadowRootOf(node);
+    if (root && !shadowCandidate) {
+      shadowCandidate = root.host ?? (root as unknown as object);
+      if (node === el && shadowCandidate === el) return shadowCandidate;
+    }
+    node = composedParent(node);
+  }
+  if (shadowCandidate) return shadowCandidate;
+  try { return el.ownerDocument ?? el.getRootNode(); } catch { return el; }
+}
+
+/** A `delegatesFocus` shadow host: focus delegation replaces the host as a
+ *  sequential stop — its shadow scope is entered at the host's position. */
+function isDelegatesFocusHost(el: HTMLElement): boolean {
+  try {
+    const shadow = el.shadowRoot as (ShadowRoot & { delegatesFocus?: boolean }) | null;
+    return shadow?.delegatesFocus === true;
+  } catch { return false; }
+}
+
+/** Chrome's scroll-container rule: an element with no explicit tabindex, with
+ *  scrollable overflow (`auto`/`scroll`/`overlay`) that actually overflows,
+ *  and no focusable descendants is itself a natural sequential stop. */
+/** Scroll-container checks currently on the stack: `tabbableIn(el)` below
+ *  re-evaluates `el` itself (collectFocusable/isTabbable), which would
+ *  recurse forever without this guard — a re-entrant check for the same
+ *  element reads as "not (yet) a scroll stop", which is exactly right for
+ *  the descendant test (the element under test is excluded there anyway). */
+const scrollStopChecksInProgress = new Set<HTMLElement>();
+function isScrollContainerStop(el: HTMLElement): boolean {
+  try {
+    if (scrollStopChecksInProgress.has(el)) return false;
+    if (parsedTabIndex(el) !== null) return false;
+    if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return false;
+    const style = window.getComputedStyle(el);
+    const scrollable = [style.overflow, style.overflowX, style.overflowY]
+      .some((v) => v === 'auto' || v === 'scroll' || v === 'overlay');
+    if (!scrollable) return false;
+    if (!(el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) return false;
+    // Descendant test via the real tabbable list: a descendant that merely
+    // MATCHES the focusable selector (hidden input, inert/disabled-by-
+    // ancestor, non-representative radio, editing-host content…) is not a
+    // tab stop and must not suppress the scroll container's own stop.
+    scrollStopChecksInProgress.add(el);
+    try {
+      return !tabbableIn(el).some((descendant) => descendant !== el);
+    } finally {
+      scrollStopChecksInProgress.delete(el);
+    }
+  } catch { return false; }
+}
+
+/** Whether a flat-tree ancestor-or-self is a modal dialog whose OUTSIDE ancestors
+ *  must not inert its contents (the walk stops here). */
+function isModalDialogStop(node: Element): boolean {
+  try {
+    if (node.tagName === 'DIALOG') {
+      // ONLY a top-layer modal dialog stops the inert walk: a merely OPEN
+      // (show()) non-modal dialog does not escape ancestor inert. Where
+      // `:modal` is unsupported (selector throws), fall back to `open`.
+      try { return node.matches(':modal'); } catch { return (node as unknown as HTMLDialogElement).open === true; }
+    }
+    // Custom (div) dialogs: role=dialog/alertdialog + aria-modal marks a
+    // modal stop; `hasInertAncestorOrSelf` then lets only the TOPMOST such
+    // stop (last in document order — the top of the modal stack) escape
+    // ancestor inert. (alertdialog is the other modal dialog role — the
+    // confirm/trust prompts use it — and stops the walk exactly like dialog.)
+    // `role` is a space-separated TOKEN LIST (ASCII case-insensitive): the
+    // first VALID role token decides — an unrecognized token is skipped,
+    // a recognized non-dialog role (button, link, …) is authoritative and
+    // stops the search. `aria-modal` is an enumerated attribute compared
+    // ASCII case-insensitively (`"TRUE"` is true).
+    const roleTokens = (node.getAttribute?.('role') ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const KNOWN_NON_DIALOG_ROLES = new Set([
+      'alert', 'application', 'article', 'banner', 'blockquote', 'button', 'caption', 'cell', 'checkbox', 'code',
+      'columnheader', 'combobox', 'complementary', 'contentinfo', 'definition', 'deletion', 'directory',
+      'document', 'emphasis', 'feed', 'figure', 'form', 'generic', 'graphics-document', 'graphics-object', 'graphics-symbol', 'grid', 'gridcell', 'group', 'heading',
+      'img', 'insertion', 'link', 'list', 'listbox', 'listitem', 'log', 'main', 'marquee', 'math', 'menu',
+      'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'meter', 'navigation', 'none', 'note',
+      'option', 'paragraph', 'presentation', 'progressbar', 'radio', 'radiogroup', 'region', 'row',
+      'rowgroup', 'rowheader', 'scrollbar', 'search', 'searchbox', 'separator', 'slider', 'spinbutton',
+      'status', 'strong', 'subscript', 'superscript', 'switch', 'tab', 'table', 'tablist', 'tabpanel',
+      'term', 'textbox', 'time', 'timer', 'toolbar', 'tooltip', 'tree', 'treegrid', 'treeitem',
+    ]);
+    let modalRole = false;
+    for (const token of roleTokens) {
+      if (token === 'dialog' || token === 'alertdialog') { modalRole = true; break; }
+      if (KNOWN_NON_DIALOG_ROLES.has(token)) break;
+      // Unrecognized token: not a valid role token — keep scanning.
+    }
+    const ariaModal = (node.getAttribute?.('aria-modal') ?? '').trim().toLowerCase();
+    if (modalRole && ariaModal === 'true') return true;
+  } catch { /* not a stop */ }
+  return false;
+}
+
+/** The topmost still-open modal scope's dialog element, by ESCAPE-STACK
+ *  order (the actual top layer) — not flat DOM order, where a later-in-DOM
+ *  lower modal (portaled under the real top) would win and misjudge the
+ *  real top as inert (no tabbables). Null when no scope is open. */
+function topmostModalDialogElementFromStack(): Element | null {
+  try {
+    const order = escapeLayerOrder();
+    let bestAt = -1;
+    let best: { dialogRef: RefObject<HTMLElement | null> } | null = null;
+    for (const scope of openModalScopes) {
+      const at = scope.token ? order.indexOf(scope.token) : -1;
+      if (at > bestAt) { bestAt = at; best = scope; }
+    }
+    return best?.dialogRef.current ?? null;
+  } catch { return null; }
+}
+
+/** Flat-tree inert check: `closest('[inert]')` stops at shadow boundaries, so walk
+ *  composed ancestors (slots/hosts). Only the TOPMOST modal dialog escapes
+ *  ancestor inert: an inert ancestor BELOW the first modal stop (inside the
+ *  dialog) always applies; an inert ancestor ABOVE the nearest modal stop is
+ *  ignored only when that nearest stop IS the document's topmost (last) modal
+ *  dialog — content of a lower, non-topmost modal does not escape inert
+ *  ancestors above its own dialog. */
+function hasInertAncestorOrSelf(el: Element): boolean {
+  let node: Element | null = el;
+  const seen = new Set<Element>();
+  let inertBeforeModal = false;
+  let inertAfterModal = false;
+  const modalStops: Element[] = [];
+  while (node && !seen.has(node)) {
+    seen.add(node);
+    try {
+      if (node.hasAttribute?.('inert')) {
+        if (modalStops.length === 0) inertBeforeModal = true;
+        else inertAfterModal = true;
+      }
+    } catch { /* keep walking */ }
+    if (isModalDialogStop(node)) modalStops.push(node);
+    node = composedParent(node);
+  }
+  if (inertBeforeModal) return true;
+  if (modalStops.length === 0 || !inertAfterModal) return false;
+  // The topmost modal dialog from the escape-layer stack (actual top), not
+  // the last aria-modal in flat DOM order (a hidden/later lower modal would
+  // win there and misjudge the real top as inert). Only when it is this
+  // element's NEAREST modal ancestor does the inert above it not apply.
+  const stackTop = topmostModalDialogElementFromStack();
+  if (stackTop) return modalStops[0] !== stackTop;
+  let topmost: Element | null = null;
+  try {
+    const rootEl = el.ownerDocument?.documentElement;
+    if (rootEl) {
+      for (const candidate of flatElements(rootEl)) {
+        if (isModalDialogStop(candidate)) topmost = candidate;
+      }
+    }
+  } catch { topmost = null; }
+  return !(topmost && modalStops[0] === topmost);
+}
+
+/** Whether `el` is rendered-visible per computed style along its composed
+ *  ancestors (display/content-visibility/hidden, nearest specified visibility). */
+function isVisiblyRendered(el: Element): boolean {
+  try {
+    if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return true;
+    let node: Element | null = el;
+    const seen = new Set<Element>();
+    let visibilityDecided = false;
+    while (node && !seen.has(node)) {
+      seen.add(node);
+      let style: CSSStyleDeclaration;
+      try { style = window.getComputedStyle(node as HTMLElement); } catch { return true; }
+      const styled = style as CSSStyleDeclaration & { contentVisibility?: string };
+      if (styled.contentVisibility === 'hidden') return false;
+      if (style.display === 'none') return false;
+      if (node.hasAttribute?.('hidden') && style.display === '') return false;
+      if (!visibilityDecided && style.visibility) {
+        if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+        visibilityDecided = true;
+      }
+      node = composedParent(node);
+    }
+    return true;
+  } catch { return true; }
+}
+
+
+/** The `<img>` whose `usemap` references this area's `<map>`, if any. The reference
+ *  is the fragment after the FIRST `#` in the `usemap` value, and resolves to the
+ *  first `<map>` in tree order whose `id` OR `name` equals that fragment (an area in
+ *  a later duplicate map is not referenced). */
+function referencingImgForArea(el: HTMLElement): HTMLElement | null {
+  if (el.tagName !== 'AREA' || !el.hasAttribute('href')) return null;
+  let mapNode: HTMLElement | null = el.parentElement;
+  while (mapNode && mapNode.tagName !== 'MAP') mapNode = mapNode.parentElement;
+  if (!mapNode) return null;
+  // Flat-tree search (shadow/slot imgs included): ANY visible referencing img
+  // qualifies — return the first visible one, else the first referencing one so
+  // the map still counts as referenced (its visibility decides in `isTabbable`).
+  const flat = flatElements(topmostComposedAncestor(el));
+  const maps = flat.filter((candidate) => candidate.tagName === 'MAP');
+  const referencing: HTMLElement[] = [];
+  for (const img of flat) {
+    if (img.tagName !== 'IMG') continue;
+    const usemap = img.getAttribute('usemap');
+    if (usemap === null) continue;
+    const hashAt = usemap.indexOf('#');
+    if (hashAt < 0) continue;
+    const fragment = usemap.slice(hashAt + 1);
+    if (!fragment) continue;
+    const firstMatchingMap = maps.find(
+      (candidate) => candidate.id === fragment || candidate.getAttribute('name') === fragment,
+    );
+    if (firstMatchingMap === mapNode) referencing.push(img as HTMLElement);
+  }
+  return referencing.find((img) => isVisiblyRendered(img)) ?? referencing[0] ?? null;
+}
+
+/** An `<area href>` is a tab stop only when it sits in a `<map>` that some
+ *  `<img usemap>` in the same document references (the spec's referenced-map rule). */
+function isAreaInReferencedMap(el: HTMLElement): boolean {
+  return referencingImgForArea(el) !== null;
+}
+
+type ContentEditableState = 'host' | 'false';
+
+/** The valid specified state of a `contenteditable` attribute, or null when it
+ *  does not specify one: only `""`/`"true"`/`"plaintext-only"` are editing-host
+ *  states and only `"false"` is the false state (all ASCII case-insensitive).
+ *  Any other value is invalid and INHERITS, exactly like a missing attribute. */
+function specifiedContentEditableState(el: HTMLElement): ContentEditableState | null {
+  const attr = el.getAttribute('contenteditable');
+  if (attr === null) return null;
+  const value = attr.toLowerCase();
+  if (value === '' || value === 'true' || value === 'plaintext-only') return 'host';
+  if (value === 'false') return 'false';
+  return null;
+}
+
+/** Effective editing-host state: the nearest ancestor-or-self with a VALID
+ *  specified state decides; invalid/missing values inherit past themselves. */
+function isEditingHost(el: HTMLElement): boolean {
+  let node: HTMLElement | null = el;
+  while (node) {
+    const state = specifiedContentEditableState(node);
+    if (state) return state === 'host';
+    // Composed walk: an editing host outside the shadow tree (or across a
+    // slot) still governs shadow/slotted descendants — `parentElement`
+    // stops at the shadow root.
+    node = composedParent(node) as HTMLElement | null;
+  }
+  return false;
+}
+
+/** Whether an ancestor (excluding `el` itself) is an editing host, by the same
+ *  nearest-valid-state walk: a nearer `"false"` island breaks the host. */
+function hasEditingHostAncestor(el: HTMLElement): boolean {
+  let node = composedParent(el) as HTMLElement | null;
+  while (node) {
+    const state = specifiedContentEditableState(node);
+    if (state) return state === 'host';
+    node = composedParent(node) as HTMLElement | null;
+  }
+  return false;
+}
+
+/** Actually tabbable right now: positive/zero tabIndex, not hidden, not inert. */
+function isTabbable(el: HTMLElement): boolean {
+  // The first `summary` of a `details`, `contenteditable` (unless "false") and media
+  // with `controls` are tabbable by nature even though some engines report a default
+  // tabIndex of -1 for them (jsdom does): admit those unless an explicit `tabindex`
+  // says otherwise. Only the FIRST summary child of a details is a tab stop — later
+  // summaries are ordinary (non-tabbable) content unless given an explicit tabindex.
+  const contentEditableAttr = el.getAttribute('contenteditable');
+  const isFirstSummary = el.tagName === 'SUMMARY'
+    && el.parentElement?.tagName === 'DETAILS'
+    && [...el.parentElement.children].find((child) => child.tagName === 'SUMMARY') === el;
+  // Only a valid host state (own, or inherited through invalid/missing values)
+  // makes the element itself naturally tabbable — and only when it carries the
+  // attribute: a plain descendant of a host is part of that host's one stop,
+  // not a stop of its own. An invalid value with no host ancestor inherits
+  // non-host, and a valid `"false"` is not a host at all.
+  const editingHost = contentEditableAttr !== null && isEditingHost(el);
+  // A `details` with no `summary` child has a synthesized default summary as its
+  // first child conceptually, and that summary is a tab stop; the `details`
+  // element itself stands in for it here. A `details` WITH a summary contributes
+  // its first summary (below) and is not a stop of its own.
+  const isSummarylessDetails = el.tagName === 'DETAILS'
+    && ![...el.children].some((child) => child.tagName === 'SUMMARY');
+  // A slot is never a stop ITSELF: assigned nodes stand in its scope when
+  // present, and its FALLBACK children occupy its position when none are
+  // assigned (fallback content is rendered then) — either way the slot
+  // element positions other stops, so a slot with only fallback/text
+  // content must not become a phantom stop of its own.
+  if (el.tagName === 'SLOT') return false;
+  // A delegatesFocus host is not a stop: delegation replaces it with its
+  // shadow scope, entered at the host's position.
+  if (isDelegatesFocusHost(el)) return false;
+  const parsedTab = parsedTabIndex(el);
+  const hasTabIndex = parsedTab !== null;
+  const tabIndexAttr = el.getAttribute('tabindex');
+  const invalidTabIndex = tabIndexAttr !== null && parsedTab === null;
+  const scrollContainerStop = isScrollContainerStop(el);
+  const naturallyTabbable =
+    isFirstSummary
+    || isSummarylessDetails
+    || ((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))
+    || editingHost
+    || el.tagName === 'IFRAME'
+    || scrollContainerStop
+    || ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)
+    || (el.tagName === 'A' && el.hasAttribute('href'))
+    || (el.tagName === 'AREA' && isAreaInReferencedMap(el));
+  // A non-host contenteditable element (valid `"false"`, or an invalid value
+  // inheriting non-host) on an element with no other natural tabbability is
+  // not a stop on the attribute's account alone — only an explicit tabindex
+  // (checked below) can still make it one. This also guards engines whose
+  // default tabIndex for such an element is not -1.
+  const NATIVELY_TABBABLE = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
+  if (contentEditableAttr !== null && !editingHost && !hasTabIndex
+    && !scrollContainerStop
+    && !NATIVELY_TABBABLE.has(el.tagName)
+    && el.tagName !== 'IFRAME'
+    && !isSummarylessDetails
+    && !(el.tagName === 'AREA' && isAreaInReferencedMap(el))
+    && !(el.tagName === 'A' && el.hasAttribute('href'))
+    && !((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))) {
+    return false;
+  }
+  // Only the FIRST summary of a `details` is a natural tab stop (per spec); a
+  // later summary — or a summary outside any `details` — is ordinary content
+  // unless an explicit valid tabindex makes it one.
+  if (el.tagName === 'SUMMARY' && !isFirstSummary && !hasTabIndex) return false;
+  // Any descendant of an editing host is part of that host's single tab stop,
+  // not a stop of its own — `a[href]`, buttons, a nested host alike — unless it
+  // carries its own valid explicit tabindex (0/positive). The NEAREST VALID
+  // ancestor state decides (invalid values inherit past themselves): a nearer
+  // `"false"` island breaks the host and re-enables its descendants.
+  // The `contenteditable="false"` island ROOT itself is not a host
+  // descendant (only its descendants are governed by the island): the
+  // nearest-valid-state ancestor walk would still see the host above it,
+  // so exempt the root itself — its own tabbability then decides (natural
+  // tabbability or an explicit tabindex, both already checked).
+  if (specifiedContentEditableState(el) !== 'false'
+    && hasEditingHostAncestor(el) && !(parsedTab !== null && parsedTab >= 0)) return false;
+  if (invalidTabIndex) {
+    // An invalid `tabindex` (`""`, `"abc"`, `"1.5"`) counts as absent: only an
+    // element tabbable by nature passes (an href-less `<a tabindex="">` is not,
+    // whatever the engine's reflected tabIndex for the invalid value be).
+    if (!naturallyTabbable) return false;
+  } else if ((parsedTab ?? el.tabIndex) < 0 && !(naturallyTabbable && !hasTabIndex)) return false;
+  // The `[tabindex]` selector branch would otherwise admit disabled controls
+  // (e.g. a disabled button carrying a tabindex). The `disabled` attribute only
+  // disables form controls — on an `a[href]` or a `summary` it has no effect.
+  if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)
+    && ((el as HTMLButtonElement).disabled || el.hasAttribute('disabled'))) return false;
+  try {
+    if (el.matches(':disabled')) return false;
+  } catch { /* selector unsupported: the checks above still apply */ }
+  if (isInputElement(el) && el.type === 'hidden') return false;
+  if (hasInertAncestorOrSelf(el)) return false;
+  // An `<area>` has no rendering of its own: its visibility is that of the `<img>`
+  // whose `usemap` references its map (computed display/visibility of the img and
+  // its ancestors), never the area's own computed style.
+  const visibilityEl = el.tagName === 'AREA' ? (referencingImgForArea(el) ?? el) : el;
+  // Ancestor checks `checkVisibility`/jsdom do not reliably apply, decided by computed
+  // style so an author `display` override beats the `hidden` attribute: a closed
+  // `<details>` shows only its first summary (everything slotted outside it is
+  // hidden), a `content-visibility: hidden` subtree is not rendered, and a
+  // `display: none` (incl. an un-overridden `[hidden]`) ancestor hides its subtree.
+  try {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      let node: HTMLElement | null = visibilityEl;
+      let childOnPath: HTMLElement | null = null;
+      while (node) {
+        if (childOnPath && node.tagName === 'DETAILS' && !node.hasAttribute('open')) {
+          const firstSummary = [...node.children].find((child) => child.tagName === 'SUMMARY');
+          if (firstSummary !== childOnPath) return false;
+        }
+        const style = window.getComputedStyle(node) as CSSStyleDeclaration & { contentVisibility?: string };
+        if (style.contentVisibility === 'hidden') return false;
+        if (style.display === 'none') return false;
+        if (node.hasAttribute('hidden') && style.display === '') return false;
+        childOnPath = node;
+        node = composedParent(node) as HTMLElement | null;
+      }
+    }
+  } catch { /* keep the element: the visibility checks below still apply */ }
+  const checkable = visibilityEl as HTMLElement & { checkVisibility?: (options?: { checkVisibilityCSS?: boolean }) => boolean };
+  if (typeof checkable.checkVisibility === 'function') {
+    try {
+      if (!checkable.checkVisibility({ checkVisibilityCSS: true })) {
+        // `display: contents` generates no box of its own, so a MISSING-BOX
+        // verdict must not hide it: its ancestors (already walked above) decide.
+        // The exemption does NOT cover a visibility rejection: distinguish via
+        // the options — failing only WITH `checkVisibilityCSS` (passing without
+        // it) is a `visibility:hidden` verdict, and a nearest-specified hidden/
+        // collapse visibility on the element/ancestors is one too.
+        let isContents = false;
+        try {
+          isContents = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+            && window.getComputedStyle(visibilityEl).display === 'contents';
+        } catch { /* keep the visibility verdict */ }
+        if (!isContents) return false;
+        let cssOnlyFailure = false;
+        try {
+          cssOnlyFailure = checkable.checkVisibility({ checkVisibilityCSS: false }) === true;
+        } catch { cssOnlyFailure = false; }
+        if (cssOnlyFailure) return false;
+        try {
+          if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+            let node: Element | null = visibilityEl;
+            const seen = new Set<Element>();
+            while (node && !seen.has(node)) {
+              seen.add(node);
+              const visibility = window.getComputedStyle(node as HTMLElement).visibility;
+              if (visibility) {
+                if (visibility === 'hidden' || visibility === 'collapse') return false;
+                break;
+              }
+              node = composedParent(node);
+            }
+          }
+        } catch { /* keep the missing-box exemption */ }
+      }
+    } catch { /* keep the element */ }
+  } else if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    // Fallback when `checkVisibility` is unavailable: walk the ancestor chain,
+    // because an element's own computed style does not reflect a `display: none`
+    // (or hidden visibility) ancestor hiding it.
+    try {
+      let node: HTMLElement | null = visibilityEl;
+      // `display: none` on any ancestor hides the whole subtree, but `visibility` is
+      // overridable: the nearest ancestor-or-self that *specifies* a visibility wins,
+      // so a descendant explicitly `visibility: visible` inside a hidden ancestor is
+      // shown — only the first specified visibility (walking up from the element)
+      // decides, and a hidden/collapse there hides the element.
+      let visibilityDecided = false;
+      while (node) {
+        const style = window.getComputedStyle(node);
+        if (style.display === 'none') return false;
+        if (!visibilityDecided && style.visibility) {
+          if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+          visibilityDecided = true;
+        }
+        node = composedParent(node) as HTMLElement | null;
+      }
+    } catch { /* keep the element */ }
+  }
+  return true;
+}
+
+/** Programmatically (not sequentially) focusable RIGHT NOW, for restore
+ *  candidates (lastFocused / initial-focus / previous): connected, not
+ *  disabled/inert/hidden, tabIndex >= -1 or naturally focusable — a
+ *  `tabindex="-1"` opener inside the dialog is a valid restore target
+ *  even though `isTabbable` rejects it as a sequential stop. Callers
+ *  still verify focus actually landed before trusting a candidate, so a
+ *  false positive here only costs a failed focus() attempt. */
+function isProgrammaticallyFocusable(el: HTMLElement | null | undefined): el is HTMLElement {
+  if (!el) return false;
+  try {
+    if (!el.isConnected) return false;
+    if (el === document.body || el === document.documentElement) return false;
+    const tag = el.tagName;
+    if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(tag)
+      && ((el as HTMLButtonElement).disabled || el.hasAttribute('disabled'))) return false;
+    try { if (el.matches(':disabled')) return false; } catch { /* selector unsupported */ }
+    if (isInputElement(el) && el.type === 'hidden') return false;
+    if (hasInertAncestorOrSelf(el)) return false;
+    if (!isVisiblyRendered(el)) return false;
+    const parsed = parsedTabIndex(el);
+    if (parsed !== null) return parsed >= -1;
+    if (el.tabIndex >= 0) return true;
+    // Naturally focusable even where tabIndex reports -1 (jsdom reports
+    // -1 for summary / contenteditable / media-with-controls).
+    if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'IFRAME') return true;
+    if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) return true;
+    if (tag === 'SUMMARY') {
+      // Only the FIRST summary of a details is focusable; a later/orphan
+      // summary's focus() no-ops and must not count as a restore target.
+      const parent = el.parentElement;
+      return !!parent && parent.tagName === 'DETAILS'
+        && [...parent.children].find((child) => child.tagName === 'SUMMARY') === el;
+    }
+    if ((tag === 'AUDIO' || tag === 'VIDEO') && el.hasAttribute('controls')) return true;
+    if (el.getAttribute('contenteditable') !== null && isEditingHost(el)) return true;
+  } catch { return false; }
+  return false;
+}
+
+/** Focusable candidates in flat-tree order: the root itself first, then descendants
+ *  walking the composed tree — shadow-root children for hosts, assigned nodes (in
+ *  order) for slots, light children otherwise. */
+function collectFocusable(root: HTMLElement): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const seen = new Set<Element>();
+  const visit = (node: Element): void => {
+    if (seen.has(node)) return;
+    seen.add(node);
+    try {
+      if (node.matches(FOCUSABLE) || isScrollContainerStop(node as HTMLElement)) out.push(node as HTMLElement);
+    } catch { /* selector unsupported on this node: still traverse below */ }
+    const el = node as HTMLElement;
+    // A negative-tabindex scope owner (shadow host / slot) IS entered: its
+    // own tabindex only removes ITSELF as a sequential stop — the scope's
+    // contents remain sequential stops (at the owner's position), whether
+    // the owner is the query root (a tabindex=-1 dialog root) or focus is
+    // currently inside the scope. (`isTabbable` still excludes the owner
+    // itself via its negative tabindex; only traversal was gated here.)
+    if (el.tagName === 'SLOT') {
+      let assigned: Node[] = [];
+      try {
+        const slot = el as unknown as HTMLSlotElement;
+        if (typeof slot.assignedNodes === 'function') assigned = slot.assignedNodes({ flatten: true });
+      } catch { assigned = []; }
+      if (assigned.length > 0) {
+        for (const child of assigned) {
+          if (child.nodeType === 1) visit(child as Element);
+        }
+        return;
+      }
+      // No assigned nodes: fall through to the slot's own (fallback) children.
+    }
+    let shadow: ShadowRoot | null = null;
+    try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
+    if (shadow) {
+      for (const child of [...shadow.children]) visit(child);
+      return;
+    }
+    for (const child of [...el.children]) visit(child);
+  };
+  visit(root);
+  return out;
+}
+
+/** Tabbable elements in tab order: positive tabIndex first (ascending) WITHIN each
+ *  focus-navigation scope (shadow-root/slot scope owner), scopes in flat-tree
+ *  order, then document order within the scope. */
+/** Re-entrancy guard for the portaled-popover gathering below: collecting a
+ *  popover's items runs isTabbable, which can re-enter tabbableIn (scroll-
+ *  container descendant tests); nested calls must not re-gather popovers. */
+let gatheringPortaledPopovers = false;
+
+function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HTMLElement[] {
+  let items = collectFocusable(root).filter(isTabbable);
+  // Collect portaled/top-layer popovers whose invoker is in scope: an open
+  // popover moved to <body> (or an unassigned light-DOM popover child of a
+  // shadow host inside the dialog) is outside the flat walk above, so
+  // without this its sequence is skipped/wrapped around. Follow the same
+  // trigger authority as popoverTriggerFor below; nested popovers iterate
+  // to a fixpoint (a popover whose invoker sits in an included popover).
+  if (!gatheringPortaledPopovers) {
+    gatheringPortaledPopovers = true;
+    try {
+      const scanRoots: Element[] = [];
+      try { scanRoots.push(topmostComposedAncestor(root)); } catch { /* detached root */ }
+      try {
+        const docEl = root.ownerDocument?.documentElement;
+        if (docEl && !scanRoots.includes(docEl)) scanRoots.push(docEl);
+      } catch { /* no document */ }
+      const seenElements = new Set<Element>();
+      const candidatePopovers: Element[] = [];
+      for (const scanRoot of scanRoots) {
+        for (const el of allTreeElements(scanRoot)) {
+          if (seenElements.has(el)) continue;
+          seenElements.add(el);
+          if (isPopoverElement(el)) candidatePopovers.push(el);
+        }
+      }
+      const preferredTriggers = [...seenElements];
+      const includedPopovers: Element[] = [];
+      const inScope = (el: Element | null | undefined): boolean => {
+        if (!el) return false;
+        try {
+          if (el === (root as Element) || composedContains(root, el)) return true;
+        } catch { /* keep checking */ }
+        return includedPopovers.some((p) => {
+          try { return p === el || composedContains(p, el); } catch { return false; }
+        });
+      };
+      let progressed = true;
+      while (progressed) {
+        progressed = false;
+        for (const popoverEl of candidatePopovers) {
+          if (includedPopovers.includes(popoverEl)) continue;
+          let include = false;
+          try {
+            if (popoverEl === (root as Element) || composedContains(root, popoverEl)
+              || includedPopovers.some((p) => composedContains(p, popoverEl))) include = true;
+          } catch { /* fall through to the trigger check */ }
+          if (!include) {
+            const trigger = findPopoverTrigger(popoverEl, preferredTriggers);
+            if (trigger && inScope(trigger)) include = true;
+          }
+          if (include) { includedPopovers.push(popoverEl); progressed = true; }
+        }
+      }
+      for (const popoverEl of includedPopovers) {
+        if (popoverEl === (root as Element)) continue;
+        for (const extra of collectFocusable(popoverEl as HTMLElement).filter(isTabbable)) {
+          if (!items.includes(extra)) items.push(extra);
+        }
+      }
+    } catch { /* popover gathering is best-effort: the flat walk above stands */ }
+    gatheringPortaledPopovers = false;
+  }
+  // Radio groups (same tree root + same name + same form owner): only the checked
+  // radio — or, when none is checked, the first enabled one — is a tab stop; every
+  // other member is reachable with arrow keys once the group has focus. Unnamed
+  // radios are singleton groups and always stay. The representative is chosen
+  // from the FULL group in that tree root (document or shadow root), but it must
+  // be keyboard-focusable: the checked radio only when it is itself tabbable,
+  // else the first tabbable member there — a checked-but-disabled/hidden
+  // representative carries no stop.
+  const radioGroups = new Map<object, Map<HTMLFormElement | null, Map<string, HTMLElement[]>>>();
+  for (const el of items) {
+    if (isInputElement(el) && el.type === 'radio' && el.name) {
+      let rootKey: object;
+      try { rootKey = el.getRootNode() ?? el.ownerDocument; } catch { rootKey = el.ownerDocument; }
+      const formKey = el.form;
+      if (!radioGroups.has(rootKey)) radioGroups.set(rootKey, new Map());
+      const byForm = radioGroups.get(rootKey)!;
+      if (!byForm.has(formKey)) byForm.set(formKey, new Map());
+      const byName = byForm.get(formKey)!;
+      if (!byName.has(el.name)) byName.set(el.name, []);
+      byName.get(el.name)!.push(el);
+    }
+  }
+  const radioTabStops = new Set<HTMLElement>();
+  for (const [rootKey, byForm] of radioGroups) {
+    for (const [formKey, byName] of byForm) {
+    for (const [name, members] of byName) {
+      let representative: HTMLElement | undefined;
+      const rootNode = rootKey as { querySelectorAll?: Document['querySelectorAll'] };
+      const fullMembers = typeof rootNode.querySelectorAll === 'function'
+        ? [...rootNode.querySelectorAll<HTMLInputElement>('input[type="radio"]')]
+          .filter((candidate) => candidate.name === name && candidate.form === formKey)
+        : [];
+      if (fullMembers.length > 0) {
+        // The representative must be keyboard-focusable: the checked radio only
+        // when it is itself tabbable (not disabled/hidden/inert/tabindex=-1);
+        // otherwise the first tabbable member carries the group's stop.
+        const focusableMembers = fullMembers.filter((m) => isTabbable(m));
+        representative = focusableMembers.find((m) => m.checked) ?? focusableMembers[0];
+      } else {
+        representative = members.find((m) => (m as HTMLInputElement).checked) ?? members[0];
+      }
+      if (representative && members.includes(representative)) radioTabStops.add(representative);
+    }
+    }
+  }
+  // Filter unconditionally (no empty-set shortcut): when the sole group's
+  // representative lives OUTSIDE this root, no in-root radio is a stop — filtering
+  // to none, not admitting every in-root member as its own stop.
+  const groupFiltered = items.filter(
+    (el) => !(isInputElement(el) && el.type === 'radio' && el.name) || radioTabStops.has(el),
+  );
+  // Positive tabindex sorts WITHIN its scope owner only, and scope groups are
+  // flattened RECURSIVELY at their owner position: a nested scope's items are
+  // spliced where its owner (host / slot / popover trigger / reading-flow
+  // container) sits in the containing scope's order — not appended after every
+  // containing-scope item that merely shares a first flat appearance.
+  type ScopedEntry = { el: HTMLElement; index: number; rank: number; flatPos: number };
+  const flatPosByElement = new Map<Element, number>();
+  flatElements(root).forEach((el, i) => flatPosByElement.set(el, i));
+  const flatPosOf = (el: Element): number => flatPosByElement.get(el) ?? Number.POSITIVE_INFINITY;
+  // A caller may ask for one extra element's SEQUENTIAL position (the
+  // focused-but-not-tabbable neighbour case): it joins the ordering
+  // virtually (its own scope/rank/flat position) so callers can read the
+  // tabbable AFTER/PREVIOUS it by index, then it is part of the returned
+  // list at exactly that position.
+  const orderingItems = includeForOrder && !groupFiltered.includes(includeForOrder)
+    ? [...groupFiltered, includeForOrder]
+    : groupFiltered;
+  const scoped = new Map<object, ScopedEntry[]>();
+  orderingItems.forEach((el, index) => {
+    const parsed = parsedTabIndex(el);
+    const rankValue = parsed ?? el.tabIndex;
+    const scope = focusScopeOwner(el);
+    if (!scoped.has(scope)) scoped.set(scope, []);
+    scoped.get(scope)!.push({ el, index, rank: rankValue > 0 ? rankValue : Number.POSITIVE_INFINITY, flatPos: flatPosOf(el) });
+  });
+  const scopeOwnerElement = (scope: object): HTMLElement | null => {
+    try {
+      return scope && typeof scope === 'object' && 'tagName' in scope ? (scope as HTMLElement) : null;
+    } catch { return null; }
+  };
+  // The scope that CONTAINS `el` as a member: for a scope-owner element its own
+  // focus scope is itself, so walk one composed level up (repeatedly).
+  const containingScopeOf = (el: Element): object => {
+    let cur: Element | null = el;
+    const guard = new Set<Element>();
+    while (cur && !guard.has(cur)) {
+      guard.add(cur);
+      const scope = focusScopeOwner(cur);
+      if (scope !== cur) return scope;
+      // `cur` is its OWN scope owner (a shadow host: focusScopeOwner returns
+      // the host itself). Its MEMBER scope is decided by its composed
+      // ancestors INCLUSIVE of the immediate parent — hopping to the parent
+      // and recomputing with the parent as `el` suppressed the parent's own
+      // slot/popover/reading-flow boundary (the walk only checks ancestors
+      // OTHER than the starting element), so the host scope was attached to
+      // the grandparent scope and its contents never interleaved at the
+      // host's position. Walk from the parent with `cur` as the origin.
+      const parent = composedParent(cur);
+      if (!parent) break;
+      const memberScope = focusScopeOwner(cur, parent);
+      if (memberScope !== cur) return memberScope;
+      cur = parent;
+    }
+    try { return el.ownerDocument ?? el.getRootNode(); } catch { return el; }
+  };
+  // Popover trigger lookup — the ACTUAL invoker, in authority order: the
+  // popover's own `popoverTargetElement`, the invoker cached at toggle
+  // time (click/`toggle` capture above), an element declaring this popover
+  // as its `popoverTargetElement`, then the first `popovertarget` match —
+  // the scans cover the whole document, not just this root, so a trigger
+  // outside the dialog is still found.
+  const popoverTriggerFor = (popover: HTMLElement): HTMLElement | null =>
+    findPopoverTrigger(popover, flatPosByElement.keys());
+  // Where a child scope splices in its containing scope: after its owner
+  // element — except a popover scope, which splices after its TRIGGER.
+  const anchorForScope = (scope: object): HTMLElement | null => {
+    const owner = scopeOwnerElement(scope);
+    if (!owner) return null;
+    if (isPopoverElement(owner)) return popoverTriggerFor(owner) ?? owner;
+    return owner;
+  };
+  // Effective parent scope of a scope: for a POPOVER scope, the trigger's
+  // member scope — the popover element's DOM parent is irrelevant, since a
+  // nested popover sits at top level while its actual invoker lives in the
+  // outer popover's scope, and its contents splice after that trigger
+  // THERE (resolving the DOM parent instead would strand the items at the
+  // popover element's flat position in the outer scope). A trigger inside
+  // its own popover (member scope === the popover scope) falls back to the
+  // DOM containing scope. Every other scope's parent is its owner
+  // element's containing scope.
+  const scopeParent = (scopeKey: object): object => {
+    const owner = scopeOwnerElement(scopeKey);
+    if (!owner) return scopeKey;
+    if (isPopoverElement(owner)) {
+      const trigger = popoverTriggerFor(owner);
+      if (trigger) {
+        // Break the cycle at ANY ancestor depth: the trigger may sit inside
+        // a reading-flow / slot / shadow scope nested in this very popover
+        // (popover → nested scope → popover). Walking the trigger's whole
+        // DOM scope-parent chain and finding this popover anywhere on it
+        // means splicing after the trigger would loop — fall back to the
+        // popover element's own containing scope instead of stranding its
+        // contents in the safety tail.
+        let curScope: object = containingScopeOf(trigger);
+        const seenScopes = new Set<object>();
+        let cycles = false;
+        while (curScope && !seenScopes.has(curScope)) {
+          seenScopes.add(curScope);
+          if (curScope === scopeKey) { cycles = true; break; }
+          const curOwner = scopeOwnerElement(curScope);
+          if (!curOwner) break;
+          const nextScope = containingScopeOf(curOwner);
+          if (nextScope === curScope) break;
+          curScope = nextScope;
+        }
+        if (!cycles) return containingScopeOf(trigger);
+      }
+    }
+    return containingScopeOf(owner);
+  };
+  // The containing scope of a scope, resolved through EMPTY intermediate
+  // scopes (scopes with no direct entries — e.g. a popover wrapping a
+  // reading-flow container, whose items' nearest boundary is the
+  // container, not the popover): walk the scope-ancestor chain (slot /
+  // popover / reading-flow / shadow-host parents are scopes themselves)
+  // until a scope that actually carries entries (or the terminal document
+  // scope) is reached. `emitScope` recursion goes through these empty
+  // intermediates instead of stranding their child scopes in the safety net.
+  const resolvedContainingScopeOf = (scopeKey: object): object => {
+    let curScope: object = scopeKey;
+    const guard = new Set<object>();
+    while (!guard.has(curScope)) {
+      guard.add(curScope);
+      const ownerEl = scopeOwnerElement(curScope);
+      if (!ownerEl) return curScope;
+      const parent = scopeParent(curScope);
+      if (parent === curScope || scoped.has(parent) || !scopeOwnerElement(parent)) return parent;
+      curScope = parent;
+    }
+    return curScope;
+  };
+  // The scope to START emission from for `root`, resolved the same way:
+  // root's own containing scope may be an empty intermediate.
+  const resolvedContainingScopeOfElement = (el: Element): object => {
+    let curScope = containingScopeOf(el);
+    const guard = new Set<object>();
+    while (!guard.has(curScope) && !scoped.has(curScope)) {
+      guard.add(curScope);
+      const ownerEl = scopeOwnerElement(curScope);
+      if (!ownerEl) break;
+      const parent = scopeParent(curScope);
+      if (parent === curScope) break;
+      curScope = parent;
+    }
+    return curScope;
+  };
+  // A child scope's anchor within `targetScope`, resolved through empty
+  // intermediates: a reading-flow scope inside a popover splices after the
+  // POPOVER's trigger (the anchor of the outermost empty intermediate on
+  // the chain), not after the reading-flow container's own flat position.
+  const effectiveAnchorForScopeIn = (scopeKey: object, targetScope: object): HTMLElement | null => {
+    let curScope: object = scopeKey;
+    const guard = new Set<object>();
+    while (!guard.has(curScope)) {
+      guard.add(curScope);
+      const ownerEl = scopeOwnerElement(curScope);
+      if (!ownerEl) return anchorForScope(scopeKey);
+      const parent = scopeParent(curScope);
+      if (parent === targetScope || scoped.has(parent) || !scopeOwnerElement(parent)) {
+        return anchorForScope(curScope);
+      }
+      curScope = parent;
+    }
+    return anchorForScope(scopeKey);
+  };
+  const ownerRankOf = (el: HTMLElement | null): number => {
+    if (!el) return Number.POSITIVE_INFINITY;
+    try {
+      const rankValue = parsedTabIndex(el) ?? el.tabIndex;
+      return rankValue > 0 ? rankValue : Number.POSITIVE_INFINITY;
+    } catch { return Number.POSITIVE_INFINITY; }
+  };
+  const ordered: HTMLElement[] = [];
+  const emitted = new Set<HTMLElement>();
+  const visitedScopes = new Set<object>();
+  const emitScope = (scope: object): void => {
+    if (visitedScopes.has(scope)) return;
+    visitedScopes.add(scope);
+    const entries = scoped.get(scope) ?? [];
+    const entryEls = new Set(entries.map((e) => e.el));
+    const scopeOwnerEl = scopeOwnerElement(scope);
+    const readingFlow = scopeOwnerEl ? isReadingFlowContainer(scopeOwnerEl) : false;
+    const byReadingOrder = (a: ScopedEntry, b: ScopedEntry): number => {
+      if (readingFlow) {
+        // Effective `reading-order` (nearest explicit ancestor-or-self
+        // within the scope) is the primary key inside a reading-flow
+        // container (spec traversal); ties break by order-modified
+        // source order (CSS `order`, then flat/source position) — never
+        // by visual rect, which misorders source/grid-order flows.
+        const orderDiff = effectiveReadingOrderOf(a.el, scopeOwnerEl) - effectiveReadingOrderOf(b.el, scopeOwnerEl);
+        if (orderDiff !== 0) return orderDiff;
+        const cssOrderDiff = cssOrderOf(a.el) - cssOrderOf(b.el);
+        if (cssOrderDiff !== 0) return cssOrderDiff;
+      }
+      return (a.flatPos - b.flatPos) || (a.index - b.index);
+    };
+    const positiveEntries = entries.filter((e) => e.rank !== Number.POSITIVE_INFINITY)
+      .sort((a, b) => (a.rank - b.rank) || byReadingOrder(a, b));
+    const zeroEntries = entries.filter((e) => e.rank === Number.POSITIVE_INFINITY)
+      .sort(byReadingOrder);
+    // Child scopes, resolved THROUGH empty intermediate scopes (see
+    // `resolvedContainingScopeOf`): always recurse into them at their
+    // (effective) owner position below, regardless of whether they — or an
+    // intermediate scope — have direct entries in this scope.
+    const childScopes = [...scoped.keys()].filter((key) => {
+      if (key === scope) return false;
+      const owner = scopeOwnerElement(key);
+      return !!owner && resolvedContainingScopeOf(key) === scope;
+    });
+    const anchorByChildScope = new Map<object, HTMLElement | null>(
+      childScopes.map((key) => [key, effectiveAnchorForScopeIn(key, scope)]),
+    );
+    // An anchor outside this root (e.g. a popover trigger beyond the dialog)
+    // has no flat position here: fall back to the scope owner's own position.
+    const anchorPosOf = (key: object): number => {
+      const anchor = anchorByChildScope.get(key);
+      const pos = anchor ? flatPosOf(anchor) : Number.POSITIVE_INFINITY;
+      if (pos !== Number.POSITIVE_INFINITY) return pos;
+      const owner = scopeOwnerElement(key);
+      return owner ? flatPosOf(owner) : pos;
+    };
+    const anchoredAfter = (anchor: Element): object[] => childScopes
+      .filter((key) => anchorByChildScope.get(key) === anchor)
+      .sort((a, b) => anchorPosOf(a) - anchorPosOf(b));
+    const emitEntry = (entry: ScopedEntry): void => {
+      if (emitted.has(entry.el)) return;
+      emitted.add(entry.el);
+      ordered.push(entry.el);
+      for (const child of anchoredAfter(entry.el)) emitScope(child);
+    };
+    const unanchored = childScopes.filter((key) => {
+      const anchor = anchorByChildScope.get(key);
+      return !anchor || !entryEls.has(anchor as HTMLElement);
+    });
+    type ScopeEvent =
+      | { kind: 'item'; rank: number; pos: number; seq: number; entry: ScopedEntry }
+      | { kind: 'scope'; rank: number; pos: number; seq: number; key: object };
+    const positiveScopeEvents = unanchored
+      .filter((key) => ownerRankOf(anchorByChildScope.get(key) ?? null) !== Number.POSITIVE_INFINITY)
+      .map((key): ScopeEvent => ({ kind: 'scope', rank: ownerRankOf(anchorByChildScope.get(key) ?? null), pos: anchorPosOf(key), seq: 0, key }));
+    const zeroScopeEvents = unanchored
+      .filter((key) => ownerRankOf(anchorByChildScope.get(key) ?? null) === Number.POSITIVE_INFINITY)
+      .map((key): ScopeEvent => ({ kind: 'scope', rank: Number.POSITIVE_INFINITY, pos: anchorPosOf(key), seq: 0, key }));
+    // Reading-flow order must survive the event re-sort: sorting purely by
+    // flat DOM position discards byReadingOrder (positive-tie ranks
+    // included). Compare events by effective reading-order (anchor
+    // element for scope events), then order-modified source order,
+    // falling back to flat position / construction sequence.
+    const eventEl = (event: ScopeEvent): Element | null =>
+      event.kind === 'item' ? event.entry.el : (anchorByChildScope.get(event.key) ?? scopeOwnerElement(event.key));
+    const compareByReading = (a: ScopeEvent, b: ScopeEvent): number => {
+      if (readingFlow) {
+        const orderDiff = effectiveReadingOrderOf(eventEl(a), scopeOwnerEl) - effectiveReadingOrderOf(eventEl(b), scopeOwnerEl);
+        if (orderDiff !== 0) return orderDiff;
+        const cssOrderDiff = cssOrderOf(eventEl(a)) - cssOrderOf(eventEl(b));
+        if (cssOrderDiff !== 0) return cssOrderDiff;
+      }
+      return (a.pos - b.pos) || (a.seq - b.seq);
+    };
+    const positiveEvents: ScopeEvent[] = [
+      ...positiveEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: entry.rank, pos: entry.flatPos, seq: 0, entry })),
+      ...positiveScopeEvents,
+    ].map((event, seq) => ({ ...event, seq }))
+      .sort((a, b) => (a.rank - b.rank) || compareByReading(a, b));
+    const zeroEvents: ScopeEvent[] = [
+      ...zeroEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: Number.POSITIVE_INFINITY, pos: entry.flatPos, seq: 0, entry })),
+      ...zeroScopeEvents,
+    ].map((event, seq) => ({ ...event, seq }))
+      .sort(compareByReading);
+    // Reading-flow scopes IGNORE positive tabindex entirely: positive and
+    // zero items interleave by reading order alone. Emitting positives
+    // first regardless put every positive-tabindex item ahead of the
+    // reading flow whichever order the container declared.
+    const orderedScopeEvents: ScopeEvent[] = readingFlow
+      ? [
+        ...positiveEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: entry.rank, pos: entry.flatPos, seq: 0, entry })),
+        ...zeroEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: Number.POSITIVE_INFINITY, pos: entry.flatPos, seq: 0, entry })),
+        ...positiveScopeEvents,
+        ...zeroScopeEvents,
+      ].map((event, seq) => ({ ...event, seq })).sort(compareByReading)
+      : [...positiveEvents, ...zeroEvents];
+    for (const event of orderedScopeEvents) {
+      if (event.kind === 'item') emitEntry(event.entry);
+      else emitScope(event.key);
+    }
+    // Anchored child scopes whose anchor was not an entry of this scope and
+    // slipped the unanchored classification (anchor identity via a different
+    // object): emit any remaining child scopes now, at this scope's tail.
+    for (const child of childScopes) emitScope(child);
+  };
+  emitScope(resolvedContainingScopeOfElement(root));
+  // Safety net: any scope not reached from the root scope appends in
+  // first-appearance order, so no tabbable item is ever dropped.
+  for (const scope of scoped.keys()) emitScope(scope);
+  return ordered;
+}
+
+// Same-commit escape-layer pushes are batched and ordered by TREE
+// position, not effect order: layout effects run child-before-parent (and
+// sibling order is render order), so a nested child dialog's push landing
+// before its parent's made the PARENT top of the stack — Escape closed
+// the wrong dialog. The topmost layer must be the deepest / latest in
+// tree order, so pushes sort ascending by document position (parent
+// before child, earlier sibling before later) and the deepest/latest
+// lands last (top). The batch flushes on a microtask after the commit
+// (all layout effects have registered) and synchronously at the first
+// passive effect that needs its token.
+interface PendingEscapeLayer {
+  seq: number;
+  /** Escape-stack push seq in force when this layer's synchronous batch
+   *  began: the flush slots the token below direct layers pushed after it
+   *  (same-commit descendant direct layers), above everything pre-batch. */
+  batchStartSeq: number;
+  dialogRef: RefObject<HTMLElement | null>;
+  assign: (token: symbol) => void;
+  cancelled: boolean;
+}
+let pendingEscapeLayers: PendingEscapeLayer[] = [];
+let pendingEscapeSeq = 0;
+let escapeFlushScheduled = false;
+let escapeFlushRunning = false;
+/** Tree-order comparison of two elements (negative = `a` sorts first /
+ *  below `b`). Disconnected pairs (different trees) have no document
+ *  position — reported as 0 ("no opinion") so seq/group keys decide. */
+function compareElementsTreeOrder(a: Element, b: Element): number {
+  if (a === b) return 0;
+  try {
+    const pos = a.compareDocumentPosition(b);
+    const disconnected = typeof Node !== 'undefined' ? Node.DOCUMENT_POSITION_DISCONNECTED : 1;
+    if (pos & disconnected) return 0;
+    if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1; // b precedes a
+    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1; // b follows a
+  } catch { /* not comparable */ }
+  return 0;
+}
+/** Total-order comparator for one flush batch: rank tuple (tree-root
+ *  group, document position within the group, mount sequence), computed
+ *  as PRECOMPUTED KEYS so the order is transitive by construction.
+ *
+ *  The old pairwise comparator mixed document order (connected pairs)
+ *  with mount sequence (disconnected pairs) in ONE comparison — with a
+ *  disconnected layer interleaved, pairwise verdicts could cycle
+ *  (A<B by document, B<C by seq, C<A by seq) and Array.sort landed in
+ *  an arbitrary, engine-dependent order. Grouping by the element's own
+ *  TREE ROOT (`getRootNode()` — document, shadow root, or detached top)
+ *  fixes the shadow/light case the topmost-ancestor grouping missed:
+ *  `compareDocumentPosition` across a shadow boundary reports
+ *  DISCONNECTED, so shadow layers fell back to seq pairwise while light
+ *  pairs used doc order inside one mixed group — the same cycle. Now
+ *  every layer belongs to exactly one tree-root group (a missing element
+ *  is the null group); groups order by their first layer's mount seq
+ *  (seq decides CONSISTENTLY between disconnected roots), and within a
+ *  group the flat-tree position (a total order in one tree) decides,
+ *  with mount seq breaking same-element / unreachable ties. */
+function escapeBatchComparator(batch: PendingEscapeLayer[]): (a: PendingEscapeLayer, b: PendingEscapeLayer) => number {
+  const rootOf = new Map<PendingEscapeLayer, Node | null>();
+  const groupFirstSeq = new Map<Node | null, number>();
+  for (const entry of batch) {
+    const el = entry.dialogRef.current;
+    let root: Node | null = null;
+    if (el) {
+      try { root = el.getRootNode(); } catch { root = null; }
+    }
+    rootOf.set(entry, root);
+    const prev = groupFirstSeq.get(root);
+    if (prev === undefined || entry.seq < prev) groupFirstSeq.set(root, entry.seq);
+  }
+  const groups = [...groupFirstSeq.entries()].sort((x, y) => x[1] - y[1]).map(([root]) => root);
+  // Order groups by COMPOSED-TREE ANCESTRY, not first-seq: a same-commit
+  // nested child queues before its parent (child-first effects), so seq
+  // order put the child group BELOW the parent and Escape closed the
+  // parent. Depth = number of OTHER groups whose element composed-contains
+  // one of this group's elements (shadow host inside the parent dialog puts
+  // the child group strictly deeper); ties fall back to first seq.
+  const membersByGroup = new Map<Node | null, Element[]>();
+  for (const entry of batch) {
+    const el = entry.dialogRef.current;
+    if (!el) continue;
+    const r = rootOf.get(entry) ?? null;
+    const arr = membersByGroup.get(r) ?? [];
+    arr.push(el);
+    membersByGroup.set(r, arr);
+  }
+  const groupDepth = new Map<Node | null, number>();
+  for (const root of groups) {
+    const mine = membersByGroup.get(root) ?? [];
+    let depth = 0;
+    for (const other of groups) {
+      if (other === root) continue;
+      const others = membersByGroup.get(other) ?? [];
+      if (mine.some((m) => others.some((o) => o !== m && composedContains(o, m)))) depth += 1;
+    }
+    groupDepth.set(root, depth);
+  }
+  groups.sort((a, b) => ((groupDepth.get(a) ?? 0) - (groupDepth.get(b) ?? 0))
+    || ((groupFirstSeq.get(a) ?? Number.POSITIVE_INFINITY) - (groupFirstSeq.get(b) ?? Number.POSITIVE_INFINITY)));
+  const groupIndex = new Map<Node | null, number>(groups.map((root, i) => [root, i]));
+  // Flat-tree position per element, computed once per tree root and
+  // SCOPED PER GROUP: within one root this is a total order, so no
+  // pairwise disconnected fallback can reintroduce a cycle. A single
+  // shared map let the first group enumerated claim a slotted element
+  // with a shadow-local index that was then reused as its DOCUMENT-group
+  // position, inverting that group's order.
+  const flatPosByGroup = new Map<Node | null, Map<Element, number>>();
+  const INF = Number.POSITIVE_INFINITY;
+  const posOf = new Map<PendingEscapeLayer, number>();
+  for (const root of groups) {
+    let members: Element[] = [];
+    try {
+      if (root && 'tagName' in (root as object)) {
+        members = allTreeElements(root as unknown as Element);
+      } else if (root && 'children' in (root as object)) {
+        for (const child of [...(root as unknown as { children: HTMLCollection }).children]) {
+          members.push(...allTreeElements(child as Element));
+        }
+      }
+    } catch { members = []; }
+    const groupPos = new Map<Element, number>();
+    members.forEach((el, i) => { if (!groupPos.has(el)) groupPos.set(el, i); });
+    flatPosByGroup.set(root, groupPos);
+  }
+  for (const entry of batch) {
+    const el = entry.dialogRef.current;
+    posOf.set(entry, el ? (flatPosByGroup.get(rootOf.get(entry) ?? null)?.get(el) ?? INF) : INF);
+  }
+  return (a, b) => {
+    const ga = groupIndex.get(rootOf.get(a) ?? null) ?? 0;
+    const gb = groupIndex.get(rootOf.get(b) ?? null) ?? 0;
+    if (ga !== gb) return ga - gb;
+    const pa = posOf.get(a) ?? INF;
+    const pb = posOf.get(b) ?? INF;
+    if (pa !== pb) return pa < pb ? -1 : 1;
+    return a.seq - b.seq;
+  };
+}
+function flushPendingEscapeLayers(): Array<{ entry: PendingEscapeLayer; token: symbol }> {
+  if (escapeFlushRunning) return [];
+  escapeFlushScheduled = false;
+  if (pendingEscapeLayers.length === 0) return [];
+  escapeFlushRunning = true;
+  try {
+    const batch = pendingEscapeLayers;
+    pendingEscapeLayers = [];
+    const live = batch.filter((entry) => !entry.cancelled);
+    live.sort(escapeBatchComparator(live));
+    const flushed: Array<{ entry: PendingEscapeLayer; token: symbol }> = [];
+    const placed = new Set<symbol>();
+    for (const entry of live) {
+      // Slot against same-batch direct layers pushed after this batch
+      // began BY TREE POSITION (a descendant direct layer from this
+      // commit owns Escape before this ancestor modal, but a direct layer
+      // preceding this modal in tree order stays below it) instead of
+      // appending above every pre-existing layer.
+      const token = pushEscapeLayerBelowNewerThan(entry.batchStartSeq, placed, entry.dialogRef.current ?? null);
+      placed.add(token);
+      entry.assign(token);
+      flushed.push({ entry, token });
+    }
+    return flushed;
+  } finally {
+    escapeFlushRunning = false;
+  }
+}
+// Direct passive pushes (menus, dropdowns) flush this queue first (see
+// escapeStack.pushEscapeLayer), so a same-commit passive layer lands ABOVE
+// the modal tokens its commit queued instead of being buried under them —
+// UNLESS the direct pusher is an ANCESTOR of a queued layer (the details
+// drawer pushing directly in its layout effect while a descendant modal
+// queued earlier that commit): then it slots BELOW that descendant (and
+// everything after it in tree order) instead of on top.
+setEscapeLayerPrePushFlush((directToken, anchor) => {
+  const flushed = flushPendingEscapeLayers();
+  if (!anchor || flushed.length === 0) return;
+  for (const { entry, token } of flushed) {
+    const el = entry.dialogRef.current;
+    if (!el || el === anchor) continue;
+    if (compareElementsTreeOrder(anchor, el) < 0) {
+      insertEscapeLayerBefore(directToken, token);
+      return;
+    }
+  }
+});
+function queueEscapeLayer(
+  dialogRef: RefObject<HTMLElement | null>,
+  assign: (token: symbol) => void,
+): PendingEscapeLayer {
+  const entry: PendingEscapeLayer = { seq: pendingEscapeSeq++, batchStartSeq: captureEscapeLayerBatchStart(), dialogRef, assign, cancelled: false };
+  pendingEscapeLayers.push(entry);
+  if (!escapeFlushScheduled) {
+    escapeFlushScheduled = true;
+    if (typeof queueMicrotask === 'function') queueMicrotask(flushPendingEscapeLayers);
+    else void Promise.resolve().then(flushPendingEscapeLayers);
+  }
+  return entry;
+}
+
+/** Still-open modal scopes, for nested close-restore resolution: a child
+ *  mounted in the SAME commit as its parent captures `previous` BEFORE the
+ *  parent's (deferred, non-top) effect focuses anything inside it, so its
+ *  saved previous points outside the still-open parent. On close, the
+ *  restore must therefore resolve against the scopes that REMAIN open:
+ *  previous inside the top remaining scope wins; otherwise focus lands
+ *  inside that scope (its last-focused element, its initial target, or
+ *  its first tabbable item) instead of escaping the parent trap. */
+interface ModalScopeRecord {
+  dialogRef: RefObject<HTMLElement | null>;
+  initialFocusRef?: RefObject<HTMLElement | null>;
+  token: symbol | null;
+  lastFocused: HTMLElement | null;
+}
+const openModalScopes: ModalScopeRecord[] = [];
 
 export function useModalFocus(
   active: boolean,
@@ -14,39 +1720,530 @@ export function useModalFocus(
   initialFocusRef?: RefObject<HTMLElement | null>,
 ) {
   // Read through a ref so a caller's inline function never re-runs the effect (and steals focus).
+  // Assigned in a LAYOUT effect (committed renders only): a render-phase
+  // assignment leaked an abandoned concurrent render's onClose into the
+  // ref, so Escape could invoke a callback that never committed.
   const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  useLayoutEffect(() => { closeRef.current = onClose; });
+  // The escape layer registers in a LAYOUT effect (during the commit,
+  // before any passive-effect layers of same-commit descendants), but the
+  // push itself is batched and tree-ordered (see queueEscapeLayer above):
+  // effect order alone (child layout effects run before the parent's)
+  // still inverted nested same-commit dialogs, leaving the parent on top.
+  // Everything else (initial focus, listeners, pop + opener restore) stays
+  // in the passive effect below: a layout-effect cleanup's focus restore
+  // is overridden by React's post-commit focus restoration to the
+  // pre-commit element, while the passive cleanup's restore sticks. The
+  // layout effect therefore does NOT pop on cleanup — the passive cleanup
+  // pops the token it captured (the stack order the batched push earned
+  // is preserved until then, and hasNewer checks see the still-present
+  // token). A queued-but-unflushed registration is cancelled on cleanup
+  // so a dialog unmounted before the flush never lands a phantom layer.
+  const layerRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    if (!active) return;
+    const pending = queueEscapeLayer(dialogRef, (token) => { layerRef.current = token; });
+    return () => { if (!layerRef.current) pending.cancelled = true; };
+  }, [active, dialogRef, initialFocusRef]);
   useEffect(() => {
     if (!active) return;
-    const previous = document.activeElement as HTMLElement | null;
-    const layer = pushEscapeLayer();
-    const focusable = () => [...(dialogRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])];
-    (initialFocusRef?.current ?? focusable()[0])?.focus();
-    const onKey = (event: KeyboardEvent) => {
+    const previous = deepActiveElement(document) as HTMLElement | null;
+    flushPendingEscapeLayers();
+    const layer = layerRef.current ?? pushEscapeLayer(dialogRef.current);
+    // Register this scope for nested close-restore resolution (see
+    // ModalScopeRecord): the record's last-focused element is tracked on
+    // focusin inside the dialog so a child's close can land back inside
+    // this scope when its saved previous predates this scope's focus.
+    const scopeRecord: ModalScopeRecord = { dialogRef, initialFocusRef, token: layer, lastFocused: null };
+    openModalScopes.push(scopeRecord);
+    const onScopeFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      const dialog = dialogRef.current;
+      if (dialog && target instanceof Element && composedContains(dialog, target)) {
+        // Ignore focus inside a DESCENDANT scope: that focus is the child's
+        // lastFocused, not this scope's. Recording it here made a child
+        // exit-animation close restore to the exiting element, whose
+        // unmount then dropped focus to <body>.
+        for (const other of openModalScopes) {
+          if (other === scopeRecord) continue;
+          const otherDialog = other.dialogRef.current;
+          if (otherDialog && otherDialog !== dialog
+            && composedContains(dialog, otherDialog) && composedContains(otherDialog, target)) return;
+        }
+        scopeRecord.lastFocused = target as HTMLElement;
+      }
+    };
+    document.addEventListener('focusin', onScopeFocusIn, true);
+    const focusable = () => (dialogRef.current ? tabbableIn(dialogRef.current) : []);
+    const initial = initialFocusRef?.current;
+    // The initial-focus path applies the same grouping/visibility rules as Tab
+    // navigation (a non-representative radio, for instance, is not a stop):
+    // only an element that survives `tabbableIn` may be the initial target.
+    const initialItems = focusable();
+    const initialTarget = initial && initialItems.includes(initial) ? initial : undefined;
+    // Only the TOP layer initial-focuses: passive effects run
+    // child-before-parent in a same-commit nested mount, so an ungated
+    // parent effect would focus its first item AFTER the child focused
+    // its own, stealing focus (and Enter/Space) to the underlying dialog.
+    // Non-top layers defer (their opener-restore on the top layer's close
+    // lands focus back inside them).
+    if (isTopEscapeLayer(layer)) (initialTarget ?? initialItems[0])?.focus();
+    const onKey = (event: KeyboardEvent, iframeElement?: HTMLIFrameElement) => {
       // Capture phase + stopImmediatePropagation: one Escape closes only the top layer.
       if (event.key === 'Escape') {
+        // Held-Escape auto-repeat: ignore repeats entirely. The first press
+        // already closed the top layer; a repeat reaching THIS (underlying)
+        // modal is the same held press and must not close it too. When this
+        // layer is NOW top (the layer above it was closed by the first
+        // press), the repeat must be SWALLOWED (prevent + stop) rather
+        // than returned bare: a bare return let the held press fall
+        // through to bubble listeners (e.g. the drawer's Escape handler)
+        // and close a layer it never should have reached.
+        if (event.repeat) {
+          if (isTopEscapeLayer(layer)) {
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+          }
+          return;
+        }
+        // An Escape that ends (or is swallowed by) an IME composition must not
+        // close the dialog out from under the composing user (keyCode 229 is the
+        // composition keydown in engines that do not set isComposing). Shield
+        // the escape layers with stopImmediatePropagation ONLY — never
+        // preventDefault: the browser's default handling is what CANCELS the
+        // composition, and preventing it would strand the composing user.
+        if (event.isComposing || event.keyCode === 229) {
+          event.stopImmediatePropagation();
+          return;
+        }
         if (!isTopEscapeLayer(layer)) return; // a newer layer (a confirm dialog) owns this key press
         event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); closeRef.current(); return;
       }
       if (event.key !== 'Tab' || !dialogRef.current || !isTopEscapeLayer(layer)) return;
       const items = focusable();
       const dialog = dialogRef.current;
+      if (iframeElement) {
+        // Tab pressed INSIDE an embedded document: internal focusables keep
+        // their own tab order until the first/last one, where the trap takes
+        // over — moving to the item after/before the iframe (wrapping at the
+        // dialog edges) instead of letting focus escape the dialog.
+        // Delegate to the inner document FIRST even when the outer dialog
+        // has no tabbable items (e.g. only a tabindex=-1 iframe): the
+        // previous empty-outer early return preventDefaulted every Tab
+        // before inner handling and froze focus inside the frame. The
+        // boundary exit below still traps at the frame edges.
+        let innerItems: HTMLElement[] = [];
+        let innerActive: Element | null = null;
+        try {
+          const innerDoc = iframeElement.contentDocument;
+          innerActive = deepActiveElement(innerDoc);
+          if (innerDoc?.body) innerItems = tabbableIn(innerDoc.body as HTMLElement);
+        } catch { /* inaccessible: the focus-boundary guard below covers exits */ }
+        // Focus inside the frame is on a non-tabbable element (the inner body, a
+        // `tabindex="-1"` target, a control that just stopped being tabbable):
+        // enter the inner tab order at its position — the next tabbable after it
+        // (Tab) or before it (Shift+Tab), wrapping at the inner edges — instead
+        // of treating every such press as a frame-boundary exit.
+        if (innerItems.length > 0 && innerActive && !innerItems.includes(innerActive as HTMLElement)) {
+          event.preventDefault();
+          const activeInFrame = innerActive as HTMLElement;
+          // Neighbour by sequential position in the frame, like the
+          // main-dialog entry below (virtual inclusion in the ordering).
+          let target: HTMLElement | undefined;
+          try {
+            const innerBody = iframeElement.contentDocument?.body;
+            if (innerBody) {
+              const virtualInnerItems = tabbableIn(innerBody as HTMLElement, activeInFrame);
+              const activeIndex = virtualInnerItems.indexOf(activeInFrame);
+              if (activeIndex >= 0) {
+                target = event.shiftKey
+                  ? (virtualInnerItems[activeIndex - 1] ?? innerItems[innerItems.length - 1])
+                  : (virtualInnerItems[activeIndex + 1] ?? innerItems[0]);
+                if (target === activeInFrame) target = undefined;
+              }
+            }
+          } catch { target = undefined; }
+          if (!target) {
+            // Fallback: shadow-including neighbour search in the frame's
+            // composed tree, for the same reason as below.
+            const innerFlatPos = new Map<Element, number>();
+            try {
+              const innerBody = iframeElement.contentDocument?.body;
+              if (innerBody) flatElements(innerBody as HTMLElement).forEach((el, i) => innerFlatPos.set(el, i));
+            } catch { /* fall back to document positions */ }
+            const innerActivePos = innerFlatPos.get(activeInFrame);
+            if (innerActivePos !== undefined) {
+              target = event.shiftKey
+                ? [...innerItems].reverse().find((item) => (innerFlatPos.get(item) ?? Number.POSITIVE_INFINITY) < innerActivePos)
+                : innerItems.find((item) => (innerFlatPos.get(item) ?? -1) > innerActivePos);
+            } else {
+              target = event.shiftKey
+                ? [...innerItems].reverse().find((item) => !!(activeInFrame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
+                : innerItems.find((item) => !!(activeInFrame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+            }
+          }
+          (target ?? (event.shiftKey ? innerItems[innerItems.length - 1] : innerItems[0]))?.focus();
+          return;
+        }
+        const atInnerBoundary = innerItems.length === 0
+          || !innerActive
+          || (event.shiftKey ? innerItems[0] === innerActive : innerItems[innerItems.length - 1] === innerActive);
+        if (!atInnerBoundary) return; // default moves within the embedded document
+        event.preventDefault();
+        const frameIndex = items.indexOf(iframeElement);
+        let target: HTMLElement | undefined;
+        if (frameIndex >= 0) {
+          target = event.shiftKey
+            ? (items[frameIndex - 1] ?? items[items.length - 1])
+            : (items[frameIndex + 1] ?? items[0]);
+        } else {
+          // The frame itself is excluded from the tab order (tabindex="-1"):
+          // step by SEQUENTIAL position, like the main-dialog entry below —
+          // virtually include the frame in the ordering and take its
+          // neighbour there. Document position is wrong here: a positive-
+          // tabindex item that is DOM-after the frame sorts BEFORE it
+          // sequentially, so a forward document-position search would land
+          // on it wrongly. Document position remains only as the fallback.
+          try {
+            const virtualItems = tabbableIn(dialog, iframeElement);
+            const at = virtualItems.indexOf(iframeElement);
+            if (at >= 0) {
+              target = event.shiftKey
+                ? (virtualItems[at - 1] ?? items[items.length - 1])
+                : (virtualItems[at + 1] ?? items[0]);
+              if (target === iframeElement) target = undefined;
+            }
+          } catch { target = undefined; }
+          if (!target) {
+            // Search from the exit side — forward finds the first following
+            // item, Shift+Tab REVERSE-searches for the nearest preceding one
+            // (not the first preceding in tab order).
+            target = event.shiftKey
+              ? [...items].reverse().find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
+              : items.find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+            target ??= event.shiftKey ? items[items.length - 1] : items[0];
+          }
+        }
+        // Iframe-only dialog (no outer tabbable items, or the frame is
+        // its own sole neighbour): there is no outer target to step to —
+        // wrap into the frame's own opposite edge instead of
+        // preventDefault-ing the Tab and focusing nothing, which froze
+        // focus on the inner first/last item forever.
+        if (!target || target === iframeElement) {
+          (event.shiftKey ? innerItems[innerItems.length - 1] : innerItems[0])?.focus();
+          return;
+        }
+        target.focus();
+        return;
+      }
+      // Resolve through open shadow roots first: `document.activeElement` stops at
+      // the host, so a shadow button would never compare equal to its flat item.
+      const activeElement = deepActiveElement(document) as HTMLElement | null;
+      // A body-portaled popover's items are part of `items` (gathered in
+      // tabbableIn) even though composedContains(dialog, …) is false for them:
+      // treat a collected item as INSIDE for the next/prev computation below
+      // instead of jumping straight to a dialog edge and skipping the
+      // popover's own sequence.
+      const activeInItems = activeElement ? items.includes(activeElement as HTMLElement) : false;
       // The focused button may have just become disabled, which drops focus to <body>: pull it back in.
-      if (!dialog.contains(document.activeElement)) {
+      if (!activeElement || (!composedContains(dialog, activeElement) && !activeInItems)) {
         event.preventDefault();
         (event.shiftKey ? items[items.length - 1] : items[0])?.focus();
         return;
       }
-      if (items.length === 0) return;
+      if (items.length === 0) { event.preventDefault(); return; }
+      if (!composedContains(dialog, activeElement)) {
+        // Portaled-popover item: the browser's default Tab would follow the
+        // popover's body DOM order out of the dialog, so step explicitly to
+        // the next/previous item in sequential (tabbableIn) order, wrapping
+        // at the dialog edges like every other stop.
+        event.preventDefault();
+        const at = items.indexOf(activeElement as HTMLElement);
+        const target = event.shiftKey
+          ? (items[at - 1] ?? items[items.length - 1])
+          : (items[at + 1] ?? items[0]);
+        target?.focus();
+        return;
+      }
+      // Focus inside the dialog but not on a tabbable item (the dialog container
+      // itself, a `tabindex="-1"` element, a control that just stopped being
+      // tabbable): contain it based on the element's position — the next tabbable
+      // after it (Tab) or before it (Shift+Tab), wrapping at the edges.
+      if (!items.includes(activeElement as HTMLElement)) {
+        event.preventDefault();
+        const active = activeElement as HTMLElement;
+        const wraps = items.some((item) => item !== active);
+        if (wraps) {
+          // Neighbour by SEQUENTIAL position: run the same tabbable ordering
+          // with the active element included virtually, then take the item
+          // right after/before its index in that order. (Flat-tree position
+          // alone is wrong when positive tabindex or scope splicing —
+          // popover-after-trigger, slot/shadow scopes — reorders items.)
+          let target: HTMLElement | undefined;
+          try {
+            const virtualItems = tabbableIn(dialog, active);
+            const activeIndex = virtualItems.indexOf(active);
+            if (activeIndex >= 0) {
+              target = event.shiftKey
+                ? (virtualItems[activeIndex - 1] ?? items[items.length - 1])
+                : (virtualItems[activeIndex + 1] ?? items[0]);
+              if (target === active) target = undefined;
+            }
+          } catch { target = undefined; }
+          if (!target) {
+            // Fallback: shadow-including flat neighbour search
+            // (`compareDocumentPosition` does not order across shadow
+            // boundaries, so positions come from the flat tree).
+            const flatPos = new Map<Element, number>();
+            flatElements(dialog).forEach((el, i) => flatPos.set(el, i));
+            const activePos = flatPos.get(active);
+            if (activePos !== undefined) {
+              target = event.shiftKey
+                ? [...items].reverse().find((item) => item !== active && (flatPos.get(item) ?? Number.POSITIVE_INFINITY) < activePos)
+                : items.find((item) => item !== active && (flatPos.get(item) ?? -1) > activePos);
+            } else {
+              target = event.shiftKey
+                ? [...items].reverse().find((item) => item !== active && !!(active.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
+                : items.find((item) => item !== active && !!(active.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+            }
+            target ??= event.shiftKey ? items[items.length - 1] : items[0];
+          }
+          target?.focus();
+        }
+        return;
+      }
       const first = items[0], last = items[items.length - 1];
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      if (event.shiftKey && activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && activeElement === last) { event.preventDefault(); first.focus(); }
     };
     document.addEventListener('keydown', onKey, true);
+    // Keydowns inside an embedded document never reach this document, so a
+    // focusable <iframe> in the dialog needs the same handler attached inside
+    // its document (Escape closes, Tab wraps at the boundary — see onKey).
+    // Same-origin documents are reachable; every navigation replaces the
+    // document, so re-attach on load and watch for later-inserted frames.
+    // RESIDUAL: a cross-origin frame's internal keydowns cannot be observed
+    // at all — for those, the focus-boundary guard below is the containment.
+    const iframeCleanups: Array<() => void> = [];
+    const attachedIframeDocs = new Set<Document>();
+    const inaccessibleIframes = new Set<HTMLIFrameElement>();
+    const attachIframeListeners = (iframe: HTMLIFrameElement) => {
+      let doc: Document | null = null;
+      try { doc = iframe.contentDocument; } catch { doc = null; }
+      if (!doc) { inaccessibleIframes.add(iframe); return; }
+      inaccessibleIframes.delete(iframe);
+      if (attachedIframeDocs.has(doc)) return;
+      attachedIframeDocs.add(doc);
+      const handler = (event: KeyboardEvent) => onKey(event, iframe);
+      doc.addEventListener('keydown', handler, true);
+      iframeCleanups.push(() => {
+        doc.removeEventListener('keydown', handler, true);
+        attachedIframeDocs.delete(doc);
+      });
+    };
+    const loadWatchedFrames = new Set<HTMLIFrameElement>();
+    // Shadow roots discovered by flat-tree scans are observed too (the dialog-root
+    // observer cannot see inside them), so frames inserted into a shadow tree
+    // later are still found and attached.
+    const observedShadowRoots = new Set<ShadowRoot>();
+    const observeShadowRoot = (shadowRoot: ShadowRoot) => {
+      if (observedShadowRoots.has(shadowRoot) || typeof MutationObserver === 'undefined') return;
+      observedShadowRoots.add(shadowRoot);
+      const observer = new MutationObserver(() => scanIframes());
+      observer.observe(shadowRoot, { childList: true, subtree: true });
+      iframeCleanups.push(() => {
+        observer.disconnect();
+        observedShadowRoots.delete(shadowRoot);
+      });
+    };
+    const scanIframes = () => {
+      const root = dialogRef.current;
+      if (!root) return;
+      // Flat-tree discovery: iframes inside shadow trees (or slotted) are found too,
+      // not just light-DOM descendants.
+      const flat = flatElements(root);
+      const frames = flat.filter((el) => isIframeElement(el as HTMLElement)) as HTMLIFrameElement[];
+      for (const el of flat) {
+        let shadow: ShadowRoot | null = null;
+        try { shadow = (el as HTMLElement).shadowRoot ?? null; } catch { shadow = null; }
+        if (shadow) observeShadowRoot(shadow);
+      }
+      for (const frame of frames) {
+        attachIframeListeners(frame);
+        if (loadWatchedFrames.has(frame)) continue;
+        loadWatchedFrames.add(frame);
+        const onLoad = () => attachIframeListeners(frame);
+        frame.addEventListener('load', onLoad);
+        iframeCleanups.push(() => frame.removeEventListener('load', onLoad));
+      }
+    };
+    scanIframes();
+    let iframeObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined' && dialogRef.current) {
+      iframeObserver = new MutationObserver(() => scanIframes());
+      iframeObserver.observe(dialogRef.current, { childList: true, subtree: true });
+    }
+    // Focus-boundary guard for frames we cannot listen into: once focus has
+    // entered an inaccessible frame, a focusin landing OUTSIDE the dialog is
+    // an exit through the frame boundary — pull it back inside instead of
+    // letting it escape the trap. Direction-aware: the exit target's position
+    // relative to the frame says which way focus left — a backward (Shift+Tab)
+    // exit lands before the frame and returns to its PREDECESSOR (wrapping to
+    // the last item), a forward exit to its successor (wrapping to the first).
+    let enteredInaccessibleFrame: HTMLIFrameElement | null = null;
+    const onFocusInBoundary = (event: FocusEvent) => {
+      if (!isTopEscapeLayer(layer) || !dialogRef.current) return;
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (isIframeElement(target) && inaccessibleIframes.has(target)) {
+        enteredInaccessibleFrame = target;
+        return;
+      }
+      if (dialogRef.current.contains(target)) {
+        enteredInaccessibleFrame = null;
+        return;
+      }
+      if (!enteredInaccessibleFrame) return;
+      const frame = enteredInaccessibleFrame;
+      enteredInaccessibleFrame = null;
+      const items = focusable();
+      let backward = false;
+      try {
+        backward = !!(frame.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_PRECEDING);
+      } catch { backward = false; }
+      const at = items.indexOf(frame);
+      let rescue: HTMLElement | undefined;
+      if (at >= 0) {
+        rescue = backward
+          ? (items[at - 1] ?? items[items.length - 1])
+          : (items[at + 1] ?? items[0]);
+      } else {
+        // Frame excluded from the tab order: neighbour by SEQUENTIAL
+        // position (virtual inclusion, like the iframe-exit path above) —
+        // document position misorders positive-tabindex items.
+        try {
+          const virtualItems = tabbableIn(dialogRef.current, frame);
+          const virtAt = virtualItems.indexOf(frame);
+          if (virtAt >= 0) {
+            rescue = backward
+              ? (virtualItems[virtAt - 1] ?? items[items.length - 1])
+              : (virtualItems[virtAt + 1] ?? items[0]);
+            if (rescue === frame) rescue = undefined;
+          }
+        } catch { rescue = undefined; }
+        if (!rescue) {
+          rescue = backward
+            ? [...items].reverse().find(
+              (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING),
+            ) ?? items[items.length - 1]
+            : items.find(
+              (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING),
+            ) ?? items[0];
+        }
+      }
+      rescue?.focus();
+    };
+    document.addEventListener('focusin', onFocusInBoundary, true);
     return () => {
       document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('focusin', onFocusInBoundary, true);
+      document.removeEventListener('focusin', onScopeFocusIn, true);
+      iframeObserver?.disconnect();
+      for (const cleanup of iframeCleanups) cleanup();
+      // A newer dialog is still open on top of this one: it owns focus, so restoring
+      // the pre-dialog element here would steal focus out from under it.
+      const newerOpen = hasNewerEscapeLayer(layer);
       popEscapeLayer(layer);
-      if (previous?.isConnected) previous.focus();
+      if (layerRef.current === layer) layerRef.current = null;
+      const scopeAt = openModalScopes.indexOf(scopeRecord);
+      if (scopeAt >= 0) openModalScopes.splice(scopeAt, 1);
+      if (!newerOpen) {
+        // Restore-target resolution: `previous` was captured at mount —
+        // for a same-commit nested mount that predates the parent's own
+        // initial focus, so it can point OUTSIDE a scope that is still
+        // open. When a scope remains, only a previous inside the TOP
+        // remaining scope may be restored directly; anything else lands
+        // inside that scope (last focused → initial target → first item).
+        const order = escapeLayerOrder();
+        let topRemaining: ModalScopeRecord | null = null;
+        let topIndex = -2;
+        for (const scope of openModalScopes) {
+          const at = scope.token ? order.indexOf(scope.token) : -1;
+          if (at > topIndex) { topIndex = at; topRemaining = scope; }
+        }
+        const prev = previous;
+        const topDialog = topRemaining?.dialogRef.current ?? null;
+        // Focusable revalidation (R25, widened): connected+contained alone
+        // passed for a target disabled/inert/hidden since mount — its
+        // focus() silently no-ops and the fallback below never ran. But
+        // SEQUENTIAL tabbability is the wrong gate for restore targets:
+        // a tabindex=-1 opener inside the dialog is programmatically
+        // focusable and must win. Accept connected+contained+
+        // programmatically-focusable NOW for previous/lastFocused/
+        // initial; sequential tabbability is only the final fallback.
+        const focusableNow = (el: HTMLElement | null | undefined): el is HTMLElement => {
+          if (!el) return false;
+          try { return isProgrammaticallyFocusable(el); } catch { return false; }
+        };
+        const prevUsable = !!prev?.isConnected && prev !== document.body && prev !== document.documentElement
+          && (!topRemaining || (!!topDialog && composedContains(topDialog, prev)))
+          && (!topRemaining || focusableNow(prev));
+        // prevUsable is trusted only with LANDED verification (like the
+        // candidates below): a focus() that silently no-ops (e.g. a
+        // non-first summary) must fall through to the in-scope candidates.
+        let prevLanded = false;
+        if (prevUsable && prev) {
+          try { prev.focus(); } catch { /* fall through to candidates */ }
+          try { prevLanded = deepActiveElement(document) === prev || document.activeElement === prev; } catch { prevLanded = false; }
+        }
+        if (!prevLanded && topRemaining && topDialog) {
+          const usable = (el: HTMLElement | null | undefined): el is HTMLElement =>
+            !!el && el.isConnected && composedContains(topDialog, el) && focusableNow(el);
+          // Each candidate is read/gated in its OWN try, and the tabbable
+          // fallback in a separate one: previously all three shared one
+          // try whose catch reset candidates=[], discarding valid
+          // lastFocused/initial candidates when the eager fallback threw.
+          const tryUsable = (read: () => HTMLElement | null | undefined): HTMLElement | undefined => {
+            try {
+              const el = read();
+              return usable(el) ? (el as HTMLElement) : undefined;
+            } catch { return undefined; }
+          };
+          let tabbableFallback: HTMLElement | undefined;
+          try { tabbableFallback = tabbableIn(topDialog)[0]; } catch { tabbableFallback = undefined; }
+          const candidates: Array<HTMLElement | undefined> = [
+            tryUsable(() => topRemaining?.lastFocused),
+            tryUsable(() => topRemaining?.initialFocusRef?.current),
+            tabbableFallback,
+          ];
+          // Attempt each candidate and VERIFY the focus landed (deep
+          // active element, across shadow hosts): a no-op focus() on the
+          // first usable-looking target falls through to the next instead
+          // of stranding focus on <body> with the fallback never run.
+          let landed: HTMLElement | undefined;
+          for (const candidate of candidates) {
+            if (!candidate || candidate === landed) continue;
+            try { candidate.focus(); } catch { continue; }
+            const activeNow = deepActiveElement(document);
+            if (activeNow === candidate || document.activeElement === candidate) { landed = candidate; break; }
+          }
+          if (!landed) {
+            // Last resort inside a still-open scope: focus prev ONLY if it
+            // is contained in the top scope — an unchecked prev.focus()
+            // here escapes the trap to wherever prev lives. Otherwise land
+            // on the first tabbable in the scope.
+            const prevInTop = !!prev?.isConnected && prev !== document.body && prev !== document.documentElement
+              && composedContains(topDialog, prev);
+            try {
+              if (prevInTop && prev) prev.focus();
+              else tabbableIn(topDialog)[0]?.focus();
+            } catch { /* nothing more to land on */ }
+          }
+        } else if (!prevLanded && prev?.isConnected) {
+          prev.focus();
+        }
+      }
     };
   }, [active, dialogRef, initialFocusRef]);
 }

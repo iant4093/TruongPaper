@@ -179,22 +179,26 @@ fn detects_mp4_containers() {
 #[test]
 fn cache_path_is_sanitized_and_rejects_traversal() {
     let dir = std::path::Path::new("/wp/123");
-    assert_eq!(
-        embedded_mp4_cache_path(dir, "materials/videos/clip.tex"),
-        Some(dir.join(".cache").join("materials_videos_clip.mp4"))
+    // Names carry a hash of the full virtual path, so check the readable prefix/suffix.
+    let name_of = |p: &std::path::Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    let p1 = embedded_mp4_cache_path(dir, "materials/videos/clip.tex").unwrap();
+    assert!(
+        name_of(&p1).starts_with("materials_videos_clip-") && name_of(&p1).ends_with(".mp4"),
+        "{p1:?}"
     );
-    assert_eq!(
-        embedded_mp4_cache_path(dir, "/materials\\Clip.TEX"),
-        Some(dir.join(".cache").join("materials_Clip.mp4"))
-    );
-    assert_eq!(
-        embedded_mp4_cache_path(dir, "./a/./b.tex"),
-        Some(dir.join(".cache").join("a_b.mp4"))
-    );
-    assert_eq!(
-        embedded_mp4_cache_path(dir, "noext"),
-        Some(dir.join(".cache").join("noext.mp4"))
-    );
+    let p2 = embedded_mp4_cache_path(dir, "/materials\\Clip.TEX").unwrap();
+    assert!(name_of(&p2).starts_with("materials_Clip-"), "{p2:?}");
+    let p3 = embedded_mp4_cache_path(dir, "./a/./b.tex").unwrap();
+    assert!(name_of(&p3).starts_with("a_b-"), "{p3:?}");
+    let p4 = embedded_mp4_cache_path(dir, "noext").unwrap();
+    assert!(name_of(&p4).starts_with("noext-"), "{p4:?}");
+    // Many-to-one sanitized names get distinct cache files via the path hash.
+    let pa = embedded_mp4_cache_path(dir, "a/b.tex").unwrap();
+    let pb = embedded_mp4_cache_path(dir, "a_b.tex").unwrap();
+    assert_ne!(pa, pb);
+    // A multibyte tail must not panic the `.tex` suffix check.
+    assert!(embedded_mp4_cache_path(dir, "vidéoé.tex").is_some());
+    assert!(embedded_mp4_cache_path(dir, "vidéé").is_some());
     for bad in [
         "",
         "/",
@@ -209,6 +213,47 @@ fn cache_path_is_sanitized_and_rejects_traversal() {
     // The sanitized file always lives directly in `.cache`.
     let p = embedded_mp4_cache_path(dir, "a/b/c/d.tex").unwrap();
     assert_eq!(p.parent().unwrap(), dir.join(".cache"));
+    // DOS device stems are underscore-prefixed: `con.txt-<hash>.mp4`
+    // would route to the CON device on Windows and extraction would
+    // fail (layer skipped). Any case, with or without a second dot.
+    for (tex, prefix) in [
+        ("con.txt.tex", "_con.txt-"),
+        ("CON.tex", "_CON-"),
+        ("Nul.txt.tex", "_Nul.txt-"),
+        ("aux.tex", "_aux-"),
+        ("prn.tex", "_prn-"),
+        ("com1.txt.tex", "_com1.txt-"),
+        ("COM9.tex", "_COM9-"),
+        ("lpt1.tex", "_lpt1-"),
+        ("LPT9.txt.tex", "_LPT9.txt-"),
+        ("conin$.tex", "_conin$-"),
+        ("conout$.txt.tex", "_conout$.txt-"),
+        (".con.txt.tex", "_.con.txt-"),
+        // Folded device spellings (superscript digit, fullwidth letters)
+        // name the device to DOS-folding layers, so they guard too.
+        ("com\u{00B9}.txt.tex", "_com\u{00B9}.txt-"),
+        (
+            "\u{FF43}\u{FF4F}\u{FF4E}.txt.tex",
+            "_\u{FF43}\u{FF4F}\u{FF4E}.txt-",
+        ),
+    ] {
+        let p = embedded_mp4_cache_path(dir, tex).unwrap();
+        assert!(
+            name_of(&p).starts_with(prefix) && name_of(&p).ends_with(".mp4"),
+            "{tex}: {p:?} should start with {prefix:?}"
+        );
+    }
+    // Near-miss stems are not devices and stay unprefixed.
+    for (tex, prefix) in [
+        ("console.tex", "console-"),
+        ("con1.txt.tex", "con1.txt-"),
+        ("com0.tex", "com0-"),
+        ("lpt0.tex", "lpt0-"),
+        ("co.tex", "co-"),
+    ] {
+        let p = embedded_mp4_cache_path(dir, tex).unwrap();
+        assert!(name_of(&p).starts_with(prefix), "{tex}: {p:?}");
+    }
 }
 
 #[test]
@@ -221,7 +266,10 @@ fn extracts_embedded_mp4_once() {
     let path = extract_embedded_tex_mp4(&tex, tmp.path(), "materials/clip.tex")
         .unwrap()
         .expect("mp4 tex extracts");
-    assert_eq!(path, tmp.path().join(".cache").join("materials_clip.mp4"));
+    assert_eq!(
+        path,
+        embedded_mp4_cache_path(tmp.path(), "materials/clip.tex").unwrap()
+    );
     assert_eq!(std::fs::read(&path).unwrap(), payload);
     assert!(!path.with_extension("mp4.part").exists());
 
@@ -257,6 +305,21 @@ fn extracts_embedded_mp4_once() {
     // Traversal is rejected as an error, nothing is written outside the wallpaper dir.
     let err = extract_embedded_tex_mp4(&tex, tmp.path(), "../evil.tex").unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[cfg(unix)]
+#[test]
+fn extraction_refuses_symlinked_cache_dir() {
+    let tmp = TempDir::new("video-tex-symlink");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("sentinel"), b"keep me").unwrap();
+    std::os::unix::fs::symlink(&outside, tmp.path().join(".cache")).unwrap();
+    let tex = tex_with(FIF_MP4, fake_mp4(256));
+    let err = extract_embedded_tex_mp4(&tex, tmp.path(), "materials/clip.tex").unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read(outside.join("sentinel")).unwrap(), b"keep me");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
 }
 
 #[test]
@@ -493,6 +556,11 @@ fn video_host_js_uses_exact_function_names() {
 fn cursor_events_dispatch_on_element_under_point() {
     let js = cursor_event_js(WebCursorEventKind::Move, 12.5, 40.0).unwrap();
     assert!(js.contains("document.elementFromPoint(x,y)||document"));
+    // Open shadow roots are pierced so shadow-hosted content receives the
+    // event at its deepest element, and the event is composed so it
+    // propagates across shadow boundaries.
+    assert!(js.contains("t.shadowRoot.elementFromPoint(x,y)"));
+    assert!(js.contains("composed:true"));
     assert!(js.contains("new MouseEvent('mousemove'"));
     assert!(js.contains("var x=12.50,y=40.00"));
     assert!(js.contains("bubbles:true"));
@@ -507,9 +575,19 @@ fn cursor_events_dispatch_on_element_under_point() {
             .unwrap()
             .contains(&format!("new MouseEvent('{ty}'")));
     }
-    assert!(cursor_event_js(WebCursorEventKind::Down, 1.0, 2.0)
-        .unwrap()
-        .contains("buttons:1"));
+    // Round 19: `buttons` is tracked in the page across events —
+    // mousedown sets the bit, mouseup clears it, and a mousemove
+    // while held reports it (the old per-event constant reported 0
+    // for every move, breaking drag tracking).
+    let down = cursor_event_js(WebCursorEventKind::Down, 1.0, 2.0).unwrap();
+    assert!(down.contains("__truongpaper_cursor_buttons"), "{down}");
+    assert!(down.contains("'mousedown')b|=1"), "{down}");
+    assert!(down.contains("buttons:b"), "{down}");
+    let up = cursor_event_js(WebCursorEventKind::Up, 1.0, 2.0).unwrap();
+    assert!(up.contains("'mouseup')b&=~1"), "{up}");
+    let mv = cursor_event_js(WebCursorEventKind::Move, 3.0, 4.0).unwrap();
+    assert!(mv.contains("buttons:b"), "{mv}");
+    assert!(!mv.contains("buttons:0"), "{mv}");
 
     assert!(cursor_event_js(WebCursorEventKind::Move, f64::NAN, 1.0).is_err());
     assert!(cursor_event_js(WebCursorEventKind::Click, 1.0, f64::INFINITY).is_err());
@@ -582,4 +660,99 @@ fn runtime_kind_parses_project_types() {
     assert!(WallpaperRuntimeKind::Web.uses_webview());
     assert!(!WallpaperRuntimeKind::Scene.uses_webview());
     assert_eq!(WallpaperRuntimeKind::Application.as_str(), "application");
+}
+
+#[test]
+fn reserved_video_host_fold_covers_dotted_i_and_83_aliases() {
+    // Dotted capital İ (U+0130) folds to plain i like the VFS fold_case.
+    assert!(is_reserved_video_host_path("__v\u{130}deo_host__.html"));
+    assert!(is_reserved_video_host_path("__VIDEO_HOST__.HTML"));
+    // 8.3 aliases, any digit run, HT* extensions.
+    assert!(is_reserved_video_host_path("__VIDE~1.HTM"));
+    assert!(is_reserved_video_host_path("__vide~42.html"));
+    assert!(is_reserved_video_host_path("__VIDE~3.HT"));
+    // Alphanumeric (base36) 8.3 counters, mirroring the VFS suffix check.
+    assert!(is_reserved_video_host_path("__VIDE~X.HTM"));
+    assert!(is_reserved_video_host_path("__VIDE~10.HTML"));
+    assert!(!is_reserved_video_host_path("__VIDE~1.PNG"));
+    assert!(!is_reserved_video_host_path("__VIDE~1HTM"));
+    // Shorter truncated-stem spellings the VFS also resolves to the builtin.
+    assert!(is_reserved_video_host_path("__VID~1.HTM"));
+    assert!(is_reserved_video_host_path("__vi~2.html"));
+    // Decoded paths are trimmed before the predicate (VFS sanitize trim).
+    assert!(is_reserved_video_host_path("  /__video_host__.html  "));
+    assert!(is_reserved_video_host_path("%20__video_host__.html%20"));
+    // Decomposed dotted i (i + U+0307) folds as a sequence, like the VFS.
+    assert!(is_reserved_video_host_path("__vi\u{0307}deo_host__.html"));
+    assert!(is_reserved_video_host_path("__VI\u{0307}DEO_HOST__.HTML"));
+    // Dot folds: two-dot leader, small full stop, halfwidth ideographic stop.
+    assert!(is_reserved_video_host_path("__video_host__\u{2025}html"));
+    assert!(is_reserved_video_host_path("__video_host__\u{FE52}html"));
+    assert!(is_reserved_video_host_path("__video_host__\u{FF61}html"));
+    // Presentation forms: FE4D underscore, FE55 colon (ADS suffix stripped).
+    assert!(is_reserved_video_host_path("__video\u{FE4D}host__.html"));
+    // Low-line skeletons: undertie (U+203F) and modifier low macron
+    // (U+02CD) fold to `_` too, in the leading pair and mid-name.
+    assert!(is_reserved_video_host_path("__video\u{203F}host__.html"));
+    assert!(is_reserved_video_host_path("__video\u{02CD}host__.html"));
+    assert!(is_reserved_video_host_path("\u{203F}_video_host__.html"));
+    assert!(is_reserved_video_host_path("\u{02CD}_video_host__.html"));
+    assert!(is_reserved_video_host_path(
+        "__video_host__.html\u{FE55}stream"
+    ));
+    // Leading ./ (folded fullwidth slash) and trailing comma / Zs trims.
+    assert!(is_reserved_video_host_path(".\u{FF0F}__video_host__.html"));
+    assert!(is_reserved_video_host_path("__video_host__.html,"));
+    assert!(is_reserved_video_host_path("__video_host__.html\u{3000}"));
+}
+
+#[test]
+fn project_paths_reject_folded_traversal_variants() {
+    assert!(web_wallpaper_url("index.html").is_some());
+    assert!(web_wallpaper_url("sub dir/index.html").is_some());
+    // Trailing-space / fullwidth / colon folded `..` variants (mirror sanitize).
+    assert_eq!(web_wallpaper_url(".. /index.html"), None);
+    assert_eq!(web_wallpaper_url("\u{FF0E}\u{FF0E}/index.html"), None);
+    assert_eq!(web_wallpaper_url("a:b/index.html"), None);
+    assert_eq!(web_wallpaper_url("a\u{FF0F}../index.html"), None);
+    assert_eq!(web_wallpaper_url("index.html\u{3000}/x.html"), None);
+}
+
+#[test]
+fn loop_clock_survives_overflow_and_poisoned_positions() {
+    // Huge dt overflowing to infinity: saturated wraps, finite restart.
+    let mut clock = VideoLoopClock::new(10.0);
+    assert_eq!(clock.advance(1e308, 2.0), u32::MAX);
+    assert!(clock.position_secs.is_finite());
+    // A poisoned preset position recovers instead of staying NaN.
+    let mut poisoned = VideoLoopClock::new(4.0);
+    poisoned.position_secs = f64::NAN;
+    assert_eq!(poisoned.advance(1.0, 1.0), 0);
+    assert_eq!(poisoned.position_secs, 1.0);
+    poisoned.position_secs = f64::INFINITY;
+    assert_eq!(poisoned.advance(1.0, 1.0), 0);
+    assert_eq!(poisoned.position_secs, 1.0);
+    // Subnormal duration: wrap count saturates, remainder stays finite.
+    let mut tiny = VideoLoopClock::new(5e-324);
+    assert_eq!(tiny.advance(1.0, 1.0), u32::MAX);
+    assert!(tiny.position_secs.is_finite());
+    // A finite preset position at/past the duration wraps on the paused
+    // sanitize path too, instead of sitting past the loop boundary.
+    let mut preset = VideoLoopClock::new(10.0);
+    preset.paused = true;
+    preset.position_secs = 25.0;
+    assert_eq!(preset.advance(1.0, 1.0), 0);
+    assert_eq!(preset.position_secs, 5.0);
+    preset.position_secs = 10.0;
+    assert_eq!(preset.advance(0.0, 1.0), 0);
+    assert_eq!(preset.position_secs, 0.0);
+    // Active advance: a preset position past the duration is normalised
+    // *before* advancing, so the preset excess does not count as a wrap.
+    let mut active = VideoLoopClock::new(10.0);
+    active.position_secs = 25.0;
+    assert_eq!(active.advance(1.0, 1.0), 0);
+    assert_eq!(active.position_secs, 6.0);
+    // frame_index wraps a preset position into the loop before indexing.
+    active.position_secs = 25.0;
+    assert_eq!(active.frame_index(2.0), 10);
 }

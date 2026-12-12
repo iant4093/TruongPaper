@@ -19,9 +19,9 @@ import { useAppStore } from '../src/store/useAppStore';
 beforeEach(() => invokeMock.mockReset());
 afterEach(() => cleanup());
 
-const Dialog: React.FC<{ onClose: () => void; busy?: boolean }> = ({ onClose, busy }) => {
+const Dialog: React.FC<{ onClose: () => void; busy?: boolean; active?: boolean }> = ({ onClose, busy, active = true }) => {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(true, ref, onClose);
+  useModalFocus(active, ref, onClose);
   return (
     <div ref={ref} role="dialog">
       <button disabled={busy}>first</button>
@@ -34,28 +34,81 @@ const Dialog: React.FC<{ onClose: () => void; busy?: boolean }> = ({ onClose, bu
 describe('useModalFocus', () => {
   it('skips disabled buttons when wrapping Tab', () => {
     const { getByText } = render(<Dialog onClose={() => {}} busy />);
-    expect(document.activeElement).toBe(getByText('middle'));
+    const middle = getByText('middle');
+    expect(document.activeElement).toBe(middle);
+    // With only one enabled control, wrapping is a no-op for focus, so pin the
+    // handler itself: it must claim (preventDefault) both Tab directions.
+    // fireEvent returns false from dispatchEvent when the default was prevented.
+    expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
+    expect(document.activeElement).toBe(middle);
+    expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(middle);
+    // Focus dropped to <body>: Tab pulls it back to the only enabled control,
+    // skipping the disabled first/last buttons (focus would stay on <body> if
+    // the handler were gone).
+    (document.activeElement as HTMLElement).blur();
     fireEvent.keyDown(document, { key: 'Tab' });
-    expect(document.activeElement).toBe(getByText('middle'));
+    expect(document.activeElement).toBe(middle);
   });
 
-  it('pulls focus back in when it was dropped to the body', () => {
+  it('pulls focus back in when it was dropped to the body (Tab → first, Shift+Tab → last: direction-aware)', () => {
     const { getByText } = render(<Dialog onClose={() => {}} />);
     (document.activeElement as HTMLElement).blur();
     fireEvent.keyDown(document, { key: 'Tab' });
     expect(document.activeElement).toBe(getByText('first'));
+    // DIRECTION pin: Shift+Tab dropped to <body> pulls back to the LAST
+    // tabbable control, not the first — a direction-blind pull-in (always
+    // items[0]) would land on 'first' here. Focus would stay on <body>
+    // if the handler were gone at all.
+    (document.activeElement as HTMLElement).blur();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(getByText('last'));
   });
 
   it('one Escape closes only the confirm dialog opened over a modal', async () => {
     const onClose = vi.fn();
-    render(<><Dialog onClose={onClose} /><FeedbackHost /></>);
+    const view = render(<><Dialog onClose={onClose} /><FeedbackHost /></>);
     let answer: Promise<boolean> | undefined;
     act(() => { answer = confirmAction('Sure?', 'Yes'); });
     fireEvent.keyDown(document, { key: 'Escape' });
     await expect(answer).resolves.toBe(false);
     expect(onClose).not.toHaveBeenCalled();
+    // Closing the confirm restores focus into the modal underneath (to the
+    // button focused when the confirm opened), not to <body>.
+    expect(document.activeElement).toBe(view.getByText('first'));
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores focus to the opener when the modal deactivates', () => {
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    try {
+      const onClose = vi.fn();
+      const { rerender, getByText } = render(<Dialog onClose={onClose} />);
+      expect(document.activeElement).toBe(getByText('first'));
+      rerender(<Dialog onClose={onClose} active={false} />);
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+    }
+  });
+
+  it('restores focus to the opener on unmount', () => {
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    try {
+      const { unmount, getByText } = render(<Dialog onClose={() => {}} />);
+      expect(document.activeElement).toBe(getByText('first'));
+      unmount();
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+    }
   });
 });
 
@@ -69,8 +122,20 @@ describe('store', () => {
 
   it('cancelWorkshopDownload reports whether a download was found', async () => {
     invokeMock.mockResolvedValueOnce(false);
-    await expect(useAppStore.getState().cancelWorkshopDownload('1')).resolves.toBe(false);
+    await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(false);
     invokeMock.mockResolvedValueOnce(true);
-    await expect(useAppStore.getState().cancelWorkshopDownload('1')).resolves.toBe(true);
+    await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(true);
+    // Only an explicit false means "not found": a backend that returns
+    // nothing (undefined/null) counts as found/cancelled (the !== false rule).
+    invokeMock.mockResolvedValueOnce(undefined);
+    await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(true);
+    invokeMock.mockResolvedValueOnce(null);
+    await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(true);
+    expect(invokeMock.mock.calls).toEqual([
+      ['steam_cancel_download', { urlOrId: '2841928371' }],
+      ['steam_cancel_download', { urlOrId: '2841928371' }],
+      ['steam_cancel_download', { urlOrId: '2841928371' }],
+      ['steam_cancel_download', { urlOrId: '2841928371' }],
+    ]);
   });
 });

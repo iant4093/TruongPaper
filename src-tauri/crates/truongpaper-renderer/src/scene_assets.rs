@@ -23,6 +23,47 @@ pub enum SceneAssetError {
     NotAnObject(&'static str),
     #[error("{0} entry is missing required field `{1}`")]
     MissingField(&'static str, &'static str),
+    #[error("{what} has {count} entries, more than the supported maximum of {max}")]
+    TooManyEntries {
+        what: &'static str,
+        count: usize,
+        max: usize,
+    },
+}
+
+/// Most FBOs one `effect.json` may declare (stock effects use at most a couple).
+pub const MAX_EFFECT_FBOS: usize = 32;
+/// Most passes one `effect.json` may declare.
+pub const MAX_EFFECT_PASSES: usize = 64;
+/// Most passes one material may declare.
+pub const MAX_MATERIAL_PASSES: usize = 64;
+/// Most texture binds one effect pass may declare.
+pub const MAX_EFFECT_BINDS: usize = 16;
+/// Texture slots a material may name (`g_Texture0` .. `g_Texture7`).
+pub const MAX_TEXTURE_SLOTS: usize = 8;
+/// Most `combos` entries one pass may declare (stock materials use a handful; the
+/// map is cloned out of the parsed document like `constantshadervalues`).
+pub const MAX_COMBOS: usize = 256;
+/// Most entries of one pass's `constantshadervalues` kept (stock materials use far fewer;
+/// the map is deep-cloned out of the parsed document, so an uncapped one doubles a huge
+/// crafted file's memory for nothing).
+pub const MAX_CONSTANT_VALUES: usize = 256;
+/// Most JSON nodes one constant value may hold.
+const MAX_CONSTANT_VALUE_NODES: usize = 1024;
+/// Largest FBO downscale divisor kept: an unbounded `scale` saturates to `u32::MAX` and
+/// silently collapses the target to 1x1.
+pub const MAX_FBO_SCALE: u32 = 64;
+
+fn check_len(what: &'static str, len: usize, max: usize) -> Result<(), SceneAssetError> {
+    if len > max {
+        Err(SceneAssetError::TooManyEntries {
+            what,
+            count: len,
+            max,
+        })
+    } else {
+        Ok(())
+    }
 }
 
 fn get_str(v: &Value, key: &str) -> Option<String> {
@@ -37,11 +78,44 @@ fn get_bool(v: &Value, key: &str) -> Option<bool> {
     v.get(key).and_then(Value::as_bool)
 }
 
+/// Loose bool: JSON bool, `"true"`/`"false"` string, or a number (`0` is
+/// false, anything else true) — FBO flags appear in all three spellings.
+fn get_bool_loose(v: &Value, key: &str) -> Option<bool> {
+    match v.get(key)? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n != 0.0),
+        _ => None,
+    }
+}
+
+/// `[u0, v0, u1, v1]` UV sub-rectangle, when declared as four numbers.
+fn get_uvs(v: &Value) -> Option<[f32; 4]> {
+    let items = v.get("uvs")?.as_array()?;
+    if items.len() != 4 {
+        return None;
+    }
+    let mut out = [0.0f32; 4];
+    for (i, item) in items.iter().enumerate() {
+        out[i] = condition_number(item)? as f32;
+        if !out[i].is_finite() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 /// Accepts JSON numbers and numeric strings (`"1920"`), like loosely typed WE files.
+/// Non-finite values (`"inf"`, `1e999` already rejected by the JSON parser) are treated as
+/// absent instead of saturating into absurd widths/scales downstream.
 fn get_number(v: &Value, key: &str) -> Option<f64> {
     match v.get(key)? {
-        Value::Number(n) => Some(*n),
-        Value::String(s) => s.trim().parse().ok(),
+        Value::Number(n) | Value::BigNumber(n, _) => n.is_finite().then_some(*n),
+        Value::String(s) => s.trim().parse().ok().filter(|n: &f64| n.is_finite()),
         _ => None,
     }
 }
@@ -58,11 +132,20 @@ fn expect_object(v: &Value, what: &'static str) -> Result<(), SceneAssetError> {
     }
 }
 
-/// `textures: ["bg", null, ...]` -> `[Some("bg"), None, ...]`.
+/// `textures: ["bg", null, ...]` -> `[Some("bg"), None, ...]`. Slots past the eighth are
+/// dropped: WE shaders only have `g_Texture0`..`g_Texture7`, so nothing can bind them.
 fn parse_texture_slots(v: &Value) -> Vec<Option<String>> {
     get_array(v, "textures")
         .iter()
-        .map(|t| t.as_str().map(str::to_string))
+        .take(MAX_TEXTURE_SLOTS)
+        .map(|t| {
+            // Whitespace-only slots are no texture at all (trim-empty ->
+            // `None`, position preserved); a padded real name is trimmed.
+            t.as_str().and_then(|s| {
+                let s = s.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            })
+        })
         .collect()
 }
 
@@ -70,11 +153,40 @@ fn parse_texture_slots(v: &Value) -> Vec<Option<String>> {
 fn parse_combos(v: &Value) -> HashMap<String, i32> {
     let mut out = HashMap::new();
     if let Some(Value::Object(entries)) = v.get("combos") {
-        for (k, val) in entries {
+        // Capped like the other per-pass maps: an uncapped clone of a huge crafted
+        // combos object would double its memory for nothing.
+        for (k, val) in entries.iter().take(MAX_COMBOS) {
+            // Fractional combo values are rejected, not truncated (`1.9`
+            // must not silently become combo 1); out-of-i32-range saturates
+            // in an `as` cast, so those are rejected too.
             let n = match val {
-                Value::Number(n) => Some(*n as i32),
+                Value::Number(n) | Value::BigNumber(n, _)
+                    if n.is_finite()
+                        && n.fract() == 0.0
+                        && *n >= i32::MIN as f64
+                        && *n <= i32::MAX as f64 =>
+                {
+                    Some(*n as i32)
+                }
                 Value::Bool(b) => Some(i32::from(*b)),
-                Value::String(s) => s.trim().parse::<i32>().ok(),
+                // Integral float strings (`"1.0"`) count like numeric 1.0:
+                // WE writes combo values through float formatting sometimes.
+                Value::String(s) => {
+                    s.trim()
+                        .parse::<i32>()
+                        .ok()
+                        .or_else(|| match s.trim().parse::<f64>() {
+                            Ok(v)
+                                if v.is_finite()
+                                    && v.fract() == 0.0
+                                    && v >= i32::MIN as f64
+                                    && v <= i32::MAX as f64 =>
+                            {
+                                Some(v as i32)
+                            }
+                            _ => None,
+                        })
+                }
                 _ => None,
             };
             if let Some(n) = n {
@@ -85,11 +197,26 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
     out
 }
 
+fn value_node_count(v: &Value, budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match v {
+        Value::Array(items) => items.iter().all(|i| value_node_count(i, budget)),
+        Value::Object(entries) => entries.iter().all(|(_, val)| value_node_count(val, budget)),
+        _ => true,
+    }
+}
+
 fn parse_constants(v: &Value) -> HashMap<String, Value> {
     let mut out = HashMap::new();
     if let Some(Value::Object(entries)) = v.get("constantshadervalues") {
-        for (k, val) in entries {
-            out.insert(k.clone(), val.clone());
+        for (k, val) in entries.iter().take(MAX_CONSTANT_VALUES) {
+            let mut budget = MAX_CONSTANT_VALUE_NODES;
+            if value_node_count(val, &mut budget) {
+                out.insert(k.clone(), val.clone());
+            }
         }
     }
     out
@@ -119,8 +246,15 @@ impl ModelJsonFile {
         Ok(Self {
             material: get_string_or(v, "material", ""),
             puppet: get_str(v, "puppet").filter(|s| !s.is_empty()),
-            width: get_number(v, "width").map(|n| n as i32),
-            height: get_number(v, "height").map(|n| n as i32),
+            // Fractional declared sizes are invalid (like the
+            // scale/fit fields): truncating `100.9` to 100 silently
+            // overrode the texture-size fallback with a wrong size.
+            width: get_number(v, "width")
+                .filter(|n| *n >= 0.0 && *n <= i32::MAX as f64 && n.fract() == 0.0)
+                .map(|n| n as i32),
+            height: get_number(v, "height")
+                .filter(|n| *n >= 0.0 && *n <= i32::MAX as f64 && n.fract() == 0.0)
+                .map(|n| n as i32),
             autosize: get_bool(v, "autosize"),
             fullscreen: get_bool(v, "fullscreen"),
             solidlayer: get_bool(v, "solidlayer"),
@@ -128,6 +262,170 @@ impl ModelJsonFile {
             nopadding: get_bool(v, "nopadding"),
         })
     }
+}
+
+/// One `conditions` entry of an effect pass/bind/FBO: a combo (or user
+/// property) compared against a value. The equal form is
+/// `"conditions": [{ "PASSES": 4 }]`; WE 2.x also writes comparison objects
+/// (`{ "PASSES": { "op": "ge", "value": 4 } }`), gizmo-style in-lists
+/// (`{ "SHAPE": [1, 2] }`), and the singular `"condition"` key. `op` is one
+/// of `eq` (default), `ge`, `gt`, `le`, `lt`, `ne`, `in`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectCondition {
+    pub name: String,
+    pub op: String,
+    pub value: f64,
+    /// Candidate values for `op == "in"`.
+    pub values: Vec<f64>,
+}
+
+impl EffectCondition {
+    /// Whether `actual` satisfies this condition.
+    pub fn matches(&self, actual: f64) -> bool {
+        if !actual.is_finite() {
+            return false;
+        }
+        match self.op.as_str() {
+            "ge" => actual >= self.value,
+            "gt" => actual > self.value,
+            "le" => actual <= self.value,
+            "lt" => actual < self.value,
+            "ne" => (actual - self.value).abs() > 1e-9,
+            // A scalar `op: "in"` carries its single candidate in `value`
+            // (`values` empty): match equality against it, not the empty list.
+            "in" => {
+                if self.values.is_empty() {
+                    (actual - self.value).abs() < 1e-9
+                } else {
+                    self.values.iter().any(|v| (actual - *v).abs() < 1e-9)
+                }
+            }
+            _ => (actual - self.value).abs() < 1e-9,
+        }
+    }
+}
+
+fn condition_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n),
+        Value::Bool(b) => Some(f64::from(*b)),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        _ => None,
+    }
+}
+
+fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    if let Value::Object(_) = v {
+        // Comparison-object form: `{ "op": "ge", "value": 4 }`.
+        let op_present = get_str(v, "op").is_some_and(|s| !s.trim().is_empty());
+        let op_raw = get_str(v, "op").unwrap_or_else(|| "eq".to_string());
+        let op = match op_raw.trim().to_ascii_lowercase().as_str() {
+            "ge" | ">=" => "ge",
+            "gt" | ">" => "gt",
+            "le" | "<=" => "le",
+            "lt" | "<" => "lt",
+            "ne" | "!=" => "ne",
+            "in" => "in",
+            _ => "eq",
+        };
+        let value_v = v.get("value").or_else(|| v.get("condition"));
+        let value_v = value_v?;
+        if let Value::Array(items) = value_v {
+            let values: Vec<f64> = items.iter().filter_map(condition_number).collect();
+            if values.is_empty() {
+                return None;
+            }
+            // An array value keeps the declared op: only `op: "in"` (or an
+            // absent op) reads the list as in-list candidates; a declared
+            // comparison (`ge`/`le`/…) compares against the first value.
+            let field_op = if !op_present || op == "in" { "in" } else { op };
+            return Some(EffectCondition {
+                name,
+                op: field_op.to_string(),
+                value: values[0],
+                values,
+            });
+        }
+        let value = condition_number(value_v)?;
+        return Some(EffectCondition {
+            name,
+            op: op.to_string(),
+            value,
+            // Scalar `op: "in"`: the single value is the only candidate.
+            values: if op == "in" { vec![value] } else { Vec::new() },
+        });
+    }
+    if let Value::Array(items) = v {
+        let values: Vec<f64> = items.iter().filter_map(condition_number).collect();
+        if values.is_empty() {
+            return None;
+        }
+        return Some(EffectCondition {
+            name,
+            op: "in".to_string(),
+            value: values[0],
+            values,
+        });
+    }
+    let value = condition_number(v)?;
+    Some(EffectCondition {
+        name,
+        op: "eq".to_string(),
+        value,
+        values: Vec::new(),
+    })
+}
+
+/// Most conditions one pass/bind/FBO may declare.
+const MAX_CONDITIONS: usize = 64;
+
+fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
+    let mut out: Vec<EffectCondition> = Vec::new();
+    let push = |c: Option<EffectCondition>, out: &mut Vec<EffectCondition>| {
+        if let Some(c) = c {
+            if out.len() < MAX_CONDITIONS {
+                out.push(c);
+            }
+        }
+    };
+    let Some(raw) = v.get("conditions").or_else(|| v.get("condition")) else {
+        return out;
+    };
+    match raw {
+        Value::Array(items) => {
+            for item in items {
+                if let Value::Object(_) = item {
+                    if let Some(name) = get_str(item, "name") {
+                        push(condition_from_value(&name, item), &mut out);
+                        continue;
+                    }
+                    if let Value::Object(entries) = item {
+                        for (k, val) in entries {
+                            push(condition_from_value(k, val), &mut out);
+                        }
+                    }
+                }
+                if out.len() >= MAX_CONDITIONS {
+                    break;
+                }
+            }
+        }
+        Value::Object(_) => {
+            if let Some(name) = get_str(raw, "name") {
+                push(condition_from_value(&name, raw), &mut out);
+            } else if let Value::Object(entries) = raw {
+                for (k, val) in entries {
+                    push(condition_from_value(k, val), &mut out);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// `effects/*/effect.json`.
@@ -144,6 +442,41 @@ pub struct EffectFboSpec {
     /// Divisor applied to the layer size (default 1).
     pub scale: u32,
     pub format: String,
+    /// Absolute pixel width overriding the scaled/fit size, when declared.
+    pub width: Option<u32>,
+    /// Absolute pixel height overriding the scaled/fit size, when declared.
+    pub height: Option<u32>,
+    /// Longest-side pixel cap (`fit`): the layer size scales so its longer
+    /// side is `fit` pixels (0 = unset, the `scale` divisor applies).
+    pub fit: u32,
+    /// `unique` targets are per-layer-instance accumulation buffers, not
+    /// shared scratch targets.
+    pub unique: bool,
+    /// Whether a write to this target clears it first (default true, the
+    /// long-standing behaviour for every effect pass write).
+    pub clear: bool,
+    /// Optional `[u0, v0, u1, v1]` sub-rectangle the target is sampled
+    /// through, when declared.
+    pub uvs: Option<[f32; 4]>,
+    /// Conditions gating whether this target is allocated at all.
+    pub conditions: Vec<EffectCondition>,
+}
+
+impl Default for EffectFboSpec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            scale: 1,
+            format: String::new(),
+            width: None,
+            height: None,
+            fit: 0,
+            unique: false,
+            clear: true,
+            uvs: None,
+            conditions: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -153,12 +486,16 @@ pub struct EffectPassSpec {
     pub target: Option<String>,
     pub source: Option<String>,
     pub bind: Vec<EffectBindSlot>,
+    /// Conditions gating whether this pass executes.
+    pub conditions: Vec<EffectCondition>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EffectBindSlot {
     pub name: String,
     pub index: usize,
+    /// Conditions gating whether this bind is applied.
+    pub conditions: Vec<EffectCondition>,
 }
 
 impl EffectFile {
@@ -168,6 +505,12 @@ impl EffectFile {
 
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "effect")?;
+        check_len("effect fbos", get_array(v, "fbos").len(), MAX_EFFECT_FBOS)?;
+        check_len(
+            "effect passes",
+            get_array(v, "passes").len(),
+            MAX_EFFECT_PASSES,
+        )?;
         let fbos = get_array(v, "fbos")
             .iter()
             .map(EffectFboSpec::from_json)
@@ -188,11 +531,36 @@ impl EffectFboSpec {
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "effect fbo")?;
         Ok(Self {
-            name: get_str(v, "name").ok_or(SceneAssetError::MissingField("effect fbo", "name"))?,
+            // Trimmed at declaration: resolver lookups trim the *referenced*
+            // name, so an untrimmed declared name never matched.
+            name: get_str(v, "name")
+                .ok_or(SceneAssetError::MissingField("effect fbo", "name"))?
+                .trim()
+                .to_string(),
+            // A fractional scale is rejected outright (default 1) rather
+            // than truncated: silently casting 2.9 to 2 sized the FBO for a
+            // divisor the effect never asked for.
             scale: get_number(v, "scale")
-                .map(|n| n.max(0.0) as u32)
+                .filter(|n| n.is_finite() && n.fract() == 0.0)
+                .map(|n| n.clamp(1.0, MAX_FBO_SCALE as f64) as u32)
                 .unwrap_or(1),
             format: get_string_or(v, "format", ""),
+            // Absolute sizes / longest-side fit, fractional values rejected
+            // like `scale` (a truncated size is a size nobody asked for).
+            width: get_number(v, "width")
+                .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 1.0)
+                .map(|n| n.clamp(1.0, 16384.0) as u32),
+            height: get_number(v, "height")
+                .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 1.0)
+                .map(|n| n.clamp(1.0, 16384.0) as u32),
+            fit: get_number(v, "fit")
+                .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 0.0)
+                .map(|n| n.clamp(0.0, 16384.0) as u32)
+                .unwrap_or(0),
+            unique: get_bool_loose(v, "unique").unwrap_or(false),
+            clear: get_bool_loose(v, "clear").unwrap_or(true),
+            uvs: get_uvs(v),
+            conditions: parse_conditions(v),
         })
     }
 }
@@ -200,6 +568,11 @@ impl EffectFboSpec {
 impl EffectPassSpec {
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "effect pass")?;
+        check_len(
+            "effect pass binds",
+            get_array(v, "bind").len(),
+            MAX_EFFECT_BINDS,
+        )?;
         let bind = get_array(v, "bind")
             .iter()
             .map(EffectBindSlot::from_json)
@@ -210,6 +583,7 @@ impl EffectPassSpec {
             target: get_str(v, "target"),
             source: get_str(v, "source"),
             bind,
+            conditions: parse_conditions(v),
         })
     }
 }
@@ -219,10 +593,15 @@ impl EffectBindSlot {
         expect_object(v, "effect bind")?;
         Ok(Self {
             name: get_str(v, "name").ok_or(SceneAssetError::MissingField("effect bind", "name"))?,
+            // Only `g_Texture0`..`g_Texture7` exist; a larger index would wrap when cast
+            // to a `u32` slot downstream and silently bind the wrong texture.
             index: get_number(v, "index")
-                .filter(|n| *n >= 0.0)
+                .filter(|n| {
+                    n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n < MAX_TEXTURE_SLOTS as f64
+                })
                 .map(|n| n as usize)
                 .ok_or(SceneAssetError::MissingField("effect bind", "index"))?,
+            conditions: parse_conditions(v),
         })
     }
 }
@@ -252,10 +631,12 @@ impl MaterialFile {
 
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "material")?;
-        let passes = v
+        let pass_values = v
             .get("passes")
             .and_then(Value::as_array)
-            .ok_or(SceneAssetError::MissingField("material", "passes"))?
+            .ok_or(SceneAssetError::MissingField("material", "passes"))?;
+        check_len("material passes", pass_values.len(), MAX_MATERIAL_PASSES)?;
+        let passes = pass_values
             .iter()
             .map(MaterialPassSpec::from_json)
             .collect::<Result<_, _>>()?;
@@ -280,12 +661,26 @@ impl MaterialPassSpec {
     }
 }
 
+/// Case-insensitive prefix strip (the remainder keeps its spelling).
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
 /// Maps a material texture name to its VFS path: `"bg"` -> `"materials/bg.tex"`. Names that
 /// already carry the `.tex` extension or a `materials/` prefix are kept as given.
+/// Backslashes normalize to forward slashes and the prefix match is
+/// case-insensitive (`Materials\bg`, `materials\bg` are already
+/// prefixed; the old exact `materials/` check doubled the prefix and
+/// missed in the VFS).
 pub fn material_texture_path(name: &str) -> String {
-    let trimmed = name.trim().trim_start_matches(['/', '\\']);
-    let with_dir = if trimmed.starts_with("materials/") {
-        trimmed.to_string()
+    let trimmed = name
+        .trim()
+        .trim_start_matches(['/', '\\'])
+        .replace('\\', "/");
+    let with_dir = if strip_prefix_ci(&trimmed, "materials/").is_some() {
+        trimmed.clone()
     } else {
         format!("materials/{trimmed}")
     };
@@ -298,11 +693,195 @@ pub fn material_texture_path(name: &str) -> String {
 
 /// Maps a material `shader` name to its two VFS paths: `"genericimage2"` ->
 /// `("shaders/genericimage2.vert", "shaders/genericimage2.frag")`.
+/// Backslashes normalize to forward slashes and the `shaders/` prefix
+/// strip is case-insensitive (`Shaders\foo` does not double-prefix).
 pub fn shader_stage_paths(shader: &str) -> (String, String) {
-    let base = shader.trim().trim_start_matches(['/', '\\']);
-    let base = base.strip_prefix("shaders/").unwrap_or(base);
+    let normalized = shader
+        .trim()
+        .trim_start_matches(['/', '\\'])
+        .replace('\\', "/");
+    let base = strip_prefix_ci(&normalized, "shaders/").unwrap_or(&normalized);
     (
         format!("shaders/{base}.vert"),
         format!("shaders/{base}.frag"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_and_out_of_range_numbers_are_absent() {
+        let m = ModelJsonFile::from_json_str(r#"{ "width": "inf", "height": 1e30 }"#).unwrap();
+        assert_eq!((m.width, m.height), (None, None));
+        let m = ModelJsonFile::from_json_str(r#"{ "width": -5, "height": 480 }"#).unwrap();
+        assert_eq!((m.width, m.height), (None, Some(480)));
+        let f = EffectFile::from_json_str(r#"{ "fbos": [ { "name": "a", "scale": "inf" } ] }"#)
+            .unwrap();
+        assert_eq!(f.fbos[0].scale, 1);
+    }
+
+    #[test]
+    fn oversized_asset_tables_are_rejected() {
+        let passes = (0..=MAX_EFFECT_PASSES)
+            .map(|_| "{}")
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!(r#"{{ "passes": [{passes}] }}"#);
+        assert!(matches!(
+            EffectFile::from_json_str(&src),
+            Err(SceneAssetError::TooManyEntries { .. })
+        ));
+        let src = format!(
+            r#"{{ "passes": [{{ "shader": "s", "textures": [{}] }}] }}"#,
+            (0..20).map(|_| "null").collect::<Vec<_>>().join(",")
+        );
+        let m = MaterialFile::from_json_str(&src).unwrap();
+        assert_eq!(m.passes[0].textures.len(), MAX_TEXTURE_SLOTS);
+    }
+
+    #[test]
+    fn fbo_scale_is_clamped_and_constants_are_capped() {
+        let f = EffectFile::from_json_str(r#"{ "fbos": [ { "name": "a", "scale": 100000 } ] }"#)
+            .unwrap();
+        assert_eq!(f.fbos[0].scale, MAX_FBO_SCALE);
+        let f =
+            EffectFile::from_json_str(r#"{ "fbos": [ { "name": "a", "scale": 0 } ] }"#).unwrap();
+        assert_eq!(f.fbos[0].scale, 1);
+
+        let entries = (0..400)
+            .map(|i| format!(r#""k{i}": {i}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let huge = "[".to_string() + &"1,".repeat(2000) + "1]";
+        let src = format!(
+            r#"{{ "passes": [{{ "shader": "s", "constantshadervalues": {{ {entries}, "huge": {huge} }} }}] }}"#
+        );
+        let m = MaterialFile::from_json_str(&src).unwrap();
+        assert!(m.passes[0].constantshadervalues.len() <= MAX_CONSTANT_VALUES);
+        assert!(!m.passes[0].constantshadervalues.contains_key("huge"));
+        // A single value past the node budget is dropped even under the entry cap.
+        let src = format!(
+            r#"{{ "passes": [{{ "shader": "s", "constantshadervalues": {{ "huge": {huge}, "ok": 1 }} }}] }}"#
+        );
+        let m = MaterialFile::from_json_str(&src).unwrap();
+        assert!(!m.passes[0].constantshadervalues.contains_key("huge"));
+        assert!(m.passes[0].constantshadervalues.contains_key("ok"));
+    }
+
+    #[test]
+    fn bind_index_outside_texture_slots_is_rejected() {
+        let src = r#"{ "passes": [ { "bind": [ { "name": "x", "index": 4294967297 } ] } ] }"#;
+        assert!(EffectFile::from_json_str(src).is_err());
+        let src = r#"{ "passes": [ { "bind": [ { "name": "x", "index": 7 } ] } ] }"#;
+        assert_eq!(
+            EffectFile::from_json_str(src).unwrap().passes[0].bind[0].index,
+            7
+        );
+        // A fractional index is rejected, not truncated to a neighbouring slot.
+        let src = r#"{ "passes": [ { "bind": [ { "name": "x", "index": 1.5 } ] } ] }"#;
+        assert!(EffectFile::from_json_str(src).is_err());
+    }
+
+    #[test]
+    fn round10_condition_ops_and_fit_cap() {
+        // An array value keeps its declared comparison op.
+        let c = condition_from_value("X", &Value::parse(r#"{"op":"ge","value":[2,3]}"#).unwrap())
+            .unwrap();
+        assert_eq!(c.op, "ge");
+        assert!(c.matches(5.0));
+        assert!(!c.matches(1.0));
+        // Scalar `op: "in"` matches equality against its single value.
+        let c =
+            condition_from_value("X", &Value::parse(r#"{"op":"in","value":4}"#).unwrap()).unwrap();
+        assert!(c.matches(4.0));
+        assert!(!c.matches(5.0));
+        // A hand-built scalar `in` (empty candidate list) also matches equality.
+        let manual = EffectCondition {
+            name: "X".into(),
+            op: "in".into(),
+            value: 4.0,
+            values: Vec::new(),
+        };
+        assert!(manual.matches(4.0));
+        assert!(!manual.matches(5.0));
+        // `fit` is a longest-side cap: scale down only, never upscale.
+        let spec = EffectFboSpec {
+            fit: 1000,
+            ..EffectFboSpec::default()
+        };
+        assert_eq!(
+            crate::effect_chain::fbo_size_for_spec(100, 50, &spec),
+            (100, 50)
+        );
+        let spec = EffectFboSpec {
+            fit: 25,
+            ..EffectFboSpec::default()
+        };
+        assert_eq!(
+            crate::effect_chain::fbo_size_for_spec(100, 50, &spec),
+            (25, 13)
+        );
+    }
+
+    #[test]
+    fn round21_fractional_model_size_is_rejected_not_truncated() {
+        let m =
+            ModelJsonFile::from_json_str(r#"{"material":"m","width":100.9,"height":50}"#).unwrap();
+        assert_eq!(m.width, None, "fractional width must not truncate to 100");
+        assert_eq!(m.height, Some(50));
+        let m = ModelJsonFile::from_json_str(r#"{"material":"m","width":"200","height":25.0}"#)
+            .unwrap();
+        assert_eq!(m.width, Some(200));
+        assert_eq!(m.height, Some(25));
+    }
+
+    #[test]
+    fn round22_asset_prefixes_are_case_and_slash_insensitive() {
+        // (39) Prefixed names in any case/slash spelling are kept
+        // (not doubled); unprefixed names gain the canonical prefix.
+        assert_eq!(material_texture_path("bg"), "materials/bg.tex");
+        assert_eq!(material_texture_path("Materials/bg"), "Materials/bg.tex");
+        assert_eq!(material_texture_path("materials\\bg"), "materials/bg.tex");
+        assert_eq!(
+            material_texture_path("MATERIALS\\sub\\bg.tex"),
+            "MATERIALS/sub/bg.tex"
+        );
+        assert_eq!(
+            material_texture_path("materials2/bg"),
+            "materials/materials2/bg.tex"
+        );
+        assert_eq!(
+            shader_stage_paths("Shaders/foo"),
+            (
+                "shaders/foo.vert".to_string(),
+                "shaders/foo.frag".to_string()
+            )
+        );
+        assert_eq!(
+            shader_stage_paths("shaders\\foo"),
+            (
+                "shaders/foo.vert".to_string(),
+                "shaders/foo.frag".to_string()
+            )
+        );
+        assert_eq!(
+            shader_stage_paths("foo"),
+            (
+                "shaders/foo.vert".to_string(),
+                "shaders/foo.frag".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn fractional_fbo_scale_defaults_to_one() {
+        let f =
+            EffectFile::from_json_str(r#"{ "fbos": [ { "name": "a", "scale": 2.5 } ] }"#).unwrap();
+        assert_eq!(f.fbos[0].scale, 1);
+        let f =
+            EffectFile::from_json_str(r#"{ "fbos": [ { "name": "a", "scale": 3 } ] }"#).unwrap();
+        assert_eq!(f.fbos[0].scale, 3);
+    }
 }

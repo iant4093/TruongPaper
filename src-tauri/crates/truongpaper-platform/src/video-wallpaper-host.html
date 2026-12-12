@@ -35,6 +35,20 @@
     }
     #fg-video { visibility: hidden; }
     #held-frame { z-index: 3; }
+    #video-error {
+      position: absolute;
+      inset: 0;
+      z-index: 4;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem;
+      background: #000;
+      color: #fff;
+      font: 16px/1.4 system-ui, sans-serif;
+      text-align: center;
+      pointer-events: none;
+    }
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -42,6 +56,7 @@
   <canvas id="bg-blur" aria-hidden="true"></canvas>
   <video id="fg-video" loop muted playsinline></video>
   <canvas id="held-frame" hidden aria-hidden="true"></canvas>
+  <div id="video-error" hidden role="alert"></div>
 
   <script>
     (() => {
@@ -50,6 +65,7 @@
       const videoPath = (params.get('file') || '').replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/');
       const video = document.getElementById('fg-video');
       const held = document.getElementById('held-frame');
+      const errorBox = document.getElementById('video-error');
       const backdrop = document.getElementById('bg-blur');
       const mac = /Mac/.test(navigator.platform);
       let hostPaused = false;
@@ -97,6 +113,13 @@
         if (frameRequest !== undefined) video.cancelVideoFrameCallback?.(frameRequest);
         frameRequest = undefined;
         held.hidden = true;
+        // Consuming the held frame must restore the live video:
+        // showHeldFrame hid it, and the remaining unhide paths miss a
+        // resume at readyState < HAVE_CURRENT_DATA (loadeddata does not
+        // refire merely because playback resumed; syncPlayback's unhide
+        // is readyState-gated). Without this the fg-video stayed
+        // invisible — held gone, fg still hidden — until the next toggle.
+        video.style.visibility = 'visible';
         if (mac) rememberFrame();
       }
 
@@ -109,14 +132,38 @@
           return;
         }
         if (!video.paused && video.style.visibility === 'visible') return;
-        if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) video.style.visibility = 'visible';
+        // Unhide when data is ready, or when no held frame is covering:
+        // while a held frame is shown it stays on top (z-index) until
+        // showFreshFrame consumes it, and the fg-video may stay hidden
+        // underneath meanwhile. But with no held frame up, a resume at
+        // readyState < HAVE_CURRENT_DATA has nothing covering a
+        // still-hidden fg-video and loadeddata may never refire —
+        // leaving it invisible until the next toggle. (While the opaque
+        // error box is up, keep the video hidden under it.)
+        if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+          || (held.hidden && errorBox.hidden)) {
+          video.style.visibility = 'visible';
+        }
         awaitingFrame = true;
         resumedAt = video.currentTime;
         frameRequest = video.requestVideoFrameCallback?.(showFreshFrame);
         video.play().catch(showHeldFrame);
       }
 
+      // Media error (missing/corrupt/undecodable file): surface it instead of
+      // hanging on a black, covered page. Signalling ready lifts the host cover
+      // so the error text is visible; a later successful load hides it again.
+      function showMediaError() {
+        const detail = video.error && video.error.message ? ' (' + video.error.message + ')' : '';
+        errorBox.textContent = 'Video failed to load' + detail;
+        errorBox.hidden = false;
+        video.style.visibility = 'hidden';
+        console.error('[TruongPaper VideoHost] media error:', video.error);
+        window.__truongpaper_signal_ready?.();
+      }
+      video.addEventListener('error', showMediaError);
       video.addEventListener('loadeddata', () => {
+        errorBox.hidden = true;
         if (!hasFrame) rememberFrame();
         if (hostPaused || hiddenBySpace) {
           showHeldFrame();
@@ -130,16 +177,28 @@
         if (video.paused) showHeldFrame();
       });
       video.addEventListener('waiting', () => {
+        // Refresh the held canvas from the last decoded frame while stalled: on
+        // non-macOS the held frame was previously only refreshed at load/pause, so
+        // a stall after seeking/looping showed a stale frame.
+        if (!mac) rememberFrame();
         if (hasFrame && revealed) held.hidden = false;
         awaitingFrame = true;
         resumedAt = video.currentTime;
         if (frameRequest === undefined) frameRequest = video.requestVideoFrameCallback?.(showFreshFrame);
       });
+      video.addEventListener('playing', () => {
+        // Playback resumed (e.g. after a stall): capture the fresh frame for the
+        // held canvas before revealing the live video again.
+        if (!mac) rememberFrame();
+        if (awaitingFrame) showFreshFrame();
+      });
       video.addEventListener('timeupdate', () => {
         if (awaitingFrame && video.currentTime !== resumedAt) showFreshFrame();
         if (video.paused || hiddenBySpace) return;
         const now = performance.now();
-        if (mac && now - lastSnapshot >= 500) rememberFrame();
+        // macOS snapshots continuously; other platforms only while awaiting a
+        // fresh frame (stall), so the held canvas never goes stale there either.
+        if ((mac || awaitingFrame) && now - lastSnapshot >= 500) rememberFrame();
         if (adjustments.fitMode === 'fit_blur' && now - lastBackdrop >= 83) {
           if (snapshot(backdrop, 192)) lastBackdrop = now;
         }

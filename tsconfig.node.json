@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": [
+      "ES2022"
+    ],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "allowJs": true,
+    "checkJs": true,
+    "types": [
+      "node"
+    ]
+  },
+  // scripts/generate-core-asset-textures.mjs is deliberately excluded: it is a
+  // one-off asset generator with well over a hundred implicit-any errors under
+  // checkJs/strict (143 × TS7006 when last measured), none of which block the
+  // app build. Tracked exclusion — include it here only once those are fixed.
+  "include": [
+    "vite.config.ts",
+    "vitest.config.ts",
+    "scripts/depotdownloader-pins.mjs",
+    "scripts/bundle-depotdownloader.mjs",
+    "scripts/verify-depotdownloader.mjs",
+    "scripts/release.mjs"
+  ]
+}

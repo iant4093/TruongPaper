@@ -137,6 +137,151 @@ impl Default for UniversalAdjustments {
     }
 }
 
+/// Whether `token` (one scanned number token) is valid JSON number syntax:
+/// `-?(0|[1-9]digits)(.digits)?([eE][+-]?digits)?`. The scanner can also
+/// produce syntax-invalid tokens (`-`, `1.`, `1e+`, `01`); those are left
+/// for the document parse to reject as usual, so the overflow oracle below
+/// only ever sees tokens serde_json could otherwise parse or range-reject.
+fn is_json_number_syntax(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && bytes[i] == b'-' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return false;
+    }
+    if bytes[i] == b'0' {
+        i += 1;
+    } else if bytes[i].is_ascii_digit() {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+/// Whether serde_json's `f64` parser rejects `token` as out of range (or
+/// yields a non-finite value): the exact verdict the document parse in
+/// [`UniversalAdjustments::from_stored_json`] would reach for this literal.
+/// Syntax-invalid tokens return `false` (left for serde to reject).
+fn serde_json_number_overflows(token: &str) -> bool {
+    if !is_json_number_syntax(token) {
+        return false;
+    }
+    match serde_json::from_str::<f64>(token) {
+        Ok(value) => !value.is_finite(),
+        Err(_) => true,
+    }
+}
+
+/// Replaces numeric literals that overflow `f64` (`1e999`, `-1e999`, a
+/// several-hundred-digit integer) with `null`, outside strings only.
+/// `serde_json` rejects the whole document for one out-of-range number —
+/// before the per-field filter in [`UniversalAdjustments::from_stored_json`]
+/// can drop the single bad field — so one overflow literal would reset
+/// every stored adjustment. `null` fails the per-field `as_f64` check and
+/// is removed individually (its serde default fills in); an overflow
+/// literal in an unknown field is neutralized the same way instead of
+/// sinking the parse. Numbers inside strings (keys, string values) are
+/// never touched.
+fn null_overflowing_number_literals(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut copied = 0;
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'-' || b.is_ascii_digit() {
+            // Scan one JSON number token: `-?digits(.digits)?([eE][+-]?digits)?`.
+            let start = i;
+            if b == b'-' {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                i += 1;
+                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let token = &raw[start..i];
+            // A bare `-` (invalid JSON anyway) scans as a token that fails
+            // to parse; leave it for serde to reject as usual. A token that
+            // parses but overflows `f64` is exactly the `1e999` case. The
+            // oracle is serde_json's own `f64` parser, not std's: std parses
+            // correctly rounded, so a near-`f64::MAX` literal such as
+            // `17976931348623156225e289` is finite via std but overflows via
+            // serde_json's significand×10^exp arithmetic — and it is
+            // serde_json that parses the whole blob below, so only its
+            // verdict keeps the scan in sync with the document parse.
+            if serde_json_number_overflows(token) {
+                out.push_str(&raw[copied..start]);
+                out.push_str("null");
+                copied = i;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&raw[copied..]);
+    out
+}
+
 fn clamp_or(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
     if v.is_finite() {
         v.clamp(min, max)
@@ -173,13 +318,49 @@ impl UniversalAdjustments {
     /// Parses a stored `adjustments_json` blob. Missing fields take defaults; a missing
     /// `fitMode` takes `default_fit` (from `AppSettings::default_fit_mode`).
     pub fn from_stored_json(raw: &str, default_fit: IpcFitMode) -> Self {
-        let mut value: Value = serde_json::from_str(raw).unwrap_or(Value::Object(Map::new()));
+        // Neutralize overflowing numeric literals first (see
+        // `null_overflowing_number_literals`): a single `1e999` would
+        // otherwise fail the whole `Value` parse here and reset every
+        // stored adjustment, before the per-field filter below can run.
+        let sanitized_raw = null_overflowing_number_literals(raw);
+        let mut value: Value =
+            serde_json::from_str(&sanitized_raw).unwrap_or(Value::Object(Map::new()));
         if let Some(obj) = value.as_object_mut() {
-            if !obj.contains_key("fitMode") {
+            let fit_ok = obj.get("fitMode").is_some_and(|v| {
+                v.as_str()
+                    .is_some_and(|s| FitMode::from_setting_str(s).is_some())
+            });
+            if !fit_ok {
                 obj.insert(
                     "fitMode".into(),
                     serde_json::to_value(default_fit).unwrap_or(Value::Null),
                 );
+            }
+            // One mistyped field must not discard every other stored adjustment: drop
+            // non-number/non-finite numeric fields and non-bool `muted` individually so their
+            // serde defaults fill in.
+            for key in [
+                "volume",
+                "audioSensitivity",
+                "playbackSpeed",
+                "zoom",
+                "offsetX",
+                "offsetY",
+                "brightness",
+                "contrast",
+                "saturation",
+                "hueShift",
+            ] {
+                let bad = obj.get(key).is_some_and(|v| {
+                    !v.as_f64()
+                        .is_some_and(|n| n.is_finite() && n.abs() <= f32::MAX as f64)
+                });
+                if bad {
+                    obj.remove(key);
+                }
+            }
+            if obj.get("muted").is_some_and(|v| !v.is_boolean()) {
+                obj.remove("muted");
             }
         }
         serde_json::from_value::<Self>(value)
@@ -283,6 +464,13 @@ pub struct MonitorInfo {
     pub is_primary: bool,
     pub is_portrait: bool,
     pub user_paused: bool,
+    /// Smart Pause policy state (`'playing' | 'paused_fullscreen' | 'paused_maximized' |
+    /// 'paused_battery' | 'paused_display_sleep'` — the same strings as
+    /// `policy://state-changed`), so the frontend can seed its initial policy badge from
+    /// `monitors_list` instead of waiting for the first transition event (events emitted
+    /// before the frontend subscribes are lost, and a monitor's first sighting is seeded
+    /// silently on the backend).
+    pub policy_state: String,
     pub active_source: WallpaperSource,
     pub active_wallpaper_id: Option<String>,
     /// Per-display output volume `0..=1` (multiplies the wallpaper's own volume).
@@ -400,14 +588,21 @@ pub struct PolicyStatePayload {
 /// Accepts only the scalar property value types allowed by `monitor_update_property`.
 pub fn validate_property_update(prop_key: &str, prop_value: &Value) -> Result<(), String> {
     let key = prop_key.trim();
-    if key.is_empty() || key.len() > 128 {
+    if key.is_empty() || key.chars().count() > 128 {
         return Err("Property key must be 1-128 characters".into());
     }
     match prop_value {
-        Value::String(s) if s.len() <= 4096 => Ok(()),
+        Value::String(s) if s.chars().count() <= 4096 => Ok(()),
         Value::String(_) => Err("Property value is too long".into()),
         Value::Bool(_) => Ok(()),
-        Value::Number(n) if n.as_f64().is_some_and(f64::is_finite) => Ok(()),
+        // Bound scene values are deserialized as f32 downstream, so a finite f64 beyond
+        // f32::MAX (which would become ±inf there) is rejected too.
+        Value::Number(n)
+            if n.as_f64()
+                .is_some_and(|v| v.is_finite() && v.abs() <= f32::MAX as f64) =>
+        {
+            Ok(())
+        }
         _ => Err("Property value must be a string, number or boolean".into()),
     }
 }
@@ -521,6 +716,57 @@ mod tests {
             assert!(json.get(key).is_some(), "missing {key}");
         }
         assert_eq!(json["fitMode"], "fill");
+    }
+
+    #[test]
+    fn adjustments_overflow_literal_drops_only_that_field() {
+        // `1e999` overflows f64: serde_json would reject the whole document,
+        // resetting every field. Only the overflowing field may fall back.
+        let a = UniversalAdjustments::from_stored_json(
+            r#"{"volume":1e999,"contrast":1.5,"fitMode":"stretch"}"#,
+            IpcFitMode::Fill,
+        );
+        assert_eq!(
+            a.contrast, 1.5,
+            "sibling fields survive an overflow literal"
+        );
+        assert_eq!(a.fit_mode, IpcFitMode::Stretch);
+        assert_eq!(a.volume, 1.0, "the overflowing field takes its default");
+
+        let b = UniversalAdjustments::from_stored_json(
+            r#"{"zoom":-1e999,"brightness":0.25}"#,
+            IpcFitMode::Fill,
+        );
+        assert_eq!(b.brightness, 0.25);
+        assert_eq!(b.zoom, 1.0);
+
+        // A several-hundred-digit integer overflows f64 the same way.
+        let big = "9".repeat(400);
+        let c = UniversalAdjustments::from_stored_json(
+            &format!(r#"{{"volume":{big},"contrast":1.5}}"#),
+            IpcFitMode::Fill,
+        );
+        assert_eq!(c.contrast, 1.5);
+
+        // A near-`f64::MAX` literal that std's correctly-rounded parser
+        // accepts as finite but serde_json's significand×10^exp arithmetic
+        // overflows: the oracle must follow serde_json, or the whole blob
+        // still resets.
+        let e = UniversalAdjustments::from_stored_json(
+            r#"{"volume":17976931348623156225e289,"contrast":1.5}"#,
+            IpcFitMode::Fill,
+        );
+        assert_eq!(e.contrast, 1.5, "sibling fields survive a near-MAX literal");
+        assert_eq!(e.volume, 1.0, "the near-MAX field takes its default");
+
+        // Overflow-shaped text inside a string is untouched, and a legal
+        // huge-but-finite exponent still parses (then clamps per field).
+        let d = UniversalAdjustments::from_stored_json(
+            r#"{"note":"1e999","contrast":1e30,"brightness":0.25}"#,
+            IpcFitMode::Fill,
+        );
+        assert_eq!(d.brightness, 0.25);
+        assert_eq!(d.contrast, 2.0, "finite 1e30 parses, then clamps to range");
     }
 
     #[test]

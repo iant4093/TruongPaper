@@ -4,8 +4,13 @@
 //! This module is the OS-independent part: parsing the property and building the palette
 //! Windows stores next to the accent. `win_accent` writes it.
 
-/// Parses a Wallpaper Engine color (`"0.14902 0.45098 0.85098"`, floats `0..=1`; a few
-/// projects store `0..=255` integers) into RGB bytes.
+/// Parses a Wallpaper Engine color (`"0.14902 0.45098 0.85098"`, floats
+/// `0..=1` — the WE `schemecolor` format every caller supplies) into RGB
+/// bytes. Components outside `0..=1` are malformed, not clamped: a
+/// negative or huge component must not broadcast a black/bright accent,
+/// so it yields `None` like any other unparsable value. Every component
+/// is validated, including any trailing ones beyond the first three
+/// (which carry no color information but must still be well-formed).
 pub fn parse_we_color(raw: &str) -> Option<[u8; 3]> {
     let parts: Vec<f32> = raw
         .split(|c: char| c.is_whitespace() || c == ',')
@@ -13,15 +18,10 @@ pub fn parse_we_color(raw: &str) -> Option<[u8; 3]> {
         .map(str::parse::<f32>)
         .collect::<Result<_, _>>()
         .ok()?;
-    if parts.len() < 3 || parts.iter().take(3).any(|v| !v.is_finite()) {
+    if parts.len() < 3 || parts.iter().any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0) {
         return None;
     }
-    let scale = if parts.iter().take(3).any(|v| *v > 1.0) {
-        1.0
-    } else {
-        255.0
-    };
-    let byte = |v: f32| (v * scale).round().clamp(0.0, 255.0) as u8;
+    let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
     Some([byte(parts[0]), byte(parts[1]), byte(parts[2])])
 }
 
@@ -113,11 +113,29 @@ mod tests {
         );
         assert_eq!(parse_we_color("1 1 1"), Some([255, 255, 255]));
         assert_eq!(parse_we_color("0 0 0"), Some([0, 0, 0]));
-        assert_eq!(parse_we_color("255 128 0"), Some([255, 128, 0]));
         assert_eq!(parse_we_color(" 0.5, 0.5, 0.5 "), Some([128, 128, 128]));
         assert_eq!(parse_we_color("0.5 0.5"), None);
         assert_eq!(parse_we_color("red"), None);
         assert_eq!(parse_we_color("NaN 0 0"), None);
+        // Out of the WE 0..=1 range is malformed, never clamped to a
+        // black/bright accent: negatives, fractions above 1, byte-scale
+        // values and huge values all reject.
+        assert_eq!(parse_we_color("-0.5 0.5 0.5"), None);
+        assert_eq!(parse_we_color("0.5 -1 0.5"), None);
+        assert_eq!(parse_we_color("1.5 0 0"), None);
+        assert_eq!(parse_we_color("255 128 0"), None);
+        assert_eq!(parse_we_color("999 999 999"), None);
+        assert_eq!(parse_we_color("inf 0 0"), None);
+        // Trailing components past the first three are validated too:
+        // out-of-range or non-finite values there reject the whole
+        // color instead of being silently ignored (and broadcast).
+        assert_eq!(parse_we_color("0.5 0.5 0.5 2"), None);
+        assert_eq!(parse_we_color("0.5 0.5 0.5 -0.1"), None);
+        assert_eq!(parse_we_color("0.5 0.5 0.5 NaN"), None);
+        assert_eq!(parse_we_color("0.5 0.5 0.5 inf"), None);
+        assert_eq!(parse_we_color("0.5 0.5 0.5 999"), None);
+        // Well-formed trailing components do not affect the color.
+        assert_eq!(parse_we_color("0.5 0.5 0.5 0.9"), Some([128, 128, 128]));
     }
 
     #[test]

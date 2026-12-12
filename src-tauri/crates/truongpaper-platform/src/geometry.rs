@@ -34,13 +34,31 @@ impl ScreenRect {
         self.y + self.height
     }
 
+    fn all_finite(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+    }
+
     /// Area clamped at zero for degenerate rects.
     pub fn area(&self) -> f64 {
+        if !self.all_finite() {
+            return 0.0;
+        }
         self.width.max(0.0) * self.height.max(0.0)
     }
 
     /// Area of the overlap with `other` (0 when disjoint).
     pub fn intersection_area(&self, other: &ScreenRect) -> f64 {
+        // Non-finite rects report no overlap: `f64::max`/`min` silently
+        // ignore a NaN operand (the NaN coordinate is dropped and the
+        // other rect's edge used), so a NaN rect would otherwise measure
+        // as fully covering the other rect, and an infinite extent as an
+        // infinite overlap.
+        if !(self.all_finite() && other.all_finite()) {
+            return 0.0;
+        }
         let ix0 = self.x.max(other.x);
         let iy0 = self.y.max(other.y);
         let ix1 = self.right().min(other.right());
@@ -54,7 +72,9 @@ impl ScreenRect {
 
     /// `true` when `self` fully covers `other` (edges may coincide).
     pub fn covers(&self, other: &ScreenRect) -> bool {
-        self.x <= other.x
+        self.all_finite()
+            && other.all_finite()
+            && self.x <= other.x
             && self.y <= other.y
             && self.right() >= other.right()
             && self.bottom() >= other.bottom()
@@ -62,12 +82,24 @@ impl ScreenRect {
 
     /// Half-open containment `[x, right) x [y, bottom)` used for monitor membership.
     pub fn contains_half_open(&self, px: f64, py: f64) -> bool {
-        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+        self.all_finite()
+            && px.is_finite()
+            && py.is_finite()
+            && px >= self.x
+            && px < self.right()
+            && py >= self.y
+            && py < self.bottom()
     }
 
     /// Closed containment `[x, right] x [y, bottom]` used for window-covers-point checks.
     pub fn contains_inclusive(&self, px: f64, py: f64) -> bool {
-        px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
+        self.all_finite()
+            && px.is_finite()
+            && py.is_finite()
+            && px >= self.x
+            && px <= self.right()
+            && py >= self.y
+            && py <= self.bottom()
     }
 }
 
@@ -92,6 +124,26 @@ mod tests {
             ScreenRect::new(10.0, 20.0, 20.0, 40.0)
         );
         assert_eq!(ScreenRect::new(0.0, 0.0, -5.0, 10.0).area(), 0.0);
+        // Non-finite rects have no overlap (never the other rect's area).
+        for bad in [
+            ScreenRect::new(f64::NAN, 0.0, 100.0, 100.0),
+            ScreenRect::new(0.0, f64::NAN, 100.0, 100.0),
+            ScreenRect::new(0.0, 0.0, f64::NAN, 100.0),
+            ScreenRect::new(0.0, 0.0, 100.0, f64::INFINITY),
+            ScreenRect::new(0.0, 0.0, f64::INFINITY, 100.0),
+        ] {
+            assert_eq!(bad.intersection_area(&a), 0.0, "{bad:?}");
+            assert_eq!(a.intersection_area(&bad), 0.0, "{bad:?}");
+            assert_eq!(bad.area(), 0.0, "{bad:?}");
+            assert!(!bad.covers(&a), "{bad:?}");
+            assert!(!a.covers(&bad), "{bad:?}");
+            assert!(!bad.contains_half_open(5.0, 5.0), "{bad:?}");
+            assert!(!bad.contains_inclusive(5.0, 5.0), "{bad:?}");
+        }
+        assert!(!a.contains_half_open(f64::NAN, 5.0));
+        assert!(!a.contains_half_open(5.0, f64::INFINITY));
+        assert!(!a.contains_inclusive(f64::INFINITY, 5.0));
+        assert!(!a.contains_inclusive(5.0, f64::NEG_INFINITY));
     }
 
     #[test]

@@ -9,6 +9,16 @@ pub const DEFAULT_MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// The default cache budget of earlier builds; installs still on it move to
 /// [`DEFAULT_MAX_CACHE_BYTES`] once.
 pub const LEGACY_DEFAULT_MAX_CACHE_BYTES: u64 = 250 * 1024 * 1024;
+/// Smallest cache budget the UI offers (100 MB).
+pub const MIN_MAX_CACHE_BYTES: u64 = 100 * 1024 * 1024;
+/// Largest cache budget the UI offers (10 GB).
+pub const MAX_MAX_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Clamps a cache budget to the UI contract ([`MIN_MAX_CACHE_BYTES`]..=[`MAX_MAX_CACHE_BYTES`]),
+/// so a stored or IPC-supplied value outside that range cannot disable or explode eviction.
+pub fn clamp_max_cache_bytes(bytes: u64) -> u64 {
+    bytes.clamp(MIN_MAX_CACHE_BYTES, MAX_MAX_CACHE_BYTES)
+}
 
 /// Parses either `https://iantruongphotography.com/album/bald-mountain-11-1` or
 /// `bald-mountain-11-1` into a normalized (lower-case) album slug.
@@ -16,24 +26,32 @@ pub const LEGACY_DEFAULT_MAX_CACHE_BYTES: u64 = 250 * 1024 * 1024;
 /// Returns `None` when the input is empty or contains characters other than
 /// ASCII letters, digits and `-`.
 pub fn parse_album_slug(input: &str) -> Option<String> {
-    let trimmed = input.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let slug = if let Some(idx) = trimmed.rfind("/album/") {
-        &trimmed[idx + "/album/".len()..]
-    } else if let Some(idx) = trimmed.rfind('/') {
-        &trimmed[idx + 1..]
-    } else {
-        trimmed
-    };
-    let slug = slug
+    // Cut the query/fragment FIRST: a `/album/<other>` inside `?…`/`#…`
+    // is not the path and must not override the real slug segment.
+    let path = input
+        .trim()
         .split(['?', '#'])
         .next()
         .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    if !slug.is_empty() && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        .trim_end_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    let slug = if let Some(idx) = path.rfind("/album/") {
+        &path[idx + "/album/".len()..]
+    } else if let Some(idx) = path.rfind('/') {
+        &path[idx + 1..]
+    } else {
+        path
+    };
+    let slug = slug.trim().to_lowercase();
+    // An empty-slug URL (`…/album`, `…/album/`) leaves the literal segment
+    // `album` as the last path component — that is no slug at all, not an
+    // album literally named "album".
+    if slug.is_empty() || slug == "album" {
+        return None;
+    }
+    if slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         Some(slug)
     } else {
         None
@@ -102,7 +120,21 @@ pub struct PhotoFilter {
     pub image_width: Option<u32>,
 }
 
+/// Sentinel slug for "Albums mode with no enabled albums": matches nothing, unlike the empty
+/// list which means "all public photos". Deliberately not a valid album slug.
+pub const NO_ALBUMS_SENTINEL: &str = "\u{1}truongpaper-no-albums";
+
 impl PhotoFilter {
+    /// Whether this filter can never match a photo (slugs were supplied but none is valid,
+    /// including the [`NO_ALBUMS_SENTINEL`] for Albums-with-none-enabled).
+    pub fn matches_nothing(&self) -> bool {
+        !self.album_slugs.is_empty()
+            && self
+                .album_slugs
+                .iter()
+                .all(|s| parse_album_slug(s).is_none())
+    }
+
     /// Typed view of [`PhotoFilter::required_orientation`]. Any value other than
     /// `"portrait"` is treated as landscape (matches the reference SQL).
     pub fn orientation(&self) -> Option<Orientation> {
@@ -116,6 +148,8 @@ impl PhotoFilter {
     }
 
     /// Key of the API photo pool (albums and featured flag), shared by every width tier.
+    /// Supplied-but-all-invalid slugs (Albums with none enabled) get their own `!none` pool so
+    /// they never share the all-photos deck.
     pub fn pool_key(&self) -> String {
         let mut slugs: Vec<String> = self
             .album_slugs
@@ -124,6 +158,9 @@ impl PhotoFilter {
             .collect();
         slugs.sort();
         slugs.dedup();
+        if slugs.is_empty() && self.matches_nothing() {
+            return format!("f={};a=!none", u8::from(self.featured_only));
+        }
         format!("f={};a={}", u8::from(self.featured_only), slugs.join(","))
     }
 
@@ -364,7 +401,16 @@ pub struct CatalogPage {
 #[serde(rename_all = "camelCase")]
 pub struct PhotoStatus {
     pub filter_mode: FilterMode,
+    /// Effective featured-only after filter-mode forcing (`All` forces `false`,
+    /// `Featured` forces `true`; see `load_active_filter`).
     pub featured_only: bool,
+    /// Raw persisted `photo_featured_only` setting (`load_photo_settings().featured_only`),
+    /// unforced by the filter mode — the Albums-mode checkbox state the UI round-trips.
+    /// Serialized camelCase as `featuredOnlyPersisted`. The status builder
+    /// (`commands/photo.rs::status`) must populate it from the raw setting; it is NOT
+    /// the effective `featured_only` above.
+    #[serde(default)]
+    pub featured_only_persisted: bool,
     pub unused_queue: Vec<PhotoItem>,
     pub favorite_photos: Vec<PhotoItem>,
     pub current_photo_by_monitor: HashMap<String, Option<PhotoItem>>,
@@ -406,6 +452,29 @@ mod tests {
             parse_album_slug("  cape-horn-11-7 "),
             Some("cape-horn-11-7".into())
         );
+        // A query/fragment `/album/<other>` never overrides the path slug.
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album/real-slug?next=/album/other"),
+            Some("real-slug".into())
+        );
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album/real-slug#/album/other"),
+            Some("real-slug".into())
+        );
+        // Empty-slug URLs leave only the literal `album` segment: no slug.
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album"),
+            None
+        );
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album/"),
+            None
+        );
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album?x=1"),
+            None
+        );
+        assert_eq!(parse_album_slug("album"), None);
         assert_eq!(parse_album_slug(""), None);
         assert_eq!(parse_album_slug("bad slug!"), None);
         assert_eq!(parse_album_slug("x'; DROP TABLE photos_cache;--"), None);

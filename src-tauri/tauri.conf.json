@@ -30,11 +30,10 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost photo-preview: http://photo-preview.localhost wallpaper-preview: http://wallpaper-preview.localhost https://*.iantruongphotography.com https://*.cloudfront.net https://*.steamusercontent.com https://*.steamstatic.com https://*.akamaihd.net data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://photos-api.iantruongphotography.com https://iantruongphotography.com https://api.steampowered.com",
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost photo-preview: http://photo-preview.localhost wallpaper-preview: http://wallpaper-preview.localhost https://iantruongphotography.com https://*.iantruongphotography.com https://steamusercontent.com https://*.steamusercontent.com https://steamstatic.com https://*.steamstatic.com https://akamaihd.net https://*.akamaihd.net https: data: blob:; style-src 'self' 'unsafe-inline'; base-uri 'self'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost",
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$APPDATA/TruongPaper/**",
           "$APPDATA/wallpapers/**",
           "$APPLOCALDATA/wallpapers/**",
           "$HOME/Library/Application Support/com.iantruong.truongpaper/wallpapers/**"
@@ -63,13 +62,14 @@
     ],
     "createUpdaterArtifacts": true,
     "macOS": {
+      "minimumSystemVersion": "14.2",
       "signingIdentity": "-",
       "entitlements": "./Entitlements.plist"
     }
   },
   "plugins": {
     "shell": {
-      "open": "https://\\w+.*"
+      "open": "^(?:[Hh][Tt][Tt][Pp][Ss]?://[^\\s]+|[Ww][Ww][Ww]\\.[^\\s]+|[Mm][Aa][Ii][Ll][Tt][Oo]:[^@\\s,;?%\\/\\\\#]+@[^@\\s,;?%\\/\\\\#]+|[Ss][Tt][Ee][Aa][Mm]://[Uu][Rr][Ll]/[Cc][Oo][Mm][Mm][Uu][Nn][Ii][Tt][Yy][Ff][Ii][Ll][Ee][Pp][Aa][Gg][Ee]/[0-9]+)$"
     },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU4NTMyRDQ1NTdDOTYxMTcKUldRWFljbFhSUzFUNkZ5Wm43anhwUmdYWUgvYTdsR3ZWUWU4Y3c4aDNpUmx0TFBjUkZuTHFJZ1QK",

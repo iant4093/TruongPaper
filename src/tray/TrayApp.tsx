@@ -4,10 +4,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import { WebviewWindow, getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { open } from '@tauri-apps/plugin-shell';
 import { Thumb } from '../components/ui';
-import { OFFLINE_NOTICE, formatBytes, photoAlbumTitle, photoPreviewSrc, safeAlbumUrl, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/format';
+import { OFFLINE_NOTICE, formatBytes, photoAlbumTitle, photoPreviewSrc, safeAlbumUrl, sourceKey, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/format';
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
-import type { WallpaperSource } from '../types/ipc';
+import type { MonitorInfo, PhotoStatus, WallpaperSource } from '../types/ipc';
 import { LoadErrorCard } from '../components/LoadErrorCard';
+import { FeedbackHost } from '../components/Feedback';
+import { CancelledError } from '../store/feedback';
 
 export const TrayApp: React.FC = () => {
   const initAppListeners = useAppStore((s) => s.initAppListeners);
@@ -26,50 +28,148 @@ export const TrayApp: React.FC = () => {
   const dismissWallpaperError = useAppStore((s) => s.dismissWallpaperError);
   const refreshLive = useAppStore((s) => s.refreshLive);
   const nextRef = useRef<HTMLButtonElement>(null);
-  const [switching, setSwitching] = useState(false);
+  // Per-monitor in-flight marks: switching displays mid-action must not show
+  // (or clear) another display's busy state.
+  const [switchingMonitorIds, setSwitchingMonitorIds] = useState<ReadonlySet<string>>(new Set());
+  // For playbackNext (Next photo / Next in playlist): the busy mark is NOT
+  // cleared when the command settles — the item change lands afterwards via
+  // wallpaper://changed. Remember the active-item tuple at click time; the
+  // watcher below clears the mark only when that monitor's item changes.
+  const pendingSwitchTuplesRef = useRef(new Map<string, { token: number; tuple: string }>());
+  const switchAttemptSeqRef = useRef(0);
+  const switchFailsafeTimersRef = useRef(new Map<string, number>());
+  useEffect(() => () => {
+    switchFailsafeTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+    switchFailsafeTimersRef.current.clear();
+  }, []);
+  const itemTuple = (m: MonitorInfo | undefined, ps: PhotoStatus | null | undefined): string =>
+    m ? `${sourceKey(m.activeSource)}|${m.activeWallpaperId ?? ''}|${ps?.currentPhotoByMonitor?.[m.monitorId]?.id ?? ''}` : '';
+  const [pausingMonitorIds, setPausingMonitorIds] = useState<ReadonlySet<string>>(new Set());
+  // Photo-favorite write in flight, keyed by photo id: a second click while
+  // the write runs must not race a duplicate toggle.
+  const [favoritePendingId, setFavoritePendingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const run = (action: () => Promise<unknown>) => {
+  // Focus-refresh sequence: a refresh started on focus may only clear/set the
+  // action error while it is still the latest word — a newer action (or a
+  // newer focus) supersedes it.
+  const refreshSeqRef = useRef(0);
+  const run = (action: () => Promise<unknown>, landed?: (state: { photoStatus: PhotoStatus | null }) => boolean) => {
+    const seq = ++refreshSeqRef.current;
     setActionError(null);
-    action().catch((error) => setActionError(String(error)));
+    action().catch(async (error) => {
+      // A parked untrusted-Application prompt (rendered below) owns that outcome;
+      // showing "CancelledError" here would be noise next to the dialog.
+      // Seq-guarded: a stale action settling after a newer one spoke must not
+      // overwrite the current error state.
+      if (seq !== refreshSeqRef.current) return;
+      // Several actions await a follow-up photo-status refresh after their
+      // own invoke: that refresh failing does not mean the action failed.
+      // Re-read live state once (like the retry/hide paths) and suppress the
+      // error when the caller's landed check passes against the fresh state.
+      if (landed) {
+        try { await refreshLive(); } catch { /* fall through to the live check */ }
+        if (seq === refreshSeqRef.current && landed(useAppStore.getState())) return;
+      }
+      if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+    });
   };
 
+  const [initAttempt, setInitAttempt] = useState(0);
+  const initFailedRef = useRef(false);
+  // Init-attempt token: only the LATEST init attempt may write
+  // initFailedRef — a zombie attempt settling late (after a newer attempt
+  // already spoke) must neither resurrect a stale failure nor clear a
+  // newer attempt's failure.
+  const initSeqRef = useRef(0);
   useEffect(() => {
     let cancelled = false;
     let cleanup: (() => void) | undefined;
+    const seq = ++refreshSeqRef.current;
+    const initSeq = ++initSeqRef.current;
     void initAppListeners({ light: true })
       .then((fn) => {
+        if (initSeq === initSeqRef.current) initFailedRef.current = false;
+        // A successful (re)init clears the init-failure error it supersedes,
+        // seq-guarded so a newer action's error is never erased. The focus
+        // handler's refresh seq is captured before this effect runs, so a
+        // focus-triggered retry's own seq is the latest capture here.
+        if (!cancelled && seq === refreshSeqRef.current) setActionError(null);
         if (cancelled) fn();
         else cleanup = fn;
       })
       .catch((error) => {
-        if (!cancelled) setActionError(`Could not load TruongPaper status: ${String(error)}`);
+        // Remember the failure: the focus handler below re-attempts init on
+        // the next focus instead of leaving listeners dead until remount.
+        if (initSeq === initSeqRef.current) initFailedRef.current = true;
+        if (!cancelled && seq === refreshSeqRef.current) setActionError(`Could not load TruongPaper status: ${String(error)}`);
       });
     return () => {
       cancelled = true;
       cleanup?.();
     };
-  }, [initAppListeners]);
+  }, [initAppListeners, initAttempt]);
 
   // The popover keeps its own store, so reload edits made in Studio each time it opens.
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let windowFocusFallback: (() => void) | null = null;
     let cancelled = false;
+    const onFocused = () => {
+      // A failed listener init retries on focus (once per failure).
+      if (initFailedRef.current) {
+        initFailedRef.current = false;
+        setInitAttempt((n) => n + 1);
+      }
+      // Only what changes while the popover is closed; library and settings arrive by event.
+      // Seq-guarded: a stale refresh must not clear a newer action's error
+      // (or overwrite it with its own) when it finally settles.
+      const seq = ++refreshSeqRef.current;
+      refreshLive()
+        .then(() => { if (seq === refreshSeqRef.current) setActionError(null); })
+        .catch((error) => { if (seq === refreshSeqRef.current) setActionError(String(error)); });
+      // Never move focus behind a pending trust prompt: it owns focus while open.
+      // The store slot alone isn't enough — the wrapper-held prompt stays mounted
+      // (with its backdrop) while a confirm is in flight after the slot cleared.
+      const promptOpen = !!useAppStore.getState().pendingUntrustedApplication
+        || !!document.querySelector('.tray-shell .modal-backdrop');
+      if (!promptOpen) nextRef.current?.focus();
+    };
     void getCurrentWebviewWindow()
-      .onFocusChanged(({ payload: focused }) => {
-        if (focused) {
-          // Only what changes while the popover is closed; library and settings arrive by event.
-          refreshLive().then(() => setActionError(null)).catch((error) => setActionError(String(error)));
-          nextRef.current?.focus();
+      .onFocusChanged(({ payload: focused }) => { if (focused) onFocused(); })
+      .then((fn) => {
+        if (cancelled) { fn(); return; }
+        unlisten = fn;
+        // Already focused when registration lands: no false→true transition
+        // will ever fire for this focus, so a failed init would otherwise
+        // never retry while the popover sits open and focused.
+        let focusedNow = false;
+        try { focusedNow = document.hasFocus(); } catch { focusedNow = !document.hidden; }
+        if (focusedNow && initFailedRef.current) {
+          initFailedRef.current = false;
+          setInitAttempt((n) => n + 1);
         }
       })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
+      .catch(() => {
+        // Registration failure must not silently disable focus handling
+        // forever: fall back to the DOM window focus event with the same
+        // retry + refresh + focus behavior.
+        if (cancelled) return;
+        windowFocusFallback = onFocused;
+        window.addEventListener('focus', windowFocusFallback);
+        // Already-focused retry, mirrored from the registration-success
+        // completion above: the DOM focus event never fires for the focus
+        // already held, so a failed init would never retry while focused.
+        let focusedNow = false;
+        try { focusedNow = document.hasFocus(); } catch { focusedNow = !document.hidden; }
+        if (focusedNow && initFailedRef.current) {
+          initFailedRef.current = false;
+          setInitAttempt((n) => n + 1);
+        }
+      });
     return () => {
       cancelled = true;
       unlisten?.();
+      if (windowFocusFallback) window.removeEventListener('focus', windowFocusFallback);
     };
   }, [refreshLive]);
 
@@ -102,32 +202,186 @@ export const TrayApp: React.FC = () => {
   const failedTitle = loadFailure
     ? wallpapers.find((w) => w.wallpaperId === loadFailure.wallpaperId)?.title ?? 'Wallpaper'
     : '';
+  // Scoped per monitor (a set, not a single id): two displays' retries can
+  // overlap after a mid-retry switch, and neither may clear or inherit the
+  // other's "Trying…" mark.
+  const [retryingMonitorIds, setRetryingMonitorIds] = useState<ReadonlySet<string>>(new Set());
+  const retryingLoad = !!activeMonitorId && retryingMonitorIds.has(activeMonitorId);
+  const switching = !!activeMonitorId && switchingMonitorIds.has(activeMonitorId);
   const retryLoad = () => {
-    if (!activeMonitor || !loadFailure) return;
+    if (!activeMonitor || !loadFailure || retryingLoad) return;
     // The display's own source (a playlist stays a playlist), not only the item that failed.
     const source: WallpaperSource = activeMonitor.activeSource;
-    dismissWallpaperError(activeMonitor.monitorId);
-    run(() => applyMonitorSource(activeMonitor.monitorId, source));
+    const monitorId = activeMonitor.monitorId;
+    // Mutually exclusive with an in-flight Next/switch on this display.
+    if (switchingMonitorIds.has(monitorId)) return;
+    // Keep the card until the retry settles so a failure doesn't lose it (and its error).
+    const failureAtStart = loadFailure;
+    const seq = ++refreshSeqRef.current;
+    setRetryingMonitorIds((set) => new Set(set).add(monitorId));
+    setActionError(null);
+    applyMonitorSource(monitorId, source)
+      // Dismiss only the error instance captured at retry start: a fresh error
+      // landing during the retry must survive this settle.
+      .then(() => { if (useAppStore.getState().wallpaperErrors[monitorId] === failureAtStart) dismissWallpaperError(monitorId); })
+      .catch(async (error) => {
+        // Like the Next path: the retry may have landed with only its
+        // follow-up refresh failing. Re-read live state once; if the error
+        // instance captured at retry start is gone (landed/cleared), the
+        // retry worked — no error over a successful retry.
+        try { await refreshLive(); } catch { /* fall through to the live check */ }
+        const landed = useAppStore.getState().wallpaperErrors[monitorId] === undefined;
+        if (!landed && seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+      })
+      .finally(() => setRetryingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
   };
+  const switchDisplay = (monitorId: string) => {
+    // The previous display's error/retry state must not follow the switch.
+    refreshSeqRef.current += 1;
+    setActionError(null);
+    selectMonitor(monitorId);
+  };
+  // Automatic reselection (the selected display vanished; activeMonitor fell
+  // back to the first remaining display) routes through switchDisplay's
+  // clearing too, so the previous display's action error cannot follow it.
+  useEffect(() => {
+    if (activeMonitorId) switchDisplay(activeMonitorId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeMonitorId]);
 
   const showPhotos = async () => {
-    if (!activeMonitorId) return;
-    setSwitching(true);
+    // Next is ignored while a load retry is in flight on this display
+    // (mutual exclusion with Retry), and while a switch is already running.
+    if (!activeMonitorId || switching || retryingLoad) return;
+    const monitorId = activeMonitorId;
+    const seq = ++refreshSeqRef.current;
+    const beforeTuple = itemTuple(activeMonitor, photoStatus);
+    setSwitchingMonitorIds((set) => new Set(set).add(monitorId));
     setActionError(null);
+    if (canRotate) {
+      // playbackNext: keep the mark until the monitor's active item
+      // actually changes (watcher below) — clearing on command settle
+      // would re-enable Next before wallpaper://changed lands and invite
+      // a double-advance. A rejection clears it in the catch instead.
+      const attemptToken = ++switchAttemptSeqRef.current;
+      pendingSwitchTuplesRef.current.set(monitorId, { token: attemptToken, tuple: beforeTuple });
+      // Failsafe: if the item never changes (identical next item, backend
+      // no-op), the watcher can never fire — clear the mark after a bound
+      // instead of stranding Next disabled forever (mirrors PlaybackBar).
+      const prevTimer = switchFailsafeTimersRef.current.get(monitorId);
+      if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+      switchFailsafeTimersRef.current.set(monitorId, window.setTimeout(() => {
+        switchFailsafeTimersRef.current.delete(monitorId);
+        if (pendingSwitchTuplesRef.current.get(monitorId)?.token === attemptToken) {
+          pendingSwitchTuplesRef.current.delete(monitorId);
+          setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
+        }
+      }, 8000));
+      const clearSwitchMark = () => {
+        if (pendingSwitchTuplesRef.current.get(monitorId)?.token === attemptToken) {
+          pendingSwitchTuplesRef.current.delete(monitorId);
+          setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
+        }
+      };
+      try {
+        await playbackNext(monitorId);
+      } catch (error) {
+        // Photo rotation and playlist advances alike await a follow-up
+        // refresh after the rotate itself: that refresh failing does not
+        // mean the item didn't advance. Re-read live state once (for both
+        // kinds); if the item tuple moved, the advance worked — don't show
+        // the rejection as a failure.
+        try { await refreshLive(); } catch { /* fall through to the tuple check */ }
+        const fresh = useAppStore.getState();
+        const freshMonitor = fresh.monitors.find((m) => m.monitorId === monitorId);
+        if (freshMonitor && itemTuple(freshMonitor, fresh.photoStatus) !== beforeTuple) {
+          clearSwitchMark();
+          return;
+        }
+        clearSwitchMark();
+        if (seq === refreshSeqRef.current) setActionError(String(error));
+      }
+      return;
+    }
     try {
-      if (canRotate) await playbackNext(activeMonitorId);
-      else await applyMonitorSource(activeMonitorId, { kind: 'photo_api' });
+      await applyMonitorSource(monitorId, { kind: 'photo_api' });
     } catch (error) {
-      setActionError(String(error));
+      // The apply itself may have succeeded with only its follow-up refresh
+      // failing: re-read live state once; if this display is now on photos,
+      // the apply worked — no error toast over a successful switch.
+      try { await refreshLive(); } catch { /* fall through to the live check */ }
+      const fresh = useAppStore.getState();
+      const freshMonitor = fresh.monitors.find((m) => m.monitorId === monitorId);
+      if (freshMonitor?.activeSource.kind === 'photo_api') {
+        if (seq === refreshSeqRef.current) setActionError(null);
+      } else if (seq === refreshSeqRef.current) setActionError(String(error));
     } finally {
-      setSwitching(false);
+      setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
     }
   };
-  const togglePause = async () => {
-    if (!activeMonitorId) return;
+
+  // Clear a playbackNext switching mark only when that monitor's active
+  // item actually changes (source / wallpaper id / current photo id) —
+  // the store update behind wallpaper://changed — or when the monitor
+  // goes away.
+  useEffect(() => {
+    const pending = pendingSwitchTuplesRef.current;
+    if (pending.size === 0) return;
+    const cleared: string[] = [];
+    pending.forEach((before, monitorId) => {
+      const monitor = monitors.find((m) => m.monitorId === monitorId);
+      if (!monitor || itemTuple(monitor, photoStatus) !== before.tuple) cleared.push(monitorId);
+    });
+    if (cleared.length === 0) return;
+    cleared.forEach((monitorId) => pending.delete(monitorId));
+    setSwitchingMonitorIds((set) => {
+      const next = new Set(set);
+      cleared.forEach((monitorId) => next.delete(monitorId));
+      return next;
+    });
+    // itemTuple is a pure function of monitors/photoStatus (recreated each
+    // render), so monitors+photoStatus are the real triggers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [monitors, photoStatus]);
+  // Hide (blacklist-and-skip) shares the switching busy set with Next:
+  // Hide is disabled while switching, and Next is disabled while hiding,
+  // so the two advancing actions can never run over each other.
+  const hidePhoto = async () => {
+    if (!activeMonitorId || !currentPhoto || switching || retryingLoad) return;
+    const monitorId = activeMonitorId;
+    const photoId = currentPhoto.id;
+    const seq = ++refreshSeqRef.current;
     setActionError(null);
-    try { await setPlaybackPaused(!isPaused, activeMonitorId); }
-    catch (error) { setActionError(String(error)); }
+    setSwitchingMonitorIds((set) => new Set(set).add(monitorId));
+    try { await blacklistAndSkipPhoto(photoId); }
+    catch (error) {
+      // Like the Next path: the blacklist/skip may have landed with only its
+      // follow-up refresh failing. Re-read live state once; if this display's
+      // photo has moved on from the hidden one, the skip worked — no error
+      // over a successful hide.
+      try { await refreshLive(); } catch { /* fall through to the live check */ }
+      const fresh = useAppStore.getState();
+      const freshMonitor = fresh.monitors.find((m) => m.monitorId === monitorId);
+      const freshPhotoId = freshMonitor
+        ? currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo?.id ?? null
+        : null;
+      const advanced = !!freshMonitor && freshPhotoId !== photoId;
+      if (!advanced && seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+    } finally {
+      setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
+    }
+  };
+  const pausing = !!activeMonitorId && pausingMonitorIds.has(activeMonitorId);
+  const togglePause = async () => {
+    if (!activeMonitorId || pausing) return;
+    const monitorId = activeMonitorId;
+    const pausedAtStart = isPaused;
+    const seq = ++refreshSeqRef.current;
+    setActionError(null);
+    setPausingMonitorIds((set) => new Set(set).add(monitorId));
+    try { await setPlaybackPaused(!pausedAtStart, monitorId); }
+    catch (error) { if (seq === refreshSeqRef.current) setActionError(String(error)); }
+    finally { setPausingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }); }
   };
 
   return (
@@ -142,6 +396,7 @@ export const TrayApp: React.FC = () => {
             style={{ padding: '5px 12px', fontSize: 12 }}
             onClick={async () => {
               // Bring the main studio window forward, then dismiss this popover.
+              const seq = ++refreshSeqRef.current;
               try {
                 const studio = await WebviewWindow.getByLabel('main');
                 if (studio) {
@@ -150,7 +405,7 @@ export const TrayApp: React.FC = () => {
                   await studio.setFocus();
                 }
                 await getCurrentWebviewWindow().hide();
-              } catch (error) { setActionError(String(error)); }
+              } catch (error) { if (seq === refreshSeqRef.current) setActionError(String(error)); }
             }}
           >
             Studio
@@ -160,7 +415,7 @@ export const TrayApp: React.FC = () => {
 
       {monitors.length > 1 && (
         <Dropdown label="Display" className="tray-display" value={activeMonitorId ?? ''}
-          options={monitors.map((m) => [m.monitorId, m.name] as const)} onChange={selectMonitor} />
+          options={monitors.map((m) => [m.monitorId, m.name] as const)} onChange={switchDisplay} />
       )}
 
       <div className="card tray-wallpaper-card">
@@ -182,17 +437,18 @@ export const TrayApp: React.FC = () => {
               type="button"
               className="button"
               style={{ flex: 1 }}
-              disabled={!activeMonitorId}
+              disabled={!activeMonitorId || pausing}
+              aria-busy={pausing}
               onClick={() => void togglePause()}
             >
-              {isPaused ? 'Resume this display' : 'Pause this display'}
+              {pausing ? 'Working…' : isPaused ? 'Resume this display' : 'Pause this display'}
             </button>
             <button
               type="button"
               ref={nextRef}
               className="button button-primary"
               style={{ flex: 1 }}
-              disabled={!activeMonitorId || switching}
+              disabled={!activeMonitorId || switching || retryingLoad}
               onClick={() => void showPhotos()}
             >
               {switching ? 'Loading…' : isPlaylist ? 'Next in playlist' : canRotate ? 'Next photo' : 'Use photos'}
@@ -205,15 +461,33 @@ export const TrayApp: React.FC = () => {
                 type="button"
                 className="button"
                 style={{ flex: 1 }}
-                onClick={() => run(() => setPhotoFavorite(currentPhoto.id, !currentPhoto.isFavorite))}
-              >
+                disabled={favoritePendingId !== null}
+                aria-busy={favoritePendingId !== null}
+                onClick={() => {
+                  if (favoritePendingId !== null) return;
+                  const photoId = currentPhoto.id;
+                  const target = !currentPhoto.isFavorite;
+                  setFavoritePendingId(photoId);
+                  run(() => setPhotoFavorite(photoId, target).finally(() => {
+                    setFavoritePendingId((pending) => (pending === photoId ? null : pending));
+                  }), (state) => {
+                    const ps = state.photoStatus;
+                    if (!ps) return false;
+                    const inFavorites = ps.favoritePhotos?.some((p) => p.id === photoId);
+                    if (target) return !!inFavorites;
+                    const entry = [...Object.values(ps.currentPhotoByMonitor ?? {}), ...(ps.unusedQueue ?? [])].find((p) => p?.id === photoId);
+                    return !inFavorites && entry?.isFavorite !== true;
+                  });
+                }}>
                 {currentPhoto.isFavorite ? '★ Favorited' : '☆ Favorite'}
               </button>
               <button
                 type="button"
                 className="button"
                 style={{ flex: 1 }}
-                onClick={() => run(() => blacklistAndSkipPhoto(currentPhoto.id))}
+                disabled={switching || retryingLoad}
+                aria-busy={switching || retryingLoad}
+                onClick={() => void hidePhoto()}
               >
                 Hide
               </button>
@@ -229,6 +503,9 @@ export const TrayApp: React.FC = () => {
           )}
           {loadFailure && activeMonitorId && (
             <LoadErrorCard className="tray-load-error" title={failedTitle} message={loadFailure.message}
+              monitorName={monitors.length > 1 ? activeMonitor?.name : undefined}
+              retrying={retryingLoad}
+              actionsDisabled={switching}
               onRetry={retryLoad} onDismiss={() => dismissWallpaperError(activeMonitorId)} />
           )}
           {actionError && <div className="tray-wallpaper-error" role="alert" title={actionError}>{actionError}</div>}
@@ -241,11 +518,22 @@ export const TrayApp: React.FC = () => {
           {photoStatus.offline && (
             <div className="tray-offline" role="status">
               {OFFLINE_NOTICE}{' '}
-              <button type="button" className="button button-quiet" onClick={() => run(retryPhotoNow)}>Retry now</button>
+              <button type="button" className="button button-quiet" onClick={() => run(retryPhotoNow, (state) => !!state.photoStatus && !state.photoStatus.offline)}>Retry now</button>
             </div>
           )}
         </div>
       )}
+
+      {/* FeedbackHost (floating toasts off — the tray has no room for them) mounts the
+          generic confirm dialog and the untrusted-Application prompt: a tray-initiated
+          apply of an untrusted Application parks in the store, and without this prompt
+          surface it would silently do nothing.
+          Residual risk, no credible frontend mitigation: the pending apply lives only in
+          this webview's in-memory store. If the tray webview is destroyed while a prompt
+          is showing (idle-close timeout in the backend/tray host), the pending apply is
+          lost with it — the backend keeps no durable pending state to re-surface on the
+          next mount. Extending that timeout is a tray-host (Rust) change, not done here. */}
+      <FeedbackHost floatingToasts={false} />
     </div>
   );
 };

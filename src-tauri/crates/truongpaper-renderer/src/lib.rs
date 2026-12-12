@@ -26,10 +26,11 @@ pub mod web_runtime;
 
 pub use compositor::{
     clamp_transition_duration, downscale_for_display, fitted_layer_sample, load_rgba_image,
-    next_view_id, photo_display_target, transition_progress, upload_rgba_texture, BlurUniforms,
-    CompositorPipeline, CompositorUniforms, FitMode, FittedSample, RgbaImageData, TransitionMode,
-    DEFAULT_TRANSITION_DURATION_SECS, MAX_PHOTO_TEXTURE_DIMENSION, MAX_TRANSITION_DURATION_SECS,
-    MIN_TRANSITION_DURATION_SECS, PHOTO_DISPLAY_HEADROOM,
+    next_view_id, photo_display_target, transition_progress, uniforms_need_blur,
+    upload_rgba_texture, BlurUniforms, CompositorPipeline, CompositorUniforms, FitMode,
+    FittedSample, RgbaImageData, TransitionMode, DEFAULT_TRANSITION_DURATION_SECS,
+    MAX_PHOTO_TEXTURE_DIMENSION, MAX_TRANSITION_DURATION_SECS, MIN_TRANSITION_DURATION_SECS,
+    PHOTO_DISPLAY_HEADROOM,
 };
 pub use diagnostics::{DiagnosticsLog, MAX_DIAGNOSTICS};
 pub use effect_chain::{
@@ -80,10 +81,10 @@ pub use video_runtime::{
     VideoPixelFormat, VideoPlaybackSettings, VideoTexture, MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED,
 };
 pub use web_runtime::{
-    audio_dispatch_js, cursor_event_js, encode_uri_component, pack_web_audio_frame,
-    properties_dispatch_js, video_adjustments_js, video_host_url, video_set_paused_js,
-    we_property_payload, web_wallpaper_url, wpe_origin, WallpaperRuntimeKind, WebCursorEventKind,
-    WEB_AUDIO_FRAME_LEN,
+    audio_dispatch_js, cursor_event_js, encode_uri_component, is_reserved_video_host_path,
+    pack_web_audio_frame, properties_dispatch_js, video_adjustments_js, video_host_url,
+    video_set_paused_js, we_property_payload, web_wallpaper_url, wpe_origin, WallpaperRuntimeKind,
+    WebCursorEventKind, WEB_AUDIO_FRAME_LEN,
 };
 
 pub const KAWASE_BLUR_WGSL: &str = include_str!("shaders/kawase_blur.wgsl");

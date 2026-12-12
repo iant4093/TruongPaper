@@ -1,5 +1,128 @@
 //! Auto-updater diagnostic & clean shutdown commands.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Set once an updater shutdown begins (`runtime_shutdown_for_update` /
+/// `restart_app_after_update`) and never cleared: from that moment the install window is
+/// open and nothing may respawn wallpaper hosts or re-register hotkeys. Checked at
+/// command entries (`monitor_apply_wallpaper`, the photo commands, `playlist_delete`,
+/// `settings_update` hotkey registration) and, for applies already in flight, at the
+/// spawn points in `commands::monitor` (`activate` — including the WebView show
+/// callback — and the Application process spawn). The scheduler/controls internal
+/// paths must check it too (they have their own stopped-state handling — see
+/// `crate::scheduler::stop`).
+pub(crate) static UPDATER_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether an updater shutdown has been requested (see [`UPDATER_SHUTDOWN_REQUESTED`]).
+pub(crate) fn updater_shutdown_requested() -> bool {
+    UPDATER_SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Non-photo wallpaper applies currently in flight (library runtime builds:
+/// scene hash, WebView build until `activate`, Application spawn), process-wide.
+/// The photo in-flight counter (`commands::photo::photo_applies_in_flight`) cannot
+/// see these, and a built WebView window is not in the hosts' `WINDOWS` registry
+/// until `activate` runs inside its show callback — so without this count the
+/// drain below could tear the hosts down under a build that is about to activate.
+/// Counted for the whole `show_library_wallpaper` span (see `ApplyGuard` there);
+/// the spawn-point gates in `activate` remain the hard stop for builds still in
+/// flight past the drain's bounded wait.
+static APPLIES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of non-photo applies in flight right now (see [`APPLIES_IN_FLIGHT`]).
+pub(crate) fn applies_in_flight() -> usize {
+    APPLIES_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+/// RAII registration of one in-flight non-photo apply; drops decrement the counter.
+pub(crate) struct ApplyGuard;
+
+impl ApplyGuard {
+    pub(crate) fn new() -> Self {
+        APPLIES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ApplyGuard {
+    fn drop(&mut self) {
+        APPLIES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `Err` when called during the updater install window: applying a wallpaper then would
+/// respawn a host the installer is about to tear down / overwrite.
+pub(crate) fn ensure_not_updater_shutdown() -> Result<(), String> {
+    if updater_shutdown_requested() {
+        Err(
+            "TruongPaper is shutting down to install an update; please try again after it restarts"
+                .into(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// Opens the install window: sets the gate above and the Steam session's updater flag
+/// (so no DepotDownloader sidecar/bootstrap can start, and a sign-in completing during
+/// the window cannot re-enable them — `SteamSession::reset_shutdown` clears only the
+/// session flag).
+fn begin_updater_shutdown(state: &crate::AppState) {
+    UPDATER_SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    state.steam.begin_updater_shutdown();
+}
+
+/// Waits (bounded) until the host goes quiet: no epoch change for a full quiet
+/// window, meaning no in-flight apply/scheduler plan installed a runtime recently.
+/// The host exposes no in-flight apply count (`epoch()`/`wake()` are all there is),
+/// so this epoch-quiet poll is extended past a bare few polls: the quiet window
+/// must elapse *after the last observed epoch advance*, and every advance pushes
+/// the window out (bounded by a hard overall cap, after which shutdown proceeds
+/// and logs). The epoch alone cannot see a photo apply awaiting a refill/decode
+/// (it installs nothing and bumps nothing until the show), so quiescence also
+/// requires the commands-side photo in-flight counter
+/// (`commands::photo::photo_applies_in_flight`, held across each photo apply's
+/// refill/decode/show span, which also bumps the epoch via `host.wake()` at apply
+/// start): an epoch-quiet drain must not return while a photo apply is still in
+/// flight. Non-photo applies are counted too ([`APPLIES_IN_FLIGHT`], held across
+/// `show_library_wallpaper`): a WebView build is not in any host registry until
+/// `activate`, so the epoch/photo counters alone could miss it. An apply still in
+/// flight past this wait (e.g. hashing an Application
+/// executable, which bumps no epoch) is stopped at the spawn-point gates in
+/// `commands::monitor`/`commands::photo` (`activate`, the Application spawn,
+/// `show_prepared`) instead of installing a runtime into the install window; the
+/// host shutdown that follows is the hard stop for anything already installed.
+async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost, caller: &str) {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(100);
+    const QUIET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+    const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+    let started = std::time::Instant::now();
+    let mut seen = host.epoch();
+    let mut last_advance = started;
+    loop {
+        tokio::time::sleep(POLL).await;
+        let now = host.epoch();
+        let t = std::time::Instant::now();
+        if now != seen {
+            seen = now;
+            last_advance = t;
+        }
+        if t.duration_since(last_advance) >= QUIET_WINDOW
+            && crate::commands::photo::photo_applies_in_flight() == 0
+            && applies_in_flight() == 0
+        {
+            break;
+        }
+        if t.duration_since(started) >= MAX_WAIT {
+            tracing::warn!(
+                "{caller}: host still active after {MAX_WAIT:?}; \
+                 proceeding with shutdown anyway"
+            );
+            break;
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn update_feed_status(app: tauri::AppHandle) -> String {
     let url = app
@@ -35,8 +158,28 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
 
 #[tauri::command]
 pub async fn runtime_shutdown_for_update(
+    app: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<(), String> {
+    // Open the install window first: from here on, applies and Steam sidecar spawns are
+    // refused by the gate/flags this sets, so nothing racing this shutdown can respawn
+    // what is being torn down below.
+    begin_updater_shutdown(&state);
+    // Stop hotkey-triggered rotations first: applying empty accelerators unregisters every
+    // global shortcut, so a stray Next/Pause press during the install window cannot
+    // respawn a wallpaper host the updater is about to tear down.
+    if let Err(err) = crate::controls::apply_hotkeys(&app, "", "") {
+        tracing::warn!("runtime_shutdown_for_update: could not unregister hotkeys: {err}");
+    }
+    // Stop timer-driven rotations next: the scheduler loop exits on its next tick and
+    // its supervisor treats that as final, so no due rotation can respawn a wallpaper
+    // host between this shutdown and the installer overwriting the binary.
+    crate::scheduler::stop();
+    // Drain applies already in flight: `stop()` prevents new plans and makes a running
+    // tick re-check between stages, but a plan whose apply has started may still be
+    // installing a runtime. Wait (bounded) for the host epoch to go quiet before
+    // tearing the hosts down from under it.
+    wait_for_host_quiesce(&state.host, "runtime_shutdown_for_update").await;
     // 1. Terminate any active Windows Application (.exe) JobObjects or DepotDownloader sidecars
     // 2. Detach any desktop child HWNDs from Progman/WorkerW so NSIS can overwrite TruongPaper.exe cleanly
     state.shutdown_all_wallpaper_hosts().await;
@@ -50,11 +193,22 @@ pub async fn runtime_shutdown_for_update(
 /// by the exiting PID. On macOS we wait for this PID to exit first, refresh LaunchServices, and
 /// launch the `.app` bundle with plain `/usr/bin/open` (no `-n`) so the pinned Dock tile is reused.
 #[tauri::command]
-pub fn restart_app_after_update(app: tauri::AppHandle) {
+pub async fn restart_app_after_update(app: tauri::AppHandle) {
     use tauri::Manager;
 
     if let Some(state) = app.try_state::<crate::AppState>() {
-        state.shutdown_now();
+        // Same install-window preamble as `runtime_shutdown_for_update`: gate applies
+        // and Steam sidecar spawns, unregister hotkeys so a stray Next/Pause cannot
+        // respawn a host, and stop the scheduler so no timer-driven rotation respawns
+        // one between this shutdown and the relaunch.
+        begin_updater_shutdown(&state);
+        if let Err(err) = crate::controls::apply_hotkeys(&app, "", "") {
+            tracing::warn!("restart_app_after_update: could not unregister hotkeys: {err}");
+        }
+        crate::scheduler::stop();
+        wait_for_host_quiesce(&state.host, "restart_app_after_update").await;
+        // Awaited: sidecar tasks must have ended (children killed) before the process exits.
+        state.shutdown_all_wallpaper_hosts().await;
     }
     relaunch_after_update(&app);
 }
@@ -69,27 +223,128 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                 use std::process::{Command, Stdio};
 
                 let pid = std::process::id().to_string();
-                let script = "pid=\"$1\"; app=\"$2\"; i=0; \
-                              while [ \"$i\" -lt 200 ] && kill -0 \"$pid\" 2>/dev/null; do \
-                                sleep 0.05; i=$((i + 1)); \
-                              done; \
-                              /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
-                              /usr/bin/open \"$app\"";
-                let spawned = Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(script)
-                    .arg("--")
-                    .arg(&pid)
-                    .arg(&bundle_root)
+                // Forward the original process args (minus argv0) to the
+                // relaunched app via `open --args`, like `app.restart()`
+                // preserves `args_os` on Windows/Linux: dropping them lost
+                // `--autostart`, so an autostart launch relaunched into a
+                // focused Studio window instead of staying hidden.
+                let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                // Handshake so the `open` result is actually checked: the
+                // helper registers the bundle, writes `ready` to the status
+                // file, and only then waits for this process to exit before
+                // opening (opening while this PID lives would merely activate
+                // it, and the exit that follows would leave nothing running).
+                // This process waits briefly for `ready` before
+                // cleanup/exit; after the exit, the helper records the
+                // `open` exit code in the same file, exits nonzero itself on
+                // failure, and falls back to spawning the bundle binary
+                // directly — the Tauri `restart_macos_app` pattern — so a
+                // failed `open` still relaunches instead of vanishing with
+                // this process. (The helper must perform that last fallback:
+                // the `open` it checks can only run after this PID is gone,
+                // so this process cannot wait for the final code itself.)
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let status_path =
+                    std::env::temp_dir().join(format!("truongpaper-relaunch-{pid}-{nonce}.status"));
+                let status_created = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&status_path)
+                    .is_ok();
+                let mut helper_ready = false;
+                if status_created {
+                    let script = "pid=\"$1\"; app=\"$2\"; status=\"$3\"; exe=\"$4\"; shift 4; \
+                                  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
+                                  printf 'ready\\n' > \"$status\" || exit 1; \
+                                  i=0; \
+                                  while [ \"$i\" -lt 600 ] && kill -0 \"$pid\" 2>/dev/null; do \
+                                    sleep 0.05; i=$((i + 1)); \
+                                  done; \
+                                  if [ \"$#\" -gt 0 ]; then \
+                                    /usr/bin/open \"$app\" --args \"$@\"; \
+                                  else \
+                                    /usr/bin/open \"$app\"; \
+                                  fi; \
+                                  rc=$?; printf '%s\\n' \"$rc\" > \"$status\" || true; \
+                                  if [ \"$rc\" -ne 0 ]; then \
+                                    if [ \"$#\" -gt 0 ]; then \
+                                      nohup \"$exe\" \"$@\" >/dev/null 2>&1 & \
+                                    else \
+                                      nohup \"$exe\" >/dev/null 2>&1 & \
+                                    fi; \
+                                  fi; \
+                                  exit \"$rc\"";
+                    match Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(script)
+                        .arg("--")
+                        .arg(&pid)
+                        .arg(&bundle_root)
+                        .arg(&status_path)
+                        .arg(&exe)
+                        .args(&args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .process_group(0)
+                        .spawn()
+                    {
+                        Ok(mut helper) => {
+                            // Wait briefly for the helper's `ready` status
+                            // before cleanup/exit (bounded: a helper that
+                            // never signals is killed and the direct-spawn
+                            // fallback below runs instead).
+                            for _ in 0..100 {
+                                if std::fs::read_to_string(&status_path)
+                                    .is_ok_and(|text| text.trim() == "ready")
+                                {
+                                    helper_ready = true;
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            if !helper_ready {
+                                tracing::warn!(
+                                    "macOS relaunch helper did not signal readiness; \
+                                     falling back to spawning the binary directly"
+                                );
+                                let _ = helper.kill();
+                                let _ = helper.wait();
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "could not spawn the macOS relaunch helper ({err}); \
+                                 falling back to spawning the binary directly"
+                            );
+                        }
+                    }
+                }
+                if helper_ready {
+                    app.cleanup_before_exit();
+                    std::process::exit(0);
+                }
+                // Fallback (helper unavailable or never ready): spawn the
+                // current binary directly, as Tauri's `restart_macos_app`
+                // does, then exit into it.
+                let direct_spawned = Command::new(&exe)
+                    .args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .process_group(0)
                     .spawn();
-                if spawned.is_ok() {
+                if direct_spawned.is_ok() {
                     app.cleanup_before_exit();
                     std::process::exit(0);
                 }
+                tracing::warn!(
+                    "macOS relaunch fallback spawn failed: {:?}; using app.restart()",
+                    direct_spawned.err()
+                );
             }
         }
     }

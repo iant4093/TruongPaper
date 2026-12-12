@@ -9,7 +9,7 @@ use truongpaper_renderer::scene_renderer::{
     downsample_spectrum, json_value_floats, layer_vertex_attributes, map_material_constants,
     plan_video_upload, reflect_texture_slots, vertex_attribute_locations,
     vertex_wants_pixel_positions, video_frame_to_rgba, VideoUpload, EMBEDDED_VIDEO_FORMAT,
-    QUAD_INDICES, SCENE_COMPOSITE_WGSL, SCENE_PARTICLE_WGSL,
+    QUAD_INDICES, SCENE_COMPOSITE_WGSL, SCENE_PARTICLE_REFRACT_WGSL, SCENE_PARTICLE_WGSL,
 };
 use truongpaper_renderer::{
     layer_quad_vertices, pack_uniform_block, parse_uniform_comment_metadata, preprocess_we_shader,
@@ -191,6 +191,68 @@ fn pack_uniform_block_writes_builtins_and_constants_at_reflected_offsets() {
 }
 
 #[test]
+fn round21_reflection_mirrors_translator_attributes_and_sampler_statements() {
+    // Precision/tab/grouped/same-line/matrix-array attribute shapes
+    // locate like the translator assigns them.
+    let src = "highp attribute vec3 a_Position;\nattribute\tvec2 a_TexCoord, a_Extra;\nattribute mat4 a_Mat; attribute vec3 a_Norm;\nattribute vec3 a_Arr[3];\n";
+    let attrs = vertex_attribute_locations(src);
+    let got: Vec<(u32, &str, &str)> = attrs
+        .iter()
+        .map(|a| (a.location, a.glsl_type.as_str(), a.name.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (0, "vec3", "a_Position"),
+            (1, "vec2", "a_TexCoord"),
+            (2, "vec2", "a_Extra"),
+            (3, "mat4", "a_Mat"),
+            (7, "vec3", "a_Norm"),
+            (8, "vec3", "a_Arr"),
+        ]
+    );
+    let va = layer_vertex_attributes(&attrs);
+    assert_eq!(
+        va.iter().map(|a| a.shader_location).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    // Two sampler declarations on one physical line reflect both slots.
+    let slots =
+        reflect_texture_slots(&["uniform sampler2D g_Texture1; uniform sampler2D g_Texture3;\n"]);
+    assert_eq!(slots, vec![1, 3]);
+    // A wrapped grouped sampler reflects its continuation declarator.
+    let slots = reflect_texture_slots(&["uniform sampler2D g_Texture1,\n g_Texture2;\n"]);
+    assert_eq!(slots, vec![1, 2]);
+    // (31) Wrapped grouped attributes locate like the translator
+    // assigns them (continuation declarator at the next location).
+    let attrs = vertex_attribute_locations("attribute vec4 a_P,\n a_T;\n");
+    let got: Vec<(u32, &str, &str)> = attrs
+        .iter()
+        .map(|a| (a.location, a.glsl_type.as_str(), a.name.as_str()))
+        .collect();
+    assert_eq!(got, [(0, "vec4", "a_P"), (1, "vec4", "a_T")]);
+    // (34, round 24) Modern vertex `in` (including interpolation-
+    // qualified and const-int-sized forms) locates through the same
+    // shared parser the rewrite assigns locations with.
+    let attrs = vertex_attribute_locations(
+        "in vec3 a_Position;\nflat in vec2 a_TexCoord;\nconst int N = 2;\nin vec4 a_Arr[N];\nin vec2 a_Tail;\n",
+    );
+    let got: Vec<(u32, &str, &str)> = attrs
+        .iter()
+        .map(|a| (a.location, a.glsl_type.as_str(), a.name.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (0, "vec3", "a_Position"),
+            (1, "vec2", "a_TexCoord"),
+            (2, "vec4", "a_Arr"),
+            (4, "vec2", "a_Tail"),
+        ]
+    );
+}
+
+#[test]
 fn pack_uniform_block_handles_mat3_unknown_and_out_of_range_fields() {
     let fields = vec![
         ReflectedUniformField {
@@ -231,6 +293,108 @@ fn pack_uniform_block_handles_mat3_unknown_and_out_of_range_fields() {
     assert_eq!(f32_at(&buf, 16), 4.0);
     assert_eq!(f32_at(&buf, 32), 7.0);
     assert!(buf[48..64].iter().all(|b| *b == 0));
+}
+
+#[test]
+fn round19_pack_uniform_block_mirrors_std140_matrices_and_int_vectors() {
+    // mat2 columns pad to 16 B; a mat3 array strides 48 B per element;
+    // uvec/bvec vectors pack as integers at their true widths. The old
+    // flat default-4 packing corrupted every one of these.
+    let fields = vec![
+        ReflectedUniformField {
+            name: "u_M2".into(),
+            glsl_type: "mat2".into(),
+            byte_offset: 0,
+            byte_size: 32,
+        },
+        ReflectedUniformField {
+            name: "u_M2x3".into(),
+            glsl_type: "mat2x3".into(),
+            byte_offset: 32,
+            byte_size: 32,
+        },
+        ReflectedUniformField {
+            name: "u_Mats[2]".into(),
+            glsl_type: "mat3".into(),
+            byte_offset: 64,
+            byte_size: 96,
+        },
+        ReflectedUniformField {
+            name: "u_U".into(),
+            glsl_type: "uvec3".into(),
+            byte_offset: 160,
+            byte_size: 12,
+        },
+        ReflectedUniformField {
+            name: "u_B".into(),
+            glsl_type: "bvec2".into(),
+            byte_offset: 176,
+            byte_size: 8,
+        },
+        ReflectedUniformField {
+            name: "u_A[2]".into(),
+            glsl_type: "uint2".into(),
+            byte_offset: 192,
+            byte_size: 32,
+        },
+    ];
+    let mut values = UniformValues::default();
+    values
+        .constants
+        .insert("u_M2".into(), vec![1.0, 2.0, 3.0, 4.0]);
+    values
+        .constants
+        .insert("u_M2x3".into(), (1..=6).map(|n| n as f32).collect());
+    values
+        .constants
+        .insert("u_Mats".into(), (1..=18).map(|n| n as f32).collect());
+    values.constants.insert("u_U".into(), vec![5.0, 6.0, 7.0]);
+    values.constants.insert("u_B".into(), vec![1.0, 0.0]);
+    values
+        .constants
+        .insert("u_A".into(), vec![9.0, 10.0, 11.0, 12.0]);
+    let buf = pack_uniform_block(&fields, 224, &values);
+    // mat2: col0 (1,2) at 0, col1 (3,4) at 16.
+    assert_eq!(
+        [
+            f32_at(&buf, 0),
+            f32_at(&buf, 4),
+            f32_at(&buf, 16),
+            f32_at(&buf, 20)
+        ],
+        [1.0, 2.0, 3.0, 4.0]
+    );
+    assert_eq!(f32_at(&buf, 8), 0.0);
+    assert_eq!(f32_at(&buf, 24), 0.0);
+    // mat2x3: col0 (1,2,3) at 32.., col1 (4,5,6) at 48...
+    assert_eq!(
+        [
+            f32_at(&buf, 32),
+            f32_at(&buf, 36),
+            f32_at(&buf, 40),
+            f32_at(&buf, 48),
+            f32_at(&buf, 52),
+            f32_at(&buf, 56)
+        ],
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    );
+    // mat3 array: first matrix at 64 (cols 0/16/32), second at 112.
+    assert_eq!(f32_at(&buf, 64), 1.0);
+    assert_eq!(f32_at(&buf, 64 + 16), 4.0);
+    assert_eq!(f32_at(&buf, 64 + 32), 7.0);
+    assert_eq!(f32_at(&buf, 112), 10.0);
+    assert_eq!(f32_at(&buf, 112 + 32), 16.0);
+    // uvec3 / bvec2 pack integer bits, not float bits.
+    assert_eq!(i32_at(&buf, 160), 5);
+    assert_eq!(i32_at(&buf, 164), 6);
+    assert_eq!(i32_at(&buf, 168), 7);
+    assert_eq!(i32_at(&buf, 176), 1);
+    assert_eq!(i32_at(&buf, 180), 0);
+    // uint2 array: 16-byte element stride, u32 bits.
+    assert_eq!(i32_at(&buf, 192), 9);
+    assert_eq!(i32_at(&buf, 196), 10);
+    assert_eq!(i32_at(&buf, 208), 11);
+    assert_eq!(i32_at(&buf, 212), 12);
 }
 
 #[test]
@@ -284,6 +448,13 @@ fn helper_conversions() {
         Some(vec![4.0, 5.0])
     );
     assert_eq!(json_value_floats(&Value::Null), None);
+    // Bad components reject the whole value instead of shifting later slots.
+    assert_eq!(json_value_floats(&Value::String("1 bogus 3".into())), None);
+    assert_eq!(json_value_floats(&Value::String("1 inf 3".into())), None);
+    assert_eq!(
+        json_value_floats(&Value::parse(r#"[1, null, 3]"#).unwrap()),
+        None
+    );
     let mut s = [0.0f32; 64];
     s[0] = 2.0;
     s[1] = 4.0;
@@ -297,6 +468,7 @@ fn built_in_scene_wgsl_validates_with_naga() {
     for (name, src) in [
         ("composite", SCENE_COMPOSITE_WGSL),
         ("particle", SCENE_PARTICLE_WGSL),
+        ("refract", SCENE_PARTICLE_REFRACT_WGSL),
     ] {
         let module = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
@@ -311,7 +483,11 @@ fn built_in_scene_wgsl_validates_with_naga() {
             .iter()
             .find(|e| e.name == "vs_main")
             .expect("vs_main");
-        let expected_inputs = if name == "particle" { 5 } else { 2 };
+        let expected_inputs = if name == "particle" || name == "refract" {
+            5
+        } else {
+            2
+        };
         assert_eq!(vs.function.arguments.len(), 1);
         let ty = &module.types[vs.function.arguments[0].ty];
         match &ty.inner {

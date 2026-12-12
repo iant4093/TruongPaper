@@ -346,6 +346,26 @@ const EXPECTED_COLUMNS: &[(&str, &str, &str)] = &[
         "INTEGER NOT NULL DEFAULT 0",
     ),
     ("settings", "value_json", "TEXT NOT NULL DEFAULT 'null'"),
+    (
+        "wallpaper_favorites",
+        "added_at",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "playlist_positions",
+        "playlist_id",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "playlist_positions",
+        "item_index",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "playlist_positions",
+        "updated_at",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
 ];
 
 fn user_version(conn: &Connection) -> rusqlite::Result<i64> {
@@ -361,21 +381,194 @@ fn has_user_tables(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(n > 0)
 }
 
-fn backup_before_migration(conn: &Connection, db_path: &Path, old_version: i64) {
-    // Fold the WAL into the main file so a plain file copy is a complete snapshot.
-    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-    let Some(name) = db_path.file_name() else {
+fn sqlite_io_error(err: std::io::Error) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+        Some(err.to_string()),
+    )
+}
+
+/// Best-effort parent-directory sync after a rename (Unix): makes the rename itself
+/// durable across a crash. Opening a directory is not portable (Windows has no
+/// equivalent), so elsewhere this is a no-op — same shape as `commands::backup`.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Whether `path` is a usable SQLite snapshot worth keeping as the migration
+/// backup: a non-empty regular file with the SQLite header magic whose
+/// `PRAGMA quick_check` reports `ok`. A partial/corrupt pre-existing `.bak`
+/// (an interrupted publication from a build without atomic publishing, a
+/// truncated copy, …) must not be trusted by `exists()` alone — it would be
+/// kept forever as the "oldest snapshot" while holding no usable data.
+fn backup_is_valid(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let mut header = [0u8; 16];
+    if file.read_exact(&mut header).is_err() || &header != b"SQLite format 3\0" {
+        return false;
+    }
+    let Ok(conn) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    let Ok(mut stmt) = conn.prepare("PRAGMA quick_check") else {
+        return false;
+    };
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0));
+    let Ok(rows) = rows else {
+        return false;
+    };
+    let mut saw_row = false;
+    for row in rows {
+        saw_row = true;
+        if row.as_deref() != Ok("ok") {
+            return false;
+        }
+    }
+    saw_row
+}
+
+/// Deletes stale migration-backup temp siblings (`<db>.bak-v<N>.tmp-<pid>`)
+/// left by a crashed/interrupted backup publication. Every pid-tagged temp
+/// that is not this process's own is swept at startup: a temp is only ever
+/// live between its copy and its rename within one `backup_before_migration`
+/// call, so any other pid's temp is an orphan by construction (the app is
+/// single-instance, and a racing publisher that loses its temp fails its
+/// backup and retries on the next open). Best-effort: failures are ignored.
+fn sweep_stale_backup_temps(db_path: &Path) {
+    let Some(name) = db_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+    else {
         return;
+    };
+    let prefix = format!("{name}.bak-v");
+    let dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let own_pid = std::process::id().to_string();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = file_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some((_version, pid)) = rest.rsplit_once(".tmp-") else {
+            continue;
+        };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) || pid == own_pid {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
+/// Snapshot of the pre-migration database, published as `<db>.bak-v<old_version>`.
+///
+/// Errs (leaving no published backup, so the caller can retry on the next open)
+/// when the WAL checkpoint cannot fold the WAL into the main file (error or
+/// `busy > 0` — the main file alone would then be an incomplete snapshot), when
+/// the copy/sync fails, or when publishing the temp file fails. The copy goes to
+/// a temp sibling that is `sync_all`ed before the rename (and the parent
+/// directory synced after it, best-effort) so a power loss cannot publish an
+/// empty or partially-flushed snapshot as the kept oldest backup.
+fn backup_before_migration(
+    conn: &Connection,
+    db_path: &Path,
+    old_version: i64,
+) -> rusqlite::Result<()> {
+    // Fold the WAL into the main file so a plain file copy is a complete snapshot.
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("wal_checkpoint(TRUNCATE) reported busy before migration backup".to_string()),
+        ));
+    }
+    let Some(name) = db_path.file_name() else {
+        return Ok(());
     };
     let mut backup_name = name.to_os_string();
     backup_name.push(format!(".bak-v{old_version}"));
     let backup = db_path.with_file_name(backup_name);
+    if backup.exists() && backup_is_valid(&backup) {
+        return Ok(()); // Keep the first (oldest) valid snapshot.
+    }
     if backup.exists() {
-        return; // Keep the first (oldest) snapshot.
+        // A pre-existing `.bak` that fails validation (empty, bad header, or a
+        // failed quick_check) is not a snapshot worth keeping: fall through
+        // and replace it via the temp+rename publication below.
+        tracing::warn!(
+            "existing migration backup {} is invalid; replacing it",
+            backup.display()
+        );
     }
-    if let Err(err) = std::fs::copy(db_path, &backup) {
+    // Copy via a temp sibling + rename: a failed/interrupted `fs::copy` straight to the
+    // `.bak` name would leave a partial file that every later startup treats as the kept
+    // oldest snapshot (the `exists()` check above). The temp file is never mistaken for
+    // a backup, and the rename publishes the snapshot atomically.
+    let mut tmp_name = backup.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = db_path.with_file_name(tmp_name);
+    let _ = std::fs::remove_file(&tmp);
+    if let Err(err) = std::fs::copy(db_path, &tmp) {
         tracing::warn!("could not back up database before migration: {err}");
+        let _ = std::fs::remove_file(&tmp);
+        return Err(sqlite_io_error(err));
     }
+    // Flush the temp file's bytes before the rename so a crash cannot publish a
+    // renamed-but-empty snapshot; failure deletes the temp and retries next open.
+    let synced = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .map_err(sqlite_io_error)
+        .and_then(|file| file.sync_all().map_err(sqlite_io_error));
+    if let Err(err) = synced {
+        tracing::warn!("could not sync database backup before migration: {err}");
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if backup.exists() && backup_is_valid(&backup) {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(());
+    }
+    // Replacing an invalid pre-existing backup: remove it first (a rename
+    // onto an existing destination is not portable to Windows).
+    if backup.exists() {
+        let _ = std::fs::remove_file(&backup);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &backup) {
+        tracing::warn!("could not publish database backup before migration: {err}");
+        let _ = std::fs::remove_file(&tmp);
+        return Err(sqlite_io_error(err));
+    }
+    sync_parent_dir(&backup);
+    Ok(())
 }
 
 /// Upgrades `conn` to [`SCHEMA_VERSION`]. A database with `user_version = 0` is either new or
@@ -409,26 +602,143 @@ pub fn open_and_initialize_db(db_path: &Path) -> rusqlite::Result<Connection> {
     if let Some(parent) = db_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    // Orphaned migration-backup temps never publish; sweep them on every
+    // open (not only when a migration is pending) so they cannot accumulate.
+    sweep_stale_backup_temps(db_path);
     let mut conn = Connection::open(db_path)?;
     // Connection-level settings cannot run inside the migration transaction.
     conn.execute_batch(PRAGMAS_SQL)?;
     let version = user_version(&conn)?;
     if version < SCHEMA_VERSION && has_user_tables(&conn)? {
-        backup_before_migration(&conn, db_path, version);
+        // Propagated: without a complete pre-migration snapshot the migration
+        // must not run; the database stays at the old version (and no partial
+        // backup was published) so the next open retries the backup.
+        backup_before_migration(&conn, db_path, version)?;
     }
     migrate(&mut conn)?;
     Ok(conn)
 }
 
+/// Upper bound for a non-zero rotation interval (24 h, the UI's largest preset). `0` keeps
+/// its "never (manual only)" meaning; anything larger is clamped so a stored/IPC value
+/// cannot overflow the scheduler's `checked_add` and silently never rotate.
+pub const MAX_ROTATION_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
+/// Smallest accepted non-zero rotation interval (5 minutes — every rotation may
+/// download a new photo, so shorter intervals are raised rather than honoured).
+/// Mirrors `MIN_PHOTO_ROTATION_INTERVAL_SECONDS` in the app crate's `state.rs`.
+pub const MIN_ROTATION_INTERVAL_SECONDS: u64 = 5 * 60;
+
+/// Clamps a rotation interval: `0` preserved ("manual only"), non-zero values raised
+/// to [`MIN_ROTATION_INTERVAL_SECONDS`] and capped at
+/// [`MAX_ROTATION_INTERVAL_SECONDS`].
+pub fn clamp_rotation_interval_seconds(seconds: u64) -> u64 {
+    if seconds == 0 {
+        0
+    } else {
+        seconds.clamp(MIN_ROTATION_INTERVAL_SECONDS, MAX_ROTATION_INTERVAL_SECONDS)
+    }
+}
+
+fn de_rotation_interval<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_rotation_interval_seconds(u64::deserialize(
+        deserializer,
+    )?))
+}
+
+fn de_max_cache_bytes<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_max_cache_bytes(u64::deserialize(deserializer)?))
+}
+
+/// Most per-monitor caption entries retained (realistic display counts are single digits).
+pub const MAX_PHOTO_CAPTION_MONITORS: usize = 64;
+/// Longest monitor id retained in `photo_caption_by_monitor`.
+pub const MAX_PHOTO_CAPTION_KEY_CHARS: usize = 256;
+
+/// Drops caption entries with empty/overlong/control-character keys and any beyond
+/// [`MAX_PHOTO_CAPTION_MONITORS`], so an unbounded stored map cannot grow without limit.
+/// Whitespace-only keys are dropped too: they are not real monitor ids, and counting
+/// them would let junk entries exhaust the cap ahead of real ones.
+pub fn sanitize_photo_caption_by_monitor(
+    map: std::collections::BTreeMap<String, PhotoCaptionParts>,
+) -> std::collections::BTreeMap<String, PhotoCaptionParts> {
+    map.into_iter()
+        .filter(|(k, _)| {
+            !k.trim().is_empty()
+                && k.chars().count() <= MAX_PHOTO_CAPTION_KEY_CHARS
+                && !k.chars().any(char::is_control)
+        })
+        .take(MAX_PHOTO_CAPTION_MONITORS)
+        .collect()
+}
+
+fn de_photo_caption_by_monitor<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, PhotoCaptionParts>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Visitor;
+    struct CappedMap;
+    impl<'de> Visitor<'de> for CappedMap {
+        type Value = std::collections::BTreeMap<String, PhotoCaptionParts>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of monitor id to caption parts")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut access: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut map = std::collections::BTreeMap::new();
+            // Read the key first and only parse the value for keys that pass
+            // the sanitize rules: `next_entry` parses values eagerly, so a
+            // malformed part under a whitespace/control/overlong key (or past
+            // the cap) rejected the whole settings object even though that
+            // entry would have been dropped anyway. Invalid-key entries are
+            // skipped via `IgnoredAny` so one bad part cannot discard the
+            // valid monitors' captions (or, at load, every other setting).
+            while let Some(key) = access.next_key::<String>()? {
+                let valid = map.len() < MAX_PHOTO_CAPTION_MONITORS
+                    && !key.trim().is_empty()
+                    && key.chars().count() <= MAX_PHOTO_CAPTION_KEY_CHARS
+                    && !key.chars().any(char::is_control);
+                if valid {
+                    let value = access.next_value::<PhotoCaptionParts>()?;
+                    map.insert(key, value);
+                } else {
+                    let _ = access.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(map)
+        }
+    }
+    // `deserialize_any` so an explicit JSON `null` stored map reads as empty instead of
+    // rejecting the whole settings object.
+    deserializer.deserialize_any(CappedMap)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(deserialize_with = "de_rotation_interval")]
     pub rotation_interval_seconds: u64,
     pub transition_type: String,
     pub transition_duration_seconds: f32,
     pub skip_mismatched_orientation: bool,
     pub default_fit_mode: String,
     pub exhaustion_auto_reset: bool,
+    #[serde(deserialize_with = "de_max_cache_bytes")]
     pub max_photo_cache_bytes: u64,
     pub fps_cap: serde_json::Value,
     pub quality_preset: String,
@@ -472,7 +782,7 @@ pub struct AppSettings {
     pub photo_show_exif: bool,
     /// Photo caption per display (`monitor id -> parts`). A display without an entry uses
     /// `photo_show_time` / `photo_show_album` / `photo_show_exif`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_photo_caption_by_monitor")]
     pub photo_caption_by_monitor: std::collections::BTreeMap<String, PhotoCaptionParts>,
     /// Windows accent color while the primary display shows photos (with
     /// `adjust_windows_color` on): `""` leaves it alone, `"auto"` matches each photo, or a
@@ -566,6 +876,42 @@ impl Default for AppSettings {
     }
 }
 
+impl AppSettings {
+    /// Applies the core-owned bounds that deserialization also enforces, for values built
+    /// as struct literals (which bypass serde): rotation-interval cap, cache-budget clamp,
+    /// per-monitor caption caps, and the canonical settings enums the app layer relies on —
+    /// legacy spellings map to their canonical names (battery `"continue"` →
+    /// `"continue_playing"`, never `"pause_animations"`; transition `"smooth_crossfade"` →
+    /// `"crossfade"`, `"liquid_glass_morph"` → `"liquid_glass"`) and unknown values fall
+    /// back to the documented defaults (`"pause_animations"` / `"liquid_glass"`, matching
+    /// [`AppSettings::default`]) rather than to a behavior-changing value.
+    pub fn sanitize(&mut self) {
+        self.rotation_interval_seconds =
+            clamp_rotation_interval_seconds(self.rotation_interval_seconds);
+        self.max_photo_cache_bytes = clamp_max_cache_bytes(self.max_photo_cache_bytes);
+        // 0 means unlimited; positive values are capped (mirrors the app layer's
+        // `sanitize_settings`, so core-only consumers cannot exceed the daily max).
+        if self.photo_downloads_per_day > 0 {
+            self.photo_downloads_per_day = self
+                .photo_downloads_per_day
+                .min(MAX_PHOTO_DOWNLOADS_PER_DAY);
+        }
+        self.photo_caption_by_monitor =
+            sanitize_photo_caption_by_monitor(std::mem::take(&mut self.photo_caption_by_monitor));
+        match self.battery_policy.as_str() {
+            "continue" => self.battery_policy = "continue_playing".into(),
+            "continue_playing" | "pause_animations" | "switch_to_photo" => {}
+            _ => self.battery_policy = "pause_animations".into(),
+        }
+        match self.transition_type.as_str() {
+            "smooth_crossfade" => self.transition_type = "crossfade".into(),
+            "liquid_glass_morph" => self.transition_type = "liquid_glass".into(),
+            "crossfade" | "blur_dissolve" | "liquid_glass" => {}
+            _ => self.transition_type = "liquid_glass".into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +927,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("truongpaper.db")
+    }
+
+    #[test]
+    fn caption_deserializer_skips_malformed_values_under_invalid_keys() {
+        // Malformed parts under keys the sanitize rules drop (whitespace,
+        // control-char, overlong) must not reject the whole settings object:
+        // the value is never parsed for those entries. A malformed part
+        // under a *valid* key still rejects.
+        let overlong = "x".repeat(MAX_PHOTO_CAPTION_KEY_CHARS + 1);
+        let mut captions = serde_json::Map::new();
+        captions.insert("   ".into(), serde_json::json!({"time": "yes"}));
+        captions.insert("MON\tBAD".into(), serde_json::json!(42));
+        captions.insert(overlong, serde_json::json!("nope"));
+        captions.insert(
+            "MONITOR-1".into(),
+            serde_json::json!({"time": true, "album": false}),
+        );
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value.as_object_mut().unwrap().insert(
+            "photoCaptionByMonitor".into(),
+            serde_json::Value::Object(captions),
+        );
+        let settings: AppSettings = serde_json::from_value(value).unwrap();
+        let keys: Vec<&String> = settings.photo_caption_by_monitor.keys().collect();
+        assert_eq!(keys, vec!["MONITOR-1"]);
+        assert!(settings.photo_caption_by_monitor["MONITOR-1"].time);
+        let mut bad = serde_json::to_value(AppSettings::default()).unwrap();
+        bad.as_object_mut().unwrap().insert(
+            "photoCaptionByMonitor".into(),
+            serde_json::json!({"MONITOR-1": {"time": "yes"}}),
+        );
+        assert!(serde_json::from_value::<AppSettings>(bad).is_err());
     }
 
     fn columns(conn: &Connection, table: &str) -> Vec<String> {
@@ -663,6 +1041,93 @@ mod tests {
     }
 
     #[test]
+    fn invalid_preexisting_backup_is_replaced_and_valid_one_kept() {
+        // Invalid (garbage) pre-existing .bak is replaced by a real snapshot.
+        let path = temp_db_path("badbak");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE playlists (
+                    playlist_id TEXT PRIMARY KEY, name TEXT NOT NULL, mode TEXT NOT NULL,
+                    interval_seconds INTEGER NOT NULL DEFAULT 900,
+                    items_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL);
+                 INSERT INTO playlists (playlist_id, name, mode, updated_at) VALUES ('p', 'P', 'mixed', 1);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let backup = path.with_file_name("truongpaper.db.bak-v1");
+        std::fs::write(&backup, b"garbage, not sqlite").unwrap();
+        assert!(!backup_is_valid(&backup));
+        let conn = open_and_initialize_db(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(
+            backup_is_valid(&backup),
+            "invalid backup replaced via temp+rename"
+        );
+        let old = Connection::open(&backup).unwrap();
+        let n: i64 = old
+            .query_row("SELECT COUNT(*) FROM playlists", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // A valid pre-existing .bak is the kept oldest snapshot, untouched.
+        let path = temp_db_path("goodbak");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE playlists (
+                    playlist_id TEXT PRIMARY KEY, name TEXT NOT NULL, mode TEXT NOT NULL,
+                    interval_seconds INTEGER NOT NULL DEFAULT 900,
+                    items_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let backup = path.with_file_name("truongpaper.db.bak-v1");
+        {
+            let kept = Connection::open(&backup).unwrap();
+            kept.execute_batch(
+                "CREATE TABLE marker (x TEXT);
+                 INSERT INTO marker VALUES ('kept');",
+            )
+            .unwrap();
+        }
+        let kept_bytes = std::fs::read(&backup).unwrap();
+        let conn = open_and_initialize_db(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            kept_bytes,
+            "valid backup kept"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn stale_backup_temps_are_swept_at_open() {
+        let path = temp_db_path("sweep");
+        {
+            let _conn = open_and_initialize_db(&path).unwrap();
+        }
+        let dir = path.parent().unwrap();
+        let stale = dir.join("truongpaper.db.bak-v0.tmp-999999");
+        let own = dir.join(format!("truongpaper.db.bak-v0.tmp-{}", std::process::id()));
+        let unrelated = dir.join("truongpaper.db.bak-v0.tmp-notapid");
+        std::fs::write(&stale, b"x").unwrap();
+        std::fs::write(&own, b"x").unwrap();
+        std::fs::write(&unrelated, b"x").unwrap();
+        {
+            let _conn = open_and_initialize_db(&path).unwrap();
+        }
+        assert!(!stale.exists(), "other-pid temp swept");
+        assert!(own.exists(), "own-pid temp kept");
+        assert!(unrelated.exists(), "non-pid-tagged sibling untouched");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn reopening_is_idempotent_and_fresh_db_gets_no_backup() {
         let path = temp_db_path("fresh");
         {
@@ -683,6 +1148,76 @@ mod tests {
         }
         assert!(!path.with_file_name("truongpaper.db.bak-v0").exists());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn sanitize_canonicalizes_legacy_battery_and_transition() {
+        // Legacy battery spelling maps to its canonical name, never to the
+        // behavior-changing default.
+        let mut s = AppSettings {
+            battery_policy: "continue".into(),
+            transition_type: "smooth_crossfade".into(),
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.battery_policy, "continue_playing");
+        assert_eq!(s.transition_type, "crossfade");
+
+        let mut s = AppSettings {
+            battery_policy: "continue_playing".into(),
+            transition_type: "liquid_glass_morph".into(),
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.battery_policy, "continue_playing");
+        assert_eq!(s.transition_type, "liquid_glass");
+
+        // Unknown values fall back to the documented defaults.
+        let mut s = AppSettings {
+            battery_policy: "bogus".into(),
+            transition_type: "wipe".into(),
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.battery_policy, "pause_animations");
+        assert_eq!(s.transition_type, "liquid_glass");
+
+        // Canonical values are preserved.
+        for (battery, transition) in [
+            ("pause_animations", "blur_dissolve"),
+            ("switch_to_photo", "crossfade"),
+            ("continue_playing", "liquid_glass"),
+        ] {
+            let mut s = AppSettings {
+                battery_policy: battery.into(),
+                transition_type: transition.into(),
+                ..AppSettings::default()
+            };
+            s.sanitize();
+            assert_eq!(s.battery_policy, battery, "{battery}");
+            assert_eq!(s.transition_type, transition, "{transition}");
+        }
+
+        // Daily photo-download cap: over-max positive values clamp to the max,
+        // 0 (unlimited) and within-cap values are preserved.
+        let mut s = AppSettings {
+            photo_downloads_per_day: 10_000,
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.photo_downloads_per_day, MAX_PHOTO_DOWNLOADS_PER_DAY);
+        let mut s = AppSettings {
+            photo_downloads_per_day: 0,
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.photo_downloads_per_day, 0);
+        let mut s = AppSettings {
+            photo_downloads_per_day: 7,
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.photo_downloads_per_day, 7);
     }
 
     #[test]

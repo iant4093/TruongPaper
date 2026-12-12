@@ -81,6 +81,7 @@ fn orthographic_and_perspective_projection_selection() {
             eye,
             center,
             up,
+            ..
         } => {
             assert_eq!((fov_degrees, nearz, farz), (50.0, 0.01, 10000.0));
             assert!((aspect - 16.0 / 9.0).abs() < 1e-6);
@@ -584,6 +585,14 @@ fn property_scripts_and_script_output() {
     assert_eq!(g.layers[0].transform.origin, Vec3::new(5.0, 6.0, 7.0));
     assert!(g.apply_script_output("Spark/origin", "\"8 9\""));
     assert_eq!(g.layers[0].transform.origin, Vec3::new(8.0, 9.0, 7.0));
+    // A bad middle component keeps its slot instead of shifting the last one into it.
+    assert!(g.apply_script_output("Spark/origin", "20 bogus 40"));
+    assert_eq!(g.layers[0].transform.origin, Vec3::new(20.0, 9.0, 40.0));
+    // Non-finite visibility results are rejected, not read as true.
+    assert!(!g.apply_script_output("42/visible", "NaN"));
+    assert!(g.layers[1].visible);
+    assert!(!g.apply_script_output("42/visible", "inf"));
+    assert!(g.layers[1].visible);
     assert!(g.apply_script_output("Spark/alpha", "0.25"));
     assert_eq!(g.layers[0].alpha, 0.25);
     assert!(g.apply_script_output("42/visible", "false"));
@@ -626,6 +635,80 @@ fn property_scripts_and_script_output() {
         Vec3::ONE,
         1.0,
         true
+    ));
+}
+
+#[test]
+fn round12_dup_keys_cross_class_and_collision_checked() {
+    let t = TempDir::new("sg-dup12");
+    write_image_assets(&t);
+    let g = load(
+        &t,
+        r#"{
+            "general": {},
+            "objects": [
+                { "name": "Dup", "image": "models/img.json" },
+                { "name": "Dup", "text": "Hello" },
+                { "name": "Dup#dup1", "image": "models/img.json" }
+            ]
+        }"#,
+        None,
+    );
+    assert_eq!(g.layers.len(), 3);
+    // Keys are unique across classes, and the generated dup key does not
+    // alias the third layer actually named `Dup#dup1`.
+    let keys: std::collections::HashSet<String> = g.layers.iter().map(|l| l.key()).collect();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert_ne!(g.layers[1].key(), "Dup");
+    // Class-aware text lookup still finds the text layer by plain name.
+    assert_eq!(g.find_text_layer("Dup"), Some(1));
+    assert!(matches!(g.layers[1].kind, SceneLayerKind::Text { .. }));
+}
+
+#[test]
+fn round12_apply_layer_state_resolves_pseudo_group_layer() {
+    let t = TempDir::new("sg-pseudo12");
+    write_image_assets(&t);
+    let mut g = load(
+        &t,
+        r#"{
+            "general": {},
+            "objects": [
+                { "id": 10, "name": "Group", "origin": "10 0 0" },
+                { "id": 11, "name": "Child", "parent": 10, "image": "models/img.json", "origin": "1 0 0" }
+            ]
+        }"#,
+        None,
+    );
+    // The group has no layer (transform-only parent), but scripted state
+    // for it resolves to its node transform and moves its child.
+    assert!(g.apply_layer_state(
+        "Group",
+        Vec3::new(100.0, 0.0, 0.0),
+        Vec3::ONE,
+        Vec3::ZERO,
+        Vec2::ONE,
+        Vec3::ONE,
+        1.0,
+        true,
+    ));
+    let (_, transform) = g.object_node(0).unwrap();
+    assert_eq!(transform.origin, Vec3::new(100.0, 0.0, 0.0));
+    let child = &g.layers[g.find_layer("Child").unwrap()];
+    assert!(
+        (child.world_matrix.w_axis.x - 101.0).abs() < 1e-4,
+        "{}",
+        child.world_matrix
+    );
+    assert!(!g.apply_layer_state(
+        "Ghost",
+        Vec3::ZERO,
+        Vec3::ONE,
+        Vec3::ZERO,
+        Vec2::ONE,
+        Vec3::ONE,
+        1.0,
+        true,
     ));
 }
 
@@ -805,4 +888,279 @@ fn model_objects_and_scripted_groups_become_layers() {
     assert_eq!(g.layers[0].transform.scale, Vec3::splat(2.0));
     let p = g.layers[1].world_matrix.transform_point3(Vec3::ZERO);
     assert!(p.abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-5), "{p:?}");
+}
+
+#[test]
+fn non_finite_camera_parameters_fall_back_to_defaults() {
+    let t = TempDir::new("sg-nonfinite-cam");
+    // 1e300 overflows f32 to inf when the schema deserializes the bound values.
+    let g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": null, "fov": 1e300, "nearz": -1, "farz": 0,
+                "zoom": 1e300, "cameraparallaxamount": 1e300, "camerashakeamplitude": 1e300 },
+            "objects": [] }"#,
+        None,
+    );
+    match g.camera.projection {
+        SceneProjection::Perspective {
+            fov_degrees,
+            nearz,
+            farz,
+            ..
+        } => assert_eq!((fov_degrees, nearz, farz), (50.0, 0.01, 10000.0)),
+        other => panic!("expected perspective, got {other:?}"),
+    }
+    assert_eq!(g.camera.zoom, 1.0);
+    assert_eq!(g.camera.parallax_amount, 0.5);
+    assert_eq!(g.camera.shake_amplitude, 0.5);
+    assert!(g.camera.projection.matrix().is_finite());
+    assert!(g.view_projection(Vec2::splat(f32::NAN)).is_finite());
+    assert_eq!(
+        camera_shake_offset(f32::NAN, f32::INFINITY, f32::NAN, f32::INFINITY),
+        Vec2::ZERO
+    );
+    let mut cam = CameraState::new();
+    cam.step(f32::NAN, Vec2::splat(f32::NAN), &g.camera);
+    assert_eq!((cam.time, cam.parallax_offset), (0.0, Vec2::ZERO));
+}
+
+#[test]
+fn scripted_color_and_animated_groups_are_promoted_so_children_move() {
+    let t = TempDir::new("sg-group-promotion");
+    t.write("core/models/util/solidlayer.json", r#"{ }"#);
+    let scene = r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+        "objects": [
+          { "id": 1, "name": "Tinted",
+            "color": { "script": "export function update(v) { return v; }", "value": "1 1 1" } },
+          { "id": 2, "name": "Mover", "origin": { "value": "0 0 0", "animation": {
+              "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 100 } ],
+              "options": { "fps": 10, "length": 10, "mode": "loop" } } } },
+          { "id": 3, "name": "Child", "image": "models/util/solidlayer.json", "parent": 2,
+            "origin": "5 0 0", "size": "10 10" } ] }"#;
+    let mut g = load(&t, scene, None);
+    let kinds: Vec<&str> = g.layers.iter().map(|l| l.kind.name()).collect();
+    assert_eq!(kinds, ["group", "group", "solid"]);
+    assert!(g
+        .property_scripts()
+        .iter()
+        .any(|s| s.slot_key == "Tinted/color"));
+    g.step_animations(0.5);
+    let child = &g.layers[g.find_layer("Child").unwrap()];
+    assert!(
+        (child.world_matrix.w_axis.x - 55.0).abs() < 1e-3,
+        "animated parent origin must reach the child: {:?}",
+        child.world_matrix.w_axis
+    );
+}
+
+#[test]
+fn deep_parent_chain_world_matrices_match_manual_composition() {
+    let t = TempDir::new("sg-deep-chain");
+    t.write("core/models/util/solidlayer.json", r#"{ }"#);
+    let scene = r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+        "objects": [
+          { "id": 1, "name": "GP", "image": "models/util/solidlayer.json",
+            "origin": "100 0 0", "scale": "2 2 1", "size": "10 10" },
+          { "id": 2, "name": "P", "image": "models/util/solidlayer.json", "parent": 1,
+            "origin": "10 0 0", "size": "10 10", "alignment": "top-left" },
+          { "id": 3, "name": "C", "image": "models/util/solidlayer.json", "parent": 2,
+            "origin": "1 0 0", "size": "20 10", "alignment": "center" } ] }"#;
+    let g = load(&t, scene, None);
+    let child = &g.layers[g.find_layer("C").unwrap()];
+    // GP pivot T(100)*S(2) -> P pivot T(10) (alignment ignored for children) ->
+    // C anchored local T(1). Origin lands at 100 + 2*(10+1) = 122.
+    let p = child.world_matrix.transform_point3(Vec3::ZERO);
+    assert!(p.abs_diff_eq(Vec3::new(122.0, 0.0, 0.0), 1e-4), "{p}");
+    // A non-finite script component keeps the current component.
+    let mut g = g;
+    assert!(g.apply_script_output("C/origin", "[1e300, 7, 0]"));
+    let c = &g.layers[g.find_layer("C").unwrap()];
+    assert_eq!(c.transform.origin, Vec3::new(1.0, 7.0, 0.0));
+}
+
+#[test]
+fn scripted_objects_with_broken_payloads_are_promoted_to_groups() {
+    let t = TempDir::new("sg-broken-scripted");
+    write_image_assets(&t);
+    // The parent's image model is missing, so its payload load fails; its origin
+    // script must still promote it to a group layer so the child moves with it.
+    let mut g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [
+            { "id": 7, "name": "Broken", "image": "models/missing.json",
+              "origin": { "script": "export function update(v) { return v; }", "value": "10 0 0" } },
+            { "name": "Child", "image": "models/img.json", "parent": 7, "origin": "5 0 0" }
+        ] }"#,
+        None,
+    );
+    let broken = g
+        .find_layer("Broken")
+        .expect("broken scripted parent is a layer");
+    assert!(matches!(g.layers[broken].kind, SceneLayerKind::Group));
+    let child_before = g.layers[g.find_layer("Child").unwrap()]
+        .world_matrix
+        .w_axis
+        .x;
+    assert!(g.apply_script_output("Broken/origin", "110 0 0"));
+    let child_after = g.layers[g.find_layer("Child").unwrap()]
+        .world_matrix
+        .w_axis
+        .x;
+    assert!(
+        (child_after - child_before - 100.0).abs() < 1e-3,
+        "{child_before} -> {child_after}"
+    );
+
+    // A payload-free object whose only script is an effect's visibility (or a scripted
+    // effect constant) is likewise promoted instead of vanishing.
+    let g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [
+            { "name": "FxOnly", "effects": [ { "file": "effects/x/effect.json",
+                "visible": { "script": "export function update(v) { return v; }", "value": true } } ] },
+            { "name": "FxConst", "effects": [ { "file": "effects/y/effect.json",
+                "passes": [ { "constantshadervalues": { "g_Speed": { "script": "export function update(v) { return v; }", "value": 1.0 } } } ] } ] }
+        ] }"#,
+        None,
+    );
+    for name in ["FxOnly", "FxConst"] {
+        let li = g
+            .find_layer(name)
+            .unwrap_or_else(|| panic!("{name} promoted"));
+        assert!(matches!(g.layers[li].kind, SceneLayerKind::Group), "{name}");
+    }
+}
+
+#[test]
+fn relative_animation_offsets_the_bound_base_value() {
+    let t = TempDir::new("sg-relative");
+    write_image_assets(&t);
+    let mut g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [
+            { "name": "Rel", "image": "models/img.json", "origin": { "value": "100 0 0",
+                "animation": { "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 10 } ],
+                               "options": { "fps": 10, "length": 10, "mode": "single", "relative": true } } } }
+        ] }"#,
+        None,
+    );
+    let li = g.find_layer("Rel").unwrap();
+    // Halfway: base 100 + relative midpoint 5.
+    g.step_animations(0.5);
+    let x = g.layers[li].transform.origin.x;
+    assert!((x - 105.0).abs() < 1e-3, "origin x {x}");
+    // Stepping again must not accumulate onto the animated value.
+    g.step_animations(0.5);
+    let x = g.layers[li].transform.origin.x;
+    assert!((x - 105.0).abs() < 1e-3, "origin x {x}");
+}
+
+#[test]
+fn downstream_cycle_roots_only_the_entry_member() {
+    // Child -> DownA <-> DownB: the walk from Child enters the cycle at
+    // DownA. Only DownA is rooted; DownB keeps DownA as its parent and
+    // Child keeps DownA. The single cycle warning names DownA only.
+    let t = TempDir::new("sg-downstream-cycle");
+    write_image_assets(&t);
+    let g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [
+            { "id": 1, "name": "Child", "parent": 2, "image": "models/img.json", "origin": "0 0 0" },
+            { "id": 2, "name": "DownA", "parent": 3, "image": "models/img.json", "origin": "1 0 0" },
+            { "id": 3, "name": "DownB", "parent": 2, "image": "models/img.json", "origin": "0 1 0" }
+        ] }"#,
+        None,
+    );
+    let by_name = |n: &str| g.find_layer(n).expect(n);
+    assert_eq!(g.layers[by_name("DownA")].parent_object, None);
+    assert_eq!(g.layers[by_name("DownB")].parent_object, Some(1));
+    assert_eq!(g.layers[by_name("Child")].parent_object, Some(1));
+    let cycle_warnings: Vec<&String> = g
+        .warnings
+        .iter()
+        .filter(|w| w.contains("parent cycle"))
+        .collect();
+    assert_eq!(cycle_warnings.len(), 1, "{cycle_warnings:?}");
+    assert!(cycle_warnings[0].contains("DownA"), "{cycle_warnings:?}");
+}
+
+#[test]
+fn round16_bound_camera_and_layer_props_and_visible_animation() {
+    let t = TempDir::new("sg-round16-bounds");
+    write_image_assets(&t);
+    // User-bound general fov/nearz and clearEnabled resolve live.
+    let g = load(
+        &t,
+        r#"{ "general": { "fov": { "user": "myfov", "value": 60 },
+                          "nearz": { "user": "mynear", "value": 0.5 },
+                          "clearenabled": { "user": "doclear", "value": true } },
+              "objects": [] }"#,
+        Some(r#"{ "myfov": 33, "mynear": 0.25, "doclear": false }"#),
+    );
+    match g.camera.projection {
+        SceneProjection::Perspective {
+            fov_degrees, nearz, ..
+        } => {
+            assert_eq!(fov_degrees, 33.0);
+            assert_eq!(nearz, 0.25);
+        }
+        other => panic!("expected perspective, got {other:?}"),
+    }
+    assert!(!g.clear_enabled);
+    // User-bound parallaxDepth / colorBlendMode resolve on the layer.
+    let g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+              "objects": [ { "name": "L", "image": "models/img.json",
+                             "parallaxDepth": { "user": "depth", "value": "0 0" },
+                             "colorBlendMode": { "user": "blend", "value": 0 } } ] }"#,
+        Some(r#"{ "depth": "1 2", "blend": 2 }"#),
+    );
+    let li = g.find_layer("L").unwrap();
+    assert_eq!(g.layers[li].parallax_depth, Vec2::new(1.0, 2.0));
+    assert_eq!(g.layers[li].color_blend_mode, 2);
+    // Visible keyframes collect and drive the layer (and its child
+    // through effective visibility), promoting the payload-free parent.
+    let mut g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+              "objects": [
+                { "id": 1, "name": "P", "visible": { "value": true, "animation": {
+                    "c0": [ { "frame": 0, "value": 1 }, { "frame": 10, "value": 0 } ],
+                    "options": { "fps": 10, "length": 10, "mode": "single" } } } },
+                { "id": 2, "name": "C", "parent": 1, "image": "models/img.json" }
+              ] }"#,
+        None,
+    );
+    assert!(g.has_animations());
+    let p = g.find_layer("P").expect("visible-animated parent promotes");
+    let c = g.find_layer("C").unwrap();
+    assert!(g.effective_visible(c));
+    g.step_animations(1.0);
+    assert!(!g.layers[p].visible);
+    assert!(!g.effective_visible(c));
+}
+
+#[test]
+fn round16_mirrored_camera_uses_inverse_world_view() {
+    let t = TempDir::new("sg-round16-mirror");
+    let g = load(
+        &t,
+        r#"{ "general": {}, "objects": [
+            { "id": 1, "name": "Mirror", "scale": "-1 1 1", "origin": "0 0 0" },
+            { "id": 2, "name": "Cam", "camera": "default", "parent": 1,
+              "origin": "10 0 0", "fov": 50 }
+        ] }"#,
+        None,
+    );
+    match g.camera.projection {
+        SceneProjection::Perspective { view_matrix, .. } => {
+            let vm = view_matrix.expect("mirrored camera carries a view matrix");
+            assert!(vm.is_finite());
+            assert!(vm.determinant() < 0.0, "view must mirror: {vm:?}");
+            assert!(g.camera.projection.matrix().is_finite());
+            assert!(g.view_matrix(Vec2::ZERO).determinant() < 0.0);
+        }
+        other => panic!("expected perspective, got {other:?}"),
+    }
 }

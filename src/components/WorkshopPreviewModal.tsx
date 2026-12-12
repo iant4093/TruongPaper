@@ -1,7 +1,7 @@
 // src/components/WorkshopPreviewModal.tsx
 // Floating Liquid Glass "Workshop Preview & Download" modal driven by
 // `steam_inspect_url` + `steam-download://progress` events.
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { MonitorSmartphone, X } from 'lucide-react';
 import { errorMessage, isCancelMessage, useAppStore } from '../store/useAppStore';
@@ -9,9 +9,272 @@ import { formatBytes, workshopTypeFromTags } from '../lib/format';
 import { Badge, Thumb } from './ui';
 import { useModalFocus } from '../lib/useModalFocus';
 import { toast } from '../store/feedback';
-import type { WorkshopDownloadSource } from '../types/ipc';
+import { ensureApplicationTrusted } from './applicationTrust';
+import { clearDownloadRetrying, getRetryingDownloadsSnapshot, isDownloadRetrying, markDownloadRetrying, subscribeRetryingDownloads, useRetryingDownloads } from './WallpaperCard';
+import { invoke } from '@tauri-apps/api/core';
+import type { GuestAvailability, WorkshopDownloadSource } from '../types/ipc';
 
-export const WorkshopPreviewModal: React.FC = () => {
+/** Hosts the backend accepts preview images from (`trusted_image_url` in truongpaper-steam). */
+const TRUSTED_PREVIEW_HOSTS = ['steamusercontent.com', 'steamstatic.com', 'akamaihd.net'];
+
+/**
+ * A Workshop preview is a remote image. Mirror the backend rule exactly: https only, no
+ * credentials, and a trusted Steam CDN host (or a subdomain of one). Anything else —
+ * http, blob:, data: (including SVG), local paths, look-alike hosts — becomes the
+ * neutral placeholder instead.
+ */
+export function safeWorkshopPreviewUrl(url: string | null | undefined): string | undefined {
+  if (!url) return undefined;
+  const trimmed = url.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const trusted = TRUSTED_PREVIEW_HOSTS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+    return parsed.protocol === 'https:' && trusted && parsed.username === '' && parsed.password === '' ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Downloads started from this modal, keyed by workshop id. Module-level
+ * (not a per-instance ref): the modal is remounted by its boundary key when
+ * the preview changes, and a per-instance map would forget a still-starting
+ * download across that remount — re-enabling the buttons and allowing a
+ * duplicate download of the same item. Held as an external store (immutable
+ * snapshots swapped on every write, subscribers notified) so a deletion by
+ * a since-unmounted instance rerenders the live one: a plain module Map
+ * mutated in place never re-renders, and a remounted local `starting` seed
+ * would then stick at "Starting download…" forever.
+ */
+let startingSnapshot: ReadonlyMap<string, WorkshopDownloadSource> = new Map();
+const startingListeners = new Set<() => void>();
+const notifyStarting = () => { startingListeners.forEach((listener) => listener()); };
+const subscribeStarting = (listener: () => void): (() => void) => {
+  startingListeners.add(listener);
+  return () => { startingListeners.delete(listener); };
+};
+const getStartingSnapshot = (): ReadonlyMap<string, WorkshopDownloadSource> => startingSnapshot;
+const setStartingEntry = (workshopId: string, source: WorkshopDownloadSource | null): void => {
+  if (source === null) {
+    if (!startingSnapshot.has(workshopId)) return;
+    const next = new Map(startingSnapshot);
+    next.delete(workshopId);
+    startingSnapshot = next;
+  } else {
+    if (startingSnapshot.get(workshopId) === source) return;
+    const next = new Map(startingSnapshot);
+    next.set(workshopId, source);
+    startingSnapshot = next;
+  }
+  notifyStarting();
+};
+const useStartingById = (): ReadonlyMap<string, WorkshopDownloadSource> =>
+  useSyncExternalStore(subscribeStarting, getStartingSnapshot, getStartingSnapshot);
+
+/**
+ * Download errors and Cancelling marks, keyed by workshop id in module
+ * external stores for the same remount reason as `startingById` above: a
+ * download starter captured from a since-unmounted instance must write its
+ * error (and its Cancelling… clear) where the remounted instance can see
+ * it, instead of through that dead instance's useState setters. Writes are
+ * keyed, so a settle for one workshop can never clear or overwrite another
+ * preview's state.
+ */
+let downloadErrorSnapshot: ReadonlyMap<string, string> = new Map();
+const downloadErrorListeners = new Set<() => void>();
+const notifyDownloadErrors = () => { downloadErrorListeners.forEach((l) => l()); };
+const subscribeDownloadErrors = (listener: () => void): (() => void) => {
+  downloadErrorListeners.add(listener);
+  return () => { downloadErrorListeners.delete(listener); };
+};
+const getDownloadErrorSnapshot = (): ReadonlyMap<string, string> => downloadErrorSnapshot;
+const setDownloadErrorEntry = (workshopId: string, message: string | null): void => {
+  if (message === null) {
+    if (!downloadErrorSnapshot.has(workshopId)) return;
+    const next = new Map(downloadErrorSnapshot);
+    next.delete(workshopId);
+    downloadErrorSnapshot = next;
+  } else {
+    if (downloadErrorSnapshot.get(workshopId) === message) return;
+    const next = new Map(downloadErrorSnapshot);
+    next.set(workshopId, message);
+    downloadErrorSnapshot = next;
+  }
+  notifyDownloadErrors();
+};
+const useDownloadErrorsById = (): ReadonlyMap<string, string> =>
+  useSyncExternalStore(subscribeDownloadErrors, getDownloadErrorSnapshot, getDownloadErrorSnapshot);
+
+let cancellingSnapshot: ReadonlySet<string> = new Set();
+const cancellingListeners = new Set<() => void>();
+const notifyCancelling = () => { cancellingListeners.forEach((l) => l()); };
+const subscribeCancelling = (listener: () => void): (() => void) => {
+  cancellingListeners.add(listener);
+  return () => { cancellingListeners.delete(listener); };
+};
+const getCancellingSnapshot = (): ReadonlySet<string> => cancellingSnapshot;
+const setCancellingEntry = (workshopId: string, cancelling: boolean): void => {
+  if (cancelling === cancellingSnapshot.has(workshopId)) return;
+  const next = new Set(cancellingSnapshot);
+  if (cancelling) next.add(workshopId); else next.delete(workshopId);
+  cancellingSnapshot = next;
+  notifyCancelling();
+};
+const useCancellingById = (): ReadonlySet<string> =>
+  useSyncExternalStore(subscribeCancelling, getCancellingSnapshot, getCancellingSnapshot);
+
+/** Applying marks, keyed by workshop id in a module store (same remount
+ *  reason as cancelling): a remounted modal must keep showing Applying…
+ *  for a still-running apply instead of resetting to an enabled button. */
+let applyingSnapshot: ReadonlySet<string> = new Set();
+const applyingListeners = new Set<() => void>();
+const notifyApplying = () => { applyingListeners.forEach((l) => l()); };
+const subscribeApplying = (listener: () => void): (() => void) => {
+  applyingListeners.add(listener);
+  return () => { applyingListeners.delete(listener); };
+};
+const getApplyingSnapshot = (): ReadonlySet<string> => applyingSnapshot;
+const setApplyingEntry = (workshopId: string, applying: boolean): void => {
+  if (applying === applyingSnapshot.has(workshopId)) return;
+  const next = new Set(applyingSnapshot);
+  if (applying) next.add(workshopId); else next.delete(workshopId);
+  applyingSnapshot = next;
+  notifyApplying();
+};
+const useApplyingById = (): ReadonlySet<string> =>
+  useSyncExternalStore(subscribeApplying, getApplyingSnapshot, getApplyingSnapshot);
+
+/** Stale guest-availability statuses retained while a recheck runs, keyed by
+ *  workshop id in a module store so they survive the boundary remount on
+ *  close/reopen (a per-instance useState reset would lose the retained
+ *  status and the superseded probe's displayed update). */
+let staleGuestSnapshot: ReadonlyMap<string, GuestAvailability> = new Map();
+const staleGuestListeners = new Set<() => void>();
+const notifyStaleGuest = () => { staleGuestListeners.forEach((l) => l()); };
+const subscribeStaleGuest = (listener: () => void): (() => void) => {
+  staleGuestListeners.add(listener);
+  return () => { staleGuestListeners.delete(listener); };
+};
+const getStaleGuestSnapshot = (): ReadonlyMap<string, GuestAvailability> => staleGuestSnapshot;
+const setStaleGuestEntry = (workshopId: string, status: GuestAvailability | null): void => {
+  if (status === null) {
+    if (!staleGuestSnapshot.has(workshopId)) return;
+    const next = new Map(staleGuestSnapshot);
+    next.delete(workshopId);
+    staleGuestSnapshot = next;
+  } else {
+    if (staleGuestSnapshot.get(workshopId) === status) return;
+    const next = new Map(staleGuestSnapshot);
+    next.set(workshopId, status);
+    staleGuestSnapshot = next;
+  }
+  notifyStaleGuest();
+};
+const useStaleGuestById = (): ReadonlyMap<string, GuestAvailability> =>
+  useSyncExternalStore(subscribeStaleGuest, getStaleGuestSnapshot, getStaleGuestSnapshot);
+/** Guest probes currently in flight per workshop id: a retained stale entry
+ *  survives a remount only while its probe is still running; once every
+ *  probe settled, unmount/episode-end clears it (the store entry, published
+ *  by a settled current probe, recaptures it on a genuine reopen). */
+const probeInFlightCounts = new Map<string, number>();
+/** Latest probe per workshop id + whether it has settled. The settled flag
+ *  (not the in-flight count) gates superseded probes' stale-display writes:
+ *  a superseded answer may update the displayed stale only while the
+ *  LATEST probe is still unsettled — once the latest settled (published,
+ *  or failure-restored its retained stale), a late superseded answer must
+ *  never overwrite that verdict, even in the window before the latest
+ *  probe's finally decrements the in-flight count. */
+const latestProbeByWorkshop = new Map<string, { token: number; settled: boolean }>();
+/** Last download source this modal started per workshop id (module-level):
+ *  a pre-progress external retry (e.g. from the Library card) carries no
+ *  source in the retrying registry or the progress entry, so label it by
+ *  the source its previous attempt actually used instead of assuming Steam. */
+const lastStartSourceByWorkshop = new Map<string, WorkshopDownloadSource>();
+
+/** Cancelling marks clear on a downloading→finished transition derived from
+ *  the app store itself (module subscriber), not from a per-instance
+ *  prev-progress ref seeded at mount: a remount that seeds "finished"
+ *  would never observe the transition and would strand the mark. */
+try {
+  useAppStore.subscribe((state, prevState) => {
+    const prev = prevState.downloadsById;
+    const cur = state.downloadsById;
+    if (prev === cur) return;
+    for (const id of Object.keys(prev)) {
+      if (prev[id]?.state === 'downloading' && cur[id]?.state !== 'downloading') setCancellingEntry(id, false);
+    }
+    // A stale download error is invalidated once that workshop is
+    // downloading again (or completed): clear it where the remounted
+    // modal derives it, instead of letting it outrank fresher progress.
+    for (const id of Object.keys(cur)) {
+      if (cur[id]?.state === 'downloading' || cur[id]?.state === 'completed') setDownloadErrorEntry(id, null);
+    }
+  });
+} catch { /* store subscribe unavailable: per-instance clearing still applies below */ }
+
+/**
+ * Zombie clearing for EXTERNAL retries (a Library-card retry whose progress
+ * has not landed yet): the retrying-registry subscription is the only signal
+ * a pre-progress Library attempt emits. On a new attempt start the stale
+ * MODULE download error is dropped here, so the modal cannot resurrect the
+ * previous attempt's zombie error after a pre-progress external retry
+ * failure. The STORE progress entry is deliberately NOT cleared on start or
+ * settle: the retry invoke settles immediately while progress streams in
+ * afterwards, and the failed card must survive until new progress reports
+ * (see SteamWorkshopView's retry) — deleting its error+state here would
+ * drop the card mid-retry. Modal starts additionally clear their own store
+ * progress error in startDownload.
+ */
+try {
+  let prevRetryingIds: ReadonlySet<string> = new Set();
+  subscribeRetryingDownloads(() => {
+    const current = getRetryingDownloadsSnapshot();
+    for (const id of current) {
+      if (prevRetryingIds.has(id)) continue;
+      setDownloadErrorEntry(id, null);
+    }
+    prevRetryingIds = current;
+  });
+} catch { /* retrying registry unavailable: per-instance clearing applies */ }
+
+/**
+ * Per-attempt tokens (apply / cancel / guest probe) in a module-level
+ * registry keyed by workshopId + episode, so they survive this component
+ * remounting (boundary key) mid-attempt: per-instance refs restart at 0 on
+ * remount, letting a superseded attempt from the dead instance collide
+ * with — and toast/close over — the live instance's attempt. An episode
+ * bump (preview change or unmount) invalidates every token minted under
+ * the previous episode.
+ */
+type AttemptKind = 'apply' | 'cancel' | 'probe' | 'start';
+let previewEpisode = 0;
+const attemptRegistry = new Map<string, Record<AttemptKind, number>>();
+const attemptsFor = (workshopId: string): Record<AttemptKind, number> => {
+  const key = `${workshopId}#${previewEpisode}`;
+  let entry = attemptRegistry.get(key);
+  if (!entry) { entry = { apply: 0, cancel: 0, probe: 0, start: 0 }; attemptRegistry.set(key, entry); }
+  return entry;
+};
+// Tokens are globally monotonic per kind (never reset with the episode):
+// a token minted in a previous episode must never equal the first token
+// minted in the next, or a late settle from the old episode would pass
+// the new episode's currency check.
+const globalAttemptCounters: Record<AttemptKind, number> = { apply: 0, cancel: 0, probe: 0, start: 0 };
+const nextAttemptToken = (workshopId: string, kind: AttemptKind): number => {
+  const entry = attemptsFor(workshopId);
+  globalAttemptCounters[kind] += 1;
+  entry[kind] = globalAttemptCounters[kind];
+  return entry[kind];
+};
+const isCurrentAttempt = (workshopId: string, kind: AttemptKind, token: number): boolean =>
+  attemptsFor(workshopId)[kind] === token;
+const invalidateAttempts = (): void => {
+  previewEpisode += 1;
+  attemptRegistry.clear();
+};
+
+export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = ({ onExitComplete }) => {
   const preview = useAppStore((s) => s.inspectedWorkshop);
   const authModalOpen = useAppStore((s) => s.authModalOpen);
   const downloadsById = useAppStore((s) => s.downloadsById);
@@ -22,52 +285,505 @@ export const WorkshopPreviewModal: React.FC = () => {
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const selectWallpaper = useAppStore((s) => s.selectWallpaper);
   const guestStatus = useAppStore((s) => (preview ? s.guestAvailability[preview.workshopId] : undefined));
-  const loadGuestAvailability = useAppStore((s) => s.loadGuestAvailability);
 
   const download = useAppStore((s) => s.downloadWorkshopItem);
   const cancelDownload = useAppStore((s) => s.cancelWorkshopDownload);
-  const [cancelling, setCancelling] = useState(false);
   const openAuth = useAppStore((s) => s.openSteamAuthModal);
-  const [starting, setStarting] = useState<WorkshopDownloadSource | null>(null);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
-  React.useEffect(() => { setDownloadError(null); setStarting(null); setCancelling(false); }, [preview?.workshopId]);
+  // Starting state is fully derived from the module external store above
+  // (no local seed): a deletion by a dead instance rerenders this one, and
+  // an absent map entry can never leave a stale local "starting" behind.
+  const startingById = useStartingById();
+  // Download error / Cancelling live in the module stores above for the
+  // same reason: a starter from a dead instance writes there, and this
+  // (possibly remounted) instance derives what it shows from them.
+  const cancellingById = useCancellingById();
+  const downloadErrorsById = useDownloadErrorsById();
+  const cancelling = preview ? cancellingById.has(preview.workshopId) : false;
+  const downloadError = preview ? downloadErrorsById.get(preview.workshopId) ?? null : null;
+  const applyingById = useApplyingById();
+  const applying = preview ? applyingById.has(preview.workshopId) : false;
+  const cancelHadFocusRef = useRef(false);
+  // Focus records for the starting→downloading transition: the Download
+  // button that started the flight, and the downloading-state Cancel button.
+  const downloadHadFocusRef = useRef(false);
+  const downloadCancelBtnRef = useRef<HTMLButtonElement>(null);
+  // The button (and attempt token) that started the current download, for
+  // sequencing settle refocuses: the progress-transition refocus and
+  // startDownload's origin-preference refocus race (whichever rAF lands
+  // last wins), and the generic progress fallback used to land on the
+  // GGNetwork primary after a Steam-started download failed post-progress.
+  // The progress transitions now reuse this origin + token guard, and a
+  // shared sequence number makes the latest scheduled settle win.
+  const downloadFocusOriginRef = useRef<{ workshopId: string; token: number; el: HTMLElement | null; source: WorkshopDownloadSource } | null>(null);
+  // Workshop whose downloading→finished handoff landed on the Download
+  // buttons before the library landing (installed) swaps them for Apply
+  // Now: the landing effect below consumes this and moves focus there.
+  const downloadFinishedAwaitingInstallRef = useRef<string | null>(null);
+  const settleRefocusSeqRef = useRef(0);
+  const prevEpisodeIdRef = useRef<string | undefined>(preview?.workshopId);
+  const previewIdRef = useRef<string | undefined>(preview?.workshopId);
+  // Keep the LAST OPEN id until exit-complete unmount: assigning the
+  // closed preview's undefined here made the unmount cleanup below skip
+  // its stale-status publish (keyed by this ref), losing the guest badge
+  // until the next probe.
+  if (preview?.workshopId) previewIdRef.current = preview.workshopId;
+  // Episode change (preview opened/switched/closed) invalidates every
+  // in-flight attempt token from the previous episode; unmount does too.
+  // Close/reopen must not reset the starting download (still pre-progress,
+  // no store entry yet) — that state lives in the module store above, not
+  // in this reset. Settled error/Cancelling entries are cleared for the
+  // PREVIOUS episode id (a fresh mount preserves entries whose download is
+  // still in flight, so a remounted instance sees its Cancelling mark and
+  // any error its starter writes after the remount).
   React.useEffect(() => {
-    if (preview) void loadGuestAvailability([preview.workshopId]);
-  }, [preview?.workshopId, loadGuestAvailability]);
-  const progressState = preview ? downloadsById[preview.workshopId]?.state : undefined;
-  // A finished, failed or cancelled download ends the "Cancelling…" state, so a new download starts clean.
-  React.useEffect(() => { if (progressState !== 'downloading') setCancelling(false); }, [progressState]);
-  const requestCancel = () => {
-    if (!preview || cancelling) return;
-    setCancelling(true);
-    cancelDownload(preview.workshopId)
-      .then((found) => { if (!found) { setCancelling(false); toast.info('That download is not running yet. Try again in a moment.'); } })
-      .catch((e) => { setCancelling(false); toast.error(e, 'Could not cancel the download'); });
-  };
-  const startDownload = async (source: WorkshopDownloadSource) => {
+    invalidateAttempts();
+    // A stale focus origin from the previous episode must not veto (or
+    // supply) later external download handoffs in this one.
+    downloadFocusOriginRef.current = null;
+    downloadFinishedAwaitingInstallRef.current = null;
+    const pid = preview?.workshopId;
+    const prevPid = prevEpisodeIdRef.current;
+    prevEpisodeIdRef.current = pid;
+    if (prevPid && prevPid !== pid) {
+      const prevInFlight = startingSnapshot.has(prevPid)
+        || isDownloadRetrying(prevPid)
+        || useAppStore.getState().downloadsById[prevPid]?.state === 'downloading';
+      if (!prevInFlight) {
+        setDownloadErrorEntry(prevPid, null);
+        setCancellingEntry(prevPid, false);
+      }
+    }
+  }, [preview?.workshopId]);
+  useEffect(() => () => {
+    invalidateAttempts();
+    downloadFocusOriginRef.current = null;
+    downloadFinishedAwaitingInstallRef.current = null;
+    const pid = previewIdRef.current;
+    if (pid && !startingSnapshot.has(pid) && !isDownloadRetrying(pid) && useAppStore.getState().downloadsById[pid]?.state !== 'downloading') {
+      setDownloadErrorEntry(pid, null);
+      setCancellingEntry(pid, false);
+    }
+    // Preserve a settled probe result across unmount: a failed probe drops
+    // the cached store entry at probe start and restores only the retained
+    // stale status here, so clearing that stale on unmount would forget a
+    // known "unavailable" — on reopen the GGNetwork button would re-enable
+    // once the recheck fails again. Publish the stale result into the store
+    // (and clear the stale copy) when the store has no entry, so a remount
+    // recaptures it there; a store entry already holding the result wins.
+    if (pid && !probeInFlightCounts.has(pid)) {
+      const stale = staleGuestSnapshot.get(pid);
+      if (stale !== undefined && useAppStore.getState().guestAvailability[pid] === undefined) {
+        useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, [pid]: stale } }));
+      }
+      setStaleGuestEntry(pid, null);
+    }
+  }, []);
+  // Keep the stale guest status on screen (and the GG download disabled) while a
+  // recheck is in flight: deleting the cached entry alone re-enabled the button
+  // before the probe answered. The entry is still dropped in the store so the loader
+  // actually re-probes; locally we keep showing the stale value until it resolves.
+  // Keyed by workshop id: a stale status retained for one preview must never
+  // show on a different preview, and is reset when the id changes.
+  const staleGuestById = useStaleGuestById();
+  const [guestRefreshing, setGuestRefreshing] = useState(false);
+  // Per-probe token (module registry, workshopId+episode): a workshop-id
+  // guard alone cannot tell two probes of the SAME item (close/reopen)
+  // apart — the first probe settling must not clear the second probe's
+  // refreshing state. Only the current token may apply.
+  React.useEffect(() => {
     if (!preview) return;
-    setStarting(source); setDownloadError(null);
-    try { await download(preview.workshopId, source); }
+    const workshopId = preview.workshopId;
+    const probeToken = nextAttemptToken(workshopId, 'probe');
+    latestProbeByWorkshop.set(workshopId, { token: probeToken, settled: false });
+    const captured = useAppStore.getState().guestAvailability[workshopId];
+    // The stale status this probe retains on screen while it runs (also the
+    // restore point if this probe fails after a superseded probe updated
+    // the displayed stale in the meantime).
+    const retainedStatus = captured ?? staleGuestSnapshot.get(workshopId);
+    const retainedStale = retainedStatus !== undefined ? { workshopId, status: retainedStatus } : null;
+    // Don't overwrite a retained stale status with undefined (close/reopen
+    // recapture after the store entry was dropped for reprobing).
+    if (captured !== undefined) setStaleGuestEntry(workshopId, captured);
+    probeInFlightCounts.set(workshopId, (probeInFlightCounts.get(workshopId) ?? 0) + 1);
+    setGuestRefreshing(true);
+    // A cached "unavailable" is never rechecked by the store loader, so drop the cached
+    // entry first: reopening this preview rechecks GGNetwork availability fresh.
+    useAppStore.setState((state) => {
+      if (!(workshopId in state.guestAvailability)) return state;
+      const { [workshopId]: _cached, ...rest } = state.guestAvailability;
+      return { guestAvailability: rest };
+    });
+    // Probe through a token-guarded write instead of the store loader: the
+    // store merges whatever its invoke resolves, whenever it resolves, so
+    // two overlapping probes of the same item (close/reopen) could land out
+    // of order and the older answer would win. Here only the latest probe
+    // (token still current, same preview still open) may publish its result
+    // into the store; a superseded probe's answer is dropped before it can
+    // overwrite the newer probe's.
+    void (async () => {
+      try {
+        const result = await invoke<Record<string, GuestAvailability>>('steam_guest_availability', { workshopIds: [workshopId] });
+        if (isCurrentAttempt(workshopId, 'probe', probeToken)
+          && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
+          useAppStore.setState((state) => { const status = result[workshopId]; return { guestAvailability: { ...state.guestAvailability, ...(status ? { [workshopId]: status } : {}) } }; });
+          const latest = latestProbeByWorkshop.get(workshopId);
+          if (latest?.token === probeToken) latest.settled = true;
+        } else if (latestProbeByWorkshop.get(workshopId)?.token === probeToken) {
+          // Settled after close/unmount (or an episode change): this probe is
+          // still the LATEST for the item (no newer probe superseded it), so
+          // publish its result into the store even though nothing is mounted
+          // to show it — otherwise the badge disappears on reopen. The
+          // latest-token check is the guard against overwriting a newer
+          // probe's answer.
+          useAppStore.setState((state) => { const status = result[workshopId]; return { guestAvailability: { ...state.guestAvailability, ...(status ? { [workshopId]: status } : {}) } }; });
+          const latest = latestProbeByWorkshop.get(workshopId);
+          if (latest?.token === probeToken) latest.settled = true;
+        } else if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
+          // Superseded by a recheck of the SAME item (close/reopen): its
+          // answer may update the displayed stale status ONLY while the
+          // latest probe is still unsettled (so the button reads
+          // Checking…, not the seed label), but it must never publish into
+          // the store over the current probe's answer — and once the
+          // latest probe has settled (success or failure-restored stale),
+          // a late superseded answer must not overwrite the displayed
+          // stale at all. Gated on the latest probe's settled flag, not
+          // the in-flight count (which lags the settle by a finally).
+          const latest = latestProbeByWorkshop.get(workshopId);
+          if (latest && latest.token !== probeToken && !latest.settled) {
+            const status = result[workshopId];
+            if (status) setStaleGuestEntry(workshopId, status);
+          }
+        }
+      } catch {
+        // The badge is a hint only; a failed check leaves the item unmarked.
+        // A current probe's failure also restores the stale it retained at
+        // probe start, discarding any superseded probe's displayed update.
+        if (isCurrentAttempt(workshopId, 'probe', probeToken)
+          && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
+          setStaleGuestEntry(workshopId, retainedStale?.status ?? null);
+          // Publish the retained status to the store NOW, on settle-fail,
+          // keyed by the workshop id captured at probe start — not only as
+          // a module-snapshot restore: closing right after this failure
+          // clears the preview ref before the exit-complete unmount, and
+          // the store-backed surfaces (Browser tiles) never saw the badge.
+          if (retainedStale && useAppStore.getState().guestAvailability[workshopId] === undefined) {
+            useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, [workshopId]: retainedStale.status } }));
+          }
+          const latest = latestProbeByWorkshop.get(workshopId);
+          if (latest?.token === probeToken) latest.settled = true;
+        } else if (latestProbeByWorkshop.get(workshopId)?.token === probeToken) {
+          // Failed after close/unmount, still the latest probe: restore the
+          // retained stale status (and publish it where the store has no
+          // entry) instead of dropping the badge until the next probe.
+          setStaleGuestEntry(workshopId, retainedStale?.status ?? null);
+          if (retainedStale && useAppStore.getState().guestAvailability[workshopId] === undefined) {
+            useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, [workshopId]: retainedStale.status } }));
+          }
+          const latest = latestProbeByWorkshop.get(workshopId);
+          if (latest?.token === probeToken) latest.settled = true;
+        }
+      }
+    })()
+      // Settling is the probe's end signal either way (failures included).
+      .finally(() => {
+        const latest = latestProbeByWorkshop.get(workshopId);
+        if (latest?.token === probeToken) latest.settled = true;
+        const remaining = (probeInFlightCounts.get(workshopId) ?? 1) - 1;
+        if (remaining > 0) probeInFlightCounts.set(workshopId, remaining); else probeInFlightCounts.delete(workshopId);
+        if (isCurrentAttempt(workshopId, 'probe', probeToken)
+          && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) setGuestRefreshing(false);
+      });
+    return () => {
+      const entry = attemptsFor(workshopId);
+      if (entry.probe === probeToken) entry.probe += 1;
+    };
+  }, [preview?.workshopId]);
+  const displayedGuestStatus = guestStatus
+    ?? (preview ? staleGuestById.get(preview.workshopId) : undefined);
+  // Disabled while probing in all cases: with no cached status the answer is
+  // unknown until the first probe settles, so GG must not be offered yet.
+  const guestUnavailable = displayedGuestStatus === 'unavailable' || guestRefreshing;
+  const progressState = preview ? downloadsById[preview.workshopId]?.state : undefined;
+  // Effective starting state: this modal's in-flight start for the previewed id
+  // (survives close/reopen), or any active store download for it. Rendering
+  // derives it fresh on every downloadsById change instead of trusting the
+  // local reset on preview (re)open.
+  // A retry started from the Library card (shared retrying registry) whose
+  // progress has not landed yet also counts as starting here: without it
+  // the buttons re-enable mid-retry and a duplicate start can fire.
+  const retryingDownloads = useRetryingDownloads();
+  // Actual source of an external/pre-progress attempt: the progress entry's
+  // own source when it carries one, else the last source this modal started
+  // for this item, else Steam (the store's retry default).
+  const entrySource: WorkshopDownloadSource | null = (() => {
+    const raw = (downloadsById[preview?.workshopId ?? ''] as unknown as { source?: unknown } | undefined)?.source;
+    return raw === 'ggnetwork' || raw === 'steam' ? raw : null;
+  })();
+  const externalAttemptSource: WorkshopDownloadSource = entrySource
+    ?? (preview ? lastStartSourceByWorkshop.get(preview.workshopId) : undefined)
+    ?? 'steam';
+  const startingForPreview: WorkshopDownloadSource | null = preview
+    ? startingById.get(preview.workshopId)
+      ?? (retryingDownloads.has(preview.workshopId) ? externalAttemptSource : null)
+      ?? (progressState === 'downloading' ? externalAttemptSource : null)
+    : null;
+  // A finished, failed or cancelled download ends the "Cancelling…" state:
+  // the module store subscriber above derives that from downloadsById
+  // transitions globally, so a remount seeding a finished state still
+  // clears a preserved mark when the transition already happened.
+  const requestCancel = (sourceEl?: HTMLElement) => {
+    if (!preview || cancelling) return;
+    const hadFocus = !!sourceEl && document.activeElement === sourceEl;
+    const cancellingFor = preview.workshopId;
+    const attempt = nextAttemptToken(cancellingFor, 'cancel');
+    // A settle from a superseded preview/attempt must not clear the current
+    // preview's Cancelling state or toast over it.
+    const stillCurrent = () => isCurrentAttempt(cancellingFor, 'cancel', attempt)
+      && useAppStore.getState().inspectedWorkshop?.workshopId === cancellingFor;
+    setCancellingEntry(cancellingFor, true);
+    // The Cancelling mark clears ONLY on the downloading→finished
+    // transition (module subscriber above) — not on this RPC acking
+    // `found`: the download is still running until that transition lands,
+    // and clearing on ack would re-enable Cancel mid-cancel. The ack path
+    // clears only when nothing was found to cancel; a rejection clears
+    // because no cancel is in flight any more.
+    cancelDownload(cancellingFor)
+      // The keyed Cancelling mark clears by workshop id on a not-found /
+      // rejection settle even when this episode is no longer current
+      // (close + reopen of the same item must not strand it); only the
+      // toast/refocus stay episode-guarded.
+      .then((found) => {
+        // Attempt-token guarded: a superseded cancel settling late must not
+        // clear a newer attempt's Cancelling mark (<= like start/apply).
+        if (!found && attemptsFor(cancellingFor).cancel <= attempt) setCancellingEntry(cancellingFor, false);
+        if (!stillCurrent()) return;
+        // Successor handoff consumes the cancel had-focus record: leaving
+        // it set would let the downloading→finished effect steal focus
+        // again long after the user (or this handoff) moved on.
+        cancelHadFocusRef.current = false;
+        if (!found) { toast.info('That download is not running yet. Try again in a moment.'); refocusAfterModalSettle(hadFocus, stillCurrent, sourceEl); }
+        // Found: Cancelling… keeps the button disabled (dropping its focus
+        // to <body>) until the download finishes — hand focus to the
+        // successor control (primary/Close) now instead of stranding it.
+        else refocusAfterModalSettle(hadFocus, stillCurrent, sourceEl);
+      })
+      .catch((e) => {
+        if (attemptsFor(cancellingFor).cancel <= attempt) setCancellingEntry(cancellingFor, false);
+        if (!stillCurrent()) return;
+        cancelHadFocusRef.current = false;
+        toast.error(e, 'Could not cancel the download'); refocusAfterModalSettle(hadFocus, stillCurrent, sourceEl);
+      });
+  };
+  const startDownload = async (source: WorkshopDownloadSource, sourceEl?: HTMLElement) => {
+    if (!preview || startingSnapshot.has(preview.workshopId) || isDownloadRetrying(preview.workshopId)) return;
+    const hadFocus = !!sourceEl && document.activeElement === sourceEl;
+    downloadHadFocusRef.current = hadFocus;
+    const startedFor = preview.workshopId;
+    const startToken = nextAttemptToken(startedFor, 'start');
+    downloadFocusOriginRef.current = { workshopId: startedFor, token: startToken, el: sourceEl ?? null, source };
+    // Token-checked like apply/cancel: a superseded start must not open the
+    // auth modal (or speak) for a newer attempt/preview.
+    const stillCurrent = () => isCurrentAttempt(startedFor, 'start', startToken)
+      && useAppStore.getState().inspectedWorkshop?.workshopId === startedFor;
+    setStartingEntry(startedFor, source);
+    lastStartSourceByWorkshop.set(startedFor, source);
+    // Also mark the shared retrying registry, so the Library/Workshop
+    // download cards show this start in flight and cannot fire a duplicate.
+    markDownloadRetrying(startedFor);
+    setDownloadErrorEntry(startedFor, null);
+    // Clear the stale store progress error too: a previous attempt's
+    // progress.error would otherwise outrank this attempt's fresh
+    // downloadError when the new attempt fails before any progress event.
+    useAppStore.setState((state) => {
+      const cur = state.downloadsById[startedFor];
+      if (!cur || cur.error === undefined) return state;
+      return { downloadsById: { ...state.downloadsById, [startedFor]: { ...cur, error: undefined } } };
+    });
+    setCancellingEntry(startedFor, false);
+    let succeeded = false;
+    try { await download(preview.workshopId, source); succeeded = true; }
     catch (err) {
       if (isCancelMessage(err)) return; // the user stopped it
       const message = errorMessage(err);
-      setDownloadError(message);
+      // Write the module error BEFORE the preview-id check: a starter
+      // settling while its preview is closed (or this instance is gone)
+      // still records the error where a reopened preview derives it.
+      setDownloadErrorEntry(startedFor, message);
+      if (!stillCurrent()) return;
       if (source === 'steam' && /^(sign in to steam|steam login required)/i.test(message)) openAuth();
-    } finally { setStarting(null); setCancelling(false); }
+    } finally {
+      // Deleting/clearing through the external stores rerenders whichever
+      // instance is live now, even if this starter instance has since
+      // unmounted. The Cancelling clear is keyed to this starter's id, so
+      // it cannot clear another preview's mark — and attempt-token guarded
+      // (like Apply): a superseded starter settling late must not clear a
+      // newer attempt's Starting/Cancelling marks.
+      if (attemptsFor(startedFor).start <= startToken) {
+        setStartingEntry(startedFor, null);
+        setCancellingEntry(startedFor, false);
+        clearDownloadRetrying(startedFor);
+      }
+      if (stillCurrent()) {
+        refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(startedFor, 'start', startToken) && stillCurrent(), sourceEl, source);
+      }
+      // A start that never enqueued has no progress transition to consume
+      // the origin: clear it so a later EXTERNAL attempt for the same item
+      // never inherits this attempt's button/token.
+      if (!succeeded && downloadFocusOriginRef.current?.token === startToken
+        && downloadFocusOriginRef.current?.workshopId === startedFor) {
+        downloadFocusOriginRef.current = null;
+      }
+    }
   };
 
   const open = !!preview && !authModalOpen;
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocus(open, dialogRef, closeWorkshopPreview);
+  // Settle refocus for Apply/Download/Cancel: disabling the clicked button
+  // drops its focus to <body>. When the action settles without closing the
+  // modal (decline/failure/not-found), hand focus to the modal's primary
+  // control (or the preview close button) if it was actually lost.
+  function refocusAfterModalSettle(hadFocus: boolean, stillCurrent?: () => boolean, preferred?: HTMLElement | null, originSource?: WorkshopDownloadSource): void {
+    if (!hadFocus) return;
+    // Sequence claim: a settle refocus scheduled AFTER this one (e.g. the
+    // startDownload origin refocus landing after a progress-transition
+    // fallback was scheduled) supersedes it — only the latest claim may
+    // actually move focus, so scheduling order can never strand focus on
+    // an earlier fallback's target (the GGNetwork primary).
+    const refocusSeq = ++settleRefocusSeqRef.current;
+    const schedule = typeof requestAnimationFrame === 'function'
+      ? (cb: () => void) => requestAnimationFrame(cb)
+      : (cb: () => void) => window.setTimeout(cb, 0);
+    schedule(() => {
+      if (refocusSeq !== settleRefocusSeqRef.current) return;
+      // Attempt-token recheck at fire time: a superseded attempt's delayed
+      // refocus must not steal focus for the newer attempt/preview.
+      if (stillCurrent && !stillCurrent()) return;
+      const dialog = dialogRef.current;
+      if (!dialog?.isConnected || !useAppStore.getState().inspectedWorkshop) return;
+      if (document.activeElement !== document.body) return;
+      // Prefer the ORIGINATING button that failed (the Steam button when the
+      // Steam start failed, GG only when GG was the one pressed): the old
+      // primary-first chain always landed on the GGNetwork button, so a
+      // following Enter started the MIRROR download instead of retrying
+      // Steam. Fall back to the re-enabled primary, then Close.
+      // The originating node may have unmounted while downloading (the
+      // download buttons swap out entirely), leaving `preferred` detached:
+      // re-resolve the CURRENT button for the originating source then, so
+      // a Steam-started failure lands on Retry with Steam, not the
+      // re-mounted GGNetwork primary.
+      const originBySource = originSource
+        ? [...dialog.querySelectorAll<HTMLButtonElement>('.workshop-download-actions button:not(:disabled)')].find((b) => {
+          const label = b.textContent ?? '';
+          return originSource === 'steam'
+            ? /Steam/.test(label) && !/GGNetwork/.test(label)
+            : /GGNetwork/.test(label);
+        }) ?? null
+        : null;
+      const origin = (preferred?.isConnected && dialog.contains(preferred)
+        && !(preferred as HTMLButtonElement).disabled ? preferred : null) ?? originBySource;
+      const successor = origin
+        ?? dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)')
+        ?? dialog.querySelector<HTMLElement>('[aria-label="Close preview"]')
+        ?? dialog.querySelector<HTMLElement>('.workshop-download-actions button:not(:disabled)');
+      successor?.focus();
+    });
+  }
   const progress = preview ? downloadsById[preview.workshopId] : undefined;
-  const error = downloadError ?? (!starting && progress?.state === 'error' ? progress.error : null);
+  // Downloading→finished: the focused Cancel button unmounts (or its
+  // Cancelling… disable already dropped focus), stranding focus on <body>.
+  // Hand it to the modal successor when the transition lands.
+  const prevProgressStateRef = useRef(progressState);
+  useEffect(() => {
+    const prev = prevProgressStateRef.current;
+    prevProgressStateRef.current = progressState;
+    // Starting→downloading: the starting-state buttons (incl. its Cancel)
+    // unmount as the downloading Cancel swaps in, dropping focus to <body>
+    // when focus was on the starting Cancel or the Download button that
+    // started the flight. Hand it to the downloading Cancel instead.
+    // Origin/token sequencing for both transitions: reuse the button +
+    // start token recorded by startDownload, so a Steam-started download
+    // refocuses its Steam button (not the GGNetwork primary) whichever of
+    // the start-settle / progress-transition refocuses lands last, and a
+    // superseded attempt's handoff never fires at all.
+    const previewWorkshopId = preview?.workshopId;
+    const origin = downloadFocusOriginRef.current;
+    const originForPreview = origin && previewWorkshopId && origin.workshopId === previewWorkshopId ? origin : null;
+    const originStillCurrent = (): boolean => !!originForPreview
+      && isCurrentAttempt(originForPreview.workshopId, 'start', originForPreview.token)
+      && useAppStore.getState().inspectedWorkshop?.workshopId === originForPreview.workshopId;
+    if (prev !== 'downloading' && progressState === 'downloading') {
+      const hadStartingFocus = cancelHadFocusRef.current || downloadHadFocusRef.current;
+      downloadHadFocusRef.current = false;
+      if (hadStartingFocus && document.activeElement === document.body) {
+        const handoffSeq = ++settleRefocusSeqRef.current;
+        requestAnimationFrame(() => {
+          if (handoffSeq !== settleRefocusSeqRef.current) return;
+          if (originForPreview && !originStillCurrent()) return;
+          if (previewWorkshopId && useAppStore.getState().inspectedWorkshop?.workshopId !== previewWorkshopId) return;
+          if (document.activeElement === document.body) {
+            (downloadCancelBtnRef.current ?? dialogRef.current?.querySelector<HTMLElement>('.button:not(:disabled)'))?.focus();
+          }
+        });
+      }
+    }
+    if (prev === 'downloading' && progressState !== 'downloading') {
+      const hadCancelFocus = cancelHadFocusRef.current && document.activeElement === document.body;
+      cancelHadFocusRef.current = false;
+      if (hadCancelFocus) {
+        // Success can settle BEFORE the library landing makes this item
+        // `installed`: the handoff below then lands on the originating
+        // Download button, which the landing unmounts (focus → <body>).
+        // Record that so the installed-landing effect can move focus on
+        // to Apply Now when the actions swap.
+        const installedNow = previewWorkshopId
+          ? useAppStore.getState().wallpapers.some((w) => w.workshopId === previewWorkshopId)
+          : false;
+        if (!installedNow && previewWorkshopId) downloadFinishedAwaitingInstallRef.current = previewWorkshopId;
+        refocusAfterModalSettle(true, originForPreview ? originStillCurrent : undefined, originForPreview?.el ?? undefined, originForPreview?.source ?? 'steam');
+      }
+      // The downloading→finished settle consumes the focus origin.
+      if (originForPreview && downloadFocusOriginRef.current === originForPreview) downloadFocusOriginRef.current = null;
+    }
+  }, [progressState]);
+  // A downloading/completed progress invalidates any stale download error;
+  // a fresh progress error outranks the module downloadError.
+  // While a start/retry is in flight the error slot is IDLE: neither the
+  // previous attempt's progress error nor a zombie module downloadError
+  // entry may outrank the fresh attempt (startDownload clears its own
+  // entries at start; a Library-started retry's zombie is suppressed here
+  // until its own settle writes a fresh error).
+  const error = startingForPreview ? null
+    : progress?.state === 'downloading' || progress?.state === 'completed' ? null
+      : (progress?.state === 'error' && progress.error ? progress.error : downloadError);
   const installed = preview ? wallpapers.find((w) => w.workshopId === preview.workshopId) : undefined;
   const monitorId = selectedMonitorId ?? monitors[0]?.monitorId;
+  // Installed landing after a downloading→finished handoff: the Download
+  // actions the handoff focused unmount as Apply Now swaps in, dropping
+  // focus to <body> — and progressState does not change again for the
+  // effect above to rerun. Land on Apply Now instead.
+  useEffect(() => {
+    if (!installed || !preview) return;
+    if (downloadFinishedAwaitingInstallRef.current !== preview.workshopId) return;
+    downloadFinishedAwaitingInstallRef.current = null;
+    if (document.activeElement !== document.body) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const applyBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')]
+      .find((b) => b.textContent?.includes('Apply Now'))
+      ?? dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)');
+    applyBtn?.focus();
+  }, [installed, preview?.workshopId]);
 
   const downloadedBytes = preview && progress ? (preview.fileSizeBytes * progress.progressPercent) / 100 : 0;
+  // BBCode-stripped description: a BBCode-only description strips to
+  // empty — rendered focusable with an empty title it was a meaningless
+  // tab stop, so the empty case renders neither tabIndex nor title.
+  const strippedDescription = preview?.description?.replace(/\[[^\]]+\]/g, '') ?? '';
+  const descriptionEmpty = strippedDescription.trim() === '';
 
   return (
-    <AnimatePresence>
+    <AnimatePresence onExitComplete={onExitComplete}>
       {open && preview && (
         <motion.div
           key="workshop-preview"
@@ -105,52 +821,61 @@ export const WorkshopPreviewModal: React.FC = () => {
                 <X size={14} />
               </button>
             </div>
-            <Thumb src={preview.previewUrl} alt={preview.title} height={200} />
+            <Thumb src={safeWorkshopPreviewUrl(preview.previewUrl)} alt={preview.title} height={200} />
             <h3 style={{ margin: '14px 0 4px', fontSize: 17 }}>{preview.title}</h3>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
               {formatBytes(preview.fileSizeBytes)}
               {preview.timeUpdated ? ` • Updated ${new Date(preview.timeUpdated * 1000).toLocaleDateString()}` : ''}
             </div>
             {preview.description && (
-              <p style={{ fontSize: 12, color: 'var(--text-muted)', maxHeight: 64, overflow: 'hidden', margin: '8px 0 0' }}>
-                {preview.description.replace(/\[[^\]]+\]/g, '')}
+              <p tabIndex={descriptionEmpty ? undefined : 0} title={descriptionEmpty ? undefined : strippedDescription}
+                style={{ fontSize: 12, color: 'var(--text-muted)', maxHeight: 64, overflowY: 'auto', overflowX: 'hidden', margin: '8px 0 0' }}>
+                {strippedDescription}
               </p>
             )}
 
             <div style={{ marginTop: 16 }}>
-              {!installed && progress?.state !== 'downloading' && progress?.state !== 'completed' && (
+              {!installed && progress?.state !== 'downloading' && (
                 <div className="workshop-download-actions">
                   {workshopTypeFromTags(preview.tags) !== 'Application' && (
-                    <button className="button button-primary" disabled={!!starting || guestStatus === 'unavailable'} onClick={() => void startDownload('ggnetwork')}>
-                      {guestStatus === 'unavailable' ? 'Not on GGNetwork' : starting === 'ggnetwork' ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
+                    <button className="button button-primary" disabled={!!startingForPreview || guestUnavailable} onClick={(event) => void startDownload('ggnetwork', event.currentTarget)}>
+                      {displayedGuestStatus === 'unavailable' ? 'Not on GGNetwork' : startingForPreview === 'ggnetwork' || guestRefreshing ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
                     </button>
                   )}
-                  <button className="button" disabled={!!starting} onClick={() => void startDownload('steam')}>
-                    {starting === 'steam' ? 'Starting download…' : progress?.state === 'error' ? 'Retry with Steam' : 'Download with Steam'}
+                  <button className="button" disabled={!!startingForPreview} onClick={(event) => void startDownload('steam', event.currentTarget)}>
+                    {startingForPreview === 'steam' ? 'Starting download…' : progress?.state === 'error' ? 'Retry with Steam' : 'Download with Steam'}
                   </button>
-                  {starting && (
-                    <button type="button" className="button" aria-disabled={cancelling} onClick={requestCancel}>
+                  {startingForPreview && (
+                    <button type="button" className="button" disabled={cancelling}
+                      onFocus={() => { cancelHadFocusRef.current = true; }}
+                      onBlur={(event) => { if (event.relatedTarget instanceof Node) cancelHadFocusRef.current = false; }}
+                      onClick={(event) => requestCancel(event.currentTarget)}>
                       {cancelling ? 'Cancelling…' : 'Cancel'}
                     </button>
                   )}
                 </div>
               )}
-              {!installed && progress?.state !== 'downloading' && progress?.state !== 'completed' && workshopTypeFromTags(preview.tags) !== 'Application' && (
+              {!installed && progress?.state !== 'downloading' && workshopTypeFromTags(preview.tags) !== 'Application' && (
                 <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '10px 0 0' }}>
                   GGNetwork is a third-party mirror, not run by Steam or TruongPaper. Downloading with Steam needs your own Steam account.
                 </p>
               )}
-              {error && <p role="alert" className="workshop-error">{error}</p>}
-              {progress?.state === 'downloading' && (
+              {!installed && error && <p role="alert" className="workshop-error">{error}</p>}
+              {!installed && progress?.state === 'downloading' && (
                 <>
                   <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
                     Downloading chunks... {Math.round(progress.progressPercent)}% ({formatBytes(downloadedBytes)} /{' '}
                     {formatBytes(preview.fileSizeBytes)})
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
-                    <button type="button" className="button" aria-disabled={cancelling} onClick={requestCancel}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>
+                    <button type="button" ref={downloadCancelBtnRef} className="button" disabled={cancelling}
+                      onFocus={() => { cancelHadFocusRef.current = true; }}
+                      onBlur={(event) => { if (event.relatedTarget instanceof Node) cancelHadFocusRef.current = false; }}
+                      onClick={(event) => requestCancel(event.currentTarget)}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>
                   </div>
-                  <div style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.12)' }}>
+                  <div role="progressbar" aria-label={`Downloading ${preview.title}`} aria-valuemin={0} aria-valuemax={100}
+                    aria-valuenow={Math.max(0, Math.min(100, Math.round(progress.progressPercent)))}
+                    style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.12)' }}>
                     <div
                       style={{
                         width: `${Math.min(100, progress.progressPercent)}%`,
@@ -163,22 +888,73 @@ export const WorkshopPreviewModal: React.FC = () => {
                   </div>
                 </>
               )}
-              {(installed || progress?.state === 'completed') && (
+              {installed && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                   <span style={{ fontSize: 12, color: 'var(--accent-cyan)', flex: 1 }}>Added to your library</span>
-                  {installed && monitorId && (
+                  {monitorId && (
                     <button
                       type="button"
                       className="button button-primary"
-                      onClick={() => {
-                        selectWallpaper(installed.wallpaperId);
-                        void applyMonitorSource(monitorId, { kind: 'workshop', wallpaperId: installed.wallpaperId }).then(
-                          closeWorkshopPreview,
-                          (err) => toast.error(err, 'Could not set the wallpaper'),
-                        );
+                      disabled={applying}
+                      aria-busy={applying}
+                      onClick={(event) => {
+                        if (applying) return;
+                        const hadFocus = document.activeElement === event.currentTarget;
+                        const applyBtnEl = event.currentTarget;
+                        const applyingFor = installed.workshopId ?? preview.workshopId;
+                        const attempt = nextAttemptToken(applyingFor, 'apply');
+                        setApplyingEntry(applyingFor, true);
+                        void (async () => {
+                          if (installed.type === 'application' && !await ensureApplicationTrusted(installed)) {
+                            if (isCurrentAttempt(applyingFor, 'apply', attempt)
+                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) {
+                              toast.info(`“${installed.title}” was not run — it needs your trust first.`);
+                            }
+                            return;
+                          }
+                          // Per-attempt recheck after the trust await: a newer
+                          // attempt (or a different preview now open) owns the
+                          // screen, and this stale attempt must not select/apply.
+                          if (!isCurrentAttempt(applyingFor, 'apply', attempt)
+                            || useAppStore.getState().inspectedWorkshop?.workshopId !== applyingFor) return;
+                          // Revalidate the target after the trust await: the monitor list
+                          // or selection may have changed while the prompt was up. Fall
+                          // back to the current selection, then the first display.
+                          const fresh = useAppStore.getState();
+                          const validMonitorId = fresh.monitors.some((m) => m.monitorId === monitorId)
+                            ? monitorId
+                            : fresh.monitors.some((m) => m.monitorId === fresh.selectedMonitorId)
+                              ? fresh.selectedMonitorId
+                              : fresh.monitors[0]?.monitorId;
+                          if (!validMonitorId) { toast.error(new Error('No display is available.'), 'Could not set the wallpaper'); return; }
+                          // Select only once trust passes, so declining leaves selection untouched.
+                          selectWallpaper(installed.wallpaperId);
+                          await applyMonitorSource(validMonitorId, { kind: 'workshop', wallpaperId: installed.wallpaperId });
+                          // Close only if this attempt still owns the open preview:
+                          // the same workshop reopened under a new episode must
+                          // not be closed by this attempt's late settle.
+                          if (isCurrentAttempt(applyingFor, 'apply', attempt)
+                            && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) closeWorkshopPreview();
+                        })()
+                          // Guarded by attempt token like cancel/download: a
+                          // superseded attempt settling late (remount, newer
+                          // preview) must not toast over the current one.
+                          .catch((err) => { if (isCurrentAttempt(applyingFor, 'apply', attempt) && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) toast.error(err, 'Could not set the wallpaper'); })
+                          // Only the attempt that owns the busy state clears it:
+                          // a superseded attempt settling late must not unbusy
+                          // a newer attempt still in flight.
+                          .finally(() => {
+                            if (attemptsFor(applyingFor).apply <= attempt) setApplyingEntry(applyingFor, false);
+                            // Decline/failure/not-found settle: focus back to
+                            // the modal primary (this Apply button) when the
+                            // disable dropped it to <body>. A successful apply
+                            // closed the preview, so this is a no-op then.
+                            if (isCurrentAttempt(applyingFor, 'apply', attempt)
+                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) refocusAfterModalSettle(hadFocus, undefined, applyBtnEl);
+                          });
                       }}
                     >
-                      <MonitorSmartphone size={14} /> Apply Now
+                      <MonitorSmartphone size={14} /> {applying ? 'Applying…' : 'Apply Now'}
                     </button>
                   )}
                 </div>

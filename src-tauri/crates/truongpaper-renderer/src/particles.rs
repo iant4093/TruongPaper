@@ -13,6 +13,33 @@ use glam::Vec3;
 
 use crate::json::Value;
 
+/// Most live particles across one whole particle tree (all instances, all
+/// depths, prewarmed included). The per-instance `maxcount` cap (10k) times
+/// the 2048-instance tree budget otherwise admitted ~20M live particles
+/// (~GBs) on the first frames of a crafted tree.
+pub(crate) const MAX_TREE_PARTICLES: usize = 262_144;
+/// Most compiled operators one particle file may apply per particle step.
+/// Real presets declare a handful; an unbounded list applied to every
+/// particle every step froze the frame before any count cap fired.
+pub(crate) const MAX_PARTICLE_OPERATORS: usize = 128;
+/// Most initializers one particle file may apply per spawn (same bound
+/// rationale as [`MAX_PARTICLE_OPERATORS`]).
+pub(crate) const MAX_PARTICLE_INITIALIZERS: usize = 128;
+/// Most `children` entries one particle file may carry (mirrors the parser
+/// caps elsewhere): a 10k-entry child file built per instance retained
+/// cloned spec strings by the gigabyte.
+pub(crate) const MAX_PARTICLE_CHILDREN: usize = 64;
+/// Most `emitter` entries one particle file may carry. Real WE presets
+/// declare a single emitter (rarely a few); entries past this cap are
+/// dropped at parse — an uncapped list was iterated per step and per
+/// instance creation, freezing on a crafted file.
+pub(crate) const MAX_PARTICLE_EMITTERS: usize = 256;
+/// Most `controlpoint` entries one particle file may carry. Real WE
+/// presets declare at most the 8 addressable points (ids 0..7); the
+/// list is iterated per step (cursor-bound points) and per instance
+/// creation, so it gets the same parse-time cap as emitters.
+pub(crate) const MAX_PARTICLE_CONTROL_POINTS: usize = 256;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct SpriteParticleVertex {
@@ -62,6 +89,15 @@ pub struct ParticleFile {
     /// `operator` compiled into typed structs on first use (shared by every instance of this
     /// file). Edit `operator` before the first step; the cache is not invalidated.
     compiled_operators: std::sync::OnceLock<std::sync::Arc<[Operator]>>,
+    /// `initializer` compiled into typed structs on first use (shared
+    /// by every instance, like the operators): initializers run per
+    /// spawn, and their vec3 fields re-parsed from the JSON values on
+    /// every spawn before this.
+    compiled_initializers: std::sync::OnceLock<std::sync::Arc<[CompiledInitializer]>>,
+    /// `children` as shared `Arc`s, built once per file: every instance of
+    /// this file clones these `Arc`s into its child groups instead of
+    /// re-cloning each spec's strings per instance.
+    shared_child_specs: std::sync::OnceLock<std::sync::Arc<[std::sync::Arc<ParticleChildSpec>]>>,
 }
 
 /// How a child system is spawned from its parent.
@@ -123,6 +159,42 @@ pub struct ParticleEmitterSpec {
     pub distancemax: Value,
     pub origin: String,
     pub controlpoint: usize,
+    /// Memoised `origin`/`directions` parses (compiled once per spec,
+    /// shared by every instance): `parse_vec3_str` ran per spawn on
+    /// strings that never change for a given spec.
+    origin_vec3_cache: std::sync::OnceLock<Vec3>,
+    directions_vec3_cache: std::sync::OnceLock<Vec3>,
+    /// Memoised `distancemin`/`distancemax` parses, like the origin/
+    /// directions caches above: the boxrandom spawn path re-parsed the
+    /// raw JSON values on every spawn before this.
+    distancemin_vec3_cache: std::sync::OnceLock<Vec3>,
+    distancemax_vec3_cache: std::sync::OnceLock<Vec3>,
+}
+
+impl ParticleEmitterSpec {
+    fn origin_vec3(&self) -> Vec3 {
+        *self
+            .origin_vec3_cache
+            .get_or_init(|| parse_vec3_str(&self.origin, Vec3::ZERO))
+    }
+
+    fn directions_vec3(&self) -> Vec3 {
+        *self
+            .directions_vec3_cache
+            .get_or_init(|| parse_vec3_str(&self.directions, Vec3::ONE))
+    }
+
+    fn distancemin_vec3(&self) -> Vec3 {
+        *self
+            .distancemin_vec3_cache
+            .get_or_init(|| parse_vec3_json_saturating(Some(&self.distancemin), Vec3::ZERO))
+    }
+
+    fn distancemax_vec3(&self) -> Vec3 {
+        *self
+            .distancemax_vec3_cache
+            .get_or_init(|| parse_vec3_json_saturating(Some(&self.distancemax), Vec3::splat(100.0)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +211,18 @@ pub struct ParticleControlPointSpec {
     pub offset: String,
     pub flags: u32, // bit 0 (1) = link to mouse cursor
     pub locktopointer: bool,
+    /// Memoised `offset` parse (see `ParticleEmitterSpec`): the
+    /// cursor-bound control points re-parsed their offset string on
+    /// every step before this.
+    offset_vec3_cache: std::sync::OnceLock<Vec3>,
+}
+
+impl ParticleControlPointSpec {
+    fn offset_vec3(&self) -> Vec3 {
+        *self
+            .offset_vec3_cache
+            .get_or_init(|| parse_vec3_str(&self.offset, Vec3::ZERO))
+    }
 }
 
 /// Error returned when a particle JSON document cannot be decoded.
@@ -153,15 +237,19 @@ pub enum ParticleSpecError {
 }
 
 fn json_f32(v: &Value, key: &str, default: f32) -> f32 {
+    // Saturate overflow to the signed f32 bound (`1e300` -> `f32::MAX`)
+    // instead of rejecting to the default: the value was authored, and a
+    // huge rate/lifetime is that value clamped, not the preset default.
     v.get(key)
         .and_then(Value::as_f64)
-        .map(|n| n as f32)
+        .and_then(|n| (!n.is_nan()).then_some(clamp_f64_to_f32(n)))
         .unwrap_or(default)
 }
 
 fn json_u32(v: &Value, key: &str, default: u32) -> u32 {
     v.get(key)
         .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
         .map(|n| n.max(0.0) as u32)
         .unwrap_or(default)
 }
@@ -189,6 +277,10 @@ impl Default for ParticleEmitterSpec {
             distancemax: Value::Null,
             origin: String::new(),
             controlpoint: 0,
+            origin_vec3_cache: std::sync::OnceLock::new(),
+            directions_vec3_cache: std::sync::OnceLock::new(),
+            distancemin_vec3_cache: std::sync::OnceLock::new(),
+            distancemax_vec3_cache: std::sync::OnceLock::new(),
         }
     }
 }
@@ -209,6 +301,10 @@ impl ParticleEmitterSpec {
             distancemax: v.get("distancemax").cloned().unwrap_or_default(),
             origin: json_string(v, "origin", ""),
             controlpoint: json_u32(v, "controlpoint", 0) as usize,
+            origin_vec3_cache: std::sync::OnceLock::new(),
+            directions_vec3_cache: std::sync::OnceLock::new(),
+            distancemin_vec3_cache: std::sync::OnceLock::new(),
+            distancemax_vec3_cache: std::sync::OnceLock::new(),
         })
     }
 }
@@ -251,15 +347,54 @@ impl ParticleControlPointSpec {
                 .get("locktopointer")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            offset_vec3_cache: std::sync::OnceLock::new(),
         }
     }
 }
 
 impl ParticleFile {
-    /// The compiled operator list, built once per file.
+    /// The compiled operator list, built once per file. Capped at
+    /// [`MAX_PARTICLE_OPERATORS`]: excess operators are dropped at compile
+    /// (they would otherwise be applied to every particle every step).
     pub(crate) fn operators(&self) -> std::sync::Arc<[Operator]> {
         self.compiled_operators
-            .get_or_init(|| self.operator.iter().map(Operator::compile).collect())
+            .get_or_init(|| {
+                self.operator
+                    .iter()
+                    .take(MAX_PARTICLE_OPERATORS)
+                    .map(Operator::compile)
+                    .collect()
+            })
+            .clone()
+    }
+
+    /// The compiled initializer list, built once per file (capped at
+    /// [`MAX_PARTICLE_INITIALIZERS`]): per-spawn vec3/number parses of
+    /// the raw JSON values happened on every spawn before this.
+    pub(crate) fn compiled_initializers(&self) -> std::sync::Arc<[CompiledInitializer]> {
+        self.compiled_initializers
+            .get_or_init(|| {
+                self.initializer
+                    .iter()
+                    .take(MAX_PARTICLE_INITIALIZERS)
+                    .map(CompiledInitializer::compile)
+                    .collect()
+            })
+            .clone()
+    }
+
+    /// The file's child specs as shared `Arc`s (built once per file, capped
+    /// at [`MAX_PARTICLE_CHILDREN`]), so per-instance child groups clone
+    /// `Arc`s rather than each spec's strings.
+    pub(crate) fn shared_child_specs(&self) -> std::sync::Arc<[std::sync::Arc<ParticleChildSpec>]> {
+        self.shared_child_specs
+            .get_or_init(|| {
+                self.children
+                    .iter()
+                    .take(MAX_PARTICLE_CHILDREN)
+                    .map(|c| std::sync::Arc::new(c.clone()))
+                    .collect()
+            })
             .clone()
     }
 
@@ -278,16 +413,30 @@ impl ParticleFile {
             material: json_string(v, "material", ""),
             emitter: json_array(v, "emitter")
                 .iter()
+                .take(MAX_PARTICLE_EMITTERS)
                 .map(ParticleEmitterSpec::from_json)
                 .collect::<Result<_, _>>()?,
-            initializer: json_array(v, "initializer").to_vec(),
-            operator: json_array(v, "operator").to_vec(),
+            initializer: json_array(v, "initializer")
+                .iter()
+                .take(MAX_PARTICLE_INITIALIZERS)
+                .cloned()
+                .collect(),
+            operator: json_array(v, "operator")
+                .iter()
+                .take(MAX_PARTICLE_OPERATORS)
+                .cloned()
+                .collect(),
+            // Only the first renderer is ever used (`particle_tree`
+            // reads `renderer.first()`); parsing/retaining the whole
+            // array let a huge crafted list sit cloned in every spec.
             renderer: json_array(v, "renderer")
                 .iter()
+                .take(1)
                 .map(ParticleRendererSpec::from_json)
                 .collect::<Result<_, _>>()?,
             controlpoint: json_array(v, "controlpoint")
                 .iter()
+                .take(MAX_PARTICLE_CONTROL_POINTS)
                 .map(ParticleControlPointSpec::from_json)
                 .collect(),
             flags: json_u32(v, "flags", 0),
@@ -298,10 +447,13 @@ impl ParticleFile {
                 .is_some_and(|m| m.trim().eq_ignore_ascii_case("randomframe")),
             children: json_array(v, "children")
                 .iter()
+                .take(MAX_PARTICLE_CHILDREN)
                 .map(ParticleChildSpec::from_json)
                 .collect(),
             child_files: Vec::new(),
             compiled_operators: std::sync::OnceLock::new(),
+            compiled_initializers: std::sync::OnceLock::new(),
+            shared_child_specs: std::sync::OnceLock::new(),
         })
     }
 
@@ -315,7 +467,10 @@ impl ParticleFile {
     fn resolve_children_cached(
         &mut self,
         read: &dyn Fn(&str) -> Option<String>,
-        cache: &mut std::collections::HashMap<String, Option<std::sync::Arc<ParticleFile>>>,
+        // Keyed by (name, depth): the same file first met at the depth cap resolves with
+        // truncated children, and reusing that Arc for a shallow reference would silently
+        // drop grandchildren the shallow reference could have resolved.
+        cache: &mut std::collections::HashMap<(String, u32), Option<std::sync::Arc<ParticleFile>>>,
         depth: u32,
     ) {
         self.child_files.clear();
@@ -324,7 +479,8 @@ impl ParticleFile {
             return;
         }
         for child in &self.children {
-            let loaded = match cache.get(&child.name) {
+            let key = (child.name.clone(), depth);
+            let loaded = match cache.get(&key) {
                 Some(hit) => hit.clone(),
                 None => {
                     let parsed = read(&child.name)
@@ -333,7 +489,7 @@ impl ParticleFile {
                             f.resolve_children_cached(read, cache, depth + 1);
                             std::sync::Arc::new(f)
                         });
-                    cache.insert(child.name.clone(), parsed.clone());
+                    cache.insert(key, parsed.clone());
                     parsed
                 }
             };
@@ -355,7 +511,11 @@ pub struct SingleParticle {
     pub initial_alpha: f32,
     pub size: f32,
     pub initial_size: f32,
-    pub age: f32,
+    /// Age accumulated in f64: an f32 accumulator stalls (`age += dt` is a
+    /// no-op once `dt` is below the ulp of a large age — e.g. a huge
+    /// authored lifetime), leaving the particle immortal and its life
+    /// fraction frozen. Ratios are computed in f64 and cast at emission.
+    pub age: f64,
     pub lifetime: f32,
     pub noise_seed: f32,
     pub alive: bool,
@@ -396,11 +556,20 @@ pub struct ParticleSystemInstance {
     pub overrides: ParticleOverrides,
     pub spec: std::sync::Arc<ParticleFile>,
     pub particles: Vec<SingleParticle>,
-    pub emit_accumulators: Vec<f32>,
+    /// Per-emitter spawn debt, stored in f64: the f32 field lost small
+    /// residuals (and clamped huge rates to f32::MAX debt) across frames.
+    pub emit_accumulators: Vec<f64>,
     pub control_points: [Vec3; 8],
     pub rng_state: u64,
     pub elapsed_time: f32,
+    /// Authoritative clock (the f32 field above is its mirror for API compatibility;
+    /// accumulating in f32 quantises `dt` away after long sessions).
+    pub(crate) elapsed_time_f64: f64,
+    /// Aggregate legacy flag: every emitter's instantaneous burst has been spent.
     pub spawned_instantaneous: bool,
+    /// Per-emitter instantaneous bursts not yet spawned (a global flag let one
+    /// emitter's periodic spawns burn a later emitter's burst).
+    pub(crate) instantaneous_remaining: Vec<usize>,
     /// Offset of this system's origin from the layer origin (non-zero for child systems).
     pub anchor: Vec3,
     /// World-space systems keep particles where they were emitted when `anchor` moves.
@@ -420,6 +589,43 @@ pub struct ParticleSystemInstance {
     pub(crate) groups: Vec<crate::particle_tree::ChildGroup>,
     /// Free child-instance slots shared by the whole particle tree.
     pub(crate) budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Free live-particle slots shared by the whole particle tree
+    /// ([`MAX_TREE_PARTICLES`]): charged at spawn admission (prewarmed
+    /// spawns included, since prewarm steps through the same spawn path),
+    /// refunded as particles die or the instance drops.
+    pub(crate) particle_budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Live particles of this instance currently charged against
+    /// `particle_budget` (sole record of the slots this instance holds;
+    /// every refund decrements it, `Drop` refunds the remainder).
+    pub(crate) charged_particles: usize,
+    /// Remaining prewarm particle-steps shared by the whole tree: each instance
+    /// used to budget its own 50k independently, so a deep tree prewarmed
+    /// 50k-steps *per child* (and re-entered through every parent's step).
+    pub(crate) prewarm_budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// `true` while this instance's own [`Self::prewarm`] loop is stepping it:
+    /// child steps taken from here are prewarm work and charge the budget.
+    pub(crate) prewarming: bool,
+    /// `true` while an ancestor's prewarm is stepping this instance (set by
+    /// the parent around the step, cleared right after): its own child steps
+    /// are then prewarm work too.
+    pub(crate) prewarm_driven: bool,
+    /// The spec generation the spec-derived state (`worldspace`,
+    /// `control_points`, child `groups`, instantaneous bursts) was last
+    /// reconciled against. Holding the `Arc` itself (not just its
+    /// address) keeps the allocation alive, so a swapped-in spec can
+    /// never reuse the address and alias the generation.
+    pub(crate) spec_generation: std::sync::Arc<ParticleFile>,
+}
+
+impl Drop for ParticleSystemInstance {
+    fn drop(&mut self) {
+        // Return any live-particle slots still charged to this instance
+        // (particles that never died through `step_self`'s retain).
+        if self.charged_particles > 0 {
+            self.particle_budget
+                .fetch_add(self.charged_particles, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
 }
 
 impl ParticleSystemInstance {
@@ -431,12 +637,127 @@ impl ParticleSystemInstance {
 
     /// Runs the `starttime` warm-up (at most 10 s).
     pub fn prewarm(&mut self) {
+        self.prewarm_with_cursor(Vec3::ZERO);
+    }
+
+    /// Prewarm stepping with `cursor` in layer space (the caller frame):
+    /// child instances created mid-prewarm pass the live cursor through
+    /// instead of the old `ZERO`, which born-originated cursor-linked
+    /// points at the child anchor rather than the mouse.
+    pub(crate) fn prewarm_with_cursor(&mut self, cursor: Vec3) {
         let prewarm = self.spec.starttime.min(10.0);
         if prewarm > 0.0 {
-            let steps = (prewarm / 0.05).ceil() as usize;
-            for _ in 0..steps {
-                self.step(0.05, Vec3::ZERO);
+            // Budget total particle-steps (~50k): 200 fixed steps at a 10k maxcount
+            // stepped millions of particles (and every prewarmed child repeated it).
+            // When the budget cuts the step count, each step's dt grows in chunks so
+            // the warm-up duration is still covered.
+            const MAX_PARTICLE_STEPS: usize = 50_000;
+            let maxcount = self.max_count().max(1);
+            let by_budget = (MAX_PARTICLE_STEPS / maxcount).max(1);
+            let by_time = (prewarm / 0.05).ceil() as usize;
+            let steps = by_budget.min(by_time.max(1));
+            // Claim this prewarm's particle-steps from the tree-shared budget:
+            // instances deeper in the tree (and later siblings) share the same
+            // 50k total instead of re-spending it per instance.
+            let charge = steps.saturating_mul(maxcount);
+            let granted = match self.prewarm_budget.fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| {
+                    if cur >= charge {
+                        Some(cur - charge)
+                    } else {
+                        Some(0)
+                    }
+                },
+            ) {
+                Ok(prev) => prev.min(charge),
+                Err(prev) => prev,
+            };
+            let steps = (granted / maxcount).min(steps);
+            // Refund the unusable remainder: a partial grant drains the
+            // budget to 0 above, but floor-granting to whole steps can
+            // leave `granted % maxcount` unspent — losing it starved
+            // every later (smaller) tree prewarm for the tree's life.
+            let unused = granted - steps.saturating_mul(maxcount);
+            if unused > 0 {
+                self.prewarm_budget
+                    .fetch_add(unused, std::sync::atomic::Ordering::AcqRel);
             }
+            if steps == 0 {
+                return;
+            }
+            let dt = (prewarm / steps as f32).max(0.05);
+            self.prewarming = true;
+            // Remainder step: `steps` equal `dt` chunks overshoot the
+            // warm-up whenever `prewarm / steps < 0.05` (the 0.05 floor
+            // rounds the total up by up to a full step) and drift under
+            // it by f32 rounding otherwise. Run `steps - 1` full chunks
+            // plus one final remainder step so the simulated warm-up
+            // covers exactly `prewarm`.
+            for _ in 0..steps.saturating_sub(1) {
+                self.step(dt, cursor);
+            }
+            let remainder = prewarm as f64 - dt as f64 * steps.saturating_sub(1) as f64;
+            if remainder > 0.0 {
+                self.step(remainder as f32, cursor);
+            }
+            self.prewarming = false;
+        }
+    }
+
+    /// Charges one spawn against the tree-wide live-particle budget;
+    /// `false` when the budget is exhausted (the spawn is refused, like
+    /// the per-instance `maxcount` cap).
+    fn try_charge_particle(&mut self) -> bool {
+        match self.particle_budget.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |cur| cur.checked_sub(1),
+        ) {
+            Ok(_) => {
+                self.charged_particles = self.charged_particles.saturating_add(1);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Returns `n` charged slots to the tree budget (clamped to the slots
+    /// this instance actually holds).
+    fn refund_particles(&mut self, n: usize) {
+        let refund = n.min(self.charged_particles);
+        if refund > 0 {
+            self.charged_particles -= refund;
+            self.particle_budget
+                .fetch_add(refund, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// Reconciles the charge with the live list after external edits
+    /// (`particles` is a public field): particles removed behind our back
+    /// refund their slots instead of leaking budget for the tree's life.
+    fn reconcile_particle_charge(&mut self) {
+        if self.particles.len() < self.charged_particles {
+            let excess = self.charged_particles - self.particles.len();
+            self.refund_particles(excess);
+        }
+    }
+
+    /// Claims one prewarm step's worth of this instance's particles from the
+    /// tree-shared prewarm budget. Ancestor-driven prewarm stepping (a parent
+    /// stepping this child during the parent's own prewarm) goes through
+    /// here: those steps used to run entirely uncharged on top of the
+    /// child's own prewarm claim.
+    pub(crate) fn try_charge_prewarm_step(&self) -> bool {
+        let charge = self.max_count().max(1);
+        match self.prewarm_budget.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |cur| (cur >= charge).then_some(cur - charge),
+        ) {
+            Ok(_) => true,
+            Err(_) => false,
         }
     }
 
@@ -445,9 +766,14 @@ impl ParticleSystemInstance {
         let mut control_points = [Vec3::ZERO; 8];
         for cp in &spec.controlpoint {
             if cp.id < 8 {
-                control_points[cp.id] = parse_vec3_str(&cp.offset, Vec3::ZERO);
+                control_points[cp.id] = cp.offset_vec3();
             }
         }
+        // Root instances draw a distinct per-instance seed too (as
+        // children do in `make_child`): a shared constant `rng_state`
+        // made every root instance of a file spawn identically.
+        let instance_seed = crate::particle_tree::next_instance_seed();
+        let rng_state = crate::particle_tree::seeded_rng_state(instance_seed);
         let inst = Self {
             worldspace: spec.flags & 1 != 0,
             anchor: Vec3::ZERO,
@@ -455,18 +781,38 @@ impl ParticleSystemInstance {
             emitting: true,
             emit_until: None,
             next_id: 0,
-            instance_seed: 0,
+            instance_seed,
             spawn_events: Vec::new(),
             death_events: Vec::new(),
             groups: Vec::new(),
             budget: crate::particle_tree::new_budget(),
+            particle_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                MAX_TREE_PARTICLES,
+            )),
+            charged_particles: 0,
+            prewarm_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(50_000)),
+            prewarming: false,
+            prewarm_driven: false,
             emit_accumulators: vec![0.0; spec.emitter.len()],
-            particles: Vec::with_capacity(max_count),
+            // Small initial reservation only: the live-particle budget
+            // already caps admission, so preallocating up to the tree
+            // instance cap per instance reserved ~0.5 GiB of virtual
+            // slots (2048 instances × 2048 slots) before anything
+            // spawned. The vec grows amortized to `max_count` as
+            // particles actually spawn.
+            particles: Vec::with_capacity(max_count.min(64)),
             control_points,
-            rng_state: 0x853C_49E6_748F_EA9B,
+            rng_state,
             elapsed_time: 0.0,
+            elapsed_time_f64: 0.0,
             spawned_instantaneous: false,
+            instantaneous_remaining: spec
+                .emitter
+                .iter()
+                .map(|e| e.instantaneous as usize)
+                .collect(),
             overrides: ParticleOverrides::default(),
+            spec_generation: spec.clone(),
             spec,
         };
         let mut inst = inst;
@@ -477,7 +823,24 @@ impl ParticleSystemInstance {
     /// Replaces the instance overrides. Particles already alive keep their values; new ones use
     /// the new multipliers (so a property change shows as the old particles die off).
     pub fn set_overrides(&mut self, overrides: ParticleOverrides) {
-        self.overrides = overrides;
+        // A non-finite multiplier would poison every particle spawned from now on
+        // (and the retain check only kills the ones it can see in scalar fields).
+        let sane = |v: f32| if v.is_finite() { v } else { 1.0 };
+        let color = Vec3::new(
+            sane(overrides.color.x),
+            sane(overrides.color.y),
+            sane(overrides.color.z),
+        );
+        self.overrides = ParticleOverrides {
+            count: sane(overrides.count),
+            rate: sane(overrides.rate),
+            size: sane(overrides.size),
+            alpha: sane(overrides.alpha),
+            lifetime: sane(overrides.lifetime),
+            speed: sane(overrides.speed),
+            brightness: sane(overrides.brightness),
+            color,
+        };
     }
 
     /// Particle cap after the `count` override.
@@ -501,92 +864,316 @@ impl ParticleSystemInstance {
         (r as f32) / (u32::MAX as f32)
     }
 
+    /// Random in `[min, max]` with the bounds kept in f64: casting a >f32::MAX f64
+    /// JSON bound to f32 first collapses it to infinity (or the wrong endpoint).
+    /// The result is clamped to the finite f32 range.
+    #[inline]
+    fn rand_range_f64(&mut self, min: f64, max: f64) -> f32 {
+        let min = if min.is_finite() { min } else { 0.0 };
+        let max = if max.is_finite() { max } else { min };
+        let t = self.rand01() as f64;
+        // `max - min` overflows f64 for opposite-huge bounds (±1e308): the weighted
+        // form stays finite (each term is bounded by the larger endpoint).
+        let v = if (max - min).is_finite() {
+            min + (max - min) * t
+        } else {
+            min * (1.0 - t) + max * t
+        };
+        if v.is_nan() {
+            clamp_f64_to_f32(min)
+        } else {
+            clamp_f64_to_f32(v)
+        }
+    }
+
     #[inline]
     fn rand_range(&mut self, min: f32, max: f32) -> f32 {
-        min + (max - min) * self.rand01()
+        // In f64 with finite fallbacks: a range cast from a huge f64 JSON number arrives
+        // as ±inf/asymmetric f32 bounds, and `min + (max - min) * t` in f32 overflows to
+        // inf/NaN for legitimately large finite bounds (sphere radius, lifetime, rotation).
+        let min = if min.is_finite() { min as f64 } else { 0.0 };
+        let max = if max.is_finite() { max as f64 } else { min };
+        let v = min + (max - min) * self.rand01() as f64;
+        if v.is_finite() {
+            v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        } else {
+            min as f32
+        }
+    }
+
+    /// Reconciles spec-derived state after `spec` was swapped (the
+    /// field is public, so a reload can assign a new `Arc` directly):
+    /// worldspace flag, control points and child groups are built from
+    /// the spec at construction and otherwise went stale across a swap
+    /// (only the emitter vectors were resized in `step_self`). Child
+    /// groups diff by child file (live instances of unchanged files
+    /// survive); instantaneous bursts restart from the new spec.
+    pub(crate) fn reconcile_spec(&mut self) {
+        if std::sync::Arc::ptr_eq(&self.spec, &self.spec_generation) {
+            return;
+        }
+        let spec = self.spec.clone();
+        self.spec_generation = spec.clone();
+        self.worldspace = spec.flags & 1 != 0;
+        let mut control_points = [Vec3::ZERO; 8];
+        for cp in &spec.controlpoint {
+            if cp.id < 8 {
+                control_points[cp.id] = cp.offset_vec3();
+            }
+        }
+        self.control_points = control_points;
+        self.groups = crate::particle_tree::ChildGroup::reconcile(
+            std::mem::take(&mut self.groups),
+            &spec,
+            self.draw_scale,
+        );
+        self.instantaneous_remaining = spec
+            .emitter
+            .iter()
+            .map(|e| e.instantaneous as usize)
+            .collect();
+        self.spawned_instantaneous = spec.emitter.iter().any(|e| e.instantaneous > 0)
+            && spec
+                .emitter
+                .iter()
+                .zip(self.instantaneous_remaining.iter())
+                .all(|(e, r)| e.instantaneous == 0 || *r == 0);
     }
 
     /// Steps this system, then its child systems.
     pub fn step(&mut self, dt: f32, cursor_layer_pos: Vec3) {
-        if dt <= 0.0 {
+        // A NaN dt slips past `dt <= 0` and would poison the clock, the emit
+        // accumulators and every control point permanently.
+        if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        let cursor_layer_pos = if cursor_layer_pos.is_finite() {
+            cursor_layer_pos
+        } else {
+            Vec3::ZERO
+        };
+        if !self.elapsed_time_f64.is_finite() {
+            self.elapsed_time_f64 = 0.0;
+            self.elapsed_time = 0.0;
+        }
+        self.reconcile_spec();
         self.step_self(dt, cursor_layer_pos);
         self.step_children(dt, cursor_layer_pos);
     }
 
     fn step_self(&mut self, dt: f32, cursor_layer_pos: Vec3) {
-        self.elapsed_time += dt;
-        if self.emit_until.is_some_and(|t| self.elapsed_time > t) {
-            self.emitting = false;
-        }
+        let elapsed_before = self.elapsed_time_f64;
+        self.elapsed_time_f64 += dt as f64;
+        self.elapsed_time = self
+            .elapsed_time_f64
+            .clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+        // Emission runs for the part of this step up to `emit_until`; a step that
+        // crosses the deadline still spawns (pro-rated by the partial dt) instead
+        // of discarding the whole step. Emission stops after this step.
+        let emit_dt: f32 = if !self.emitting {
+            0.0
+        } else if let Some(until) = self.emit_until {
+            ((until as f64 - elapsed_before).clamp(0.0, dt as f64)) as f32
+        } else {
+            dt
+        };
+        let crosses_emit_until = self
+            .emit_until
+            .is_some_and(|t| self.elapsed_time_f64 > t as f64);
 
-        // 1. Update cursor-bound control points
+        // 1. Update cursor-bound control points. The cursor arrives in
+        // layer (absolute) space; this instance's particles live in
+        // anchor-relative space, so convert per instance (child anchors
+        // are absolute, accumulated from the root): without the
+        // subtraction, cursor-linked points of every descendant landed
+        // offset by its anchor instead of at the mouse.
+        self.reconcile_particle_charge();
+        let sub = |c: f32, a: f32| -> f32 {
+            if c.is_finite() && a.is_finite() {
+                clamp_f64_to_f32(c as f64 - a as f64)
+            } else if c.is_finite() {
+                c
+            } else {
+                0.0
+            }
+        };
+        let cursor_local = Vec3::new(
+            sub(cursor_layer_pos.x, self.anchor.x),
+            sub(cursor_layer_pos.y, self.anchor.y),
+            sub(cursor_layer_pos.z, self.anchor.z),
+        );
         for cp in &self.spec.controlpoint {
             if cp.id < 8 && (cp.locktopointer || (cp.flags & 1) != 0) {
-                self.control_points[cp.id] =
-                    cursor_layer_pos + parse_vec3_str(&cp.offset, Vec3::ZERO);
+                // Cursor + offset in f64, clamped: the f32 sum overflowed
+                // to infinity for huge finite cursor/offset values.
+                let off = cp.offset_vec3();
+                self.control_points[cp.id] = Vec3::new(
+                    clamp_f64_to_f32(cursor_local.x as f64 + off.x as f64),
+                    clamp_f64_to_f32(cursor_local.y as f64 + off.y as f64),
+                    clamp_f64_to_f32(cursor_local.z as f64 + off.z as f64),
+                );
             }
         }
 
         // 2. Spawn new particles from emitters
         let max_count = self.max_count();
         let spec = self.spec.clone();
+        // Bounds-safe accumulators: `spec`/`emit_accumulators` are pub
+        // fields, so a spec swap (or external truncation) must not make
+        // the per-emitter indexing below panic — resize to the current
+        // emitter count (existing debt kept by index, new emitters 0).
+        self.emit_accumulators.resize(spec.emitter.len(), 0.0);
+        // Same for the instantaneous bursts: an emitter added by a spec
+        // swap starts with its full burst remaining (mirroring the
+        // constructor), not the `unwrap_or(0)` miss that silently
+        // dropped it — and the aggregate-flag zip below then covers
+        // every emitter instead of stopping at the old length and
+        // setting `spawned_instantaneous` while a burst is unspent.
+        if self.instantaneous_remaining.len() < spec.emitter.len() {
+            let old_len = self.instantaneous_remaining.len();
+            self.instantaneous_remaining.resize(spec.emitter.len(), 0);
+            for e_idx in old_len..spec.emitter.len() {
+                self.instantaneous_remaining[e_idx] = spec.emitter[e_idx].instantaneous as usize;
+            }
+        }
+        self.instantaneous_remaining.truncate(spec.emitter.len());
         for (e_idx, emitter) in spec.emitter.iter().enumerate() {
             let mut to_spawn = 0usize;
-            if !self.spawned_instantaneous && emitter.instantaneous > 0 {
-                to_spawn += emitter.instantaneous as usize;
+            // This emitter's own unspent instantaneous burst (per-emitter tracking: a
+            // global flag let one emitter's periodic spawns burn a later emitter's).
+            let mut instantaneous_due = 0usize;
+            if emit_dt > 0.0 {
+                let remaining = self
+                    .instantaneous_remaining
+                    .get(e_idx)
+                    .copied()
+                    .unwrap_or(0);
+                instantaneous_due = remaining.min(max_count.max(1));
+                to_spawn += instantaneous_due;
             }
-            self.emit_accumulators[e_idx] += emitter.rate * self.overrides.rate.max(0.0) * dt;
-            let periodic = self.emit_accumulators[e_idx].floor() as usize;
-            self.emit_accumulators[e_idx] -= periodic as f32;
+            // Product in f64, clamped to the particle cap before it becomes
+            // accumulator debt: in f32 a huge-but-finite rate product
+            // overflowed to infinity and was dropped (zero spawns at maximal
+            // rate), and unclamped debt floors to a saturating count that
+            // spawns for thousands of later frames.
+            let add = emitter.rate as f64 * self.overrides.rate.max(0.0) as f64 * emit_dt as f64;
+            if add > 0.0 {
+                let capped = add.min(max_count.max(1) as f64);
+                self.emit_accumulators[e_idx] += capped;
+            }
+            if !self.emit_accumulators[e_idx].is_finite() {
+                self.emit_accumulators[e_idx] = 0.0;
+            }
+            // Cap the debt: an uncapped accumulator (huge rate x long frame) floors to a
+            // saturating `usize` and stays enormous for thousands of later frames.
+            let cap = max_count.max(1) as f64;
+            let acc = self.emit_accumulators[e_idx];
+            let periodic = if acc > 0.0 {
+                acc.floor().min(cap) as usize
+            } else {
+                0
+            };
+            self.emit_accumulators[e_idx] = (acc - periodic as f64).clamp(0.0, cap);
             to_spawn += periodic;
 
-            if !self.emitting {
+            if emit_dt <= 0.0 {
                 continue;
             }
+            let mut spawned_this = 0usize;
             for _ in 0..to_spawn {
                 if self.particles.len() >= max_count {
                     break;
                 }
+                // Tree-wide live-particle budget: the per-instance cap
+                // alone admitted instances × maxcount live particles.
+                // Refused spawns leave the instantaneous burst unspent
+                // (below), so it can still fire after particles die.
+                if !self.try_charge_particle() {
+                    break;
+                }
+                spawned_this += 1;
                 let mut p = self.spawn_one_particle(emitter);
+                // Anchor addition in f64, clamped: the f32 adds overflowed
+                // to infinity for huge finite anchor/position values.
+                let anchored = |v: Vec3| {
+                    Vec3::new(
+                        clamp_f64_to_f32(v.x as f64 + self.anchor.x as f64),
+                        clamp_f64_to_f32(v.y as f64 + self.anchor.y as f64),
+                        clamp_f64_to_f32(v.z as f64 + self.anchor.z as f64),
+                    )
+                };
                 if self.worldspace {
-                    p.position += self.anchor;
-                    p.initial_position += self.anchor;
+                    p.position = anchored(p.position);
+                    p.initial_position = anchored(p.initial_position);
                 }
                 self.next_id += 1;
                 p.id = self.next_id;
                 self.spawn_events.push(if self.worldspace {
                     p.position
                 } else {
-                    self.anchor + p.position
+                    anchored(p.position)
                 });
                 self.particles.push(p);
             }
+            // Spend only the instantaneous spawns this emitter actually produced: a
+            // step capped at max_count (or at 0) must not burn the rest of its burst,
+            // so it can still fire after older particles die.
+            let spent = spawned_this.min(instantaneous_due);
+            if spent > 0 {
+                if let Some(remaining) = self.instantaneous_remaining.get_mut(e_idx) {
+                    *remaining = remaining.saturating_sub(spent);
+                }
+            }
         }
-        self.spawned_instantaneous = true;
+        // Aggregate legacy flag: recomputed (not only set) every step,
+        // so a spec swap that adds/re-arms a burst clears a previously
+        // spent flag instead of leaving it set over unspent bursts.
+        self.spawned_instantaneous = spec.emitter.iter().any(|e| e.instantaneous > 0)
+            && spec
+                .emitter
+                .iter()
+                .zip(self.instantaneous_remaining.iter())
+                .all(|(e, r)| e.instantaneous == 0 || *r == 0);
+        if crosses_emit_until {
+            self.emitting = false;
+        }
 
         // 3. Run operators and integrate active particles
         let operators = self.spec.operators();
         let cps = self.control_points;
-        let time = self.elapsed_time;
+        // The authoritative f64 clock, not its f32 mirror (which stops advancing
+        // against large elapsed times in long sessions).
+        let time = self.elapsed_time_f64;
 
         let (anchor, worldspace) = (self.anchor, self.worldspace);
+        // Vortex/attract centers are anchor-relative (like the
+        // control points they read); worldspace particles are
+        // absolute, so their centers gain the anchor (see
+        // `apply_with_center_offset`).
+        let center_offset = if worldspace { anchor } else { Vec3::ZERO };
         let mut deaths = Vec::new();
+        let len_before_retain = self.particles.len();
         self.particles.retain_mut(|p| {
-            p.age += dt;
-            if p.age >= p.lifetime {
+            p.age += dt as f64;
+            if p.age >= p.lifetime as f64 {
                 deaths.push(if worldspace {
                     p.position
                 } else {
-                    anchor + p.position
+                    // Anchor + position in f64, clamped (like the spawn
+                    // anchor above): the f32 add overflowed to infinity for
+                    // huge finite anchor/position pairs.
+                    Vec3::new(
+                        clamp_f64_to_f32(anchor.x as f64 + p.position.x as f64),
+                        clamp_f64_to_f32(anchor.y as f64 + p.position.y as f64),
+                        clamp_f64_to_f32(anchor.z as f64 + p.position.z as f64),
+                    )
                 });
                 return false;
             }
-            let life_frac = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
+            let life_frac = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
 
             for op in operators.iter() {
-                op.apply(p, dt, life_frac, time, &cps);
+                op.apply_with_center_offset(p, dt, life_frac, time, &cps, center_offset);
             }
             // A NaN / inf from a bad expression would corrupt the vertex buffer.
             p.position.is_finite()
@@ -594,7 +1181,15 @@ impl ParticleSystemInstance {
                 && p.size.is_finite()
                 && p.alpha.is_finite()
                 && p.rotation.is_finite()
+                && p.angular_velocity.is_finite()
+                && p.color.is_finite()
         });
+        // Refund the tree budget for every particle this retain removed
+        // (deaths and non-finite culls), clamped to this instance's charge.
+        let removed = len_before_retain.saturating_sub(self.particles.len());
+        if removed > 0 {
+            self.refund_particles(removed);
+        }
         self.death_events = deaths;
     }
 
@@ -604,27 +1199,94 @@ impl ParticleSystemInstance {
             .get(emitter.controlpoint)
             .copied()
             .unwrap_or(Vec3::ZERO);
-        let origin = cp_pos + parse_vec3_str(&emitter.origin, Vec3::ZERO);
-        let dirs = parse_vec3_str(&emitter.directions, Vec3::ONE);
+        // Spawn positioning in f64 clamped: the f32 origin sum and the
+        // random-offset products overflowed to infinity for huge (finite)
+        // emitter/control-point/direction values.
+        let origin_offset = emitter.origin_vec3();
+        let origin64 = [
+            cp_pos.x as f64 + origin_offset.x as f64,
+            cp_pos.y as f64 + origin_offset.y as f64,
+            cp_pos.z as f64 + origin_offset.z as f64,
+        ];
+        let dirs = emitter.directions_vec3();
 
         let pos = if emitter.name == "boxrandom" {
-            let dmax = parse_vec3_json(Some(&emitter.distancemax), Vec3::splat(100.0));
-            let rx = self.rand_range(-dmax.x, dmax.x);
-            let ry = self.rand_range(-dmax.y, dmax.y);
-            let rz = self.rand_range(-dmax.z, dmax.z);
-            origin + Vec3::new(rx * dirs.x, ry * dirs.y, rz * dirs.z)
+            // Saturating parsers like the sphere path below (`as_f64` +
+            // `rand_range_f64`): a huge finite distancemax (1e308) saturates
+            // to the f32 range instead of falling back to the 100 default
+            // through the f32 casts in `parse_vec3_json`.
+            let dmax = emitter.distancemax_vec3();
+            let dmin = emitter.distancemin_vec3();
+            let (mut rx, mut ry, mut rz) = (
+                self.rand_range_f64(-(dmax.x as f64), dmax.x as f64),
+                self.rand_range_f64(-(dmax.y as f64), dmax.y as f64),
+                self.rand_range_f64(-(dmax.z as f64), dmax.z as f64),
+            );
+            // `distancemin` exclusion: the inner box must stay empty
+            // (the sphere path's radial minimum, in box form). Rejection
+            // sampling with a bounded attempt count; a sample still
+            // inside after the attempts is pushed out to the inner
+            // boundary along its thinnest axis instead of looping (the
+            // degenerate `min >= max` case keeps the outer sample).
+            let (mx, my, mz) = (
+                (dmin.x as f64).abs(),
+                (dmin.y as f64).abs(),
+                (dmin.z as f64).abs(),
+            );
+            let inside = |x: f32, y: f32, z: f32| {
+                (x as f64).abs() < mx && (y as f64).abs() < my && (z as f64).abs() < mz
+            };
+            if inside(rx, ry, rz) {
+                for _ in 0..16 {
+                    rx = self.rand_range_f64(-(dmax.x as f64), dmax.x as f64);
+                    ry = self.rand_range_f64(-(dmax.y as f64), dmax.y as f64);
+                    rz = self.rand_range_f64(-(dmax.z as f64), dmax.z as f64);
+                    if !inside(rx, ry, rz) {
+                        break;
+                    }
+                }
+                if inside(rx, ry, rz)
+                    && mx < (dmax.x as f64).abs()
+                    && my < (dmax.y as f64).abs()
+                    && mz < (dmax.z as f64).abs()
+                {
+                    // Push the component closest to its inner face (as a
+                    // fraction of the inner half-extent) out to that face.
+                    let (fx, fy, fz) = (
+                        (rx as f64).abs() / mx.max(f64::MIN_POSITIVE),
+                        (ry as f64).abs() / my.max(f64::MIN_POSITIVE),
+                        (rz as f64).abs() / mz.max(f64::MIN_POSITIVE),
+                    );
+                    if fx <= fy && fx <= fz {
+                        rx = if rx < 0.0 { -mx as f32 } else { mx as f32 };
+                    } else if fy <= fz {
+                        ry = if ry < 0.0 { -my as f32 } else { my as f32 };
+                    } else {
+                        rz = if rz < 0.0 { -mz as f32 } else { mz as f32 };
+                    }
+                }
+            }
+            Vec3::new(
+                clamp_f64_to_f32(origin64[0] + rx as f64 * dirs.x as f64),
+                clamp_f64_to_f32(origin64[1] + ry as f64 * dirs.y as f64),
+                clamp_f64_to_f32(origin64[2] + rz as f64 * dirs.z as f64),
+            )
         } else {
-            let r_min = emitter.distancemin.as_f64().unwrap_or(0.0) as f32;
-            let r_max = emitter.distancemax.as_f64().unwrap_or(100.0) as f32;
-            let radius = self.rand_range(r_min, r_max);
+            let r_min = emitter.distancemin.as_f64().unwrap_or(0.0);
+            let r_max = emitter.distancemax.as_f64().unwrap_or(100.0);
+            let radius = self.rand_range_f64(r_min, r_max);
             let theta = self.rand_range(0.0, std::f32::consts::TAU);
             let phi = self.rand_range(-1.0, 1.0).acos();
-            let dir = Vec3::new(
-                phi.sin() * theta.cos() * dirs.x,
-                phi.sin() * theta.sin() * dirs.y,
-                phi.cos() * dirs.z,
-            );
-            origin + dir * radius
+            let dir64 = [
+                phi.sin() as f64 * theta.cos() as f64 * dirs.x as f64,
+                phi.sin() as f64 * theta.sin() as f64 * dirs.y as f64,
+                phi.cos() as f64 * dirs.z as f64,
+            ];
+            Vec3::new(
+                clamp_f64_to_f32(origin64[0] + dir64[0] * radius as f64),
+                clamp_f64_to_f32(origin64[1] + dir64[1] * radius as f64),
+                clamp_f64_to_f32(origin64[2] + dir64[2] * radius as f64),
+            )
         };
 
         let mut p = SingleParticle {
@@ -647,76 +1309,113 @@ impl ParticleSystemInstance {
         };
 
         let spec = self.spec.clone();
-        for init in &spec.initializer {
-            let name = init.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            match name {
-                "lifetimerandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(5.0) as f32;
-                    p.lifetime = self.rand_range(min, max).max(0.05);
+        // Compiled once per file (capped like the operator list):
+        // initializers run per spawn, so an unbounded list is
+        // per-spawn freeze work, and their vec3 fields re-parsed the
+        // JSON on every spawn.
+        for init in spec.compiled_initializers().iter() {
+            match init {
+                CompiledInitializer::Lifetime { min, max } => {
+                    p.lifetime = self.rand_range_f64(*min, *max).max(0.05);
                 }
-                "sizerandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(10.0) as f32;
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(30.0) as f32;
-                    p.size = self.rand_range(min, max);
+                CompiledInitializer::Size { min, max } => {
+                    p.size = self.rand_range_f64(*min, *max);
                     p.initial_size = p.size;
                 }
-                "alpharandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                    p.alpha = self.rand_range(min, max);
+                CompiledInitializer::Alpha { min, max } => {
+                    p.alpha = self.rand_range_f64(*min, *max);
                     p.initial_alpha = p.alpha;
                 }
-                "colorrandom" => {
-                    let cmin = parse_vec3_json(init.get("min"), Vec3::ZERO) / 255.0;
-                    let cmax = parse_vec3_json(init.get("max"), Vec3::splat(255.0)) / 255.0;
+                CompiledInitializer::Color { min, max } => {
                     let t = self.rand01();
-                    p.color = cmin.lerp(cmax, t);
+                    p.color = min.lerp(*max, t);
                     p.initial_color = p.color;
                 }
-                "velocityrandom" => {
-                    let vmin = parse_vec3_json(init.get("min"), Vec3::splat(-20.0));
-                    let vmax = parse_vec3_json(init.get("max"), Vec3::splat(20.0));
+                CompiledInitializer::Velocity { min, max } => {
                     p.velocity = Vec3::new(
-                        self.rand_range(vmin.x, vmax.x),
-                        self.rand_range(vmin.y, vmax.y),
-                        self.rand_range(vmin.z, vmax.z),
+                        self.rand_range(min.x, max.x),
+                        self.rand_range(min.y, max.y),
+                        self.rand_range(min.z, max.z),
                     );
                 }
-                "rotationrandom" => {
-                    let rmin = parse_vec3_json(init.get("min"), Vec3::ZERO);
-                    let rmax = parse_vec3_json(
-                        init.get("max"),
-                        Vec3::new(0.0, 0.0, std::f32::consts::TAU),
-                    );
+                CompiledInitializer::Rotation { min, max } => {
                     p.rotation = Vec3::new(
-                        self.rand_range(rmin.x, rmax.x),
-                        self.rand_range(rmin.y, rmax.y),
-                        self.rand_range(rmin.z, rmax.z),
+                        self.rand_range(min.x, max.x),
+                        self.rand_range(min.y, max.y),
+                        self.rand_range(min.z, max.z),
                     );
                 }
-                "angularvelocityrandom" => {
-                    let amin = parse_vec3_json(init.get("min"), Vec3::ZERO);
-                    let amax = parse_vec3_json(init.get("max"), Vec3::new(0.0, 0.0, 1.0));
+                CompiledInitializer::AngularVelocity { min, max } => {
                     p.angular_velocity = Vec3::new(
-                        self.rand_range(amin.x, amax.x),
-                        self.rand_range(amin.y, amax.y),
-                        self.rand_range(amin.z, amax.z),
+                        self.rand_range(min.x, max.x),
+                        self.rand_range(min.y, max.y),
+                        self.rand_range(min.z, max.z),
                     );
                 }
-                _ => {}
+                CompiledInitializer::Other => {}
             }
         }
 
         let ov = self.overrides;
-        p.lifetime = (p.lifetime * ov.lifetime).max(0.05);
-        p.size *= ov.size;
-        p.initial_size *= ov.size;
-        p.alpha *= ov.alpha;
-        p.initial_alpha *= ov.alpha;
-        p.velocity *= ov.speed;
-        p.color *= ov.color * ov.brightness;
-        p.initial_color *= ov.color * ov.brightness;
+        // Override scaling in f64, saturating to the f32 range: a huge-but-
+        // finite f32 product overflowed to infinity in f32 and reset the
+        // whole field to its default; in f64 it saturates instead. Only a
+        // NaN product (inf × 0 inputs) keeps the old defaults.
+        let prod = |v: f32, f: f32| v as f64 * f as f64;
+        p.lifetime = clamp_f64_to_f32(prod(p.lifetime, ov.lifetime)).max(0.05);
+        let (size64, initial_size64) = (prod(p.size, ov.size), prod(p.initial_size, ov.size));
+        if size64.is_nan() || initial_size64.is_nan() {
+            p.size = 20.0;
+            p.initial_size = 20.0;
+        } else {
+            p.size = clamp_f64_to_f32(size64);
+            p.initial_size = clamp_f64_to_f32(initial_size64);
+        }
+        let (alpha64, initial_alpha64) = (prod(p.alpha, ov.alpha), prod(p.initial_alpha, ov.alpha));
+        if alpha64.is_nan() || initial_alpha64.is_nan() {
+            p.alpha = 1.0;
+            p.initial_alpha = 1.0;
+        } else {
+            p.alpha = clamp_f64_to_f32(alpha64);
+            p.initial_alpha = clamp_f64_to_f32(initial_alpha64);
+        }
+        let vel64 = [
+            prod(p.velocity.x, ov.speed),
+            prod(p.velocity.y, ov.speed),
+            prod(p.velocity.z, ov.speed),
+        ];
+        if vel64.iter().any(|v| v.is_nan()) {
+            p.velocity = Vec3::ZERO;
+        } else {
+            p.velocity = Vec3::new(
+                clamp_f64_to_f32(vel64[0]),
+                clamp_f64_to_f32(vel64[1]),
+                clamp_f64_to_f32(vel64[2]),
+            );
+        }
+        let color64 = |c: Vec3| {
+            [
+                c.x as f64 * ov.color.x as f64 * ov.brightness as f64,
+                c.y as f64 * ov.color.y as f64 * ov.brightness as f64,
+                c.z as f64 * ov.color.z as f64 * ov.brightness as f64,
+            ]
+        };
+        let (col64, initial_col64) = (color64(p.color), color64(p.initial_color));
+        if col64.iter().chain(&initial_col64).any(|v| v.is_nan()) {
+            p.color = Vec3::ONE;
+            p.initial_color = Vec3::ONE;
+        } else {
+            p.color = Vec3::new(
+                clamp_f64_to_f32(col64[0]),
+                clamp_f64_to_f32(col64[1]),
+                clamp_f64_to_f32(col64[2]),
+            );
+            p.initial_color = Vec3::new(
+                clamp_f64_to_f32(initial_col64[0]),
+                clamp_f64_to_f32(initial_col64[1]),
+                clamp_f64_to_f32(initial_col64[2]),
+            );
+        }
         p
     }
 
@@ -730,7 +1429,7 @@ impl ParticleSystemInstance {
 
         for (i, p) in self.particles.iter().take(count).enumerate() {
             let base = (i * 4) as u16;
-            let norm_age = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
+            let norm_age = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
             for uv in uvs {
                 verts.push(SpriteParticleVertex {
                     position: p.position.to_array(),
@@ -814,6 +1513,62 @@ impl ParticleSystemInstance {
     }
 }
 
+/// A particle initializer parsed once from its JSON object (defaults
+/// match the per-spawn reads it replaces, `/255` color scaling included).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CompiledInitializer {
+    Lifetime { min: f64, max: f64 },
+    Size { min: f64, max: f64 },
+    Alpha { min: f64, max: f64 },
+    Color { min: Vec3, max: Vec3 },
+    Velocity { min: Vec3, max: Vec3 },
+    Rotation { min: Vec3, max: Vec3 },
+    AngularVelocity { min: Vec3, max: Vec3 },
+    Other,
+}
+
+impl CompiledInitializer {
+    fn compile(init: &Value) -> Self {
+        let range = |key_min: &str, key_max: &str, dmin: f64, dmax: f64| {
+            (
+                init.get(key_min).and_then(|v| v.as_f64()).unwrap_or(dmin),
+                init.get(key_max).and_then(|v| v.as_f64()).unwrap_or(dmax),
+            )
+        };
+        match init.get("name").and_then(|v| v.as_str()).unwrap_or("") {
+            "lifetimerandom" => {
+                let (min, max) = range("min", "max", 1.0, 5.0);
+                Self::Lifetime { min, max }
+            }
+            "sizerandom" => {
+                let (min, max) = range("min", "max", 10.0, 30.0);
+                Self::Size { min, max }
+            }
+            "alpharandom" => {
+                let (min, max) = range("min", "max", 0.5, 1.0);
+                Self::Alpha { min, max }
+            }
+            "colorrandom" => Self::Color {
+                min: parse_vec3_json(init.get("min"), Vec3::ZERO) / 255.0,
+                max: parse_vec3_json(init.get("max"), Vec3::splat(255.0)) / 255.0,
+            },
+            "velocityrandom" => Self::Velocity {
+                min: parse_vec3_json(init.get("min"), Vec3::splat(-20.0)),
+                max: parse_vec3_json(init.get("max"), Vec3::splat(20.0)),
+            },
+            "rotationrandom" => Self::Rotation {
+                min: parse_vec3_json(init.get("min"), Vec3::ZERO),
+                max: parse_vec3_json(init.get("max"), Vec3::new(0.0, 0.0, std::f32::consts::TAU)),
+            },
+            "angularvelocityrandom" => Self::AngularVelocity {
+                min: parse_vec3_json(init.get("min"), Vec3::ZERO),
+                max: parse_vec3_json(init.get("max"), Vec3::new(0.0, 0.0, 1.0)),
+            },
+            _ => Self::Other,
+        }
+    }
+}
+
 /// A particle operator parsed once from its JSON object (defaults match Wallpaper Engine's).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Operator {
@@ -879,9 +1634,12 @@ pub(crate) enum Operator {
 impl Operator {
     pub(crate) fn compile(op: &Value) -> Self {
         let num = |key: &str, default: f32| {
+            // Saturating like `json_f32`: overflow clamps to the signed
+            // f32 bound rather than falling back to the operator default.
             op.get(key)
                 .and_then(|v| v.as_f64())
-                .map_or(default, |n| n as f32)
+                .and_then(|n| (!n.is_nan()).then_some(clamp_f64_to_f32(n)))
+                .unwrap_or(default)
         };
         let vec3 = |key: &str, default: Vec3| parse_vec3_json(op.get(key), default);
         let index = |key: &str| op.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -922,17 +1680,19 @@ impl Operator {
                 let max = num("speedmax", 50.0);
                 let min = num("speedmin", max);
                 Self::Turbulence {
-                    speed: (min + max) * 0.5,
+                    // f64 midpoint (via `lerp`): `(min + max) * 0.5` in f32 overflows
+                    // to infinity for opposite-huge endpoints.
+                    speed: lerp(min, max, 0.5),
                     scale: num("scale", 0.01),
                     time_scale: num("timescale", 1.0),
-                    phase: (num("phasemin", 0.0) + num("phasemax", 0.0)) * 0.5,
+                    phase: lerp(num("phasemin", 0.0), num("phasemax", 0.0), 0.5),
                     mask: vec3("mask", Vec3::new(1.0, 1.0, 0.0)),
                 }
             }
             "vortex" => Self::Vortex {
                 control_point: index("controlpoint"),
                 offset: vec3("offset", Vec3::ZERO),
-                axis: vec3("axis", Vec3::Z).normalize_or_zero(),
+                axis: normalize_vec3_f64(vec3("axis", Vec3::Z)),
                 inner: num("distanceinner", 0.0),
                 outer: num("distanceouter", 250.0),
                 speed_inner: num("speedinner", 100.0),
@@ -949,17 +1709,66 @@ impl Operator {
     }
 
     /// Advances one particle by `dt` (`life_frac` is its normalized age, `time` the system clock).
-    fn apply(&self, p: &mut SingleParticle, dt: f32, life_frac: f32, time: f32, cps: &[Vec3; 8]) {
+    fn apply(&self, p: &mut SingleParticle, dt: f32, life_frac: f32, time: f64, cps: &[Vec3; 8]) {
+        self.apply_with_center_offset(p, dt, life_frac, time, cps, Vec3::ZERO);
+    }
+
+    /// [`Self::apply`] with control-point centers converted into the
+    /// particle's space: control points are stored anchor-relative,
+    /// while a worldspace instance's particles live in absolute
+    /// layer space (anchored at spawn), so their centers must gain
+    /// the instance anchor — comparing absolute positions against
+    /// anchor-relative centers offset every vortex/attract center by
+    /// −anchor for worldspace children with a non-zero anchor. The
+    /// caller passes the anchor for worldspace instances, ZERO else.
+    fn apply_with_center_offset(
+        &self,
+        p: &mut SingleParticle,
+        dt: f32,
+        life_frac: f32,
+        time: f64,
+        cps: &[Vec3; 8],
+        center_offset: Vec3,
+    ) {
         match *self {
             Self::Movement { gravity, drag } => {
-                p.velocity += gravity * dt;
-                p.velocity *= (1.0 - drag * dt).max(0.0);
-                p.position += p.velocity * dt;
+                // f64 accumulation clamped to f32: in f32 a huge gravity*dt
+                // overflowed the velocity to infinity (dropping the
+                // particle) even when the clamped result is representable.
+                let dt64 = dt as f64;
+                let drag_factor = (1.0 - drag as f64 * dt64).max(0.0);
+                let vel = Vec3::new(
+                    clamp_f64_to_f32((p.velocity.x as f64 + gravity.x as f64 * dt64) * drag_factor),
+                    clamp_f64_to_f32((p.velocity.y as f64 + gravity.y as f64 * dt64) * drag_factor),
+                    clamp_f64_to_f32((p.velocity.z as f64 + gravity.z as f64 * dt64) * drag_factor),
+                );
+                p.velocity = vel;
+                p.position = Vec3::new(
+                    clamp_f64_to_f32(p.position.x as f64 + vel.x as f64 * dt64),
+                    clamp_f64_to_f32(p.position.y as f64 + vel.y as f64 * dt64),
+                    clamp_f64_to_f32(p.position.z as f64 + vel.z as f64 * dt64),
+                );
             }
             Self::AngularMovement { drag, force } => {
-                p.angular_velocity += force * dt;
-                p.angular_velocity *= (1.0 - drag * dt).max(0.0);
-                p.rotation += p.angular_velocity * dt;
+                let dt64 = dt as f64;
+                let drag_factor = (1.0 - drag as f64 * dt64).max(0.0);
+                let ang = Vec3::new(
+                    clamp_f64_to_f32(
+                        (p.angular_velocity.x as f64 + force.x as f64 * dt64) * drag_factor,
+                    ),
+                    clamp_f64_to_f32(
+                        (p.angular_velocity.y as f64 + force.y as f64 * dt64) * drag_factor,
+                    ),
+                    clamp_f64_to_f32(
+                        (p.angular_velocity.z as f64 + force.z as f64 * dt64) * drag_factor,
+                    ),
+                );
+                p.angular_velocity = ang;
+                p.rotation = Vec3::new(
+                    clamp_f64_to_f32(p.rotation.x as f64 + ang.x as f64 * dt64),
+                    clamp_f64_to_f32(p.rotation.y as f64 + ang.y as f64 * dt64),
+                    clamp_f64_to_f32(p.rotation.z as f64 + ang.z as f64 * dt64),
+                );
             }
             Self::AlphaFade { fade_in, fade_out } => {
                 let factor = if life_frac < fade_in && fade_in > 0.0 {
@@ -977,8 +1786,15 @@ impl Operator {
                 start_value,
                 end_value,
             } => {
-                let t = ((life_frac - start) / (end - start).max(0.0001)).clamp(0.0, 1.0);
-                p.size = p.initial_size * (start_value + (end_value - start_value) * t);
+                // t in f64 too: `(end - start)` in f32 overflowed to infinity for
+                // opposite-huge times, pinning t at 0 for the whole life.
+                let t = ((life_frac as f64 - start as f64)
+                    / (end as f64 - start as f64).max(0.0001))
+                .clamp(0.0, 1.0) as f32;
+                // f64 interpolation clamped to the endpoint range: in f32 the
+                // difference of opposite-huge endpoints overflows.
+                let factor = lerp(start_value, end_value, t);
+                p.size = clamp_f64_to_f32(p.initial_size as f64 * factor as f64);
             }
             Self::ColorChange {
                 start,
@@ -986,8 +1802,19 @@ impl Operator {
                 start_value,
                 end_value,
             } => {
-                let t = ((life_frac - start) / (end - start).max(0.0001)).clamp(0.0, 1.0);
-                p.color = p.initial_color * start_value.lerp(end_value, t);
+                let t = ((life_frac as f64 - start as f64)
+                    / (end as f64 - start as f64).max(0.0001))
+                .clamp(0.0, 1.0) as f32;
+                let factor = Vec3::new(
+                    lerp(start_value.x, end_value.x, t),
+                    lerp(start_value.y, end_value.y, t),
+                    lerp(start_value.z, end_value.z, t),
+                );
+                p.color = Vec3::new(
+                    clamp_f64_to_f32(p.initial_color.x as f64 * factor.x as f64),
+                    clamp_f64_to_f32(p.initial_color.y as f64 * factor.y as f64),
+                    clamp_f64_to_f32(p.initial_color.z as f64 * factor.z as f64),
+                );
             }
             Self::OscillatePosition {
                 frequency,
@@ -996,15 +1823,29 @@ impl Operator {
                 mask,
             } => {
                 // Velocity form of `scale * cos(freq * age + phase)`, per axis.
-                let mut delta = Vec3::ZERO;
+                // The raw delta stays unclamped in f64 and the mask is
+                // multiplied *before* clamping: clamping the delta to f32
+                // first (then × a tiny mask) still moved the particle by a
+                // huge amount, and `position += delta*mask` in f32
+                // overflowed for a position near the f32 maximum.
+                let mut delta64 = [0.0f64; 3];
                 for axis in 0..3 {
                     let k = axis as f32;
                     let w = lerp(frequency.0, frequency.1, seeded(p.noise_seed, 1.0 + k));
                     let s = lerp(scale.0, scale.1, seeded(p.noise_seed, 4.0 + k));
                     let ph = lerp(phase.0, phase.1, seeded(p.noise_seed, 7.0 + k));
-                    delta[axis] = -s * w * (w * p.age + ph).sin() * dt;
+                    delta64[axis] =
+                        -(s as f64) * (w as f64) * (w as f64 * p.age + ph as f64).sin() * dt as f64;
                 }
-                p.position += delta * mask;
+                // Add in f64, clamp once: clamping the masked delta to f32
+                // first destroys opposite-sign cancellation against a huge
+                // position (MAX + (-huge) clamped-delta landed near 0
+                // instead of the true clamped sum).
+                p.position = Vec3::new(
+                    clamp_f64_to_f32(p.position.x as f64 + delta64[0] * mask.x as f64),
+                    clamp_f64_to_f32(p.position.y as f64 + delta64[1] * mask.y as f64),
+                    clamp_f64_to_f32(p.position.z as f64 + delta64[2] * mask.z as f64),
+                );
             }
             Self::Turbulence {
                 speed,
@@ -1013,12 +1854,40 @@ impl Operator {
                 phase,
                 mask,
             } => {
-                let t = phase + wrap_turbulence_time(time_scale, time);
-                let q = p.position * scale * 2.0;
-                let nx = ((q.y + t + p.noise_seed).sin() + (q.x * 0.7 - t).cos()) * 0.5;
-                let ny = ((q.x + t * 1.3 + p.noise_seed).cos() - (q.y * 0.7 + t).sin()) * 0.5;
-                let dir = Vec3::new(nx, ny, 0.0).normalize_or_zero();
-                p.velocity += dir * mask * speed * dt;
+                // t and the noise arguments in f64: `phase + wrapped` in f32
+                // overflowed to infinity for a huge phase (sin(inf) = NaN
+                // poisoned the velocity), and `q + t` in f32 lost the small
+                // time term entirely beside a huge clamped q.
+                let t = phase as f64 + wrap_turbulence_time(time_scale, time) as f64;
+                // q in f64 (not clamped through f32): `position * scale` in
+                // f32 overflowed to infinity for huge scales/positions, and
+                // sin(inf) = NaN poisoned the velocity permanently. Keeping
+                // q in f64 also preserves the `+ t` terms beside large q
+                // values that an f32 saturation would have flattened.
+                let qx = p.position.x as f64 * scale as f64 * 2.0;
+                let qy = p.position.y as f64 * scale as f64 * 2.0;
+                let nx = ((qy + t + p.noise_seed as f64).sin() + (qx * 0.7 - t).cos()) * 0.5;
+                let ny = ((qx + t * 1.3 + p.noise_seed as f64).cos() - (qy * 0.7 + t).sin()) * 0.5;
+                let (nx, ny) = (nx as f32, ny as f32);
+                // f64 normalisation: f32 `length_squared` underflows a tiny
+                // (denormal-scale) direction to zero and drops it.
+                let dir = normalize_vec3_f64(Vec3::new(nx, ny, 0.0));
+                // Accumulate in f64 clamped: dir*speed*dt in f32 overflowed the
+                // velocity to infinity for huge finite speeds.
+                p.velocity = Vec3::new(
+                    clamp_f64_to_f32(
+                        p.velocity.x as f64
+                            + dir.x as f64 * mask.x as f64 * speed as f64 * dt as f64,
+                    ),
+                    clamp_f64_to_f32(
+                        p.velocity.y as f64
+                            + dir.y as f64 * mask.y as f64 * speed as f64 * dt as f64,
+                    ),
+                    clamp_f64_to_f32(
+                        p.velocity.z as f64
+                            + dir.z as f64 * mask.z as f64 * speed as f64 * dt as f64,
+                    ),
+                );
             }
             Self::Vortex {
                 control_point,
@@ -1029,13 +1898,61 @@ impl Operator {
                 speed_inner,
                 speed_outer,
             } => {
-                let center = cps.get(control_point).copied().unwrap_or(Vec3::ZERO) + offset;
-                let r_vec = p.position - center;
-                let dist = r_vec.length().max(0.001);
-                let t = ((dist - inner) / (outer - inner).max(0.001)).clamp(0.0, 1.0);
-                let speed = speed_inner + (speed_outer - speed_inner) * t;
-                let tangent = axis.cross(r_vec / dist).normalize_or_zero();
-                p.velocity += tangent * speed * dt;
+                // Center and r_vec in f64 *before* widening: the f32 sums
+                // overflowed to infinity for huge control-point/offset
+                // pairs, losing the direction entirely downstream.
+                let cp = cps.get(control_point).copied().unwrap_or(Vec3::ZERO);
+                let center64 = [
+                    cp.x as f64 + offset.x as f64 + center_offset.x as f64,
+                    cp.y as f64 + offset.y as f64 + center_offset.y as f64,
+                    cp.z as f64 + offset.z as f64 + center_offset.z as f64,
+                ];
+                let r64 = [
+                    p.position.x as f64 - center64[0],
+                    p.position.y as f64 - center64[1],
+                    p.position.z as f64 - center64[2],
+                ];
+                // Distance and falloff in f64: `length()` overflowed to infinity
+                // for huge offsets (pinning t at the outer speed and zeroing the
+                // tangent via r_vec/inf), and `(outer - inner)` overflowed for
+                // opposite-huge radii.
+                let dist = (r64[0].powi(2) + r64[1].powi(2) + r64[2].powi(2))
+                    .sqrt()
+                    .max(0.001);
+                let t = ((dist - inner as f64) / (outer as f64 - inner as f64).max(0.001))
+                    .clamp(0.0, 1.0) as f32;
+                let speed = lerp(speed_inner, speed_outer, t);
+                // Tangent in f64: cross + normalise without the f32 casts
+                // (the f32 unit/axis products are bounded, but a degenerate
+                // axis or a near-parallel unit must normalise exactly here
+                // rather than underflow through `normalize_or_zero`).
+                let unit64 = [r64[0] / dist, r64[1] / dist, r64[2] / dist];
+                let cross64 = [
+                    axis.y as f64 * unit64[2] - axis.z as f64 * unit64[1],
+                    axis.z as f64 * unit64[0] - axis.x as f64 * unit64[2],
+                    axis.x as f64 * unit64[1] - axis.y as f64 * unit64[0],
+                ];
+                let clen = (cross64[0].powi(2) + cross64[1].powi(2) + cross64[2].powi(2)).sqrt();
+                let tangent = if clen > 0.0 && clen.is_finite() {
+                    Vec3::new(
+                        (cross64[0] / clen) as f32,
+                        (cross64[1] / clen) as f32,
+                        (cross64[2] / clen) as f32,
+                    )
+                } else {
+                    Vec3::ZERO
+                };
+                p.velocity = Vec3::new(
+                    clamp_f64_to_f32(
+                        p.velocity.x as f64 + tangent.x as f64 * speed as f64 * dt as f64,
+                    ),
+                    clamp_f64_to_f32(
+                        p.velocity.y as f64 + tangent.y as f64 * speed as f64 * dt as f64,
+                    ),
+                    clamp_f64_to_f32(
+                        p.velocity.z as f64 + tangent.z as f64 * speed as f64 * dt as f64,
+                    ),
+                );
             }
             Self::ControlPointAttract {
                 control_point,
@@ -1043,12 +1960,25 @@ impl Operator {
                 scale,
                 threshold,
             } => {
-                let center = cps.get(control_point).copied().unwrap_or(Vec3::ZERO) + origin;
-                let to_cp = center - p.position;
-                let dist = to_cp.length();
-                if dist > 0.001 && dist < threshold {
-                    let falloff = 1.0 - (dist / threshold);
-                    p.velocity += (to_cp / dist) * scale * falloff * dt;
+                // Separation in f64 end to end: the f32 subtraction overflowed
+                // to infinity for opposite-huge centre/particle positions
+                // (then `to_cp / dist` was NaN/0), pinning the attract force.
+                let cp = cps.get(control_point).copied().unwrap_or(Vec3::ZERO);
+                let dx =
+                    cp.x as f64 + origin.x as f64 + center_offset.x as f64 - p.position.x as f64;
+                let dy =
+                    cp.y as f64 + origin.y as f64 + center_offset.y as f64 - p.position.y as f64;
+                let dz =
+                    cp.z as f64 + origin.z as f64 + center_offset.z as f64 - p.position.z as f64;
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                if dist > 0.001 && dist < threshold as f64 {
+                    let falloff = 1.0 - dist / threshold as f64;
+                    let k = scale as f64 * falloff * dt as f64 / dist;
+                    p.velocity = Vec3::new(
+                        clamp_f64_to_f32(p.velocity.x as f64 + dx * k),
+                        clamp_f64_to_f32(p.velocity.y as f64 + dy * k),
+                        clamp_f64_to_f32(p.velocity.z as f64 + dz * k),
+                    );
                 }
             }
             Self::Other => {}
@@ -1057,11 +1987,55 @@ impl Operator {
 }
 
 pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
-    let mut it = s.split_whitespace().filter_map(|p| p.parse::<f32>().ok());
-    match (it.next(), it.next(), it.next()) {
-        (Some(x), Some(y), Some(z)) => Vec3::new(x, y, z),
-        (Some(x), Some(y), None) => Vec3::new(x, y, 0.0),
-        (Some(x), None, None) => Vec3::splat(x),
+    // Parse in f64 and saturate to the f32 range (like
+    // `parse_vec3_json_saturating`): a huge-but-finite token (`1e300`)
+    // parsed as f32 becomes infinity and was *dropped*, shifting every
+    // later component into the wrong axis.
+    // Overflow tokens (`1e999`, a digit string past f64 range) parse to
+    // ±inf in f64: saturate them to ±f32::MAX instead of discarding the
+    // token (which shifted every later component into the wrong axis).
+    // Literal `inf`/`nan` tokens are not numeric overflow: they keep the
+    // old drop behaviour.
+    //
+    // The scan is bounded: authored vec3 strings carry three numeric
+    // tokens, so at most 64 tokens are examined (and oversized tokens
+    // are skipped unparsed) — a crafted string of arbitrarily many
+    // non-numeric tokens previously rescanned in full on every step /
+    // spawn that reached this parse.
+    const MAX_TOKENS_SCANNED: usize = 64;
+    const MAX_TOKEN_LEN: usize = 128;
+    let mut found: [Option<f32>; 3] = [None; 3];
+    let mut nfound = 0usize;
+    for (scanned, p) in s.split_whitespace().enumerate() {
+        if nfound == 3 || scanned >= MAX_TOKENS_SCANNED {
+            break;
+        }
+        if p.len() > MAX_TOKEN_LEN {
+            continue;
+        }
+        let Ok(v) = p.parse::<f64>() else {
+            continue;
+        };
+        if v.is_nan() {
+            continue;
+        }
+        if v.is_infinite() {
+            let t = p.trim_start_matches(['+', '-']);
+            let numeric = t
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '.');
+            if !numeric {
+                continue;
+            }
+        }
+        found[nfound] = Some(clamp_f64_to_f32(v));
+        nfound += 1;
+    }
+    match found {
+        [Some(x), Some(y), Some(z)] => Vec3::new(x, y, z),
+        [Some(x), Some(y), None] => Vec3::new(x, y, 0.0),
+        [Some(x), None, None] => Vec3::splat(x),
         _ => default,
     }
 }
@@ -1069,29 +2043,88 @@ pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
 fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
     match val {
         Some(Value::String(s)) => parse_vec3_str(s, default),
-        Some(Value::Number(n)) => Vec3::splat(*n as f32),
+        Some(Value::Number(n) | Value::BigNumber(n, _)) => {
+            // Saturate like the `*_saturating` arm below: a huge numeric
+            // component clamps to the signed f32 bound instead of dropping
+            // the whole vector to the default.
+            Vec3::splat(clamp_f64_to_f32(*n))
+        }
         _ => default,
     }
 }
 
+/// Like [`parse_vec3_json`], but components saturate to the f32 range
+/// (parsed in f64, then clamped) instead of rejecting out-of-f32-range
+/// values to the default — the boxrandom counterpart of the sphere path's
+/// `as_f64` distances.
+fn parse_vec3_json_saturating(val: Option<&Value>, default: Vec3) -> Vec3 {
+    match val {
+        // Delegate to the string parser so literal `inf`/`nan` tokens
+        // drop (shifting later components) exactly as there, while
+        // numeric overflow tokens saturate — the inline copy kept
+        // literal-inf components as ±f32::MAX and NaN as 0 in-slot.
+        Some(Value::String(s)) => parse_vec3_str(s, default),
+        Some(Value::Number(n) | Value::BigNumber(n, _)) => Vec3::splat(clamp_f64_to_f32(*n)),
+        _ => default,
+    }
+}
+
+/// Unit-normalises `v` in f64 (zero/non-finite length -> zero vector):
+/// f32 `normalize_or_zero` underflows tiny axes (length² = 0) and
+/// overflows huge ones (length = inf), silently dropping the direction.
+fn normalize_vec3_f64(v: Vec3) -> Vec3 {
+    let len = ((v.x as f64).powi(2) + (v.y as f64).powi(2) + (v.z as f64).powi(2)).sqrt();
+    if len > 0.0 && len.is_finite() {
+        Vec3::new(
+            (v.x as f64 / len) as f32,
+            (v.y as f64 / len) as f32,
+            (v.z as f64 / len) as f32,
+        )
+    } else {
+        Vec3::ZERO
+    }
+}
+
+/// Saturating f64 -> f32 conversion (NaN -> 0).
+fn clamp_f64_to_f32(v: f64) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+    }
+}
+
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
+    // Computed in f64: `(b - a) * t` in f32 overflows for opposite-huge endpoints
+    // even when the interpolated result is perfectly representable. The result is
+    // clamped between the endpoints (for finite inputs).
+    let v = a as f64 + (b as f64 - a as f64) * t as f64;
+    if a.is_finite() && b.is_finite() && t.is_finite() {
+        let (lo, hi) = if a <= b {
+            (a as f64, b as f64)
+        } else {
+            (b as f64, a as f64)
+        };
+        clamp_f64_to_f32(v.clamp(lo, hi))
+    } else {
+        clamp_f64_to_f32(v)
+    }
 }
 
 /// A stable value in 0..1 from a particle's `noise_seed` and a per-use key.
 /// `time_scale * time` reduced by a whole number of periods of every trig term it feeds
 /// (`t` and `1.3 t` are both periodic in `20 pi`), so the noise keeps its precision after days.
-fn wrap_turbulence_time(time_scale: f32, time: f32) -> f32 {
-    const PERIOD: f32 = 20.0 * std::f32::consts::PI;
-    let v = time_scale * time;
+fn wrap_turbulence_time(time_scale: f32, time: f64) -> f32 {
+    const PERIOD: f64 = 20.0 * std::f64::consts::PI;
+    let v = time_scale as f64 * time;
     if !v.is_finite() {
         return 0.0;
     }
     // Short runs keep the exact original value.
     if v.abs() < PERIOD {
-        return v;
+        return v as f32;
     }
-    (time.rem_euclid(PERIOD / time_scale.abs()) * time_scale).rem_euclid(PERIOD)
+    v.rem_euclid(PERIOD) as f32
 }
 
 fn seeded(seed: f32, key: f32) -> f32 {
@@ -1113,6 +2146,25 @@ mod override_tests {
         )
         .unwrap();
         ParticleSystemInstance::new(spec)
+    }
+
+    #[test]
+    fn operator_and_initializer_lists_are_capped() {
+        let ops: Vec<String> = (0..300)
+            .map(|_| r#"{"name":"movement"}"#.to_string())
+            .collect();
+        let inits: Vec<String> = (0..300)
+            .map(|_| r#"{"name":"sizerandom","min":10,"max":10}"#.to_string())
+            .collect();
+        let spec = ParticleFile::from_json_str(&format!(
+            r#"{{"maxcount":10,"operator":[{}],"initializer":[{}]}}"#,
+            ops.join(","),
+            inits.join(",")
+        ))
+        .unwrap();
+        assert_eq!(spec.operator.len(), MAX_PARTICLE_OPERATORS);
+        assert_eq!(spec.initializer.len(), MAX_PARTICLE_INITIALIZERS);
+        assert_eq!(spec.operators().len(), MAX_PARTICLE_OPERATORS);
     }
 
     #[test]
@@ -1143,6 +2195,43 @@ mod override_tests {
         slow.step(1.0, Vec3::ZERO);
         assert_eq!(slow.particles.len(), 10);
     }
+    #[test]
+    fn nan_dt_and_cursor_do_not_poison_the_system() {
+        let mut sys = system();
+        sys.step(f32::NAN, Vec3::splat(f32::INFINITY));
+        assert_eq!(sys.elapsed_time, 0.0);
+        assert!(sys.particles.is_empty());
+        sys.step(0.1, Vec3::splat(f32::NAN));
+        assert!(!sys.particles.is_empty(), "system still works afterwards");
+        assert!(sys
+            .particles
+            .iter()
+            .all(|p| p.position.is_finite() && p.color.is_finite()));
+        assert_eq!(
+            parse_vec3_str("inf 1 2", Vec3::ZERO),
+            Vec3::new(1.0, 2.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn non_finite_overrides_fall_back_to_one() {
+        let mut sys = system();
+        sys.set_overrides(ParticleOverrides {
+            size: f32::NAN,
+            alpha: f32::INFINITY,
+            color: Vec3::new(f32::NAN, 0.0, 1.0),
+            ..ParticleOverrides::default()
+        });
+        assert_eq!(sys.overrides.size, 1.0);
+        assert_eq!(sys.overrides.alpha, 1.0);
+        assert_eq!(sys.overrides.color, Vec3::new(1.0, 0.0, 1.0));
+        sys.step(0.1, Vec3::ZERO);
+        assert!(sys
+            .particles
+            .iter()
+            .all(|p| p.size.is_finite() && p.color.is_finite()));
+    }
+
     fn particle() -> SingleParticle {
         SingleParticle {
             position: Vec3::ZERO,
@@ -1166,6 +2255,27 @@ mod override_tests {
 
     fn compile(json: &str) -> Operator {
         Operator::compile(&Value::parse(json).unwrap())
+    }
+
+    #[test]
+    fn death_events_anchor_add_saturates_in_f64() {
+        let mut sys = system();
+        sys.worldspace = false;
+        sys.anchor = Vec3::new(3e38, 0.0, 0.0);
+        sys.particles.clear();
+        let mut p = particle();
+        p.position = Vec3::new(3e38, 0.0, 0.0);
+        p.lifetime = 0.05;
+        sys.particles.push(p);
+        // `step_self` directly: `step` would clear `death_events` in
+        // `step_children` (no child groups consume them in this system).
+        sys.step_self(0.1, Vec3::ZERO);
+        assert_eq!(sys.death_events.len(), 1);
+        assert!(
+            sys.death_events[0].is_finite() && sys.death_events[0].x == f32::MAX,
+            "{:?}",
+            sys.death_events[0]
+        );
     }
 
     #[test]
@@ -1209,6 +2319,57 @@ mod override_tests {
     }
 
     #[test]
+    fn round8_operator_overflow_cases_stay_finite() {
+        let cps = [Vec3::ZERO; 8];
+        // Vortex axis: huge and tiny axes normalise in f64 (f32 length
+        // overflowed/underflowed to a zero axis).
+        for (axis_json, expected) in [
+            (
+                r#"{"name":"vortex","axis":"3e38 3e38 0"}"#,
+                Vec3::new(
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    0.0,
+                ),
+            ),
+            (r#"{"name":"vortex","axis":"1e-30 0 0"}"#, Vec3::X),
+        ] {
+            let Operator::Vortex { axis, .. } = compile(axis_json) else {
+                panic!("vortex expected");
+            };
+            assert!(
+                axis.is_finite() && (axis - expected).length() < 1e-5,
+                "{axis:?}"
+            );
+        }
+        // Oscillate: scale*freq overflow must saturate, not NaN the position.
+        let mut p = particle();
+        let osc = compile(
+            r#"{"name":"oscillateposition","frequencymin":3e38,"frequencymax":3e38,"scalemin":3e38,"scalemax":3e38,"phasemin":0,"phasemax":0}"#,
+        );
+        osc.apply(&mut p, 0.001, 0.0, 0.0, &cps);
+        assert!(p.position.is_finite(), "{:?}", p.position);
+        // Attract across opposite-huge positions: f64 separation keeps the
+        // direction (f32 subtraction overflowed to inf, dist inf, NaN force).
+        let mut p = particle();
+        p.position = Vec3::new(-3e38, 0.0, 0.0);
+        let mut cps = [Vec3::ZERO; 8];
+        cps[0] = Vec3::new(3e38, 0.0, 0.0);
+        let attract = Operator::ControlPointAttract {
+            control_point: 0,
+            origin: Vec3::ZERO,
+            scale: 100.0,
+            threshold: f32::INFINITY,
+        };
+        attract.apply(&mut p, 0.01, 0.0, 0.0, &cps);
+        assert!(
+            p.velocity.is_finite() && p.velocity.x > 0.0,
+            "{:?}",
+            p.velocity
+        );
+    }
+
+    #[test]
     fn operators_are_compiled_once_per_file() {
         let file = ParticleFile::from_json_str(
             r#"{"maxcount":1,"operator":[{"name":"movement"},{"name":"alphafade"}]}"#,
@@ -1223,7 +2384,85 @@ mod override_tests {
 
 #[cfg(test)]
 mod round13_tests {
-    use super::wrap_turbulence_time;
+    use super::*;
+
+    fn system(json: &str) -> ParticleSystemInstance {
+        ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(
+            ParticleFile::from_json_str(json).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn emit_debt_is_clamped_and_instantaneous_survives_a_late_first_step() {
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":1000000000,"instantaneous":5}]}"#,
+        );
+        sys.step(10.0, Vec3::ZERO);
+        assert!(sys.particles.len() <= 10);
+        assert!(
+            sys.emit_accumulators[0] <= 10.0,
+            "accumulator debt must stay clamped: {}",
+            sys.emit_accumulators[0]
+        );
+
+        let mut late = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":5}]}"#,
+        );
+        late.emit_until = Some(0.001);
+        late.step(1.0, Vec3::ZERO);
+        assert!(!late.emitting);
+        // The step crosses `emit_until`: emission runs up to the deadline within
+        // the step (partial dt), so the instantaneous burst fires now instead of
+        // being discarded with the crossing step.
+        assert!(
+            late.spawned_instantaneous,
+            "crossing step must spend the burst, not discard it"
+        );
+        assert_eq!(late.particles.len(), 5);
+        late.emit_until = None;
+        late.emitting = true;
+        late.step(0.016, Vec3::ZERO);
+        assert_eq!(late.particles.len(), 5);
+    }
+
+    #[test]
+    fn round15_added_emitter_instantaneous_burst_is_resized_and_gates_flag() {
+        // Spec swap adds a second emitter with an instantaneous burst:
+        // its remaining burst is initialised from the new emitter (not
+        // dropped as 0), and the aggregate flag must not be set while
+        // that burst is still unspent (maxcount caps the spend here).
+        let mut sys =
+            system(r#"{"maxcount":3,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":0}]}"#);
+        sys.step(0.016, Vec3::ZERO);
+        assert!(!sys.spawned_instantaneous);
+        sys.spec = std::sync::Arc::new(
+            ParticleFile::from_json_str(
+                r#"{"maxcount":3,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":0},{"name":"boxrandom","rate":0,"instantaneous":5}]}"#,
+            )
+            .unwrap(),
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 3);
+        assert!(
+            !sys.spawned_instantaneous,
+            "added emitter still has unspent burst"
+        );
+        assert_eq!(sys.instantaneous_remaining, vec![0, 2]);
+    }
+
+    #[test]
+    fn f64_clock_does_not_quantise_small_steps_and_ranges_stay_finite() {
+        let mut sys = system(r#"{"maxcount":10,"emitter":[]}"#);
+        sys.elapsed_time_f64 = 16_777_216.0; // 2^24: f32 spacing here is 2
+        for _ in 0..4 {
+            sys.step(0.5, Vec3::ZERO);
+        }
+        assert_eq!(sys.elapsed_time_f64, 16_777_218.0);
+        assert!(sys.rand_range(f32::INFINITY, f32::INFINITY).is_finite());
+        assert!(sys.rand_range(-1e38, 1e38).is_finite());
+        assert!(sys.rand_range(0.0, f32::INFINITY).is_finite());
+        assert!(sys.rand_range(f32::NAN, f32::NAN).is_finite());
+    }
 
     #[test]
     fn turbulence_time_wraps_without_changing_the_phase() {
@@ -1234,6 +2473,323 @@ mod round13_tests {
         assert!((0.0..period).contains(&big));
         assert_eq!(wrap_turbulence_time(0.0, 5.0), 0.0);
         assert_eq!(wrap_turbulence_time(-1.5, 3.0), -4.5);
-        assert_eq!(wrap_turbulence_time(1.0, f32::NAN), 0.0);
+        assert_eq!(wrap_turbulence_time(1.0, f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn vec3_str_parser_saturates_huge_finite_tokens_without_shifting() {
+        // `1e300` parsed as f32 is infinity and used to be dropped, shifting
+        // `2`/`3` into the x/y axes; it saturates to the f32 max instead.
+        assert_eq!(
+            parse_vec3_str("1e300 2 3", Vec3::ZERO),
+            Vec3::new(f32::MAX, 2.0, 3.0)
+        );
+        assert_eq!(
+            parse_vec3_str("-1e300 2 3", Vec3::ZERO),
+            Vec3::new(f32::MIN, 2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn emission_product_overflowing_f32_still_spawns_to_cap() {
+        // rate * override in f32 overflows to infinity (dropped: zero
+        // spawns); in f64 it saturates at the particle cap.
+        let mut sys = system(r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":3e38}]}"#);
+        sys.overrides.rate = 3e38;
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 10);
+        assert!(sys.emit_accumulators[0].is_finite() && sys.emit_accumulators[0] <= 10.0);
+    }
+
+    #[test]
+    fn round12_json_numbers_saturate_and_age_accumulates_in_f64() {
+        // Overflow saturates to the signed f32 bound instead of the default.
+        let spec =
+            ParticleEmitterSpec::from_json(&Value::parse(r#"{"name":"e","rate":1e300}"#).unwrap())
+                .unwrap();
+        assert_eq!(spec.rate, f32::MAX);
+        let spec =
+            ParticleEmitterSpec::from_json(&Value::parse(r#"{"name":"e","rate":-1e300}"#).unwrap())
+                .unwrap();
+        assert_eq!(spec.rate, f32::MIN);
+        let op = Operator::compile(&Value::parse(r#"{"name":"movement","drag":1e300}"#).unwrap());
+        assert!(matches!(op, Operator::Movement { drag, .. } if drag == f32::MAX));
+        assert_eq!(
+            parse_vec3_json(Some(&Value::parse("1e300").unwrap()), Vec3::ZERO),
+            Vec3::splat(f32::MAX)
+        );
+        assert_eq!(
+            parse_vec3_json(Some(&Value::parse("-1e300").unwrap()), Vec3::ZERO),
+            Vec3::splat(f32::MIN)
+        );
+        // f64 direction normalisation keeps tiny axes (f32 length² underflows).
+        assert_eq!(
+            normalize_vec3_f64(Vec3::new(1e-30, 0.0, 0.0)),
+            Vec3::new(1.0, 0.0, 0.0)
+        );
+        // Age accumulates in f64 past the f32 stall point (2^24, spacing 2):
+        // small dt steps still advance and the particle stays alive under a
+        // huge lifetime.
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":1}]}"#,
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 1);
+        sys.particles[0].age = 16_777_216.0;
+        sys.particles[0].lifetime = 1e8;
+        for _ in 0..4 {
+            sys.step(0.5, Vec3::ZERO);
+        }
+        assert_eq!(sys.particles.len(), 1);
+        assert_eq!(sys.particles[0].age, 16_777_218.0);
+    }
+
+    #[test]
+    fn round14_json_saturating_drops_literal_inf_nan_and_resize_recovers() {
+        // Literal inf/nan tokens drop exactly like the string parser
+        // (later components shift left); numeric overflow saturates.
+        let v = Value::parse(r#""inf 2 3""#).unwrap();
+        assert_eq!(
+            parse_vec3_json_saturating(Some(&v), Vec3::ZERO),
+            Vec3::new(2.0, 3.0, 0.0)
+        );
+        let v = Value::parse(r#""NaN 2 3""#).unwrap();
+        assert_eq!(
+            parse_vec3_json_saturating(Some(&v), Vec3::ZERO),
+            Vec3::new(2.0, 3.0, 0.0)
+        );
+        let v = Value::parse(r#""1e999 2 3""#).unwrap();
+        assert_eq!(
+            parse_vec3_json_saturating(Some(&v), Vec3::ZERO),
+            Vec3::new(f32::MAX, 2.0, 3.0)
+        );
+        // A truncated emit_accumulators vec (spec swap / external edit)
+        // resizes back to the emitter count instead of panicking.
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":1000,"instantaneous":0}]}"#,
+        );
+        sys.emit_accumulators.clear();
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.emit_accumulators.len(), 1);
+        assert!(sys.emit_accumulators[0].is_finite());
+    }
+
+    #[test]
+    fn round16_boxrandom_distancemin_exclusion_and_prewarm_remainder() {
+        let mut sys = system(
+            r#"{"maxcount":200,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":200,"distancemin":"50 50 50","distancemax":"100 100 100"}]}"#,
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 200);
+        assert!(
+            sys.particles.iter().all(|p| {
+                !(p.position.x.abs() < 50.0
+                    && p.position.y.abs() < 50.0
+                    && p.position.z.abs() < 50.0)
+            }),
+            "inner box must stay empty"
+        );
+        // Remainder step: 0.09s warm-up at the 0.05 floor simulates
+        // exactly 0.09 (one full chunk + a 0.04 remainder), not 0.10.
+        let sys = ParticleSystemInstance::new(
+            ParticleFile::from_json_str(
+                r#"{"maxcount":10,"starttime":0.09,"emitter":[{"name":"boxrandom","rate":1000}]}"#,
+            )
+            .unwrap(),
+        );
+        assert!(
+            (sys.elapsed_time_f64 - 0.09).abs() < 1e-4,
+            "elapsed {}",
+            sys.elapsed_time_f64
+        );
+    }
+
+    #[test]
+    fn round16_spec_swap_reconciles_derived_state() {
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":1}]}"#,
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert!(sys.spawned_instantaneous);
+        assert!(!sys.worldspace);
+        sys.spec = std::sync::Arc::new(
+            ParticleFile::from_json_str(
+                r#"{"maxcount":10,"flags":1,"controlpoint":[{"id":0,"offset":"7 8 9"}],
+                    "emitter":[{"name":"boxrandom","rate":0,"instantaneous":5}],
+                    "children":[{"name":"c/x.json","type":"static"}]}"#,
+            )
+            .unwrap(),
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert!(sys.worldspace, "flags bit 0 reconciled from swapped spec");
+        assert_eq!(sys.control_points[0], Vec3::new(7.0, 8.0, 9.0));
+        assert_eq!(sys.groups.len(), 1, "children reconciled from swapped spec");
+        assert_eq!(sys.particles.len(), 6, "swapped-in burst fired");
+        assert!(sys.spawned_instantaneous);
+        assert_eq!(sys.instantaneous_remaining, vec![0]);
+    }
+
+    #[test]
+    fn round21_particle_list_caps_vec3_bound_and_worldspace_centers() {
+        // (9) Emitter/controlpoint lists are capped at parse.
+        let emitters = (0..300)
+            .map(|_| r#"{"name":"boxrandom"}"#)
+            .collect::<Vec<_>>()
+            .join(",");
+        let cps = (0..300)
+            .map(|i| format!(r#"{{"id":{},"offset":"1 2 3"}}"#, i % 8))
+            .collect::<Vec<_>>()
+            .join(",");
+        let file = ParticleFile::from_json_str(&format!(
+            r#"{{"maxcount":10,"emitter":[{emitters}],"controlpoint":[{cps}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(file.emitter.len(), MAX_PARTICLE_EMITTERS);
+        assert_eq!(file.controlpoint.len(), MAX_PARTICLE_CONTROL_POINTS);
+        // (10) The vec3 scan stops after a bounded number of tokens:
+        // numbers behind hundreds of junk tokens are not found, and a
+        // single oversized token is skipped unparsed.
+        let junk = format!("{} 1 2 3", "junk ".repeat(500));
+        assert_eq!(parse_vec3_str(&junk, Vec3::ZERO), Vec3::ZERO);
+        let huge = format!("{} 1 2 3", "x".repeat(4096));
+        assert_eq!(parse_vec3_str(&huge, Vec3::ZERO), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(
+            parse_vec3_str("1 2 3", Vec3::ZERO),
+            Vec3::new(1.0, 2.0, 3.0)
+        );
+        // Memoised emitter parses serve the compiled values.
+        let file = ParticleFile::from_json_str(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","origin":"1 2 3","directions":"0 1 0"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(file.emitter[0].origin_vec3(), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(file.emitter[0].directions_vec3(), Vec3::new(0.0, 1.0, 0.0));
+        // (11) Worldspace centers gain the anchor: a vortex centered
+        // at anchor-relative (10,0,0) with anchor (100,0,0) acts on a
+        // particle at absolute (110,10,0) as if at relative (10,10,0).
+        let particle = |position: Vec3| SingleParticle {
+            position,
+            initial_position: position,
+            velocity: Vec3::ZERO,
+            rotation: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            color: Vec3::ONE,
+            initial_color: Vec3::ONE,
+            alpha: 1.0,
+            initial_alpha: 1.0,
+            size: 1.0,
+            initial_size: 1.0,
+            age: 0.0,
+            lifetime: 10.0,
+            noise_seed: 0.0,
+            alive: true,
+            id: 1,
+        };
+        let mut cps = [Vec3::ZERO; 8];
+        cps[0] = Vec3::new(10.0, 0.0, 0.0);
+        let vortex = Operator::Vortex {
+            control_point: 0,
+            offset: Vec3::ZERO,
+            axis: Vec3::Z,
+            inner: 0.0,
+            outer: 250.0,
+            speed_inner: 100.0,
+            speed_outer: 0.0,
+        };
+        let mut p = particle(Vec3::new(110.0, 10.0, 0.0));
+        vortex.apply_with_center_offset(&mut p, 0.01, 0.0, 0.0, &cps, Vec3::new(100.0, 0.0, 0.0));
+        assert!(
+            p.velocity.x < -0.5,
+            "worldspace vortex tangent: {:?}",
+            p.velocity
+        );
+        let attract = Operator::ControlPointAttract {
+            control_point: 0,
+            origin: Vec3::ZERO,
+            scale: 200.0,
+            threshold: 512.0,
+        };
+        let mut p = particle(Vec3::new(110.0, 0.0, 0.0));
+        cps[0] = Vec3::ZERO;
+        attract.apply_with_center_offset(&mut p, 0.01, 0.0, 0.0, &cps, Vec3::ZERO);
+        let wrong = p.velocity.x;
+        let mut p = particle(Vec3::new(110.0, 0.0, 0.0));
+        attract.apply_with_center_offset(&mut p, 0.01, 0.0, 0.0, &cps, Vec3::new(100.0, 0.0, 0.0));
+        assert!(
+            p.velocity.x < -1.8,
+            "worldspace attract: {:?} (wrong-space {wrong})",
+            p.velocity
+        );
+        assert!(wrong > p.velocity.x, "anchor must close the distance");
+    }
+
+    #[test]
+    fn round22_particle_reservation_renderer_cap_and_distance_memo() {
+        // (3) Initial reservation stays small regardless of maxcount.
+        let file = ParticleFile::from_json_str(r#"{"maxcount":10000}"#).unwrap();
+        let inst = ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(file));
+        assert!(
+            inst.particles.capacity() <= 64,
+            "prealloc must stay lazy: {}",
+            inst.particles.capacity()
+        );
+        // (4) Only the first renderer is retained/parsed.
+        let renderers = (0..500)
+            .map(|_| r#"{"name":"r"}"#)
+            .collect::<Vec<_>>()
+            .join(",");
+        let file =
+            ParticleFile::from_json_str(&format!(r#"{{"maxcount":1,"renderer":[{renderers}]}}"#))
+                .unwrap();
+        assert_eq!(file.renderer.len(), 1);
+        // (5) Boxrandom distance values are memoised on the spec.
+        let file = ParticleFile::from_json_str(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","distancemin":"5 6 7","distancemax":"50 60 70"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(file.emitter[0].distancemin_vec3(), Vec3::new(5.0, 6.0, 7.0));
+        assert_eq!(
+            file.emitter[0].distancemax_vec3(),
+            Vec3::new(50.0, 60.0, 70.0)
+        );
+        // (6) Root instances draw distinct seeds/RNG states (no shared
+        // constant `rng_state` across roots of the same file).
+        let shared =
+            std::sync::Arc::new(ParticleFile::from_json_str(r#"{"maxcount":10}"#).unwrap());
+        let a = ParticleSystemInstance::new_unwarmed(shared.clone());
+        let b = ParticleSystemInstance::new_unwarmed(shared);
+        assert_ne!(a.instance_seed, b.instance_seed);
+        assert_ne!(a.rng_state, b.rng_state);
+    }
+
+    #[test]
+    fn round24_partial_prewarm_grant_refunds_remainder() {
+        // maxcount 10, starttime 1.0: the prewarm wants 20 steps
+        // (charge 200). A 105 budget grants 10 whole steps and the
+        // 5-unit remainder must return to the shared budget instead
+        // of draining it to 0 for every later tree prewarm.
+        let mut sys =
+            system(r#"{"maxcount":10,"starttime":1.0,"emitter":[{"name":"boxrandom","rate":1}]}"#);
+        sys.prewarm_budget
+            .store(105, std::sync::atomic::Ordering::Relaxed);
+        sys.prewarm();
+        assert_eq!(
+            sys.prewarm_budget
+                .load(std::sync::atomic::Ordering::Relaxed),
+            5,
+            "unused grant remainder must be refunded"
+        );
+        // A grant below one whole step refunds in full (steps == 0
+        // early return must not keep the drained budget).
+        let mut sys =
+            system(r#"{"maxcount":10,"starttime":1.0,"emitter":[{"name":"boxrandom","rate":1}]}"#);
+        sys.prewarm_budget
+            .store(7, std::sync::atomic::Ordering::Relaxed);
+        sys.prewarm();
+        assert_eq!(
+            sys.prewarm_budget
+                .load(std::sync::atomic::Ordering::Relaxed),
+            7
+        );
     }
 }

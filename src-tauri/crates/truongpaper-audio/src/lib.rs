@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 pub mod sound_layer;
 pub use sound_layer::{
     effective_volume, plan_scene_sounds, select_sound_path, SceneSoundPlayer, SoundLayerPlan,
-    SoundPlaybackMode,
+    SoundPlaybackMode, MAX_DECODED_SOUND_BYTES, MAX_SOUND_CANDIDATES_PER_LAYER,
+    MAX_SOUND_FILE_BYTES, MAX_SOUND_LAYER_BYTES, MAX_SOUND_PLAN_BYTES,
 };
 
 /// FFT window length in samples.
@@ -96,6 +97,14 @@ impl StereoRingBuffer {
         }
     }
 
+    /// Clears all buffered PCM back to the freshly-constructed silence state
+    /// (zero-filled deques, `last_write` long ago so snapshots read as silence).
+    /// Used when the worker pauses: resetting only the analyzer would let the
+    /// pre-pause PCM ghost back on the first post-resume tick from the ring.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
     /// Pushes interleaved PCM (`channels` samples per frame). Mono is duplicated to both sides.
     pub fn push_interleaved(&mut self, data: &[f32], channels: usize) {
         if channels == 0 {
@@ -103,6 +112,10 @@ impl StereoRingBuffer {
         }
         // Only the newest `FFT_SIZE` frames can survive, so skip the older ones outright.
         let frames = data.len() / channels;
+        if frames == 0 {
+            // An empty push carries no samples: it must not refresh the silence watchdog.
+            return;
+        }
         let keep = frames.min(FFT_SIZE);
         let data = &data[(frames - keep) * channels..frames * channels];
         let overflow = (self.left.len() + keep).saturating_sub(FFT_SIZE);
@@ -193,6 +206,12 @@ pub struct SpectrumAnalyzer {
 
 impl SpectrumAnalyzer {
     pub fn new(sample_rate: f32) -> Self {
+        // Non-finite/non-positive rates would collapse every band edge: fall back to 48 kHz.
+        let sample_rate = if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate
+        } else {
+            48_000.0
+        };
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
         let hann_window = (0..FFT_SIZE)
@@ -216,6 +235,16 @@ impl SpectrumAnalyzer {
 
     pub fn sample_rate(&self) -> f32 {
         self.sample_rate
+    }
+
+    /// Clears all analyzer state (smoothed bands and magnitude history) back to
+    /// silence. Used when the worker pauses: without it, the first post-resume
+    /// tick decays a stale pre-pause `prev_frame` and ghosts the old spectrum
+    /// back onto the screen.
+    pub fn reset(&mut self) {
+        self.prev_frame = AudioSpectrumFrame::default();
+        self.mag_left.fill(0.0);
+        self.mag_right.fill(0.0);
     }
 
     pub fn process_stereo_pcm(
@@ -334,6 +363,11 @@ impl AudioTicker {
         }
     }
 
+    /// Drops all analyzer state (see [`SpectrumAnalyzer::reset`]).
+    pub fn reset(&mut self) {
+        self.analyzer.reset();
+    }
+
     /// One tick using the real clock. Feeds silence when the ring is stale (watchdog).
     pub fn tick(&mut self, sensitivity_gain: f32) -> AudioSpectrumFrame {
         self.tick_at(Instant::now(), sensitivity_gain)
@@ -429,6 +463,11 @@ impl AudioWorkerHandle {
         self.shared.tick_hz.store(hz.to_bits(), Ordering::Relaxed);
     }
 
+    /// Wakes a paused worker immediately (clears the 250 ms poll delay on resume).
+    pub fn resume(&self) {
+        self.shared.waker.unpark();
+    }
+
     /// Asks the ticker thread to exit (the capture backend is stopped with it).
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -472,6 +511,12 @@ where
             let mut health_at = Instant::now() + HEALTH_CHECK_PERIOD;
             let mut next_deadline = Instant::now();
             let mut published_silence = false;
+            // Ring/analyzer reset done for the current pause: tracked separately from
+            // `published_silence`, which is already `true` when the last pre-pause tick
+            // happened to be silent — that must not skip the ring reset (PCM pushed
+            // since that tick, e.g. by an external injector, would otherwise ghost
+            // back on resume).
+            let mut pause_reset_done = false;
             while !stop_for_thread.load(Ordering::Relaxed) {
                 if all_monitors_paused.load(Ordering::Relaxed) {
                     if running {
@@ -480,11 +525,33 @@ where
                         }
                         running = false;
                     }
+                    // Publish silence while paused (once per pause): otherwise readers
+                    // keep the last pre-pause spectrum frozen on screen indefinitely.
+                    // Reset the analyzer AND the ring buffer too, so neither the stale
+                    // pre-pause frame nor the pre-pause PCM can ghost back (decaying)
+                    // on the first tick after resume.
+                    if !pause_reset_done {
+                        ticker.reset();
+                        ring_for_thread.lock().reset();
+                        pause_reset_done = true;
+                        if !published_silence {
+                            latest_frame.store(Arc::new(AudioSpectrumFrame::default()));
+                            published_silence = true;
+                        }
+                    }
                     std::thread::park_timeout(PAUSED_POLL);
                     next_deadline = Instant::now();
                     retry_at = next_deadline;
                     continue;
                 }
+                if pause_reset_done {
+                    // PCM pushed after the pause-entry reset (in-flight callback or
+                    // external injector during pause) must not ghost into the first
+                    // post-resume tick: reset ring + analyzer again on resume.
+                    ticker.reset();
+                    ring_for_thread.lock().reset();
+                }
+                pause_reset_done = false;
                 let now = Instant::now();
                 if let Some(b) = backend.as_mut() {
                     if running && now >= health_at {
@@ -502,7 +569,7 @@ where
                                 running = true;
                                 warned = false;
                                 health_at = now + HEALTH_CHECK_PERIOD;
-                                if sr > 0.0 {
+                                if sr.is_finite() && sr > 0.0 {
                                     if (sr - sample_rate).abs() > f32::EPSILON {
                                         sample_rate = sr;
                                         ticker = AudioTicker::new(
@@ -643,9 +710,15 @@ mod cpal_backend {
                 return true;
             }
             // The default device (Windows) / first loopback device (macOS) changed.
+            // Only a definite change counts: a missing current name (device query
+            // failed) against a stored name is NOT a change — treating `None` as
+            // different would restart-loop against the same device every health check.
             let host = cpal::default_host();
             let current = find_device(&host).and_then(|(device, _)| device.name().ok());
-            current != self.device_name
+            match (&current, &self.device_name) {
+                (Some(current), Some(stored)) => current != stored,
+                _ => false,
+            }
         }
     }
 

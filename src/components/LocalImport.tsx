@@ -1,62 +1,452 @@
 // "Import from computer…": copies a Wallpaper Engine item folder or a video file into the
 // library through `library_import_local`, then selects the new item. The two choices live in a
 // small menu so opening it never shifts the page layout.
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { FolderInput } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store/useAppStore';
+import { CancelledError } from '../store/feedback';
+import type { WallpaperItem } from '../types/ipc';
 
 const VIDEO_FILTER = [{ name: 'Video', extensions: ['mp4', 'webm', 'mov', 'mkv'] }];
 
-export const LocalImport: React.FC<{ onStatus?: (message: string | null) => void; label?: string }> = ({ onStatus, label = 'Import from computer…' }) => {
+/** Busy is shared by every LocalImport instance (the Library shows two at once in its
+ *  empty state): one import makes all of them inert, however they were started. */
+let sharedBusy = false;
+const busyListeners = new Set<() => void>();
+const setSharedBusy = (value: boolean) => {
+  if (sharedBusy === value) return;
+  sharedBusy = value;
+  busyListeners.forEach((listener) => listener());
+};
+const subscribeBusy = (listener: () => void) => {
+  busyListeners.add(listener);
+  return () => { busyListeners.delete(listener); };
+};
+const useSharedBusy = () => useSyncExternalStore(subscribeBusy, () => sharedBusy, () => sharedBusy);
+
+export const LocalImport: React.FC<{
+  onStatus?: (message: string | null) => void;
+  /** Error channel: when given, failures go here instead of through onStatus. */
+  onError?: (message: string) => void;
+  /** Called with the imported item after a successful import. */
+  onImported?: (item: WallpaperItem) => void;
+  label?: string;
+}> = ({ onStatus, onError, onImported, label = 'Import from computer…' }) => {
   const importLocalWallpaper = useAppStore((s) => s.importLocalWallpaper);
   const [choosing, setChoosing] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const busy = useSharedBusy();
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const root = useRef<HTMLSpanElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  // WebKit does not focus a button on mousedown, so pressing a menu item first
+  // blurs the previously focused control with relatedTarget null — before the
+  // click that picks. Record pointerdowns inside the menu so that blur is
+  // treated as internal instead of unmounting the menu under the press.
+  const menuPointerDownRef = useRef(false);
+  // Press that started on a menu ITEM (vs on the trigger/padding): a
+  // drag-off release or a pointercancel after such a press closes the menu.
+  const menuItemPressRef = useRef(false);
+  const pressedItemRef = useRef<HTMLElement | null>(null);
+  // Press origin inside the root for non-item presses (trigger/padding):
+  // a drag-off release from those must close the menu too.
+  const pressedInsideRef = useRef<HTMLElement | null>(null);
+  const pressedPointerIdRef = useRef<number | null>(null);
+  const pressTokenRef = useRef(0);
+  const clearItemPress = () => {
+    menuPointerDownRef.current = false;
+    menuItemPressRef.current = false;
+    pressedItemRef.current = null;
+    pressedInsideRef.current = null;
+    pressedPointerIdRef.current = null;
+    pressTokenRef.current += 1;
+  };
+
+  // A cancellation (CancelledError from the store, e.g. a tombstone-suppressed
+  // import) must stay silent: extracting only its message destroyed the
+  // instanceof identity downstream toast.error relies on, producing a
+  // spurious red "Cancelled" toast. Check identity/name BEFORE extracting.
+  const isCancelled = (err: unknown): boolean => {
+    try { if (err instanceof CancelledError) return true; } catch { /* fall through to the name check */ }
+    try { return (err as { name?: unknown } | null)?.name === 'CancelledError'; } catch { return false; }
+  };
+  // A throwing parent callback must never escape the import flow (it would
+  // strand the busy mark / skip the refocus): report guarded.
+  const reportError = (message: string) => {
+    try { if (onError) onError(message); else onStatus?.(message); } catch { /* parent callback threw: swallowed */ }
+  };
+  // Away tracking for the import flight: a pointer/wheel/touch/scroll/
+  // focus/keyboard-scroll move OUTSIDE this import during the flight ends
+  // the settle refocus below — without it, a click on a non-focusable
+  // element (focus on <body>, no focusin) let the settle steal focus back
+  // to the trigger and scroll it into view after the user moved on.
+  const importInFlightRef = useRef(false);
+  const importAwayRef = useRef(false);
+  // Held-Escape repeat suppression: the first Escape closes the menu and
+  // unregisters its handler, so auto-repeat keydowns would sail through to
+  // the DetailsDrawer beneath and close it too. The guard stays armed
+  // until the Escape keyUP, swallowing repeats at capture phase meanwhile.
+  const suppressEscapeRepeatRef = useRef(false);
+  const suppressEscapeTimerRef = useRef<number | null>(null);
+  const clearSuppressEscapeGuard = () => {
+    suppressEscapeRepeatRef.current = false;
+    if (suppressEscapeTimerRef.current !== null) {
+      window.clearTimeout(suppressEscapeTimerRef.current);
+      suppressEscapeTimerRef.current = null;
+    }
+  };
+  // (Re)arm the held-Escape guard and refresh its failsafe: while the key
+  // is physically held, auto-repeats keep arriving and keep pushing the
+  // failsafe out, so repeats stay swallowed indefinitely; once repeats
+  // stop (keyup missed elsewhere), the failsafe expires 5s after the LAST
+  // repeat instead of mid-hold.
+  const armSuppressEscapeGuard = () => {
+    suppressEscapeRepeatRef.current = true;
+    if (suppressEscapeTimerRef.current !== null) window.clearTimeout(suppressEscapeTimerRef.current);
+    suppressEscapeTimerRef.current = window.setTimeout(clearSuppressEscapeGuard, 5000);
+  };
+  useEffect(() => {
+    const outside = (event: Event) => !(event.target instanceof Node && root.current?.contains(event.target));
+    const onAway = (event: Event) => {
+      if (importInFlightRef.current && outside(event)) importAwayRef.current = true;
+    };
+    const onScrollKey = (event: Event) => {
+      if (!importInFlightRef.current) return;
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      importAwayRef.current = true;
+    };
+    const onEscapeDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || !suppressEscapeRepeatRef.current) return;
+      // Keyed on repeat state, not the armed flag alone: a FRESH (non-repeat)
+      // Escape after a missed keyup is a new press — disarm and let it pass
+      // instead of dead-pressing it once. Only auto-repeats of the original
+      // held press are swallowed, and each one refreshes the failsafe so a
+      // still-held key stays suppressed well past the original 5s bound.
+      if (!event.repeat) { clearSuppressEscapeGuard(); return; }
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      armSuppressEscapeGuard();
+    };
+    const onEscapeUp = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') clearSuppressEscapeGuard();
+    };
+    // A missed keyup (key released in another app, a native dialog or an
+    // iframe swallowed it) must not leave the guard armed forever,
+    // swallowing the next FRESH Escape: window blur / page-hide clear it,
+    // and the failsafe timeout armed in the choosing effect bounds it
+    // even when neither fires.
+    const onWindowBlur = () => clearSuppressEscapeGuard();
+    const onVisibility = () => { if (document.visibilityState === 'hidden') clearSuppressEscapeGuard(); };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onAway, true);
+    document.addEventListener('touchmove', onAway, true);
+    document.addEventListener('scroll', onAway, true);
+    document.addEventListener('focusin', onAway, true);
+    document.addEventListener('keydown', onScrollKey, true);
+    document.addEventListener('keydown', onEscapeDown, true);
+    document.addEventListener('keyup', onEscapeUp, true);
+    window.addEventListener('keyup', onEscapeUp, true);
+    window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('touchmove', onAway, true);
+      document.removeEventListener('scroll', onAway, true);
+      document.removeEventListener('focusin', onAway, true);
+      document.removeEventListener('keydown', onScrollKey, true);
+      document.removeEventListener('keydown', onEscapeDown, true);
+      document.removeEventListener('keyup', onEscapeUp, true);
+      window.removeEventListener('keyup', onEscapeUp, true);
+      window.removeEventListener('blur', onWindowBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearSuppressEscapeGuard();
+    };
+  }, []);
+  // Focus only once the trigger is enabled again (the busy render disables it),
+  // and only reclaim focus that is still unsettled on <body> (or was on the
+  // trigger when the import started and has not since landed on a real
+  // control): an unconditional refocus would steal focus mid-interaction
+  // from wherever the user has put it while the import ran. A recorded
+  // away move during the flight cancels the reclaim entirely.
+  const refocusTrigger = (hadTriggerFocusAtStart = false) => {
+    const focus = () => {
+      if (importAwayRef.current) return;
+      if (document.activeElement === document.body || (hadTriggerFocusAtStart && document.activeElement === document.body)) {
+        triggerRef.current?.focus();
+      }
+    };
+    if (importAwayRef.current) return;
+    if (document.activeElement !== document.body && !hadTriggerFocusAtStart) return;
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus);
+    else window.setTimeout(focus, 0);
+  };
 
   useEffect(() => {
     if (!choosing) return;
     const away = (event: Event) => { if (!root.current?.contains(event.target as Node)) setChoosing(false); };
-    const key = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); setChoosing(false); } };
+    const key = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        // Auto-repeat of the held Escape that is closing this menu: swallow
+        // it (and keep swallowing via the mount-level guard until keyup)
+        // instead of letting repeats reach the drawer beneath.
+        if (event.repeat) return;
+        // Arm the guard (failsafe refreshed by every repeat the mount-level
+        // handler swallows, so a long hold stays suppressed; a missed keyup
+        // still bounds it, and the next FRESH Escape disarms upstream).
+        armSuppressEscapeGuard();
+        setChoosing(false);
+        triggerRef.current?.focus();
+      }
+    };
+    const pointerDown = (event: Event) => {
+      const pe = event as PointerEvent;
+      const pid = typeof pe.pointerId === 'number' ? pe.pointerId : null;
+      // Ignore other pointers/buttons: a second finger (or a non-primary
+      // mouse button) must not hijack the tracked press.
+      if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
+      if (pe.pointerType === 'mouse' && typeof pe.button === 'number' && pe.button !== 0) return;
+      const target = event.target;
+      // Internal includes the TRIGGER: with focus inside the menu, a trigger
+      // press blurts the focused item to null before the click — treating it
+      // as internal lets that click toggle the menu closed on the first try
+      // instead of closing on blur and reopening on click.
+      menuPointerDownRef.current = !!(target instanceof Node && root.current?.contains(target));
+      const item = target instanceof Element ? target.closest<HTMLElement>('.menu-popover .menu-item') : null;
+      pressedItemRef.current = item;
+      // Track the press origin for ALL presses inside the root: an item
+      // press uses the item element, a trigger/popover-padding press uses
+      // the trigger/popover surface — so a drag-off release closes whenever
+      // the press began inside the popover/trigger (the rect check in
+      // pointerUp), not only for item-origin presses.
+      const insideEl = item && root.current?.contains(item) ? item
+        : target instanceof Element && root.current?.contains(target)
+          ? ((target.closest('.menu-popover') ?? triggerRef.current) as HTMLElement | null)
+          : null;
+      pressedInsideRef.current = insideEl;
+      menuItemPressRef.current = !!item;
+      pressedPointerIdRef.current = pid;
+      pressTokenRef.current += 1;
+    };
+    const pointerUp = (event: Event) => {
+      const pe = event as PointerEvent;
+      const pid = typeof pe.pointerId === 'number' ? pe.pointerId : null;
+      if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
+      // Ignore non-primary button releases (a right-button pointerup must
+      // not hijack/close the tracked left-button press), like pointerdown.
+      if (pe.pointerType === 'mouse' && typeof pe.button === 'number' && pe.button !== 0) return;
+      // Drag-off release: pressed on a menu item, released anywhere else
+      // (another item, menu padding, outside the popover) — no click will
+      // land on the pressed item, so close rather than leave a stale open
+      // menu. Implicit pointer capture retargets this pointerup to the
+      // pressed item, so also check the release COORDINATES against its
+      // rect (capture-phase listener, as registered below).
+      const pressedItem = pressedItemRef.current;
+      if (menuItemPressRef.current && pressedItem) {
+        const target = event.target;
+        const releaseItem = target instanceof Element ? target.closest('.menu-item') : null;
+        const rect = pressedItem.getBoundingClientRect();
+        const withinRect = typeof pe.clientX === 'number' && typeof pe.clientY === 'number'
+          ? pe.clientX >= rect.left && pe.clientX <= rect.right && pe.clientY >= rect.top && pe.clientY <= rect.bottom
+          : true;
+        if (releaseItem !== pressedItem || !withinRect) {
+          clearItemPress();
+          setChoosing(false);
+          return;
+        }
+      }
+      // Drag-off release for trigger/padding-origin presses too: pressed
+      // inside the root (not on an item), released outside the pressed
+      // element's rect — no click will land, so close rather than leave
+      // a stale open menu.
+      const pressedInside = pressedInsideRef.current;
+      if (pressedInside && !menuItemPressRef.current) {
+        const rect = pressedInside.getBoundingClientRect();
+        const withinRect = typeof pe.clientX === 'number' && typeof pe.clientY === 'number'
+          ? pe.clientX >= rect.left && pe.clientX <= rect.right && pe.clientY >= rect.top && pe.clientY <= rect.bottom
+          : true;
+        if (!withinRect) {
+          clearItemPress();
+          setChoosing(false);
+          return;
+        }
+      }
+      const token = pressTokenRef.current;
+      window.setTimeout(() => {
+        // Cancellable by token: a newer press supersedes this cleanup.
+        if (pressTokenRef.current !== token) return;
+        menuPointerDownRef.current = false;
+        menuItemPressRef.current = false;
+        pressedItemRef.current = null;
+        pressedInsideRef.current = null;
+        pressedPointerIdRef.current = null;
+      }, 0);
+    };
+    const pointerCancel = (event: Event) => {
+      const pid = typeof (event as PointerEvent).pointerId === 'number' ? (event as PointerEvent).pointerId : null;
+      if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
+      clearItemPress();
+      setChoosing(false);
+    };
+    // Release outside the window may never reach the document: window
+    // blur / page hide closes and clears the press state.
+    const windowBlur = () => { clearItemPress(); setChoosing(false); };
+    const visibility = () => { if (document.hidden) { clearItemPress(); setChoosing(false); } };
+    const focusOut = (event: FocusEvent) => {
+      // Tabbing past the last item (or focus leaving the popover any other way) closes it,
+      // so aria-expanded never reports an open menu that focus has already left.
+      // A null-relatedTarget blur caused by a pointerdown on a menu item is
+      // internal (WebKit menuitem press, see menuPointerDownRef): ignore it so
+      // the click still lands and picks instead of unmounting the menu first.
+      if (!event.relatedTarget && menuPointerDownRef.current) return;
+      if (root.current && !(event.relatedTarget instanceof Node && root.current.contains(event.relatedTarget))) {
+        clearItemPress();
+        setChoosing(false);
+      }
+    };
     document.addEventListener('pointerdown', away);
+    document.addEventListener('pointerdown', pointerDown, true);
+    document.addEventListener('pointerup', pointerUp, true);
+    document.addEventListener('pointercancel', pointerCancel, true);
     document.addEventListener('keydown', key, true);
-    return () => { document.removeEventListener('pointerdown', away); document.removeEventListener('keydown', key, true); };
+    document.addEventListener('focusout', focusOut);
+    window.addEventListener('blur', windowBlur);
+    document.addEventListener('visibilitychange', visibility);
+    return () => {
+      document.removeEventListener('pointerdown', away);
+      document.removeEventListener('pointerdown', pointerDown, true);
+      document.removeEventListener('pointerup', pointerUp, true);
+      document.removeEventListener('pointercancel', pointerCancel, true);
+      document.removeEventListener('keydown', key, true);
+      document.removeEventListener('focusout', focusOut);
+      window.removeEventListener('blur', windowBlur);
+      document.removeEventListener('visibilitychange', visibility);
+      clearItemPress();
+    };
+  }, [choosing]);
+
+  // Opening by mouse does not focus anything inside the popover in
+  // WKWebView (buttons take no click focus): focus the first menu item so
+  // Tab/focusin dismissal and keyboard operation work from the menu.
+  // Keyboard-open focus intent: ArrowDown on the trigger opens to the first
+  // item, ArrowUp to the last (consumed by the mount effect below).
+  const menuOpenFocusLastRef = useRef(false);
+  useEffect(() => {
+    if (!choosing) return;
+    const items = [...(root.current?.querySelectorAll<HTMLElement>('.menu-popover .menu-item:not(:disabled)') ?? [])];
+    const target = (menuOpenFocusLastRef.current ? items[items.length - 1] : items[0])
+      ?? root.current?.querySelector<HTMLElement>('.menu-popover .menu-item')
+      ?? triggerRef.current;
+    menuOpenFocusLastRef.current = false;
+    target?.focus();
   }, [choosing]);
 
   const pick = async (kind: 'folder' | 'video') => {
+    if (busyRef.current) return;
+    importInFlightRef.current = true;
+    importAwayRef.current = false;
     setChoosing(false);
-    let selected: string | string[] | null;
+    // Shared busy BEFORE the file dialog opens: while the dialog is up the
+    // other LocalImport instance must stay inert too, instead of opening a
+    // second dialog over it. The finally below clears it on every path
+    // (dialog error, cancel, import success/failure) and refocuses.
+    setSharedBusy(true);
+    let hadTriggerFocusAtStart = document.activeElement === triggerRef.current;
     try {
-      selected = kind === 'folder'
-        ? await open({ directory: true, multiple: false, title: 'Choose a Wallpaper Engine item folder' })
-        : await open({ directory: false, multiple: false, filters: VIDEO_FILTER, title: 'Choose a video' });
-    } catch (err) {
-      onStatus?.(err instanceof Error ? err.message : String(err));
-      return;
-    }
-    const path = Array.isArray(selected) ? selected[0] : selected;
-    if (!path) return;
-    setBusy(true);
-    onStatus?.('Copying into your library…');
-    try {
-      const item = await importLocalWallpaper(path);
-      onStatus?.(`Imported “${item.title}”.`);
-    } catch (err) {
-      onStatus?.(err instanceof Error ? err.message : String(err));
+      let selected: string | string[] | null;
+      try {
+        selected = kind === 'folder'
+          ? await open({ directory: true, multiple: false, title: 'Choose a Wallpaper Engine item folder' })
+          : await open({ directory: false, multiple: false, filters: VIDEO_FILTER, title: 'Choose a video' });
+      } catch (err) {
+        if (!isCancelled(err)) reportError(err instanceof Error ? err.message : String(err));
+        hadTriggerFocusAtStart = true;
+        return;
+      }
+      const path = Array.isArray(selected) ? selected[0] : selected;
+      if (!path) { hadTriggerFocusAtStart = true; return; }
+      hadTriggerFocusAtStart = document.activeElement === triggerRef.current;
+      let importedItem: WallpaperItem | null = null;
+      try {
+        // The "Copying" status in its OWN try before the import: a throwing
+        // onStatus must never block (or be reported as failing) the import.
+        try { onStatus?.('Copying into your library…'); } catch { /* status only */ }
+        importedItem = await importLocalWallpaper(path);
+      } catch (err) {
+        if (!isCancelled(err)) reportError(err instanceof Error ? err.message : String(err));
+      }
+      // Success callbacks OUTSIDE the import try/catch, each in its own
+      // try: the import succeeded, so a throwing onImported must not be
+      // reported as an import failure nor swallow the success status (and
+      // vice versa).
+      if (importedItem) {
+        try { onImported?.(importedItem); } catch { /* success already landed */ }
+        try { onStatus?.(`Imported “${importedItem.title}”.`); } catch { /* status only */ }
+      }
     } finally {
-      setBusy(false);
+      importInFlightRef.current = false;
+      setSharedBusy(false);
+      refocusTrigger(hadTriggerFocusAtStart);
     }
   };
 
   return (
-    <span className="local-import" ref={root}>
-      <button type="button" className="button" aria-haspopup="menu" aria-expanded={choosing} disabled={busy} onClick={() => setChoosing((v) => !v)}>
+    <span className="local-import" ref={root}
+      onKeyDown={(event) => {
+        // Enter/Space auto-repeat guard for ANY focused descendant (trigger
+        // AND menuitems — the trigger's own guard below covers only itself):
+        // a held key must not machine-gun picks or menu toggles.
+        if (event.repeat && (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar')) event.preventDefault();
+        // Menu keyboard navigation (role=menu): ArrowDown on the closed
+        // trigger opens the menu to the first item; while open, arrows move
+        // (wrapping) between items and Home/End jump to the ends.
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
+          if (!choosing) {
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+            event.preventDefault();
+            menuOpenFocusLastRef.current = event.key === 'ArrowUp';
+            setChoosing(true);
+            return;
+          }
+          const items = [...(root.current?.querySelectorAll<HTMLElement>('.menu-popover .menu-item:not(:disabled)') ?? [])];
+          if (items.length === 0) return;
+          event.preventDefault();
+          const at = items.indexOf(document.activeElement as HTMLElement);
+          const next = event.key === 'Home' ? 0
+            : event.key === 'End' ? items.length - 1
+              : event.key === 'ArrowDown' ? (at < 0 ? 0 : (at + 1) % items.length)
+                : (at < 0 ? items.length - 1 : (at - 1 + items.length) % items.length);
+          items[next]?.focus();
+        }
+      }}>
+      <button ref={triggerRef} type="button" className="button" aria-haspopup="menu" aria-expanded={choosing} disabled={busy}
+        onKeyDown={(event) => {
+          // Holding Enter/Space must not machine-gun the menu open/closed
+          // on auto-repeat clicks: only the initial press activates.
+          if (event.repeat && (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar')) event.preventDefault();
+        }}
+        onClick={() => {
+          const next = !choosing;
+          setChoosing(next);
+          // Closing via the trigger: the focused menu item unmounts, so
+          // hand focus back to the trigger instead of dropping to <body>
+          // (WKWebView buttons take no click focus on their own).
+          if (!next) triggerRef.current?.focus();
+        }}>
         <FolderInput size={14} />{busy ? 'Importing…' : label}
       </button>
       {choosing && (
         <div className="menu-popover" role="menu" aria-label="Import from computer">
-          <button type="button" role="menuitem" className="menu-item" onClick={() => void pick('folder')}>Folder with project.json</button>
-          <button type="button" role="menuitem" className="menu-item" onClick={() => void pick('video')}>Video file</button>
+          <button type="button" role="menuitem" className="menu-item" disabled={busy} onClick={() => void pick('folder')}>Folder with project.json</button>
+          <button type="button" role="menuitem" className="menu-item" disabled={busy} onClick={() => void pick('video')}>Video file</button>
         </div>
       )}
     </span>

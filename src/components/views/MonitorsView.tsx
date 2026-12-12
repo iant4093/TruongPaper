@@ -1,15 +1,26 @@
 // src/components/views/MonitorsView.tsx
 // View 4: "Monitors & Fit" View
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Copy, Lock } from 'lucide-react';
 import { currentWallpaperForMonitor, useAppStore } from '../../store/useAppStore';
 import { sourceFromKey, sourceKey } from '../../lib/format';
-import { toast } from '../../store/feedback';
+import { CancelledError, toast } from '../../store/feedback';
 import { Dropdown } from '../Dropdown';
-import type { MonitorInfo, WallpaperSource } from '../../types/ipc';
+import type { AppSettings, MonitorInfo, PhotoItem, PhotoStatus, WallpaperItem, WallpaperSource } from '../../types/ipc';
 import { wallpaperWrites } from '../../lib/writeQueue';
 import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
+import { ensureApplicationTrusted, isApplicationTrusted } from '../applicationTrust';
+import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
+
+/** Display name with a stable fallback when the backend sends an empty one. */
+export const monitorLabel = (m: MonitorInfo) => m.name?.trim() || m.monitorId || 'Display';
+/** The primary display's reported refresh rate (“165 Hz”), or null when none is reported.
+ *  The payload cannot distinguish a measured rate from a 60 Hz fallback, so the label
+ *  makes no “measured” claim. The backend sends the primary's rate on every monitor,
+ *  so only the primary row may show it. */
+export const refreshRateLabel = (m: MonitorInfo) =>
+  m.isPrimary && Number.isFinite(m.refreshRateHz) && m.refreshRateHz > 0 ? `${Math.round(m.refreshRateHz)} Hz` : null;
 
 export function describeSource(
   source: WallpaperSource,
@@ -27,23 +38,139 @@ export function describeSource(
   }
 }
 
+/**
+ * The photo a spanned source actually shows when it reached the span source
+ * (primary/origin) via routing: a playlist/photo apply to a secondary lands
+ * its runtime on the span source, but its `photoStatus` entry stays keyed by
+ * the secondary apply target — so the primary-keyed lookup misses a photo
+ * that is plainly on screen. Only the EXACT routed target counts: the other
+ * display whose active source is exactly this source (same source key).
+ * Any-display first-match fallbacks (any playlist, any resolved photo, any
+ * photoStatus entry) could attribute another display's photo to this span.
+ * When the exact target's resolved photo is suppressed (e.g. an active
+ * wallpaper id), its direct photoStatus entry is the fallback — for both
+ * playlist and photo_api sources.
+ */
+export function routedSpanPhoto(
+  source: MonitorInfo | null,
+  monitors: MonitorInfo[],
+  wallpapers: WallpaperItem[],
+  photoStatus: PhotoStatus | null,
+): PhotoItem | null {
+  if (!source || (source.activeSource.kind !== 'playlist' && source.activeSource.kind !== 'photo_api')) return null;
+  const candidates = monitors.filter((m) => m.monitorId !== source.monitorId);
+  const resolvedPhoto = (m: MonitorInfo): PhotoItem | null =>
+    currentWallpaperForMonitor(m, wallpapers, photoStatus).photo ?? null;
+  // Check EVERY exact-source candidate: the first match's resolved/direct
+  // photo being null (suppressed resolved photo, no direct entry keyed by
+  // it) must not stop the search — a later display carrying the same
+  // exact source may hold the on-screen photo. Resolved photos are checked
+  // across ALL candidates before any direct photoStatus entry: a later
+  // candidate's resolved (actually-on-screen) photo takes precedence over
+  // an earlier candidate's direct entry. Among candidates, the photo
+  // actually on the span source is the LATEST routed one: the most
+  // recently shown entry (greatest lastShownAt; on a tie the later
+  // candidate in the list), not the first exact candidate — an earlier
+  // secondary's entry is the stale leftover of a superseded routed apply.
+  const exacts = candidates.filter((m) => sourceKey(m.activeSource) === sourceKey(source.activeSource));
+  const latestPhoto = (photos: Array<PhotoItem | null>): PhotoItem | null => {
+    let best: PhotoItem | null = null;
+    let bestTime = -Infinity;
+    for (const photo of photos) {
+      if (!photo) continue;
+      const time = photo.lastShownAt ?? -Infinity;
+      if (time >= bestTime) { best = photo; bestTime = time; }
+    }
+    return best;
+  };
+  // Newest across BOTH kinds unified: a fresher direct entry outranks an
+  // older resolved photo (and vice versa) — resolved-first would keep a
+  // stale resolved picture over the latest routed one.
+  return latestPhoto(exacts.flatMap((exact) => [
+    resolvedPhoto(exact),
+    photoStatus?.currentPhotoByMonitor?.[exact.monitorId] ?? null,
+  ]));
+}
+
+/** Span eligibility of a source monitor, from routed state: a scene on the
+ *  source, its own photo, or a routed playlist/photo entry under the apply
+ *  target all prove the source can be drawn spanned. */
+export function isSpanEligibleMonitor(
+  source: MonitorInfo | null,
+  monitors: MonitorInfo[],
+  wallpapers: WallpaperItem[],
+  photoStatus: PhotoStatus | null,
+): boolean {
+  if (!source) return false;
+  if (source.activeSource.kind === 'photo_api') return true;
+  const { wallpaper: item, photo: itemPhoto } = currentWallpaperForMonitor(source, wallpapers, photoStatus);
+  if (item) return item.type === 'scene';
+  if (itemPhoto) return true;
+  // A scene stretches; a playlist photo-draw (no workshop item) is a photo —
+  // including one whose photoStatus entry is keyed by the routed target.
+  return routedSpanPhoto(source, monitors, wallpapers, photoStatus) !== null;
+}
+
 const DIAGRAM_HEIGHT = 170;
 
 /** Per-display volume: updates the store on every tick, debounces the backend write. */
-const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) => void }> = ({ monitor, onError }) => {
+const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) => void; onSuccess?: () => void }> = ({ monitor, onError, onSuccess }) => {
   const { monitorId } = monitor;
   const key = `monitor-volume:${monitorId}`;
-  useEffect(() => () => wallpaperWrites.flush(key), [key]);
+  // Settlements are tagged to this monitor + tick: a stale tick (or a settlement
+  // landing after the user switched displays) must not speak for the current one.
+  const changeSeq = useRef(0);
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; wallpaperWrites.flush(key); };
+  }, [key]);
   const value = monitor.volume ?? 1;
   const change = (volume: number) => {
+    const seq = ++changeSeq.current;
+    // Spanned displays share one routed runtime (and its volume): update
+    // EVERY spanned partner in the optimistic cache too, or switching to a
+    // partner display shows its stale pre-span volume until a reload lands.
+    // A display is spanned when it draws via the span source: the span
+    // source itself, plus every non-pinned display (pinned video/web/
+    // application displays run their own runtime) while the span source is
+    // span-eligible. Adjusting the primary must move all spanned
+    // secondaries, and adjusting one spanned secondary must move the
+    // primary AND every other spanned secondary — not only the primary.
+    // Pinning/eligibility are judged per display so a pinned display's own
+    // volume (and a non-eligible span) never rewrites unrelated displays.
+    const stateAtChange = useAppStore.getState();
+    const partnerIds = new Set<string>();
+    if (stateAtChange.settings?.multiMonitorMode === 'span') {
+      const spanSource = stateAtChange.monitors.find((m) => m.isPrimary) ?? stateAtChange.monitors[0];
+      const target = stateAtChange.monitors.find((m) => m.monitorId === monitorId) ?? monitor;
+      const isSpanned = (m: MonitorInfo): boolean => {
+        if (spanSource && m.monitorId === spanSource.monitorId) return true;
+        const item = currentWallpaperForMonitor(m, stateAtChange.wallpapers, stateAtChange.photoStatus).wallpaper;
+        return !(!!item && (item.type === 'video' || item.type === 'web' || item.type === 'application'));
+      };
+      if (spanSource && isSpanEligibleMonitor(spanSource, stateAtChange.monitors, stateAtChange.wallpapers, stateAtChange.photoStatus)
+        && isSpanned(target)) {
+        for (const m of stateAtChange.monitors) {
+          if (isSpanned(m)) partnerIds.add(m.monitorId);
+        }
+      }
+    }
     useAppStore.setState((state) => ({
-      monitors: state.monitors.map((m) => (m.monitorId === monitorId ? { ...m, volume } : m)),
+      monitors: state.monitors.map((m) => (m.monitorId === monitorId || partnerIds.has(m.monitorId) ? { ...m, volume } : m)),
     }));
     wallpaperWrites
       .schedule(key, () => invoke('monitor_set_volume', { monitorId, volume }))
-      .catch((error) => {
+      .then(() => { if (aliveRef.current && seq === changeSeq.current) onSuccess?.(); }, (error) => {
+        if (seq !== changeSeq.current) return;
+        // Targeted recovery only: refreshLive re-reads displays/photo status and keeps any
+        // still-pending optimistic volume, instead of a full reload clobbering newer ticks.
+        // It is a mount-independent store call, so it runs even when this slider has
+        // unmounted (display switch mid-write): only the parent-owned message is
+        // suppressed then, not the recovery refresh for this monitor's volume.
+        void useAppStore.getState().refreshLive().catch(() => {});
+        if (!aliveRef.current) return;
         onError(error instanceof Error ? error.message : String(error));
-        void useAppStore.getState().refreshAll().catch(() => {});
       });
   };
   const flush = () => wallpaperWrites.flush(key);
@@ -52,7 +179,7 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
         <span>Volume</span><span aria-hidden="true">{Math.round(value * 100)}%</span>
       </div>
-      <input type="range" className="slider" aria-label={`Volume for ${monitor.name}`} min={0} max={1} step={0.01}
+      <input type="range" className="slider" aria-label={`Volume for ${monitorLabel(monitor)}`} min={0} max={1} step={0.01}
         value={value} onChange={(e) => change(Number(e.target.value))} onPointerUp={flush} onBlur={flush} onKeyUp={flush} />
     </label>
   );
@@ -67,29 +194,284 @@ export const MonitorsView: React.FC = () => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const photoStatus = useAppStore((s) => s.photoStatus);
   const playlists = useAppStore((s) => s.playlists);
+  // Trust-relevant changes beyond the wallpaper list: confirming the global
+  // untrusted-application prompt (elsewhere) clears this slot, and that must
+  // refresh the "(Application — not trusted)" labels/badges below instead of
+  // leaving them stale until the wallpaper list next changes.
+  const pendingUntrustedApplication = useAppStore((s) => s.pendingUntrustedApplication);
   const selectMonitor = useAppStore((s) => s.selectMonitor);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
+  const refreshAll = useAppStore((s) => s.refreshAll);
   const [msg, setMsg] = useState<string | null>(null);
+  // Application wallpapers the backend has not trusted yet (current executable fingerprint).
+  const [untrustedApps, setUntrustedApps] = useState<ReadonlySet<string>>(new Set());
+  // Bumped per whole-list check; a locally granted trust invalidates only its own entry
+  // (tracked in `justTrustedRef` and filtered out of any still-pending pre-grant check),
+  // instead of discarding every other app's pending result with it.
+  const trustCheckSeq = useRef(0);
+  const justTrustedRef = useRef<Set<string>>(new Set());
+  // Post-clear recheck target: a clear at confirm start may have published
+  // a pre-trust verdict whose bounded recheck gets ABORTED by a superseding
+  // check (seq bump) while the confirm's hash/set_trusted flight is still
+  // running. The replay landing afterwards changes only `monitors`, which
+  // retriggered nothing — the stale untrusted label stuck until the
+  // wallpaper list changed or a remount. The monitors effect below watches
+  // landings while this ref is set and rechecks that one id.
+  const trustRecheckRef = useRef<string | null>(null);
+  // The pending slot as of the last trust check: a clear (non-null → null)
+  // at confirm START is pre-trust (the store clears the slot before it
+  // records trust), so that pass's false verdict must not stick — see the
+  // bounded recheck after the initial publish below.
+  const prevPendingRef = useRef<typeof pendingUntrustedApplication>(null);
+  // Any park ever OBSERVED by a check run, seeded at run start: prevPendingRef
+  // only advances when a run commits, so a first-seen park whose run is
+  // superseded before committing would otherwise be lost entirely — the
+  // later clear then derives no cleared id and the pre-trust false verdict
+  // sticks as "(Application — not trusted)" forever. This ref is the seed
+  // fallback for that derivation and syncs to the slot on every commit.
+  const observedPendingRef = useRef<typeof pendingUntrustedApplication>(null);
+  // Observation sequences for the two refs above (trust-check run numbers,
+  // monotonic): the committed park's seq is the run that committed it, the
+  // observed park's seq is the latest run that seeded it. A committed P1
+  // must not shadow a NEWER observed P2 from a superseded run — preferring
+  // P1 armed no recheck for P2 and its label stuck after trust landed.
+  const committedPendingSeqRef = useRef(0);
+  const observedPendingSeqRef = useRef(0);
+  const forgetUntrusted = (wallpaperId: string) => {
+    justTrustedRef.current.add(wallpaperId);
+    setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaperId); return next; });
+  };
+  useEffect(() => {
+    let alive = true;
+    const seq = ++trustCheckSeq.current;
+    // A fresh check is authoritative again (the program may have changed since a grant).
+    justTrustedRef.current.clear();
+    // Do NOT consume prevPendingRef at run start: a superseding run that
+    // starts before this run's checks settle would see the slot already
+    // advanced, compute clearedPendingId=null for the same clear, and
+    // publish the pre-trust false with no recheck loop — the label sticks
+    // "not trusted" forever. The ref only advances when a run COMMITS
+    // (below), so a superseded run leaves the clear for its successor to
+    // re-derive and recheck when its verdict lands.
+    const pendingAtStart = pendingUntrustedApplication;
+    // Seed the derivation from any park observed before, preferring the
+    // NEWEST observed park: if the observed seed differs from the committed
+    // park and was seen after it (higher observation seq — e.g. a P2 a
+    // superseded run recorded while the committed ref still holds P1), the
+    // observed one wins; otherwise the committed park (falling back to the
+    // observed seed when nothing was ever committed).
+    const prevPending = (observedPendingRef.current
+      && observedPendingSeqRef.current > committedPendingSeqRef.current
+      && observedPendingRef.current.wallpaperId !== prevPendingRef.current?.wallpaperId
+      ? observedPendingRef.current
+      : prevPendingRef.current) ?? observedPendingRef.current;
+    const clearedPendingId = prevPending && pendingAtStart?.wallpaperId !== prevPending.wallpaperId
+      ? prevPending.wallpaperId : null;
+    if (pendingAtStart) { observedPendingRef.current = pendingAtStart; observedPendingSeqRef.current = seq; }
+    const apps = wallpapers.filter((w) => w.type === 'application');
+    if (apps.length === 0) {
+      prevPendingRef.current = pendingAtStart;
+      observedPendingRef.current = pendingAtStart;
+      committedPendingSeqRef.current = seq;
+      observedPendingSeqRef.current = seq;
+      trustRecheckRef.current = null;
+      setUntrustedApps(new Set());
+      return;
+    }
+    void Promise.allSettled(apps.map((w) => isApplicationTrusted(w.wallpaperId))).then((results) => {
+      if (!alive || seq !== trustCheckSeq.current) return;
+      prevPendingRef.current = pendingAtStart;
+      observedPendingRef.current = pendingAtStart;
+      committedPendingSeqRef.current = seq;
+      observedPendingSeqRef.current = seq;
+      const next = new Set(apps.filter((_, i) => {
+        if (justTrustedRef.current.has(apps[i].wallpaperId)) return false;
+        const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false;
+      }).map((w) => w.wallpaperId));
+      setUntrustedApps(next);
+      // An authoritative commit that no longer lists the recheck target as
+      // untrusted retires the landing watch for it.
+      if (trustRecheckRef.current && !next.has(trustRecheckRef.current)) trustRecheckRef.current = null;
+      // The slot cleared at confirm START, before trust was recorded, so
+      // this pass may have read the pre-trust false for the cleared item.
+      // Recheck THAT item (bounded, backing off) until trust is recorded —
+      // its label must clear once the grant lands, not stick as
+      // "(Application — not trusted)" forever. A dismiss also clears the
+      // slot; the retries then simply keep answering false and stop.
+      if (clearedPendingId && next.has(clearedPendingId)) {
+        trustRecheckRef.current = clearedPendingId;
+        void (async () => {
+          for (const delay of [0, 100, 250, 500, 1000, 2000]) {
+            await new Promise((resolve) => { setTimeout(resolve, delay); });
+            if (!alive || seq !== trustCheckSeq.current) return;
+            try {
+              if (await isApplicationTrusted(clearedPendingId)) {
+                if (!alive || seq !== trustCheckSeq.current) return;
+                forgetUntrusted(clearedPendingId);
+                return;
+              }
+            } catch { /* keep rechecking within the bound */ }
+          }
+        })();
+      }
+    });
+    return () => { alive = false; };
+  }, [wallpapers, pendingUntrustedApplication]);
+  // Watch MONITOR landings too (bounded to the recheck target): the
+  // confirm's replay landing is the event that proves trust was recorded,
+  // and it changes only `monitors` — with the timed recheck above aborted
+  // by a superseding run, this landing is the remaining retrigger that
+  // clears the stale "(Application — not trusted)" label.
+  const trustRecheckSeqRef = useRef(0);
+  useEffect(() => {
+    const id = trustRecheckRef.current;
+    if (!id) return;
+    if (!useAppStore.getState().wallpapers.some((w) => w.wallpaperId === id)) {
+      trustRecheckRef.current = null;
+      return;
+    }
+    // Seq/token guard: capture BOTH the main-check sequence and this
+    // recheck's token. A wallpaper-list swap bumps the main sequence (and
+    // its fresh commit judges the NEW list); a newer landing bumps the
+    // recheck token. A pre-swap `true` resolving after either must not
+    // commit — forgetUntrusted would suppress the fresh untrusted label
+    // for the swapped-in executable.
+    const token = ++trustRecheckSeqRef.current;
+    const mainSeq = trustCheckSeq.current;
+    let alive = true;
+    void isApplicationTrusted(id).then((ok) => {
+      if (!alive || !ok) return;
+      if (token !== trustRecheckSeqRef.current || mainSeq !== trustCheckSeq.current) return;
+      if (!useAppStore.getState().wallpapers.some((w) => w.wallpaperId === id)) return;
+      if (trustRecheckRef.current === id) trustRecheckRef.current = null;
+      forgetUntrusted(id);
+    }).catch(() => { /* keep watching until a landing reads trusted */ });
+    return () => { alive = false; };
+  }, [monitors]);
   const showsOptions = useMemo(() => [
     ['photo_api', 'Photos'] as const,
-    ...wallpapers.filter((w) => w.type !== 'photo').map((w) => [`w:${w.wallpaperId}`, w.title] as const),
+    ...wallpapers.filter((w) => w.type !== 'photo').map((w) =>
+      [`w:${w.wallpaperId}`, w.type === 'application' && untrustedApps.has(w.wallpaperId) ? `${w.title} (Application — not trusted)` : w.title] as const),
     ...playlists.map((p) => [`p:${p.playlistId}`, `Playlist: ${p.name}`] as const),
     ['none', 'No wallpaper (system wallpaper)'] as const,
-  ], [wallpapers, playlists]);
-  const setShows = (monitor: MonitorInfo, key: string) => {
+  ], [wallpapers, playlists, untrustedApps]);
+  // A newer picker change supersedes an older one's toasts: only the latest
+  // may speak — but PER DISPLAY: a pick on a second display must not cancel
+  // the first display's still-pending (trust-awaiting) apply, so the picker
+  // sequence is keyed by monitor and a re-pick supersedes only that same
+  // display's earlier pick.
+  const showsSeqByMonitor = useRef(new Map<string, number>());
+  // Clone-to-all epoch (the former shared picker sequence): a clone bumps
+  // it to supersede every picker's still-deciding apply, and checks it to
+  // bail when superseded itself. Picker picks no longer bump it (they bump
+  // only their own display's sequence above).
+  const showsSeq = useRef(0);
+  // The in-flight picker applies, so clone-to-all can wait ALL of them out
+  // (serialized behind them) instead of racing the same displays from a
+  // captured snapshot. A single latest-ref is not enough: an earlier flight
+  // overwritten by a later picker change can still land after the clone on
+  // the origin (never applied-to, so not seq-superseded there) and overwrite
+  // the cloned source after the success toast.
+  const pickerInFlightRef = useRef<Promise<void> | null>(null);
+  const pickerFlightsRef = useRef<Set<Promise<void>>>(new Set());
+  const setShows = (monitor: MonitorInfo, key: string): Promise<void> => {
+    const run = (async (): Promise<void> => {
+    const monitorId = monitor.monitorId;
+    const seq = (showsSeqByMonitor.current.get(monitorId) ?? 0) + 1;
+    showsSeqByMonitor.current.set(monitorId, seq);
+    // A clone starting after this pick began supersedes it (epoch bump);
+    // a pick on ANOTHER display does neither of those things.
+    const cloneEpoch = showsSeq.current;
+    const isCurrent = () =>
+      showsSeqByMonitor.current.get(monitorId) === seq && showsSeq.current === cloneEpoch;
     const source = sourceFromKey(key);
-    const label = showsOptions.find(([k]) => k === key)?.[1] ?? 'Photos';
-    applyMonitorSource(monitor.monitorId, source).then(
-      () => toast.success(`${monitor.name} now shows ${label}`),
-      (err) => toast.error(err, `Could not change ${monitor.name}`),
-    );
+    let label = showsOptions.find(([k]) => k === key)?.[1] ?? 'Photos';
+    const name = monitorLabel(monitor);
+    if (source.kind === 'workshop') {
+      const wallpaper = wallpapers.find((w) => w.wallpaperId === source.wallpaperId);
+      if (wallpaper?.type === 'application') {
+        try {
+          if (!await ensureApplicationTrusted(wallpaper)) {
+            if (isCurrent()) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
+            return;
+          }
+          forgetUntrusted(wallpaper.wallpaperId);
+          // Recompute the label after the grant: the pre-trust label says "not trusted".
+          label = label.replace(/\s*\(Application — not trusted\)$/, '');
+        } catch (err) {
+          if (isCurrent()) toast.error(err, `Could not check trust for ${wallpaper.title}`);
+          return;
+        }
+      }
+    }
+    // Gate the apply itself, not just its toast: a newer picker change on
+    // THIS display made while the trust prompt was up supersedes this one
+    // and must not be overwritten (a pick on another display does not).
+    if (!isCurrent()) return;
+    try {
+      await applyMonitorSource(monitor.monitorId, source);
+      if (isCurrent()) toast.success(`${name} now shows ${label}`);
+    } catch (err) {
+      if (isCurrent()) toast.error(err, `Could not change ${name}`);
+    }
+    })();
+    pickerInFlightRef.current = run;
+    pickerFlightsRef.current.add(run);
+    void run.finally(() => {
+      pickerFlightsRef.current.delete(run);
+      if (pickerInFlightRef.current === run) pickerInFlightRef.current = null;
+    });
+    return run;
   };
   const [lockScreenPending, setLockScreenPending] = useState(false);
   const [lockScreenStatus, setLockScreenStatus] = useState<string | null>(null);
 
   const active = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0] ?? null;
   const { wallpaper, photo } = currentWallpaperForMonitor(active ?? undefined, wallpapers, photoStatus);
+  // Lock-screen enablement must derive from the picture the backend will
+  // actually capture for the selected display (its `capture_route`): in span
+  // mode that is the span source (anchored on the primary) only when the
+  // selected display is not pinned to its own per-display runtime AND the
+  // span source's runtime is span-eligible (photo/scene). Otherwise each
+  // display runs/pins its own runtime, and the selected display's own item
+  // is what the still would come from — deriving from the primary
+  // unconditionally would enable/disable against the wrong picture.
+  const spanSourceMonitor = monitors.find((m) => m.isPrimary) ?? monitors[0] ?? active;
+  const isPinnedNative = (m: MonitorInfo | null) => {
+    const item = currentWallpaperForMonitor(m ?? undefined, wallpapers, photoStatus).wallpaper;
+    return !!item && (item.type === 'video' || item.type === 'web' || item.type === 'application');
+  };
+  const isSpanEligibleSource = (m: MonitorInfo | null) =>
+    isSpanEligibleMonitor(m, monitors, wallpapers, photoStatus);
+  const lockSourceMonitor = settings?.multiMonitorMode === 'span' && active && spanSourceMonitor
+    && spanSourceMonitor.monitorId !== active.monitorId
+    && !isPinnedNative(active) && isSpanEligibleSource(spanSourceMonitor)
+    ? spanSourceMonitor : active;
+  const { wallpaper: displayWallpaper, photo: primaryDisplayPhoto } = currentWallpaperForMonitor(lockSourceMonitor ?? undefined, wallpapers, photoStatus);
+  // When the lock picture is the spanned source's, a routed playlist photo
+  // may be keyed by the secondary apply target rather than the span source:
+  // fall back to that routed entry so the still can be prepared.
+  // The routed fallback must not fire when the span source itself is
+  // showing a video/scene (or web/application) item: another display's
+  // routed photo is not the picture on the span source. It applies only
+  // when the source's own item is a photo type (or it has no workshop
+  // item at all — the playlist/photo_api draw case).
+  const lockSourceItemIsPhoto = !displayWallpaper || displayWallpaper.type === 'photo';
+  const displayPhoto = primaryDisplayPhoto
+    ?? (settings?.multiMonitorMode === 'span' && lockSourceMonitor && lockSourceMonitor.monitorId === spanSourceMonitor?.monitorId && lockSourceItemIsPhoto
+      ? routedSpanPhoto(lockSourceMonitor, monitors, wallpapers, photoStatus) ?? undefined
+      : undefined);
+  // A volume/other message belongs to the display it was produced for.
+  useEffect(() => { setMsg(null); }, [active?.monitorId]);
+  // Span only stretches photos and scenes; the backend runs video/web/application per display
+  // and reports it once per load. Derive the warning from every display's source (not just
+  // the selected one's) and name the first display that cannot span.
+  const spanOffender = settings?.multiMonitorMode === 'span' && monitors.length > 1
+    ? monitors.map((m) => ({ monitor: m, item: currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper }))
+      .find(({ item }) => !!item && (item.type === 'video' || item.type === 'web' || item.type === 'application'))
+    : undefined;
+  const spanUnsupported = !!spanOffender;
   const mac = /Mac/.test(navigator.platform);
   const windows = /Win/.test(navigator.platform);
   const lookup = {
@@ -104,34 +486,512 @@ export const MonitorsView: React.FC = () => {
   });
   const maxLogicalH = Math.max(1, ...monitors.map((m) => logical(m).h));
 
+  const [cloning, setCloning] = useState(false);
   const cloneToAll = async () => {
-    if (!active) return;
+    if (!active || cloning) return;
+    // Claim the clone synchronously, before any await: a second click during the trust
+    // prompt must not start a duplicate clone.
+    setCloning(true);
+    // Supersede any picker apply still deciding (its late apply/toast is then
+    // seq-guarded off), and wait out one already in flight so the clone does
+    // not race it on the same displays from a stale snapshot.
+    const seq = ++showsSeq.current;
+    let stopSlotTracker: (() => void) | null = null;
+    // Confirm-replay window timers (hoisted for the finally cleanup below).
+    const confirmReplayTimers = new Map<string, ReturnType<typeof setTimeout>>();
     try {
-      for (const m of monitors) {
-        if (m.monitorId !== active.monitorId) await applyMonitorSource(m.monitorId, active.activeSource);
+      // Wait ALL picker flights (not only the latest ref): loop until the
+      // flight set quiesces, so flights started while waiting are waited too.
+      for (;;) {
+        const flights = [...pickerFlightsRef.current];
+        if (flights.length === 0) break;
+        await Promise.allSettled(flights);
+        if (seq !== showsSeq.current) return;
       }
-      toast.success(`Showing ${describeSource(active.activeSource, lookup)} on all displays`);
+      if (seq !== showsSeq.current) return;
+      // Read the source at apply time, not from the click-time render
+      // snapshot: the picker/trust awaits above can outlive a source change
+      // on the active display, and cloning the stale source would overwrite
+      // what it now shows. Re-read after every trust await too, and trust
+      // whatever source is current when the applies actually start.
+      const activeId = active.monitorId;
+      const originVanishedToast = () => toast.error(new Error(`${monitorLabel(active)} is no longer connected`), 'Could not show it on every display');
+      // Clone source via the routed span source when the origin is a spanned
+      // secondary (mirror the lock-screen routing above): its own activeSource
+      // may be a stale/pinned entry while the picture on screen is the span
+      // (primary) source. Only when the origin is not pinned to its own
+      // native runtime and the primary is span-eligible.
+      const readActiveSource = (): WallpaperSource | undefined => {
+        const state = useAppStore.getState();
+        const origin = state.monitors.find((m) => m.monitorId === activeId);
+        if (!origin) return undefined;
+        if (state.settings?.multiMonitorMode === 'span') {
+          const primary = state.monitors.find((m) => m.isPrimary) ?? state.monitors[0];
+          if (primary && primary.monitorId !== activeId) {
+            const originItem = currentWallpaperForMonitor(origin, state.wallpapers, state.photoStatus).wallpaper;
+            const pinnedNative = !!originItem && (originItem.type === 'video' || originItem.type === 'web' || originItem.type === 'application');
+            if (!pinnedNative && isSpanEligibleMonitor(primary, state.monitors, state.wallpapers, state.photoStatus)) return primary.activeSource;
+          }
+        }
+        return origin.activeSource;
+      };
+      let activeSource = readActiveSource();
+      if (!activeSource) { originVanishedToast(); return; }
+      for (;;) {
+        const sourceNow = activeSource;
+        if (sourceNow.kind === 'workshop') {
+          const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === sourceNow.wallpaperId);
+          if (wallpaper?.type === 'application') {
+            let trusted = false;
+            try { trusted = await ensureApplicationTrusted(wallpaper); }
+            catch (err) { toast.error(err, `Could not check trust for ${wallpaper.title}`); return; }
+            if (!trusted) { toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`); return; }
+            forgetUntrusted(wallpaper.wallpaperId);
+          }
+        }
+        if (seq !== showsSeq.current) return;
+        const reread = readActiveSource();
+        if (!reread) { originVanishedToast(); return; }
+        if (sourceKey(reread) === sourceKey(activeSource)) break;
+        activeSource = reread;
+      }
+      const monitorsAtStart = useAppStore.getState().monitors;
+      const targets = monitorsAtStart.map((m) => m.monitorId);
+      if (!targets.includes(activeId)) { originVanishedToast(); return; }
+      // Labels captured now, so a display that vanishes mid-clone is still
+      // named by its own label (never by the clone origin's).
+      const labelByMonitor = new Map(monitorsAtStart.map((m) => [m.monitorId, monitorLabel(m)]));
+      const labelFor = (monitorId: string): string => {
+        const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+        if (landed) {
+          // Cache every label seen (hot-plugged displays included), so a
+          // display that later vanishes mid-clone is still named by its own
+          // label at error time instead of its raw id.
+          const label = monitorLabel(landed);
+          labelByMonitor.set(monitorId, label);
+          return label;
+        }
+        return labelByMonitor.get(monitorId) ?? monitorId;
+      };
+      // Landed verification: a secondary in span mode renders the routed
+      // span (primary) source, so compare that entry — not the secondary's
+      // own activeSource, which the backend leaves as its pinned/own state.
+      // The routed comparison must come FIRST: a stale own source that
+      // coincidentally equals the expected source must not short-circuit
+      // past it (the secondary is showing the primary's source, not its own).
+      const matchesExpected = (monitorId: string, expected: WallpaperSource): boolean => {
+        const state = useAppStore.getState();
+        const landed = state.monitors.find((m) => m.monitorId === monitorId);
+        if (!landed) return false;
+        if (state.settings?.multiMonitorMode === 'span') {
+          const primary = state.monitors.find((m) => m.isPrimary) ?? state.monitors[0];
+          if (primary && primary.monitorId !== monitorId) {
+            const landedItem = currentWallpaperForMonitor(landed, state.wallpapers, state.photoStatus).wallpaper;
+            const pinnedNative = !!landedItem && (landedItem.type === 'video' || landedItem.type === 'web' || landedItem.type === 'application');
+            // Eligibility from routed state: a playlist photo that reached
+            // the primary via routing is keyed by the secondary target in
+            // photoStatus, not by the primary.
+            const spanEligible = isSpanEligibleMonitor(primary, state.monitors, state.wallpapers, state.photoStatus);
+            if (!pinnedNative && spanEligible) return sourceKey(primary.activeSource) === sourceKey(expected);
+          }
+        }
+        return sourceKey(landed.activeSource) === sourceKey(expected);
+      };
+      // Continue past a single display's failure and report the partial result,
+      // instead of aborting the remaining displays on the first error.
+      // CancelledError is a parked trust prompt ONLY when the store's
+      // pendingUntrustedApplication slot actually exists for that monitor/
+      // wallpaper: a CancelledError from a superseded/tombstoned apply (thrown
+      // before any park) is a failure, not a park — classifying it parked
+      // would report success criteria over displays that never parked. It
+      // must never become firstError either (that would swallow a later real
+      // error behind the CancelledError toast no-op).
+      let cloned = 0;
+      let failed = 0;
+      let parked = 0;
+      const parkedIds = new Set<string>();
+      let firstError: unknown = null;
+      const exactParkedIds = new Set<string>();
+      // The parked prompt must be for THIS clone's source, with a wallpaper
+      // match: a non-workshop clone can never be the parked source (only
+      // workshop Application applies park), so it requires the workshop
+      // wallpaper match and never counts an unrelated prompt as its park.
+      const sourceMatchesSlot = (slot: unknown): boolean => {
+        if (!slot || typeof slot !== 'object') return false;
+        if (activeSource.kind !== 'workshop') return false;
+        const candidate = slot as { source?: unknown; wallpaperId?: unknown };
+        try {
+          if (candidate.source && sourceKey(candidate.source as WallpaperSource) === sourceKey(activeSource)) return true;
+        } catch { /* fall through to the wallpaper-id match */ }
+        return candidate.wallpaperId === activeSource.wallpaperId;
+      };
+      // The store's queued-park list, when exposed in state (typed cast; the
+      // queue is currently module-local to the store, so this is normally
+      // absent and the inference below applies). Null = not exposed.
+      const queuedParkList = (): unknown[] | null => {
+        try {
+          const raw = (useAppStore.getState() as unknown as { queuedUntrustedApplications?: unknown }).queuedUntrustedApplications;
+          return Array.isArray(raw) ? raw : null;
+        } catch { return null; }
+      };
+      const hasQueuedEntry = (monitorId: string): boolean => {
+        const raw = queuedParkList();
+        if (!raw) return false;
+        return raw.some((entry) => {
+          try {
+            const pending = (entry as { pending?: unknown } | null)?.pending ?? entry;
+            return !!pending && typeof pending === 'object' && (pending as { monitorId?: unknown }).monitorId === monitorId && sourceMatchesSlot(pending);
+          } catch { return false; }
+        });
+      };
+      // Parked displays in clone-apply order — the store's trust queue is
+      // FIFO in exactly this order, so position vs the CURRENT occupant
+      // re-derives still-pending per verify (see isParkedFor).
+      const parkedOrder: string[] = [];
+      const isParkedFor = (monitorId: string): boolean => {
+        const slot = useAppStore.getState().pendingUntrustedApplication;
+        if (!slot || typeof slot !== 'object') return false;
+        if (!sourceMatchesSlot(slot)) return false;
+        if (slot.monitorId === monitorId) return true;
+        // Queued behind the occupant: read the store's queued list when it
+        // is exposed. When it is not, infer only when the occupant matches
+        // this source AND this clone sequence is still the latest — a
+        // superseded clone must not claim another attempt's queued park.
+        // A clone applies the SAME source to every display, so a prompt
+        // parked for this source on an earlier clone target (itself parked
+        // in this loop) means this monitor's apply queued behind it rather
+        // than failing. An occupant from outside this clone does not qualify.
+        if (queuedParkList() !== null) return hasQueuedEntry(monitorId);
+        if (seq !== showsSeq.current || !parkedIds.has(slot.monitorId)) return false;
+        // Re-derive the basis per verify from queue ORDER for THIS display,
+        // not from a captured occupant identity: the occupant settles
+        // mid-loop (dismissed/promoted past), and a captured basis then
+        // miscounts both ways — a display queued behind the dismissed
+        // occupant is still waiting behind the NEXT occupant (captured
+        // basis said failed), while a display already promoted-and-
+        // dismissed has no basis recorded / adopts the new occupant
+        // (captured basis said waiting). FIFO order decides: a display
+        // parked AFTER the current occupant is still queued behind it; a
+        // display parked BEFORE it was promoted and settled already.
+        const occupantPos = parkedOrder.indexOf(slot.monitorId);
+        if (occupantPos === -1) return false;
+        const myPos = parkedOrder.indexOf(monitorId);
+        // Not yet recorded (apply-time inference — the caller adds this
+        // display to the parked set only after this returns true): it is
+        // queueing now, behind every existing parked entry incl. occupant.
+        if (myPos === -1) return true;
+        return myPos > occupantPos;
+      };
+      const queuedStillPending = (monitorId: string): boolean => hasQueuedEntry(monitorId);
+      // Classification from the STORE QUEUE STATE for THIS monitor at
+      // verify time — pending-occupant identity plus actual queue
+      // membership — never slot-adjacency heuristics. The old
+      // position-between / occPos>myPos+1 rules misclassified both ways:
+      // a confirmed replay whose successor sits adjacent in park order
+      // counted failed though it landed after the toast, and a
+      // dismissed/failed exact park with an empty or unrelated slot
+      // counted parked though no prompt remained for it.
+      // In-flight confirm-replay tracking (subscription below), keyed BY
+      // MONITOR: an exact occupant whose slot cleared while its confirm
+      // replay is still running (during the store's hash/set_trusted
+      // flight the slot is already cleared and trust may not be recorded
+      // yet) stays pending until the replay LANDS on that monitor or a
+      // bounded timeout settles it — never judged by trust recorded, and
+      // never closed by a bare slot transition. The window ALSO closes
+      // (settled: parked ids purged, counted failed at verify) when an
+      // ALREADY-QUEUED successor is promoted into the slot: dismiss
+      // promotes immediately after clearing to null, and a confirm
+      // promotes queued displays only from its replay FINALly (after the
+      // landing, which closes the window first) — a jump-ahead park that
+      // merely takes the empty slot during the replay is not queued yet
+      // and must not close it. Proof is occupant/queue identity for THAT
+      // display, never trust recorded (a dismissed park whose wallpaper
+      // got trusted later would otherwise masquerade as still-parked).
+      const confirmReplayWindows = new Set<string>();
+      const dismissedExactIds = new Set<string>();
+      const closeConfirmReplayWindow = (id: string, settled: boolean): void => {
+        const timer = confirmReplayTimers.get(id);
+        if (timer !== undefined) { clearTimeout(timer); confirmReplayTimers.delete(id); }
+        confirmReplayWindows.delete(id);
+        if (settled) {
+          dismissedExactIds.add(id);
+          parkedIds.delete(id);
+          exactParkedIds.delete(id);
+        }
+      };
+      const openConfirmReplayWindow = (id: string): void => {
+        if (confirmReplayWindows.has(id)) return;
+        confirmReplayWindows.add(id);
+        const timer = setTimeout(() => {
+          confirmReplayTimers.delete(id);
+          closeConfirmReplayWindow(id, true);
+        }, 3000);
+        confirmReplayTimers.set(id, timer);
+      };
+      let prevSlotForTracker = useAppStore.getState().pendingUntrustedApplication;
+      stopSlotTracker = useAppStore.subscribe((state) => {
+        const slot = state.pendingUntrustedApplication;
+        const prevSlot = prevSlotForTracker;
+        prevSlotForTracker = slot;
+        // Landing closes a window: the replay landed on that monitor.
+        for (const id of [...confirmReplayWindows]) {
+          if (matchesExpected(id, activeSource)) closeConfirmReplayWindow(id, false);
+        }
+        if (!prevSlot) {
+          // Promotion FROM null (dismiss clears to null, then promotes the
+          // queue head): closes windows for monitors queued ahead of the
+          // successor. A jump-ahead park (successor not in park order yet)
+          // is a new park taking the empty slot during a replay — it does
+          // not close the replaying monitor's window.
+          if (slot && sourceMatchesSlot(slot)) {
+            const succPos = parkedOrder.indexOf(slot.monitorId);
+            if (succPos >= 0) {
+              for (const id of [...confirmReplayWindows]) {
+                const pos = parkedOrder.indexOf(id);
+                if (pos >= 0 && pos < succPos) closeConfirmReplayWindow(id, true);
+              }
+            }
+          }
+          return;
+        }
+        if (!sourceMatchesSlot(prevSlot)) return;
+        const clearedId = prevSlot.monitorId;
+        if (slot && slot.monitorId === clearedId && sourceMatchesSlot(slot)) {
+          closeConfirmReplayWindow(clearedId, false);
+          return;
+        }
+        const clearedPos = parkedOrder.indexOf(clearedId);
+        if (clearedPos === -1 && !exactParkedIds.has(clearedId)) return;
+        // Direct occupant→already-queued successor: the previous occupant
+        // settled (promotion never happens over a live replay).
+        if (slot && slot.monitorId !== clearedId && parkedOrder.indexOf(slot.monitorId) > clearedPos) {
+          closeConfirmReplayWindow(clearedId, true);
+          return;
+        }
+        // Any other clear — to null (a confirm flight just starting, or a
+        // dismiss with nothing queued behind it), to a jump-ahead occupant
+        // not yet in park order, or to a non-matching prompt: open the
+        // by-monitor window and let landing / queued-successor promotion /
+        // timeout close it.
+        openConfirmReplayWindow(clearedId);
+      });
+      const exactReplayStillPending = (monitorId: string): boolean => {
+        if (dismissedExactIds.has(monitorId)) return false;
+        if (confirmReplayWindows.has(monitorId)) return true;
+        if (!exactParkedIds.has(monitorId)) return false;
+        const slot = useAppStore.getState().pendingUntrustedApplication;
+        if (slot && sourceMatchesSlot(slot) && slot.monitorId === monitorId) return true;
+        return hasQueuedEntry(monitorId);
+      };
+      const stillPendingFor = (monitorId: string): boolean => {
+        if (isParkedFor(monitorId) || queuedStillPending(monitorId) || exactReplayStillPending(monitorId)) return true;
+        // Park-time fallbacks when the occupant assumption fails: a display
+        // parked AFTER a still-unresolved exact park is queued behind that
+        // replay (occupant-less slot), or behind a jump-ahead occupant
+        // that took the empty slot during it (parked before the occupant
+        // but after the replaying exact park — which the verify pass, in
+        // apply/park order, has already classified still-pending and kept
+        // in parkedIds).
+        const myPos = parkedOrder.indexOf(monitorId);
+        if (myPos <= 0) return false;
+        const behindUnresolvedExact = parkedOrder.slice(0, myPos)
+          .some((id) => exactParkedIds.has(id) && parkedIds.has(id));
+        if (!behindUnresolvedExact) return false;
+        const slot = useAppStore.getState().pendingUntrustedApplication;
+        if (!slot) return true;
+        if (!sourceMatchesSlot(slot)) return false;
+        return parkedOrder.indexOf(slot.monitorId) > myPos;
+      };
+      // The real per-display backend errors, kept for the final tally: a
+      // display still failing at re-verification must report its original
+      // cause, not a synthesized "did not change".
+      const errorByMonitor = new Map<string, unknown>();
+      const applyTo = async (ids: string[]): Promise<void> => {
+        for (const monitorId of ids) {
+          if (monitorId === activeId) continue;
+          if (seq !== showsSeq.current) return;
+          try {
+            await applyMonitorSource(monitorId, activeSource);
+            // A resolved apply whose result never landed (superseded in the
+            // store, or a backend no-op) must not count as cloned: verify the
+            // display actually ended up showing the cloned source.
+            if (!matchesExpected(monitorId, activeSource)) {
+              failed += 1;
+              const err = new Error(`${labelFor(monitorId)} did not change`);
+              errorByMonitor.set(monitorId, err);
+              firstError ??= err;
+            } else cloned += 1;
+          }
+          catch (err) {
+            if (err instanceof CancelledError && stillPendingFor(monitorId)) {
+              parkedIds.add(monitorId);
+              if (!parkedOrder.includes(monitorId)) parkedOrder.push(monitorId);
+              if (useAppStore.getState().pendingUntrustedApplication?.monitorId === monitorId) exactParkedIds.add(monitorId);
+            }
+            else {
+              failed += 1;
+              if (!(err instanceof CancelledError)) { errorByMonitor.set(monitorId, err); firstError ??= err; }
+            }
+          }
+        }
+      };
+      await applyTo(targets);
+      if (seq !== showsSeq.current) return;
+      // Hot-plugged displays during the apply loop: keep making passes
+      // (bounded) until a pass sees no new arrivals, so displays plugged in
+      // DURING a late pass are applied too and the all-success toast only
+      // fires once the attempted set is stable (honest denominator instead
+      // of counting an unattempted display as failed).
+      // Loop until a pass sees no new arrivals (bounded higher, so a burst
+      // of hot-plugs during late passes still gets its final stability pass
+      // instead of stopping mid-arrival at an arbitrary small cap).
+      for (let pass = 0; pass < 25; pass += 1) {
+        const lateMonitors = useAppStore.getState().monitors.filter((m) => !targets.includes(m.monitorId));
+        if (lateMonitors.length === 0) break;
+        const lateIds = lateMonitors.map((m) => m.monitorId);
+        // Capture hot-plugged displays' labels NOW (labelByMonitor only had
+        // the at-start set): one that vanishes before its error is reported
+        // must still be named, not shown as a raw id.
+        for (const m of lateMonitors) labelByMonitor.set(m.monitorId, monitorLabel(m));
+        targets.push(...lateIds);
+        await applyTo(lateIds);
+        if (seq !== showsSeq.current) return;
+      }
+      // Re-verify EVERY display after the loop (not only at apply time and
+      // not only the origin): a display cloned early can be rotated or
+      // superseded while later displays are still being applied, and the
+      // final tally must reflect where every display ended up. Parked
+      // (trust-awaiting) displays stay parked unless they have since landed.
+      // Success criteria run over the ATTEMPTED set only (original targets
+      // plus any late hot-plugged displays the bounded passes applied to): a
+      // display that arrives after the final pass is honestly excluded
+      // rather than counted failed, while one that vanished mid-clone is
+      // still in the attempted set and counts as failed.
+      const verifyTargets = targets;
+      {
+        let finalCloned = 0;
+        let finalFailed = 0;
+        // Recompute the reported error from the FINAL states: an early apply
+        // failure that has since landed (or a display cloned early and later
+        // superseded) must not keep blaming the wrong display/error — but a
+        // display still failing keeps its ORIGINAL per-display backend error.
+        firstError = null;
+        for (const monitorId of verifyTargets) {
+          if (monitorId === activeId) continue;
+          if (matchesExpected(monitorId, activeSource)) {
+            finalCloned += 1;
+            parkedIds.delete(monitorId);
+            exactParkedIds.delete(monitorId);
+            confirmReplayWindows.delete(monitorId);
+            dismissedExactIds.delete(monitorId);
+          } else if (parkedIds.has(monitorId) && stillPendingFor(monitorId)) {
+            // Still pending by actual queue order / park-time position:
+            // the occupant itself, an actually-queued entry (behind a live
+            // or jump-ahead occupant, or behind a replaying occupant-less
+            // prompt), or an exact park mid-replay ahead of the queue.
+            // Just-confirmed replay in flight: confirming clears the slot
+            // while the replay is still unsettled, so that display stays
+            // parked until the replay lands (or a successor prompt takes
+            // the slot past it in the actual queue).
+            // Still parked: its trust prompt is showing (or replaying) for it.
+          } else {
+            // Prompt settled/dismissed during the loop (or never parked):
+            // clear the park so it counts (and reports) as failed now.
+            // Parked proof is queue membership / occupant identity for
+            // THIS display (stillPendingFor + the confirm-replay window
+            // above) — never trust recorded: a dismissed exact park whose
+            // wallpaper was trusted later (same-wallpaper grant) is a
+            // failure for this display, not a parked replay, and leaving
+            // it in parkedIds would poison stillPendingFor for displays
+            // queued behind it.
+            parkedIds.delete(monitorId);
+            exactParkedIds.delete(monitorId);
+            confirmReplayWindows.delete(monitorId);
+            finalFailed += 1;
+            firstError ??= errorByMonitor.get(monitorId) ?? new Error(`${labelFor(monitorId)} did not change`);
+          }
+        }
+        parked = parkedIds.size;
+        cloned = finalCloned;
+        failed = finalFailed;
+      }
+      // Include the active display itself in verification: if its source
+      // changed under the clone (rotation, another window), the targets got
+      // a source the origin no longer shows and "all displays" must not
+      // report success.
+      const activeMatches = matchesExpected(activeId, activeSource);
+      if (!activeMatches) {
+        failed += 1;
+        firstError ??= errorByMonitor.get(activeId) ?? new Error(`${labelFor(activeId)} did not change`);
+      }
+      const shownCount = cloned + (activeMatches ? 1 : 0);
+      const parkedNote = parked > 0 ? ` ${parked} display${parked === 1 ? '' : 's'} ${parked === 1 ? 'is' : 'are'} waiting on the trust confirmation shown — confirm it, then show on all displays again for the rest.` : '';
+      if (failed === 0 && parked === 0) toast.success(`Showing ${describeSource(activeSource, lookup)} on all displays`);
+      else if (cloned > 0) toast.error(firstError ?? new Error('some displays could not be changed'), `Showed it on ${shownCount} of ${verifyTargets.length} displays — the rest could not be changed.${parkedNote}`);
+      else if (firstError !== null) toast.error(firstError, `Could not show it on every display.${parkedNote}`);
+      else if (parked > 0) toast.info(`Could not show it on every display yet.${parkedNote}`);
     } catch (err) {
-      toast.error(err, 'Could not show it on every display');
+      if (!(err instanceof CancelledError)) toast.error(err, 'Could not show it on every display');
+    } finally {
+      for (const timer of confirmReplayTimers.values()) clearTimeout(timer);
+      confirmReplayTimers.clear();
+      try { stopSlotTracker?.(); } catch { /* already gone */ }
+      setCloning(false);
     }
   };
+  // A lock-screen result belongs to the monitor/wallpaper it was produced for: bumping
+  // the sequence on a context switch makes any in-flight call's result stale on arrival.
+  const lockScreenSeq = useRef(0);
+  useEffect(() => {
+    lockScreenSeq.current += 1;
+    setLockScreenStatus(null);
+    setLockScreenPending(false);
+  }, [active?.monitorId, wallpaper?.wallpaperId, photo?.id, displayWallpaper?.wallpaperId, displayPhoto?.id]);
+
+  // Settings writes through the backup-import gate + shared saving counter,
+  // like SettingsView/SourceDetails: a backup restore replaces settings
+  // wholesale, so a Displays-tab write landing mid-restore must reject
+  // (callers surface the reason) instead of reporting success and then
+  // being overwritten. Bumps savingCount around the write so a tab switch
+  // mid-save keeps other surfaces' controls gated on return.
+  const saveSettings = async (patch: Partial<AppSettings>): Promise<void> => {
+    if (isBackupImporting()) {
+      throw new Error('A backup is being restored — wait for it to finish before changing settings');
+    }
+    bumpSavingCount(1);
+    try {
+      await updateSettings(patch);
+    } finally {
+      bumpSavingCount(-1);
+    }
+  };
+
+  // Seq-tagged like the other settlements here: a stale save finishing after
+  // a newer one must not toast over it.
+  const reportSeq = useRef(0);
   const report = (action: Promise<unknown>) => {
+    const seq = ++reportSeq.current;
     setMsg(null);
-    action.then(() => toast.success('Saved'), (err) => toast.error(err));
+    action.then(
+      () => { if (seq === reportSeq.current) toast.success('Saved'); },
+      (err) => { if (seq === reportSeq.current) toast.error(err); },
+    );
   };
   const setLockScreen = async () => {
     if (!active) return;
+    const seq = ++lockScreenSeq.current;
     setLockScreenPending(true);
     setLockScreenStatus(null);
     try {
       await invoke('wallpaper_set_lock_screen', { monitorId: active.monitorId });
+      if (seq !== lockScreenSeq.current) return;
       setLockScreenStatus(mac
         ? 'The still is selected in Finder. Add it in System Settings → Wallpaper and enable Show on all Spaces, then lock your Mac to check.'
         : 'Lock screen image set.');
     } catch (err) {
-      setLockScreenStatus(String(err));
+      if (seq === lockScreenSeq.current) setLockScreenStatus(String(err));
     } finally {
-      setLockScreenPending(false);
+      if (seq === lockScreenSeq.current) setLockScreenPending(false);
     }
   };
 
@@ -165,12 +1025,12 @@ export const MonitorsView: React.FC = () => {
                 flexDirection: 'column',
                 gap: 4,
                 padding: 8,
-                outline: selected ? '2px solid var(--accent-cyan)' : 'none',
+                outline: selected ? '2px solid var(--accent-cyan)' : undefined,
               }}
             >
-              <strong style={{ fontSize: 12 }}>{m.name}</strong>
+              <strong style={{ fontSize: 12 }}>{monitorLabel(m)}</strong>
               <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                {m.width}×{m.height}
+                {m.width}×{m.height}{refreshRateLabel(m) ? ` · ${refreshRateLabel(m)}` : ''}
               </span>
               {m.isPrimary && <Badge>Primary</Badge>}
             </button>
@@ -178,7 +1038,11 @@ export const MonitorsView: React.FC = () => {
         })}
         {monitors.length === 0 && (
           <div role="status" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
-            {loaded ? 'No displays detected.' : loadFailed ? 'Could not load your displays. Use Retry above.' : 'Loading…'}
+            {loaded ? 'No displays detected.' : loadFailed ? 'Could not load your displays.' : 'Loading…'}
+            {loadFailed && (
+              <button type="button" className="button" style={{ marginLeft: 10 }}
+                onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+            )}
           </div>
         )}
       </div>
@@ -187,25 +1051,35 @@ export const MonitorsView: React.FC = () => {
         <>
           <SectionTitle>What each display shows</SectionTitle>
           <div className="card shows-list">
-            {monitors.map((m) => (
+            {monitors.map((m) => {
+              // Key the badge off the DISPLAYED wallpaper (activeWallpaperId
+              // via currentWallpaperForMonitor), not the source kind: a
+              // playlist-drawn Application is displayed with a playlist
+              // source and must still badge when untrusted.
+              const displayedWallpaper = currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper;
+              return (
               <div key={m.monitorId} className="shows-row">
                 <div className="shows-name">
-                  <strong>{m.name}</strong>
-                  <span className="view-subtitle">{m.width} × {m.height}</span>
+                  <strong>{monitorLabel(m)}</strong>
+                  <span className="view-subtitle">{m.width} × {m.height}{refreshRateLabel(m) ? ` · ${refreshRateLabel(m)}` : ''}</span>
+                  {displayedWallpaper?.type === 'application' && untrustedApps.has(displayedWallpaper.wallpaperId) && (
+                    <span><Badge tone="warn">Untrusted application</Badge></span>
+                  )}
                 </div>
-                <Dropdown label={`Shows on ${m.name}`} className="shows-picker" value={sourceKey(m.activeSource)}
-                  options={showsOptions} placeholder="Choose what to show" onChange={(key) => setShows(m, key)} />
+                <Dropdown label={`Shows on ${monitorLabel(m)}`} className="shows-picker" value={sourceKey(m.activeSource)}
+                  options={showsOptions} placeholder="Choose what to show" disabled={cloning} onChange={(key) => void setShows(m, key)} />
               </div>
-            ))}
+              );
+            })}
           </div>
         </>
       )}
 
       {active && active.volume !== undefined && (
         <>
-          <SectionTitle>{active.name}</SectionTitle>
+          <SectionTitle>{monitorLabel(active)}</SectionTitle>
           <div className="card" style={{ padding: 16 }}>
-            <VolumeSlider key={active.monitorId} monitor={active} onError={setMsg} />
+            <VolumeSlider key={active.monitorId} monitor={active} onError={setMsg} onSuccess={() => setMsg(null)} />
           </div>
         </>
       )}
@@ -218,8 +1092,17 @@ export const MonitorsView: React.FC = () => {
             description="Update the lock screen still when the primary wallpaper changes."
             checked={settings?.syncLockScreen ?? false}
             onChange={(syncLockScreen) => {
+              // Bump at capture: this save supersedes any in-flight lock-screen
+              // settlement, whose late result must not overwrite this toggle's.
+              // The bump also supersedes an in-flight capture: reset its
+              // pending flag here, since that capture's finally (seq-guarded)
+              // will no longer clear it and the button would stick disabled.
+              const seq = ++lockScreenSeq.current;
+              setLockScreenPending(false);
               setLockScreenStatus(null);
-              void updateSettings({ syncLockScreen }).catch((error) => setLockScreenStatus(String(error)));
+              void saveSettings({ syncLockScreen }).catch((error) => {
+                if (seq === lockScreenSeq.current) setLockScreenStatus(String(error));
+              });
             }}
           />
         )}
@@ -227,7 +1110,7 @@ export const MonitorsView: React.FC = () => {
           Use a still of the selected display’s wallpaper. Workshop items use their preview image.
           {mac && ' Choose the image in System Settings → Wallpaper. The lock screen keeps that still when TruongPaper rotates.'}
         </div>
-        <button type="button" className="button" disabled={lockScreenPending || !(photo || wallpaper?.previewPath)}
+        <button type="button" className="button" disabled={lockScreenPending || !(displayPhoto || displayWallpaper?.previewPath)}
           onClick={() => void setLockScreen()}>
           <Lock size={14} /> {lockScreenPending ? 'Preparing image…' : mac ? 'Prepare Lock Screen Still' : 'Set Lock Screen Still'}
         </button>
@@ -245,18 +1128,27 @@ export const MonitorsView: React.FC = () => {
               label="Span one wallpaper across all displays"
               description="Stretch the selected wallpaper over the combined desktop instead of repeating it on each display."
               checked={settings.multiMonitorMode === 'span'}
-              onChange={(span) => report(updateSettings({ multiMonitorMode: span ? 'span' : 'independent' }))}
+              onChange={(span) => report(saveSettings({ multiMonitorMode: span ? 'span' : 'independent' }))}
             />
             <div className="view-subtitle" style={{ marginTop: -6 }}>Works for photos and scenes. Videos and web wallpapers show on each display.</div>
+          </div>
+        )}
+        {spanUnsupported && spanOffender && (
+          <div role="alert" className="offline-notice" style={{ marginTop: 4 }}>
+            <span>
+              Span is on, but “{spanOffender.item!.title}” can’t span displays — {monitorLabel(spanOffender.monitor)} keeps showing it on its own.
+              Choose a photo or scene for {monitorLabel(spanOffender.monitor)} to stretch one picture across every display, or turn Span off above to run each display independently.
+            </span>
           </div>
         )}
         <button
           type="button"
           className="button button-primary"
-          disabled={!active || monitors.length < 2}
+          disabled={!active || monitors.length < 2 || cloning}
+          aria-busy={cloning}
           onClick={() => void cloneToAll()}
         >
-          <Copy size={14} /> Show the same on all displays
+          <Copy size={14} /> {cloning ? 'Showing on all displays…' : 'Show the same on all displays'}
         </button>
       </div>
     </div>

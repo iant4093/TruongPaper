@@ -1,7 +1,9 @@
 //! `scene.json` sound layer playback via `kira` 0.9 (spec section 7.3).
 //!
-//! Sound files are resolved through the Wallpaper Engine VFS (`WallpaperVfs`), decoded with
-//! `StaticSoundData::from_cursor` and played on an `AudioManager`. Planning (mode parsing, file
+//! Sound files are resolved through the Wallpaper Engine VFS (`WallpaperVfs`), decoded with a
+//! manually capped symphonia packet loop (mirroring kira's `from_cursor` conversion, but
+//! charging/aborting each decoded packet against the decoded-size budget BEFORE its frames
+//! are appended) and played on an `AudioManager`. Planning (mode parsing, file
 //! selection, VFS reads, volume math) is pure and separate from playback so it can be tested
 //! without an audio device; the player is generic over the kira backend for the same reason.
 
@@ -9,8 +11,10 @@ use kira::manager::backend::{Backend, DefaultBackend};
 use kira::manager::{AudioManager, AudioManagerSettings};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 use kira::tween::Tween;
+use kira::Frame;
 use rand::seq::SliceRandom;
 use rand::Rng;
+use std::collections::HashMap;
 use std::io::Cursor;
 use truongpaper_we_formats::scene_schema::{
     resolve_bound_bool, resolve_bound_value, SceneObject, UserPropertyMap,
@@ -65,17 +69,2443 @@ pub fn select_sound_path<'a, R: Rng + ?Sized>(
     }
 }
 
-/// A resolved, ready-to-decode sound layer.
+/// Caps bounding plan-time sound reads and decode-time retained size,
+/// so a crafted scene (the same large file repeated across layers, or
+/// hundreds of candidates) cannot OOM/hang the host: at most
+/// [`MAX_SOUND_CANDIDATES_PER_LAYER`] distinct candidates per layer,
+/// each encoded file at most [`MAX_SOUND_FILE_BYTES`], a layer's
+/// distinct candidates totalling at most [`MAX_SOUND_LAYER_BYTES`]
+/// encoded bytes, one plan call caching at most
+/// [`MAX_SOUND_PLAN_BYTES`] distinct encoded bytes (identical paths
+/// share one read/`Arc`), and one decoded sound retained at most
+/// [`MAX_DECODED_SOUND_BYTES`] bytes of frames.
+pub const MAX_SOUND_CANDIDATES_PER_LAYER: usize = 16;
+pub const MAX_SOUND_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_SOUND_LAYER_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SOUND_PLAN_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_DECODED_SOUND_BYTES: u64 = 256 * 1024 * 1024;
+/// Aggregate decoded-frames budget for one player: every DISTINCT decoded
+/// sound retained in the player's decode cache (shared across layers that
+/// reference the same encoded file, like the encoded cache in
+/// `plan_scene_sounds`) counts once. Without it, N layers sharing one
+/// encoded file each decoded an independent copy with no aggregate bound.
+pub const MAX_DECODED_PLAN_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Bytes one decoded sample frame occupies in kira (`Frame` = stereo
+/// `f32` x2, regardless of the container's channel count).
+const DECODED_FRAME_BYTES: u64 = 8;
+
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+fn le16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+/// Length of the ID3v2 tag at `pos` (10-byte header + synchsafe size +
+/// optional 10-byte footer), or 0 when no complete tag header sits
+/// there. Symphonia's probe treats ID3v2 as chained METADATA: scanning
+/// byte-by-byte it finds the FIRST marker within its 1 MiB search
+/// window — junk included — and when that is an ID3v2 metadata reader
+/// it consumes the tag and RESTARTS the search (fresh 1 MiB window)
+/// right after it, possibly chaining further tags (verified in
+/// symphonia-core's `Probe::format` loop). Recognition must mirror that
+/// instead of only stripping a tag at offset 0: a format sitting after
+/// junk + a >1 MiB tag is still probe-visible, and falling through to
+/// the `encoded * 8` fallback would admit it past the pre-decode gate.
+fn id3v2_len_at(bytes: &[u8], pos: usize) -> usize {
+    let Some(hdr) = bytes.get(pos..pos + 10) else {
+        return 0;
+    };
+    if &hdr[0..3] != b"ID3" {
+        return 0;
+    }
+    let size = ((hdr[6] as usize & 0x7F) << 21)
+        + ((hdr[7] as usize & 0x7F) << 14)
+        + ((hdr[8] as usize & 0x7F) << 7)
+        + (hdr[9] as usize & 0x7F);
+    let mut len = 10 + size;
+    if hdr[5] & 0x10 != 0 {
+        len += 10; // footer present flag
+    }
+    len.min(bytes.len() - pos)
+}
+
+/// Symphonia's probe search window (`PROBE_SEARCH_LIMIT` in
+/// symphonia-core): each `Probe::next` scan covers at most this many
+/// bytes from the position where the scan started (the stream start,
+/// or the end of a just-consumed metadata tag).
+const PROBE_SEARCH_LIMIT: usize = 1024 * 1024;
+
+/// Container kinds the symphonia probe can locate by signature search.
+/// Only formats whose readers are actually REGISTERED belong here: the
+/// enabled symphonia features (`flac`, `mp3`, `ogg`, `vorbis`, `wav`,
+/// `pcm` in this crate's Cargo.toml) register FLAC, MP3 (MPA), OGG and
+/// WAV readers — there is NO AIFF reader (`aiff` feature off) and NO
+/// ISO-MP4 reader (`isomp4` feature off) in the default probe
+/// (`register_enabled_formats`, cfg-gated per feature). An AIFF/MP4
+/// header therefore short-circuits NOTHING at decode time: the probe
+/// scans straight through it and selects the first registered marker
+/// it finds (an MP3/FLAC/OGG/WAV stream embedded in the container), so
+/// recognition must do the same and bound the EMBEDDED stream by its
+/// own format instead of the container's declared durations.
+#[derive(Clone, Copy, PartialEq)]
+enum ProbeKind {
+    Flac,
+    Ogg,
+    Wav,
+    Mp3,
+}
+
+/// Earliest probe-visible container signature starting within symphonia's
+/// 1 MiB probe search window (`PROBE_SEARCH_LIMIT` in symphonia-core:
+/// the probe scans byte-by-byte for a registered marker and instantiates
+/// that format reader at the marker, so a 256 KiB-1 MiB junk prefix before
+/// `fLaC`/`OggS`/an MPEG sync still decodes). MP3 candidates must be valid
+/// MPEG Layer I/II/III frame headers (a superset of the probe's 2-byte
+/// sync markers that also passes bitrate/sample-rate validation). RIFF counts only
+/// with its WAVE subtype at +8. `search_limit` bounds the window
+/// (callers pass the full probe limit, or an ID3 tag's offset when
+/// deciding whether a format marker precedes the tag).
+fn probe_window_marker(slice: &[u8], search_limit: usize) -> Option<(usize, ProbeKind)> {
+    let limit = slice.len().min(search_limit).min(PROBE_SEARCH_LIMIT);
+    let find = |needle: &[u8]| -> Option<usize> {
+        let end = limit.saturating_add(needle.len() - 1).min(slice.len());
+        slice[..end]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .filter(|&pos| pos < limit)
+    };
+    let mut best: Option<(usize, ProbeKind)> = None;
+    let mut consider = |cand: Option<(usize, ProbeKind)>| {
+        if let Some(c) = cand {
+            if best.is_none_or(|(off, _)| c.0 < off) {
+                best = Some(c);
+            }
+        }
+    };
+    consider(find(b"fLaC").map(|o| (o, ProbeKind::Flac)));
+    consider(find(b"OggS").map(|o| (o, ProbeKind::Ogg)));
+    if let Some(o) = find(b"RIFF") {
+        if slice.get(o + 8..o + 12) == Some(b"WAVE") {
+            consider(Some((o, ProbeKind::Wav)));
+        }
+    }
+    // No FORM/AIFF consideration: symphonia registers no AIFF reader
+    // under the enabled features (see `ProbeKind`), so the probe would
+    // scan past an AIFF header to the first registered marker instead.
+    if let Some(o) = (0..limit).find(|&o| mp3_frame_header(slice, o).is_some()) {
+        consider(Some((o, ProbeKind::Mp3)));
+    }
+    best
+}
+
+/// First ID3v2 signature starting within `search_limit` bytes of the
+/// slice start whose 10-byte tag header is fully present.
+fn find_id3v2_in_window(slice: &[u8], search_limit: usize) -> Option<usize> {
+    let limit = search_limit.min(slice.len());
+    if limit < 3 {
+        return None;
+    }
+    // Match on the FULL slice (signature start must be < limit, but its
+    // bytes may run past the window edge): truncating the slice to the
+    // limit first missed a tag starting at limit-2/limit-1 (only 1-2
+    // signature bytes inside the window), so symphonia's 2-byte-prefix
+    // search stripped it and reset its window while our stripper did
+    // not — a zero-rate header after such a tag bypassed the guard.
+    let end = limit.saturating_add(2).min(slice.len());
+    slice[..end]
+        .windows(3)
+        .position(|w| w == b"ID3")
+        .filter(|&pos| pos < limit && pos + 10 <= slice.len())
+}
+
+/// Whether ANY `fmt ` chunk before the `data` chunk declares a zero
+/// sample rate. Symphonia's WAV reader applies EVERY fmt chunk before
+/// data (later ones overwrite its params), and a zero anywhere in that
+/// run feeds its TimeBase construction a zero denominator — checking
+/// only the first fmt (the old behaviour) missed a second rate-0 fmt.
+///
+/// Two further fail-closed fmt shapes (both return `true` here, i.e.
+/// "refuse before probing", exactly like a zero rate):
+/// - ADPCM (tag 0x0002/0x0011) and WAVE_FORMAT_EXTENSIBLE (0xFFFE)
+///   chunks whose DECLARED length differs from what symphonia actually
+///   consumes (ADPCM: 18 + cbSize; extensible: 40). Symphonia's chunk
+///   loop never skips the unread remainder of a fmt chunk, so a
+///   declared-longer remainder is parsed as the next chunk header —
+///   walking by declared length (the old behaviour) skipped a second
+///   fmt symphonia would apply. Any mismatch is a desync: refuse.
+/// - Extensible fmt with bits-per-coded-sample == 0: symphonia's
+///   extensible PCM-subtype match hits `unreachable!()` on 0 during
+///   probe construction, before any graceful error path.
+/// - ANY fmt tag whose symphonia consumption differs from the declared
+///   length (audited against symphonia-format-riff's per-tag readers):
+///   PCM/IEEE consume exactly 16, 18 or 40 bytes; ADPCM consumes
+///   18 + cbSize; extensible consumes 40; A-law/µ-law require a
+///   declared 18 but then skip `extra_size` MORE bytes (so extra > 0
+///   consumes past the chunk — a rate-0 fmt hiding at that offset would
+///   be parsed by symphonia and missed by a declared-length walk);
+///   unsupported tags (MP3 etc.) consume only the 16-byte core before
+///   erroring. Mismatch fails closed here.
+fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let chunk_len = le32(&bytes[pos + 4..pos + 8]) as usize;
+        let id = &bytes[pos..pos + 4];
+        if id == b"data" {
+            break;
+        }
+        if id == b"fmt " {
+            // Symphonia rejects fmt chunks shorter than the 16-byte core.
+            if chunk_len < 16 {
+                return true;
+            }
+            if let Some(rate) = bytes.get(pos + 12..pos + 16) {
+                if le32(rate) == 0 {
+                    return true;
+                }
+            }
+            // Format tag at fmt-data offset 0 (chunk data starts pos+8).
+            if let Some(tag_bytes) = bytes.get(pos + 8..pos + 10) {
+                match le16(tag_bytes) {
+                    // PCM / IEEE float: symphonia consumes the declared
+                    // length only for 16 (core), 18 (core + cbSize) or
+                    // 40 (core + 24 extension bytes); anything else is
+                    // malformed in its reader — fail closed.
+                    0x0001 | 0x0003 => {
+                        if !matches!(chunk_len, 16 | 18 | 40) {
+                            return true;
+                        }
+                    }
+                    // MS/IMA ADPCM: symphonia consumes the 16-byte
+                    // WAVEFORMATEX core + cbSize field (2) + cbSize
+                    // extra bytes. Declared != consumed desyncs its
+                    // chunk walk.
+                    0x0002 | 0x0011 => {
+                        let extra = bytes
+                            .get(pos + 8 + 16..pos + 8 + 18)
+                            .map(le16)
+                            .map(usize::from);
+                        match extra {
+                            Some(extra) if chunk_len == 18 + extra => {}
+                            _ => return true,
+                        }
+                    }
+                    // WAVE_FORMAT_EXTENSIBLE: symphonia consumes
+                    // exactly 40 bytes (core + cbSize/valid-bits/
+                    // channel-mask/GUID = 24); bits-per-coded-sample
+                    // (fmt-data offset 14) of 0 reaches its
+                    // `unreachable!()` on the PCM subtype path.
+                    0xFFFE => {
+                        if let Some(bits) = bytes.get(pos + 8 + 14..pos + 8 + 16) {
+                            if le16(bits) == 0 {
+                                return true;
+                            }
+                        }
+                        if chunk_len != 40 {
+                            return true;
+                        }
+                    }
+                    // A-law / µ-law: symphonia requires declared length
+                    // exactly 18, reads the extra_size field, then skips
+                    // `extra_size` further bytes — consuming PAST the
+                    // declared chunk whenever extra_size > 0.
+                    0x0006 | 0x0007 => {
+                        if chunk_len != 18 {
+                            return true;
+                        }
+                        let extra = bytes.get(pos + 8 + 16..pos + 8 + 18).map(le16);
+                        match extra {
+                            Some(0) => {}
+                            _ => return true,
+                        }
+                    }
+                    // Any other tag (MP3 0x0055 and friends): symphonia
+                    // consumes only the 16-byte core, then errors
+                    // unsupported. Declared != 16 is a desync shape —
+                    // fail closed rather than walk past a hidden fmt.
+                    _ => {
+                        if chunk_len != 16 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // Advance like symphonia's ChunksReader: one alignment pad for
+        // an odd declared length — plus, for LIST chunks, the inner
+        // list reader's own finish pad (its length is declared - 4,
+        // odd exactly when the declared length is odd), which symphonia
+        // consumes IN ADDITION to the top-level alignment pad. A
+        // single-pad walk lands one byte early after an odd LIST and
+        // misses the fmt symphonia parses next.
+        let mut pad = chunk_len & 1;
+        if id == b"LIST" {
+            pad += chunk_len & 1;
+        }
+        match pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(chunk_len))
+            .and_then(|p| p.checked_add(pad))
+        {
+            Some(next) => pos = next,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Offset of the first non-ID3 byte the way the probe chains metadata
+/// readers: find the first tag signature within the window; if a format
+/// marker starts BEFORE it, the format wins (probe order) and stripping
+/// stops; otherwise consume the tag and restart the window after it
+/// (chained tags included). Returns `bytes.len()` when tags/junk consume
+/// the whole buffer.
+fn id3_stripped_start(bytes: &[u8]) -> usize {
+    let mut start = 0usize;
+    loop {
+        if start >= bytes.len() {
+            return start;
+        }
+        let slice = &bytes[start..];
+        let Some(id3_pos) = find_id3v2_in_window(slice, PROBE_SEARCH_LIMIT) else {
+            return start;
+        };
+        if probe_window_marker(slice, id3_pos).is_some() {
+            return start;
+        }
+        let tag_len = id3v2_len_at(slice, id3_pos);
+        if tag_len == 0 {
+            return start;
+        }
+        start += id3_pos + tag_len;
+    }
+}
+
+/// Whether the stream the probe would select declares a zero sample
+/// rate (any pre-data WAV fmt rate 0, any FLAC/OggFLAC STREAMINFO rate
+/// 0 anywhere in the metadata blocks, or an Ogg Vorbis identification
+/// rate 0). Checked BEFORE probing in [`decode_sound_capped`]:
+/// symphonia itself panics constructing a zero-denominator `TimeBase`
+/// from a rate-0 header, so a post-probe check would never run.
+fn declared_zero_sample_rate(bytes: &[u8]) -> bool {
+    let start = id3_stripped_start(bytes);
+    if start >= bytes.len() {
+        return false;
+    }
+    let slice = &bytes[start..];
+    let wav_zero = |sub: &[u8]| {
+        sub.starts_with(b"RIFF") && sub.get(8..12) == Some(b"WAVE") && wav_any_fmt_zero_rate(sub)
+    };
+    // ANY STREAMINFO block anywhere in the metadata declares the rate
+    // symphonia builds its TimeBase from — a rate-0 STREAMINFO after a
+    // first non-STREAMINFO block, or explicit-rate frames, does not
+    // save it (see `flac_streaminfo_rates`).
+    let flac_zero = |sub: &[u8]| flac_any_streaminfo_zero_rate(sub);
+    if wav_zero(slice) || flac_zero(slice) {
+        return true;
+    }
+    if slice.starts_with(b"OggS") && ogg_declared_zero_rate(slice) {
+        return true;
+    }
+    match probe_window_marker(slice, PROBE_SEARCH_LIMIT) {
+        Some((offset, ProbeKind::Wav)) => wav_zero(&slice[offset..]),
+        Some((offset, ProbeKind::Flac)) => flac_zero(&slice[offset..]),
+        Some((offset, ProbeKind::Ogg)) => ogg_declared_zero_rate(&slice[offset..]),
+        _ => false,
+    }
+}
+
+/// Upper bound on the decoded frames size (in bytes) for an encoded sound,
+/// estimated BEFORE any decode from the container header/bytes, so a
+/// <=32 MiB low-bitrate file cannot expand to multi-GB frames inside a
+/// decode before the per-sound cap is consulted. WAV/MP3/FLAC bounds are
+/// exact frame counts; OGG resolves duration from the container.
+/// Recognition mirrors symphonia's probe: ID3v2 metadata tags are
+/// stripped wherever they are the earliest probe-visible marker within
+/// the window (junk prefix included), each strip resetting the 1 MiB
+/// search window from the post-tag offset; then the container signature
+/// must sit at offset 0 or within the probe's search window (junk-prefix
+/// bytes are charged as input bytes on top of the bound computed from
+/// the signature offset). Only formats with registered symphonia
+/// readers are recognized (FLAC/MP3/OGG/WAV — no AIFF, no ISO-MP4; see
+/// [`ProbeKind`]): a crafted AIFF/MP4 header with a tiny declared bound
+/// and a probe-visible stream embedded inside it is bounded by THAT
+/// stream via the window search, exactly as the probe would decode it.
+/// Unrecognized containers fall back to `encoded * 8` (the expansion
+/// ceiling of uncompressed PCM at 1 byte/sample — recognized compressed
+/// containers above never reach the fallback, and no probe-visible
+/// signature in the window means the decoder's probe fails before
+/// expanding anything).
+fn decoded_size_bound(bytes: &[u8]) -> u64 {
+    let fallback = (bytes.len() as u64).saturating_mul(DECODED_FRAME_BYTES);
+    let start = id3_stripped_start(bytes);
+    if start >= bytes.len() {
+        return fallback;
+    }
+    let slice = &bytes[start..];
+    let prefix = start as u64;
+    if slice.starts_with(b"RIFF") && slice.get(8..12) == Some(b"WAVE") {
+        // Zero declared sample rate: the decode must never be attempted
+        // (kira would advance at rate 0 forever) — fail the pre-bound.
+        if wav_any_fmt_zero_rate(slice) {
+            return u64::MAX;
+        }
+        if let Some(bound) = wav_decoded_bound(slice) {
+            return bound.saturating_add(prefix);
+        }
+    } else if slice.starts_with(b"fLaC") {
+        // Recognized compressed container: unparseable/unknown-length
+        // headers fail closed instead of reaching the PCM fallback (a
+        // crafted endless stream would otherwise be bounded by *8 while
+        // expanding far past it).
+        return flac_decoded_bound(slice)
+            .map(|b| b.saturating_add(prefix))
+            .unwrap_or(u64::MAX);
+    } else if slice.starts_with(b"OggS") {
+        if ogg_declared_zero_rate(slice) {
+            return u64::MAX;
+        }
+        return ogg_decoded_bound(slice)
+            .map(|b| b.saturating_add(prefix))
+            .unwrap_or(u64::MAX);
+    }
+    // Probe-window search: earliest signature within 1 MiB (mirrors the
+    // symphonia probe, which would find and decode from that offset).
+    // This is also where AIFF/MP4 containers land: with no registered
+    // reader for the container itself, the probe (and therefore this
+    // bound) selects the first embedded registered-format stream.
+    if let Some((offset, kind)) = probe_window_marker(slice, PROBE_SEARCH_LIMIT) {
+        let sub = &slice[offset..];
+        let charge = prefix.saturating_add(offset as u64);
+        return match kind {
+            ProbeKind::Flac => flac_decoded_bound(sub)
+                .map(|b| b.saturating_add(charge))
+                .unwrap_or(u64::MAX),
+            ProbeKind::Ogg => {
+                if ogg_declared_zero_rate(sub) {
+                    u64::MAX
+                } else {
+                    ogg_decoded_bound(sub)
+                        .map(|b| b.saturating_add(charge))
+                        .unwrap_or(u64::MAX)
+                }
+            }
+            ProbeKind::Mp3 => mp3_decoded_bound(sub)
+                .map(|b| b.saturating_add(charge))
+                .unwrap_or(u64::MAX),
+            ProbeKind::Wav => {
+                if wav_any_fmt_zero_rate(sub) {
+                    u64::MAX
+                } else {
+                    wav_decoded_bound(sub)
+                        .map(|b| b.saturating_add(charge))
+                        .unwrap_or(fallback)
+                }
+            }
+        };
+    }
+    if let Some(bound) = mp3_decoded_bound(slice) {
+        return bound.saturating_add(prefix);
+    }
+    fallback
+}
+
+fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    let mut block_align: u64 = 0;
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let chunk_len = le32(&bytes[pos + 4..pos + 8]) as usize;
+        let data = &bytes[pos + 8..];
+        match &bytes[pos..pos + 4] {
+            b"fmt " => {
+                if data.len() >= 14 {
+                    let raw = le16(&data[12..14]);
+                    if raw > 0 {
+                        block_align = u64::from(raw);
+                    }
+                }
+            }
+            b"data" => {
+                if block_align == 0 {
+                    return None;
+                }
+                let avail = (chunk_len.min(data.len())) as u64;
+                let frames = avail / block_align;
+                return Some(frames.saturating_mul(DECODED_FRAME_BYTES));
+            }
+            _ => {}
+        }
+        // LIST chunks consume TWO pads in symphonia when odd (inner
+        // finish pad + top-level alignment pad) — mirror
+        // `wav_any_fmt_zero_rate` so the data chunk is found.
+        let mut pad = chunk_len & 1;
+        if &bytes[pos..pos + 4] == b"LIST" {
+            pad += chunk_len & 1;
+        }
+        match pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(chunk_len))
+            .and_then(|p| p.checked_add(pad))
+        {
+            Some(next) => pos = next,
+            None => return None,
+        }
+    }
+    None
+}
+
+/// CRC-8 (poly 0x07, init 0) over a FLAC frame header, as symphonia's
+/// `Crc8Ccitt` computes it.
+fn flac_crc8(bytes: &[u8]) -> u8 {
+    let mut crc: u8 = 0;
+    for &b in bytes {
+        crc ^= b;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0x07
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// Decodes symphonia's extended-UTF8 coded frame sequence number at
+/// `pos`: returns `(value, bytes_consumed)`.
+fn flac_utf8_coded(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
+    let first = *bytes.get(pos)?;
+    let (mask, extra): (u8, usize) = match first {
+        0x00..=0x7F => return Some((u64::from(first), 1)),
+        0xC0..=0xDF => (0x1F, 1),
+        0xE0..=0xEF => (0x0F, 2),
+        0xF0..=0xF7 => (0x07, 3),
+        0xF8..=0xFB => (0x03, 4),
+        0xFC..=0xFD => (0x01, 5),
+        0xFE => (0x00, 6),
+        _ => return None,
+    };
+    let mut value = u64::from(first & mask);
+    for i in 1..=extra {
+        value = (value << 6) | u64::from(*bytes.get(pos + i)? & 0x3F);
+    }
+    Some((value, extra + 1))
+}
+
+/// Parsed FLAC frame header fields the subframe walker needs.
+struct FlacFrameHeaderInfo {
+    samples: u64,
+    channels_enc: u32,
+    bits_enc: u32,
+    /// Header length in bytes, sync through the CRC-8 byte.
+    header_len: usize,
+}
+
+/// Samples in the FLAC frame whose header starts at `pos`, mirroring
+/// symphonia's `read_frame_header` field-by-field (sync, reserved bit,
+/// block-size/sample-rate/channel/bits encodings, coded sequence
+/// number bounds, coded block-size/sample-rate side bytes, CRC-8).
+/// Returns `None` for anything that is not a plausible frame header.
+fn flac_frame_header_samples(bytes: &[u8], pos: usize) -> Option<u64> {
+    flac_frame_header_info(bytes, pos).map(|info| info.samples)
+}
+
+/// Full version of [`flac_frame_header_samples`]: same validation,
+/// additionally returning the channel-assignment and bits-per-sample
+/// encodings plus the header length (streaminfo fallback bits are
+/// resolved by the caller).
+fn flac_frame_header_info(bytes: &[u8], pos: usize) -> Option<FlacFrameHeaderInfo> {
+    if bytes.get(pos) != Some(&0xFF) || bytes.get(pos + 1).map(|b| b & 0xFC) != Some(0xF8) {
+        return None;
+    }
+    let desc_bytes = bytes.get(pos + 2..pos + 4)?;
+    let desc = u16::from_be_bytes([desc_bytes[0], desc_bytes[1]]);
+    if desc & 0x0001 == 1 {
+        return None;
+    }
+    let block_size_enc = (desc & 0xF000) >> 12;
+    let sample_rate_enc = (desc & 0x0F00) >> 8;
+    let channels_enc = (desc & 0x00F0) >> 4;
+    let bits_enc = (desc & 0x000E) >> 1;
+    if sample_rate_enc == 0x0F || channels_enc > 0x0A || !matches!(bits_enc, 0 | 1 | 2 | 4 | 5 | 6)
+    {
+        return None;
+    }
+    let mut cursor = pos + 4;
+    let (sequence, sequence_len) = flac_utf8_coded(bytes, cursor)?;
+    let variable_blocksize = bytes[pos + 1] & 0x01 == 1;
+    if variable_blocksize {
+        if sequence > 0x000F_FFFF_FFFF {
+            return None;
+        }
+    } else if sequence > 0x7FFF_FFFF {
+        return None;
+    }
+    cursor += sequence_len;
+    let block_samples: u64 = match block_size_enc {
+        0x1 => 192,
+        0x2..=0x5 => 576u64 << (block_size_enc - 2),
+        0x6 => {
+            let v = u64::from(*bytes.get(cursor)?) + 1;
+            cursor += 1;
+            v
+        }
+        0x7 => {
+            let coded = u16::from_be_bytes([*bytes.get(cursor)?, *bytes.get(cursor + 1)?]);
+            if coded == 0xFFFF {
+                return None;
+            }
+            cursor += 2;
+            u64::from(coded) + 1
+        }
+        0x8..=0xF => 256u64 << (block_size_enc - 8),
+        _ => return None,
+    };
+    let sample_rate: u64 = match sample_rate_enc {
+        0x0 => 0, // from STREAMINFO; no in-header rate to bound-check
+        0x1 => 88_200,
+        0x2 => 176_400,
+        0x3 => 192_000,
+        0x4 => 8_000,
+        0x5 => 16_000,
+        0x6 => 22_050,
+        0x7 => 24_000,
+        0x8 => 32_000,
+        0x9 => 44_100,
+        0xA => 48_000,
+        0xB => 96_000,
+        0xC => {
+            let v = u64::from(*bytes.get(cursor)?) * 1000;
+            cursor += 1;
+            v
+        }
+        0xD => {
+            let v = u64::from(u16::from_be_bytes([
+                *bytes.get(cursor)?,
+                *bytes.get(cursor + 1)?,
+            ]));
+            cursor += 2;
+            v
+        }
+        0xE => {
+            let v = u64::from(u16::from_be_bytes([
+                *bytes.get(cursor)?,
+                *bytes.get(cursor + 1)?,
+            ])) * 10;
+            cursor += 2;
+            v
+        }
+        _ => return None,
+    };
+    if sample_rate_enc != 0 && !(1..=655_350).contains(&sample_rate) {
+        return None;
+    }
+    let expected_crc = *bytes.get(cursor)?;
+    if flac_crc8(&bytes[pos..cursor]) != expected_crc {
+        return None;
+    }
+    Some(FlacFrameHeaderInfo {
+        samples: block_samples,
+        channels_enc: u32::from(channels_enc),
+        bits_enc: u32::from(bits_enc),
+        header_len: cursor + 1 - pos,
+    })
+}
+
+/// MSB-first bit reader over one FLAC packet (the frame format is
+/// MSB-first, unlike Vorbis). Mirrors symphonia's `ReadBitsLtr`
+/// consumption for the widths the subframe walker uses; reads past
+/// the packet return `None`.
+struct MsbBitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl MsbBitReader<'_> {
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        let n = n as usize;
+        if n > 32 || self.bit_pos.checked_add(n)? > self.data.len().saturating_mul(8) {
+            return None;
+        }
+        let mut value = 0u32;
+        for i in 0..n {
+            let at = self.bit_pos + i;
+            let bit = (self.data[at / 8] >> (7 - (at % 8))) & 1;
+            value = (value << 1) | u32::from(bit);
+        }
+        self.bit_pos += n;
+        Some(value)
+    }
+
+    fn read_unary_zeros(&mut self) -> Option<u32> {
+        let mut count = 0u32;
+        loop {
+            match self.read_bits(1)? {
+                1 => return Some(count),
+                _ => count = count.checked_add(1)?,
+            }
+        }
+    }
+
+    fn skip_bits(&mut self, n: u64) -> Option<()> {
+        let n = usize::try_from(n).ok()?;
+        let end = self.bit_pos.checked_add(n)?;
+        if end > self.data.len().saturating_mul(8) {
+            return None;
+        }
+        self.bit_pos = end;
+        Some(())
+    }
+
+    fn byte_align(&mut self) {
+        self.bit_pos = self.bit_pos.saturating_add(7) / 8 * 8;
+    }
+}
+
+/// Outcome of walking one FLAC subframe: `Invalid` marks every shape
+/// symphonia rejects gracefully before reaching a panic site
+/// (reserved types, truncated reads, unsupported LPC shifts, ...),
+/// which stops the walk; `Dangerous` marks shapes that panic inside
+/// symphonia's decoder (predictor order above the block size,
+/// wasted-bits underflow of the sample width).
+enum FlacSubframeWalk {
+    Invalid,
+    Dangerous,
+}
+
+/// Skips one Rice/Rice2 residual partition set exactly as symphonia's
+/// `decode_residual` consumes it (without computing samples).
+/// `None` = a graceful-error shape (or EOF): stop the walk.
+fn flac_skip_residual(
+    br: &mut MsbBitReader<'_>,
+    prelude_samples: u32,
+    block_samples: u64,
+) -> Option<()> {
+    let method = br.read_bits(2)?;
+    let param_width: u32 = match method {
+        0x0 => 4,
+        0x1 => 5,
+        _ => return None,
+    };
+    let order = br.read_bits(4)? as usize;
+    let n_partitions = 1usize << order;
+    let block = block_samples as usize;
+    let n_partition_samples = block >> order;
+    // Mirrors symphonia's two graceful guards before it slices
+    // `buf[prelude..n_partition_samples]`.
+    if (prelude_samples as usize) > n_partition_samples {
+        return None;
+    }
+    if n_partitions * n_partition_samples != block {
+        return None;
+    }
+    for partition in 0..n_partitions {
+        let count = if partition == 0 {
+            n_partition_samples - prelude_samples as usize
+        } else {
+            n_partition_samples
+        };
+        let param = br.read_bits(param_width)?;
+        if param < (1u32 << param_width) - 1 {
+            for _ in 0..count {
+                br.read_unary_zeros()?;
+                br.skip_bits(u64::from(param))?;
+            }
+        } else {
+            let residual_bits = br.read_bits(5)?;
+            br.skip_bits((count as u64).saturating_mul(u64::from(residual_bits)))?;
+        }
+    }
+    Some(())
+}
+
+/// Mirrors symphonia's `read_subframe` bit consumption for one
+/// subframe, checking the two panic sites it lacks guards for:
+/// fixed/LPC warmup slices `buf[..order]` / `buf[0..order]` (panics
+/// when the predictor order exceeds the frame's block size) and
+/// `frame_bps - dropped_bps` (underflows when the wasted-bits count
+/// exceeds this subframe's sample width).
+fn flac_walk_one_subframe(
+    br: &mut MsbBitReader<'_>,
+    subframe_bps: u32,
+    block_samples: u64,
+) -> Result<(), FlacSubframeWalk> {
+    let invalid = || FlacSubframeWalk::Invalid;
+    // Subframe padding bit must be 0 (graceful error otherwise).
+    if br.read_bits(1).ok_or_else(invalid)? != 0 {
+        return Err(FlacSubframeWalk::Invalid);
+    }
+    let type_enc = br.read_bits(6).ok_or_else(invalid)?;
+    let dropped: u64 = if br.read_bits(1).ok_or_else(invalid)? == 1 {
+        u64::from(br.read_unary_zeros().ok_or_else(invalid)?) + 1
+    } else {
+        0
+    };
+    if dropped > u64::from(subframe_bps) {
+        return Err(FlacSubframeWalk::Dangerous);
+    }
+    let bps = subframe_bps - dropped as u32;
+    let samples = block_samples;
+    match type_enc {
+        0x00 => {
+            // Constant: one sample.
+            br.skip_bits(u64::from(bps)).ok_or_else(invalid)?;
+        }
+        0x01 => {
+            // Verbatim: every sample at full width.
+            br.skip_bits(samples.saturating_mul(u64::from(bps)))
+                .ok_or_else(invalid)?;
+        }
+        0x08..=0x0f => {
+            let order = u64::from(type_enc & 0x07);
+            if order > block_samples {
+                return Err(FlacSubframeWalk::Dangerous);
+            }
+            if order > 4 {
+                return Err(FlacSubframeWalk::Invalid);
+            }
+            br.skip_bits(order.saturating_mul(u64::from(bps)))
+                .ok_or_else(invalid)?;
+            flac_skip_residual(br, order as u32, block_samples).ok_or_else(invalid)?;
+        }
+        0x20..=0x3f => {
+            let order = u64::from((type_enc & 0x1f) + 1);
+            if order > block_samples {
+                return Err(FlacSubframeWalk::Dangerous);
+            }
+            br.skip_bits(order.saturating_mul(u64::from(bps)))
+                .ok_or_else(invalid)?;
+            let qlp_precision = br.read_bits(4).ok_or_else(invalid)? + 1;
+            if qlp_precision > 15 {
+                return Err(FlacSubframeWalk::Invalid);
+            }
+            let shift_bits = br.read_bits(5).ok_or_else(invalid)?;
+            let shift = if shift_bits & 0x10 != 0 {
+                shift_bits as i32 - 32
+            } else {
+                shift_bits as i32
+            };
+            if shift < 0 {
+                return Err(FlacSubframeWalk::Invalid);
+            }
+            br.skip_bits(order.saturating_mul(u64::from(qlp_precision)))
+                .ok_or_else(invalid)?;
+            flac_skip_residual(br, order as u32, block_samples).ok_or_else(invalid)?;
+        }
+        _ => return Err(FlacSubframeWalk::Invalid),
+    }
+    Ok(())
+}
+
+/// Bounded FLAC frame/subframe walk over one demuxer packet: finds
+/// each CRC-valid frame header in the packet, resolves the effective
+/// bits-per-sample (frame header wins, STREAMINFO otherwise), and
+/// walks every subframe's header + data bits exactly as symphonia's
+/// decoder consumes them. Reports dangerous when symphonia would
+/// panic decoding the packet: a side channel at 33 bits (STREAMINFO
+/// bps 32 + a stereo decorrelation assignment makes symphonia read
+/// 33-bit samples), a fixed/LPC predictor order above the block
+/// size, or a wasted-bits count above the subframe width. Shapes
+/// symphonia rejects gracefully stop the walk (the decode errors
+/// before any later subframe exists), and the walk is bounded by
+/// the packet's own bits (every step consumes input). Used in the
+/// packet loop BEFORE `decoder.decode`, since symphonia panics
+/// inside decode on these shapes.
+fn flac_packet_dangerous(packet: &[u8], streaminfo_bps: Option<u32>) -> bool {
+    let mut search_from = 0usize;
+    loop {
+        // Next plausible (CRC-valid) frame header at/after search_from.
+        let mut found: Option<(usize, FlacFrameHeaderInfo)> = None;
+        let mut pos = search_from;
+        while pos + 1 < packet.len() {
+            if packet[pos] == 0xFF && packet[pos + 1] & 0xFC == 0xF8 {
+                if let Some(info) = flac_frame_header_info(packet, pos) {
+                    found = Some((pos, info));
+                    break;
+                }
+            }
+            pos += 1;
+        }
+        let Some((pos, info)) = found else {
+            return false;
+        };
+        let frame_bps = match info.bits_enc {
+            0 => streaminfo_bps,
+            1 => Some(8),
+            2 => Some(12),
+            4 => Some(16),
+            5 => Some(20),
+            6 => Some(24),
+            _ => return false,
+        };
+        // Unknown bps: symphonia errors before reading subframes.
+        let Some(frame_bps) = frame_bps else {
+            return false;
+        };
+        let subframe_bps: Vec<u32> = match info.channels_enc {
+            0..=7 => vec![frame_bps; info.channels_enc as usize + 1],
+            // LeftSide / MidSide: side (second) channel gets +1 bit.
+            0x8 | 0xA => vec![frame_bps, frame_bps.saturating_add(1)],
+            // RightSide: side (first) channel gets +1 bit.
+            0x9 => vec![frame_bps.saturating_add(1), frame_bps],
+            _ => return false,
+        };
+        if subframe_bps.iter().any(|&bps| bps > 32) {
+            return true;
+        }
+        let mut br = MsbBitReader {
+            data: packet,
+            bit_pos: (pos + info.header_len).saturating_mul(8),
+        };
+        let mut graceful_stop = false;
+        for &bps in &subframe_bps {
+            match flac_walk_one_subframe(&mut br, bps, info.samples) {
+                Ok(()) => {}
+                Err(FlacSubframeWalk::Dangerous) => return true,
+                Err(FlacSubframeWalk::Invalid) => {
+                    graceful_stop = true;
+                    break;
+                }
+            }
+        }
+        if graceful_stop {
+            return false;
+        }
+        // Frame footer: byte-align, then the 2-byte CRC-16. The next
+        // frame (if the packet concatenates frames) starts after it.
+        br.byte_align();
+        let next = br.bit_pos / 8 + 2;
+        if next <= pos || next >= packet.len() {
+            return false;
+        }
+        search_from = next;
+    }
+}
+
+fn le32_at(bytes: &[u8], pos: usize) -> Option<u32> {
+    bytes
+        .get(pos..pos + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn be32_at(bytes: &[u8], pos: usize) -> Option<u32> {
+    bytes
+        .get(pos..pos + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Whether a Vorbis comment body (starting at the vendor-length
+/// field) declares a length beyond the file's remaining bytes:
+/// symphonia reads each comment as `vec![0; comment_length]` from
+/// the untrusted u32 BEFORE any bounds check, so a multi-GiB
+/// declaration aborts the process on allocation at probe time.
+/// `file_remaining` is the bytes remaining in the whole file at
+/// `data[0]` (slack for chained streams/packet offsets: a length
+/// within the remaining file allocates boundedly and then fails
+/// gracefully on the scoped read). Truncated bodies stop the walk.
+fn vorbis_comment_lengths_dangerous(data: &[u8], file_remaining: usize) -> bool {
+    let Some(vendor_len) = le32_at(data, 0) else {
+        return false;
+    };
+    if (vendor_len as usize) > file_remaining.saturating_sub(4) {
+        return true;
+    }
+    let Some(mut pos) = 4usize.checked_add(vendor_len as usize) else {
+        return false;
+    };
+    let Some(n_comments) = le32_at(data, pos) else {
+        return false;
+    };
+    pos += 4;
+    for _ in 0..n_comments {
+        let Some(comment_len) = le32_at(data, pos) else {
+            return false;
+        };
+        if (comment_len as usize) > file_remaining.saturating_sub(pos + 4) {
+            return true;
+        }
+        let Some(next) = pos
+            .checked_add(4)
+            .and_then(|p| p.checked_add(comment_len as usize))
+        else {
+            return false;
+        };
+        pos = next;
+        if pos > data.len() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether a FLAC PICTURE block body declares a length (mime type,
+/// description, or image data — the first two are read as
+/// `vec![0; len]` by symphonia) beyond the file's remaining bytes.
+/// Same remaining-file model as [`vorbis_comment_lengths_dangerous`].
+fn flac_picture_lengths_dangerous(data: &[u8], file_remaining: usize) -> bool {
+    // type(4 BE) is length-free.
+    let mut pos = 4usize;
+    for _ in 0..2 {
+        // mime length, then description length (both BE u32).
+        let Some(len) = be32_at(data, pos) else {
+            return false;
+        };
+        if (len as usize) > file_remaining.saturating_sub(pos + 4) {
+            return true;
+        }
+        let Some(next) = pos.checked_add(4).and_then(|p| p.checked_add(len as usize)) else {
+            return false;
+        };
+        pos = next;
+        if pos > data.len() {
+            return false;
+        }
+    }
+    // width/height/bpp/colours: 16 bytes, no lengths.
+    pos += 16;
+    let Some(data_len) = be32_at(data, pos) else {
+        return false;
+    };
+    (data_len as usize) > file_remaining.saturating_sub(pos + 4)
+}
+
+/// Walks FLAC metadata block headers in `data` (starting at the
+/// first block header) checking VORBIS_COMMENT (type 4) and
+/// PICTURE (type 6) inner lengths against the bytes remaining in
+/// the file at `data[0]`. Block-level lengths are 24-bit (bounded);
+/// the inner u32 lengths are the allocation hazard. The walk is
+/// bounded by `data` (each block advances at least the 4-byte
+/// header) and stops gracefully on truncation.
+fn flac_metadata_blocks_dangerous(data: &[u8], file_remaining: usize) -> bool {
+    let mut pos = 0usize;
+    loop {
+        let Some(header) = data.get(pos..pos + 4) else {
+            return false;
+        };
+        let last = header[0] & 0x80 != 0;
+        let block_type = header[0] & 0x7F;
+        let block_len =
+            ((header[1] as usize) << 16) | ((header[2] as usize) << 8) | header[3] as usize;
+        let data_start = pos + 4;
+        let remaining_at_block = file_remaining.saturating_sub(data_start);
+        let block_data_end = data_start.saturating_add(block_len).min(data.len());
+        let block_data = data.get(data_start..block_data_end).unwrap_or(&[]);
+        let dangerous = match block_type {
+            4 => vorbis_comment_lengths_dangerous(block_data, remaining_at_block),
+            6 => flac_picture_lengths_dangerous(block_data, remaining_at_block),
+            _ => false,
+        };
+        if dangerous {
+            return true;
+        }
+        pos = data_start.saturating_add(block_len);
+        if last || pos > data.len() {
+            return false;
+        }
+    }
+}
+
+/// Native FLAC metadata-length gate (`slice` starts at `fLaC`).
+fn flac_metadata_lengths_dangerous(slice: &[u8]) -> bool {
+    if slice.len() < 8 {
+        return false;
+    }
+    flac_metadata_blocks_dangerous(&slice[4..], slice.len() - 4)
+}
+
+/// Whether one reassembled Ogg packet carries a dangerous metadata
+/// length (Vorbis/Opus comment packet, or a native-mapped FLAC
+/// metadata packet). `file_remaining` bounds declarations by the
+/// bytes remaining in the file from the packet's page.
+fn ogg_packet_metadata_dangerous(packet: &[u8], file_remaining: usize) -> bool {
+    if packet.starts_with(b"\x03vorbis") {
+        vorbis_comment_lengths_dangerous(&packet[7..], file_remaining.saturating_sub(7))
+    } else if packet.starts_with(b"OpusTags") {
+        // OpusTags carries a Vorbis comment body after the 8-byte
+        // signature; symphonia's opus mapper reads it through the same
+        // `vec![0; len]` comment readers as a Vorbis comment packet.
+        vorbis_comment_lengths_dangerous(&packet[8..], file_remaining.saturating_sub(8))
+    } else if packet.starts_with(b"fLaC") {
+        flac_metadata_blocks_dangerous(&packet[4..], file_remaining.saturating_sub(4))
+    } else if packet.starts_with(b"\x7FFLAC") {
+        // Legacy OggFLAC identification packet: the first metadata
+        // block header sits at offset 13 (see
+        // `ogg_packet_declares_zero_rate`); walk any type-4/6 blocks
+        // framed in the same packet.
+        packet.get(13..).is_some_and(|rest| {
+            flac_metadata_blocks_dangerous(rest, file_remaining.saturating_sub(13))
+        })
+    } else if packet.len() >= 4 && matches!(packet[0] & 0x7F, 4 | 6) {
+        // Bare OggFLAC metadata-block packet (native `fLaC` mapping and
+        // legacy mapping alike): the packet itself is one native FLAC
+        // metadata block — header byte (last-block flag | type 4
+        // VorbisComment / type 6 Picture) + 24-bit block length + body.
+        // Symphonia's FLAC mapper reads comment/picture bodies with
+        // `vec![0; len]` from the inner u32 lengths. The block-length
+        // plausibility bound (declared block fits the packet) keeps
+        // coincidental audio-packet first bytes from reaching the
+        // length checks.
+        let block_len =
+            ((packet[1] as usize) << 16) | ((packet[2] as usize) << 8) | packet[3] as usize;
+        if block_len > packet.len().saturating_sub(4) {
+            return false;
+        }
+        let remaining = file_remaining.saturating_sub(4);
+        if packet[0] & 0x7F == 4 {
+            vorbis_comment_lengths_dangerous(&packet[4..], remaining)
+        } else {
+            flac_picture_lengths_dangerous(&packet[4..], remaining)
+        }
+    } else {
+        false
+    }
+}
+
+/// Ogg metadata-length gate: walks pages sequentially (chained
+/// streams included), reassembles packets, and checks each packet
+/// with [`ogg_packet_metadata_dangerous`]. Bounded by the input
+/// (pages advance strictly; reassembly copies each file byte once).
+fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut packet: Vec<u8> = Vec::new();
+    let mut packet_start = 0usize;
+    while pos + 27 <= slice.len() && &slice[pos..pos + 4] == b"OggS" {
+        let continued = slice[pos + 5] & 0x01 != 0;
+        let seg_count = slice[pos + 26] as usize;
+        let seg_start = pos + 27;
+        let body_start = seg_start + seg_count;
+        if body_start > slice.len() {
+            return false;
+        }
+        let page_len: usize = slice[seg_start..body_start]
+            .iter()
+            .map(|&n| n as usize)
+            .sum();
+        let Some(body_end) = body_start.checked_add(page_len) else {
+            return false;
+        };
+        if body_end > slice.len() {
+            return false;
+        }
+        if !continued {
+            packet.clear();
+            packet_start = pos;
+        }
+        let mut p = body_start;
+        for &seg in &slice[seg_start..body_start] {
+            let seg = seg as usize;
+            packet.extend_from_slice(&slice[p..p + seg]);
+            p += seg;
+            if seg < 255 {
+                let remaining = slice.len().saturating_sub(packet_start);
+                if ogg_packet_metadata_dangerous(&packet, remaining) {
+                    return true;
+                }
+                packet.clear();
+                packet_start = pos;
+            }
+        }
+        pos = body_end;
+    }
+    false
+}
+
+/// Whether a WAV (RIFF/WAVE) stream's LIST/INFO inner chunks declare
+/// a length beyond the file's remaining bytes: symphonia's WAV reader
+/// parses a LIST/INFO list during construction and allocates
+/// `vec![0; len]` for EVERY inner chunk value before reading it, so a
+/// multi-GiB inner length aborts the process on allocation at probe
+/// time. The walk mirrors `wav_any_fmt_zero_rate`'s outer-chunk
+/// advance (including the LIST finish-pad) and `ChunksReader`'s inner
+/// walk (2-byte alignment, parent-bounded header reads); a truncated
+/// header stops the walk gracefully.
+fn wav_list_info_lengths_dangerous(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
+        return false;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let Some(chunk_len_u32) = le32_at(bytes, pos + 4) else {
+            return false;
+        };
+        let chunk_len = chunk_len_u32 as usize;
+        let id = &bytes[pos..pos + 4];
+        if id == b"data" {
+            break;
+        }
+        if id == b"LIST" && chunk_len >= 4 {
+            if bytes.get(pos + 8..pos + 12) == Some(b"INFO") {
+                let inner_start = pos + 12;
+                let parent_len = u64::from(chunk_len_u32 - 4);
+                let mut consumed: u64 = 0;
+                loop {
+                    if consumed & 1 == 1 {
+                        consumed += 1;
+                    }
+                    if consumed + 8 > parent_len {
+                        break;
+                    }
+                    let inner_pos = inner_start.saturating_add(consumed as usize);
+                    let Some(inner_len) = le32_at(bytes, inner_pos + 4) else {
+                        break;
+                    };
+                    consumed += 8;
+                    let data_pos = inner_start.saturating_add(consumed as usize);
+                    if u64::from(inner_len) > bytes.len().saturating_sub(data_pos) as u64 {
+                        return true;
+                    }
+                    consumed += u64::from(inner_len);
+                }
+            }
+        }
+        // Advance like `wav_any_fmt_zero_rate`: alignment pad, plus the
+        // LIST inner reader's finish pad.
+        let mut pad = chunk_len & 1;
+        if id == b"LIST" {
+            pad += chunk_len & 1;
+        }
+        match pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(chunk_len))
+            .and_then(|p| p.checked_add(pad))
+        {
+            Some(next) => pos = next,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Syncsafe (7 bits per byte) u32 at `pos`, as symphonia's
+/// `read_syncsafe_leq32` masks it.
+fn syncsafe32_at(bytes: &[u8], pos: usize) -> Option<u64> {
+    let b = bytes.get(pos..pos + 4)?;
+    Some(
+        ((b[0] as u64 & 0x7F) << 21)
+            | ((b[1] as u64 & 0x7F) << 14)
+            | ((b[2] as u64 & 0x7F) << 7)
+            | (b[3] as u64 & 0x7F),
+    )
+}
+
+/// Whether one ID3v2.3/v2.4 tag at `tag_start` declares a frame body
+/// size beyond the remaining file bytes: symphonia's ID3v2 reader
+/// allocates `read_boxed_slice_exact(size)` for a parsed frame before
+/// any bounds check, so a ~4 GiB frame size aborts the process on
+/// allocation during the probe's metadata scan. The walk mirrors the
+/// reader: extended-header consumption (by version), frame-ID
+/// validation (padding stops the walk), unused-flag-bits rejection
+/// (errors before allocation), plain u32 sizes for v2.3 and syncsafe
+/// sizes for v2.4, and whole-body unsynchronisation decoding for
+/// v2.3- (< 4) header-flagged tags.
+fn id3v2_tag_frames_dangerous(bytes: &[u8], tag_start: usize) -> bool {
+    let Some(header) = bytes.get(tag_start..tag_start + 10) else {
+        return false;
+    };
+    if &header[0..3] != b"ID3" {
+        return false;
+    }
+    let major = header[3];
+    // Only v2.3/v2.4 size frames with a u32/syncsafe allocation hazard;
+    // v2.2 sizes are 24-bit (<= 16 MiB) and other versions error in the
+    // reader's header parse before any frame allocation.
+    if !(3..=4).contains(&major) {
+        return false;
+    }
+    let flags = header[5];
+    let Some(tag_size) = syncsafe32_at(header, 6) else {
+        return false;
+    };
+    let tag_body_start = tag_start + 10;
+    let tag_end = tag_body_start
+        .saturating_add(tag_size as usize)
+        .min(bytes.len());
+    let Some(raw_body) = bytes.get(tag_body_start..tag_end) else {
+        return false;
+    };
+    let unsync = flags & 0x80 != 0 && major < 4;
+    let mut decoded: Vec<u8> = Vec::new();
+    if unsync {
+        // Decode unsynchronisation exactly as symphonia's stream does:
+        // copy each byte, dropping a 0x00 that follows a 0xFF.
+        let mut i = 0usize;
+        while i < raw_body.len() {
+            let b = raw_body[i];
+            decoded.push(b);
+            i += 1;
+            if b == 0xFF && raw_body.get(i) == Some(&0) {
+                i += 1;
+            }
+        }
+    }
+    let body: &[u8] = if unsync { &decoded } else { raw_body };
+    let mut pos = 0usize;
+    if flags & 0x40 != 0 {
+        // Extended header, consumed as symphonia's readers consume it.
+        if major == 3 {
+            let Some(size_bytes) = body.get(pos..pos + 4) else {
+                return false;
+            };
+            let ext_size =
+                u32::from_be_bytes([size_bytes[0], size_bytes[1], size_bytes[2], size_bytes[3]]);
+            if !(ext_size == 6 || ext_size == 10) {
+                return false;
+            }
+            let Some(ext_flags) = body.get(pos + 4..pos + 6) else {
+                return false;
+            };
+            let mut consumed = 4 + ext_size as usize;
+            if ext_size == 10 && u16::from_be_bytes([ext_flags[0], ext_flags[1]]) & 0x8000 != 0 {
+                consumed += 4;
+            }
+            pos += consumed;
+        } else {
+            // v2.4: syncsafe size (value ignored by the reader), flag
+            // count byte (must be 1), flags byte, then the optional
+            // fields the reader consumes (update: length byte only;
+            // CRC: length byte + 4 syncsafe bytes; restrictions:
+            // length byte + 1 byte), each length-validated.
+            if syncsafe32_at(body, pos).is_none() {
+                return false;
+            }
+            pos += 4;
+            let Some(count) = body.get(pos).copied() else {
+                return false;
+            };
+            if count != 1 {
+                return false;
+            }
+            pos += 1;
+            let Some(ext_flags) = body.get(pos).copied() else {
+                return false;
+            };
+            pos += 1;
+            if ext_flags & 0x40 != 0 {
+                if body.get(pos).copied() != Some(1) {
+                    return false;
+                }
+                pos += 1;
+            }
+            if ext_flags & 0x20 != 0 {
+                if body.get(pos).copied() != Some(5) {
+                    return false;
+                }
+                pos += 5;
+            }
+            if ext_flags & 0x10 != 0 {
+                if body.get(pos).copied() != Some(1) {
+                    return false;
+                }
+                pos += 2;
+            }
+        }
+        if pos > body.len() {
+            return false;
+        }
+    }
+    while pos + 10 <= body.len() {
+        let frame = &body[pos..pos + 10];
+        let id = &frame[0..4];
+        // Invalid frame ID = padding: symphonia stops the walk.
+        if !id
+            .iter()
+            .all(|&b| b.is_ascii_digit() || (b'A'..=b'Z').contains(&b))
+        {
+            break;
+        }
+        let size: u64 = if major == 3 {
+            u64::from(u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]))
+        } else {
+            match syncsafe32_at(frame, 4) {
+                Some(s) => s,
+                None => break,
+            }
+        };
+        let frame_flags = u16::from_be_bytes([frame[8], frame[9]]);
+        let unused_mask: u16 = if major == 3 { 0x1f1f } else { 0x8fb0 };
+        if frame_flags & unused_mask != 0 {
+            break;
+        }
+        let body_start = pos + 10;
+        let remaining: u64 = if unsync {
+            (body.len() - body_start) as u64
+        } else {
+            bytes.len().saturating_sub(tag_body_start + body_start) as u64
+        };
+        if size > remaining {
+            return true;
+        }
+        match body_start.checked_add(size as usize) {
+            Some(next) if next > pos => pos = next,
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Whether any ID3v2 tag the probe would consume (chained-tag walk
+/// mirroring `id3_stripped_start`: a format marker before the tag
+/// wins and no ID3 reader runs) declares a dangerous frame size.
+fn id3v2_frames_dangerous(bytes: &[u8]) -> bool {
+    let mut start = 0usize;
+    loop {
+        if start >= bytes.len() {
+            return false;
+        }
+        let slice = &bytes[start..];
+        let Some(id3_pos) = find_id3v2_in_window(slice, PROBE_SEARCH_LIMIT) else {
+            return false;
+        };
+        if probe_window_marker(slice, id3_pos).is_some() {
+            return false;
+        }
+        let tag_len = id3v2_len_at(slice, id3_pos);
+        if tag_len == 0 {
+            return false;
+        }
+        if id3v2_tag_frames_dangerous(bytes, start + id3_pos) {
+            return true;
+        }
+        start += id3_pos + tag_len;
+    }
+}
+
+/// Pre-probe metadata-length gate for the FLAC/Vorbis metadata
+/// readers symphonia runs while probing (FLAC PICTURE/VORBIS_COMMENT
+/// blocks, Vorbis/Opus comment packets), which allocate
+/// `vec![0; len]` from untrusted u32 lengths before any bounds
+/// check. Recognition mirrors the probe (ID3-stripped start, then
+/// the container at offset 0 or within the search window).
+fn metadata_lengths_dangerous(bytes: &[u8]) -> bool {
+    if id3v2_frames_dangerous(bytes) {
+        return true;
+    }
+    let start = id3_stripped_start(bytes);
+    if start >= bytes.len() {
+        return false;
+    }
+    let slice = &bytes[start..];
+    if slice.starts_with(b"OggS") {
+        return ogg_metadata_lengths_dangerous(slice);
+    }
+    if slice.starts_with(b"fLaC") {
+        return flac_metadata_lengths_dangerous(slice);
+    }
+    if slice.starts_with(b"RIFF") && slice.get(8..12) == Some(b"WAVE") {
+        return wav_list_info_lengths_dangerous(slice);
+    }
+    match probe_window_marker(slice, PROBE_SEARCH_LIMIT) {
+        Some((offset, ProbeKind::Flac)) => flac_metadata_lengths_dangerous(&slice[offset..]),
+        Some((offset, ProbeKind::Ogg)) => ogg_metadata_lengths_dangerous(&slice[offset..]),
+        Some((offset, ProbeKind::Wav)) => wav_list_info_lengths_dangerous(&slice[offset..]),
+        _ => false,
+    }
+}
+
+/// Sum of block sizes over every plausible FLAC frame header in the
+/// stream. Scanning every offset (rather than trusting stream position)
+/// means each real frame header is found; false syncs inside compressed
+/// data must additionally pass the field constraints and the header
+/// CRC-8, and any that slip through only OVER-count (the safe direction
+/// for an upper bound).
+fn flac_scanned_samples(bytes: &[u8]) -> (u64, bool) {
+    let mut total = 0u64;
+    let mut has_explicit_rate = false;
+    for pos in 0..bytes.len().saturating_sub(1) {
+        if bytes[pos] == 0xFF && bytes[pos + 1] & 0xFC == 0xF8 {
+            if let Some(samples) = flac_frame_header_samples(bytes, pos) {
+                total = total.saturating_add(samples);
+                // Sample-rate encoding 0 means "use STREAMINFO"; any
+                // other encoding declares the rate in the frame itself.
+                let desc = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]);
+                if (desc & 0x0F00) >> 8 != 0 {
+                    has_explicit_rate = true;
+                }
+            }
+        }
+    }
+    (total, has_explicit_rate)
+}
+
+/// Sample rates of every STREAMINFO (type 0) metadata block at/after
+/// `pos` (just past the `fLaC` marker), in order: the 20-bit field at
+/// streaminfo bytes 10..13 of each block whose declared length covers
+/// the field and whose bytes are present. The walk stops at the
+/// last-block flag or when a block header runs past the buffer.
+/// Symphonia builds its track TimeBase from the STREAMINFO rate
+/// wherever that block sits in the metadata (not only as the first
+/// block), and explicit-rate frame headers do not override it — so
+/// zero-rate detection must consider every STREAMINFO block, not just
+/// a verified first one.
+fn flac_streaminfo_rates(bytes: &[u8], mut pos: usize) -> Vec<u64> {
+    let mut rates = Vec::new();
+    loop {
+        let Some(header) = bytes.get(pos..pos + 4) else {
+            break;
+        };
+        let last = header[0] & 0x80 != 0;
+        let block_type = header[0] & 0x7F;
+        let block_len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+        let data_start = pos + 4;
+        if block_type == 0 && block_len >= 13 {
+            if let Some(data) = bytes.get(data_start..data_start + 13) {
+                rates.push(
+                    (u64::from(data[10]) << 12)
+                        | (u64::from(data[11]) << 4)
+                        | u64::from(data[12] >> 4),
+                );
+            }
+        }
+        pos = data_start.saturating_add(block_len);
+        if last {
+            break;
+        }
+    }
+    rates
+}
+
+/// Whether any STREAMINFO block in a native FLAC stream (`fLaC` +
+/// metadata blocks) declares a zero sample rate.
+fn flac_any_streaminfo_zero_rate(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"fLaC")
+        && flac_streaminfo_rates(bytes, 4)
+            .iter()
+            .any(|&rate| rate == 0)
+}
+
+/// Whether one reassembled Ogg packet declares a zero rate: a Vorbis
+/// identification header (rate field at packet bytes 12..16) with rate
+/// 0, or an OggFLAC packet (`fLaC` native mapping, or the legacy
+/// 0x7F + `FLAC` mapping) whose metadata blocks include a rate-0
+/// STREAMINFO.
+fn ogg_packet_declares_zero_rate(packet: &[u8]) -> bool {
+    if packet.len() >= 16 && packet.starts_with(b"\x01vorbis") {
+        return le32(&packet[12..16]) == 0;
+    }
+    if packet.starts_with(b"fLaC") {
+        return flac_streaminfo_rates(packet, 4)
+            .iter()
+            .any(|&rate| rate == 0);
+    }
+    if packet.starts_with(b"\x7FFLAC") {
+        // Legacy identification packet layout: 0x7F + "FLAC" (5) +
+        // major/minor version (2) + header-packet count (2) + native
+        // "fLaC" signature (4) — the first metadata block header sits
+        // at offset 13, not 5 (starting at 5 misreads the version and
+        // count bytes as a block header and misses a rate-0 STREAMINFO).
+        return flac_streaminfo_rates(packet, 13)
+            .iter()
+            .any(|&rate| rate == 0);
+    }
+    false
+}
+
+/// Whether an Ogg stream declares a zero sample rate in its opening
+/// packets (see [`ogg_packet_declares_zero_rate`]). Pages are walked
+/// sequentially and packets reassembled across page boundaries
+/// (continuation flag), with reassembly capped at 1 MiB per packet: a
+/// packet past the cap is abandoned unexamined (identification and
+/// FLAC-metadata packets are far below it; symphonia reads the rate
+/// from those first packets, so what it would panic on is what this
+/// scan sees). Malformed/truncated pages end the scan.
+fn ogg_declared_zero_rate(bytes: &[u8]) -> bool {
+    const MAX_PACKET_BYTES: usize = 1024 * 1024;
+    let mut pos = 0usize;
+    let mut packet: Vec<u8> = Vec::new();
+    let mut abandon_packet = false;
+    while pos + 27 <= bytes.len() && &bytes[pos..pos + 4] == b"OggS" {
+        let continued = bytes[pos + 5] & 0x01 != 0;
+        let seg_count = bytes[pos + 26] as usize;
+        let seg_start = pos + 27;
+        let body_start = seg_start + seg_count;
+        if body_start > bytes.len() {
+            break;
+        }
+        let page_len: usize = bytes[seg_start..body_start]
+            .iter()
+            .map(|&n| n as usize)
+            .sum();
+        let Some(body_end) = body_start.checked_add(page_len) else {
+            break;
+        };
+        if body_end > bytes.len() {
+            break;
+        }
+        if !continued {
+            packet.clear();
+            abandon_packet = false;
+        }
+        let mut p = body_start;
+        for &seg in &bytes[seg_start..body_start] {
+            let seg = seg as usize;
+            if !abandon_packet {
+                if packet.len() + seg > MAX_PACKET_BYTES {
+                    abandon_packet = true;
+                    packet.clear();
+                } else {
+                    packet.extend_from_slice(&bytes[p..p + seg]);
+                }
+            }
+            p += seg;
+            if seg < 255 {
+                if !abandon_packet && ogg_packet_declares_zero_rate(&packet) {
+                    return true;
+                }
+                packet.clear();
+                abandon_packet = false;
+            }
+        }
+        pos = body_end;
+    }
+    false
+}
+
+/// LSB-first bit reader over one reassembled Vorbis packet (Vorbis
+/// packs integers LSB-first). Reads past the packet return `None`.
+struct LsbBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl LsbBitReader<'_> {
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        let n = n as usize;
+        if n > 32 || self.pos.checked_add(n)? > self.data.len().saturating_mul(8) {
+            return None;
+        }
+        let mut value = 0u32;
+        for i in 0..n {
+            let at = self.pos + i;
+            let bit = (self.data[at / 8] >> (at % 8)) & 1;
+            value |= u32::from(bit) << i;
+        }
+        self.pos += n;
+        Some(value)
+    }
+
+    fn skip_bits(&mut self, n: u64) -> Option<()> {
+        let n = usize::try_from(n).ok()?;
+        let end = self.pos.checked_add(n)?;
+        if end > self.data.len().saturating_mul(8) {
+            return None;
+        }
+        self.pos = end;
+        Some(())
+    }
+}
+
+/// Vorbis `ilog`: position of the highest set bit + 1 (0 for 0).
+fn vorbis_ilog(x: u32) -> u32 {
+    32 - x.leading_zeros()
+}
+
+/// Symphonia's lookup-1 multiplicand count, with its two asserts
+/// evaluated in checked `u128` arithmetic: `None` means symphonia's
+/// `value.pow(dims)` asserts would fire (or overflow) — a panic in
+/// `codecs.make()` / the Ogg mapper's setup skip — so the stream is
+/// dangerous. Dimensions 0 (1/0 = inf in their float root) lands in
+/// the checked-add overflow below, also `None`.
+fn vorbis_lookup1_values_checked(entries: u32, dimensions: u16) -> Option<u32> {
+    let value = (entries as f32)
+        .powf(1.0f32 / f32::from(dimensions))
+        .floor() as u32;
+    let dims = u32::from(dimensions);
+    let lo = u128::from(value).checked_pow(dims)?;
+    let hi = u128::from(value.checked_add(1)?).checked_pow(dims)?;
+    (lo <= u128::from(entries) && hi > u128::from(entries)).then_some(value)
+}
+
+/// Whether ANY reassembled Ogg packet starting with the Vorbis setup
+/// signature (`\x05vorbis`) declares dangerous codebooks, walking
+/// pages sequentially (continuation packets reassembled) through the
+/// whole stream — including chained streams after the first, whose
+/// pages follow the first stream's EOS page. Checking only the first
+/// setup packet missed a dangerous second setup packet (or one in a
+/// chained stream) that symphonia would build during probing/decode.
+/// Bounded by the input length and a cap on setup packets examined.
+fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
+    const MAX_SETUP_PACKETS: usize = 64;
+    let mut pos = 0usize;
+    let mut packet: Vec<u8> = Vec::new();
+    let mut setup_packets = 0usize;
+    while pos + 27 <= bytes.len() && &bytes[pos..pos + 4] == b"OggS" {
+        let continued = bytes[pos + 5] & 0x01 != 0;
+        let seg_count = bytes[pos + 26] as usize;
+        let seg_start = pos + 27;
+        let body_start = seg_start + seg_count;
+        if body_start > bytes.len() {
+            break;
+        }
+        let page_len: usize = bytes[seg_start..body_start]
+            .iter()
+            .map(|&n| n as usize)
+            .sum();
+        let Some(body_end) = body_start.checked_add(page_len) else {
+            break;
+        };
+        if body_end > bytes.len() {
+            break;
+        }
+        if !continued {
+            packet.clear();
+        }
+        let mut p = body_start;
+        for &seg in &bytes[seg_start..body_start] {
+            let seg = seg as usize;
+            packet.extend_from_slice(&bytes[p..p + seg]);
+            p += seg;
+            if seg < 255 {
+                if packet.starts_with(b"\x05vorbis") {
+                    setup_packets += 1;
+                    if setup_packets > MAX_SETUP_PACKETS
+                        || vorbis_setup_packet_codebooks_dangerous(&packet, max_alloc)
+                    {
+                        return true;
+                    }
+                }
+                packet.clear();
+            }
+        }
+        pos = body_end;
+    }
+    false
+}
+
+/// Whether a Vorbis setup header's codebooks would make symphonia
+/// panic or allocate unboundedly inside `codecs.make()` (and in the
+/// Ogg mapper's own setup skip during probing):
+/// - dimensions == 0 for ANY lookup type: lookup-1's float root +
+///   `pow` asserts panic, and lookup-0/2 zero-dimension books hit
+///   `chunks_exact_mut(0)` / zero-step panics in the residue decoders;
+/// - lookup type 1 whose float root fails those asserts in checked
+///   arithmetic;
+/// - total codebook allocations (the f32 VQ lookup tables at
+///   entries*dimensions*4 bytes, plus per-entry codeword/value vecs,
+///   the transient multiplicands and builder inputs) over `max_alloc`
+///   (the decoded-sound budget) — e.g. 16.7M entries x 31 dimensions
+///   is ~2 GiB of f32 before any packet is decoded;
+/// - a residue setup whose classbook or used VQ book index is out of
+///   range (symphonia indexes the classbook unchecked on decode).
+///
+/// The setup parse is bounded by the reassembled packet's own bits:
+/// codeword-length walks consume at least one bit per step (sparse)
+/// or per ordered-length round (capped), and a packet that runs out
+/// of bits is simply not dangerous (symphonia errors gracefully on
+/// the truncation before reaching the allocation/assert).
+fn vorbis_setup_codebooks_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
+    let start = id3_stripped_start(bytes);
+    if start >= bytes.len() {
+        return false;
+    }
+    let slice = &bytes[start..];
+    let ogg = if slice.starts_with(b"OggS") {
+        slice
+    } else {
+        match probe_window_marker(slice, PROBE_SEARCH_LIMIT) {
+            Some((offset, ProbeKind::Ogg)) => &slice[offset..],
+            _ => return false,
+        }
+    };
+    ogg_any_setup_packet_dangerous(ogg, max_alloc)
+}
+
+/// Whether ONE Vorbis setup packet's codebooks are dangerous (see
+/// [`vorbis_setup_codebooks_dangerous`]): checks every codebook's
+/// lookup-1 root and the summed allocation estimate.
+fn vorbis_setup_packet_codebooks_dangerous(packet: &[u8], max_alloc: u64) -> bool {
+    let mut br = LsbBitReader {
+        data: &packet[7..],
+        pos: 0,
+    };
+    let Some(count) = br.read_bits(8).map(|v| v + 1) else {
+        return false;
+    };
+    let mut estimated: u64 = 0;
+    for _ in 0..count {
+        let Some(sync) = br.read_bits(24) else {
+            return false;
+        };
+        if sync != 0x564342 {
+            return false;
+        }
+        let (Some(dimensions), Some(entries), Some(ordered)) =
+            (br.read_bits(16), br.read_bits(24), br.read_bits(1))
+        else {
+            return false;
+        };
+        let dimensions = dimensions as u16;
+        // Skip the codeword-length list exactly as the spec packs it.
+        if ordered == 0 {
+            let Some(sparse) = br.read_bits(1) else {
+                return false;
+            };
+            if sparse == 1 {
+                for _ in 0..entries {
+                    let Some(present) = br.read_bits(1) else {
+                        return false;
+                    };
+                    if present == 1 && br.read_bits(5).is_none() {
+                        return false;
+                    }
+                }
+            } else if br.skip_bits(u64::from(entries) * 5).is_none() {
+                return false;
+            }
+        } else {
+            // Length-ordered: first length (irrelevant to skipping),
+            // then per-length entry counts until `entries` is covered.
+            if br.read_bits(5).is_none() {
+                return false;
+            }
+            let mut cur_entry = 0u32;
+            let mut rounds = 0usize;
+            loop {
+                rounds += 1;
+                if rounds > (1 << 20) {
+                    return true;
+                }
+                let num_bits = if entries > cur_entry {
+                    vorbis_ilog(entries - cur_entry)
+                } else {
+                    0
+                };
+                let Some(num) = br.read_bits(num_bits) else {
+                    return false;
+                };
+                cur_entry += num;
+                if cur_entry > entries {
+                    return false;
+                }
+                if cur_entry == entries {
+                    break;
+                }
+            }
+        }
+        // Every codebook retains per-entry vecs (codeword lengths +
+        // builder values, ~5 B/entry) AND the Huffman decoding LUT
+        // symphonia builds for it (`Codebook<Entry32x32>` table entries
+        // at 8 B, expanded per block — ~12 B/entry at depth-17 codes).
+        // The LUT is built for lookup-0 codebooks too (they have no VQ
+        // table to inflate the estimate), so charge it for every
+        // codebook: 17 B/entry here plus the VQ table below when present.
+        estimated = estimated.saturating_add(u64::from(entries).saturating_mul(17));
+        if estimated > max_alloc {
+            return true;
+        }
+        let Some(lookup_type) = br.read_bits(4) else {
+            return false;
+        };
+        match lookup_type & 0xF {
+            0 => {
+                // Dimensions 0 is rejected for EVERY lookup type:
+                // a zero-dimension codebook divides/chunks by its
+                // dimension in symphonia's residue decoders
+                // (`chunks_exact_mut(0)`, zero-step iterators).
+                if dimensions == 0 {
+                    return true;
+                }
+            }
+            1 | 2 => {
+                if dimensions == 0 {
+                    return true;
+                }
+                if br.read_bits(32).is_none() || br.read_bits(32).is_none() {
+                    return false;
+                }
+                let Some(value_bits) = br.read_bits(4).map(|v| v + 1) else {
+                    return false;
+                };
+                if br.read_bits(1).is_none() {
+                    return false;
+                }
+                let lookup_values: u64 = if lookup_type == 1 {
+                    // Dimensions 0 with entries reaches symphonia's
+                    // asserting float root; any root whose asserts
+                    // fail in checked arithmetic is equally fatal.
+                    match vorbis_lookup1_values_checked(entries, dimensions) {
+                        Some(v) => u64::from(v),
+                        None => return true,
+                    }
+                } else {
+                    u64::from(entries) * u64::from(dimensions)
+                };
+                // The f32 VQ lookup table (`entries * dimensions`
+                // floats) is allocated wholesale once the
+                // multiplicands are read.
+                estimated = estimated.saturating_add(
+                    u64::from(entries)
+                        .saturating_mul(u64::from(dimensions))
+                        .saturating_mul(4),
+                );
+                // Transient multiplicands Vec<u16> (2 B per lookup
+                // value; for lookup type 2 that is
+                // 2*entries*dimensions) coexists with the VQ table
+                // while it is unpacked, and the builder inputs
+                // (codewords + values Vec<u32>, 8 B/entry) coexist
+                // with it during the CodebookBuilder build: charge
+                // both transients on top of the retained estimate.
+                estimated = estimated
+                    .saturating_add(lookup_values.saturating_mul(2))
+                    .saturating_add(u64::from(entries).saturating_mul(8));
+                if estimated > max_alloc {
+                    return true;
+                }
+                if br
+                    .skip_bits(lookup_values.saturating_mul(u64::from(value_bits)))
+                    .is_none()
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    // Codebooks parsed within budget: continue into the time-domain
+    // transforms, floors and residues to bounds-check the residue
+    // codebook indices symphonia indexes unchecked at decode time.
+    vorbis_setup_tail_dangerous(&mut br, count)
+}
+
+/// Parses the setup sections after the codebooks (time-domain
+/// transforms, floors, residues) mirroring symphonia's setup walk
+/// bit-for-bit, and reports whether any RESIDUE codebook index is
+/// out of range: the residue `classbook` (indexed as
+/// `codebooks[classbook]` on the first audio packet) and every used
+/// VQ `books[]` entry. Symphonia bounds-checks VQ books at setup but
+/// never the classbook, so a classbook >= the codebook count is an
+/// out-of-bounds panic on first decode. Truncated packets and shapes
+/// symphonia rejects gracefully at setup (invalid floor/residue
+/// types) simply stop the walk (not dangerous): symphonia errors
+/// before any indexing in those cases.
+fn vorbis_setup_tail_dangerous(br: &mut LsbBitReader<'_>, codebook_count: u32) -> bool {
+    // Time-domain transforms: 6-bit count + 1, 16 bits each.
+    let Some(count) = br.read_bits(6).map(|v| v + 1) else {
+        return false;
+    };
+    for _ in 0..count {
+        if br.skip_bits(16).is_none() {
+            return false;
+        }
+    }
+    // Floors: 6-bit count + 1, then per-type fields.
+    let Some(count) = br.read_bits(6).map(|v| v + 1) else {
+        return false;
+    };
+    for _ in 0..count {
+        let Some(floor_type) = br.read_bits(16) else {
+            return false;
+        };
+        match floor_type {
+            0 => {
+                // order(8) rate(16) bark_map_size(16) amplitude_bits(6)
+                // amplitude_offset(8), number_of_books(4)+1, books(8 ea).
+                if br.skip_bits(8 + 16 + 16 + 6 + 8).is_none() {
+                    return false;
+                }
+                let Some(n_books) = br.read_bits(4).map(|v| v + 1) else {
+                    return false;
+                };
+                if br.skip_bits(u64::from(n_books) * 8).is_none() {
+                    return false;
+                }
+            }
+            1 => {
+                let Some(partitions) = br.read_bits(5) else {
+                    return false;
+                };
+                let mut class_dims = [0u32; 16];
+                let mut partition_classes = [0u32; 32];
+                if partitions > 0 {
+                    let mut max_class = 0u32;
+                    for slot in partition_classes.iter_mut().take(partitions as usize) {
+                        let Some(class) = br.read_bits(4) else {
+                            return false;
+                        };
+                        *slot = class;
+                        max_class = max_class.max(class);
+                    }
+                    for class_dims_slot in class_dims.iter_mut().take(max_class as usize + 1) {
+                        let Some(dims) = br.read_bits(3).map(|v| v + 1) else {
+                            return false;
+                        };
+                        *class_dims_slot = dims;
+                        let Some(subclass_bits) = br.read_bits(2) else {
+                            return false;
+                        };
+                        if subclass_bits != 0 && br.read_bits(8).is_none() {
+                            return false; // masterbook
+                        }
+                        if br.skip_bits(u64::from(1u32 << subclass_bits) * 8).is_none() {
+                            return false;
+                        }
+                    }
+                }
+                // multiplier(2), then rangebits(4) x-values follow.
+                if br.read_bits(2).is_none() {
+                    return false;
+                }
+                let Some(rangebits) = br.read_bits(4) else {
+                    return false;
+                };
+                for &class in &partition_classes[..partitions as usize] {
+                    if br
+                        .skip_bits(u64::from(class_dims[class as usize]) * u64::from(rangebits))
+                        .is_none()
+                    {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    // Residues: 6-bit count + 1.
+    let Some(count) = br.read_bits(6).map(|v| v + 1) else {
+        return false;
+    };
+    for _ in 0..count {
+        let Some(residue_type) = br.read_bits(16) else {
+            return false;
+        };
+        if residue_type > 2 {
+            return false;
+        }
+        // begin(24) end(24) partition_size(24), classifications(6)+1,
+        // classbook(8).
+        if br.skip_bits(24 + 24 + 24).is_none() {
+            return false;
+        }
+        let Some(classifications) = br.read_bits(6).map(|v| v + 1) else {
+            return false;
+        };
+        let Some(classbook) = br.read_bits(8) else {
+            return false;
+        };
+        if classbook >= codebook_count {
+            return true;
+        }
+        // Per-classification used-book masks: low(3), flag(1) +
+        // high(5) when set.
+        let mut masks = [0u32; 64];
+        for slot in masks.iter_mut().take(classifications as usize) {
+            let Some(low) = br.read_bits(3) else {
+                return false;
+            };
+            let Some(flag) = br.read_bits(1) else {
+                return false;
+            };
+            let high = if flag == 1 {
+                let Some(high) = br.read_bits(5) else {
+                    return false;
+                };
+                high
+            } else {
+                0
+            };
+            *slot = (high << 3) | low;
+        }
+        // One 8-bit VQ book index per used (classification, pass).
+        for &mask in &masks[..classifications as usize] {
+            for pass in 0..8 {
+                if mask & (1 << pass) != 0 {
+                    let Some(book) = br.read_bits(8) else {
+                        return false;
+                    };
+                    if book == 0 || book >= codebook_count {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The STREAMINFO-declared total samples, but ONLY when the first
+/// metadata block is verified to BE a STREAMINFO block (type 0, length
+/// 34): bytes at the total-samples offset of any other first block are
+/// attacker-controlled filler, not a declaration. `0` (unknown) yields
+/// `None`.
+fn flac_verified_total(bytes: &[u8]) -> Option<u64> {
+    let header = bytes.get(4..8)?;
+    if header[0] & 0x7F != 0 {
+        return None; // first block is not STREAMINFO (type 0)
+    }
+    let block_len = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+    if block_len != 34 {
+        return None;
+    }
+    // Total samples is a 36-bit field at streaminfo bytes 13..18.
+    let data = bytes.get(8..8 + 34)?;
+    let total: u64 = (u64::from(data[13] & 0x0F) << 32)
+        | u64::from(u32::from_be_bytes([data[14], data[15], data[16], data[17]]));
+    (total > 0).then_some(total)
+}
+
+/// Offset where FLAC frame data begins: walks the metadata blocks
+/// (4-byte header + length bytes each from offset 4) to the block with
+/// the last-block flag set. `bytes.len()` when the metadata region runs
+/// to (or past) EOF — i.e. there is no frame region.
+fn flac_frames_start(bytes: &[u8]) -> usize {
+    let mut pos = 4usize;
+    loop {
+        let Some(header) = bytes.get(pos..pos + 4) else {
+            return bytes.len();
+        };
+        let last = header[0] & 0x80 != 0;
+        let block_len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+        pos = pos.saturating_add(4).saturating_add(block_len);
+        if last || pos >= bytes.len() {
+            return pos.min(bytes.len());
+        }
+    }
+}
+
+fn flac_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    // Symphonia IGNORES the declared total while decoding (it appends
+    // every frame's samples), so a patched-tiny total must never be the
+    // bound. The bound is the max of the verified STREAMINFO total
+    // (when the first block provably is STREAMINFO) and the samples
+    // counted from the actual frame headers in the stream. With
+    // neither (unknown total and no parseable frames) there is no
+    // trustworthy bound: fail closed. The verified total alone is
+    // trusted only when the file has NO frame region at all (a
+    // header-only/truncated stream decodes to no samples); frame bytes
+    // present but no parseable frame header fails closed rather than
+    // falling back to the declaration.
+    let (scanned, _has_explicit_rate) = flac_scanned_samples(bytes);
+    // Zero effective rate fails the pre-bound: symphonia derives its
+    // TimeBase from a STREAMINFO rate wherever that block sits, and a
+    // rate-0 STREAMINFO would panic it even when frame headers carry
+    // explicit rates of their own — so ANY rate-0 STREAMINFO block
+    // fails closed here (`decode_sound_capped` rejects it too, but the
+    // pre-bound must not admit it in the first place).
+    if flac_streaminfo_rates(bytes, 4)
+        .iter()
+        .any(|&rate| rate == 0)
+    {
+        return None;
+    }
+    let samples = match (flac_verified_total(bytes), scanned > 0) {
+        (Some(total), true) => total.max(scanned),
+        (Some(total), false) => {
+            if flac_frames_start(bytes) < bytes.len() {
+                return None;
+            }
+            total
+        }
+        (None, true) => scanned,
+        (None, false) => return None,
+    };
+    Some(samples.saturating_mul(DECODED_FRAME_BYTES))
+}
+
+fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    // Granule positions are forgeable (a decoder appends packet samples
+    // regardless of granule/trim values), and a page-scan cap must never
+    // turn a partial granule into a trusted bound. The bound therefore
+    // ALSO charges the compressed size at a conservative decoded-ratio
+    // cap (100 decoded bytes per encoded byte): an encoded stream whose
+    // ratio charge alone busts the budget is rejected no matter what
+    // its granules claim, and payload after any scanned prefix is
+    // covered by the same charge. Forged HUGE granules still reject via
+    // the granule term. The scan itself is uncapped (a <=32 MiB sound
+    // holds at most ~1.2M minimum-size pages, each visited once).
+    const DECODED_RATIO_CAP: u64 = 100;
+    let ratio_bound = (bytes.len() as u64).saturating_mul(DECODED_RATIO_CAP);
+    let mut pos = 0usize;
+    let mut sample_rate: u64 = 0;
+    let mut max_granule: u64 = 0;
+    // Packet-count floor inputs: every terminated packet decodes to
+    // at least the format's minimum block output regardless of its
+    // granule claims (see the floor charge below).
+    let mut packet_count: u64 = 0;
+    let mut channels: u64 = 0;
+    let mut is_opus = false;
+    while pos + 27 <= bytes.len() {
+        if &bytes[pos..pos + 4] != b"OggS" {
+            break;
+        }
+        let granule = i64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().ok()?);
+        if granule > 0 {
+            max_granule = max_granule.max(granule as u64);
+        }
+        let seg_count = bytes[pos + 26] as usize;
+        let body_start = pos + 27 + seg_count;
+        if body_start > bytes.len() {
+            break;
+        }
+        // Packet terminators (segment < 255) on this page.
+        packet_count = packet_count.saturating_add(
+            bytes[pos + 27..body_start]
+                .iter()
+                .filter(|&&seg| seg < 255)
+                .count() as u64,
+        );
+        if sample_rate == 0 {
+            let body = &bytes[body_start..];
+            if body.starts_with(b"\x01vorbis") && body.len() >= 16 {
+                sample_rate = u64::from(le32(&body[12..16]));
+                channels = u64::from(body[11]);
+            } else if body.starts_with(b"OpusHead") && body.len() >= 16 {
+                let sr = u64::from(le32(&body[12..16]));
+                sample_rate = if sr == 0 { 48_000 } else { sr };
+                channels = u64::from(body[9]);
+                is_opus = true;
+            }
+        }
+        let page_len: usize = bytes[body_start - seg_count..body_start]
+            .iter()
+            .map(|&n| n as usize)
+            .sum();
+        match body_start.checked_add(page_len) {
+            Some(next) if next > pos => pos = next,
+            _ => break,
+        }
+    }
+    // Last-page granule (+1s slack for the final partial page) at the
+    // stream's sample rate -- Opus granules are already at 48 kHz. The
+    // granule term is a floor the ratio charge can only raise: forged
+    // low granules cannot shrink the bound below the compressed-size
+    // charge, and a scan that stopped early (malformed page, trailing
+    // partial page) never yields a trusted partial granule bound.
+    let granule_bound = if sample_rate == 0 || max_granule == 0 {
+        0
+    } else {
+        max_granule
+            .saturating_add(sample_rate)
+            .saturating_mul(DECODED_FRAME_BYTES)
+    };
+    // Packet-count floor: the 100x ratio charge is not conservative
+    // for crafted silent blocks (many tiny packets, forged low
+    // granules): each packet still decodes to at least the format's
+    // minimum block output — Vorbis short block 64 samples (32
+    // output frames), Opus 2.5 ms (120 frames at 48 kHz) — times the
+    // channel count at 4 B/sample. Header packets (ident/comment/
+    // setup) are counted too; there are only a handful per stream.
+    let min_block_frames: u64 = if is_opus { 120 } else { 32 };
+    let packet_floor = packet_count
+        .saturating_mul(min_block_frames)
+        .saturating_mul(channels.max(1))
+        .saturating_mul(4);
+    Some(ratio_bound.max(granule_bound).max(packet_floor))
+}
+
+/// Parses one MPEG Layer I/II/III frame header at `pos`: returns
+/// `(frame_len_bytes, samples_per_frame)` or `None` when invalid.
+/// Symphonia's MPA demuxer accepts all three layers, so the bound
+/// and the probe-window MP3 search must recognize Layer I/II frame
+/// headers too — recognizing only Layer III sent Layer I/II streams
+/// to the `encoded * 8` fallback, which admits them past the
+/// pre-decode gate to decode (allocating up to the cap) before the
+/// per-packet charge rejects. Frame-length formulas per layer:
+/// Layer I: `(12*bitrate/samplerate + padding) * 4` bytes (4-byte
+/// slots), Layer II/III: `coef*bitrate/samplerate + padding` with
+/// coef 144 (MPEG1) or 72 (MPEG2/2.5). Samples per frame: Layer I
+/// 384 always; Layer II/III 1152 (MPEG1) or 576 (MPEG2/2.5).
+fn mp3_frame_header(bytes: &[u8], pos: usize) -> Option<(usize, u64)> {
+    let h = bytes.get(pos..pos + 4)?;
+    if h[0] != 0xFF || (h[1] & 0xE0) != 0xE0 {
+        return None;
+    }
+    let version = (h[1] >> 3) & 0x03; // 3=MPEG1, 2=MPEG2, 0=MPEG2.5, 1=reserved
+    if version == 1 {
+        return None;
+    }
+    let layer = (h[1] >> 1) & 0x03; // 3=Layer I, 2=Layer II, 1=Layer III, 0=reserved
+    if layer == 0 {
+        return None;
+    }
+    let bitrate_idx = (h[2] >> 4) as usize;
+    let sr_idx = ((h[2] >> 2) & 0x03) as usize;
+    if bitrate_idx == 0 || bitrate_idx == 15 || sr_idx == 3 {
+        return None;
+    }
+    let padding = ((h[2] >> 1) & 0x01) as usize;
+    let bitrate_table: [usize; 16] = match (version == 3, layer) {
+        (true, 3) => [
+            0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0,
+        ],
+        (true, 2) => [
+            0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0,
+        ],
+        (true, _) => [
+            0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+        ],
+        (false, 3) => [
+            0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0,
+        ],
+        _ => [
+            0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+        ],
+    };
+    let bitrate_kbps = bitrate_table[bitrate_idx];
+    let sample_rate = if version == 3 {
+        [44100, 48000, 32000, 0][sr_idx]
+    } else if version == 2 {
+        [22050, 24000, 16000, 0][sr_idx]
+    } else {
+        [11025, 12000, 8000, 0][sr_idx]
+    };
+    let samples: u64 = match layer {
+        3 => 384,
+        2 => {
+            if version == 3 {
+                1152
+            } else {
+                576
+            }
+        }
+        _ => {
+            if version == 3 {
+                1152
+            } else {
+                576
+            }
+        }
+    };
+    if bitrate_kbps == 0 || sample_rate == 0 {
+        return None;
+    }
+    let frame_len = if layer == 3 {
+        // Layer I: 4-byte slots, padding adds a whole slot.
+        ((12 * bitrate_kbps * 1000) / sample_rate + padding) * 4
+    } else {
+        let coef = if version == 3 { 144 } else { 72 };
+        (coef * bitrate_kbps * 1000) / sample_rate + padding
+    };
+    (frame_len >= 4).then_some((frame_len, samples))
+}
+
+/// MP3 bound by walking frame headers (slice-only, no allocation): exact
+/// total samples over every frame header found. The walk RESYNCS like the
+/// symphonia demuxer: junk between frames (embedded tags, padding, a
+/// false sync) is scanned past byte-by-byte for the next valid header
+/// instead of stalling — a stall used to refuse at `u64::MAX` and discard
+/// legitimate layers whose sync the strict walk lost, while counting only
+/// ever OVER-counts a false sync (the safe direction, backed by the
+/// capped streaming decode). The walk refuses at `u64::MAX` as soon as the
+/// counted samples bust the per-sound cap (crafted VBR with a
+/// high-bitrate first frame followed by a long low-bitrate tail).
+fn mp3_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    // Skip an ID3v2 tag, then scan a bounded prefix for the first sync.
+    let mut start = 0usize;
+    if bytes.starts_with(b"ID3") && bytes.len() >= 10 {
+        let size = ((bytes[6] as usize & 0x7F) << 21)
+            + ((bytes[7] as usize & 0x7F) << 14)
+            + ((bytes[8] as usize & 0x7F) << 7)
+            + (bytes[9] as usize & 0x7F);
+        start = 10 + size;
+    }
+    let scan_end = (start + 256 * 1024).min(bytes.len());
+    let mut pos = start;
+    while pos + 4 <= scan_end {
+        if mp3_frame_header(bytes, pos).is_some() {
+            break;
+        }
+        pos += 1;
+    }
+    if pos + 4 > scan_end {
+        return None;
+    }
+    let mut samples: u64 = 0;
+    while pos + 4 <= bytes.len() {
+        match mp3_frame_header(bytes, pos) {
+            Some((frame_len, frame_samples)) => {
+                samples = samples.saturating_add(frame_samples);
+                if samples.saturating_mul(DECODED_FRAME_BYTES) > MAX_DECODED_SOUND_BYTES {
+                    return Some(u64::MAX);
+                }
+                match pos.checked_add(frame_len) {
+                    Some(next) if next > pos => pos = next,
+                    _ => break,
+                }
+            }
+            // Resync: byte-scan to the next valid frame header (like the
+            // demuxer), so junk/tags between frames do not stall the walk.
+            None => pos += 1,
+        }
+    }
+    Some(samples.saturating_mul(DECODED_FRAME_BYTES))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Cache key for one distinct encoded sound's decoded form.
+type DecodedKey = (String, u64, u64);
+
+/// A resolved, ready-to-decode sound layer. Candidate bytes are shared `Arc`s so
+/// advancing a layer (or cloning a plan) never deep-copies the audio data on the
+/// caller's thread.
 #[derive(Debug, Clone)]
 pub struct SoundLayerPlan {
     pub object_name: String,
-    /// VFS path of the selected file.
+    /// Stable scene-object id (`SceneObject::id`) when the scene carries
+    /// one: the layer's identity across replans, independent of its
+    /// same-name slot. `None` for plans built without one (legacy
+    /// constructor), where the object name is the identity.
+    pub object_id: Option<i32>,
+    /// VFS path of the initially selected file (first readable candidate in play order).
     pub path: String,
-    /// Encoded file bytes read through the VFS.
-    pub bytes: Vec<u8>,
+    /// Encoded bytes of the initially selected file.
+    pub bytes: std::sync::Arc<[u8]>,
+    /// Every readable candidate file (`(path, bytes)`) in initial play order. `Loop`
+    /// advances through them in order (wrapping), `Random` re-picks, `Single` plays the
+    /// first once.
+    pub candidates: Vec<(String, std::sync::Arc<[u8]>)>,
     pub mode: SoundPlaybackMode,
-    /// Effective amplitude in `[0, 1]`.
+    /// Effective amplitude in `[0, 1]` at plan time (layer × master).
     pub volume: f64,
+    /// Raw per-layer volume (before the master multiplier), for live master changes.
+    pub layer_volume: f32,
+    /// Master volume the plan was made with.
+    pub master_volume: f32,
+    /// Random delay range between sounds (`mintime`/`maxtime` seconds, sanitized).
+    pub min_delay_s: f32,
+    pub max_delay_s: f32,
+}
+
+impl SoundLayerPlan {
+    /// Compatibility constructor from owned byte vectors (converts them to the shared
+    /// candidate representation without copying).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        object_name: String,
+        path: String,
+        bytes: Vec<u8>,
+        candidates: Vec<(String, Vec<u8>)>,
+        mode: SoundPlaybackMode,
+        volume: f64,
+        layer_volume: f32,
+        master_volume: f32,
+        min_delay_s: f32,
+        max_delay_s: f32,
+    ) -> Self {
+        Self {
+            object_name,
+            object_id: None,
+            path,
+            bytes: std::sync::Arc::from(bytes),
+            candidates: candidates
+                .into_iter()
+                .map(|(p, b)| (p, std::sync::Arc::from(b)))
+                .collect(),
+            mode,
+            volume,
+            layer_volume,
+            master_volume,
+            min_delay_s,
+            max_delay_s,
+        }
+    }
 }
 
 /// Resolves every visible sound object in `objects` to a [`SoundLayerPlan`].
@@ -90,6 +2520,11 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
     rng: &mut R,
 ) -> Vec<SoundLayerPlan> {
     let mut plans = Vec::new();
+    // One read cache for the whole call: identical paths across layers
+    // (or repeated within a layer) share a single `Arc`, and the
+    // distinct cached bytes are budgeted by [`MAX_SOUND_PLAN_BYTES`].
+    let mut sound_cache: HashMap<String, std::sync::Arc<[u8]>> = HashMap::new();
+    let mut sound_cache_bytes: u64 = 0;
     for obj in objects {
         let Some(sound_paths) = &obj.sound else {
             continue;
@@ -98,37 +2533,350 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
             continue;
         }
         let mode = SoundPlaybackMode::parse(obj.playbackmode.as_deref());
-        let Some(rel) = select_sound_path(sound_paths, mode, rng) else {
-            continue;
-        };
-        let bytes = match vfs.read_bytes(rel) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!("Sound layer '{}': cannot read {rel}: {e}", obj.name);
+        // Read every readable candidate (skipping missing/undecodable-by-read files with a
+        // warning): one bad file must not silence the whole layer when alternatives exist.
+        // Bounded by the `MAX_SOUND_*` caps above: the encoded size is
+        // gated on the asset's declared size BEFORE any byte is read,
+        // identical paths are deduped (within the layer) and shared
+        // (across layers, via `sound_cache`).
+        let mut ordered: Vec<&String> = sound_paths.iter().collect();
+        if mode == SoundPlaybackMode::Random {
+            ordered.shuffle(rng);
+        }
+        let mut candidates: Vec<(String, std::sync::Arc<[u8]>)> = Vec::new();
+        let mut layer_bytes: u64 = 0;
+        // Attempts, not just ACCEPTED candidates, count toward the cap:
+        // every distinct path is inspected at most once per layer (missing
+        // and over-cap paths are deduped too, not just readable ones), and
+        // the loop breaks once the attempt budget is spent — a crafted
+        // scene repeating one missing path thousands of times previously
+        // reopened+warned per entry, unbounded, on every replan.
+        let mut attempted: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for rel in ordered {
+            if !attempted.insert(rel.clone()) {
                 continue;
             }
+            if attempted.len() > MAX_SOUND_CANDIDATES_PER_LAYER {
+                tracing::warn!(
+                    "Sound layer '{}': candidate cap ({MAX_SOUND_CANDIDATES_PER_LAYER}) reached; skipping {rel}",
+                    obj.name
+                );
+                break;
+            }
+            let bytes_arc: std::sync::Arc<[u8]> = match sound_cache.get(rel) {
+                Some(cached) => cached.clone(),
+                None => match vfs.open_asset(rel) {
+                    Ok(asset) => {
+                        let size = asset.size() as u64;
+                        if size > MAX_SOUND_FILE_BYTES {
+                            tracing::warn!(
+                                "Sound layer '{}': {rel} is {size} bytes, over the {MAX_SOUND_FILE_BYTES}-byte per-file cap; skipping",
+                                obj.name
+                            );
+                            continue;
+                        }
+                        if sound_cache_bytes.saturating_add(size) > MAX_SOUND_PLAN_BYTES {
+                            tracing::warn!(
+                                "Sound layer '{}': plan sound budget ({MAX_SOUND_PLAN_BYTES} bytes) reached; skipping {rel}",
+                                obj.name
+                            );
+                            continue;
+                        }
+                        match asset.read(0..size as usize) {
+                            Ok(b) => {
+                                let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(b);
+                                sound_cache_bytes = sound_cache_bytes.saturating_add(size);
+                                sound_cache.insert(rel.clone(), arc.clone());
+                                arc
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Sound layer '{}': cannot read {rel}: {e}",
+                                    obj.name
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Sound layer '{}': cannot read {rel}: {e}", obj.name);
+                        continue;
+                    }
+                },
+            };
+            if layer_bytes.saturating_add(bytes_arc.len() as u64) > MAX_SOUND_LAYER_BYTES {
+                tracing::warn!(
+                    "Sound layer '{}': layer sound budget ({MAX_SOUND_LAYER_BYTES} bytes) reached; skipping {rel}",
+                    obj.name
+                );
+                continue;
+            }
+            layer_bytes = layer_bytes.saturating_add(bytes_arc.len() as u64);
+            candidates.push((rel.clone(), bytes_arc));
+        }
+        let Some((path, bytes)) = candidates.first().cloned() else {
+            continue;
         };
         let layer_vol = obj
             .volume
             .as_ref()
             .map(|v| resolve_bound_value(v, user_props))
             .unwrap_or(1.0);
+        let sanitize_delay =
+            |v: Option<f32>| v.filter(|d| d.is_finite() && *d >= 0.0).unwrap_or(0.0);
+        let min_delay_s = sanitize_delay(obj.mintime);
+        let max_delay_s = sanitize_delay(obj.maxtime).max(min_delay_s);
         plans.push(SoundLayerPlan {
             object_name: obj.name.clone(),
-            path: rel.to_string(),
+            object_id: obj.id,
+            path,
             bytes,
+            candidates,
             mode,
             volume: effective_volume(layer_vol, master_volume),
+            layer_volume: layer_vol,
+            master_volume,
+            min_delay_s,
+            max_delay_s,
         });
     }
     plans
+}
+
+/// A `Single` layer that finished playing naturally (its tick/pause prune
+/// removed it): its stable layer identity ([`finished_identity_key`]) +
+/// candidate list. A later replan of the SAME layer (same identity and
+/// candidates) must not replay it (see `play_plans`); a changed identity
+/// (or a fresh start of that layer) supersedes only that layer's record.
+/// The identity is deliberately NOT the same-name slot: when an earlier
+/// same-name layer leaves the plan, later layers shift slots, and a
+/// slot-keyed record would suppress (and stop) a different, still-live
+/// layer forever.
+struct FinishedSingle {
+    key: String,
+    candidates: Vec<(String, std::sync::Arc<[u8]>)>,
+}
+
+/// Stable identity of a sound layer across replans: the scene object's
+/// stable `id` when it carries one, else its name. Two distinct layers
+/// sharing a name (and no id) remain indistinguishable — content (the
+/// candidate list, compared alongside the key) is then all that
+/// separates them, exactly as before this keying existed.
+fn finished_identity_key(plan: &SoundLayerPlan) -> String {
+    match plan.object_id {
+        Some(id) => format!("id:{id}"),
+        None => format!("name:{}", plan.object_name),
+    }
+}
+
+/// One playing layer: its handle plus everything needed to advance to the next file.
+struct ActiveLayer {
+    handle: StaticSoundHandle,
+    plan: SoundLayerPlan,
+    /// Index into `plan.candidates` of the file currently playing.
+    index: usize,
+    /// Same-name occurrence index this layer occupies (its slot among the
+    /// same-name plans of the last `play_plans` call), used only to match
+    /// LIVE layers to replans. Finished-Single suppression is keyed by
+    /// the stable layer identity instead (see [`FinishedSingle`]).
+    occurrence: usize,
+    /// When the next file should start (set once the current handle stops).
+    next_at: Option<std::time::Instant>,
 }
 
 /// Plays a scene's sound layers. Defaults to the cpal output backend; any kira [`Backend`]
 /// (e.g. `MockBackend`) can be supplied through [`SceneSoundPlayer::from_manager`].
 pub struct SceneSoundPlayer<B: Backend = DefaultBackend> {
     manager: AudioManager<B>,
-    active_handles: Vec<StaticSoundHandle>,
+    layers: Vec<ActiveLayer>,
+    /// Naturally finished `Single` layers (see [`FinishedSingle`]).
+    finished_singles: Vec<FinishedSingle>,
+    /// Shared decoded sounds: distinct encoded files decode ONCE and the
+    /// resulting `StaticSoundData` (whose frames are an `Arc`) is reused by
+    /// every layer/advance referencing the same encoded bytes — the decoded
+    /// counterpart of the encoded cache in `plan_scene_sounds`. Bounded in
+    /// aggregate by [`MAX_DECODED_PLAN_BYTES`].
+    decoded_cache: HashMap<DecodedKey, (StaticSoundData, u64)>,
+    /// Cache keys in least-recently-used order (front = LRU): touched
+    /// on every hit/insert so eviction can drop the least-recent
+    /// UNREFERENCED entries when a new decode would exceed the
+    /// aggregate plan budget, instead of refusing every later sound
+    /// forever (the cache previously only emptied at `stop_all`).
+    decoded_cache_lru: Vec<DecodedKey>,
+    /// Encoded-arc pointer -> (weak encoded arc, cache key), so repeat
+    /// plays from the same plan arcs skip the content hash. The weak arc
+    /// is the ABA guard: a freed `Arc` whose address is recycled by a
+    /// different sound must never hit the previous file's entry — the
+    /// weak upgrade + `Arc::ptr_eq` validation (plus path/length match)
+    /// proves the requested arc IS the mapped allocation, and stale
+    /// entries are evicted on sight (and pruned when the map grows).
+    decoded_by_ptr: HashMap<usize, (std::sync::Weak<[u8]>, DecodedKey)>,
+    decoded_cache_bytes: u64,
+    master_volume: f32,
+    paused: bool,
+    /// When the current pause began (inter-delay `next_at` deadlines shift by the
+    /// paused duration on resume, so delays freeze instead of elapsing while paused).
+    paused_since: Option<std::time::Instant>,
+}
+
+/// Appends one decoded packet's samples to `out` as kira stereo frames,
+/// mirroring kira's `load_frames_from_buffer` conversion (mono duplicated,
+/// stereo paired, anything else unsupported).
+fn append_decoded_frames<S>(
+    buffer: &symphonia::core::audio::AudioBuffer<S>,
+    out: &mut Vec<Frame>,
+) -> Result<(), String>
+where
+    S: symphonia::core::sample::Sample,
+    f32: symphonia::core::conv::FromSample<S>,
+{
+    use symphonia::core::{audio::Signal, conv::IntoSample};
+    match buffer.spec().channels.count() {
+        1 => {
+            out.extend(
+                buffer
+                    .chan(0)
+                    .iter()
+                    .map(|sample| Frame::from_mono((*sample).into_sample())),
+            );
+            Ok(())
+        }
+        2 => {
+            out.extend(
+                buffer
+                    .chan(0)
+                    .iter()
+                    .zip(buffer.chan(1).iter())
+                    .map(|(left, right)| Frame::new((*left).into_sample(), (*right).into_sample())),
+            );
+            Ok(())
+        }
+        _ => Err("unsupported channel configuration".to_string()),
+    }
+}
+
+/// Decodes `bytes` with a symphonia packet loop that charges every decoded
+/// packet's frames against `max_decoded_bytes` BEFORE converting/appending
+/// them, aborting (and dropping all frames) the moment the budget would be
+/// exceeded. This mirrors kira's `StaticSoundData::from_cursor` (same
+/// probe/codec selection and frame conversion) except the retained frames
+/// Vec is bounded packet-by-packet, so a forged-granule OGG (or any stream
+/// whose pre-decode bound undershot) cannot expand multi-GB before the
+/// per-sound cap is consulted — memory stays within the budget plus one
+/// decoded packet's buffer regardless of the encoded expansion ratio.
+fn decode_sound_capped(
+    bytes: &std::sync::Arc<[u8]>,
+    max_decoded_bytes: u64,
+) -> Result<StaticSoundData, String> {
+    use symphonia::core::{
+        audio::AudioBufferRef, errors::Error as SymphoniaError, io::MediaSourceStream,
+    };
+    // Pre-probe zero-rate guard: symphonia panics building a TimeBase
+    // from a declared rate of 0, so this must run before `probe.format`.
+    if declared_zero_sample_rate(bytes) {
+        return Err("zero sample rate".to_string());
+    }
+    // Vorbis codebook pre-validation: symphonia's setup parse (in the
+    // Ogg mapper during probing and again in `codecs.make()`) asserts
+    // on lookup-1 roots and wholesale-allocates f32 VQ tables sized
+    // by untrusted entries*dimensions — both must be refused before
+    // the probe ever reaches them.
+    if vorbis_setup_codebooks_dangerous(bytes, max_decoded_bytes) {
+        return Err("vorbis codebook setup exceeds allocation budget".to_string());
+    }
+    // Metadata-length gate: symphonia's FLAC picture/comment and
+    // Vorbis-comment readers allocate `vec![0; len]` from untrusted
+    // u32 lengths while probing — refuse declarations beyond the
+    // file's remaining bytes before the probe reaches them.
+    if metadata_lengths_dangerous(bytes) {
+        return Err("metadata length exceeds remaining stream".to_string());
+    }
+    let probe = symphonia::default::get_probe();
+    let codecs = symphonia::default::get_codecs();
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.clone())), Default::default());
+    let mut format_reader = probe
+        .format(
+            &Default::default(),
+            mss,
+            &Default::default(),
+            &Default::default(),
+        )
+        .map_err(|e| e.to_string())?
+        .format;
+    let (track_id, sample_rate, mut decoder, is_flac, flac_streaminfo_bps) = {
+        let track = format_reader
+            .default_track()
+            .ok_or_else(|| "no default track".to_string())?;
+        let is_flac = track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_FLAC;
+        let flac_streaminfo_bps = track.codec_params.bits_per_sample;
+        let sample_rate = track
+            .codec_params
+            .sample_rate
+            .ok_or_else(|| "unknown sample rate".to_string())?;
+        // A declared rate of 0 (WAV fmt rate 0, FLAC STREAMINFO rate 0
+        // with rate-encoding 0 frames) must fail the sound outright:
+        // kira's resampler at rate 0 never advances past the first
+        // frame, so the layer would sit on one frame forever (initial
+        // volume applied, pause/mute gains never reaching new frames)
+        // until stop/unload.
+        if sample_rate == 0 {
+            return Err("zero sample rate".to_string());
+        }
+        let decoder = codecs
+            .make(&track.codec_params, &Default::default())
+            .map_err(|e| e.to_string())?;
+        (track.id, sample_rate, decoder, is_flac, flac_streaminfo_bps)
+    };
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut decoded_bytes: u64 = 0;
+    loop {
+        match format_reader.next_packet() {
+            Ok(packet) => {
+                if packet.track_id() != track_id {
+                    continue;
+                }
+                // FLAC subframe pre-validation: symphonia panics
+                // inside decode on predictor orders above the block
+                // size and on 33-bit side channels, so walk the
+                // packet's frame/subframe headers (bounded) first.
+                if is_flac && flac_packet_dangerous(packet.buf(), flac_streaminfo_bps) {
+                    return Err("flac frame subframe header exceeds decoder bounds".to_string());
+                }
+                let buffer = decoder.decode(&packet).map_err(|e| e.to_string())?;
+                let packet_bytes = (buffer.frames() as u64).saturating_mul(DECODED_FRAME_BYTES);
+                if decoded_bytes.saturating_add(packet_bytes) > max_decoded_bytes {
+                    return Err(format!(
+                        "decoded frames would exceed the {max_decoded_bytes}-byte budget"
+                    ));
+                }
+                decoded_bytes = decoded_bytes.saturating_add(packet_bytes);
+                match &buffer {
+                    AudioBufferRef::U8(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::U16(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::U24(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::U32(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::S8(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::S16(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::S24(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::S32(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::F32(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::F64(b) => append_decoded_frames(b, &mut frames)?,
+                }
+            }
+            Err(SymphoniaError::IoError(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(StaticSoundData {
+        sample_rate,
+        frames: frames.into(),
+        settings: Default::default(),
+        slice: None,
+    })
 }
 
 impl SceneSoundPlayer<DefaultBackend> {
@@ -143,7 +2891,15 @@ impl<B: Backend> SceneSoundPlayer<B> {
     pub fn from_manager(manager: AudioManager<B>) -> Self {
         Self {
             manager,
-            active_handles: Vec::new(),
+            layers: Vec::new(),
+            finished_singles: Vec::new(),
+            decoded_cache: HashMap::new(),
+            decoded_cache_lru: Vec::new(),
+            decoded_by_ptr: HashMap::new(),
+            decoded_cache_bytes: 0,
+            master_volume: 1.0,
+            paused: false,
+            paused_since: None,
         }
     }
 
@@ -177,56 +2933,680 @@ impl<B: Backend> SceneSoundPlayer<B> {
         self.play_plans(plans)
     }
 
-    /// Decodes and plays each plan. Returns the number of sounds that started.
+    /// Plays `plans` diff-only against whatever is already playing, matched by
+    /// object name: among same-name layers the match is by occurrence index
+    /// (stable ordering), preferring a layer already on the plan's first
+    /// candidate, and a layer keeps playing whenever its current candidate
+    /// appears anywhere in the new candidate list (same path and bytes) — a
+    /// volume-only change just updates the gain (and the stored plan, which
+    /// `set_paused(false)`/advance read) without restarting it. A layer with a
+    /// changed sound is retuned (the new candidate starts, then the old handle
+    /// stops), layers absent from `plans` are stopped, and new layers start —
+    /// except a naturally finished `Single` layer, which is not replayed on a
+    /// later replan with the same stable layer identity (scene-object id,
+    /// else name) and candidates: suppression is by that identity
+    /// regardless of any same-name live match, it is tracked in
+    /// `finished_singles` when tick/pause prunes it, and only a changed
+    /// identity (or a fresh start of that layer) clears that layer's
+    /// record. Keying by identity rather than same-name slot keeps a
+    /// shifted later layer (an earlier same-name layer left the plan)
+    /// from matching a stale record and being silenced forever.
+    /// Returns the number of active layers afterwards.
     pub fn play_plans(&mut self, plans: Vec<SoundLayerPlan>) -> usize {
-        let mut started = 0;
-        for plan in plans {
-            let mut sound_data = match StaticSoundData::from_cursor(Cursor::new(plan.bytes)) {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!(
-                        "Sound layer '{}': cannot decode {}: {e}",
-                        plan.object_name,
-                        plan.path
-                    );
-                    continue;
-                }
-            };
-            if plan.mode.is_loop() {
-                sound_data = sound_data.loop_region(..);
-            }
-            sound_data = sound_data.volume(plan.volume);
-            match self.manager.play(sound_data) {
-                Ok(handle) => {
-                    self.active_handles.push(handle);
-                    started += 1;
-                }
-                Err(e) => tracing::warn!("Sound layer '{}': play failed: {e}", plan.object_name),
+        if let Some(first) = plans.first() {
+            self.master_volume = first.master_volume;
+        }
+        let mut old_layers: Vec<Option<ActiveLayer>> = std::mem::take(&mut self.layers)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let plan_keys: Vec<String> = plans.iter().map(|p| finished_identity_key(p)).collect();
+        // Same-name occurrence lists on both sides: old index lists (in
+        // `old_layers` order) let a plan claim the old layer at its own
+        // same-name occurrence index instead of the first unconsumed name.
+        let mut old_occurrences: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, slot) in old_layers.iter().enumerate() {
+            if let Some(layer) = slot {
+                old_occurrences
+                    .entry(layer.plan.object_name.clone())
+                    .or_default()
+                    .push(idx);
             }
         }
-        started
+        let mut plan_occurrences: HashMap<String, usize> = HashMap::new();
+        let mut result: Vec<ActiveLayer> = Vec::new();
+        for plan in plans {
+            let occurrence = {
+                let n = plan_occurrences
+                    .entry(plan.object_name.clone())
+                    .or_insert(0);
+                let v = *n;
+                *n += 1;
+                v
+            };
+            // Finished-Single suppression by stable layer identity: a
+            // finished record for THIS layer (identity + candidates)
+            // suppresses this plan regardless of any same-name live
+            // match below — a live layer belonging to another layer
+            // must not be consumed to replay this finished one, and a
+            // shifted slot must not suppress a different live layer.
+            // A layer that has since been planned/started in a non-Single
+            // mode supersedes its finished-Single record (cleared here):
+            // suppression applies only while the layer has been Single
+            // continuously — otherwise Single→Loop→Single would keep the
+            // stale record and silence the live Loop layer forever.
+            if plan.mode != SoundPlaybackMode::Single {
+                let key = finished_identity_key(&plan);
+                self.finished_singles.retain(|f| f.key != key);
+            }
+            if plan.mode == SoundPlaybackMode::Single
+                && self.finished_singles.iter().any(|f| {
+                    f.key == finished_identity_key(&plan) && f.candidates == plan.candidates
+                })
+            {
+                continue;
+            }
+            // Match by stable scene-object id FIRST: when both sides carry
+            // ids, only an equal id may claim the live layer (occurrence
+            // and name fallbacks below run only when ids are absent on the
+            // plan). Without this, the occurrence fallback claims a
+            // departed same-name layer's slot for a shifted survivor,
+            // restarting it at the wrong position/sound.
+            let ids_compatible = |layer: &ActiveLayer| match (plan.object_id, layer.plan.object_id)
+            {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            let mut match_idx = if plan.object_id.is_some() {
+                old_layers.iter().position(|l| {
+                    l.as_ref().is_some_and(|layer| {
+                        layer.plan.object_id.is_some() && layer.plan.object_id == plan.object_id
+                    })
+                })
+            } else {
+                None
+            };
+            // Candidate-aware match next (an old layer already on this
+            // plan's first candidate keeps its position even when same-name
+            // layers swapped order), then the same-occurrence old layer,
+            // then the first unconsumed same-name layer. When the plan
+            // carries an id, only id-compatible layers may be claimed by
+            // these fallbacks and the occurrence/first fallbacks are
+            // skipped entirely (ids absent only).
+            if match_idx.is_none() {
+                match_idx = old_layers.iter().position(|l| {
+                    l.as_ref().is_some_and(|layer| {
+                        layer.plan.object_name == plan.object_name
+                            && ids_compatible(layer)
+                            && plan.candidates.first().is_some_and(|(fp, fb)| {
+                                layer
+                                    .plan
+                                    .candidates
+                                    .get(layer.index)
+                                    .is_some_and(|(cp, cb)| cp == fp && cb == fb)
+                            })
+                    })
+                });
+            }
+            if match_idx.is_none() && plan.object_id.is_none() {
+                let occ_candidate = old_occurrences
+                    .get(&plan.object_name)
+                    .and_then(|idxs| idxs.get(occurrence).copied())
+                    .filter(|&idx| old_layers[idx].is_some());
+                if let Some(idx) = occ_candidate {
+                    match_idx = Some(idx);
+                }
+            }
+            if match_idx.is_none() && plan.object_id.is_none() {
+                match_idx = old_layers.iter().position(|l| {
+                    l.as_ref()
+                        .is_some_and(|layer| layer.plan.object_name == plan.object_name)
+                });
+            }
+            match match_idx {
+                Some(idx) => {
+                    let mut old = old_layers[idx].take().expect("matched layer present");
+                    // Keep playing iff the candidate this layer is currently
+                    // on appears ANYWHERE in the new plan's candidate list
+                    // (path + bytes; re-planning re-reads files into fresh
+                    // Arcs, so pointer equality alone would restart every
+                    // layer every time) — not only when it is the plan's
+                    // first candidate: a Loop/Random layer advanced through
+                    // its list must survive an identical replan instead of
+                    // restarting from candidate 0. A layer in its inter-delay
+                    // gap (Stopped with a pending `next_at`) has no live
+                    // candidate either way; tick then advances from the new
+                    // index. Indices follow the new list's first match.
+                    let keep_index = old.plan.candidates.get(old.index).and_then(|(cp, cb)| {
+                        plan.candidates.iter().position(|(p, b)| p == cp && b == cb)
+                    });
+                    match keep_index {
+                        Some(new_index) => {
+                            old.index = new_index;
+                            old.occurrence = occurrence;
+                            old.plan = plan;
+                            if !self.paused
+                                && old.handle.state() != kira::sound::PlaybackState::Stopped
+                            {
+                                let volume =
+                                    effective_volume(old.plan.layer_volume, old.plan.master_volume);
+                                old.handle.set_volume(volume, Tween::default());
+                            }
+                            result.push(old);
+                        }
+                        None => {
+                            // Retune: start the new sound first, then stop the
+                            // old handle only once its replacement is playing
+                            // (a decode failure keeps no stale sound either way:
+                            // the old handle is stopped below).
+                            let mut played = None;
+                            for index in 0..plan.candidates.len() {
+                                if let Some(handle) = self.play_candidate(&plan, index) {
+                                    played = Some((handle, index));
+                                    break;
+                                }
+                            }
+                            old.handle.stop(Tween::default());
+                            match played {
+                                Some((handle, index)) => {
+                                    // A fresh start in ANY mode supersedes
+                                    // this layer's finished-Single record:
+                                    // the layer is playing again, so a later
+                                    // Single replan must not be suppressed by
+                                    // the stale record (and a Single→Loop→
+                                    // Single switch must not lose the Loop).
+                                    let key = finished_identity_key(&plan);
+                                    self.finished_singles.retain(|f| f.key != key);
+                                    old.handle = handle;
+                                    old.index = index;
+                                    old.occurrence = occurrence;
+                                    old.plan = plan;
+                                    old.next_at = None;
+                                    result.push(old);
+                                }
+                                None => tracing::warn!(
+                                    "Sound layer '{}': no candidate could be played",
+                                    plan.object_name
+                                ),
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let mut played = None;
+                    for index in 0..plan.candidates.len() {
+                        if let Some(handle) = self.play_candidate(&plan, index) {
+                            played = Some((handle, index));
+                            break;
+                        }
+                    }
+                    match played {
+                        Some((handle, index)) => {
+                            // Fresh start in any mode supersedes this
+                            // layer's finished-Single record (see the
+                            // retune branch above).
+                            let key = finished_identity_key(&plan);
+                            self.finished_singles.retain(|f| f.key != key);
+                            result.push(ActiveLayer {
+                                handle,
+                                plan,
+                                index,
+                                occurrence,
+                                next_at: None,
+                            })
+                        }
+                        None => tracing::warn!(
+                            "Sound layer '{}': no candidate could be played",
+                            plan.object_name
+                        ),
+                    }
+                }
+            }
+        }
+        // Finished records whose layer identity is absent from this plan
+        // set lapse: a layer that disappears and later reappears is a
+        // fresh request. (Keyed by identity, not slot: record for layer
+        // B survives a replan containing only B even though B shifted
+        // into slot 0, and record for a departed layer A lapses there.)
+        self.finished_singles.retain(|f| plan_keys.contains(&f.key));
+        for mut slot in old_layers.into_iter().flatten() {
+            slot.handle.stop(Tween::default());
+        }
+        let count = result.len();
+        self.layers = result;
+        count
+    }
+
+    /// Records a naturally finished `Single` layer so later replans with
+    /// the same stable identity do not replay it (see [`Self::play_plans`]).
+    fn record_finished_single(&mut self, plan: &SoundLayerPlan) {
+        debug_assert_eq!(plan.mode, SoundPlaybackMode::Single);
+        self.finished_singles.push(FinishedSingle {
+            key: finished_identity_key(plan),
+            candidates: plan.candidates.clone(),
+        });
+    }
+
+    fn play_candidate(&mut self, plan: &SoundLayerPlan, index: usize) -> Option<StaticSoundHandle> {
+        let (path, bytes) = plan.candidates.get(index)?;
+        // Per-plan master volume (the volume the plan was made with), not the first
+        // plan's: a batch of plans made at different master levels must each play at
+        // their own level until a live `set_master_volume` overrides every layer.
+        self.play_candidate_bytes(
+            &plan.object_name,
+            path,
+            bytes,
+            plan.layer_volume,
+            plan.master_volume,
+        )
+    }
+
+    /// Records the pointer fast-path mapping for a just-resolved decode,
+    /// pruning dead (upgradeless) entries once the map grows large so
+    /// freed-arc entries cannot accumulate across replans.
+    fn remember_decoded_ptr(
+        &mut self,
+        ptr_key: usize,
+        bytes: &std::sync::Arc<[u8]>,
+        key: DecodedKey,
+    ) {
+        if self.decoded_by_ptr.len() >= 1024 {
+            self.decoded_by_ptr
+                .retain(|_, (weak, _)| weak.upgrade().is_some());
+        }
+        self.decoded_by_ptr
+            .insert(ptr_key, (std::sync::Arc::downgrade(bytes), key));
+    }
+
+    /// Marks a cache entry most-recently-used (LRU order maintenance).
+    fn touch_decoded_cache(&mut self, key: &DecodedKey) {
+        self.decoded_cache_lru.retain(|k| k != key);
+        self.decoded_cache_lru.push(key.clone());
+    }
+
+    /// Evicts least-recently-used UNREFERENCED cache entries until an
+    /// incoming decode of `incoming` bytes fits the aggregate plan
+    /// budget (or nothing evictable remains). An entry is unreferenced
+    /// when the cache holds the only other reference to its frames
+    /// (`Arc::strong_count == 1`): entries a playing layer still holds
+    /// via its backend handle are kept, so eviction never pulls the
+    /// decoded form out from under a live sound — it only reclaims
+    /// sounds nothing is playing any more.
+    fn evict_decoded_cache_for(&mut self, incoming: u64) {
+        while self.decoded_cache_bytes.saturating_add(incoming) > MAX_DECODED_PLAN_BYTES {
+            let Some(victim_pos) = self.decoded_cache_lru.iter().position(|key| {
+                self.decoded_cache
+                    .get(key)
+                    .is_some_and(|(data, _)| std::sync::Arc::strong_count(&data.frames) == 1)
+            }) else {
+                break;
+            };
+            let victim = self.decoded_cache_lru.remove(victim_pos);
+            if let Some((_, bytes)) = self.decoded_cache.remove(&victim) {
+                self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_sub(bytes);
+            }
+            self.decoded_by_ptr.retain(|_, (_, k)| k != &victim);
+        }
+    }
+
+    /// Decodes (or reuses) the shared decoded form of one encoded file:
+    /// first the pre-decode size bound ([`decoded_size_bound`]) rejects
+    /// over-cap expansions BEFORE any decode allocation, then a capped
+    /// streaming decode ([`decode_sound_capped`]) charges each packet
+    /// before appending it, then the cache
+    /// returns the one shared `StaticSoundData` per distinct encoded file
+    /// (keyed by content, with an arc-pointer fast path), charging the
+    /// player's aggregate decoded budget once per distinct sound. The
+    /// post-decode size is re-checked against the per-sound cap so an
+    /// estimate that undershot still cannot be retained.
+    fn decoded_sound(
+        &mut self,
+        object_name: &str,
+        path: &str,
+        bytes: &std::sync::Arc<[u8]>,
+    ) -> Option<StaticSoundData> {
+        let ptr_key = bytes.as_ptr() as usize;
+        if let Some((weak, key)) = self.decoded_by_ptr.get(&ptr_key).cloned() {
+            // Validate the mapping against the LIVE arc: weak upgrade +
+            // pointer identity prove this is the same allocation the
+            // entry was recorded for (a recycled address from a freed
+            // arc fails here), and the key's path/length must match the
+            // request. Anything else is a stale ABA entry: evict it and
+            // fall through to the content-keyed lookup below.
+            let same_arc = weak
+                .upgrade()
+                .is_some_and(|upgraded| std::sync::Arc::ptr_eq(&upgraded, bytes));
+            if same_arc && key.0 == path && key.1 == bytes.len() as u64 {
+                if let Some((data, _)) = self.decoded_cache.get(&key) {
+                    let data = data.clone();
+                    self.touch_decoded_cache(&key);
+                    return Some(data);
+                }
+            }
+            self.decoded_by_ptr.remove(&ptr_key);
+        }
+        let bound = decoded_size_bound(bytes);
+        if bound > MAX_DECODED_SOUND_BYTES {
+            tracing::warn!(
+                "Sound layer '{object_name}': {path} would decode to over {MAX_DECODED_SOUND_BYTES} bytes (pre-decode estimate {bound}); skipping"
+            );
+            return None;
+        }
+        let key: DecodedKey = (path.to_string(), bytes.len() as u64, fnv1a64(bytes));
+        if let Some((data, _)) = self.decoded_cache.get(&key) {
+            let data = data.clone();
+            self.touch_decoded_cache(&key);
+            self.remember_decoded_ptr(ptr_key, bytes, key);
+            return Some(data);
+        }
+        // Capped streaming decode (not kira's unbounded `from_cursor`):
+        // each packet's frames are charged against the per-sound budget
+        // before being appended, so an undershot pre-decode bound still
+        // cannot retain multi-GB frames.
+        let sound_data = match decode_sound_capped(bytes, MAX_DECODED_SOUND_BYTES) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!("Sound layer '{object_name}': cannot decode {path}: {e}");
+                return None;
+            }
+        };
+        // Charge the decoded size: the retained frames are the real
+        // memory cost (a highly-compressed stream can expand far past
+        // its encoded size), so a decode past the cap is dropped
+        // instead of retained and played.
+        let decoded_bytes = std::mem::size_of_val(&*sound_data.frames) as u64;
+        if decoded_bytes > MAX_DECODED_SOUND_BYTES {
+            tracing::warn!(
+                "Sound layer '{object_name}': {path} decodes to {decoded_bytes} bytes, over the {MAX_DECODED_SOUND_BYTES}-byte decoded cap; skipping"
+            );
+            return None;
+        }
+        // Reclaim least-recent unreferenced entries first: cumulative
+        // decodes over the plan budget must not permanently refuse new
+        // sounds while idle cache entries hold the budget.
+        self.evict_decoded_cache_for(decoded_bytes);
+        if self.decoded_cache_bytes.saturating_add(decoded_bytes) > MAX_DECODED_PLAN_BYTES {
+            tracing::warn!(
+                "Sound layer '{object_name}': {path} would exceed the aggregate decoded budget ({MAX_DECODED_PLAN_BYTES} bytes); skipping"
+            );
+            return None;
+        }
+        self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_add(decoded_bytes);
+        self.decoded_cache
+            .insert(key.clone(), (sound_data.clone(), decoded_bytes));
+        self.touch_decoded_cache(&key);
+        self.remember_decoded_ptr(ptr_key, bytes, key);
+        Some(sound_data)
+    }
+
+    fn play_candidate_bytes(
+        &mut self,
+        object_name: &str,
+        path: &str,
+        bytes: &std::sync::Arc<[u8]>,
+        layer_volume: f32,
+        master_volume: f32,
+    ) -> Option<StaticSoundHandle> {
+        let sound_data = self.decoded_sound(object_name, path, bytes)?;
+        // No loop_region: advancement (Loop/Random) is driven by `tick` so every file in
+        // the list actually plays, with the mintime/maxtime delay in between.
+        let target_volume = effective_volume(layer_volume, master_volume);
+        // Paused start: begin at zero gain so no samples escape before the pause lands
+        // (the previous play-then-pause ordering produced an audible blip).
+        let initial_volume = if self.paused { 0.0 } else { target_volume };
+        let sound_data = sound_data.volume(initial_volume);
+        match self.manager.play(sound_data) {
+            Ok(mut handle) => {
+                if self.paused {
+                    // Hold FULLY silent while paused: the sound started at zero gain
+                    // above; pausing at zero and NOT fading the gain up to target
+                    // (the previous cook did pause-fade + rising volume tween, either
+                    // of which can let samples through) guarantees nothing escapes.
+                    // `set_paused(false)` applies the target gain on resume.
+                    handle.pause(Tween::default());
+                }
+                Some(handle)
+            }
+            Err(e) => {
+                tracing::warn!("Sound layer '{object_name}': play failed: {e}");
+                None
+            }
+        }
+    }
+
+    fn sample_delay(plan: &SoundLayerPlan) -> std::time::Duration {
+        use rand::Rng;
+        // Clamp to a sane range first: scene-supplied mintime/maxtime can be huge
+        // finite f32s (1e30) on which `Duration::from_secs_f32` panics, and NaN would
+        // poison the range. Inter-sound delays beyond a day are never meaningful.
+        const MAX_DELAY_S: f32 = 86_400.0;
+        let sanitize = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, MAX_DELAY_S)
+            } else {
+                0.0
+            }
+        };
+        let (min, max) = (
+            sanitize(plan.min_delay_s),
+            sanitize(plan.max_delay_s).max(sanitize(plan.min_delay_s)),
+        );
+        let secs = if max > min {
+            rand::thread_rng().gen_range(min..=max)
+        } else {
+            min
+        };
+        std::time::Duration::from_secs_f32(secs.clamp(0.0, MAX_DELAY_S))
+    }
+
+    /// Advances finished layers: `Loop` walks the candidate list in order (wrapping),
+    /// `Random` re-picks, `Single` ends. Callers invoke this once per frame/tick; the
+    /// sampled `mintime`/`maxtime` delay applies between sounds.
+    pub fn tick(&mut self) {
+        // Frozen while paused: inter-delay deadlines must not elapse (and finished
+        // sounds must not advance) behind the pause. `set_paused(false)` shifts
+        // `next_at` by the paused duration.
+        if self.paused {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut i = 0;
+        while i < self.layers.len() {
+            let finished = self.layers[i].handle.state() == kira::sound::PlaybackState::Stopped;
+            if !finished {
+                i += 1;
+                continue;
+            }
+            let mode = self.layers[i].plan.mode;
+            if mode == SoundPlaybackMode::Single {
+                // Natural finish: remember the identity so a replan with
+                // the same candidates does not replay this Single.
+                let finished_plan = self.layers[i].plan.clone();
+                self.record_finished_single(&finished_plan);
+                self.layers.remove(i);
+                continue;
+            }
+            if self.layers[i].next_at.is_none() {
+                let delay = Self::sample_delay(&self.layers[i].plan);
+                self.layers[i].next_at = Some(now + delay);
+            }
+            if self.layers[i].next_at.is_some_and(|due| now < due) {
+                i += 1;
+                continue;
+            }
+            // Advance: Loop -> next in order; Random -> a fresh pick. Only the small
+            // per-candidate fields are cloned (path string + Arc bytes), never the
+            // whole plan with its audio data.
+            let (mode, current) = {
+                let layer = &self.layers[i];
+                (layer.plan.mode, layer.index)
+            };
+            let count = self.layers[i].plan.candidates.len();
+            if count == 0 {
+                self.layers.remove(i);
+                continue;
+            }
+            let start = match mode {
+                SoundPlaybackMode::Loop => (current + 1) % count,
+                SoundPlaybackMode::Random => {
+                    use rand::seq::SliceRandom;
+                    let mut indices: Vec<usize> = (0..count).collect();
+                    indices.shuffle(&mut rand::thread_rng());
+                    indices.first().copied().unwrap_or(0)
+                }
+                SoundPlaybackMode::Single => unreachable!("handled above"),
+            };
+            let mut advanced = None;
+            for step in 0..count {
+                let index = (start + step) % count;
+                let (object_name, path, bytes, layer_volume, master_volume) = {
+                    let plan = &self.layers[i].plan;
+                    let cand = &plan.candidates[index];
+                    (
+                        plan.object_name.clone(),
+                        cand.0.clone(),
+                        cand.1.clone(),
+                        plan.layer_volume,
+                        plan.master_volume,
+                    )
+                };
+                if let Some(handle) = self.play_candidate_bytes(
+                    &object_name,
+                    &path,
+                    &bytes,
+                    layer_volume,
+                    master_volume,
+                ) {
+                    advanced = Some((handle, index));
+                    break;
+                }
+            }
+            match advanced {
+                Some((handle, index)) => {
+                    self.layers[i].handle = handle;
+                    self.layers[i].index = index;
+                    self.layers[i].next_at = None;
+                    i += 1;
+                }
+                None => {
+                    self.layers.remove(i);
+                }
+            }
+        }
+    }
+
+    /// Live master volume changes without restarting any sound (positions keep playing).
+    pub fn set_master_volume(&mut self, master_volume: f32) {
+        self.master_volume = master_volume;
+        for layer in &mut self.layers {
+            // Update the stored plan too: `tick` advances finished Loop/Random
+            // layers using the plan's master volume, so a live change that only
+            // touched the playing handle would silently revert at the next advance.
+            // The plan's derived `volume` snapshot is refreshed with it, so the
+            // stored plan never keeps reporting the pre-change effective volume.
+            layer.plan.master_volume = master_volume;
+            layer.plan.volume = effective_volume(layer.plan.layer_volume, master_volume);
+            if !self.paused {
+                let volume = effective_volume(layer.plan.layer_volume, master_volume);
+                layer.handle.set_volume(volume, Tween::default());
+            }
+            // While paused the gain stays at zero (see play_candidate_bytes);
+            // resume applies the plan's now-current volume.
+        }
     }
 
     pub fn set_paused(&mut self, paused: bool) {
-        for handle in &mut self.active_handles {
-            if paused {
-                handle.pause(Tween::default());
-            } else {
-                handle.resume(Tween::default());
+        // Prune naturally finished Single layers first so pause/resume never touches
+        // dead sounds. Loop/Random layers in their inter-delay gap are also Stopped,
+        // but they are NOT finished: dropping them here would silently end a loop
+        // that should resume, so they are kept (tick advances them when due).
+        // The prune is a natural finish too: record each pruned Single so a
+        // later replan does not replay it (tick would have recorded it).
+        let finished_singles: Vec<SoundLayerPlan> = self
+            .layers
+            .iter()
+            .filter(|l| {
+                l.plan.mode == SoundPlaybackMode::Single
+                    && l.handle.state() == kira::sound::PlaybackState::Stopped
+            })
+            .map(|l| l.plan.clone())
+            .collect();
+        for plan in &finished_singles {
+            self.record_finished_single(plan);
+        }
+        self.layers.retain(|l| {
+            l.plan.mode != SoundPlaybackMode::Single
+                || l.handle.state() != kira::sound::PlaybackState::Stopped
+        });
+        if paused && !self.paused {
+            self.paused_since = Some(std::time::Instant::now());
+        }
+        if !paused {
+            if let Some(since) = self.paused_since.take() {
+                // Freeze inter-delay accounting across the pause: shift every pending
+                // `next_at` by how long we were paused, so a delay cannot elapse
+                // (and fire immediately on resume) while paused.
+                let shift = since.elapsed();
+                for layer in &mut self.layers {
+                    if let Some(due) = layer.next_at {
+                        layer.next_at = Some(due + shift);
+                    }
+                }
             }
+        }
+        self.paused = paused;
+        for layer in &mut self.layers {
+            if paused {
+                layer.handle.pause(Tween::default());
+            } else {
+                layer.handle.resume(Tween::default());
+                // Apply the target gain only now that the sound is unpaused (sounds
+                // that started while paused were held at zero gain).
+                let volume = effective_volume(layer.plan.layer_volume, layer.plan.master_volume);
+                layer.handle.set_volume(volume, Tween::default());
+            }
+        }
+    }
+
+    /// Silences every active sound WITHOUT discarding playback state: the
+    /// layers (with their candidate indices) and the finished-Single
+    /// records are all kept, unlike [`Self::stop_all`]. Used when the
+    /// owning host/window is lost but the same player may resume later:
+    /// every handle is paused (and the player marked paused, starting the
+    /// pause clock `set_paused(false)` uses to shift inter-delay
+    /// deadlines), so nothing sounds while suspended and a later resume
+    /// continues in place. No finished Single is pruned or recorded here.
+    pub fn suspend_all_preserving(&mut self) {
+        if !self.paused {
+            self.paused_since = Some(std::time::Instant::now());
+            self.paused = true;
+        }
+        for layer in &mut self.layers {
+            layer.handle.pause(Tween::default());
         }
     }
 
     /// Stops and releases every active sound.
     pub fn stop_all(&mut self) {
-        for handle in &mut self.active_handles {
-            handle.stop(Tween::default());
+        for layer in &mut self.layers {
+            layer.handle.stop(Tween::default());
         }
-        self.active_handles.clear();
+        self.layers.clear();
+        // An explicit stop-all is a fresh start boundary: finished-Single
+        // records lapse so the next plans play from the top again, and the
+        // shared decoded cache (with its aggregate budget) resets with it.
+        self.finished_singles.clear();
+        self.decoded_cache.clear();
+        self.decoded_cache_lru.clear();
+        self.decoded_by_ptr.clear();
+        self.decoded_cache_bytes = 0;
     }
 
     pub fn active_sound_count(&self) -> usize {
-        self.active_handles.len()
+        self.layers
+            .iter()
+            .filter(|l| l.handle.state() != kira::sound::PlaybackState::Stopped)
+            .count()
     }
 }
 
@@ -381,7 +3761,7 @@ mod tests {
         let ambience = &plans[0];
         assert_eq!(ambience.path, "sounds/a.wav");
         assert_eq!(ambience.mode, SoundPlaybackMode::Loop);
-        assert_eq!(ambience.bytes, wav_bytes(64));
+        assert!(&*ambience.bytes == wav_bytes(64).as_slice());
         assert!((ambience.volume - 0.4).abs() < 1e-6);
 
         let rain = &plans[1];
@@ -431,23 +3811,1456 @@ mod tests {
         assert_eq!(started, 2);
         assert_eq!(player.active_sound_count(), 2);
         assert!(player
-            .active_handles
+            .layers
             .iter()
-            .all(|h| h.state() == PlaybackState::Playing));
+            .all(|l| l.handle.state() == PlaybackState::Playing));
+        // Live volume changes apply without restarting the sounds.
+        player.set_master_volume(0.5);
+        assert_eq!(player.active_sound_count(), 2);
+        // …and update the stored plans (derived volume included), so neither
+        // readback nor the next Loop/Random advance reverts to the old level.
+        assert!(player.layers.iter().all(|l| {
+            l.plan.master_volume == 0.5
+                && (l.plan.volume - effective_volume(l.plan.layer_volume, 0.5)).abs() < 1e-9
+        }));
 
         player.set_paused(true);
         player.set_paused(false);
 
-        let bad = SoundLayerPlan {
-            object_name: "bad".into(),
-            path: "x.wav".into(),
-            bytes: b"not audio".to_vec(),
-            mode: SoundPlaybackMode::Single,
-            volume: 1.0,
-        };
+        let bad = SoundLayerPlan::new(
+            "bad".into(),
+            "x.wav".into(),
+            b"not audio".to_vec(),
+            vec![("x.wav".into(), b"not audio".to_vec())],
+            SoundPlaybackMode::Single,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+        );
         assert_eq!(player.play_plans(vec![bad]), 0);
 
         player.stop_all();
         assert_eq!(player.active_sound_count(), 0);
+    }
+
+    #[test]
+    fn play_plans_diff_keeps_unchanged_and_retunes_changed_layers() {
+        let tmp = TempDir::new("diff");
+        let vfs = mount_sounds(&tmp);
+        let scene = parse_scene_json(SCENE).unwrap();
+        let manager = AudioManager::<MockBackend>::new(AudioManagerSettings::default()).unwrap();
+        let mut player = SceneSoundPlayer::from_manager(manager);
+        let mut rng = StdRng::seed_from_u64(5);
+        let plans = plan_scene_sounds(&vfs, &scene.objects, &UserPropertyMap::new(), 1.0, &mut rng);
+        assert_eq!(player.play_plans(plans.clone()), 2);
+        // Identical re-plan (fresh byte Arcs from a new VFS pass, same content):
+        // both layers keep playing without a restart; a volume-only change
+        // lands on the stored plan of the kept layer.
+        let mut replans =
+            plan_scene_sounds(&vfs, &scene.objects, &UserPropertyMap::new(), 1.0, &mut rng);
+        replans[0].layer_volume = 0.25;
+        replans[0].volume = effective_volume(0.25, 1.0);
+        assert_eq!(player.play_plans(replans), 2);
+        assert_eq!(player.active_sound_count(), 2);
+        assert_eq!(player.layers[0].plan.layer_volume, 0.25);
+        // Dropping a layer stops it; the remaining (unchanged) layer keeps going.
+        let kept = plans.into_iter().take(1).collect::<Vec<_>>();
+        assert_eq!(player.play_plans(kept), 1);
+        assert_eq!(player.layers.len(), 1);
+        assert_eq!(player.active_sound_count(), 1);
+        player.stop_all();
+    }
+
+    #[test]
+    fn play_plans_keep_anywhere_occurrence_and_finished_single() {
+        let make_plan =
+            |name: &str, cands: &[(&str, usize)], mode: SoundPlaybackMode| -> SoundLayerPlan {
+                let candidates: Vec<(String, Vec<u8>)> = cands
+                    .iter()
+                    .map(|(p, f)| (p.to_string(), wav_bytes(*f)))
+                    .collect();
+                let (path, bytes) = candidates.first().cloned().unwrap();
+                SoundLayerPlan::new(
+                    name.into(),
+                    path,
+                    bytes,
+                    candidates,
+                    mode,
+                    1.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                )
+            };
+        let manager = AudioManager::<MockBackend>::new(AudioManagerSettings::default()).unwrap();
+        let mut player = SceneSoundPlayer::from_manager(manager);
+
+        // Keep-anywhere: a Loop layer advanced to candidate 2 survives an
+        // identical replan (position/index kept), instead of restarting
+        // from candidate 0.
+        let loop_cands = [("a.wav", 32usize), ("b.wav", 48), ("c.wav", 64)];
+        assert_eq!(
+            player.play_plans(vec![make_plan(
+                "Loop",
+                &loop_cands,
+                SoundPlaybackMode::Loop
+            )]),
+            1
+        );
+        player.layers[0].index = 2;
+        assert_eq!(
+            player.play_plans(vec![make_plan(
+                "Loop",
+                &loop_cands,
+                SoundPlaybackMode::Loop
+            )]),
+            1
+        );
+        assert_eq!(
+            player.layers[0].index, 2,
+            "advanced layer must be kept anywhere"
+        );
+
+        // Occurrence/candidate-aware match: same-name layers whose plans
+        // swapped order keep their sounds (the a-layer's index stays 1).
+        player.stop_all();
+        let a_cands = [("a1.wav", 32usize), ("a2.wav", 48)];
+        let b_cands = [("b1.wav", 64usize), ("b2.wav", 80)];
+        assert_eq!(
+            player.play_plans(vec![
+                make_plan("Dup", &a_cands, SoundPlaybackMode::Loop),
+                make_plan("Dup", &b_cands, SoundPlaybackMode::Loop),
+            ]),
+            2
+        );
+        player.layers[0].index = 1; // A-layer sits on a2; B-layer on b1.
+        assert_eq!(
+            player.play_plans(vec![
+                make_plan("Dup", &b_cands, SoundPlaybackMode::Loop),
+                make_plan("Dup", &a_cands, SoundPlaybackMode::Loop),
+            ]),
+            2
+        );
+        assert_eq!(player.layers[0].plan.candidates[0].0, "b1.wav");
+        assert_eq!(player.layers[1].index, 1, "swapped A-layer must keep a2");
+
+        // Finished Single: recorded on natural finish (tick/set_paused
+        // prune) and not replayed by an identical replan; a changed
+        // identity plays, and stop_all clears the record.
+        player.stop_all();
+        let single = [("s.wav", 64usize)];
+        assert_eq!(
+            player.play_plans(vec![make_plan("Bell", &single, SoundPlaybackMode::Single)]),
+            1
+        );
+        // Simulate the natural-finish prune tick/set_paused perform (the
+        // mock backend does not transition a stopped handle to `Stopped`
+        // without an external process pump): record + remove.
+        let finished_plan = player.layers[0].plan.clone();
+        player.record_finished_single(&finished_plan);
+        player.layers.remove(0);
+        assert!(player.layers.is_empty());
+        assert_eq!(
+            player.play_plans(vec![make_plan("Bell", &single, SoundPlaybackMode::Single)]),
+            0,
+            "finished Single must not replay on an identical replan"
+        );
+        let changed = [("s2.wav", 48usize)];
+        assert_eq!(
+            player.play_plans(vec![make_plan("Bell", &changed, SoundPlaybackMode::Single)]),
+            1,
+            "changed plan identity plays again"
+        );
+        // A second recorded finish (the tick path records the same way)
+        // also suppresses the next identical replan.
+        let finished_plan = player.layers[0].plan.clone();
+        player.record_finished_single(&finished_plan);
+        player.layers.remove(0);
+        assert!(player.layers.is_empty());
+        assert_eq!(
+            player.play_plans(vec![make_plan("Bell", &changed, SoundPlaybackMode::Single)]),
+            0
+        );
+        player.stop_all();
+        assert_eq!(
+            player.play_plans(vec![make_plan("Bell", &changed, SoundPlaybackMode::Single)]),
+            1,
+            "stop_all clears finished records"
+        );
+        // suspend_all_preserving silences without discarding layers,
+        // candidate indices, or finished records (owner-loss path).
+        player.suspend_all_preserving();
+        assert_eq!(player.layers.len(), 1, "suspend keeps the layer");
+        assert!(player.paused, "suspend marks the player paused");
+        player.set_paused(false);
+        let finished_plan = player.layers[0].plan.clone();
+        player.record_finished_single(&finished_plan);
+        player.layers.remove(0);
+        player.suspend_all_preserving();
+        assert_eq!(
+            player.finished_singles.len(),
+            1,
+            "suspend keeps finished records"
+        );
+        assert_eq!(
+            player.play_plans(vec![make_plan("Bell", &changed, SoundPlaybackMode::Single)]),
+            0,
+            "finished record survives suspend and still suppresses its occurrence"
+        );
+        player.stop_all();
+    }
+
+    #[test]
+    fn finished_single_suppression_is_by_layer_identity_not_slot() {
+        let make_plan = |name: &str, id: i32, mode: SoundPlaybackMode| -> SoundLayerPlan {
+            let candidates: Vec<(String, Vec<u8>)> = vec![("s.wav".to_string(), wav_bytes(64))];
+            let (path, bytes) = candidates.first().cloned().unwrap();
+            let mut plan = SoundLayerPlan::new(
+                name.into(),
+                path,
+                bytes,
+                candidates,
+                mode,
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+            );
+            plan.object_id = Some(id);
+            plan
+        };
+        let manager = AudioManager::<MockBackend>::new(AudioManagerSettings::default()).unwrap();
+        let mut player = SceneSoundPlayer::from_manager(manager);
+        // Two same-name Single layers with identical candidates, told
+        // apart only by their stable scene-object ids.
+        assert_eq!(
+            player.play_plans(vec![
+                make_plan("Dup", 1, SoundPlaybackMode::Single),
+                make_plan("Dup", 2, SoundPlaybackMode::Single),
+            ]),
+            2
+        );
+        // Layer 1 finishes naturally and leaves the plan.
+        let finished_plan = player.layers[0].plan.clone();
+        assert_eq!(finished_plan.object_id, Some(1));
+        player.record_finished_single(&finished_plan);
+        player.layers.remove(0);
+        // A replan with only layer 2: it shifts into slot 0 with the
+        // same candidates, but it is a DIFFERENT layer — the stale
+        // slot-keyed record must not suppress (and stop) it forever.
+        assert_eq!(
+            player.play_plans(vec![make_plan("Dup", 2, SoundPlaybackMode::Single)]),
+            1,
+            "shifted layer must not match the earlier layer's finished record"
+        );
+        assert_eq!(player.active_sound_count(), 1);
+        assert_eq!(player.layers[0].plan.object_id, Some(2));
+        // The finished layer itself, replanned with its identity and
+        // candidates unchanged while still in the plan set, IS
+        // suppressed.
+        player.stop_all();
+        assert_eq!(
+            player.play_plans(vec![make_plan("Dup", 1, SoundPlaybackMode::Single)]),
+            1
+        );
+        let finished_plan = player.layers[0].plan.clone();
+        player.record_finished_single(&finished_plan);
+        player.layers.remove(0);
+        assert_eq!(
+            player.play_plans(vec![make_plan("Dup", 1, SoundPlaybackMode::Single)]),
+            0,
+            "same-identity replan of the finished layer stays suppressed"
+        );
+        player.stop_all();
+    }
+
+    #[test]
+    fn plan_caps_candidates_and_dedups_repeated_paths() {
+        let tmp = TempDir::new("caps");
+        let sounds = tmp.0.join("wall").join("sounds");
+        fs::create_dir_all(&sounds).unwrap();
+        for i in 0..20 {
+            fs::write(sounds.join(format!("c{i}.wav")), wav_bytes(16)).unwrap();
+        }
+        // Over-cap encoded file: sparse, so the test stays cheap — the
+        // size gate must reject it from its metadata without reading.
+        let big = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(sounds.join("big.wav"))
+            .unwrap();
+        big.set_len(MAX_SOUND_FILE_BYTES + 1).unwrap();
+
+        let mut list: Vec<String> = vec!["sounds/c0.wav".to_string(); 5];
+        for i in 1..20 {
+            list.push(format!("sounds/c{i}.wav"));
+        }
+        let list_json = list
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let scene_json = format!(
+            r#"{{ "general": {{}}, "objects": [
+                {{ "name": "Many", "sound": [{list_json}] }},
+                {{ "name": "Big", "sound": ["sounds/big.wav", "sounds/c0.wav"] }}
+            ] }}"#
+        );
+        let vfs = WeVirtualFileSystem::mount(tmp.0.join("wall"), tmp.0.join("core"));
+        let scene = parse_scene_json(&scene_json).unwrap();
+        let mut rng = StdRng::seed_from_u64(0);
+        let plans = plan_scene_sounds(&vfs, &scene.objects, &UserPropertyMap::new(), 1.0, &mut rng);
+        assert_eq!(plans.len(), 2);
+        // Candidate count capped, repeats of c0 deduped in-layer.
+        assert_eq!(plans[0].candidates.len(), MAX_SOUND_CANDIDATES_PER_LAYER);
+        assert_eq!(plans[0].candidates[0].0, "sounds/c0.wav");
+        let mut paths: Vec<&str> = plans[0]
+            .candidates
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        let unique: std::collections::HashSet<&str> = paths.drain(..).collect();
+        assert_eq!(unique.len(), MAX_SOUND_CANDIDATES_PER_LAYER);
+        // The over-cap file is skipped without a read; the cached c0
+        // read is shared across layers (one read, one Arc).
+        assert_eq!(plans[1].candidates.len(), 1);
+        assert_eq!(plans[1].candidates[0].0, "sounds/c0.wav");
+        assert!(std::sync::Arc::ptr_eq(
+            &plans[0].candidates[0].1,
+            &plans[1].candidates[0].1
+        ));
+    }
+
+    #[test]
+    fn decoded_bound_estimates_wav_mp3_and_flac_before_decode() {
+        // WAV: exact frames (8000) * 8 B/frame.
+        assert_eq!(decoded_size_bound(&wav_bytes(8000)), 8000 * 8);
+        // MP3: MPEG1 Layer III 128 kbps @48 kHz frames are 384 B / 1152
+        // samples; 100 frames -> 115200 samples * 8.
+        let mut mp3 = Vec::new();
+        for _ in 0..100 {
+            let mut frame = vec![0u8; 384];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]); // MPEG1 L3 128k @48k: 384 B frames
+            mp3.extend_from_slice(&frame);
+        }
+        assert_eq!(decoded_size_bound(&mp3), 100 * 1152 * 8);
+        // Garbage after valid frames: the walk resyncs (demuxer-like) and
+        // counts only real frames — symphonia ends the stream at the
+        // garbage, so the counted frames are the whole decode. (The old
+        // stall-to-MAX verdict discarded legitimate layers over trailing
+        // junk/tags.)
+        let mut stalled = mp3.clone();
+        stalled.extend_from_slice(&vec![0x01u8; 8192]);
+        assert_eq!(decoded_size_bound(&stalled), 100 * 1152 * 8);
+        // Junk BETWEEN frames likewise resyncs to the frames after it.
+        let mut with_gap = mp3.clone();
+        with_gap.extend_from_slice(&vec![0x01u8; 4096]);
+        with_gap.extend_from_slice(&mp3);
+        assert_eq!(decoded_size_bound(&with_gap), 200 * 1152 * 8);
+        // Enough frames to bust the per-sound cap refuse during the walk.
+        let mut huge = Vec::new();
+        for _ in 0..30_000 {
+            let mut frame = vec![0u8; 384];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]); // MPEG1 L3 128k @48k: 384 B frames
+            huge.extend_from_slice(&frame);
+        }
+        assert_eq!(decoded_size_bound(&huge), u64::MAX);
+        // FLAC STREAMINFO total samples (36-bit) * 8.
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0, 0, 0, 34]); // last-block, STREAMINFO, len 34
+        let mut streaminfo = vec![0u8; 34];
+        // 20-bit sample rate 44100 at streaminfo bytes 10..13.
+        streaminfo[10] = 0x0A;
+        streaminfo[11] = 0xC4;
+        streaminfo[12] = 0x40;
+        streaminfo[14..18].copy_from_slice(&1_000_000u32.to_be_bytes());
+        flac.extend_from_slice(&streaminfo);
+        assert_eq!(decoded_size_bound(&flac), 1_000_000 * 8);
+        // FLAC with unknown total samples (0) fails closed.
+        let mut flac0 = b"fLaC".to_vec();
+        flac0.extend_from_slice(&[0, 0, 0, 34]);
+        flac0.extend_from_slice(&vec![0u8; 34]);
+        assert_eq!(decoded_size_bound(&flac0), u64::MAX);
+        // MP4: symphonia registers NO ISO-MP4 reader under the enabled
+        // features, so an ftyp/moov header short-circuits nothing: with
+        // no probe-visible stream embedded, the bound is the PCM
+        // fallback for the whole buffer (the probe fails before
+        // expanding anything).
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&24u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftyp");
+        mp4.extend_from_slice(&[0u8; 16]);
+        let mut mvhd = vec![0u8; 20];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&((mvhd.len() + 8) as u32).to_be_bytes());
+        moov_body.extend_from_slice(b"mvhd");
+        moov_body.extend_from_slice(&mvhd);
+        mp4.extend_from_slice(&((moov_body.len() + 8) as u32).to_be_bytes());
+        mp4.extend_from_slice(b"moov");
+        mp4.extend_from_slice(&moov_body);
+        assert_eq!(decoded_size_bound(&mp4), mp4.len() as u64 * 8);
+    }
+
+    #[test]
+    fn flac_bound_uses_frame_headers_not_patched_streaminfo_total() {
+        fn crc8(bytes: &[u8]) -> u8 {
+            let mut crc: u8 = 0;
+            for &b in bytes {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if crc & 0x80 != 0 {
+                        (crc << 1) ^ 0x07
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+        fn frame(sequence: u8) -> Vec<u8> {
+            // sync FF F8, blocksize enc 0xC (4096 samples), sr enc 9
+            // (44100), channels enc 0, bps enc 4, coded sequence number.
+            let mut f = vec![0xFF, 0xF8, 0xC9, 0x08, sequence];
+            let crc = crc8(&f);
+            f.push(crc);
+            f.extend_from_slice(&[0xAA; 8]);
+            f
+        }
+        fn flac_with(first_block_type: u8, total: u32, frames: usize) -> Vec<u8> {
+            let mut flac = b"fLaC".to_vec();
+            flac.extend_from_slice(&[0x80 | first_block_type, 0, 0, 34]);
+            let mut streaminfo = vec![0u8; 34];
+            // Declared sample rate 44100 (20-bit field at bytes 10..13),
+            // matching the frames' explicit rate encoding.
+            streaminfo[10] = 0x0A;
+            streaminfo[11] = 0xC4;
+            streaminfo[12] = 0x40;
+            streaminfo[14..18].copy_from_slice(&total.to_be_bytes());
+            flac.extend_from_slice(&streaminfo);
+            for i in 0..frames {
+                flac.extend(frame(i as u8));
+            }
+            flac
+        }
+        // Patched-tiny total (10) in a verified STREAMINFO: the frame
+        // headers (3 x 4096 samples) govern the bound, not the total.
+        assert_eq!(decoded_size_bound(&flac_with(0, 10, 3)), 3 * 4096 * 8);
+        // Honest unknown total (0): counted from the frame headers.
+        assert_eq!(decoded_size_bound(&flac_with(0, 0, 3)), 3 * 4096 * 8);
+        // First block is NOT STREAMINFO (type 1): the crafted "total"
+        // bytes are ignored entirely; frames still govern.
+        assert_eq!(decoded_size_bound(&flac_with(1, 10, 3)), 3 * 4096 * 8);
+        // A larger verified total still dominates (declared > scanned).
+        assert_eq!(
+            decoded_size_bound(&flac_with(0, 1_000_000, 3)),
+            1_000_000 * 8
+        );
+        // Header-only with unknown total and no frames: fail closed.
+        assert_eq!(decoded_size_bound(&flac_with(0, 0, 0)), u64::MAX);
+        assert_eq!(decoded_size_bound(&flac_with(1, 0, 0)), u64::MAX);
+        // Header-only with a verified total: no frame region exists, so
+        // the declaration is the bound (the stream decodes to nothing).
+        assert_eq!(decoded_size_bound(&flac_with(0, 10, 0)), 10 * 8);
+        // Frame-region bytes present but no parseable frame header: the
+        // tiny declared total must NOT be trusted as the bound.
+        let mut junk = flac_with(0, 10, 0);
+        junk.extend_from_slice(b"junkjunkjunk");
+        assert_eq!(decoded_size_bound(&junk), u64::MAX);
+    }
+
+    #[test]
+    fn aiff_container_is_bound_by_embedded_probe_stream_not_comm() {
+        // Symphonia registers NO AIFF reader under the enabled features,
+        // so a FORM/AIFF header short-circuits nothing: a pure AIFF
+        // (COMM declaring 1000 frames — the old bound) gets only the
+        // PCM fallback, and the probe fails on it before expanding.
+        let mut aiff = b"FORM".to_vec();
+        aiff.extend_from_slice(&0u32.to_be_bytes());
+        aiff.extend_from_slice(b"AIFF");
+        aiff.extend_from_slice(b"COMM");
+        aiff.extend_from_slice(&18u32.to_be_bytes());
+        aiff.extend_from_slice(&2i16.to_be_bytes());
+        aiff.extend_from_slice(&1000u32.to_be_bytes());
+        aiff.extend_from_slice(&16i16.to_be_bytes());
+        aiff.extend_from_slice(&[0u8; 10]);
+        aiff.extend_from_slice(b"SSND");
+        aiff.extend_from_slice(&2008u32.to_be_bytes());
+        aiff.extend_from_slice(&[0u8; 8]);
+        aiff.extend_from_slice(&[0u8; 2000]);
+        assert_eq!(decoded_size_bound(&aiff), aiff.len() as u64 * 8);
+        // A probe-visible FLAC embedded after the (tiny-declared) AIFF
+        // chunks is what the probe would decode: bound by the FLAC
+        // stream from its signature offset, NOT by the COMM fields.
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0, 0, 0, 34]);
+        let mut streaminfo = vec![0u8; 34];
+        streaminfo[10] = 0x0A;
+        streaminfo[11] = 0xC4;
+        streaminfo[12] = 0x40;
+        streaminfo[14..18].copy_from_slice(&1_000_000u32.to_be_bytes());
+        flac.extend_from_slice(&streaminfo);
+        let mut crafted = aiff.clone();
+        crafted.extend_from_slice(&flac);
+        assert_eq!(
+            decoded_size_bound(&crafted),
+            1_000_000 * 8 + aiff.len() as u64
+        );
+    }
+
+    #[test]
+    fn round27_metadata_gates_wav_id3_opustags_and_legacy_flac() {
+        // WAV LIST/INFO: inner chunk length beyond the file's remaining
+        // bytes (symphonia allocates vec![0; len] per INFO value).
+        let wav = |inner_len: u32, inner_data: &[u8]| -> Vec<u8> {
+            let mut v = b"RIFF".to_vec();
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(b"WAVE");
+            let list_len = 4 + 8 + inner_data.len() as u32;
+            v.extend_from_slice(b"LIST");
+            v.extend_from_slice(&list_len.to_le_bytes());
+            v.extend_from_slice(b"INFO");
+            v.extend_from_slice(b"INAM");
+            v.extend_from_slice(&inner_len.to_le_bytes());
+            v.extend_from_slice(inner_data);
+            v
+        };
+        assert!(metadata_lengths_dangerous(&wav(0xFFFF_FFF0, b"test")));
+        assert!(!metadata_lengths_dangerous(&wav(4, b"test")));
+        // ID3v2.3 plain u32 frame size and v2.4 syncsafe frame size:
+        // both beyond the file's remaining bytes are dangerous; an
+        // in-file frame is not.
+        let id3 = |major: u8, frame_size_field: [u8; 4]| -> Vec<u8> {
+            let mut body = b"TIT2".to_vec();
+            body.extend_from_slice(&frame_size_field);
+            body.extend_from_slice(&[0, 0]); // frame flags
+            body.extend_from_slice(b"data");
+            let tag_size = body.len();
+            let mut v = b"ID3".to_vec();
+            v.push(major);
+            v.push(0);
+            v.push(0);
+            v.push(((tag_size >> 21) & 0x7F) as u8);
+            v.push(((tag_size >> 14) & 0x7F) as u8);
+            v.push(((tag_size >> 7) & 0x7F) as u8);
+            v.push((tag_size & 0x7F) as u8);
+            v.extend_from_slice(&body);
+            v.extend_from_slice(b"\xFF\xFB\x90\x00"); // trailing mp3-ish bytes
+            v
+        };
+        assert!(metadata_lengths_dangerous(&id3(
+            3,
+            0xF000_0000u32.to_be_bytes()
+        )));
+        assert!(!metadata_lengths_dangerous(&id3(3, 4u32.to_be_bytes())));
+        assert!(metadata_lengths_dangerous(&id3(
+            4,
+            [0x7F, 0x7F, 0x7F, 0x7F]
+        )));
+        assert!(!metadata_lengths_dangerous(&id3(4, [0, 0, 0, 4])));
+        // OpusTags packet: huge vendor/comment lengths are dangerous;
+        // an empty comment packet is not.
+        let opus_huge = {
+            let mut pkt = b"OpusTags".to_vec();
+            pkt.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            pkt
+        };
+        assert!(ogg_packet_metadata_dangerous(&opus_huge, opus_huge.len()));
+        let opus_empty = {
+            let mut pkt = b"OpusTags".to_vec();
+            pkt.extend_from_slice(&[0u8; 8]); // vendor len 0, comment count 0
+            pkt
+        };
+        assert!(!ogg_packet_metadata_dangerous(
+            &opus_empty,
+            opus_empty.len()
+        ));
+        // Bare OggFLAC metadata-block packets (type 4 comment / type 6
+        // picture): inner u32 lengths beyond the remaining file.
+        let bare_comment = {
+            let mut pkt = vec![0x04u8, 0, 0, 12];
+            pkt.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            pkt.extend_from_slice(&[0u8; 8]);
+            pkt
+        };
+        assert!(ogg_packet_metadata_dangerous(
+            &bare_comment,
+            bare_comment.len()
+        ));
+        let bare_picture = {
+            let mut pkt = vec![0x06u8, 0, 0, 12];
+            pkt.extend_from_slice(&3u32.to_be_bytes()); // picture type
+            pkt.extend_from_slice(&0xFFFF_FFF0u32.to_be_bytes()); // mime length
+            pkt.extend_from_slice(&[0u8; 4]);
+            pkt
+        };
+        assert!(ogg_packet_metadata_dangerous(
+            &bare_picture,
+            bare_picture.len()
+        ));
+        // Legacy `\x7FFLAC` identification: STREAMINFO block header at
+        // offset 13 — a rate-0 STREAMINFO there is detected (and a
+        // following type-4 block in the same packet is length-gated).
+        let legacy = |rate_hi: u8| -> Vec<u8> {
+            let mut pkt = vec![0x7Fu8];
+            pkt.extend_from_slice(b"FLAC");
+            pkt.extend_from_slice(&[1, 0]); // major/minor
+            pkt.extend_from_slice(&0u16.to_be_bytes()); // header packet count
+            pkt.extend_from_slice(b"fLaC");
+            pkt.extend_from_slice(&[0x00, 0, 0, 34]); // STREAMINFO block header
+            let mut streaminfo = vec![0u8; 34];
+            streaminfo[10] = rate_hi; // sample-rate field @10..13
+            pkt.extend_from_slice(&streaminfo);
+            pkt
+        };
+        assert!(ogg_packet_declares_zero_rate(&legacy(0)));
+        assert!(!ogg_packet_declares_zero_rate(&legacy(0x0A)));
+        let mut legacy_comment = legacy(0x0A);
+        legacy_comment.extend_from_slice(&[0x04, 0, 0, 8]);
+        legacy_comment.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        legacy_comment.extend_from_slice(&[0u8; 4]);
+        assert!(ogg_packet_metadata_dangerous(
+            &legacy_comment,
+            legacy_comment.len()
+        ));
+    }
+
+    #[test]
+    fn ogg_bound_charges_compressed_ratio_over_forged_granules() {
+        fn ogg_page(granule: i64, total_len: usize) -> Vec<u8> {
+            let mut body = b"\x01vorbis".to_vec();
+            body.extend_from_slice(&[0u8; 5]);
+            body.extend_from_slice(&44_100u32.to_le_bytes()); // sample rate @12
+            body.extend_from_slice(&[0u8; 14]);
+            let mut page = Vec::new();
+            page.extend_from_slice(b"OggS");
+            page.push(0); // version
+            page.push(0); // header type
+            page.extend_from_slice(&granule.to_le_bytes());
+            page.extend_from_slice(&[0u8; 12]); // serial, sequence, CRC
+            page.push(1); // one segment
+            page.push(body.len() as u8);
+            page.extend_from_slice(&body);
+            page.resize(total_len, 0);
+            page
+        }
+        // Honest granule governs a small stream: (44100 + 44100) * 8.
+        let small = ogg_page(44_100, 58);
+        assert_eq!(decoded_size_bound(&small), 88_200 * 8);
+        // Forged granule of 1 with 100_000 encoded bytes: the ratio
+        // charge (100x) governs — granules cannot shrink the bound.
+        let forged = ogg_page(1, 100_000);
+        assert_eq!(decoded_size_bound(&forged), 100_000 * 100);
+        // Encoded size whose ratio charge busts the decoded cap rejects.
+        let huge = ogg_page(1, 3_000_000);
+        assert!(decoded_size_bound(&huge) > MAX_DECODED_SOUND_BYTES);
+    }
+
+    #[test]
+    fn junk_prefix_and_id3_are_recognised_like_the_probe() {
+        // ID3v2 helper: header + synchsafe size + payload of `payload` bytes.
+        fn id3_prefix(payload: usize) -> Vec<u8> {
+            let mut b = b"ID3".to_vec();
+            b.extend_from_slice(&[3, 0, 0]);
+            b.push(((payload >> 21) & 0x7F) as u8);
+            b.push(((payload >> 14) & 0x7F) as u8);
+            b.push(((payload >> 7) & 0x7F) as u8);
+            b.push((payload & 0x7F) as u8);
+            b.extend(vec![0u8; payload]);
+            b
+        }
+        // FLAC with a verified STREAMINFO total of 1_000_000.
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0, 0, 0, 34]);
+        let mut streaminfo = vec![0u8; 34];
+        streaminfo[10] = 0x0A;
+        streaminfo[11] = 0xC4;
+        streaminfo[12] = 0x40;
+        streaminfo[14..18].copy_from_slice(&1_000_000u32.to_be_bytes());
+        flac.extend_from_slice(&streaminfo);
+        let flac_bound = 1_000_000 * 8;
+        // 512 KiB junk prefix: symphonia's probe finds fLaC within its
+        // 1 MiB search window, so the FLAC bound (not encoded*8) applies,
+        // with the junk charged as input bytes.
+        let mut junky = vec![0u8; 512 * 1024];
+        junky.extend_from_slice(&flac);
+        assert_eq!(
+            decoded_size_bound(&junky),
+            flac_bound + 512 * 1024,
+            "junk-prefixed FLAC bound from the signature offset"
+        );
+        // ID3-prefixed FLAC: tag stripped, recognition retries at offset.
+        let id3 = id3_prefix(100);
+        let mut tagged = id3.clone();
+        tagged.extend_from_slice(&flac);
+        assert_eq!(
+            decoded_size_bound(&tagged),
+            flac_bound + id3.len() as u64,
+            "ID3-prefixed FLAC bound with tag charged"
+        );
+        // Junk-prefixed MP3 (sync after 300 KiB of zeros): probe-window
+        // recognition counts the frames from the sync offset.
+        let mut mp3_frame = vec![0u8; 384];
+        mp3_frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]);
+        let mut junk_mp3 = vec![0u8; 300 * 1024];
+        for _ in 0..10 {
+            junk_mp3.extend_from_slice(&mp3_frame);
+        }
+        assert_eq!(decoded_size_bound(&junk_mp3), 10 * 1152 * 8 + 300 * 1024);
+        // Junk + a >1 MiB ID3 tag before the FLAC: the probe strips the
+        // tag (found within its window after the junk) and RESTARTS the
+        // search after it, so the FLAC at >1 MiB from the stream start
+        // is still recognised — the old offset-0-only strip missed it
+        // and fell back to encoded*8.
+        let big_id3 = id3_prefix(800 * 1024);
+        let mut junk_tagged = vec![0u8; 300 * 1024];
+        junk_tagged.extend_from_slice(&big_id3);
+        junk_tagged.extend_from_slice(&flac);
+        assert_eq!(
+            decoded_size_bound(&junk_tagged),
+            flac_bound + (300 * 1024 + big_id3.len()) as u64,
+            "junk + oversized ID3 + FLAC bound from the post-tag offset"
+        );
+        // Chained ID3 tags at the start are all stripped.
+        let mut chained = id3_prefix(100);
+        chained.extend_from_slice(&id3_prefix(200));
+        let chained_len = chained.len() as u64;
+        chained.extend_from_slice(&flac);
+        assert_eq!(
+            decoded_size_bound(&chained),
+            flac_bound + chained_len,
+            "chained ID3 tags stripped, all charged"
+        );
+        // A format marker BEFORE an ID3 signature inside its metadata
+        // wins (probe order): the FLAC branch governs — stripping the
+        // late "ID3" would fall through to the encoded*8 fallback.
+        let mut flac_with_late_id3 = flac.clone();
+        flac_with_late_id3.extend_from_slice(b"ID3");
+        flac_with_late_id3.extend_from_slice(&[0u8; 20]);
+        assert_eq!(decoded_size_bound(&flac_with_late_id3), flac_bound);
+    }
+
+    #[test]
+    fn capped_decode_aborts_over_budget_and_decodes_within_it() {
+        let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(8000));
+        // 8000 frames * 8 B = 64000 > budget: aborts during the packet loop
+        // instead of retaining past the cap.
+        assert!(decode_sound_capped(&bytes, 1000 * 8).is_err());
+        let ok = decode_sound_capped(&bytes, MAX_DECODED_SOUND_BYTES).unwrap();
+        assert_eq!(ok.sample_rate, 8000);
+        assert_eq!(ok.frames.len(), 8000);
+    }
+
+    #[test]
+    fn wav_adpcm_and_extensible_fmt_desync_is_rejected() {
+        fn wav_with_fmt(fmt_data: &[u8]) -> Vec<u8> {
+            let mut b = b"RIFF".to_vec();
+            b.extend_from_slice(&((4 + 8 + fmt_data.len() + 8) as u32).to_le_bytes());
+            b.extend_from_slice(b"WAVEfmt ");
+            b.extend_from_slice(&(fmt_data.len() as u32).to_le_bytes());
+            b.extend_from_slice(fmt_data);
+            b.extend_from_slice(b"data");
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b
+        }
+        fn fmt_core(tag: u16, bits: u16, total_len: usize) -> Vec<u8> {
+            let mut f = vec![0u8; total_len];
+            f[0..2].copy_from_slice(&tag.to_le_bytes());
+            f[2..4].copy_from_slice(&1u16.to_le_bytes());
+            f[4..8].copy_from_slice(&8000u32.to_le_bytes());
+            f[8..12].copy_from_slice(&8000u32.to_le_bytes());
+            f[12..14].copy_from_slice(&1u16.to_le_bytes());
+            f[14..16].copy_from_slice(&bits.to_le_bytes());
+            f
+        }
+        // ADPCM with declared length longer than symphonia's consumed
+        // 18 + cbSize (32): the remainder would be re-parsed as a chunk.
+        let mut adpcm_long = fmt_core(0x0002, 4, 52);
+        adpcm_long[16..18].copy_from_slice(&32u16.to_le_bytes());
+        assert!(declared_zero_sample_rate(&wav_with_fmt(&adpcm_long)));
+        assert_eq!(decoded_size_bound(&wav_with_fmt(&adpcm_long)), u64::MAX);
+        // ADPCM at exactly the consumed length is fine.
+        let mut adpcm_ok = fmt_core(0x0002, 4, 50);
+        adpcm_ok[16..18].copy_from_slice(&32u16.to_le_bytes());
+        assert!(!declared_zero_sample_rate(&wav_with_fmt(&adpcm_ok)));
+        // Extensible with bits-per-coded-sample 0 reaches symphonia's
+        // unreachable!() on the PCM subtype path: refused pre-probe.
+        let ext_zero = fmt_core(0xFFFE, 0, 40);
+        assert!(declared_zero_sample_rate(&wav_with_fmt(&ext_zero)));
+        // Extensible at the consumed 40 bytes with nonzero bits is fine.
+        let ext_ok = fmt_core(0xFFFE, 16, 40);
+        assert!(!declared_zero_sample_rate(&wav_with_fmt(&ext_ok)));
+        // Extensible declared longer than its consumed 40 desyncs too.
+        let ext_long = fmt_core(0xFFFE, 16, 44);
+        assert!(declared_zero_sample_rate(&wav_with_fmt(&ext_long)));
+    }
+
+    #[test]
+    fn wav_alaw_mulaw_and_generic_fmt_desync_and_odd_list_are_rejected() {
+        fn chunk(out: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                out.push(0);
+            }
+        }
+        fn fmt_data(tag: u16, bits: u16, total_len: usize, rate: u32) -> Vec<u8> {
+            let mut f = vec![0u8; total_len];
+            f[0..2].copy_from_slice(&tag.to_le_bytes());
+            f[2..4].copy_from_slice(&1u16.to_le_bytes());
+            f[4..8].copy_from_slice(&rate.to_le_bytes());
+            f[8..12].copy_from_slice(&rate.to_le_bytes());
+            f[12..14].copy_from_slice(&2u16.to_le_bytes());
+            f[14..16].copy_from_slice(&bits.to_le_bytes());
+            f
+        }
+        fn wav_with_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+            let mut body = b"WAVE".to_vec();
+            for (id, data) in chunks {
+                chunk(&mut body, id, data);
+            }
+            let mut b = b"RIFF".to_vec();
+            b.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            b.extend_from_slice(&body);
+            b
+        }
+        // A-law/µ-law with extra_size > 0: symphonia skips past the
+        // declared 18-byte chunk into the following bytes — desync.
+        for tag in [0x0006u16, 0x0007u16] {
+            let mut alaw = fmt_data(tag, 16, 18, 8000);
+            alaw[16..18].copy_from_slice(&8u16.to_le_bytes());
+            let w = wav_with_chunks(&[(b"fmt ", &alaw), (b"data", &[])]);
+            assert!(declared_zero_sample_rate(&w), "tag {tag:#x} extra>0");
+            assert_eq!(decoded_size_bound(&w), u64::MAX);
+            let ok = fmt_data(tag, 16, 18, 8000);
+            let w = wav_with_chunks(&[(b"fmt ", &ok), (b"data", &[])]);
+            assert!(!declared_zero_sample_rate(&w), "tag {tag:#x} extra=0");
+        }
+        // Generic desync: PCM declared 20 (symphonia consumes 16/18/40
+        // only) and an MP3-format tag declared 18 (core-only consumption).
+        let pcm20 = fmt_data(0x0001, 16, 20, 8000);
+        assert!(declared_zero_sample_rate(&wav_with_chunks(&[
+            (b"fmt ", &pcm20),
+            (b"data", &[])
+        ])));
+        let mp3 = fmt_data(0x0055, 16, 18, 8000);
+        assert!(declared_zero_sample_rate(&wav_with_chunks(&[
+            (b"fmt ", &mp3),
+            (b"data", &[])
+        ])));
+        // Odd LIST: symphonia consumes TWO pads (inner finish + top
+        // alignment); the rate-0 fmt after both pads must be seen.
+        let zero_fmt = fmt_data(0x0001, 16, 16, 0);
+        let mut odd = b"RIFF".to_vec();
+        odd.extend_from_slice(&0u32.to_le_bytes());
+        odd.extend_from_slice(b"WAVE");
+        chunk(&mut odd, b"LIST", b"INFOx"); // 5 bytes: chunk() adds ONE pad
+        odd.push(0); // second pad (symphonia's inner finish pad)
+        chunk(&mut odd, b"fmt ", &zero_fmt);
+        chunk(&mut odd, b"data", &[]);
+        let odd_size = (odd.len() - 8) as u32;
+        odd[4..8].copy_from_slice(&odd_size.to_le_bytes());
+        assert!(declared_zero_sample_rate(&odd), "rate-0 fmt after odd LIST");
+        // Same odd LIST with a normal-rate fmt: no false positive, and
+        // the decoded bound still finds the data chunk (4 B / 2 B = 2
+        // frames * 8 B/frame = 16).
+        let ok_fmt = fmt_data(0x0001, 16, 16, 8000);
+        let mut odd_ok = b"RIFF".to_vec();
+        odd_ok.extend_from_slice(&0u32.to_le_bytes());
+        odd_ok.extend_from_slice(b"WAVE");
+        chunk(&mut odd_ok, b"LIST", b"INFOx");
+        odd_ok.push(0);
+        chunk(&mut odd_ok, b"fmt ", &ok_fmt);
+        chunk(&mut odd_ok, b"data", &[0, 0, 0, 0]);
+        let odd_ok_size = (odd_ok.len() - 8) as u32;
+        odd_ok[4..8].copy_from_slice(&odd_ok_size.to_le_bytes());
+        assert!(!declared_zero_sample_rate(&odd_ok));
+        assert_eq!(decoded_size_bound(&odd_ok), 16);
+    }
+
+    #[test]
+    fn vorbis_setup_codebooks_are_prevalidated() {
+        struct BitWriter {
+            bytes: Vec<u8>,
+            pos: usize,
+        }
+        impl BitWriter {
+            fn write(&mut self, value: u32, n: u32) {
+                for i in 0..n {
+                    let bit = ((value >> i) & 1) as u8;
+                    let idx = self.pos / 8;
+                    if idx == self.bytes.len() {
+                        self.bytes.push(0);
+                    }
+                    self.bytes[idx] |= bit << (self.pos % 8);
+                    self.pos += 1;
+                }
+            }
+        }
+        fn ogg_page(payload: &[u8]) -> Vec<u8> {
+            let mut p = b"OggS".to_vec();
+            p.push(0);
+            p.push(2);
+            p.extend_from_slice(&0i64.to_le_bytes());
+            p.extend_from_slice(&1234u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            let mut segs = Vec::new();
+            let mut rem = payload.len();
+            while rem >= 255 {
+                segs.push(255u8);
+                rem -= 255;
+            }
+            segs.push(rem as u8);
+            p.push(segs.len() as u8);
+            p.extend_from_slice(&segs);
+            p.extend_from_slice(payload);
+            p
+        }
+        fn setup_packet(dimensions: u16, entries: u32) -> Vec<u8> {
+            let mut bw = BitWriter {
+                bytes: Vec::new(),
+                pos: 0,
+            };
+            bw.write(0, 8); // one codebook
+            bw.write(0x564342, 24);
+            bw.write(u32::from(dimensions), 16);
+            bw.write(entries, 24);
+            bw.write(1, 1); // length-ordered
+            bw.write(0, 5); // first length - 1
+                            // One ordered round covering every entry.
+            let num_bits = vorbis_ilog(entries);
+            bw.write(entries, num_bits);
+            bw.write(1, 4); // lookup type 1
+            bw.write(0, 32); // min value
+            bw.write(0, 32); // delta value
+            bw.write(0, 4); // value_bits - 1
+            bw.write(0, 1); // sequence_p
+                            // Multiplicands are skipped by the validator from the
+                            // computed lookup count; pad generously so benign parses
+                            // complete (the dangerous cases return before the skip).
+            for _ in 0..64 {
+                bw.write(0, 8);
+            }
+            let mut pkt = b"\x05vorbis".to_vec();
+            pkt.extend_from_slice(&bw.bytes);
+            ogg_page(&pkt)
+        }
+        // Lookup-1 with dimensions 0 panics symphonia's float root.
+        assert!(vorbis_setup_codebooks_dangerous(
+            &setup_packet(0, 1),
+            MAX_DECODED_SOUND_BYTES
+        ));
+        // 16.7M entries x 31 dimensions is ~2 GiB of f32 VQ table:
+        // over the decoded budget before any packet decodes.
+        assert!(vorbis_setup_codebooks_dangerous(
+            &setup_packet(31, 16_777_215),
+            MAX_DECODED_SOUND_BYTES
+        ));
+        // A benign small codebook (dims 2, entries 4) passes, and is
+        // refused by a tiny allocation budget.
+        assert!(!vorbis_setup_codebooks_dangerous(
+            &setup_packet(2, 4),
+            MAX_DECODED_SOUND_BYTES
+        ));
+        assert!(vorbis_setup_codebooks_dangerous(&setup_packet(2, 4), 16));
+        // EVERY setup packet is checked: a dangerous SECOND setup
+        // packet (here in a chained stream page) is caught even when
+        // the first setup packet is benign.
+        let mut chained = setup_packet(2, 4);
+        chained.extend_from_slice(&setup_packet(0, 1));
+        assert!(vorbis_setup_codebooks_dangerous(
+            &chained,
+            MAX_DECODED_SOUND_BYTES
+        ));
+        let mut two_benign = setup_packet(2, 4);
+        two_benign.extend_from_slice(&setup_packet(2, 4));
+        assert!(!vorbis_setup_codebooks_dangerous(
+            &two_benign,
+            MAX_DECODED_SOUND_BYTES
+        ));
+        // Non-Vorbis bytes are untouched by the validator.
+        assert!(!vorbis_setup_codebooks_dangerous(
+            &wav_bytes(16),
+            MAX_DECODED_SOUND_BYTES
+        ));
+    }
+
+    #[test]
+    fn mp4_headers_are_not_a_probe_format() {
+        // No ISO-MP4 reader is registered under the enabled symphonia
+        // features, so mvhd box contents (well- or malformed) never
+        // short-circuit the bound: with no embedded probe-visible
+        // stream, every shape is just the PCM fallback, and malformed
+        // box sizes cannot panic the walk (there is none).
+        fn mp4_with_moov_children(children: &[u8]) -> Vec<u8> {
+            let mut mp4 = Vec::new();
+            mp4.extend_from_slice(&24u32.to_be_bytes());
+            mp4.extend_from_slice(b"ftyp");
+            mp4.extend_from_slice(&[0u8; 16]);
+            mp4.extend_from_slice(&((children.len() + 8) as u32).to_be_bytes());
+            mp4.extend_from_slice(b"moov");
+            mp4.extend_from_slice(children);
+            mp4
+        }
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&4u32.to_be_bytes());
+        bad.extend_from_slice(b"mvhd");
+        bad.extend_from_slice(&[0u8; 20]);
+        let bad = mp4_with_moov_children(&bad);
+        assert_eq!(decoded_size_bound(&bad), bad.len() as u64 * 8);
+        let mut bad64 = Vec::new();
+        bad64.extend_from_slice(&1u32.to_be_bytes());
+        bad64.extend_from_slice(b"mvhd");
+        bad64.extend_from_slice(&8u64.to_be_bytes());
+        bad64.extend_from_slice(&[0u8; 20]);
+        let bad64 = mp4_with_moov_children(&bad64);
+        assert_eq!(decoded_size_bound(&bad64), bad64.len() as u64 * 8);
+        // A valid mvhd timescale/duration is likewise ignored: nothing
+        // in the MP4 container is probe-visible.
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&1u32.to_be_bytes());
+        huge.extend_from_slice(b"mvhd");
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        let mut mvhd = vec![0u8; 20];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        huge.extend_from_slice(&mvhd);
+        let huge = mp4_with_moov_children(&huge);
+        assert_eq!(decoded_size_bound(&huge), huge.len() as u64 * 8);
+        // But an MP3 stream EMBEDDED in the MP4 container is exactly
+        // what the probe would select: bound by its frames, charged
+        // from the sync offset — not by any mvhd duration.
+        let mut embedded = mp4_with_moov_children(&[]);
+        let container_len = embedded.len() as u64;
+        let mut frame = vec![0u8; 384];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]);
+        for _ in 0..10 {
+            embedded.extend_from_slice(&frame);
+        }
+        assert_eq!(decoded_size_bound(&embedded), 10 * 1152 * 8 + container_len);
+    }
+
+    #[test]
+    fn zero_sample_rate_is_rejected_pre_bound_and_at_decode() {
+        // WAV with a fmt sample rate of 0 (patched into the fixture at
+        // the fmt rate offset 24): pre-bound fails closed, and the
+        // capped decode rejects instead of building a rate-0 sound
+        // kira would never advance.
+        let mut wav = wav_bytes(100);
+        wav[24..28].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decoded_size_bound(&wav), u64::MAX);
+        let wav_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(wav);
+        assert!(decode_sound_capped(&wav_arc, MAX_DECODED_SOUND_BYTES).is_err());
+        // FLAC with STREAMINFO rate 0 and frame headers whose rate
+        // encoding is also 0 ("use STREAMINFO"): pre-bound fails
+        // closed even though the frames carry a verified total.
+        fn crc8(bytes: &[u8]) -> u8 {
+            let mut crc: u8 = 0;
+            for &b in bytes {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if crc & 0x80 != 0 {
+                        (crc << 1) ^ 0x07
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0x80, 0, 0, 34]);
+        let mut streaminfo = vec![0u8; 34];
+        // Rate stays 0; total samples 12000 at bytes 13..18.
+        streaminfo[14..18].copy_from_slice(&12_000u32.to_be_bytes());
+        flac.extend_from_slice(&streaminfo);
+        // Frame: blocksize enc 0xC, sample-rate enc 0, channels enc 0,
+        // bps enc 4 (desc 0xC008), coded sequence 0, CRC-8.
+        let mut frame = vec![0xFF, 0xF8, 0xC0, 0x08, 0];
+        frame.push(crc8(&frame));
+        frame.extend_from_slice(&[0xAA; 8]);
+        flac.extend_from_slice(&frame);
+        assert_eq!(decoded_size_bound(&flac), u64::MAX);
+    }
+
+    #[test]
+    fn zero_rate_in_later_headers_is_rejected() {
+        fn crc8(bytes: &[u8]) -> u8 {
+            let mut crc: u8 = 0;
+            for &b in bytes {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if crc & 0x80 != 0 {
+                        (crc << 1) ^ 0x07
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+        fn explicit_frame(sequence: u8) -> Vec<u8> {
+            // blocksize enc 0xC, sample-rate enc 9 (44100), CRC-8.
+            let mut f = vec![0xFF, 0xF8, 0xC9, 0x08, sequence];
+            f.push(crc8(&f));
+            f.extend_from_slice(&[0xAA; 8]);
+            f
+        }
+        fn streaminfo(rate: u32, total: u32) -> Vec<u8> {
+            let mut si = vec![0u8; 34];
+            si[10] = (rate >> 12) as u8;
+            si[11] = (rate >> 4) as u8;
+            si[12] = ((rate & 0xF) << 4) as u8;
+            si[14..18].copy_from_slice(&total.to_be_bytes());
+            si
+        }
+        // FLAC: STREAMINFO is the SECOND metadata block (first is a
+        // PADDING block) with rate 0, frames explicit-rate: still zero.
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0x01, 0, 0, 4]); // type 1, not last, len 4
+        flac.extend_from_slice(&[0xAA; 4]);
+        flac.extend_from_slice(&[0x80, 0, 0, 34]); // STREAMINFO, last
+        flac.extend_from_slice(&streaminfo(0, 12_000));
+        for i in 0..3 {
+            flac.extend_from_slice(&explicit_frame(i));
+        }
+        assert_eq!(decoded_size_bound(&flac), u64::MAX);
+        assert!(declared_zero_sample_rate(&flac));
+        // FLAC: valid first STREAMINFO, rate-0 second STREAMINFO.
+        let mut flac2 = b"fLaC".to_vec();
+        flac2.extend_from_slice(&[0x00, 0, 0, 34]); // STREAMINFO, not last
+        flac2.extend_from_slice(&streaminfo(44_100, 12_000));
+        flac2.extend_from_slice(&[0x80, 0, 0, 34]); // STREAMINFO, last, rate 0
+        flac2.extend_from_slice(&streaminfo(0, 12_000));
+        for i in 0..3 {
+            flac2.extend_from_slice(&explicit_frame(i));
+        }
+        assert_eq!(decoded_size_bound(&flac2), u64::MAX);
+        assert!(declared_zero_sample_rate(&flac2));
+        // WAV: a SECOND fmt chunk before data declaring rate 0 (the
+        // first fmt — rate 8000 — is what the old check read).
+        let mut wav = wav_bytes(100);
+        let data_at = wav.windows(4).position(|w| w == b"data").unwrap();
+        let mut fmt2 = b"fmt ".to_vec();
+        fmt2.extend_from_slice(&16u32.to_le_bytes());
+        fmt2.extend_from_slice(&1u16.to_le_bytes());
+        fmt2.extend_from_slice(&1u16.to_le_bytes());
+        fmt2.extend_from_slice(&0u32.to_le_bytes()); // rate 0
+        fmt2.extend_from_slice(&0u32.to_le_bytes());
+        fmt2.extend_from_slice(&2u16.to_le_bytes());
+        fmt2.extend_from_slice(&16u16.to_le_bytes());
+        wav.splice(data_at..data_at, fmt2);
+        assert_eq!(decoded_size_bound(&wav), u64::MAX);
+        assert!(declared_zero_sample_rate(&wav));
+        // OGG: helpers to build one BOS page per packet.
+        fn ogg_page(payload: &[u8]) -> Vec<u8> {
+            let mut p = b"OggS".to_vec();
+            p.push(0); // version
+            p.push(2); // BOS
+            p.extend_from_slice(&0i64.to_le_bytes()); // granule
+            p.extend_from_slice(&1234u32.to_le_bytes()); // serial
+            p.extend_from_slice(&0u32.to_le_bytes()); // sequence
+            p.extend_from_slice(&0u32.to_le_bytes()); // crc (not verified)
+            let mut segs = Vec::new();
+            let mut rem = payload.len();
+            while rem >= 255 {
+                segs.push(255u8);
+                rem -= 255;
+            }
+            segs.push(rem as u8);
+            p.push(segs.len() as u8);
+            p.extend_from_slice(&segs);
+            p.extend_from_slice(payload);
+            p
+        }
+        fn vorbis_id(rate: u32) -> Vec<u8> {
+            let mut pkt = vec![0x01u8];
+            pkt.extend_from_slice(b"vorbis");
+            pkt.extend_from_slice(&0u32.to_le_bytes());
+            pkt.push(1); // channels
+            pkt.extend_from_slice(&rate.to_le_bytes());
+            pkt.extend_from_slice(&[0u8; 12]);
+            pkt.push(1); // framing bit
+            pkt
+        }
+        let ogg_zero = ogg_page(&vorbis_id(0));
+        assert_eq!(decoded_size_bound(&ogg_zero), u64::MAX);
+        assert!(declared_zero_sample_rate(&ogg_zero));
+        let ogg_ok = ogg_page(&vorbis_id(8000));
+        assert_ne!(decoded_size_bound(&ogg_ok), u64::MAX);
+        assert!(!declared_zero_sample_rate(&ogg_ok));
+        // OggFLAC: fLaC packet carrying a rate-0 STREAMINFO.
+        let mut flac_pkt = b"fLaC".to_vec();
+        flac_pkt.extend_from_slice(&[0x80, 0, 0, 34]);
+        flac_pkt.extend_from_slice(&streaminfo(0, 1000));
+        let ogg_flac = ogg_page(&flac_pkt);
+        assert_eq!(decoded_size_bound(&ogg_flac), u64::MAX);
+        assert!(declared_zero_sample_rate(&ogg_flac));
+        // ID3 signature starting at LIMIT-2 (2 of its 3 bytes inside
+        // the probe window): the tag is stripped (window resets after
+        // it) and the zero-rate WAV behind it is still caught.
+        let mut tagged = vec![0u8; PROBE_SEARCH_LIMIT - 2];
+        tagged.extend_from_slice(b"ID3");
+        tagged.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0]); // v3, flags 0, size 0
+        assert_eq!(
+            find_id3v2_in_window(&tagged, PROBE_SEARCH_LIMIT),
+            Some(PROBE_SEARCH_LIMIT - 2)
+        );
+        let mut wav0 = wav_bytes(100);
+        wav0[24..28].copy_from_slice(&0u32.to_le_bytes());
+        tagged.extend_from_slice(&wav0);
+        assert!(declared_zero_sample_rate(&tagged));
+        assert_eq!(decoded_size_bound(&tagged), u64::MAX);
+    }
+
+    #[test]
+    fn decoded_ptr_fast_path_validates_arc_identity() {
+        let mut player = mock_player();
+        let a_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(32));
+        let a = player.decoded_sound("L", "a.wav", &a_bytes).unwrap();
+        assert_eq!(std::mem::size_of_val(&*a.frames), 32 * 8);
+        // Simulate an ABA collision: B's address now maps (via a planted
+        // stale entry holding A's weak arc + A's key) to A's decode. The
+        // ptr_eq validation must reject it and decode B itself.
+        let b_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(64));
+        let a_key: DecodedKey = ("a.wav".to_string(), a_bytes.len() as u64, fnv1a64(&a_bytes));
+        player.decoded_by_ptr.insert(
+            b_bytes.as_ptr() as usize,
+            (std::sync::Arc::downgrade(&a_bytes), a_key),
+        );
+        let b = player.decoded_sound("L", "b.wav", &b_bytes).unwrap();
+        assert_eq!(
+            std::mem::size_of_val(&*b.frames),
+            64 * 8,
+            "a recycled-address entry must never return the previous file's sound"
+        );
+        // The genuine fast path still hits for the mapped arc itself.
+        let a2 = player.decoded_sound("L", "a.wav", &a_bytes).unwrap();
+        assert_eq!(std::mem::size_of_val(&*a2.frames), 32 * 8);
+    }
+
+    #[test]
+    fn plan_attempt_cap_counts_missing_paths_and_dedups_repeats() {
+        let tmp = TempDir::new("attempts");
+        let sounds = tmp.0.join("wall").join("sounds");
+        fs::create_dir_all(&sounds).unwrap();
+        fs::write(sounds.join("ok.wav"), wav_bytes(16)).unwrap();
+        let vfs = WeVirtualFileSystem::mount(tmp.0.join("wall"), tmp.0.join("core"));
+        let mut rng = StdRng::seed_from_u64(0);
+        let scene_for = |paths: &[String]| {
+            let list = paths
+                .iter()
+                .map(|p| format!("\"{p}\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            parse_scene_json(&format!(
+                r#"{{ "general": {{}}, "objects": [
+                    {{ "name": "L", "sound": [{list}] }}
+                ] }}"#
+            ))
+            .unwrap()
+        };
+        // 16 distinct MISSING attempts exhaust the budget: the valid 17th
+        // candidate is never inspected.
+        let mut paths: Vec<String> = (0..16).map(|i| format!("sounds/m{i}.wav")).collect();
+        paths.push("sounds/ok.wav".to_string());
+        let scene = scene_for(&paths);
+        assert!(
+            plan_scene_sounds(&vfs, &scene.objects, &UserPropertyMap::new(), 1.0, &mut rng)
+                .is_empty(),
+            "attempt cap must stop before the 17th candidate"
+        );
+        // The same missing path repeated 100 times is ONE attempt: the
+        // valid candidate after it is still reached.
+        let mut paths = vec!["sounds/m0.wav".to_string(); 100];
+        paths.push("sounds/ok.wav".to_string());
+        let scene = scene_for(&paths);
+        let plans = plan_scene_sounds(&vfs, &scene.objects, &UserPropertyMap::new(), 1.0, &mut rng);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].path, "sounds/ok.wav");
+    }
+
+    fn mock_player() -> SceneSoundPlayer<MockBackend> {
+        let manager = AudioManager::<MockBackend>::new(AudioManagerSettings::default()).unwrap();
+        SceneSoundPlayer::from_manager(manager)
+    }
+
+    fn id_plan(
+        name: &str,
+        id: i32,
+        mode: SoundPlaybackMode,
+        candidates: Vec<(String, Vec<u8>)>,
+    ) -> SoundLayerPlan {
+        let (path, bytes) = candidates.first().cloned().unwrap();
+        let mut plan = SoundLayerPlan::new(
+            name.into(),
+            path,
+            bytes,
+            candidates,
+            mode,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+        );
+        plan.object_id = Some(id);
+        plan
+    }
+
+    #[test]
+    fn live_match_prefers_object_id_over_occurrence() {
+        let mut player = mock_player();
+        let a = ("a.wav".to_string(), wav_bytes(32));
+        let a2 = ("a2.wav".to_string(), wav_bytes(48));
+        let b = ("b.wav".to_string(), wav_bytes(64));
+        assert_eq!(
+            player.play_plans(vec![
+                id_plan("Dup", 1, SoundPlaybackMode::Loop, vec![a.clone()]),
+                id_plan(
+                    "Dup",
+                    2,
+                    SoundPlaybackMode::Loop,
+                    vec![a2.clone(), b.clone()]
+                ),
+            ]),
+            2
+        );
+        // Layer 2 has advanced to its second candidate.
+        player.layers[1].index = 1;
+        // Layer 1 departs; layer 2 shifts into slot 0. The occurrence
+        // fallback would claim layer 1 (candidate a.wav not in the new
+        // list -> retune to index 0); id-first matching keeps layer 2 on
+        // its current candidate (index 1) without a restart.
+        assert_eq!(
+            player.play_plans(vec![id_plan(
+                "Dup",
+                2,
+                SoundPlaybackMode::Loop,
+                vec![a2, b]
+            )]),
+            1
+        );
+        assert_eq!(player.layers[0].plan.object_id, Some(2));
+        assert_eq!(player.layers[0].index, 1);
+        assert_eq!(
+            player.layers[0].handle.state(),
+            kira::sound::PlaybackState::Playing
+        );
+    }
+
+    #[test]
+    fn finished_single_record_clears_when_layer_replans_as_loop() {
+        let mut player = mock_player();
+        let cand = vec![("s.wav".to_string(), wav_bytes(64))];
+        assert_eq!(
+            player.play_plans(vec![id_plan(
+                "L",
+                7,
+                SoundPlaybackMode::Single,
+                cand.clone()
+            )]),
+            1
+        );
+        let finished = player.layers[0].plan.clone();
+        player.record_finished_single(&finished);
+        player.layers.remove(0);
+        // Same identity replans as Loop: plays (suppression is Single-only)
+        // and supersedes the finished record.
+        assert_eq!(
+            player.play_plans(vec![id_plan("L", 7, SoundPlaybackMode::Loop, cand.clone())]),
+            1
+        );
+        // Back to Single while the Loop layer is live: NOT suppressed —
+        // the stale record was cleared when the layer started as Loop.
+        assert_eq!(
+            player.play_plans(vec![id_plan("L", 7, SoundPlaybackMode::Single, cand)]),
+            1
+        );
+        assert_eq!(player.layers[0].plan.mode, SoundPlaybackMode::Single);
+        assert_eq!(
+            player.layers[0].handle.state(),
+            kira::sound::PlaybackState::Playing
+        );
+    }
+
+    #[test]
+    fn decoded_cache_shares_one_decode_and_enforces_aggregate_budget() {
+        let mut player = mock_player();
+        let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(64));
+        let mk = |name: &str| {
+            let mut p = SoundLayerPlan::new(
+                name.into(),
+                "s.wav".into(),
+                shared.to_vec(),
+                vec![("s.wav".into(), shared.to_vec())],
+                SoundPlaybackMode::Loop,
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+            );
+            // Share the very same encoded Arc across both plans.
+            p.bytes = shared.clone();
+            p.candidates = vec![("s.wav".into(), shared.clone())];
+            p
+        };
+        assert_eq!(player.play_plans(vec![mk("One"), mk("Two")]), 2);
+        assert_eq!(
+            player.decoded_cache.len(),
+            1,
+            "one distinct encoded file decodes once and is shared"
+        );
+        // Aggregate budget exhausted: a fresh distinct sound is refused
+        // even though it is far under the per-sound cap.
+        player.decoded_cache_bytes = MAX_DECODED_PLAN_BYTES;
+        let fresh = SoundLayerPlan::new(
+            "Three".into(),
+            "t.wav".into(),
+            wav_bytes(32),
+            vec![("t.wav".into(), wav_bytes(32))],
+            SoundPlaybackMode::Loop,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!(player.play_plans(vec![mk("One"), fresh]), 1);
+    }
+
+    #[test]
+    fn decoded_cache_evicts_unreferenced_lru_entries_when_over_plan() {
+        let mut player = mock_player();
+        // An idle (unreferenced) entry holding the fake-full budget:
+        // a fresh decode must evict it instead of being refused.
+        let old_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(64));
+        let old_data = decode_sound_capped(&old_bytes, MAX_DECODED_SOUND_BYTES).unwrap();
+        let old_size = std::mem::size_of_val(&*old_data.frames) as u64;
+        let old_key: DecodedKey = (
+            "old.wav".to_string(),
+            old_bytes.len() as u64,
+            fnv1a64(&old_bytes),
+        );
+        player.decoded_cache_bytes = MAX_DECODED_PLAN_BYTES;
+        player
+            .decoded_cache
+            .insert(old_key.clone(), (old_data, old_size));
+        player.decoded_cache_lru.push(old_key.clone());
+        let fresh: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(32));
+        let handle = player.play_candidate_bytes("Fresh", "fresh.wav", &fresh, 1.0, 1.0);
+        assert!(handle.is_some(), "fresh sound admitted after LRU eviction");
+        assert!(
+            !player.decoded_cache.contains_key(&old_key),
+            "least-recent unreferenced entry evicted"
+        );
     }
 }

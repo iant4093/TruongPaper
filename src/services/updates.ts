@@ -12,6 +12,23 @@ export interface AvailableUpdate {
 }
 
 let pending: Update | null = null;
+/** The one in-flight check, if any; concurrent callers share it instead of racing. */
+let checking: Promise<AvailableUpdate | null> | null = null;
+/** The one in-flight install, if any; concurrent callers share it instead of racing. */
+let installing: Promise<void> | null = null;
+/** Update object an in-flight install is running against; closing it mid-install would break the install. */
+let installingUpdate: Update | null = null;
+/** Replaced updates whose close() is deferred until the install using them settles. */
+const deferredClose = new Set<Update>();
+
+/** Release a plugin Update's resources; a missing/throwing close() must not break checking. */
+function closeUpdate(u: Update): void {
+  try {
+    void u.close?.()?.catch(() => {});
+  } catch {
+    // Already released or a test double without close(): nothing to clean up.
+  }
+}
 const listeners = new Set<(u: AvailableUpdate | null) => void>();
 
 const summarize = (u: Update): AvailableUpdate => ({
@@ -32,6 +49,17 @@ export function onUpdateChange(fn: (u: AvailableUpdate | null) => void) {
   return () => listeners.delete(fn);
 }
 
+/** Notify a snapshot of the listeners with the one summary object the check returned. */
+function notify(info: AvailableUpdate | null): void {
+  for (const fn of [...listeners]) {
+    try {
+      fn(info);
+    } catch {
+      // One broken listener must not break the check or the other listeners.
+    }
+  }
+}
+
 async function checkWithDiagnosis(): Promise<Update | null> {
   try {
     return await check({ timeout: 20000 });
@@ -50,27 +78,80 @@ async function checkWithDiagnosis(): Promise<Update | null> {
   }
 }
 
-export async function checkForUpdate(): Promise<AvailableUpdate | null> {
-  pending = await checkWithDiagnosis();
-  const info = availableUpdate();
-  listeners.forEach((fn) => fn(info));
-  return info;
+/** Single in-flight: overlapping calls await the same check rather than racing `pending`. */
+export function checkForUpdate(): Promise<AvailableUpdate | null> {
+  if (checking) return checking;
+  const run = (async () => {
+    const previous = pending;
+    pending = await checkWithDiagnosis();
+    // Release the replaced Update instead of leaking its plugin resources. While an
+    // install is running against it, defer the close until that install settles.
+    if (previous && previous !== pending) {
+      if (installingUpdate === previous) deferredClose.add(previous);
+      else closeUpdate(previous);
+    }
+    const info = availableUpdate();
+    notify(info);
+    return info;
+  })();
+  checking = run;
+  const clear = () => { if (checking === run) checking = null; };
+  run.then(clear, clear);
+  return run;
 }
 
-export async function installUpdate(onProgress: (downloaded: number, total: number | null) => void) {
-  if (!pending) throw new Error('No update available');
+/** Single in-flight: overlapping calls share the first install (and its progress callback). */
+export function installUpdate(onProgress: (downloaded: number, total: number | null) => void): Promise<void> {
+  if (installing) return installing;
+  // Reserve the single-flight slot SYNCHRONOUSLY at function entry, before
+  // `installSnapshot` runs at all: `installSnapshot` synchronously enters
+  // `update.download(...)`, whose progress callback can fire (and re-enter
+  // `installUpdate`) before an `installing = run` placed after the call would
+  // have landed — the reentrant call would see `null` and start a duplicate
+  // download. The deferred promise is installed first; the snapshot's
+  // outcome is wired into it afterwards.
+  let resolveRun!: () => void;
+  let rejectRun!: (error: unknown) => void;
+  const run = new Promise<void>((resolve, reject) => {
+    resolveRun = resolve;
+    rejectRun = reject;
+  });
+  installing = run;
+  const clear = () => { if (installing === run) installing = null; };
+  run.then(clear, clear);
+  installSnapshot(onProgress).then(resolveRun, rejectRun);
+  return run;
+}
+
+async function installSnapshot(onProgress: (downloaded: number, total: number | null) => void) {
+  // Snapshot the Update now: a check landing mid-install must not swap the object whose
+  // download/install/restart sequence is running (its plugin events belong to the old one).
+  const update = pending;
+  if (!update) throw new Error('No update available');
+  installingUpdate = update;
+  try {
   let downloaded = 0;
   let total: number | null = null;
   // Download (and verify) first: a failed download must not leave the desktop without wallpapers.
-  await pending.download((event) => {
+  // The plugin stores the check timeout on the Update and reuses it as the download's
+  // TOTAL request timeout unless overridden (plugin-updater 2.14.1 `commands::download`),
+  // so the 20s check timeout would abort any real download — pass a minutes-scale
+  // download timeout explicitly. The check keeps its own 20s.
+  await update.download((event) => {
     if (event.event === 'Started') total = event.data.contentLength ?? null;
     else if (event.event === 'Progress') downloaded += event.data.chunkLength;
-    onProgress(downloaded, total);
-  });
+    // Guard like `notify()`: a throwing progress callback must never escape
+    // into the plugin Channel (which would abort/reject every remaining chunk).
+    try {
+      onProgress(downloaded, total);
+    } catch {
+      // Isolated: progress reporting is best-effort, the install continues.
+    }
+  }, { timeout: 30 * 60 * 1000 });
   // Detach the desktop wallpaper hosts before the installer replaces the executable.
   await invoke('runtime_shutdown_for_update').catch(() => {});
   try {
-    await pending.install();
+    await update.install();
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
     // macOS moved the old app away and could not put it back: there is nothing to relaunch,
@@ -92,4 +173,8 @@ TruongPaper will restart so your wallpapers come back.`, {
     throw error;
   }
   await invoke('restart_app_after_update');
+  } finally {
+    if (installingUpdate === update) installingUpdate = null;
+    if (deferredClose.delete(update)) closeUpdate(update);
+  }
 }

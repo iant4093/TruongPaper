@@ -151,8 +151,16 @@ impl<'a> Reader<'a> {
         Ok(f32::from_bits(self.u32(what)?))
     }
 
-    fn vec3(&mut self, what: &'static str) -> Result<Vec3, PuppetError> {
-        Ok(Vec3::new(self.f32(what)?, self.f32(what)?, self.f32(what)?))
+    fn vec3(&mut self, what: &'static str, fallback: Vec3) -> Result<Vec3, PuppetError> {
+        // Frame data with NaN/inf components would poison every pose built from it; each
+        // bad component takes the field's neutral value (scale's is 1.0, not 0.0, which
+        // would collapse the bone).
+        let sane = |v: f32, fb: f32| if v.is_finite() { v } else { fb };
+        Ok(Vec3::new(
+            sane(self.f32(what)?, fallback.x),
+            sane(self.f32(what)?, fallback.y),
+            sane(self.f32(what)?, fallback.z),
+        ))
     }
 
     fn mat4(&mut self, what: &'static str) -> Result<Mat4, PuppetError> {
@@ -160,7 +168,11 @@ impl<'a> Reader<'a> {
         for v in &mut m {
             *v = self.f32(what)?;
         }
-        Ok(Mat4::from_cols_array(&m))
+        if m.iter().all(|v| v.is_finite()) {
+            Ok(Mat4::from_cols_array(&m))
+        } else {
+            Ok(Mat4::IDENTITY)
+        }
     }
 
     /// NUL-terminated string.
@@ -333,6 +345,35 @@ fn parse_mdla(
 
     let mut out = Vec::with_capacity(anim_num);
     let mut frames_left = MAX_TOTAL_FRAMES;
+    // `find_next_header` is a pure function of (`bytes`, `from`):
+    // memoise resync scans by their exact start offset so a clip
+    // whose trailer resync lands on a previously scanned offset
+    // (zero-frame clips, repeated bad trailers) never re-pays the
+    // full window scan. Exact results are additionally reusable for
+    // any later start inside `[scan_start, found]`: the found header
+    // is the earliest exact header at/after the earlier start, so no
+    // exact header exists between the later start and it — repeated
+    // minimal clips (distinct `tracks_end`, true header ~30 bytes
+    // ahead) stop paying a window scan (and candidate sort) per clip.
+    let mut resync_memo: std::collections::HashMap<usize, Option<usize>> =
+        std::collections::HashMap::new();
+    // Keyed by scan start (insertion starts only move forward), so the
+    // covering entry is an O(log n) first-entry probe after pruning —
+    // the old Vec was linearly scanned on every resync and never pruned
+    // as `tracks_end` advanced, so a many-clip crafted MDLA paid
+    // O(clips²) scan steps in parse.
+    let mut exact_resyncs: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
+    // Certified no-anchor ranges `[start, end)` (merged, in order): a
+    // scan whose anchored pass exhausted its whole window without
+    // meeting one mode anchor proves no anchor starts in that range, so
+    // a later resync starting inside it resumes its anchored search at
+    // the range end instead of re-scanning the full 4 MB window per
+    // clip (non-exact results — empty/unknown-mode successors found by
+    // the fallback — otherwise paid that scan for every clip). Starts
+    // only move forward, so at most the last range can contain the next
+    // start and the merged ranges stay O(1) to consult.
+    let mut no_anchor_ranges: Vec<(usize, usize)> = Vec::new();
     for a in 0..anim_num {
         let mut id = 0i32;
         while id == 0 {
@@ -377,9 +418,9 @@ fn parse_mdla(
             let mut frames = Vec::with_capacity(n);
             for _ in 0..n {
                 frames.push(PuppetFrame {
-                    position: r.vec3("frame position")?,
-                    angle: r.vec3("frame angle")?,
-                    scale: r.vec3("frame scale")?,
+                    position: r.vec3("frame position", Vec3::ZERO)?,
+                    angle: r.vec3("frame angle", Vec3::ZERO)?,
+                    scale: r.vec3("frame scale", Vec3::ONE)?,
                 });
             }
             bone_frames.push(frames);
@@ -387,12 +428,66 @@ fn parse_mdla(
         let tracks_end = r.pos;
         let standard = skip_mdla_trailer(&mut r, version, extended_layout);
         if a + 1 == anim_num {
-            standard?;
+            // The final clip has no successor to resync to, and nothing reads
+            // past its trailer: a truncated/odd trailer must not discard the
+            // whole skeleton (bones + every clip parsed so far).
+            let _ = standard;
         } else {
-            if standard.is_err() || !plausible_header(bytes, r.pos) {
+            // The anchored fast-path (exact header: mode is
+            // loop/single/mirror) gates only anchored clips. A
+            // standard trailer that lands exactly on a plausible
+            // empty/unknown-mode header is trusted as-is: resyncing
+            // there skipped the middle clip to a later anchored one.
+            if standard.is_err() || !(exact_header(bytes, r.pos) || plausible_header(bytes, r.pos))
+            {
                 // Newer exports append extra per-clip blocks (e.g. float tracks); resync on the
                 // next valid clip header instead of trusting a fixed trailer size.
-                match find_next_header(bytes, tracks_end) {
+                // Prune entries whose found header is now behind us: their
+                // `[scan_start, found]` range can never cover a later
+                // `tracks_end` (starts only move forward).
+                while exact_resyncs
+                    .first_entry()
+                    .is_some_and(|e| *e.get() < tracks_end)
+                {
+                    exact_resyncs.pop_first();
+                }
+                // Earliest remaining entry covers iff its range includes
+                // `tracks_end` (its start precedes every later start, and
+                // covering ranges found the same next header).
+                let exact_hit = exact_resyncs
+                    .iter()
+                    .next()
+                    .filter(|(&scan_start, &found)| scan_start <= tracks_end && tracks_end <= found)
+                    .map(|(_, &p)| p);
+                let next = if let Some(v) = resync_memo.get(&tracks_end) {
+                    *v
+                } else if let Some(p) = exact_hit {
+                    Some(p)
+                } else {
+                    let skip_until = no_anchor_ranges
+                        .last()
+                        .filter(|&&(a, b)| a <= tracks_end && tracks_end < b)
+                        .map(|&(_, b)| b)
+                        .unwrap_or(tracks_end);
+                    let (found, exact, certified_end) =
+                        find_next_header_inner_skip(bytes, tracks_end, skip_until);
+                    resync_memo.insert(tracks_end, found);
+                    if certified_end > tracks_end {
+                        match no_anchor_ranges.last_mut() {
+                            Some(last) if tracks_end <= last.1 => {
+                                last.1 = last.1.max(certified_end);
+                            }
+                            _ => no_anchor_ranges.push((tracks_end, certified_end)),
+                        }
+                    }
+                    if exact {
+                        if let Some(p) = found {
+                            exact_resyncs.insert(tracks_end, p);
+                        }
+                    }
+                    found
+                };
+                match next {
                     Some(pos) => r.pos = pos,
                     None => {
                         return Err(PuppetError::Truncated {
@@ -440,8 +535,15 @@ fn skip_mdla_trailer(
 fn plausible_header(bytes: &[u8], pos: usize) -> bool {
     let mut r = Reader { bytes, pos };
     let check = |r: &mut Reader<'_>| -> Result<bool, PuppetError> {
+        // Acceptance mirrors the real parser (`parse_mdla`) exactly, field by field:
+        // any positive id (zero ids are skipped by the parser's id loop, handled by
+        // the caller's last-of-run shift), any name including empty/control bytes
+        // (with the parser's empty-name second read), any mode string (unknown modes
+        // parse as Loop), any fps/length values (0/negative lengths clamp to 0 and
+        // unusable fps is rejected later by the sampler, not the parser), and bone
+        // counts bounded only by the remaining bytes (`check_count(b_num, 8)`).
         let id = r.i32("id")?;
-        if !(1..=100_000).contains(&id) {
+        if id <= 0 {
             return Ok(false);
         }
         let _ = r.i32("unk")?;
@@ -449,23 +551,13 @@ fn plausible_header(bytes: &[u8], pos: usize) -> bool {
         if name.is_empty() {
             name = r.cstr("name")?;
         }
-        if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
-            return Ok(false);
-        }
-        if !matches!(r.cstr("mode")?.as_str(), "loop" | "single" | "mirror") {
-            return Ok(false);
-        }
-        let fps = r.f32("fps")?;
-        let length = r.i32("length")?;
+        let _ = name;
+        let _mode = r.cstr("mode")?;
+        let _fps = r.f32("fps")?;
+        let _length = r.i32("length")?;
         let _ = r.i32("unk2")?;
         let bones = r.u32("bones")? as usize;
-        // Slow clips exist: 2477602742's FrontPole_puppet.mdl has a 0.48 fps "Animation 2".
-        Ok(fps.is_finite()
-            && fps > 0.0
-            && fps <= 240.0
-            && (1..=100_000).contains(&length)
-            && bones <= 4096
-            && bones * 8 <= r.remaining())
+        Ok(bones.saturating_mul(8) <= r.remaining())
     };
     check(&mut r).unwrap_or(false)
 }
@@ -475,39 +567,1211 @@ const MAX_TOTAL_FRAMES: usize = 2_000_000;
 /// Farthest `find_next_header` looks ahead, in bytes.
 const MAX_HEADER_SCAN: usize = 4 * 1024 * 1024;
 
+/// Whether a clip header at `pos` parses *verbatim* with an anchored mode
+/// string (`loop`/`single`/`mirror`, case-insensitive) at the exact offset the
+/// field-by-field parse reaches it. A shifted-suffix parse (the `+1` walks in
+/// `find_next_header`) can be "plausible" by consuming shifted name/mode bytes —
+/// for ids >= 256 the id bytes themselves contain a plausible shifted id — so
+/// plausibility alone must not accept (or shift into) a candidate.
+fn header_mode_is_anchor(bytes: &[u8], pos: usize) -> bool {
+    fn check(bytes: &[u8], pos: usize) -> Option<()> {
+        let mut r = Reader { bytes, pos };
+        if r.i32("id").ok()? <= 0 {
+            return None;
+        }
+        r.i32("unk").ok()?;
+        let name = r.cstr("name").ok()?;
+        if name.is_empty() {
+            r.cstr("name").ok()?;
+        }
+        let mode = r.cstr("mode").ok()?;
+        const ANCHORS: &[&str] = &["loop", "single", "mirror"];
+        ANCHORS
+            .iter()
+            .any(|a| mode.eq_ignore_ascii_case(a))
+            .then_some(())
+    }
+    check(bytes, pos).is_some()
+}
+
+/// Byte length of the first name cstr of the clip header at `pos` (the
+/// parser's empty-name second read is not followed here), if the id/unk/name
+/// prefix parses at all.
+#[allow(dead_code)]
+fn parsed_first_name_len(bytes: &[u8], pos: usize) -> Option<usize> {
+    let mut r = Reader { bytes, pos };
+    if r.i32("id").ok()? <= 0 {
+        return None;
+    }
+    r.i32("unk").ok()?;
+    let name = r.cstr("name").ok()?;
+    Some(name.len())
+}
+
+/// Whether the first name cstr at `pos` consists solely of plausible name
+/// bytes (printable, no controls/DEL) — the discriminator for shifted
+/// parses whose "name" starts inside the `unk` field (small-integer bytes
+/// there are controls, unlike a real clip name).
+#[allow(dead_code)]
+fn first_name_plausible(bytes: &[u8], pos: usize) -> bool {
+    let Some(start) = pos.checked_add(8) else {
+        return false;
+    };
+    let Some(end_rel) = bytes
+        .get(start..)
+        .and_then(|s| s.iter().position(|&b| b == 0))
+    else {
+        return false;
+    };
+    end_rel > 0
+        && bytes[start..start + end_rel]
+            .iter()
+            .all(|&b| b >= 0x20 && b != 0x7f)
+}
+
+/// Whether the first name field of the header at `pos` consists of plausible
+/// name bytes reaching a NUL at the terminator its own parse expects:
+/// the first NUL from `pos + 8` ends the name, every name byte before it is
+/// plausible, and the very next cstr is an anchored mode (`loop`/`single`/
+/// `mirror`). A shifted candidate whose "name" merely runs into some later
+/// NUL (a suffix of the real name field, or the real field plus a shifted
+/// prefix) without its own terminator landing right before the mode fails.
+#[allow(dead_code)]
+fn name_reaches_anchor_terminator(bytes: &[u8], pos: usize) -> bool {
+    if !first_name_plausible(bytes, pos) {
+        return false;
+    }
+    let Some(start) = pos.checked_add(8) else {
+        return false;
+    };
+    let Some(end_rel) = bytes
+        .get(start..)
+        .and_then(|s| s.iter().position(|&b| b == 0))
+    else {
+        return false;
+    };
+    if end_rel == 0
+        || !bytes[start..start + end_rel]
+            .iter()
+            .all(|&b| b >= 0x20 && b != 0x7f)
+    {
+        return false;
+    }
+    let mode_start = start + end_rel + 1;
+    let Some(mode_end) = bytes.get(mode_start..).and_then(|s| {
+        let rel = s.iter().position(|&b| b == 0)?;
+        Some(mode_start + rel)
+    }) else {
+        return false;
+    };
+    let mode = &bytes[mode_start..mode_end];
+    [
+        b"loop".as_slice(),
+        b"single".as_slice(),
+        b"mirror".as_slice(),
+    ]
+    .iter()
+    .any(|a| a.len() == mode.len() && a.eq_ignore_ascii_case(mode))
+}
+
+/// Score for a candidate clip header at `pos` (higher is a more verbatim
+/// parse), or `None` when it is not plausible at all (and not anchored when
+/// `require_anchor` is set). Shifted parses share the true header's mode and
+/// trailing fields, so they differ only in id/`unk`/name: the true header's
+/// name is printable (a shifted prefix candidate drags `unk` control bytes
+/// into its name), its `unk` trailing byte is a field byte rather than the
+/// name's first printable character (a shifted successor's `unk` last byte),
+/// and its id is a plain small integer rather than a byte-shifted one. The
+/// score ranks those signals so the true header wins over its ±1/±2 shifts
+/// instead of a boolean exactness test certifying whichever shift it met
+/// first.
+fn header_score(bytes: &[u8], pos: usize, require_anchor: bool) -> Option<i32> {
+    header_score_inner(bytes, pos, require_anchor, true)
+}
+
+/// `header_score` with the successor-peer penalty optionally disabled: the
+/// peer-credibility check inside the penalty must not recurse (each raw
+/// neighbour score would re-enter the penalty for its own successor).
+fn header_score_inner(
+    bytes: &[u8],
+    pos: usize,
+    require_anchor: bool,
+    apply_peer_penalty: bool,
+) -> Option<i32> {
+    header_score_inner_fold(bytes, pos, require_anchor, apply_peer_penalty, true)
+}
+
+/// `header_score_inner` with the empty-first name fold optionally off:
+/// with `fold_empty == false` the effective name is the raw first
+/// cstr (empty), not the second string the parser reads for
+/// empty-first candidates. The dist-2 successor comparison uses the
+/// raw form so a peer whose raw name is empty (a 2-byte UTF-8 name's
+/// shift residue, followed by the mode string) is not scored as if
+/// the mode were its name.
+fn header_score_inner_fold(
+    bytes: &[u8],
+    pos: usize,
+    require_anchor: bool,
+    apply_peer_penalty: bool,
+    fold_empty: bool,
+) -> Option<i32> {
+    if !plausible_header(bytes, pos) {
+        return None;
+    }
+    let anchor = header_mode_is_anchor(bytes, pos);
+    if require_anchor && !anchor {
+        return None;
+    }
+    let id = i32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?);
+    let unk_bytes: [u8; 4] = bytes.get(pos + 4..pos + 8)?.try_into().ok()?;
+    let unk = i32::from_le_bytes(unk_bytes);
+    let name_start = pos.checked_add(8)?;
+    let first_rel = bytes.get(name_start..)?.iter().position(|&b| b == 0)?;
+    let (eff, first_empty): (&[u8], bool) = if first_rel == 0 && fold_empty {
+        let second_start = name_start + 1;
+        let second_rel = bytes.get(second_start..)?.iter().position(|&b| b == 0)?;
+        (&bytes[second_start..second_start + second_rel], true)
+    } else {
+        (&bytes[name_start..name_start + first_rel], first_rel == 0)
+    };
+    let printable_ascii = eff.iter().all(|&b| (0x20..=0x7e).contains(&b));
+    let utf8_printable = !printable_ascii
+        && std::str::from_utf8(eff)
+            .map(|s| s.chars().all(|c| !c.is_control()))
+            .unwrap_or(false);
+    let mut score: i32 = 0;
+    if anchor {
+        score += 30;
+    }
+    if first_empty {
+        if printable_ascii && !eff.is_empty() {
+            // Discounted empty-first bonus (+20), always: the former
+            // id>=256 shift-signature bonus (+50 when the +1 successor
+            // read `id>>8`) is also reproduced exactly by a t-1 shifted
+            // parse of a *non-empty* header whose absorbed `unk` byte was
+            // the NUL terminator (candidate id = true id << 8 when the
+            // true id is small, successor = the true header) — byte for
+            // byte the two are indistinguishable, and the bonus made the
+            // phantom tie or beat the verbatim header (id<=39 with zero
+            // `unk`, id 1 with `unk[5,0,0,0]`). The non-empty successor
+            // parse shares the same name/mode/trailer offsets, so the
+            // cluster resolves to it instead.
+            score += 20;
+        } else if utf8_printable {
+            score += 15;
+        } else {
+            score -= 50;
+        }
+    } else if printable_ascii {
+        score += 50;
+    } else if utf8_printable {
+        score += 40;
+    } else {
+        score -= 50;
+    }
+    if unk == 0 {
+        score += 40;
+    } else if unk_bytes[3] == 0 {
+        score += 15;
+    } else if (0x20..=0x7e).contains(&unk_bytes[3]) && !first_empty {
+        // The last `unk` byte is a printable character: this candidate's
+        // `unk` field swallowed the true name's first byte (shifted parse).
+        // Empty-first candidates are exempt: their name's first byte is
+        // the terminator at +8, so a printable `unk[3]` is a genuine field
+        // byte — penalising it kept genuine empty-first id<256 headers
+        // with a printable `unk[3]` below the exact threshold.
+        score -= 20;
+    }
+    // Shifted predecessor: this candidate sits one byte before the true
+    // header, so its name absorbed the true header's last `unk` byte. When
+    // the next parse is itself credible-exact — not merely plausible, and
+    // not merely the `id>>8` shift-signature of *this* candidate read as a
+    // successor parse — penalise heavily: otherwise the predecessor's
+    // extended printable name plus its zero-`unk` bonus outscores the true
+    // header (whose own printable `unk` byte just drew the penalty above).
+    // This applies to empty-first candidates too: a predecessor whose
+    // absorbed byte was the NUL terminator reads empty-first with the true
+    // name as its second string, so the effective-name first byte (not the
+    // raw first-name byte) decides printability. Peer credibility is the
+    // peer's raw (penalty-free) score reaching the exact-header threshold
+    // without the successor `unk`-swallow signature: a shifted successor
+    // parse of this very header has `unk` byte 3 == this name's first
+    // (printable) byte, which exempts this candidate — including the
+    // degenerate id-1 successor of an id>=256 header — via that unk byte
+    // instead of a blanket `peer_id > 1` exclusion (which also exempted a
+    // genuine id-1 header's predecessor).
+    if apply_peer_penalty {
+        // Symmetric predecessor penalty: this candidate may sit at `t - 1`
+        // *or* `t - 2` of the true header (its name absorbed one or two
+        // `unk` bytes), so both peers at `pos + 1` and `pos + 2` are tried.
+        // A peer penalises when it is credible-exact on raw scores via
+        // `exact_header_excluding` (this candidate excluded, plus each
+        // single neighbouring phantom tried in turn — see there), never on
+        // `exact_header` (which re-enters this penalty and would recurse).
+        //
+        // Successor-shift exemption (distances 1 and 2): when the peer is
+        // this candidate's own successor shift (`peer_id == id >> 8`
+        // resp. `id >> 16`, the peer's trailing `unk` bytes == this name's
+        // first byte(s)) the peer must not penalise a candidate that
+        // carries no absorption bonus (`unk == 0`, or a printable `unk[3]`
+        // already charged -20): such a candidate is the verbatim header
+        // and the peer is its shift. A predecessor phantom absorbing a
+        // printable `unk` byte has `unk != 0` with `unk[3] == 0` (the +15
+        // bonus), so it is not exempt — the successor-swallow alias that
+        // let it escape. The distance-1 exemption is confined to
+        // non-empty-first candidates while the successor id stays in the
+        // credible range: an empty-first candidate's +1 peer is the
+        // non-empty successor parse the cluster resolves to (see the
+        // scoring note above), except when that successor id is wildly
+        // out of range (`id >> 8 > 10000`), where it is only this
+        // candidate's shift residue.
+        let id_bonus: i32 = if (1..=10_000).contains(&id) {
+            15
+        } else if id > 100_000 {
+            -10
+        } else {
+            0
+        };
+        let cand_raw = score + id_bonus;
+        let mut penalize = false;
+        for dist in [1usize, 2] {
+            let peer = pos + dist;
+            if !plausible_header(bytes, peer) || !header_mode_is_anchor(bytes, peer) {
+                continue;
+            }
+            let peer_id = bytes
+                .get(peer..peer + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(i32::from_le_bytes);
+            let peer_raw = header_score_inner(bytes, peer, true, false);
+            // Dist-2 raw comparison on raw bytes, not the folded
+            // empty-first name (see `header_score_inner_fold`).
+            let peer_raw2 = if dist == 2 {
+                header_score_inner_fold(bytes, peer, true, false, false)
+            } else {
+                None
+            };
+            // No absorption bonus: `unk == 0` (+40 branch), a printable
+            // last `unk` byte (-20 branch), a small-control last byte
+            // 0x01..=0x1f (no bonus branch — a genuine field byte such as
+            // the low byte of a flags word in `unk[3]`), or a small-int
+            // `unk` (`unk != 0` with `unk[3] == 0` but the value itself
+            // < 256 — a genuine low flags byte, not the shifted-in
+            // interior of a predecessor phantom whose `unk` carries the
+            // true header's leading bytes). The predecessor phantom
+            // signature is exactly the remaining case (`unk != 0` with
+            // `unk[3] == 0` and a non-small value, the +15 branch), which
+            // stays non-exempt below.
+            let no_absorb_bonus = unk == 0
+                || (unk != 0 && unk_bytes[1] == 0 && unk_bytes[2] == 0 && unk_bytes[3] == 0)
+                || (0x01..=0x1f).contains(&unk_bytes[3])
+                || (0x20..=0x7e).contains(&unk_bytes[3])
+                || unk_bytes[3] >= 0x7f;
+            // Distance-2 successor shift (this candidate's own +2 shift
+            // parse): peer id is the candidate id shifted by two bytes and
+            // the peer's last `unk` bytes swallowed the candidate name's
+            // first two bytes — symmetric to the distance-1 exemption.
+            // Absorption-signature guard: the byte-equality and shifted-id
+            // conditions above are satisfied *by construction* by a
+            // t-1/t-2 predecessor phantom too (its name/unk bytes are the
+            // true header's trailing bytes read shifted), so they cannot
+            // distinguish verbatim-plus-shift from phantom-plus-verbatim.
+            // The interior `unk` bytes do: a predecessor phantom's
+            // `unk[1..]` are the true header's leading `unk` bytes shifted
+            // in (nonzero whenever the true `unk` has interior content),
+            // while a verbatim header exempted here has a genuine `unk`
+            // whose interior bytes are zero in the documented cases.
+            // Require that absorption signature to be absent.
+            let no_absorption_signature = unk_bytes[1] == 0 && unk_bytes[2] == 0;
+            let successor_shift_exempt2 = dist == 2
+                && !first_empty
+                && id >= 65536
+                && peer_id == Some(id >> 16)
+                && eff
+                    .first()
+                    .is_some_and(|&b| bytes.get(peer + 6) == Some(&b))
+                && eff.get(1).is_some_and(|&b| bytes.get(peer + 7) == Some(&b))
+                && peer_raw2.is_some_and(|r| r <= cand_raw)
+                && no_absorb_bonus
+                && no_absorption_signature;
+            // Credible-id / nonzero-unk guard: a t-1 predecessor phantom of
+            // a true header with `unk == [0, 0, 0, printable]` and true id
+            // >= 40 reads `id = true_id << 8` (>= 10240, outside the
+            // credible range) with `unk == 0` and an absorbed printable
+            // first name byte, satisfying every successor-shift condition
+            // above and escaping the penalty (round 17). The documented
+            // id<=39 variant (phantom id <= 9984, still credible) is a
+            // byte-identical ambiguity and keeps its exemption, as do
+            // genuine large-id headers with a nonzero `unk` (their `unk`
+            // is a real field, not the phantom's shifted-in zero word);
+            // only the phantom signature (non-credible id *and* zero
+            // `unk`) loses the exemption.
+            let successor_shift_exempt = dist == 1
+                && !first_empty
+                && id >= 256
+                && ((1..=10_000).contains(&id) || unk != 0)
+                && peer_id == Some(id >> 8)
+                && eff
+                    .first()
+                    .is_some_and(|&b| bytes.get(peer + 7) == Some(&b))
+                && peer_raw.is_some_and(|r| r <= cand_raw)
+                && no_absorb_bonus
+                && no_absorption_signature;
+            // Wild successor shift (any candidate shape): the +1 peer's id
+            // is by construction this candidate's id shifted by one byte
+            // with `unk[0]` in the top byte (`(id >> 8) | unk0 << 24`).
+            // When that successor id is outside the credible range
+            // (<= 0 or > 10000 — including `unk0 << 24` sign/wild cases
+            // from a candidate id < 256, and the id-3M zero-`unk` case
+            // whose successor outscores this candidate raw), the peer
+            // cannot be an independent verbatim header: it is this
+            // candidate's own shift residue and must not penalise it,
+            // whatever the raw-score comparison says. While the successor
+            // id IS credible, the documented byte-identical ambiguity
+            // (empty-first genuine vs t-1 phantom of a non-empty header)
+            // keeps the old resolution: the credible successor penalises.
+            let succ_id_1 = (((id as u32) >> 8) | ((unk_bytes[0] as u32) << 24)) as i32;
+            let succ_credible = (1..=10_000).contains(&succ_id_1);
+            // The +2 shift of an empty-first candidate can land on a
+            // credible id by coincidence (id 3M -> +2 id 45) even when the
+            // +1 successor is wild: when the +1 successor is non-credible
+            // residue, the +2 parse is the same candidate's shift chain,
+            // not an independent header (its raw score must still not
+            // outscore this candidate, mirroring the dist-2 exemption).
+            let succ_id_2 = (((id as u32) >> 16)
+                | ((unk_bytes[0] as u32) << 16)
+                | ((unk_bytes[1] as u32) << 24)) as i32;
+            // Dist-1 wild exemption carries an absorption guard: a
+            // candidate with the t-1 phantom signature — the absorption
+            // `unk` pattern (`unk != 0` with `unk[3] == 0`, the +15
+            // bonus branch) *and* a shifted, non-credible id (the
+            // phantom's id is the true id shifted left a byte) — is not
+            // the verbatim header even when its successor parse reads
+            // wild, so it must not escape the penalty. A credible-id
+            // candidate with that `unk` pattern is a verbatim header
+            // whose successor is shift residue (its `unk0` top byte
+            // makes the successor id wild) and stays exempt, as does
+            // every no-absorption candidate. The dist-2 wild exemption
+            // is symmetric with dist-1 — no raw-score comparison gates
+            // it (its successor id is non-credible shift residue by
+            // construction, like dist-1).
+            let absorption_phantom = !no_absorb_bonus && !(1..=10_000).contains(&id);
+            let successor_wild_exempt =
+                (dist == 1 && peer_id == Some(succ_id_1) && !succ_credible && !absorption_phantom)
+                    || (dist == 2
+                        && first_empty
+                        && !succ_credible
+                        && peer_id == Some(succ_id_2)
+                        && no_absorb_bonus);
+            if successor_shift_exempt || successor_shift_exempt2 || successor_wild_exempt {
+                continue;
+            }
+            // Distance-2 exact penalty requires successor credibility
+            // (mirroring the distance-1 fallback at the id-range check
+            // below): the peer id must be in the credible range. A +2
+            // shift residue of this candidate reads id 0 or a huge
+            // shifted value, and penalising on it punished verbatim
+            // headers for their own shifts.
+            let dist2_credible =
+                dist != 2 || peer_id.is_some_and(|pid| (1..=10_000).contains(&pid));
+            if dist2_credible && exact_header_excluding(bytes, peer, pos) {
+                penalize = true;
+                break;
+            }
+            // Fallback credibility (distance 1, as before): a credible peer
+            // that is not exact still penalises, unless it is this
+            // candidate's successor shift (its `unk[3]` swallowed this
+            // name's first byte, or the empty-first `id>>8` shift).
+            if dist == 1 {
+                if let (Some(eff0), Some(pid)) = (eff.first().copied(), peer_id) {
+                    if (0x20..=0x7e).contains(&eff0) {
+                        let peer_unk3 = bytes.get(peer + 7).copied();
+                        // Non-tautological swallow check: `peer_unk3`
+                        // is byte `pos+8` by construction, and for a
+                        // non-empty-first candidate `eff0` is that same
+                        // byte — comparing them alone classified *every*
+                        // +1 neighbour as this candidate's successor
+                        // shift and deadened this fallback entirely.
+                        // Compare the peer id against the candidate's
+                        // own shifted id (`succ_id_1`, its `unk[0]` in
+                        // the top byte) instead: only a peer that is
+                        // this candidate's shift residue counts as a
+                        // swallow.
+                        let successor_swallow = (peer_unk3
+                            .is_some_and(|b| (0x20..=0x7e).contains(&b) && b == eff0)
+                            && pid == succ_id_1)
+                            || (first_empty && id >= 256 && pid == (id >> 8));
+                        let peer_credible = (1..=10_000).contains(&pid)
+                            && !successor_swallow
+                            && peer_raw.is_some_and(|s| s >= 60);
+                        if peer_credible {
+                            penalize = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if penalize {
+            score -= 70;
+        }
+    }
+    if (1..=10_000).contains(&id) {
+        score += 15;
+    } else if id > 100_000 {
+        score -= 10;
+    }
+    Some(score)
+}
+
+/// Whether the header at `pos` is the verbatim one judged on raw
+/// (peer-penalty-free) scores, *excluding* the neighbour at `exclude`
+/// from the comparison: the predecessor penalty in `header_score_inner`
+/// calls this for its successor neighbour, so it must never re-enter the
+/// penalty (directly or through `exact_header`) — that recursed along
+/// the whole neighbour chain. The candidate at `pos - 1` is excluded
+/// because its raw score is precisely what the penalty is about to
+/// discount (a predecessor absorbing a printable `unk` byte plus a zero
+/// `unk[3]` bonus can outscore the verbatim header raw).
+///
+/// Each neighbouring phantom candidate is tried for exclusion in turn:
+/// a single further neighbour (e.g. the `t - 2` predecessor phantom,
+/// whose raw score also outscores the verbatim header) may be excluded
+/// as a phantom of `pos` on top of `exclude` — if excluding that one
+/// neighbour leaves no outscoring neighbour, `pos` is exact. Two or
+/// more independent vetoes cannot both be phantoms of `pos` excluded
+/// under a single try, so they still veto.
+fn exact_header_excluding(bytes: &[u8], pos: usize, exclude: usize) -> bool {
+    let Some(score) = header_score_inner(bytes, pos, true, false) else {
+        return false;
+    };
+    if score < 60 {
+        return false;
+    }
+    let mut vetoes = 0usize;
+    for delta in [-2i64, -1, 1, 2] {
+        let Some(nb) = pos.checked_add_signed(delta as isize) else {
+            continue;
+        };
+        if nb == exclude {
+            continue;
+        }
+        // Distance-2 neighbours are this header's own ±2 shift parses
+        // unless their id is in the credible range: a shift residue
+        // (id 0 or a huge shifted value) outscoring `pos` on raw score
+        // is not an independent veto.
+        if delta.abs() == 2 {
+            let nb_id = bytes
+                .get(nb..nb + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(i32::from_le_bytes);
+            if !nb_id.is_some_and(|pid| (1..=10_000).contains(&pid)) {
+                continue;
+            }
+        }
+        if let Some(ns) = header_score_inner(bytes, nb, true, false) {
+            if ns > score {
+                vetoes += 1;
+            }
+        }
+    }
+    vetoes <= 1
+}
+
+/// Whether the header at `pos` is the verbatim one (not a ±1/±2 shifted
+/// parse): it scores at least the local threshold and no neighbouring
+/// shifted candidate outscores it. Used as the post-trailer gate — a merely
+/// plausible shifted parse must resync instead of being trusted.
+fn exact_header(bytes: &[u8], pos: usize) -> bool {
+    let Some(score) = header_score(bytes, pos, true) else {
+        return false;
+    };
+    if score < 60 {
+        return false;
+    }
+    // Wild-successor exemption, mirroring the scoring penalty exemption
+    // in `header_score_inner`: a +1/+2 neighbour whose id is this
+    // header's own byte-shifted successor id reading outside the
+    // credible range is shift residue, not an independent header, and
+    // must not veto the verbatim parse. Both distances carry the
+    // absorption guard (no `unk != 0 && unk[3] == 0` phantom signature),
+    // and the +2 form additionally requires an empty-first candidate.
+    let pos_id = bytes
+        .get(pos..pos + 4)
+        .and_then(|b| b.try_into().ok())
+        .map(i32::from_le_bytes);
+    let pos_unk: Option<[u8; 4]> = bytes.get(pos + 4..pos + 8).and_then(|b| b.try_into().ok());
+    let pos_first_empty = bytes.get(pos + 8) == Some(&0);
+    let wild_successor = |delta: i64, nb: usize| -> bool {
+        let (Some(id), Some(unk_bytes)) = (pos_id, pos_unk) else {
+            return false;
+        };
+        let unk = i32::from_le_bytes(unk_bytes);
+        let no_absorb_bonus = unk == 0
+            || (unk != 0 && unk_bytes[1] == 0 && unk_bytes[2] == 0 && unk_bytes[3] == 0)
+            || (0x01..=0x1f).contains(&unk_bytes[3])
+            || (0x20..=0x7e).contains(&unk_bytes[3])
+            || unk_bytes[3] >= 0x7f;
+        // Absorption guard, mirroring the scoring exemption: the t-1
+        // phantom signature is the absorption `unk` pattern on a
+        // shifted (non-credible) id. A credible-id candidate with that
+        // pattern is verbatim (its successor is residue), not a phantom.
+        if !no_absorb_bonus && !(1..=10_000).contains(&id) {
+            return false;
+        }
+        let succ_id_1 = (((id as u32) >> 8) | ((unk_bytes[0] as u32) << 24)) as i32;
+        if (1..=10_000).contains(&succ_id_1) {
+            return false;
+        }
+        let nb_id = bytes
+            .get(nb..nb + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(i32::from_le_bytes);
+        match delta {
+            1 => nb_id == Some(succ_id_1),
+            2 => {
+                let succ_id_2 = (((id as u32) >> 16)
+                    | ((unk_bytes[0] as u32) << 16)
+                    | ((unk_bytes[1] as u32) << 24)) as i32;
+                pos_first_empty && no_absorb_bonus && nb_id == Some(succ_id_2)
+            }
+            _ => false,
+        }
+    };
+    for delta in [-2i64, -1, 1, 2] {
+        let Some(nb) = pos.checked_add_signed(delta as isize) else {
+            continue;
+        };
+        if wild_successor(delta, nb) {
+            continue;
+        }
+        if let Some(ns) = header_score(bytes, nb, true) {
+            if ns > score {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Monotonic first-NUL tracker for the fallback header prefilter.
+///
+/// The single cached "next NUL" it replaces was wrong across candidates:
+/// a candidate's deeper scans (name terminator, then mode terminator)
+/// advanced the cursor past intermediate NULs, so the next candidate —
+/// whose scan restarts a byte later, behind the cached mode terminator —
+/// was handed the mode terminator as its "name end", measured lengths to
+/// the wrong terminator, and the true header was prefilter-rejected.
+///
+/// Instead every NUL the tracker scans past is recorded (the segments
+/// between successive recorded NULs contain none, by construction), and
+/// a query binary-searches the recorded positions. Queries only move
+/// forward across candidates (`retain_from` drops positions no future
+/// query can ask about), so each input byte is scanned once overall
+/// while every query still gets the first NUL at/after its own start.
+struct FollowingNulTracker {
+    /// One past the last recorded NUL (or the search origin): every NUL
+    /// in `[retain_from, searched_to)` is in `positions[front..]`.
+    searched_to: usize,
+    positions: Vec<usize>,
+    front: usize,
+    done: bool,
+}
+
+impl FollowingNulTracker {
+    fn new(from: usize) -> Self {
+        Self {
+            searched_to: from,
+            positions: Vec::new(),
+            front: 0,
+            done: false,
+        }
+    }
+
+    /// Drop recorded NULs before `start` (future query starts are all
+    /// at/after it, since fallback candidates only move forward).
+    fn retain_from(&mut self, start: usize) {
+        self.front += self.positions[self.front..].partition_point(|&z| z < start);
+        if self.front > 4096 {
+            self.positions.drain(..self.front);
+            self.front = 0;
+        }
+    }
+
+    /// First NUL at/after `start` strictly before `limit_end`, if any.
+    /// `start` must be at/after the last `retain_from` bound.
+    fn find(&mut self, bytes: &[u8], start: usize, limit_end: usize) -> Option<usize> {
+        loop {
+            let idx = self.front + self.positions[self.front..].partition_point(|&z| z < start);
+            if let Some(&z) = self.positions.get(idx) {
+                return (z < limit_end).then_some(z);
+            }
+            if self.done {
+                return None;
+            }
+            match bytes[self.searched_to..].iter().position(|&b| b == 0) {
+                Some(rel) => {
+                    let z = self.searched_to + rel;
+                    self.positions.push(z);
+                    self.searched_to = z + 1;
+                }
+                None => {
+                    self.done = true;
+                    self.searched_to = bytes.len();
+                }
+            }
+        }
+    }
+}
+
+/// Best credible *non-anchored* header in `[from, limit)` (outside
+/// the ±2 shift cluster of `limit`): the fallback scan's
+/// prefilter + score, with the exact-header credibility threshold
+/// (score >= 60). Used to keep an anchored winner from preempting
+/// an earlier empty/unknown-mode clip header, which the anchored
+/// scan cannot generate candidates for.
+fn nonanchored_header_before(bytes: &[u8], from: usize, limit: usize) -> Option<usize> {
+    if limit <= from.saturating_add(2) {
+        return None;
+    }
+    let mut tracker = FollowingNulTracker::new(from);
+    let mut best: Option<(i32, usize)> = None;
+    let mut window_end: Option<usize> = None;
+    for p in from..limit {
+        if p + 2 >= limit {
+            break;
+        }
+        if let Some(we) = window_end {
+            if p > we {
+                break;
+            }
+        }
+        tracker.retain_from(p.saturating_add(8));
+        let prefilter_ok = (|| -> Option<bool> {
+            let id_bytes = bytes.get(p..p + 4)?;
+            if i32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]) <= 0 {
+                return Some(false);
+            }
+            let mut pos = p + 8;
+            let name_end = tracker.find(bytes, pos, pos.saturating_add(257))?;
+            if name_end - pos > 256 {
+                return Some(false);
+            }
+            pos = name_end + 1;
+            if pos == p + 9 {
+                let second_end = tracker.find(bytes, pos, pos.saturating_add(257))?;
+                if second_end - pos > 256 {
+                    return Some(false);
+                }
+                pos = second_end + 1;
+            }
+            let mode_end = tracker.find(bytes, pos, pos.saturating_add(65))?;
+            Some(mode_end - pos <= 64)
+        })()
+        .unwrap_or(false);
+        if !prefilter_ok || header_mode_is_anchor(bytes, p) {
+            continue;
+        }
+        if let Some(score) = header_score(bytes, p, false).filter(|s| *s >= 60) {
+            if best.is_none() {
+                window_end = Some(p.saturating_add(4096));
+            }
+            if best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, p));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// First byte offset at or after `from` where a clip header starts.
 fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
+    find_next_header_inner(bytes, from).0
+}
+
+/// [`find_next_header`] plus whether the result is an exact header
+/// (the anchored scan's earliest-exact winner): exact results are
+/// reusable for later scan starts inside `[scan_start, found]`
+/// (no exact header exists between them), which the MDLA trailer
+/// resync memo exploits so repeated minimal-clip resyncs whose true
+/// next header sits ~30 bytes ahead do not each rescan and re-sort
+/// the whole remaining window.
+fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
+    let (found, exact, _) = find_next_header_inner_skip(bytes, from, from);
+    (found, exact)
+}
+
+/// [`find_next_header_inner`] with a certified no-anchor prefix: bytes
+/// in `[from, skip_until)` are already proven to start no mode anchor
+/// (a previous scan exhausted that range anchor-free), so the anchored
+/// search resumes at `skip_until` instead of re-scanning it — the
+/// fallback and candidate logic are unchanged. The third result is the
+/// certified no-anchor end for this call's window (`end` when the
+/// anchored pass exhausted the window meeting no anchor, else 0);
+/// `[from, certified)` is then anchor-free for the caller's memo.
+fn find_next_header_inner_skip(
+    bytes: &[u8],
+    from: usize,
+    skip_until: usize,
+) -> (Option<usize>, bool, usize) {
     let end = bytes
         .len()
         .saturating_sub(24)
         .min(from.saturating_add(MAX_HEADER_SCAN));
-    let mut p = (from..end).find(|&p| plausible_header(bytes, p))?;
-    // Zero padding before the id can also parse as a shifted header; take the last of the run.
-    while plausible_header(bytes, p + 1) {
-        p += 1;
+    if from >= end {
+        return (None, false, 0);
     }
-    Some(p)
+    // Anchored scan first: a real clip header's mode string (`loop\0`/`single\0`/
+    // `mirror\0`, case-insensitive) sits a name-length after the id+unk pair, so the
+    // candidate starts are a few bytes before each anchor — no per-byte cstr scans.
+    // Single pass over the window with anchors in increasing order:
+    // the preceding-NUL search and the printable-run walkback are
+    // both monotonic in the anchor position, so forward cursors
+    // maintain them in overall linear time (the old three-pass scan
+    // rescanned the whole prefix per anchor — superlinear on
+    // anchor-dense windows). Candidate generation is bounded: past
+    // the cap the earliest candidates collected stand (and the
+    // fallback scan below still runs when nothing anchored scores).
+    const MAX_CANDIDATES: usize = 1 << 18;
+    let mut candidates: Vec<usize> = Vec::new();
+    let push_candidate = |candidates: &mut Vec<usize>, p: usize| {
+        if candidates.len() < MAX_CANDIDATES {
+            candidates.push(p);
+        }
+    };
+    let anchor_end = end.min(bytes.len().saturating_sub(1));
+    let mut nul_searched_to = 0usize;
+    let mut last_nul: Option<usize> = None;
+    let mut control_searched_to = from;
+    let mut last_control: Option<usize> = None;
+    // Resumed scans seed the monotonic NUL/control cursors backwards
+    // from the first anchor past the skipped range (below) instead of
+    // walking the whole skipped prefix forwards per anchor.
+    let mut seed_pending = skip_until > from;
+    let mut had_anchor = false;
+    let mut i = from.max(skip_until);
+    // Streaming exact-header tracking (see the per-anchor batch test
+    // below): candidates are exact-checked as each anchor generates
+    // them, and once an exact candidate is found *and* the anchor
+    // cursor has moved past every position that could still generate
+    // a candidate within its ±2 shift cluster, the scan exits early
+    // instead of collecting/sorting up to `MAX_CANDIDATES` over the
+    // whole window. A ±2 candidate can only be generated by an
+    // anchor whose mode position is within the 4096-byte printable
+    // run cap (run candidates) or whose preceding-NUL name start is
+    // within the backoff range (name-start candidates); both bounds
+    // are monotonic in the anchor cursor, so the exit condition is
+    // sound for the candidates this generation scheme can produce.
+    let eff_first_byte = |p: usize| -> Option<u8> {
+        let name_start = p + 8;
+        if bytes.get(name_start) == Some(&0) {
+            bytes.get(name_start + 1).copied()
+        } else {
+            bytes.get(name_start).copied()
+        }
+    };
+    let mut stream_best_exact: Option<usize> = None;
+    let mut exact_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut early_exact_exit = false;
+    let mut last_name_start: usize;
+    'anchors: while i <= anchor_end {
+        let anchor_len = match bytes[i].to_ascii_lowercase() {
+            b'l' if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"loop\0") => 5,
+            b's' if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"single\0") => 7,
+            b'm' if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"mirror\0") => 7,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        had_anchor = true;
+        let batch_start = candidates.len();
+        // The name cstr ends just before the mode; walk back to its preceding
+        // NUL (or `from`) for the name start, then the header is 8 bytes
+        // (id + unk) before it — plus the empty-name second read (9) and any
+        // zero-id padding the parser skips (multiples of 4).
+        let name_end = i;
+        // Walk back past the name's *own* terminating NUL (at `name_end - 1`)
+        // to the NUL before the name: searching the whole prefix found the
+        // terminator itself, so `name_start` landed on the mode string and
+        // names of 17+ bytes produced no candidate at the true header (the
+        // fixed back-offsets only reach 8 + 16-byte names). The monotonic
+        // cursor makes this search amortized: `last_nul` only moves
+        // forward as anchors advance.
+        let search_end = if name_end > 0 && bytes[name_end - 1] == 0 {
+            name_end - 1
+        } else {
+            name_end
+        };
+        if seed_pending {
+            // First anchor past a skipped no-anchor range: seed both
+            // cursors with the last NUL/control before `search_end`
+            // (one backward pass; the name terminator sits a
+            // name-length back) — exactly the state the forward cursors
+            // would have reached, without re-walking the skipped range.
+            seed_pending = false;
+            let mut z = search_end;
+            while z > from {
+                z -= 1;
+                let b = bytes[z];
+                if last_nul.is_none() && b == 0 {
+                    last_nul = Some(z);
+                }
+                if last_control.is_none() && (b < 0x20 || b == 0x7f) {
+                    last_control = Some(z);
+                }
+                if last_nul.is_some() && last_control.is_some() {
+                    break;
+                }
+            }
+            nul_searched_to = search_end;
+            control_searched_to = search_end;
+        }
+        if nul_searched_to < search_end {
+            if let Some(z) = bytes[nul_searched_to..search_end]
+                .iter()
+                .rposition(|&b| b == 0)
+            {
+                last_nul = Some(nul_searched_to + z);
+            }
+            nul_searched_to = search_end;
+        }
+        let name_start = last_nul.map(|z| z + 1).unwrap_or(0).max(from);
+        last_name_start = name_start;
+        for back in [8usize, 9, 12, 13, 16, 17, 20, 21, 24, 25] {
+            if name_start >= back {
+                let p = name_start - back;
+                if p >= from && p < end {
+                    push_candidate(&mut candidates, p);
+                }
+            }
+        }
+        // The walkback above assumes the byte before the name (the
+        // last `unk` byte) is zero: when it is not, the preceding
+        // NUL lies further back and the derived name start (and
+        // every backoff from it) is wrong. (Checking the derived
+        // name start's preceding byte cannot detect this — that
+        // byte is the NUL the walkback found, by construction.)
+        // So scan-back candidates are ALWAYS generated: the printable
+        // run before the terminator (run start maintained by the
+        // monotonic control-byte cursor, capped at 4096 like the old
+        // walkback) gives every possible name start, and the header
+        // starts 8 (and 9, for the empty-name second read) bytes
+        // before each. Scoring below picks the verbatim header.
+        if control_searched_to < search_end {
+            for j in control_searched_to..search_end {
+                let b = bytes[j];
+                if b < 0x20 || b == 0x7f {
+                    last_control = Some(j);
+                }
+            }
+            control_searched_to = search_end;
+        }
+        let mut run_start = last_control.map(|c| c + 1).unwrap_or(from).max(from);
+        if search_end > run_start && search_end - run_start > 4096 {
+            run_start = search_end - 4096;
+        }
+        let mut ns = run_start;
+        loop {
+            for back in [8usize, 9] {
+                if ns >= back {
+                    let p = ns - back;
+                    if p >= from && p < end {
+                        push_candidate(&mut candidates, p);
+                    }
+                }
+            }
+            if ns >= search_end || candidates.len() >= MAX_CANDIDATES {
+                break;
+            }
+            ns += 1;
+        }
+        // Streaming exact test for this anchor's candidate batch
+        // (each distinct candidate is checked once): the earliest
+        // exact candidate wins, with the ±2 cluster space tie-break
+        // applied regardless of generation order.
+        for k in batch_start..candidates.len() {
+            let p = candidates[k];
+            if !exact_seen.insert(p) {
+                continue;
+            }
+            if !exact_header(bytes, p) {
+                continue;
+            }
+            match stream_best_exact {
+                None => stream_best_exact = Some(p),
+                Some(b) if p < b => {
+                    if b <= p + 2 {
+                        if eff_first_byte(b) == Some(0x20) && eff_first_byte(p) != Some(0x20) {
+                            stream_best_exact = Some(p);
+                        }
+                    } else {
+                        stream_best_exact = Some(p);
+                    }
+                }
+                Some(b) if p <= b + 2 => {
+                    if eff_first_byte(b) == Some(0x20) && eff_first_byte(p) != Some(0x20) {
+                        stream_best_exact = Some(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(b) = stream_best_exact {
+            // Past the ±2 cluster's generation horizon: run
+            // candidates come from search ends ≥ i−4105 and
+            // name-start backoff candidates from name starts
+            // ≥ last_name_start (both monotonic), so no future
+            // anchor can produce a candidate ≤ b+2. Exit now —
+            // typically a few KB past the true header instead of
+            // the whole 4 MB window per trailer resync.
+            if i > b.saturating_add(4108) && last_name_start > b.saturating_add(27) {
+                early_exact_exit = true;
+                break 'anchors;
+            }
+        }
+        if candidates.len() >= MAX_CANDIDATES {
+            break 'anchors;
+        }
+        i += anchor_len;
+    }
+    // No-anchor certification for the caller's range memo: the anchored
+    // pass exhausted the window (no early exact exit, no candidate-cap
+    // break) and met no anchor in `[max(from, skip_until), anchor_end]`;
+    // with the caller's certified prefix that makes `[from, end)`
+    // anchor-free.
+    let certified_no_anchor = if !early_exact_exit
+        && !had_anchor
+        && i > anchor_end
+        && candidates.len() < MAX_CANDIDATES
+    {
+        end
+    } else {
+        0
+    };
+    if early_exact_exit {
+        if let Some(p) = stream_best_exact {
+            if let Some(q) = nonanchored_header_before(bytes, from, p) {
+                return (Some(q), false, certified_no_anchor);
+            }
+            return (Some(p), true, certified_no_anchor);
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    // Rank every anchored candidate by verbatim-parse score (see
+    // `header_score`) and take the best; ties keep the earliest candidate.
+    // A boolean exactness walk certified shifted parses (a successor whose
+    // name suffix is printable scored "exact"), so scoring replaces it: the
+    // true header outscores its shifts on name printability, `unk` trailing
+    // bytes and id shape.
+    // Earliest exact candidate wins (candidates are in offset order): a
+    // later candidate outscoring an exact header globally must not steal
+    // the resync — score only breaks ties among the non-exact remainder.
+    // Cluster exception: a phantom at `t-1`/`t-2` absorbing a leading
+    // space (its effective name starts with the absorbed 0x20 byte)
+    // can tie the verbatim header exact; within the ±2 shift cluster
+    // the later exact candidate whose name does not start with that
+    // absorbed space wins the tie-break (successor credibility is
+    // judged by the exactness both already passed, name printability
+    // by the leading byte). (`eff_first_byte` is defined with the
+    // streaming exact tracking above the anchor loop.)
+    let mut best_exact: Option<usize> = None;
+    for &p in &candidates {
+        // Candidates are in offset order: once past the ±2 cluster
+        // of the best exact candidate, no later candidate can
+        // replace it — stop paying `exact_header` per candidate.
+        if let Some(b) = best_exact {
+            if p > b + 2 {
+                break;
+            }
+        }
+        if !exact_header(bytes, p) {
+            continue;
+        }
+        match best_exact {
+            None => best_exact = Some(p),
+            Some(b) if p <= b + 2 => {
+                if eff_first_byte(b) == Some(0x20) && eff_first_byte(p) != Some(0x20) {
+                    best_exact = Some(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(p) = best_exact {
+        if let Some(q) = nonanchored_header_before(bytes, from, p) {
+            return (Some(q), false, certified_no_anchor);
+        }
+        return (Some(p), true, certified_no_anchor);
+    }
+    let mut best: Option<(i32, usize)> = None;
+    for p in candidates {
+        if let Some(score) = header_score(bytes, p, true) {
+            if best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, p));
+            }
+        }
+    }
+    if let Some((_, p)) = best {
+        if let Some(q) = nonanchored_header_before(bytes, from, p) {
+            return (Some(q), false, certified_no_anchor);
+        }
+        return (Some(p), false, certified_no_anchor);
+    }
+    // Fallback for headers with an unusual/empty mode string the anchors miss: a
+    // byte scan with a cheap bounded prefilter (id > 0 and short name/mode cstrings)
+    // before the full plausible check, so the scan never does unbounded cstr work
+    // per byte.
+    // Score fallback candidates too (anchored ones bonus in `header_score`)
+    // and take the best near the first plausible hit, instead of returning
+    // the first merely-plausible byte position: a shifted parse can precede
+    // the true header and win a first-match scan.
+    let mut best: Option<(i32, usize)> = None;
+    // The 4096-byte search window is fixed at the first hit: a better
+    // candidate inside it must not extend the window (and thereby pull in
+    // ever-later spurious hits) — the window was resetting on each best.
+    let mut window_end: Option<usize> = None;
+    // Monotonic NUL tracker for the prefilter's name/mode scans: `p`
+    // only moves forward, so each byte is scanned for NULs once overall
+    // — but every recorded terminator stays available to later
+    // candidates whose scans restart behind an earlier candidate's
+    // deeper (mode) terminator. Serving only the latest cached NUL
+    // measured the next candidate's name to the wrong terminator and
+    // prefilter-rejected the true header behind it.
+    let mut nul_tracker = FollowingNulTracker::new(from);
+    for p in from..end {
+        if let Some(we) = window_end {
+            if p > we {
+                break;
+            }
+        }
+        nul_tracker.retain_from(p.saturating_add(8));
+        // Cheap bounded prefilter (id > 0 and short name/mode
+        // cstrings) before the full plausible check. Name cstr
+        // within 256 bytes (empty name reads a second cstr, like the
+        // parser); mode cstr within 64 bytes. The find limits encode
+        // those bounds (a NUL at/after the limit rejects identically).
+        let prefilter_ok = (|| -> Option<bool> {
+            let id_bytes = bytes.get(p..p + 4)?;
+            if i32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]) <= 0 {
+                return Some(false);
+            }
+            let mut pos = p + 8;
+            let name_end = nul_tracker.find(bytes, pos, pos.saturating_add(257))?;
+            if name_end - pos > 256 {
+                return Some(false);
+            }
+            pos = name_end + 1;
+            // Empty first name: the terminator just consumed sits at
+            // the name start (`pos - 1 == p + 8`). Test that
+            // terminator byte — not `unk`'s last byte (`bytes[pos - 2]`),
+            // which is an unrelated field byte and rejected
+            // empty-name headers with a nonzero one. The parser reads
+            // a second cstr as the name.
+            if pos == p + 9 {
+                let second_end = nul_tracker.find(bytes, pos, pos.saturating_add(257))?;
+                if second_end - pos > 256 {
+                    return Some(false);
+                }
+                pos = second_end + 1;
+            }
+            let mode_end = nul_tracker.find(bytes, pos, pos.saturating_add(65))?;
+            Some(mode_end - pos <= 64)
+        })()
+        .unwrap_or(false);
+        if prefilter_ok {
+            if let Some(score) = header_score(bytes, p, false) {
+                if best.is_none() {
+                    window_end = Some(p.saturating_add(4096));
+                }
+                if best.is_none_or(|(bs, _)| score > bs) {
+                    best = Some((score, p));
+                }
+            }
+        }
+    }
+    (best.map(|(_, p)| p), false, certified_no_anchor)
+}
+
+fn sane_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
 }
 
 /// `m.inverse()`, or identity when `m` is singular or the result is not finite (a bone scaled
 /// to zero would otherwise fill the mesh with NaN).
 fn safe_inverse(m: &Mat4) -> Mat4 {
-    let det = m.determinant();
+    // Determinant and Hadamard bound in f64: in f32 the column-length product
+    // overflows/underflows for very large/small bone scales (rejecting perfectly
+    // conditioned inverses, or admitting singular ones through inf/nan comparisons).
+    let col = |c: Vec4| (c.x as f64, c.y as f64, c.z as f64);
+    let (ax, ay, az) = (col(m.x_axis), col(m.y_axis), col(m.z_axis));
+    let det = ax.0 * (ay.1 * az.2 - ay.2 * az.1) - ax.1 * (ay.0 * az.2 - ay.2 * az.0)
+        + ax.2 * (ay.0 * az.1 - ay.1 * az.0);
     // Relative to the column lengths (Hadamard's bound), so a small uniform scale is still
     // invertible while a collapsed axis is not.
-    let bound: f32 = [m.x_axis, m.y_axis, m.z_axis, m.w_axis]
-        .iter()
-        .map(|c| c.length())
-        .product();
+    // Linear part only: the w axis is the translation, and a bone far from the origin
+    // has a huge w length that would wrongly reject its (perfectly conditioned) inverse.
+    let len = |c: (f64, f64, f64)| (c.0 * c.0 + c.1 * c.1 + c.2 * c.2).sqrt();
+    let bound = len(ax) * len(ay) * len(az);
     if !det.is_finite() || !bound.is_finite() || bound <= 0.0 || det.abs() < bound * 1e-6 {
         return Mat4::IDENTITY;
     }
-    let inv = m.inverse();
-    if inv.to_cols_array().iter().all(|v| v.is_finite()) {
-        inv
-    } else {
-        Mat4::IDENTITY
+    // Inverse computed in f64 (adjugate), then cast: glam's f32 `inverse()`
+    // averted through overflowed cofactor products for matrices this f64 gate
+    // legitimately passes (huge/tiny bone scales), discarding valid inverses —
+    // or producing inf entries that only the finite check below caught.
+    let cross = |a: (f64, f64, f64), b: (f64, f64, f64)| {
+        (
+            a.1 * b.2 - a.2 * b.1,
+            a.2 * b.0 - a.0 * b.2,
+            a.0 * b.1 - a.1 * b.0,
+        )
+    };
+    // Rows of the inverse linear part are the cross products of column pairs.
+    let r0 = cross(ay, az);
+    let r1 = cross(az, ax);
+    let r2 = cross(ax, ay);
+    let inv_det = 1.0 / det;
+    let rows = [
+        (r0.0 * inv_det, r0.1 * inv_det, r0.2 * inv_det),
+        (r1.0 * inv_det, r1.1 * inv_det, r1.2 * inv_det),
+        (r2.0 * inv_det, r2.1 * inv_det, r2.2 * inv_det),
+    ];
+    // Translation: -A^-1 * t (w-axis components in f64).
+    let t = (m.w_axis.x as f64, m.w_axis.y as f64, m.w_axis.z as f64);
+    let ti = [
+        -(rows[0].0 * t.0 + rows[0].1 * t.1 + rows[0].2 * t.2),
+        -(rows[1].0 * t.0 + rows[1].1 * t.1 + rows[1].2 * t.2),
+        -(rows[2].0 * t.0 + rows[2].1 * t.1 + rows[2].2 * t.2),
+    ];
+    // Columns of the inverse: component i of column c is rows[i][c].
+    let cols: [[f64; 4]; 4] = [
+        [rows[0].0, rows[1].0, rows[2].0, 0.0],
+        [rows[0].1, rows[1].1, rows[2].1, 0.0],
+        [rows[0].2, rows[1].2, rows[2].2, 0.0],
+        [ti[0], ti[1], ti[2], 1.0],
+    ];
+    let cast = |v: f64| -> Option<f32> {
+        let f = v as f32;
+        f.is_finite().then_some(f)
+    };
+    let mut out = [0f32; 16];
+    for (c, col) in cols.iter().enumerate() {
+        for (r, &v) in col.iter().enumerate() {
+            out[c * 4 + r] = match cast(v) {
+                Some(f) => f,
+                // An entry beyond the finite f32 range: reject to identity
+                // rather than upload an overflowed inverse.
+                None => return Mat4::IDENTITY,
+            };
+        }
     }
+    Mat4::from_cols_array(&out)
 }
 
 /// `combined[i] = combined[parent] * transform`; returns `inverse(combined[i])`.
@@ -525,7 +1789,8 @@ fn bind_offsets(bones: &[PuppetBone]) -> Vec<Mat4> {
 
 /// `Rz(angle.z) * Ry(angle.y) * Rx(angle.x)`.
 pub fn euler_to_quat(angle: Vec3) -> Quat {
-    Quat::from_euler(EulerRot::ZYX, angle.z, angle.y, angle.x)
+    let sane = |v: f32| if v.is_finite() { v } else { 0.0 };
+    Quat::from_euler(EulerRot::ZYX, sane(angle.z), sane(angle.y), sane(angle.x))
 }
 
 /// Maps a frame index of the doubled mirror timeline back onto `0..length`.
@@ -546,7 +1811,7 @@ pub fn animation_frame_pair(
     fps: f32,
     length: u32,
 ) -> Option<(usize, usize, f32)> {
-    if fps.is_nan() || fps <= 0.0 || length == 0 || !t.is_finite() {
+    if !fps.is_finite() || fps <= 0.0 || length == 0 || !t.is_finite() {
         return None;
     }
     let len = length as usize;
@@ -561,6 +1826,9 @@ pub fn animation_frame_pair(
         PuppetAnimationMode::Mirror => (2 * len, 2.0 * length as f32 / fps),
         _ => (len, length as f32 / fps),
     };
+    if !max_time.is_finite() || max_time <= 0.0 {
+        return None;
+    }
     let tt = t.rem_euclid(max_time);
     let r = tt / frame_time;
     let a = (r.floor() as usize) % frames;
@@ -605,6 +1873,11 @@ impl PuppetAnimator {
         if dt.is_finite() && self.rate.is_finite() {
             self.time += dt * self.rate;
         }
+        // A pre-seeded inf/NaN time (or an overflowing advance) would stick forever:
+        // `animation_frame_pair` rejects non-finite times, so every later pose is rest.
+        if !self.time.is_finite() {
+            self.time = 0.0;
+        }
         let n = skeleton.bones.len();
         let Some(anim) = self.animation_id.and_then(|id| skeleton.animation(id)) else {
             return vec![Mat4::IDENTITY; n];
@@ -628,12 +1901,26 @@ impl PuppetAnimator {
                 .parent
                 .and_then(|p| world.get(p).copied())
                 .unwrap_or(Mat4::IDENTITY);
+            let local = if local.is_finite() {
+                local
+            } else {
+                // Fall back to this bone's bind transform, not identity (which would
+                // teleport the bone to its parent's origin).
+                bone.transform
+            };
             world.push(parent * local);
         }
         world
             .iter()
             .zip(&skeleton.offsets)
-            .map(|(w, o)| *w * *o)
+            .map(|(w, o)| {
+                let m = *w * *o;
+                if m.is_finite() {
+                    m
+                } else {
+                    Mat4::IDENTITY
+                }
+            })
             .collect()
     }
 }
@@ -705,7 +1992,34 @@ pub fn layered_bone_matrices(
 
     let mut world: Vec<Mat4> = Vec::with_capacity(skeleton.bones.len());
     for (index, bone) in skeleton.bones.iter().enumerate() {
-        let (scale, rotation, position) = bone.transform.to_scale_rotation_translation();
+        let (mut scale, mut rotation, mut position) =
+            bone.transform.to_scale_rotation_translation();
+        // A zero/non-finite basis column makes the decomposition meaningless
+        // (zero scale / NaN rotation poison every descendant). Fall back to the
+        // bind translation with unit scale and identity rotation for that bone.
+        let basis_ok = [
+            bone.transform.x_axis,
+            bone.transform.y_axis,
+            bone.transform.z_axis,
+        ]
+        .iter()
+        .all(|c| {
+            let len = c.truncate().length();
+            len.is_finite() && len > 0.0
+        });
+        if !basis_ok
+            || !scale.is_finite()
+            || !rotation.is_finite()
+            || scale.x == 0.0
+            || scale.y == 0.0
+            || scale.z == 0.0
+            || !position.is_finite()
+        {
+            scale = Vec3::ONE;
+            rotation = Quat::IDENTITY;
+            let w = bone.transform.w_axis.truncate();
+            position = if w.is_finite() { w } else { Vec3::ZERO };
+        }
         let rest = BonePose {
             scale,
             rotation,
@@ -753,15 +2067,25 @@ pub fn layered_bone_matrices(
             .parent
             .and_then(|p| world.get(p).copied())
             .unwrap_or(Mat4::IDENTITY);
-        world.push(
-            parent
-                * Mat4::from_scale_rotation_translation(pose.scale, pose.rotation, pose.position),
-        );
+        let local = Mat4::from_scale_rotation_translation(pose.scale, pose.rotation, pose.position);
+        let local = if local.is_finite() {
+            local
+        } else {
+            bone.transform
+        };
+        world.push(parent * local);
     }
     world
         .iter()
         .zip(&skeleton.offsets)
-        .map(|(world, offset)| *world * *offset)
+        .map(|(world, offset)| {
+            let m = *world * *offset;
+            if m.is_finite() {
+                m
+            } else {
+                Mat4::IDENTITY
+            }
+        })
         .collect()
 }
 
@@ -781,30 +2105,99 @@ impl PuppetDeformer {
             .iter()
             .enumerate()
             .map(|(vi, v)| {
-                let mut p = Vec3::from_array(v.position);
+                // Pre-morph vertex, sanitised per component. Morph products/sums are
+                // checked one by one: an overflowing morph is skipped (keeping the
+                // accumulated finite result) instead of poisoning the vertex to origin.
+                let pre = Vec3::new(
+                    sane_or(v.position[0], 0.0),
+                    sane_or(v.position[1], 0.0),
+                    sane_or(v.position[2], 0.0),
+                );
+                let mut delta = Vec3::ZERO;
                 for (w, deltas) in morphs {
+                    if !w.is_finite() {
+                        continue;
+                    }
                     if let Some(d) = deltas.get(vi) {
-                        p += Vec3::from_array(*d) * *w;
+                        let d = Vec3::from_array(*d);
+                        if d.is_finite() {
+                            let step = d * *w;
+                            let next = delta + step;
+                            if step.is_finite() && next.is_finite() {
+                                delta = next;
+                            }
+                        }
                     }
                 }
-                let weight_sum: f32 = v.blend_weights.iter().sum();
+                let p = pre + delta;
+                let p = if p.is_finite() { p } else { pre };
+                // Finite weights only: a NaN/inf weight must not discard the
+                // finite bone terms along with it.
+                let weight_sum: f64 = v
+                    .blend_weights
+                    .iter()
+                    .filter(|w| w.is_finite())
+                    .map(|w| *w as f64)
+                    .sum();
                 if weight_sum == 0.0 || !weight_sum.is_finite() {
                     return p.to_array();
                 }
                 let p4 = Vec4::new(p.x, p.y, p.z, 1.0);
                 let mut acc = Vec4::ZERO;
+                let mut used_weight: f64 = 0.0;
+                let mut any_term = false;
                 for k in 0..4 {
                     let w = v.blend_weights[k];
-                    if w == 0.0 {
+                    if w == 0.0 || !w.is_finite() {
                         continue;
                     }
                     let m = bones
                         .get(v.blend_indices[k] as usize)
                         .copied()
                         .unwrap_or(Mat4::IDENTITY);
-                    acc += (m * p4) * w;
+                    // Skip a single overflowing bone term instead of letting it
+                    // poison the whole vertex back to the unskinned position.
+                    let term = (m * p4) * w;
+                    let next = acc + term;
+                    if term.is_finite() && next.is_finite() {
+                        acc = next;
+                        used_weight += w as f64;
+                        any_term = true;
+                    }
                 }
-                acc.truncate().to_array()
+                if !any_term || used_weight == 0.0 || !used_weight.is_finite() {
+                    return p.to_array();
+                }
+                // Renormalise the surviving terms to the full finite weight sum
+                // (a no-op when every term survived, the normal case).
+                let acc = if (used_weight - weight_sum).abs() > f64::EPSILON {
+                    // Clamp to the finite f32 range [-MAX, MAX] (most
+                    // negative is -f32::MAX, not f32::MIN_POSITIVE): a
+                    // negative ratio (negative weights surviving) must
+                    // pass through, not collapse to ~0. A non-finite
+                    // ratio falls back to factor 1 (keep `acc`).
+                    let ratio = weight_sum / used_weight;
+                    let factor = if ratio.is_finite() {
+                        ratio.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
+                    } else {
+                        1.0f32
+                    };
+                    if factor.is_finite() {
+                        acc * factor
+                    } else {
+                        acc
+                    }
+                } else {
+                    acc
+                };
+                let out = acc.truncate();
+                if out.is_finite() && p.is_finite() {
+                    out.to_array()
+                } else if p.is_finite() {
+                    p.to_array()
+                } else {
+                    [0.0, 0.0, 0.0]
+                }
             })
             .collect()
     }
@@ -842,6 +2235,254 @@ mod resync_tests {
         b
     }
 
+    fn header_custom(id: i32, unk: [u8; 4], name: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(id.to_le_bytes());
+        b.extend(unk);
+        b.extend(name);
+        b.push(0);
+        b.extend(b"loop\0");
+        b.extend(30.0f32.to_le_bytes());
+        b.extend(10i32.to_le_bytes());
+        b.extend(0i32.to_le_bytes());
+        b.extend(2u32.to_le_bytes());
+        b.extend(vec![0u8; 16]);
+        b
+    }
+
+    #[test]
+    fn round8_header_resync_prefers_verbatim_over_shifted() {
+        // id >= 256: the +1 shift parses (id 1, name suffix) but must not win.
+        let mut bytes = vec![0xffu8; 9];
+        let at = bytes.len();
+        bytes.extend(header_custom(256, [0, 0, 0, 0], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        assert!(!exact_header(&bytes, at + 1));
+        // Nonzero last `unk` byte: the walkback preceding-NUL derivation is
+        // wrong, scan-back candidates (always generated) carry the truth.
+        let mut bytes = vec![0u8; 32];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [0x41, 0, 0, 1], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        // Long name (>256 bytes) with a nonzero `unk` byte: scan-back bound
+        // reaches past 256 to the true name start.
+        let mut bytes = vec![0u8; 16];
+        let at = bytes.len();
+        bytes.extend(header_custom(9, [0x41, 0, 0, 1], &vec![b'a'; 300]));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+    }
+
+    #[test]
+    fn round23_nonanchored_middle_clip_beats_later_anchored() {
+        // Empty-mode middle header: plausible (parser accepts it) but
+        // not exact/anchored. The anchored fast-path must not skip it
+        // to the later loop-mode header.
+        fn header_mode(id: i32, name: &[u8], mode: &[u8]) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(id.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(name);
+            b.push(0);
+            b.extend(mode);
+            b.push(0);
+            b.extend(30.0f32.to_le_bytes());
+            b.extend(10i32.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(2u32.to_le_bytes());
+            b.extend(vec![0u8; 16]);
+            b
+        }
+        let mut bytes = vec![0xffu8; 9];
+        let at_mid = bytes.len();
+        bytes.extend(header_mode(2, b"mid", b""));
+        bytes.extend([0xffu8; 3]);
+        let at_anchor = bytes.len();
+        bytes.extend(header_custom(3, [0, 0, 0, 0], b"wave"));
+        assert!(plausible_header(&bytes, at_mid));
+        assert!(!exact_header(&bytes, at_mid));
+        assert!(exact_header(&bytes, at_anchor));
+        assert_eq!(find_next_header(&bytes, 0), Some(at_mid));
+    }
+
+    #[test]
+    fn round18_anchor_dense_and_terminator_free_scans_terminate() {
+        // Anchor-dense junk (500 mode anchors in printable runs)
+        // before a real header: the single-pass anchored scan with
+        // monotonic NUL/control cursors finds the verbatim header
+        // without the old per-anchor prefix rescans.
+        let mut bytes = vec![0u8; 32];
+        for _ in 0..500 {
+            bytes.extend(vec![b'a'; 100]);
+            bytes.extend(b"loop\0");
+        }
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [0, 0, 0, 0], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        // Terminator-free tails: no NUL anywhere — anchored scan
+        // finds no anchors and the fallback's next-NUL tracker
+        // searches the window once instead of per byte.
+        let bytes = vec![b'A'; 1 << 20];
+        assert_eq!(find_next_header(&bytes, 0), None);
+        let bytes = vec![b'l'; 1 << 20];
+        assert_eq!(find_next_header(&bytes, 0), None);
+        // Anchor-dense terminator-free-ish tail: repeated anchors
+        // with no real header behind them still terminate (None or
+        // an early junk candidate, never a hang).
+        let mut bytes = Vec::new();
+        for _ in 0..20_000 {
+            bytes.extend(b"loop\0");
+        }
+        let _ = find_next_header(&bytes, 0);
+    }
+
+    #[test]
+    fn round19_nul_tracker_serves_each_candidates_own_terminator() {
+        // Candidate scans restart one byte later but behind the previous
+        // candidate's mode terminator: the tracker must return each
+        // candidate's own first NUL (name end), not the cached later
+        // (mode) terminator — the stale-cache desync rejected the true
+        // header behind a junk candidate in the fallback scan.
+        let mut bytes = vec![b'A'; 64];
+        // NULs at 10 (name end), 11+4=15 (mode end), 40 (later header's
+        // name end) and 46.
+        bytes[10] = 0;
+        bytes[15] = 0;
+        bytes[40] = 0;
+        bytes[46] = 0;
+        let mut tracker = FollowingNulTracker::new(0);
+        // Candidate at p=0: name scan from 8 finds the NUL at 10; its
+        // mode scan from 11 finds 15 (deep past the name terminator).
+        tracker.retain_from(8);
+        assert_eq!(tracker.find(&bytes, 8, 8 + 257), Some(10));
+        assert_eq!(tracker.find(&bytes, 11, 11 + 65), Some(15));
+        // Next candidate restarts at 9, behind the cached 15: its name
+        // terminator is still 10, never 15.
+        tracker.retain_from(9);
+        assert_eq!(tracker.find(&bytes, 9, 9 + 257), Some(10));
+        assert_eq!(tracker.find(&bytes, 11, 11 + 65), Some(15));
+        // A later restart past 10 resolves the next terminators, and
+        // limits reject a terminator at/after the bound.
+        tracker.retain_from(33);
+        assert_eq!(tracker.find(&bytes, 33, 33 + 257), Some(40));
+        tracker.retain_from(41);
+        assert_eq!(tracker.find(&bytes, 41, 41 + 6), Some(46));
+        assert_eq!(tracker.find(&bytes, 41, 41 + 5), None);
+        // No NUL left: the scan terminates instead of looping.
+        tracker.retain_from(47);
+        assert_eq!(tracker.find(&bytes, 47, 47 + 257), None);
+        assert_eq!(tracker.find(&bytes, 48, 48 + 257), None);
+    }
+
+    #[test]
+    fn round10_empty_first_shift_signature_header() {
+        // Empty first name with id>=256: the successor parse reads id>>8 (=1)
+        // with the same name/mode/trailer offsets. These bytes are identical
+        // to a t-1 shift of a non-empty id=1 header, so the old shift-signature
+        // bonus (which made the empty-first parse the verbatim winner) is gone
+        // (round 12): the empty-first candidate takes the discounted bonus and
+        // the predecessor penalty from its successor, and the cluster resolves
+        // to the successor parse at 1.
+        let bytes = header_custom(256, [0, 0, 0, 0], b"\x00wave");
+        assert_eq!(header_score(&bytes, 0, true), Some(35));
+        assert!(!exact_header(&bytes, 0));
+        assert!(exact_header(&bytes, 1));
+        assert_eq!(find_next_header(&bytes, 0), Some(1));
+    }
+
+    #[test]
+    fn round12_predecessor_and_empty_first_counterexamples() {
+        // id<=39 with zero `unk`: the t-1 phantom reads empty-first with
+        // id<<8 (still in the id-range bonus) and used to tie the verbatim
+        // header at 135 via the shift-signature bonus.
+        for id in [1, 7, 39] {
+            let mut bytes = vec![0u8; 2];
+            let at = bytes.len();
+            bytes.extend(header_custom(id, [0, 0, 0, 0], b"wave"));
+            assert_eq!(find_next_header(&bytes, 0), Some(at), "id {id}");
+            assert!(exact_header(&bytes, at), "id {id}");
+            assert!(!exact_header(&bytes, at - 1), "id {id}");
+        }
+        // id 1 with `unk[5,0,0,0]`: the phantom's zero `unk[3]` bonus plus
+        // the signature bonus tied the verbatim 110.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(1, [5, 0, 0, 0], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        // id 256 named `abwave`: verbatim header wins over both phantoms.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(256, [0, 0, 0, 0], b"abwave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        // t-2 predecessor (round-11 header with a 2-byte prefix): both the
+        // t-2 and t-1 phantoms must lose to the verbatim header.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [5, 0, 0, b'x'], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        assert!(!exact_header(&bytes, at - 1));
+        assert!(!exact_header(&bytes, at - 2));
+        // Genuine empty-first header with id<256 and a printable `unk[3]`:
+        // the `unk[3]` byte is a field byte (the name starts with the empty
+        // terminator), so it must not keep the header below the exact
+        // threshold.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(3, [0, 0, 0, b'x'], b"\x00wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+    }
+
+    #[test]
+    fn round14_wild_successor_and_small_control_unk3_exemptions() {
+        // Empty-first, id < 256, unk0 wild: the +1 successor id is
+        // `unk0 << 24` (0x40000000), wildly out of range — the successor
+        // is this candidate's shift residue and must not penalise it
+        // (score stays the unpenalised 30+20+15+15 = 80).
+        let bytes = header_custom(3, [0x40, 0, 0, 0], b"\x00wave");
+        assert_eq!(header_score(&bytes, 0, true), Some(80));
+        // Empty-first, id 3M, zero unk: successor id 11718 is wild and
+        // outscores this candidate raw (120 > 80) — still exempt
+        // (30+20+40-10 = 80, no -70 peer penalty).
+        let bytes = header_custom(3_000_000, [0, 0, 0, 0], b"\x00wave");
+        assert_eq!(header_score(&bytes, 0, true), Some(80));
+        // Non-empty verbatim header with a small-control last unk byte
+        // (0x01: no absorption bonus): its +1 successor shift (id 1)
+        // must not penalise it (30+50+15 = 95, no -70).
+        let bytes = header_custom(256, [0, 0, 0, 1], b"wave");
+        assert_eq!(header_score(&bytes, 0, true), Some(95));
+        // Documented ambiguity preserved: empty-first with a CREDIBLE
+        // successor (id 256 -> successor id 1) still takes the peer
+        // penalty and resolves to the successor parse.
+        let bytes = header_custom(256, [0, 0, 0, 0], b"\x00wave");
+        assert_eq!(header_score(&bytes, 0, true), Some(35));
+        assert_eq!(find_next_header(&bytes, 0), Some(1));
+    }
+
+    #[test]
+    fn predecessor_of_exact_header_is_penalised_despite_swallow_alias() {
+        // True header at `at` with a printable last `unk` byte ('x'): the
+        // predecessor parse at `at - 1` absorbs 'x' as its first name byte,
+        // so the peer's `unk[3]` equals the predecessor's effective first
+        // byte — the successor-swallow exemption used to alias this case
+        // and let the predecessor escape (and potentially win). The
+        // exact-neighbour check must penalise it regardless.
+        let mut bytes = vec![0u8; 1];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [5, 0, 0, b'x'], b"wave"));
+        assert!(exact_header_excluding(&bytes, at, at - 1));
+        let pred = header_score(&bytes, at - 1, true).expect("predecessor plausible");
+        let verbatim = header_score(&bytes, at, true).expect("verbatim plausible");
+        assert!(
+            pred < verbatim,
+            "predecessor {pred} must lose to verbatim {verbatim}"
+        );
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+    }
+
     #[test]
     fn finds_clip_header_after_unknown_extra_block() {
         let mut bytes = vec![0u8, 0, 0, 0, 1, 0xc4, 3, 0, 0, 0, 0];
@@ -853,11 +2494,107 @@ mod resync_tests {
     }
 
     /// Regression (2477602742): a 0.48 fps clip header is still a clip header.
+    /// Plausibility mirrors the parser exactly: a 0 fps header parses (the sampler
+    /// rejects it later), so it is plausible too.
     #[test]
     fn slow_clip_header_is_plausible() {
         let bytes = header_fps(159, 2, 0.483);
         assert!(plausible_header(&bytes, 0));
-        assert!(!plausible_header(&header_fps(159, 2, 0.0), 0));
+        assert!(plausible_header(&header_fps(159, 2, 0.0), 0));
+    }
+
+    #[test]
+    fn round16_predecessor_phantoms_do_not_escape_via_successor_shift() {
+        // T-1 escape: the phantom at `at-1` absorbs the true header's
+        // printable `unk[3]` ('x') as its first name byte. Its shifted
+        // id, the tautological unk-byte equality and a small-control
+        // `unk[3]` (the true `unk[2]`) used to satisfy every
+        // successor-shift exemption condition; the interior-unk
+        // absorption guard (phantom `unk[1]` is true `unk[0]` = 5)
+        // blocks it.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [5, 0, 1, b'x'], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        assert!(!exact_header(&bytes, at - 1));
+        // T-2 escape: phantom absorbs two trailing unk bytes ("qx"),
+        // its peer at +1 is the T-1 phantom and at +2 the verbatim
+        // header; both successor-shift exemptions used to alias.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(1, [5, 1, b'q', b'x'], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        assert!(!exact_header(&bytes, at - 1));
+        assert!(!exact_header(&bytes, at - 2));
+        // Small-int unk (5, `unk[3] == 0`) counts as no-absorption for a
+        // verbatim header: it stays exact against its shifted successor.
+        let bytes = header_custom(256, [5, 0, 0, 0], b"wave");
+        assert!(exact_header(&bytes, 0));
+        assert_eq!(find_next_header(&bytes, 0), Some(0));
+    }
+
+    #[test]
+    fn round17_t1_phantom_loses_successor_exemption_beyond_documented_ids() {
+        // True id >= 40 with `unk == [0, 0, 0, 'x']`: the t-1 phantom reads
+        // id = true_id << 8 (>= 10240, non-credible) with zero `unk` and
+        // name "xwave", and used to satisfy every successor-shift
+        // exemption condition against the verbatim header (score 135/120,
+        // exact). It must now take the predecessor penalty. The t-2
+        // empty-first phantom of the same bytes remains the documented
+        // empty-first ambiguity class (byte-identical to a genuine
+        // empty-first header), so no find assertion is made for it here.
+        for id in [40, 100, 256, 1000] {
+            let mut bytes = vec![0u8; 2];
+            let at = bytes.len();
+            bytes.extend(header_custom(id, [0, 0, 0, b'x'], b"wave"));
+            assert!(
+                !exact_header(&bytes, at - 1),
+                "t-1 phantom must lose exactness for id {id}"
+            );
+            let phantom = header_score(&bytes, at - 1, true).expect("phantom plausible");
+            let verbatim = header_score(&bytes, at, true).expect("verbatim plausible");
+            assert!(
+                phantom < verbatim + 70,
+                "id {id}: phantom {phantom} must be penalised (verbatim {verbatim})"
+            );
+        }
+        // Documented id<=39 variant unchanged: the t-1 phantom id
+        // (768 for true id 3) is still credible, so its exemption and
+        // the documented resolution are preserved.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(3, [0, 0, 0, b'x'], b"wave"));
+        assert_eq!(header_score(&bytes, at - 1, true), Some(135));
+        assert!(exact_header(&bytes, at - 1));
+        assert_eq!(find_next_header(&bytes, 0), Some(at - 1));
+        // Genuine large-id header with a nonzero `unk` keeps its
+        // successor-shift protection (round-14 pattern scaled up).
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(20_000, [0, 0, 0, 1], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+    }
+
+    #[test]
+    fn round21_streaming_resync_exits_on_first_exact_cluster() {
+        // A real header followed by a long anchor-dense junk tail:
+        // the streaming scan returns the header (flagged exact for
+        // the resync memo) without collecting/scoring the tail.
+        let mut bytes = vec![0u8; 32];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [0, 0, 0, 0], b"wave"));
+        for _ in 0..2000 {
+            bytes.extend(vec![b'a'; 100]);
+            bytes.extend(b"loop\0");
+        }
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert_eq!(find_next_header_inner(&bytes, 0), (Some(at), true));
+        // No exact header anywhere: the flag stays false so the
+        // result is not memo-reused across scan starts.
+        let junk = vec![b'A'; 4096];
+        assert_eq!(find_next_header_inner(&junk, 0), (None, false));
     }
 }
 
@@ -904,6 +2641,83 @@ mod tests {
     fn regular_bone_keeps_its_inverse() {
         let m = Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0));
         assert!(safe_inverse(&m).abs_diff_eq(m.inverse(), 1e-6));
+    }
+
+    #[test]
+    fn safe_inverse_bound_ignores_translation_length() {
+        // Far-from-origin bone: the w axis length must not poison the Hadamard bound.
+        let m = Mat4::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            Quat::IDENTITY,
+            Vec3::new(1e8, 0.0, 0.0),
+        );
+        assert!(safe_inverse(&m).abs_diff_eq(m.inverse(), 1e-6));
+    }
+
+    #[test]
+    fn animator_time_is_sanitised_after_advance() {
+        let skeleton = PuppetSkeleton {
+            version: 0,
+            bones: vec![PuppetBone {
+                name: "root".into(),
+                parent: None,
+                transform: Mat4::IDENTITY,
+            }],
+            animations: Vec::new(),
+            offsets: vec![Mat4::IDENTITY],
+        };
+        let mut animator = PuppetAnimator {
+            time: f32::INFINITY,
+            rate: 1.0,
+            animation_id: None,
+        };
+        let _ = animator.bone_matrices(&skeleton, 0.016);
+        assert!(animator.time.is_finite(), "{}", animator.time);
+        animator.time = f32::NAN;
+        animator.rate = f32::INFINITY;
+        let _ = animator.bone_matrices(&skeleton, 0.016);
+        assert!(animator.time.is_finite(), "{}", animator.time);
+    }
+
+    #[test]
+    fn deform_overflowing_morph_keeps_the_premorph_vertex() {
+        let v = MdlPuppetVertex {
+            position: [1.0, 2.0, 3.0],
+            blend_indices: [0; 4],
+            blend_weights: [0.0; 4],
+            uv: [0.0; 2],
+        };
+        let out = PuppetDeformer::deform(&[v], &[], &[(1e38, &[[1e38, 0.0, 0.0]])]);
+        assert_eq!(out, vec![[1.0, 2.0, 3.0]]);
+    }
+
+    #[test]
+    fn non_finite_pose_inputs_do_not_reach_vertices() {
+        assert_eq!(
+            euler_to_quat(Vec3::new(f32::NAN, f32::INFINITY, 0.0)),
+            Quat::IDENTITY
+        );
+        assert_eq!(
+            animation_frame_pair(PuppetAnimationMode::Loop, 1.0, f32::INFINITY, 30),
+            None
+        );
+        assert_eq!(
+            animation_frame_pair(PuppetAnimationMode::Loop, 1.0, 1e-30, 4_000_000_000),
+            None
+        );
+        let v = MdlPuppetVertex {
+            position: [1.0, 2.0, 3.0],
+            blend_indices: [0, 0, 0, 0],
+            blend_weights: [1.0, 0.0, 0.0, 0.0],
+            uv: [0.0, 0.0],
+        };
+        let bones = [Mat4::from_scale(Vec3::splat(f32::NAN))];
+        assert_eq!(
+            PuppetDeformer::deform(&[v], &bones, &[]),
+            vec![[1.0, 2.0, 3.0]]
+        );
+        let out = PuppetDeformer::deform(&[v], &bones, &[(f32::NAN, &[[f32::INFINITY; 3]])]);
+        assert_eq!(out, vec![[1.0, 2.0, 3.0]]);
     }
 
     #[test]

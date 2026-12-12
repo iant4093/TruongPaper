@@ -11,22 +11,71 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
-use truongpaper_core::{now_ms, SavedAlbumRow, SavedAlbumUpsert};
+use truongpaper_core::{now_ms, AppSettings, SavedAlbumRow, SavedAlbumUpsert};
 
 pub const BACKUP_FORMAT: &str = "truongpaper-backup";
 pub const BACKUP_VERSION: u32 = 1;
 /// Largest backup file `backup_import` reads.
 pub const MAX_BACKUP_BYTES: u64 = 10 * 1024 * 1024;
+/// Largest playlist export `playlist_export` writes. The playlist importer
+/// (frontend-owned) rejects files over 5 MiB, so capping the backend at the
+/// old 10 MB wrote exports no importer would accept; export now stops at the
+/// importer's limit with a clear error instead.
+pub const MAX_PLAYLIST_EXPORT_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupSummary {
     pub settings: bool,
+    /// The backup's hotkeys could not be applied (invalid/clashing) and were skipped while
+    /// the rest of the settings applied. Only set when a hotkey field
+    /// (`nextHotkey`/`pauseHotkey`) present in the backup was actually dropped.
+    #[serde(default)]
+    pub hotkeys_skipped: bool,
+    /// The backup's launch-at-login entry could not be registered and was
+    /// skipped while the rest of the settings applied. Only set when
+    /// `launchAtLogin` present in the backup was actually dropped; distinct
+    /// from `hotkeys_skipped` so the UI never reports dropped autostart as
+    /// skipped shortcuts (or vice versa).
+    #[serde(default)]
+    pub autostart_skipped: bool,
     pub playlists: usize,
     pub favorites: usize,
     pub wallpapers: usize,
     pub missing_workshop_ids: Vec<String>,
+    /// Monitors whose imported source could not be applied to the live display (the
+    /// import itself committed; the display kept what it was showing). Empty on a fully
+    /// applied import.
+    #[serde(default)]
+    pub refresh_failures: Vec<String>,
 }
+
+/// Per-collection import caps: a crafted ~10 MB backup must not insert ~100k rows while the
+/// import transaction holds the DB lock.
+const MAX_IMPORT_PLAYLISTS: usize = 1_000;
+const MAX_IMPORT_PRESETS_PER_WALLPAPER: usize = 200;
+const MAX_IMPORT_PRESETS_TOTAL: usize = 10_000;
+const MAX_IMPORT_SOURCES: usize = 256;
+const MAX_IMPORT_ALBUMS: usize = 10_000;
+/// Per-field length caps for imported saved albums (bytes, like the other
+/// import caps): a crafted ≤10 MB backup must not persist multi-MB
+/// slug/title/description/category strings that then flow into every
+/// PhotoStatus, the albums UI, and any re-export. Over-cap entries are
+/// rejected fail-closed (skipped, tallied once) rather than truncated into
+/// a different album. The stored album URL is rebuilt from the capped slug,
+/// so capping the slug caps it too; cover URLs get their own cap below.
+const MAX_IMPORT_ALBUM_SLUG_BYTES: usize = 256;
+const MAX_IMPORT_ALBUM_TITLE_BYTES: usize = 512;
+const MAX_IMPORT_ALBUM_CATEGORY_BYTES: usize = 256;
+const MAX_IMPORT_ALBUM_DESCRIPTION_BYTES: usize = 8 * 1024;
+const MAX_IMPORT_ALBUM_COVER_URL_BYTES: usize = 2048;
+const MAX_IMPORT_FAVORITES: usize = 10_000;
+/// Import caps for per-wallpaper property maps: wallpapers whose properties
+/// are stored, properties kept per wallpaper (and per preset), and the
+/// serialized blob size actually written.
+const MAX_IMPORT_WALLPAPER_PROPERTIES: usize = 10_000;
+const MAX_IMPORT_PROPERTIES_PER_WALLPAPER: usize = 1_000;
+const MAX_IMPORT_PROPERTY_BLOB_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +98,16 @@ pub struct SavedAlbumBackup {
     pub category: Option<String>,
     #[serde(default)]
     pub cover_thumbnail_url: Option<String>,
+    /// Cover blurhash paired with `cover_thumbnail_url`. Older backups
+    /// lack it (and `added_at`); import then keeps the destination
+    /// album's blurhash / stamps import time respectively.
+    #[serde(default)]
+    pub cover_blurhash: Option<String>,
+    /// Original `saved_albums.added_at` (epoch ms), so a restore keeps
+    /// the saved album order instead of re-stamping every album with
+    /// import time (which collapsed the order to slug-alphabetical).
+    #[serde(default)]
+    pub added_at: Option<i64>,
     #[serde(default)]
     pub image_count: Option<u32>,
     #[serde(default = "default_true")]
@@ -107,6 +166,8 @@ fn album_backup(row: &SavedAlbumRow) -> SavedAlbumBackup {
         description: row.description.clone(),
         category: row.category.clone(),
         cover_thumbnail_url: row.cover_thumbnail_url.clone(),
+        cover_blurhash: row.cover_blurhash.clone(),
+        added_at: Some(row.added_at),
         image_count: row.image_count,
         is_enabled: row.is_enabled,
     }
@@ -144,14 +205,37 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
         wallpaper_presets: BTreeMap::new(),
         library_index: Vec::new(),
     };
-    let mut stmt = conn
-        .prepare("SELECT id FROM photos_cache WHERE is_favorite = 1 ORDER BY id")
-        .map_err(s)?;
-    backup.photo_favorites = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(s)?
-        .collect::<Result<_, _>>()
-        .map_err(s)?;
+    // Photo favorites: the `is_favorite` rows, unioned with the pending favorites (ids
+    // favorited before their photo was downloaded on this machine — they exist only in
+    // the pending list and would otherwise be lost by an export/import round trip).
+    // Deduped (and trimmed) via the set; sorted by construction.
+    let mut photo_favorites: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id FROM photos_cache WHERE is_favorite = 1 ORDER BY id")
+            .map_err(s)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(s)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(s)?;
+        photo_favorites.extend(
+            rows.into_iter()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty()),
+        );
+    }
+    let pending: Vec<String> =
+        truongpaper_core::get_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES)
+            .map_err(s)?
+            .unwrap_or_default();
+    photo_favorites.extend(
+        pending
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty()),
+    );
+    backup.photo_favorites = photo_favorites.into_iter().collect();
     for row in &rows {
         let id = row.wallpaper_id.clone();
         backup.library_index.push(LibraryIndexEntry {
@@ -211,11 +295,65 @@ pub(crate) fn list_presets(
         .collect())
 }
 
-/// Parses and validates backup text (size cap, format, version).
+/// Per-entry tolerant list parse: each array element is deserialized on its
+/// own, malformed entries are skipped and tallied instead of rejecting the
+/// whole backup (one corrupt playlist must not lose every other collection).
+/// A field that is present but not an array counts as one skipped entry.
+fn tolerant_entry_list<T: serde::de::DeserializeOwned>(value: Option<&Value>) -> (Vec<T>, usize) {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return (Vec::new(), 0);
+    };
+    let Some(entries) = value.as_array() else {
+        return (Vec::new(), 1);
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    let mut skipped = 0usize;
+    for entry in entries {
+        match serde_json::from_value(entry.clone()) {
+            Ok(parsed) => out.push(parsed),
+            Err(_) => skipped += 1,
+        }
+    }
+    (out, skipped)
+}
+
+/// Per-entry tolerant map parse over `value`'s object entries: a malformed
+/// value is skipped (and tallied) without dropping its valid siblings. A
+/// field present but not an object counts as one skipped entry.
+fn tolerant_entry_map<T: serde::de::DeserializeOwned>(
+    value: Option<&Value>,
+) -> (BTreeMap<String, T>, usize) {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return (BTreeMap::new(), 0);
+    };
+    let Some(entries) = value.as_object() else {
+        return (BTreeMap::new(), 1);
+    };
+    let mut out = BTreeMap::new();
+    let mut skipped = 0usize;
+    for (key, entry) in entries {
+        match serde_json::from_value(entry.clone()) {
+            Ok(parsed) => {
+                out.insert(key.clone(), parsed);
+            }
+            Err(_) => skipped += 1,
+        }
+    }
+    (out, skipped)
+}
+
+/// Parses and validates backup text (size cap, format, version). The
+/// top-level format/version stay strict, but each collection entry is
+/// parsed tolerantly (see [`tolerant_entry_list`]/[`tolerant_entry_map`]):
+/// malformed entries are skipped and tallied in one warning, never
+/// rejecting the whole file.
 pub fn parse_backup(text: &str) -> Result<Backup, String> {
     if text.len() as u64 > MAX_BACKUP_BYTES {
         return Err("Backup file is larger than 10 MB".into());
     }
+    // Tolerate a UTF-8 BOM (exports edited/saved by Windows editors carry one);
+    // `serde_json` rejects it, so strip exactly one leading BOM.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("Not a TruongPaper backup: {e}"))?;
     if value.get("format").and_then(Value::as_str) != Some(BACKUP_FORMAT) {
@@ -226,7 +364,74 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
         Some(v) => return Err(format!("Unsupported backup version {v}")),
         None => return Err("Backup has no version".into()),
     }
-    serde_json::from_value(value).map_err(|e| format!("Invalid backup: {e}"))
+    let Some(obj) = value.as_object() else {
+        return Err("Invalid backup: top level is not an object".into());
+    };
+    let get = |key: &str| obj.get(key);
+    let (playlists, mut skipped) = tolerant_entry_list::<Playlist>(get("playlists"));
+    let (monitor_sources, n) = tolerant_entry_map::<WallpaperSource>(get("monitorSources"));
+    skipped += n;
+    let (favorites, n) = tolerant_entry_list::<String>(get("favorites"));
+    skipped += n;
+    let (saved_albums, n) = tolerant_entry_list::<SavedAlbumBackup>(get("savedAlbums"));
+    skipped += n;
+    let (photo_favorites, n) = tolerant_entry_list::<String>(get("photoFavorites"));
+    skipped += n;
+    let (wallpaper_properties, n) =
+        tolerant_entry_map::<Map<String, Value>>(get("wallpaperProperties"));
+    skipped += n;
+    let (wallpaper_adjustments, n) =
+        tolerant_entry_map::<UniversalAdjustments>(get("wallpaperAdjustments"));
+    skipped += n;
+    // Presets nest a list per wallpaper: tolerate per preset, not just per key.
+    let mut wallpaper_presets: BTreeMap<String, Vec<WallpaperPreset>> = BTreeMap::new();
+    match get("wallpaperPresets").filter(|v| !v.is_null()) {
+        None => {}
+        Some(Value::Object(by_wallpaper)) => {
+            for (key, presets) in by_wallpaper {
+                let (parsed_presets, n) = tolerant_entry_list::<WallpaperPreset>(Some(presets));
+                skipped += n;
+                wallpaper_presets.insert(key.clone(), parsed_presets);
+            }
+        }
+        Some(_) => skipped += 1,
+    }
+    let (library_index, n) = tolerant_entry_list::<LibraryIndexEntry>(get("libraryIndex"));
+    skipped += n;
+    // Scalar/singleton fields fall back to their defaults when malformed, on
+    // the same tolerant terms (a bad `photoFilter` loses only the filter).
+    let created_at = get("createdAt").and_then(Value::as_i64).unwrap_or(0);
+    let settings = get("settings").filter(|v| !v.is_null()).cloned();
+    let photo_filter = get("photoFilter").filter(|v| !v.is_null()).and_then(|v| {
+        match serde_json::from_value::<PhotoFilterBackup>(v.clone()) {
+            Ok(parsed) => Some(parsed),
+            Err(_) => {
+                skipped += 1;
+                None
+            }
+        }
+    });
+    if skipped > 0 {
+        tracing::warn!(
+            "backup import: skipped {skipped} malformed entries while parsing the backup file"
+        );
+    }
+    Ok(Backup {
+        format: BACKUP_FORMAT.to_string(),
+        version: BACKUP_VERSION,
+        created_at,
+        settings,
+        playlists,
+        monitor_sources,
+        favorites,
+        saved_albums,
+        photo_favorites,
+        photo_filter,
+        wallpaper_properties,
+        wallpaper_adjustments,
+        wallpaper_presets,
+        library_index,
+    })
 }
 
 /// Monitor sources stored by an import, so the caller can refresh what is shown.
@@ -244,61 +449,326 @@ pub fn apply_backup(
         .collect();
     let mut summary = BackupSummary::default();
 
+    // Validate/dedupe before the cap: iterate all (bounded by the file-size
+    // cap) and count only *distinct successfully saved* ids toward it, so
+    // invalid or duplicate head entries cannot crowd out real playlists
+    // behind them. Skip tallies warn once, never per entry.
+    let mut applied_playlists: BTreeSet<String> = BTreeSet::new();
+    let mut dropped_invalid_playlists = 0usize;
+    let mut playlists_truncated = false;
     for p in &backup.playlists {
+        // Dedupe before the save: a valid id already saved is skipped without
+        // re-saving (a crafted backup repeating one id must not turn into
+        // repeated upserts under the lock). The check uses the trimmed id
+        // `save_playlist` stores; empty ids get a fresh server id per save
+        // and are never deduped. An invalid first entry does not mark its id
+        // seen, so a later valid entry with the same id is still processed.
+        let dedupe_key = p.playlist_id.trim();
+        if !dedupe_key.is_empty() && applied_playlists.contains(dedupe_key) {
+            continue;
+        }
+        if applied_playlists.len() >= MAX_IMPORT_PLAYLISTS {
+            playlists_truncated = true;
+            break;
+        }
         match db::save_playlist(conn, p.clone()) {
-            Ok(_) => summary.playlists += 1,
-            Err(err) => tracing::warn!("backup import: playlist skipped: {err}"),
+            // Count distinct applied ids: a backup repeating one playlist id must not
+            // inflate the summary per save (nor consume a second cap slot).
+            Ok(saved) => {
+                if applied_playlists.insert(saved.playlist_id) {
+                    summary.playlists += 1;
+                }
+            }
+            Err(_) => dropped_invalid_playlists += 1,
         }
     }
-    for id in &backup.favorites {
-        if existing.contains(id) {
+    if dropped_invalid_playlists > 0 {
+        tracing::warn!("backup import: dropped {dropped_invalid_playlists} invalid playlists");
+    }
+    if playlists_truncated {
+        tracing::warn!(
+            "backup import: playlists exceed the {MAX_IMPORT_PLAYLISTS} cap; importing the first {MAX_IMPORT_PLAYLISTS} valid distinct playlists"
+        );
+    }
+    {
+        // Dedupe + cap: a crafted backup repeating one id 100k times must not turn into
+        // 100k DB writes (and a summary count of 100k favorites). The cap counts
+        // only ids that exist in the destination (distinct, trimmed): counting
+        // every distinct id would let 10k nonexistent ids at the head of the
+        // list crowd out every real favorite behind them. Iteration stays
+        // bounded by the import file-size cap, like the photo-favorites pass.
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut favorites_truncated = false;
+        for raw_id in &backup.favorites {
+            // Trim at lookup: an untrimmed id would never match a library row.
+            let id = raw_id.trim();
+            if id.is_empty() || !seen.insert(id.to_string()) {
+                continue;
+            }
+            if !existing.contains(id) {
+                continue;
+            }
+            if summary.favorites >= MAX_IMPORT_FAVORITES {
+                favorites_truncated = true;
+                break;
+            }
             db::set_wallpaper_favorite(conn, id, true)?;
             summary.favorites += 1;
         }
+        if favorites_truncated {
+            tracing::warn!(
+                "backup import: favorites exceed the {MAX_IMPORT_FAVORITES} cap; importing the first {MAX_IMPORT_FAVORITES}"
+            );
+        }
     }
     let mut touched = BTreeSet::new();
-    for (id, props) in &backup.wallpaper_properties {
-        if existing.contains(id) {
-            conn.execute(
-                "UPDATE wallpaper_configs SET user_properties_json = ?1, updated_at = ?2
-                 WHERE wallpaper_id = ?3",
-                params![serde_json::to_string(props).map_err(s)?, now_ms(), id],
-            )
-            .map_err(s)?;
-            touched.insert(id.clone());
+    // Property caps + batched warnings: a crafted backup could otherwise
+    // carry ~100k property entries (or one giant map) and turn the import
+    // into a per-entry warn storm + unbounded blob writes under the DB
+    // lock. Only wallpapers actually stored count toward the entry cap;
+    // invalid/excess/oversized drops are tallied and warned once each.
+    let mut stored_property_wallpapers = 0usize;
+    let mut dropped_invalid_properties = 0usize;
+    let mut dropped_excess_properties = 0usize;
+    let mut oversized_property_blobs = 0usize;
+    let mut property_cap_reached = false;
+    // Distinct *trimmed* ids only: whitespace-colliding keys (" id" / "id ")
+    // are distinct map entries but one wallpaper — the first wins, and the
+    // storage cap counts distinct trimmed ids, never raw entries.
+    let mut seen_property_ids: BTreeSet<String> = BTreeSet::new();
+    for (raw_id, props) in &backup.wallpaper_properties {
+        // Trimmed at lookup/storage: an untrimmed map key would never match a library row.
+        let id = raw_id.trim();
+        if !existing.contains(id) {
+            continue;
         }
+        // Seen is only recorded once this id is actually stored (below): an
+        // entry whose cleaned properties come out empty, or whose blob is
+        // oversized, must not mark the id seen — a later whitespace-colliding
+        // entry for the same wallpaper may still carry valid properties.
+        if seen_property_ids.contains(id) {
+            continue;
+        }
+        if stored_property_wallpapers >= MAX_IMPORT_WALLPAPER_PROPERTIES {
+            property_cap_reached = true;
+            break;
+        }
+        // Same scalar validation as the live property command: non-scalar values and
+        // oversized keys from a crafted backup are dropped per entry (counted
+        // here, warned once after the loop — never per entry under this lock).
+        let mut clean: Map<String, Value> = Map::new();
+        for (key, value) in props {
+            if crate::models::validate_property_update(key, value).is_err() {
+                dropped_invalid_properties += 1;
+                continue;
+            }
+            // Store trimmed keys: an untrimmed key would never match a live property.
+            let key = key.trim().to_string();
+            if !clean.contains_key(&key) && clean.len() >= MAX_IMPORT_PROPERTIES_PER_WALLPAPER {
+                dropped_excess_properties += 1;
+                continue;
+            }
+            clean.insert(key, value.clone());
+        }
+        if clean.is_empty() {
+            continue;
+        }
+        let blob = serde_json::to_string(&clean).map_err(s)?;
+        if blob.len() > MAX_IMPORT_PROPERTY_BLOB_BYTES {
+            oversized_property_blobs += 1;
+            continue;
+        }
+        conn.execute(
+            "UPDATE wallpaper_configs SET user_properties_json = ?1, updated_at = ?2
+             WHERE wallpaper_id = ?3",
+            params![blob, now_ms(), id],
+        )
+        .map_err(s)?;
+        touched.insert(id.to_string());
+        seen_property_ids.insert(id.to_string());
+        stored_property_wallpapers += 1;
     }
-    for (id, adj) in &backup.wallpaper_adjustments {
-        if existing.contains(id) {
+    if dropped_invalid_properties > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_invalid_properties} invalid wallpaper properties"
+        );
+    }
+    if dropped_excess_properties > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_excess_properties} wallpaper properties over \
+             the {MAX_IMPORT_PROPERTIES_PER_WALLPAPER}-per-wallpaper cap"
+        );
+    }
+    if oversized_property_blobs > 0 {
+        tracing::warn!(
+            "backup import: skipped {oversized_property_blobs} wallpaper property sets over \
+             the {MAX_IMPORT_PROPERTY_BLOB_BYTES}-byte blob cap"
+        );
+    }
+    if property_cap_reached {
+        tracing::warn!(
+            "backup import: wallpaper properties exceed the {MAX_IMPORT_WALLPAPER_PROPERTIES} \
+             cap; importing the first {MAX_IMPORT_WALLPAPER_PROPERTIES}"
+        );
+    }
+    {
+        // Same distinct-trimmed-id entry cap as the property pass above:
+        // whitespace-colliding keys dedupe to the first entry, and at most
+        // MAX_IMPORT_WALLPAPER_PROPERTIES distinct wallpapers are written.
+        let mut seen_adjustment_ids: BTreeSet<String> = BTreeSet::new();
+        let mut stored_adjustments = 0usize;
+        let mut adjustments_truncated = false;
+        for (raw_id, adj) in &backup.wallpaper_adjustments {
+            let id = raw_id.trim();
+            if !existing.contains(id) || !seen_adjustment_ids.insert(id.to_string()) {
+                continue;
+            }
+            if stored_adjustments >= MAX_IMPORT_WALLPAPER_PROPERTIES {
+                adjustments_truncated = true;
+                break;
+            }
             db::set_adjustments(conn, id, &adj.sanitized())?;
-            touched.insert(id.clone());
+            touched.insert(id.to_string());
+            stored_adjustments += 1;
+        }
+        if adjustments_truncated {
+            tracing::warn!(
+                "backup import: wallpaper adjustments exceed the {MAX_IMPORT_WALLPAPER_PROPERTIES} \
+                 cap; importing the first {MAX_IMPORT_WALLPAPER_PROPERTIES} distinct wallpapers"
+            );
         }
     }
-    for (id, presets) in &backup.wallpaper_presets {
+    let mut presets_total = 0usize;
+    // Preset caps count *valid distinct* presets only: invalid head entries
+    // and duplicates (`INSERT OR IGNORE` no-ops) must not consume the
+    // per-wallpaper or total slots ahead of real presets behind them.
+    // Over-cap drops are tallied and warned once, after the loop.
+    let mut preset_per_wallpaper_dropped = 0usize;
+    let mut preset_total_cap_reached = false;
+    let mut dropped_invalid_preset_properties = 0usize;
+    let mut dropped_excess_preset_properties = 0usize;
+    let mut oversized_preset_blobs = 0usize;
+    // Per-wallpaper preset counts keyed by *trimmed* id, persisted across map
+    // entries: whitespace-colliding keys for one wallpaper share one counter,
+    // so the per-wallpaper cap cannot be reset by re-spelling the key.
+    let mut preset_counts: BTreeMap<String, usize> = BTreeMap::new();
+    // Preset ids already stored (trimmed): duplicates are skipped before
+    // the property cleaning/serialization below. Ids dropped by the caps or
+    // by the blob check are not marked seen (see at the insert point).
+    let mut seen_preset_ids: BTreeSet<String> = BTreeSet::new();
+    'preset_wallpapers: for (raw_id, presets) in &backup.wallpaper_presets {
+        let id = raw_id.trim();
         if !existing.contains(id) {
             continue;
         }
         for p in presets {
+            // Validate before the caps: invalid entries (blank/overlong name,
+            // empty/overlong preset id — the backend generates preset ids
+            // server-side and bounds ids at 512 chars) never consume a
+            // per-wallpaper or total slot ahead of valid presets behind them.
             let name = p.name.trim();
-            if name.is_empty() || name.len() > 128 || p.preset_id.is_empty() {
+            let preset_id = p.preset_id.trim();
+            if name.is_empty()
+                || name.chars().count() > 128
+                || preset_id.is_empty()
+                || preset_id.chars().count() > 512
+            {
                 continue;
             }
-            conn.execute(
-                "INSERT OR IGNORE INTO wallpaper_presets
-                    (preset_id, wallpaper_id, preset_name, user_properties_json,
-                     adjustments_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    p.preset_id,
-                    id,
-                    name,
-                    serde_json::to_string(&p.properties).map_err(s)?,
-                    serde_json::to_string(&p.adjustments.sanitized()).map_err(s)?,
-                    now_ms(),
-                ],
-            )
-            .map_err(s)?;
+            if presets_total >= MAX_IMPORT_PRESETS_TOTAL {
+                preset_total_cap_reached = true;
+                break 'preset_wallpapers;
+            }
+            let inserted_for_wallpaper = preset_counts.get(id).copied().unwrap_or(0);
+            if inserted_for_wallpaper >= MAX_IMPORT_PRESETS_PER_WALLPAPER {
+                preset_per_wallpaper_dropped += 1;
+                continue;
+            }
+            // Dedupe check before cleaning/serialization: a repeat of an id
+            // already stored is skipped without re-cleaning it. The id is
+            // only *marked* seen once this entry is actually stored (after
+            // the blob check, at the insert below): an oversized-blob entry
+            // must not consume the id for a later valid entry under another
+            // wallpaper spelling that carries valid properties.
+            if seen_preset_ids.contains(preset_id) {
+                continue;
+            }
+            let mut clean_props: Map<String, Value> = Map::new();
+            for (key, value) in &p.properties {
+                if crate::models::validate_property_update(key, value).is_err() {
+                    dropped_invalid_preset_properties += 1;
+                    continue;
+                }
+                // Store trimmed keys, as in the live property update above.
+                let key = key.trim().to_string();
+                if !clean_props.contains_key(&key)
+                    && clean_props.len() >= MAX_IMPORT_PROPERTIES_PER_WALLPAPER
+                {
+                    dropped_excess_preset_properties += 1;
+                    continue;
+                }
+                clean_props.insert(key, value.clone());
+            }
+            let props_blob = serde_json::to_string(&clean_props).map_err(s)?;
+            if props_blob.len() > MAX_IMPORT_PROPERTY_BLOB_BYTES {
+                oversized_preset_blobs += 1;
+                continue;
+            }
+            // Stored (or already present as an `INSERT OR IGNORE` no-op):
+            // only now is the id marked seen for later repeats.
+            seen_preset_ids.insert(preset_id.to_string());
+            let inserted = conn
+                .execute(
+                    "INSERT OR IGNORE INTO wallpaper_presets
+                        (preset_id, wallpaper_id, preset_name, user_properties_json,
+                         adjustments_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        preset_id,
+                        id,
+                        name,
+                        props_blob,
+                        serde_json::to_string(&p.adjustments.sanitized()).map_err(s)?,
+                        now_ms(),
+                    ],
+                )
+                .map_err(s)?;
+            // Count (and mark the wallpaper touched) only for rows actually inserted:
+            // `INSERT OR IGNORE` over an existing preset_id changes nothing.
+            if inserted > 0 {
+                presets_total += 1;
+                *preset_counts.entry(id.to_string()).or_insert(0) += 1;
+                touched.insert(id.to_string());
+            }
         }
+    }
+    if preset_total_cap_reached {
+        tracing::warn!(
+            "backup import: preset cap of {MAX_IMPORT_PRESETS_TOTAL} reached; skipping the rest"
+        );
+    }
+    if preset_per_wallpaper_dropped > 0 {
+        tracing::warn!(
+            "backup import: dropped {preset_per_wallpaper_dropped} presets over the \
+             {MAX_IMPORT_PRESETS_PER_WALLPAPER}-per-wallpaper cap"
+        );
+    }
+    if dropped_invalid_preset_properties > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_invalid_preset_properties} invalid preset properties"
+        );
+    }
+    if dropped_excess_preset_properties > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_excess_preset_properties} preset properties over \
+             the {MAX_IMPORT_PROPERTIES_PER_WALLPAPER}-per-preset cap"
+        );
+    }
+    if oversized_preset_blobs > 0 {
+        tracing::warn!(
+            "backup import: skipped {oversized_preset_blobs} presets over the \
+             {MAX_IMPORT_PROPERTY_BLOB_BYTES}-byte property blob cap"
+        );
     }
     summary.wallpapers = touched.len();
 
@@ -307,56 +777,401 @@ pub fn apply_backup(
         .map(|p| p.playlist_id)
         .collect();
     let mut applied_sources = Vec::new();
-    for (monitor, source) in &backup.monitor_sources {
-        let ok = match source {
-            WallpaperSource::PhotoApi | WallpaperSource::None => true,
-            WallpaperSource::Workshop { wallpaper_id } => existing.contains(wallpaper_id),
-            WallpaperSource::Playlist { playlist_id } => known_playlists.contains(playlist_id),
+    // Validate/dedupe before the cap: iterate all entries and count only
+    // valid distinct monitors toward it, so invalid/duplicate head entries
+    // cannot crowd out real sources behind them.
+    let mut seen_monitors: BTreeSet<String> = BTreeSet::new();
+    let mut sources_truncated = false;
+    for (monitor, source) in backup.monitor_sources.iter() {
+        // Trim everywhere (mirroring the monitor-key trim below): an untrimmed inner
+        // workshop/playlist id would never match a library row/playlist, and storing
+        // it verbatim would leave a source no live lookup can resolve.
+        let clean_source = match source {
+            WallpaperSource::Workshop { wallpaper_id } => WallpaperSource::Workshop {
+                wallpaper_id: wallpaper_id.trim().to_string(),
+            },
+            WallpaperSource::Playlist { playlist_id } => WallpaperSource::Playlist {
+                playlist_id: playlist_id.trim().to_string(),
+            },
+            WallpaperSource::PhotoApi | WallpaperSource::None => source.clone(),
         };
-        if ok && !monitor.trim().is_empty() && monitor.len() <= 256 {
-            db::set_monitor_source(conn, monitor, source)?;
-            applied_sources.push((monitor.clone(), source.clone()));
-        }
-    }
-    for album in &backup.saved_albums {
-        if album.album_slug.is_empty() || album.album_url.is_empty() {
+        let ok = match &clean_source {
+            WallpaperSource::PhotoApi | WallpaperSource::None => true,
+            WallpaperSource::Workshop { wallpaper_id } => existing.contains(wallpaper_id.as_str()),
+            WallpaperSource::Playlist { playlist_id } => {
+                known_playlists.contains(playlist_id.as_str())
+            }
+        };
+        // Store the trimmed id: an untrimmed key would never match a live monitor.
+        // Whitespace-colliding keys (" M1" / "M1 ") dedupe to the first one applied.
+        let monitor_id = monitor.trim();
+        if !ok || monitor_id.is_empty() || monitor_id.len() > 256 {
             continue;
         }
-        truongpaper_core::upsert_saved_album(
-            conn,
-            &SavedAlbumUpsert {
-                album_slug: album.album_slug.clone(),
+        if !seen_monitors.insert(monitor_id.to_string()) {
+            continue;
+        }
+        if applied_sources.len() >= MAX_IMPORT_SOURCES {
+            sources_truncated = true;
+            break;
+        }
+        db::set_monitor_source(conn, monitor_id, &clean_source)?;
+        applied_sources.push((monitor_id.to_string(), clean_source));
+    }
+    if sources_truncated {
+        tracing::warn!(
+            "backup import: monitor sources exceed the {MAX_IMPORT_SOURCES} cap; importing the first {MAX_IMPORT_SOURCES} valid distinct sources"
+        );
+    }
+    // Validate/dedupe before the cap: iterate all albums and count only
+    // distinct valid slugs toward it. Skips are tallied and warned once —
+    // a crafted backup with thousands of invalid slugs must not become a
+    // per-slug warn storm under the DB lock.
+    let mut seen_album_slugs: BTreeSet<String> = BTreeSet::new();
+    // Validate/dedupe/cap first, then store in one bulk pass (see below):
+    // a per-album upsert + set-enabled here re-scanned/re-sorted every
+    // stored slug per album under the DB lock — O(n²) on a 10k-album
+    // backup, hanging the import while blocking the DB.
+    let mut pending_albums: Vec<(SavedAlbumUpsert, bool)> = Vec::new();
+    // Destination albums snapshot (canonical slug -> row): an existing
+    // album keeps its stored blurhash when the backup carries none (older
+    // backups, or a cover-less entry), instead of the upsert wiping it
+    // whenever the backup carries a cover URL. Keyed canonically so a
+    // legacy non-canonical stored slug still matches.
+    let existing_albums: std::collections::HashMap<String, SavedAlbumRow> =
+        truongpaper_core::list_saved_albums(conn)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| {
+                let key = truongpaper_core::parse_album_slug(&row.album_slug)
+                    .unwrap_or_else(|| row.album_slug.clone());
+                (key, row)
+            })
+            .collect();
+    let mut invalid_album_slugs = 0usize;
+    let mut overlong_album_entries = 0usize;
+    let mut albums_truncated = false;
+    for album in &backup.saved_albums {
+        // Normalize/validate the slug; a malformed album is skipped, never stored with a
+        // verbatim URL (the shell-open sink must only ever see the canonical album page).
+        let Some(slug) = truongpaper_core::parse_album_slug(&album.album_slug) else {
+            invalid_album_slugs += 1;
+            continue;
+        };
+        // Length caps (see the `MAX_IMPORT_ALBUM_*` constants): an over-cap
+        // slug/title/category/description — or a backup album URL far beyond
+        // anything an export produces (the stored URL is rebuilt from the
+        // capped slug regardless) — rejects the entry fail-closed. Checked
+        // before dedupe/cap accounting so a rejected entry neither marks the
+        // slug seen nor consumes a slot a later valid duplicate can use.
+        let album_url_over_cap = album.album_url.len() > MAX_IMPORT_ALBUM_COVER_URL_BYTES;
+        if slug.len() > MAX_IMPORT_ALBUM_SLUG_BYTES
+            || album.title.len() > MAX_IMPORT_ALBUM_TITLE_BYTES
+            || album
+                .category
+                .as_deref()
+                .is_some_and(|c| c.len() > MAX_IMPORT_ALBUM_CATEGORY_BYTES)
+            || album
+                .description
+                .as_deref()
+                .is_some_and(|d| d.len() > MAX_IMPORT_ALBUM_DESCRIPTION_BYTES)
+            || album_url_over_cap
+        {
+            overlong_album_entries += 1;
+            continue;
+        }
+        if seen_album_slugs.contains(&slug) {
+            continue;
+        }
+        if pending_albums.len() >= MAX_IMPORT_ALBUMS {
+            albums_truncated = true;
+            break;
+        }
+        let cover = album.cover_thumbnail_url.clone().filter(|url| {
+            url.len() <= MAX_IMPORT_ALBUM_COVER_URL_BYTES
+                && truongpaper_photo_api::is_allowed_image_url(url)
+        });
+        let existing_album = existing_albums.get(&slug);
+        // Blurhash pairing: the backup's own (validated, capped like the
+        // cover URL) wins; an existing destination album's blurhash is
+        // kept when the backup carries none — including when the backup
+        // carries a cover but no blurhash (older backups), which used to
+        // wipe the destination blurhash through the upsert's cover branch.
+        let cover_blurhash = album
+            .cover_blurhash
+            .clone()
+            .filter(|h| !h.is_empty() && h.len() <= MAX_IMPORT_ALBUM_COVER_URL_BYTES)
+            .or_else(|| existing_album.and_then(|row| row.cover_blurhash.clone()));
+        // `added_at`: the backup's original timestamp (positive) restores
+        // the saved order; missing/invalid stamps fall back to the
+        // existing destination row's, then import time. (The upsert's
+        // conflict path preserves a stored row's `added_at` regardless.)
+        let added_at = album
+            .added_at
+            .filter(|v| *v > 0)
+            .or_else(|| existing_album.map(|row| row.added_at))
+            .unwrap_or_else(now_ms);
+        // First occurrence wins (duplicates are skipped above). The bulk
+        // store below applies the upsert and the enabled flag together per
+        // album, so a stored album never transiently keeps a previous
+        // enabled state.
+        seen_album_slugs.insert(slug.clone());
+        pending_albums.push((
+            SavedAlbumUpsert {
+                album_slug: slug.clone(),
                 title: album.title.clone(),
                 description: album.description.clone(),
                 category: album.category.clone(),
-                album_url: album.album_url.clone(),
-                cover_thumbnail_url: album.cover_thumbnail_url.clone(),
-                cover_blurhash: None,
+                album_url: format!("https://iantruongphotography.com/album/{slug}"),
+                cover_thumbnail_url: cover,
+                cover_blurhash,
                 image_count: album.image_count,
-                added_at: now_ms(),
+                added_at,
             },
-        )
-        .map_err(s)?;
-        let _ = truongpaper_core::set_album_enabled(conn, &album.album_slug, album.is_enabled);
+            album.is_enabled,
+        ));
     }
-    for id in backup.photo_favorites.iter().take(10_000) {
-        if !id.trim().is_empty() && id.len() <= 256 {
-            truongpaper_core::restore_favorite(conn, id).map_err(s)?;
+    // One snapshot + one prepared statement + primary-key writes for the
+    // whole batch (see `upsert_saved_albums_bulk`), still inside the
+    // import's DB lock/transaction. Entries the bulk store could not apply
+    // are tallied as failed upserts, matching the per-album tally before.
+    let stored_albums =
+        truongpaper_core::upsert_saved_albums_bulk(conn, &pending_albums).map_err(s)?;
+    let failed_album_upserts = pending_albums.len() - stored_albums;
+    if invalid_album_slugs > 0 {
+        tracing::warn!(
+            "backup import: skipped {invalid_album_slugs} saved albums with invalid slugs"
+        );
+    }
+    if overlong_album_entries > 0 {
+        tracing::warn!(
+            "backup import: skipped {overlong_album_entries} saved albums with overlong slug/title/description/category/url fields"
+        );
+    }
+    if failed_album_upserts > 0 {
+        tracing::warn!(
+            "backup import: skipped {failed_album_upserts} saved albums whose upsert failed"
+        );
+    }
+    if albums_truncated {
+        tracing::warn!(
+            "backup import: saved albums exceed the {MAX_IMPORT_ALBUMS} cap; importing the first {MAX_IMPORT_ALBUMS} valid distinct albums"
+        );
+    }
+    // One transaction for the whole restore (the per-id form rewrites the pending
+    // favorites JSON on every call — O(n²) on a large backup).
+    // Trimmed at lookup: an untrimmed id would never match a cache row (or a pending id).
+    // The 10k cap applies to *distinct valid* ids: iterate all (bounded by the import
+    // file-size cap), trim/filter/dedupe first, then take — capping first would lose
+    // favorites past 10k entries whenever the head of the list is duplicates,
+    // whitespace or overlong ids.
+    let mut seen_favorites: BTreeSet<String> = BTreeSet::new();
+    let mut favorite_ids: Vec<String> = Vec::new();
+    let mut photo_favorites_truncated = false;
+    for raw_id in &backup.photo_favorites {
+        let id = raw_id.trim();
+        if id.is_empty() || id.len() > 256 || !seen_favorites.insert(id.to_string()) {
+            continue;
         }
+        // Parity with the wallpaper-favorites cap above: count distinct
+        // valid ids (duplicates/whitespace/overlong never consume a slot),
+        // and warn once when a further valid id is truncated away.
+        if favorite_ids.len() >= 10_000 {
+            photo_favorites_truncated = true;
+            break;
+        }
+        favorite_ids.push(id.to_string());
     }
+    if photo_favorites_truncated {
+        tracing::warn!(
+            "backup import: photo favorites exceed the 10000 cap; importing the first 10000"
+        );
+    }
+    restore_photo_favorites(conn, &favorite_ids)?;
     if let Some(filter) = &backup.photo_filter {
-        truongpaper_core::save_photo_filter(conn, filter.mode, filter.featured_only).map_err(s)?;
+        save_photo_filter_in(conn, filter)?;
     }
 
-    let missing: BTreeSet<String> = backup
-        .library_index
-        .iter()
-        .filter(|entry| !existing.contains(&entry.wallpaper_id))
-        .filter_map(|entry| entry.workshop_id.clone())
-        .filter(|id| !id.trim().is_empty())
-        .collect();
-    summary.missing_workshop_ids = missing.into_iter().collect();
+    // Missing workshop ids are reported only in canonical form (ASCII digits
+    // with leading zeros stripped, 6–12 digits and non-zero — the same rule
+    // `parse_workshop_id` applies), distinct and capped: a crafted backup
+    // must not smuggle arbitrary strings (or an unbounded list) into the
+    // summary the UI offers to re-download. Drops are tallied, warned once.
+    const MAX_MISSING_WORKSHOP_IDS: usize = 10_000;
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen_missing: BTreeSet<String> = BTreeSet::new();
+    let mut dropped_missing_ids = 0usize;
+    let mut missing_truncated = false;
+    for entry in &backup.library_index {
+        if existing.contains(entry.wallpaper_id.trim()) {
+            continue;
+        }
+        let Some(raw_id) = entry.workshop_id.as_ref() else {
+            continue;
+        };
+        let trimmed = raw_id.trim();
+        let stripped = trimmed.trim_start_matches('0');
+        let valid = !trimmed.is_empty()
+            && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && (6..=12).contains(&stripped.len());
+        if !valid {
+            dropped_missing_ids += 1;
+            continue;
+        }
+        if !seen_missing.insert(stripped.to_string()) {
+            continue;
+        }
+        if missing.len() >= MAX_MISSING_WORKSHOP_IDS {
+            missing_truncated = true;
+            break;
+        }
+        missing.push(stripped.to_string());
+    }
+    if dropped_missing_ids > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_missing_ids} missing workshop ids that are \
+             not canonical numeric ids"
+        );
+    }
+    if missing_truncated {
+        tracing::warn!(
+            "backup import: missing workshop ids exceed the {MAX_MISSING_WORKSHOP_IDS} cap; \
+             reporting the first {MAX_MISSING_WORKSHOP_IDS}"
+        );
+    }
+    summary.missing_workshop_ids = missing;
     Ok((summary, applied_sources))
+}
+
+/// [`truongpaper_core::restore_favorites`] that can join a caller's transaction.
+///
+/// The core helper opens its own transaction (`unchecked_transaction` → `BEGIN`), which
+/// fails with "cannot start a transaction within a transaction" when `apply_backup_atomic`
+/// already holds the outer transaction. Inside a transaction (detected via
+/// `is_autocommit`) the same writes are made on the passed connection so they
+/// participate in — and roll back with — the outer transaction; in autocommit
+/// the batch runs in its own transaction here, so pending-cap accounting and
+/// the truncation warning happen on both paths.
+fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result<(), String> {
+    // No early return for an empty import list: `restore_inner` still
+    // normalizes the stored pending favorites (trim/dedupe/drop-empty) and
+    // writes a dirty list back, so an import with no photo favorites cleans
+    // the pending list instead of leaving the dirt for every later reader.
+    // Mirrors core `restore_favorites` (MAX_PENDING_FAVORITES = 10_000 there),
+    // including in autocommit (own transaction) so the pending-cap accounting
+    // below — existing pending count included — and its truncation warning
+    // apply on every path, not only inside a caller's transaction.
+    const MAX_PENDING_FAVORITES: usize = 10_000;
+    fn restore_inner(conn: &Connection, favorite_ids: &[String]) -> Result<usize, String> {
+        let loaded_pending: Vec<String> =
+            truongpaper_core::get_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES)
+                .map_err(s)?
+                .unwrap_or_default();
+        // Normalize the existing pendings on load: trim, drop empties and
+        // overlong ids, dedupe (whitespace-colliding entries are one photo).
+        // A changed list is written back below even if no new id is added, so
+        // the stored pending list is clean for every later reader.
+        let mut seen_pending: BTreeSet<String> = BTreeSet::new();
+        let mut pending: Vec<String> = Vec::new();
+        for raw_id in &loaded_pending {
+            let id = raw_id.trim();
+            if id.is_empty() || id.len() > 256 || !seen_pending.insert(id.to_string()) {
+                continue;
+            }
+            // Blacklisted pendings are dropped on load too (written back
+            // via the dirty check below): a blacklisted photo must not
+            // become a favorite through the pending mechanism either.
+            let blacklisted: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(s)?;
+            if blacklisted {
+                continue;
+            }
+            pending.push(id.to_string());
+        }
+        let mut pending_dirty = pending != loaded_pending;
+        let mut dropped = 0usize;
+        for photo_id in favorite_ids {
+            // A blacklisted photo is never restored as a favorite: skip
+            // both the cache-row flag and the pending-favorites list
+            // (parity with `photo_set_favorite`, which refuses to
+            // favorite a blacklisted photo).
+            let blacklisted: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                    params![photo_id],
+                    |r| r.get(0),
+                )
+                .map_err(s)?;
+            if blacklisted {
+                continue;
+            }
+            let updated = conn
+                .execute(
+                    "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",
+                    params![photo_id],
+                )
+                .map_err(s)?;
+            if updated == 0 && !seen_pending.contains(photo_id) {
+                // The cap accounts the *existing* pending list (loaded above):
+                // ids beyond it are truncated, tallied here and warned once by
+                // the caller instead of being dropped silently.
+                if pending.len() < MAX_PENDING_FAVORITES {
+                    pending.push(photo_id.clone());
+                    seen_pending.insert(photo_id.clone());
+                    pending_dirty = true;
+                } else {
+                    dropped += 1;
+                }
+            }
+        }
+        if pending_dirty {
+            truongpaper_core::set_setting(
+                conn,
+                truongpaper_core::SETTING_PENDING_FAVORITES,
+                &pending,
+            )
+            .map_err(s)?;
+        }
+        Ok(dropped)
+    }
+    let dropped = if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction().map_err(s)?;
+        let dropped = restore_inner(&tx, favorite_ids)?;
+        tx.commit().map_err(s)?;
+        dropped
+    } else {
+        restore_inner(conn, favorite_ids)?
+    };
+    if dropped > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped} photo favorites over the \
+             {MAX_PENDING_FAVORITES} pending-favorites cap (existing pending favorites count toward it)"
+        );
+    }
+    Ok(())
+}
+
+/// [`truongpaper_core::save_photo_filter`] that can join a caller's transaction (see
+/// [`restore_photo_favorites`]): inside a transaction both setting writes go straight to
+/// the passed connection instead of opening a nested one.
+fn save_photo_filter_in(conn: &Connection, filter: &PhotoFilterBackup) -> Result<(), String> {
+    if conn.is_autocommit() {
+        return truongpaper_core::save_photo_filter(conn, filter.mode, filter.featured_only)
+            .map_err(s);
+    }
+    truongpaper_core::set_setting(conn, truongpaper_core::SETTING_FILTER_MODE, &filter.mode)
+        .map_err(s)?;
+    truongpaper_core::set_setting(
+        conn,
+        truongpaper_core::SETTING_FEATURED_ONLY,
+        &filter.featured_only,
+    )
+    .map_err(s)
 }
 
 /// Applies a backup inside one transaction; any error rolls everything back.
@@ -374,36 +1189,156 @@ pub fn apply_backup_atomic(
 const KEEP_PRE_IMPORT_BACKUPS: usize = 3;
 const PRE_IMPORT_PREFIX: &str = "truongpaper.db.pre-import-";
 
-/// Deletes all but the newest `keep` pre-import snapshots in `dir` (newest = largest timestamp).
-pub fn prune_backups(dir: &Path, keep: usize) {
+/// Deletes all but the newest `keep` pre-import snapshots in `dir`, *by count*: newest
+/// first (largest embedded timestamp, then newest mtime), keeping at most `keep` files.
+/// `preserve` (the snapshot just created by the caller) is always kept and counts toward
+/// `keep`: sorting by the embedded stamp alone would delete the fresh snapshot when the
+/// wall clock steps backwards between imports, before the import it protects even runs.
+pub fn prune_backups(dir: &Path, keep: usize, preserve: Option<&Path>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut found: Vec<(i64, PathBuf)> = entries
+    let mut found: Vec<(i64, std::time::SystemTime, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
+            // Stamp is the first `-`-separated segment (newer names append `-pid-counter`).
             let stamp = name
                 .strip_prefix(PRE_IMPORT_PREFIX)?
                 .strip_suffix(".bak")?
+                .split('-')
+                .next()?
                 .parse::<i64>()
                 .ok()?;
-            Some((stamp, entry.path()))
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((stamp, modified, entry.path()))
         })
         .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in found.into_iter().skip(keep) {
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    // The preserved snapshot counts toward `keep` from the start (it may sort last on a
+    // clock step): exactly `keep` files survive, the fresh one always among them.
+    let mut kept =
+        usize::from(preserve.is_some_and(|p| found.iter().any(|(_, _, path)| path.as_path() == p)));
+    for (_, _, path) in found {
+        let is_preserved = preserve.is_some_and(|p| p == path.as_path());
+        if is_preserved || kept < keep {
+            if !is_preserved {
+                kept += 1;
+            }
+            continue;
+        }
         let _ = std::fs::remove_file(path);
     }
 }
 
+/// Snapshot path for `filename`: next to the live DB in `dir` normally, but
+/// `VACUUM INTO` binds the path as text, so a non-UTF-8 app-data path (which
+/// `to_string_lossy` would corrupt into a *different* path full of U+FFFD)
+/// must not be used verbatim. Fall back to an ASCII-only snapshot directory
+/// under the system temp dir (then the working directory), first whose
+/// joined path is valid UTF-8; `prune_backups` is then run on that directory
+/// too by the caller.
+fn vacuum_snapshot_path(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let mut candidates = vec![dir.join(filename)];
+    if let Some(temp) = std::env::temp_dir().to_str() {
+        candidates.push(
+            PathBuf::from(temp)
+                .join("truongpaper-snapshots")
+                .join(filename),
+        );
+    }
+    candidates.push(PathBuf::from(filename));
+    candidates.into_iter().find(|path| path.to_str().is_some())
+}
+
 /// Snapshot of the live database next to it before an import rewrites it.
 fn backup_database(conn: &Connection, dir: &Path) -> Result<PathBuf, String> {
-    let target = dir.join(format!("{PRE_IMPORT_PREFIX}{}.bak", now_ms()));
-    let _ = std::fs::create_dir_all(dir);
-    conn.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])
+    // Unique suffix (pid + a process-wide counter): two imports in the same millisecond
+    // previously collided on the bare `now_ms` name and the second `VACUUM INTO` failed.
+    static SNAPSHOT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = SNAPSHOT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let filename = format!(
+        "{PRE_IMPORT_PREFIX}{}-{}-{unique}.bak",
+        now_ms(),
+        std::process::id()
+    );
+    let target = vacuum_snapshot_path(dir, &filename).ok_or_else(|| {
+        "Could not back up the database before import: no UTF-8 snapshot path available".to_string()
+    })?;
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // The path is valid UTF-8 by construction (`vacuum_snapshot_path`), so
+    // the lossy conversion here is the identity. (SQLite accepts a bound
+    // parameter for `VACUUM INTO`.)
+    conn.execute("VACUUM INTO ?1", [target.to_str().unwrap_or_default()])
         .map_err(|e| format!("Could not back up the database before import: {e}"))?;
     Ok(target)
+}
+
+/// Writes `contents` to `target` atomically (temp sibling + rename), so an interrupted write
+/// never truncates the previous backup/export file. The temp file is claimed with
+/// `create_new` (O_EXCL): a pre-planted symlink at the predictable temp path is refused
+/// instead of followed, and a collision just moves on to the next unique name.
+pub fn write_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _attempt in 0..16 {
+        let tmp = target.with_extension(format!(
+            "tmp{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("Could not write {}: {err}", target.display()));
+            }
+        };
+        let write = (|| -> std::io::Result<()> {
+            file.write_all(contents.as_bytes())?;
+            // Flush the temp file's bytes before the rename, and sync the parent directory
+            // after it (Unix), so a crash cannot leave an empty/renamed-but-lost file.
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, target)?;
+            #[cfg(unix)]
+            {
+                // A bare relative target (`"backup.json"`) has an empty parent: fall
+                // back to `"."` so the directory sync actually happens (opening ""
+                // always fails and was silently skipped).
+                let parent = target
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        })();
+        if write.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return write.map_err(|e| format!("Could not write {}: {e}", target.display()));
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "Could not write {}: could not allocate a temp filename",
+        target.display()
+    ))
 }
 
 #[tauri::command]
@@ -420,20 +1355,28 @@ pub async fn backup_export(
         build_backup(&conn, settings)?
     };
     let text = serde_json::to_string_pretty(&backup).map_err(s)?;
+    // Same 10 MB cap the import enforces: refuse up front with a clear error instead
+    // of writing a backup file no import here would ever accept.
+    if text.len() as u64 > MAX_BACKUP_BYTES {
+        return Err(format!(
+            "Backup is larger than 10 MB ({} bytes); it would exceed the import limit, so it was not written",
+            text.len()
+        ));
+    }
     let target = PathBuf::from(path);
     let summary = BackupSummary {
         settings: true,
+        hotkeys_skipped: false,
+        autostart_skipped: false,
         playlists: backup.playlists.len(),
         favorites: backup.favorites.len(),
         wallpapers: backup.library_index.len(),
         missing_workshop_ids: Vec::new(),
+        refresh_failures: Vec::new(),
     };
-    tokio::task::spawn_blocking(move || {
-        std::fs::write(&target, text)
-            .map_err(|e| format!("Could not write {}: {e}", target.display()))
-    })
-    .await
-    .map_err(s)??;
+    tokio::task::spawn_blocking(move || write_file_atomic(&target, &text))
+        .await
+        .map_err(s)??;
     Ok(summary)
 }
 
@@ -470,26 +1413,62 @@ pub(crate) fn list_all_presets(
 pub async fn playlist_export(path: String, contents: String) -> Result<(), String> {
     check_playlist_export(&path, &contents)?;
     let target = PathBuf::from(path);
-    tokio::task::spawn_blocking(move || {
-        std::fs::write(&target, contents)
-            .map_err(|e| format!("Could not write {}: {e}", target.display()))
-    })
-    .await
-    .map_err(s)?
+    tokio::task::spawn_blocking(move || write_file_atomic(&target, &contents))
+        .await
+        .map_err(s)?
 }
 
 fn check_playlist_export(path: &str, contents: &str) -> Result<(), String> {
     if path.trim().is_empty() {
         return Err("Choose a file for the playlists".into());
     }
-    if contents.len() as u64 > MAX_BACKUP_BYTES {
-        return Err("Playlist export is larger than 10 MB".into());
+    if contents.len() as u64 > MAX_PLAYLIST_EXPORT_BYTES {
+        return Err(format!(
+            "Playlist export is larger than 5 MB ({} bytes); the playlist importer accepts at most 5 MB, so it was not written",
+            contents.len()
+        ));
     }
     let value: Value = serde_json::from_str(contents).map_err(|_| "Not a playlist export")?;
     if value.get("format").and_then(Value::as_str) != Some("truongpaper-playlists") {
         return Err("Not a playlist export".into());
     }
     Ok(())
+}
+
+/// The backed-up settings fields that can actually apply, each validated on
+/// its own (mirroring startup loading's per-field fallback in `load_settings`):
+/// unknown keys are dropped, and a mistyped known-key field is dropped
+/// individually instead of rejecting the whole settings section on every
+/// `settings_update` attempt. Fields that are well-typed but semantically
+/// fragile (unregistrable hotkeys, a failing launch-at-login registration)
+/// survive this filter and are handled by the import's drop-set retries.
+fn importable_settings_fields(
+    current: &AppSettings,
+    settings: &Map<String, Value>,
+) -> Map<String, Value> {
+    let known_keys: BTreeSet<String> = serde_json::to_value(current)
+        .ok()
+        .and_then(|v| v.as_object().map(|o| o.keys().cloned().collect()))
+        .unwrap_or_default();
+    let mut fallback = current.clone();
+    let mut kept = Map::new();
+    for (key, value) in settings {
+        if !known_keys.contains(key) {
+            continue;
+        }
+        let mut single = Map::new();
+        single.insert(key.clone(), value.clone());
+        match crate::state::merge_settings_patch(&fallback, &Value::Object(single)) {
+            Ok(next) => {
+                fallback = next;
+                kept.insert(key.clone(), value.clone());
+            }
+            Err(err) => {
+                tracing::warn!("backup import: dropping mistyped settings field {key}: {err}")
+            }
+        }
+    }
+    kept
 }
 
 #[tauri::command]
@@ -500,17 +1479,31 @@ pub async fn backup_import(
 ) -> Result<BackupSummary, String> {
     let file = PathBuf::from(path);
     let text = tokio::task::spawn_blocking(move || {
-        let len = std::fs::metadata(&file)
-            .map_err(|e| format!("Could not read {}: {e}", file.display()))?
-            .len();
-        if len > MAX_BACKUP_BYTES {
+        // Bounded reader (cap + 1), not stat-then-read: a file growing after the stat (or
+        // a FIFO/device reporting length 0) must still stop at the cap instead of being
+        // pulled into memory without limit.
+        use std::io::Read as _;
+        let file = std::fs::File::open(&file)
+            .map_err(|e| format!("Could not read {}: {e}", file.display()))?;
+        let mut buf = Vec::new();
+        file.take(MAX_BACKUP_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Could not read the backup: {e}"))?;
+        if buf.len() as u64 > MAX_BACKUP_BYTES {
             return Err("Backup file is larger than 10 MB".to_string());
         }
-        std::fs::read_to_string(&file).map_err(|e| format!("Could not read the backup: {e}"))
+        String::from_utf8(buf).map_err(|e| format!("Could not read the backup: {e}"))
     })
     .await
     .map_err(s)??;
     let backup = parse_backup(&text)?;
+
+    // No settings pre-gate here: the previous precheck rejected the whole settings section
+    // whenever the *merged* hotkeys were invalid — including when the backup carried no
+    // hotkeys and the invalid ones were the current settings' — which meant the
+    // drop-hotkey retries below never ran in exactly the cases they exist for. The retry
+    // attempts after the DB import are the validation (each `settings_update` attempt is
+    // atomic), and `summary.settings` is only set by an attempt that actually applied.
 
     // The snapshot (VACUUM INTO) and the import both run off the async runtime; the import is
     // one transaction, so a failure part-way leaves the database as it was.
@@ -520,8 +1513,16 @@ pub async fn backup_import(
         let backup = backup.clone();
         tokio::task::spawn_blocking(move || {
             let conn = db.lock();
-            backup_database(&conn, &dir)?;
-            prune_backups(&dir, KEEP_PRE_IMPORT_BACKUPS);
+            let snapshot = backup_database(&conn, &dir)?;
+            prune_backups(&dir, KEEP_PRE_IMPORT_BACKUPS, Some(&snapshot));
+            // A non-UTF-8 app-data path puts the snapshot in the temp
+            // fallback directory instead (see `vacuum_snapshot_path`): prune
+            // there too, or those snapshots accumulate unbounded.
+            if let Some(snapshot_dir) = snapshot.parent() {
+                if snapshot_dir != dir.as_path() {
+                    prune_backups(snapshot_dir, KEEP_PRE_IMPORT_BACKUPS, Some(&snapshot));
+                }
+            }
             apply_backup_atomic(&conn, &backup)
         })
         .await
@@ -530,44 +1531,251 @@ pub async fn backup_import(
     let (mut summary, sources) = applied;
     crate::scheduler::invalidate_playlist_cache();
 
-    // Settings go through the same merge + sanitize + persist path as `settings_update`; a
-    // hotkey that is invalid or taken here must not discard the other settings.
-    if let Some(Value::Object(settings)) = backup.settings.clone() {
-        let mut applied = crate::commands::settings::settings_update(
-            app.clone(),
-            app.state(),
-            Value::Object(settings.clone()),
-        )
-        .await;
-        if applied.is_err() {
-            let mut without_hotkeys = settings;
-            without_hotkeys.remove("nextHotkey");
-            without_hotkeys.remove("pauseHotkey");
-            applied = crate::commands::settings::settings_update(
-                app.clone(),
-                app.state(),
-                Value::Object(without_hotkeys),
-            )
-            .await;
+    // Settings go through the same merge + sanitize + persist path as `settings_update`.
+    // A hotkey that is invalid/taken here must not discard the other settings: retry
+    // dropping each hotkey independently, then both. `summary.settings` is set only when a
+    // non-empty set of *known* backed-up keys was actually applied — an empty or
+    // unknown-keys-only section is a no-op and must not claim `settings = true`.
+    match &backup.settings {
+        Some(Value::Object(settings)) => {
+            // Per-field degradation first (see `importable_settings_fields`):
+            // a mistyped known-key field is dropped on its own here, so it
+            // cannot make every `settings_update` attempt below reject the
+            // whole section.
+            let current_settings = (*state.settings.lock()).clone();
+            let effective: Map<String, Value> =
+                importable_settings_fields(&current_settings, settings);
+            if effective.is_empty() {
+                tracing::warn!(
+                    "backup import: settings section has no known keys; nothing applied"
+                );
+            } else {
+                // Progressive degradation: hotkeys first (each independently,
+                // then both), then the launch-at-login key — its OS
+                // autostart registration can fail on its own (permission,
+                // platform quirks) and `settings_update` rejects the WHOLE
+                // update on that failure, so without dropping it too every
+                // backed-up setting would be discarded even though only
+                // the autostart entry failed. All subsets of the three
+                // fragile keys are tried, most-trying first.
+                let drop_sets: [&[&str]; 8] = [
+                    &[],
+                    &["pauseHotkey"],
+                    &["nextHotkey"],
+                    &["nextHotkey", "pauseHotkey"],
+                    &["launchAtLogin"],
+                    &["pauseHotkey", "launchAtLogin"],
+                    &["nextHotkey", "launchAtLogin"],
+                    &["nextHotkey", "pauseHotkey", "launchAtLogin"],
+                ];
+                let attempts: Vec<(String, Value, Vec<&str>)> = drop_sets
+                    .iter()
+                    .map(|dropped| {
+                        let label = if dropped.is_empty() {
+                            "full".to_string()
+                        } else {
+                            format!("without {}", dropped.join(" + "))
+                        };
+                        let mut s = effective.clone();
+                        for key in *dropped {
+                            s.remove(*key);
+                        }
+                        (label, Value::Object(s), dropped.to_vec())
+                    })
+                    .collect();
+                let mut last_err = String::new();
+                for (label, value, dropped) in attempts {
+                    // A retry that dropped every effective key would send an empty object:
+                    // applying it is a no-op and must not claim `settings = true`.
+                    if value.as_object().is_some_and(|o| o.is_empty()) {
+                        continue;
+                    }
+                    match crate::commands::settings::settings_update(
+                        app.clone(),
+                        app.state(),
+                        value,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            summary.settings = true;
+                            // Report each skipped field accurately: only a
+                            // dropped hotkey field counts as skipped hotkeys;
+                            // a retry that dropped only launchAtLogin must
+                            // surface as skipped autostart, not shortcuts.
+                            summary.hotkeys_skipped = dropped.iter().any(|key| {
+                                (*key == "nextHotkey" || *key == "pauseHotkey")
+                                    && effective.contains_key(*key)
+                            });
+                            summary.autostart_skipped = dropped.contains(&"launchAtLogin")
+                                && effective.contains_key("launchAtLogin");
+                            if summary.hotkeys_skipped {
+                                tracing::warn!(
+                                    "backup import: settings applied {label}; the dropped hotkey(s) kept their current values"
+                                );
+                            }
+                            if summary.autostart_skipped {
+                                tracing::warn!(
+                                    "backup import: settings applied {label}; the dropped \
+                                     launch-at-login entry kept its current value"
+                                );
+                            }
+                            break;
+                        }
+                        Err(err) => last_err = err,
+                    }
+                }
+                if !summary.settings {
+                    tracing::warn!("backup import: settings not applied: {last_err}");
+                }
+            }
         }
-        match applied {
-            Ok(()) => summary.settings = true,
-            Err(err) => tracing::warn!("backup import: settings not applied: {err}"),
+        Some(_) => {
+            tracing::warn!("backup import: settings section is not an object; not applied");
         }
+        None => {}
     }
 
-    // Refresh connected displays whose source came from the backup.
+    // Refresh connected displays whose source came from the backup. The manual-rotation
+    // note (which restarts the display's timer from *now*) is recorded only for monitors
+    // the refresh actually applied; failures are surfaced in the summary instead of a
+    // debug log, since the display keeps showing its previous wallpaper.
     if let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() {
         for (monitor_id, source) in sources {
-            let res = {
-                let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
-                crate::commands::monitor::apply_source(&app, &state, &photo, &monitor_id, &source)
-                    .await
-            };
-            if let Err(err) = res {
-                tracing::debug!("backup import: {monitor_id} not refreshed: {err}");
+            // Per-iteration updater gate (cf. `playlist_delete`): the
+            // settings apply above can take long enough for the install
+            // window to open, and churning through the remaining refreshes
+            // would only fail spawn gates one by one and pile spurious
+            // failures into the summary, delaying teardown. Bail cleanly:
+            // the imported sources are already persisted, so each display
+            // picks them up on the next launch/restore.
+            if crate::commands::updater::updater_shutdown_requested() {
+                tracing::warn!(
+                    "backup import: updater shutdown in progress; stopping display \
+                     refresh (imported sources are persisted)"
+                );
+                break;
             }
-            crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+            // Connected-displays contract: only refresh displays that are
+            // actually connected right now (same enumeration the rest of
+            // the app uses). A disconnected display's imported source is
+            // already persisted above; applying it here fails not-connected
+            // (Web/Video) or creates phantom host entries (Scene/Photo)
+            // for a display that is not there. It restores on reconnect.
+            if !crate::commands::monitor::live_monitors(&app)
+                .iter()
+                .any(|m| m.id == monitor_id)
+            {
+                continue;
+            }
+            enum RefreshOutcome {
+                Applied(Result<(), String>),
+                Superseded,
+                Shutdown,
+                Disconnected,
+                /// Span-shadowed secondary: its imported source is persisted,
+                /// but what it draws is the span source's entry — refreshing
+                /// it here would route onto that entry and fight the span
+                /// source's own refresh (last in map order would win).
+                Shadowed,
+            }
+            let outcome = {
+                let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
+                // In-lock connected recheck: the pre-lock enumeration above
+                // is stale by the time this refresh holds the apply lock —
+                // a disconnect queued behind the apply must not be applied
+                // to (phantom host entry / wasted work for a gone display).
+                // The imported source is already persisted, so skipping
+                // leaves it to restore on reconnect, exactly like the
+                // pre-lock disconnected case.
+                if !crate::commands::monitor::live_monitors(&app)
+                    .iter()
+                    .any(|m| m.id == monitor_id)
+                {
+                    RefreshOutcome::Disconnected
+                } else if crate::commands::updater::updater_shutdown_requested() {
+                    // In-lock updater recheck: the window can open while this
+                    // refresh waited on the apply lock. Bail without recording
+                    // a failure for this display (see the per-iteration gate).
+                    RefreshOutcome::Shutdown
+                } else {
+                    // Recheck under the apply lock: a user apply that landed after
+                    // the import commit (while this refresh waited on the lock, or
+                    // during the settings apply above) changed the persisted
+                    // source, and refreshing the imported source now would silently
+                    // overwrite that newer choice. Skip and report it as not
+                    // refreshed (superseded) instead. A DB read failure likewise
+                    // skips the refresh rather than applying blind.
+                    let still_imported = db::monitor_sources(&state.db.lock())
+                        .map(|sources| sources.get(&monitor_id) == Some(&source))
+                        .unwrap_or(false);
+                    if !still_imported {
+                        RefreshOutcome::Superseded
+                    } else if state.host.routed_entry_id(&monitor_id) != *monitor_id {
+                        // Span-shadowed secondary (see `RefreshOutcome`):
+                        // skip the live apply; the span source's own refresh
+                        // drives the drawn entry, and this monitor's
+                        // imported source is already persisted for when the
+                        // span ends.
+                        RefreshOutcome::Shadowed
+                    } else {
+                        let res = crate::commands::monitor::apply_source(
+                            &app,
+                            &state,
+                            &photo,
+                            &monitor_id,
+                            &source,
+                        )
+                        .await;
+                        // Noted while the `_apply` guard is still held (scheduler
+                        // contract: the generation bump must land before the lock is
+                        // released, or a waiting scheduled draw could recheck the
+                        // pre-bump generation and overwrite this refresh).
+                        if res.is_ok() {
+                            crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+                        }
+                        RefreshOutcome::Applied(res)
+                    }
+                }
+            };
+            match outcome {
+                RefreshOutcome::Disconnected => {
+                    tracing::warn!(
+                        "backup import: {monitor_id} disconnected while its refresh \
+                         waited on the apply lock; skipping the apply (its imported \
+                         source is persisted and restores on reconnect)"
+                    );
+                }
+                RefreshOutcome::Shutdown => {
+                    tracing::warn!(
+                        "backup import: updater shutdown in progress; stopping display \
+                         refresh (imported sources are persisted)"
+                    );
+                    break;
+                }
+                RefreshOutcome::Shadowed => {
+                    tracing::warn!(
+                        "backup import: {monitor_id} is span-shadowed; skipping its \
+                         refresh (its imported source is persisted and applies when \
+                         the span ends; the span source's refresh drives the display)"
+                    );
+                }
+                RefreshOutcome::Superseded => {
+                    tracing::warn!(
+                        "backup import: {monitor_id} was changed after the import \
+                         committed; skipping its refresh (superseded)"
+                    );
+                    summary.refresh_failures.push(monitor_id);
+                }
+                RefreshOutcome::Applied(Ok(())) => {}
+                RefreshOutcome::Applied(Err(err)) => {
+                    tracing::warn!(
+                        "backup import: {monitor_id} not refreshed ({err}); \
+                         it keeps its previous wallpaper"
+                    );
+                    summary.refresh_failures.push(monitor_id);
+                }
+            }
         }
     }
     Ok(summary)
@@ -603,13 +1811,13 @@ mod tests {
     #[test]
     fn round_trip_restores_user_state_and_reports_missing_items() {
         let src = test_db();
-        add_wallpaper(&src, "workshop:1", Some("1"));
-        add_wallpaper(&src, "workshop:2", Some("2"));
-        db::set_wallpaper_favorite(&src, "workshop:1", true).unwrap();
-        db::set_user_property(&src, "workshop:1", "speed", &json!(3)).unwrap();
+        add_wallpaper(&src, "workshop:100001", Some("100001"));
+        add_wallpaper(&src, "workshop:100002", Some("100002"));
+        db::set_wallpaper_favorite(&src, "workshop:100001", true).unwrap();
+        db::set_user_property(&src, "workshop:100001", "speed", &json!(3)).unwrap();
         db::set_adjustments(
             &src,
-            "workshop:1",
+            "workshop:100001",
             &UniversalAdjustments {
                 zoom: 1.5,
                 ..Default::default()
@@ -631,16 +1839,16 @@ mod tests {
         let parsed = parse_backup(&text).unwrap();
         assert_eq!(parsed.library_index.len(), 2);
 
-        // Destination only has workshop:1.
+        // Destination only has workshop:100001.
         let dst = test_db();
-        add_wallpaper(&dst, "workshop:1", Some("1"));
+        add_wallpaper(&dst, "workshop:100001", Some("100001"));
         let (summary, sources) = apply_backup(&dst, &parsed).unwrap();
         assert_eq!(summary.playlists, 1);
         assert_eq!(summary.favorites, 1);
         assert_eq!(summary.wallpapers, 1);
-        assert_eq!(summary.missing_workshop_ids, vec!["2".to_string()]);
+        assert_eq!(summary.missing_workshop_ids, vec!["100002".to_string()]);
         assert_eq!(sources.len(), 1);
-        let row = db::get_wallpaper(&dst, "workshop:1").unwrap().unwrap();
+        let row = db::get_wallpaper(&dst, "workshop:100001").unwrap().unwrap();
         assert!(row.is_favorite);
         assert_eq!(row.user_properties()["speed"], json!(3));
         assert!((row.adjustments(IpcFitMode::Fill).zoom - 1.5).abs() < 1e-6);
@@ -718,6 +1926,26 @@ mod tests {
         );
         assert!(parse_backup(&big).unwrap_err().contains("10 MB"));
         assert!(parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).is_ok());
+        // A UTF-8 BOM prefix (Windows-editor-saved exports) is tolerated.
+        assert!(parse_backup("\u{feff}{\"format\":\"truongpaper-backup\",\"version\":1}").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_path_falls_back_when_the_app_data_dir_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad_dir = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/bad-\xff-dir"));
+        let path = vacuum_snapshot_path(&bad_dir, "snap.bak").expect("a fallback exists");
+        assert!(
+            path.to_str().is_some(),
+            "the VACUUM INTO path must be valid UTF-8, got {path:?}"
+        );
+        assert!(path.ends_with("snap.bak"), "{path:?}");
+        assert_ne!(
+            path.parent(),
+            Some(bad_dir.as_path()),
+            "a non-UTF-8 app-data dir must not be used verbatim"
+        );
     }
 
     #[test]
@@ -745,12 +1973,47 @@ mod tests {
     }
 
     #[test]
+    fn import_settings_drop_mistyped_fields_individually() {
+        let settings = json!({
+            "pauseOnMaximized": "yes",
+            "rotationIntervalSeconds": 600,
+            "unknownKey": 1,
+            "nextHotkey": 5,
+            "launchAtLogin": true,
+            "photoCaptionByMonitor": {"MON": {"time": true}}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let kept = importable_settings_fields(&AppSettings::default(), &settings);
+        let mut keys: Vec<&str> = kept.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "launchAtLogin",
+                "photoCaptionByMonitor",
+                "rotationIntervalSeconds"
+            ],
+            "mistyped/unknown fields drop alone; well-typed fields survive"
+        );
+    }
+
+    #[test]
     fn playlist_export_checks_path_and_format() {
         let ok = r#"{"format":"truongpaper-playlists","version":1}"#;
         assert!(check_playlist_export("/tmp/x.json", ok).is_ok());
         assert!(check_playlist_export(" ", ok).is_err());
         assert!(check_playlist_export("/tmp/x.json", "nope").is_err());
         assert!(check_playlist_export("/tmp/x.json", r#"{"format":"other"}"#).is_err());
+        // The 5 MiB export cap matches the frontend playlist importer's
+        // limit: an over-cap export is refused even when well-formed.
+        let over = format!(
+            r#"{{"format":"truongpaper-playlists","pad":"{}"}}"#,
+            "a".repeat(MAX_PLAYLIST_EXPORT_BYTES as usize)
+        );
+        let err = check_playlist_export("/tmp/x.json", &over).unwrap_err();
+        assert!(err.contains("5 MB"), "{err}");
     }
 
     #[test]
@@ -761,7 +2024,7 @@ mod tests {
             std::fs::write(dir.join(format!("{PRE_IMPORT_PREFIX}{stamp}.bak")), b"x").unwrap();
         }
         std::fs::write(dir.join("truongpaper.db"), b"x").unwrap();
-        prune_backups(&dir, 3);
+        prune_backups(&dir, 3, None);
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -777,6 +2040,30 @@ mod tests {
                 format!("{PRE_IMPORT_PREFIX}99.bak"),
             ]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prune_never_deletes_the_just_created_snapshot_on_a_clock_step() {
+        let dir = std::env::temp_dir().join(format!("truongpaper-prune-fresh-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for stamp in [100, 200, 300] {
+            std::fs::write(dir.join(format!("{PRE_IMPORT_PREFIX}{stamp}.bak")), b"x").unwrap();
+        }
+        // The fresh snapshot: the clock stepped backwards, so its stamp is the oldest.
+        let fresh = dir.join(format!("{PRE_IMPORT_PREFIX}1-{}-0.bak", std::process::id()));
+        std::fs::write(&fresh, b"x").unwrap();
+        prune_backups(&dir, 2, Some(&fresh));
+        assert!(
+            fresh.is_file(),
+            "fresh snapshot preserved despite oldest stamp"
+        );
+        assert!(
+            dir.join(format!("{PRE_IMPORT_PREFIX}300.bak")).is_file(),
+            "newest-by-stamp kept as the second of the two"
+        );
+        assert!(!dir.join(format!("{PRE_IMPORT_PREFIX}200.bak")).exists());
+        assert!(!dir.join(format!("{PRE_IMPORT_PREFIX}100.bak")).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -808,5 +2095,228 @@ mod tests {
         dst.execute_batch("DROP TRIGGER fail_preset").unwrap();
         apply_backup_atomic(&dst, &b).unwrap();
         assert_eq!(db::list_playlists(&dst).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn favorites_are_deduped_and_monitor_ids_trimmed_on_import() {
+        let dst = test_db();
+        add_wallpaper(&dst, "workshop:1", Some("1"));
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        b.favorites = vec![
+            "workshop:1".into(),
+            "workshop:1".into(),
+            "workshop:1".into(),
+        ];
+        b.monitor_sources
+            .insert("  M1  ".into(), WallpaperSource::PhotoApi);
+        // Whitespace-colliding twin key: must not be applied a second time.
+        b.monitor_sources.insert("M1".into(), WallpaperSource::None);
+        let (summary, sources) = apply_backup(&dst, &b).unwrap();
+        assert_eq!(summary.favorites, 1, "duplicates count once");
+        assert_eq!(sources, vec![("M1".to_string(), WallpaperSource::PhotoApi)]);
+        assert!(db::monitor_sources(&dst).unwrap().contains_key("M1"));
+    }
+
+    #[test]
+    fn atomic_import_applies_photo_favorites_and_filter_inside_the_transaction() {
+        // Regression: restore_favorites/save_photo_filter open their own transaction, which
+        // cannot nest inside apply_backup_atomic's — the import must join the outer one.
+        let dst = test_db();
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        b.photo_favorites = vec!["p1".into()];
+        b.photo_filter = Some(PhotoFilterBackup {
+            mode: truongpaper_core::FilterMode::Albums,
+            featured_only: true,
+        });
+        let (_, sources) = apply_backup_atomic(&dst, &b).unwrap();
+        assert!(sources.is_empty());
+        let restored = truongpaper_core::load_photo_settings(&dst).unwrap();
+        assert_eq!(restored.filter_mode, truongpaper_core::FilterMode::Albums);
+        assert!(restored.featured_only);
+        let pending: Vec<String> =
+            truongpaper_core::get_setting(&dst, truongpaper_core::SETTING_PENDING_FAVORITES)
+                .unwrap()
+                .unwrap_or_default();
+        assert_eq!(pending, vec!["p1".to_string()]);
+    }
+
+    #[test]
+    fn duplicate_preset_insert_does_not_count_twice_but_marks_touched_once() {
+        let dst = test_db();
+        add_wallpaper(&dst, "workshop:1", Some("1"));
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        let preset = WallpaperPreset {
+            preset_id: "p1".into(),
+            wallpaper_id: "workshop:1".into(),
+            name: "A".into(),
+            properties: Map::new(),
+            adjustments: UniversalAdjustments::default(),
+        };
+        b.wallpaper_presets
+            .insert("workshop:1".into(), vec![preset.clone(), preset]);
+        let (summary, _) = apply_backup(&dst, &b).unwrap();
+        assert_eq!(
+            summary.wallpapers, 1,
+            "the inserted preset touches its wallpaper"
+        );
+        assert_eq!(list_presets(&dst, "workshop:1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn favorites_cap_counts_only_ids_existing_in_the_destination() {
+        let dst = test_db();
+        add_wallpaper(&dst, "workshop:1", Some("1"));
+        add_wallpaper(&dst, "workshop:2", Some("2"));
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        // More nonexistent ids than the cap, ahead of the real ones: they
+        // must not consume cap slots.
+        b.favorites = (0..MAX_IMPORT_FAVORITES + 5)
+            .map(|i| format!("workshop:missing{i}"))
+            .collect();
+        b.favorites.push("workshop:1".into());
+        b.favorites.push("workshop:2".into());
+        let (summary, _) = apply_backup(&dst, &b).unwrap();
+        assert_eq!(summary.favorites, 2);
+        assert!(
+            db::get_wallpaper(&dst, "workshop:1")
+                .unwrap()
+                .unwrap()
+                .is_favorite
+        );
+        assert!(
+            db::get_wallpaper(&dst, "workshop:2")
+                .unwrap()
+                .unwrap()
+                .is_favorite
+        );
+    }
+
+    #[test]
+    fn preset_caps_ignore_invalid_head_entries() {
+        let dst = test_db();
+        add_wallpaper(&dst, "workshop:1", Some("1"));
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        let mut presets: Vec<WallpaperPreset> = (0..MAX_IMPORT_PRESETS_PER_WALLPAPER)
+            .map(|i| WallpaperPreset {
+                preset_id: format!("p{i}"),
+                wallpaper_id: "workshop:1".into(),
+                name: String::new(),
+                properties: Map::new(),
+                adjustments: UniversalAdjustments::default(),
+            })
+            .collect();
+        presets.push(WallpaperPreset {
+            preset_id: "p-valid".into(),
+            wallpaper_id: "workshop:1".into(),
+            name: "A".into(),
+            properties: Map::new(),
+            adjustments: UniversalAdjustments::default(),
+        });
+        b.wallpaper_presets.insert("workshop:1".into(), presets);
+        let (summary, _) = apply_backup(&dst, &b).unwrap();
+        assert_eq!(summary.wallpapers, 1);
+        let stored = list_presets(&dst, "workshop:1").unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].name, "A");
+    }
+
+    #[test]
+    fn saved_album_import_rejects_overlong_fields() {
+        let dst = test_db();
+        let album = |slug: String, title: String, description: Option<String>| SavedAlbumBackup {
+            album_slug: slug,
+            title,
+            album_url: "https://iantruongphotography.com/album/x".into(),
+            description,
+            category: None,
+            cover_thumbnail_url: None,
+            cover_blurhash: None,
+            added_at: None,
+            image_count: None,
+            is_enabled: true,
+        };
+        let mut backup = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        backup.saved_albums = vec![
+            // Overlong title: rejected.
+            album("big-title".into(), "t".repeat(600), None),
+            // Overlong slug: rejected.
+            album("a".repeat(300), "ok".into(), None),
+            // Overlong description: rejected.
+            album(
+                "big-desc".into(),
+                "ok".into(),
+                Some("d".repeat(MAX_IMPORT_ALBUM_DESCRIPTION_BYTES + 1)),
+            ),
+            // Valid entries are still imported.
+            album("ok-album".into(), "OK".into(), Some("fine".into())),
+        ];
+        apply_backup(&dst, &backup).unwrap();
+        let rows = truongpaper_core::list_saved_albums(&dst).unwrap();
+        let slugs: Vec<&str> = rows.iter().map(|r| r.album_slug.as_str()).collect();
+        assert_eq!(slugs, vec!["ok-album"]);
+        assert_eq!(rows[0].description.as_deref(), Some("fine"));
+    }
+
+    #[test]
+    fn saved_album_import_preserves_added_at_and_dest_blurhash() {
+        let dst = test_db();
+        // Existing destination album with its own blurhash + added_at.
+        truongpaper_core::upsert_saved_album(
+            &dst,
+            &SavedAlbumUpsert {
+                album_slug: "kept".into(),
+                title: "Kept".into(),
+                description: None,
+                category: None,
+                album_url: "https://iantruongphotography.com/album/kept".into(),
+                cover_thumbnail_url: Some("https://iantruongphotography.com/old.jpg".into()),
+                cover_blurhash: Some("desthash".into()),
+                image_count: None,
+                added_at: 111,
+            },
+        )
+        .unwrap();
+        let mut backup = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        backup.saved_albums = vec![
+            // Backup carries a cover but NO blurhash (older backup): the
+            // destination blurhash must survive, not be wiped by the
+            // upsert's cover branch.
+            SavedAlbumBackup {
+                album_slug: "kept".into(),
+                title: "Kept".into(),
+                album_url: "https://iantruongphotography.com/album/kept".into(),
+                description: None,
+                category: None,
+                cover_thumbnail_url: Some("https://iantruongphotography.com/new.jpg".into()),
+                cover_blurhash: None,
+                added_at: Some(999),
+                image_count: None,
+                is_enabled: true,
+            },
+            // New album: exported added_at + blurhash round-trip.
+            SavedAlbumBackup {
+                album_slug: "fresh".into(),
+                title: "Fresh".into(),
+                album_url: "https://iantruongphotography.com/album/fresh".into(),
+                description: None,
+                category: None,
+                cover_thumbnail_url: Some("https://iantruongphotography.com/f.jpg".into()),
+                cover_blurhash: Some("backuphash".into()),
+                added_at: Some(222),
+                image_count: None,
+                is_enabled: true,
+            },
+        ];
+        apply_backup(&dst, &backup).unwrap();
+        let rows = truongpaper_core::list_saved_albums(&dst).unwrap();
+        let kept = rows.iter().find(|r| r.album_slug == "kept").unwrap();
+        assert_eq!(kept.cover_blurhash.as_deref(), Some("desthash"));
+        assert_eq!(kept.added_at, 111, "existing album keeps dest added_at");
+        let fresh = rows.iter().find(|r| r.album_slug == "fresh").unwrap();
+        assert_eq!(fresh.cover_blurhash.as_deref(), Some("backuphash"));
+        assert_eq!(fresh.added_at, 222, "new album keeps backup added_at");
+        // Order is the saved added_at order, not slug-alphabetical.
+        assert_eq!(rows[0].album_slug, "kept");
+        assert_eq!(rows[1].album_slug, "fresh");
     }
 }

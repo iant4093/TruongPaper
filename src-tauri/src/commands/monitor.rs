@@ -64,7 +64,7 @@ impl LiveMonitor {
 /// on Windows): `DISPLAY-<n>` when unnamed, and a `#<k>` suffix for duplicates (two identical
 /// external panels on macOS).
 pub fn assign_monitor_ids(names: &[Option<String>]) -> Vec<String> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
     names
         .iter()
         .enumerate()
@@ -75,13 +75,16 @@ pub fn assign_monitor_ids(names: &[Option<String>]) -> Vec<String> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("DISPLAY-{}", i + 1));
-            let n = seen.entry(base.clone()).or_insert(0);
-            *n += 1;
-            if *n > 1 {
-                format!("{base} #{n}")
-            } else {
-                base
+            // Keep incrementing until the candidate is actually unused: a literal base that
+            // collides with an earlier suffixed id (`A`, `A`, `A #2`) must not merge displays.
+            let mut candidate = base.clone();
+            let mut n = 1;
+            while emitted.contains(&candidate) {
+                n += 1;
+                candidate = format!("{base} #{n}");
             }
+            emitted.insert(candidate.clone());
+            candidate
         })
         .collect()
 }
@@ -95,33 +98,39 @@ fn monitor_ids_and_names(os_names: &[Option<String>]) -> (Vec<Option<String>>, V
     use truongpaper_platform::display_identity::{display_identities, display_names};
     let identities = display_identities();
     if cfg!(target_os = "windows") {
-        let found: Vec<_> = os_names
+        // Clone targets share one GDI name but carry different stable ids and
+        // friendly names. Id and friendly name must come from the *same*
+        // chosen entry — the smallest stable id among the matches, the
+        // platform's deterministic GDI-name resolution
+        // (`stable_id_for_gdi_name`, which returns only the id) — never a
+        // first-enumerated match for one and the minimum for the other:
+        // enumeration order must not rename a display, and the name must
+        // describe the panel the id names.
+        let chosen: Vec<_> = os_names
             .iter()
             .map(|name| {
                 name.as_deref().and_then(|n| {
                     identities
                         .iter()
-                        .find(|d| d.gdi_name.eq_ignore_ascii_case(n))
+                        .filter(|d| d.gdi_name.eq_ignore_ascii_case(n))
+                        .min_by(|a, b| a.stable_id.cmp(&b.stable_id))
                 })
             })
             .collect();
-        let ids = os_names
+        let ids = chosen
             .iter()
-            .zip(&found)
-            .map(|(name, d)| d.map(|d| d.stable_id.clone()).or_else(|| name.clone()))
+            .zip(os_names.iter())
+            .map(|(entry, name)| entry.map(|d| d.stable_id.clone()).or_else(|| name.clone()))
             .collect();
-        let friendly: Vec<Option<String>> = found
+        let friendly: Vec<Option<String>> = chosen
             .iter()
             .map(|d| d.and_then(|d| d.friendly_name.clone()))
             .collect();
         (ids, display_names(&friendly))
     } else {
-        let names = os_names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| n.clone().unwrap_or_else(|| format!("Display {}", i + 1)))
-            .collect();
-        (os_names.to_vec(), names)
+        // Same trimmed/deduplicated naming as Windows: two identical panels must not share
+        // one user-facing (and screen-reader) name.
+        (os_names.to_vec(), display_names(os_names))
     }
 }
 
@@ -147,7 +156,19 @@ pub fn live_monitors(app: &AppHandle) -> Vec<LiveMonitor> {
                 .is_some_and(|p| p.position() == m.position() && p.size() == m.size()),
         })
         .collect();
-    if !out.is_empty() && !out.iter().any(|m| m.is_primary) {
+    // Exactly one primary: mirrored displays share position+size, so every
+    // match would otherwise be flagged primary (duplicate badge, ambiguous
+    // primary lookups). First match in enumeration order wins; when no
+    // monitor matches the OS primary, the first entry is the fallback.
+    let mut primary_assigned = false;
+    for monitor in &mut out {
+        if monitor.is_primary && !primary_assigned {
+            primary_assigned = true;
+        } else {
+            monitor.is_primary = false;
+        }
+    }
+    if !out.is_empty() && !primary_assigned {
         out[0].is_primary = true;
     }
     out
@@ -205,6 +226,14 @@ fn is_latest_apply(monitor_id: &str, ticket: u64) -> bool {
     APPLY_TICKETS.lock().get(monitor_id).copied() == Some(ticket)
 }
 
+/// The newest user-apply ticket issued for `monitor_id` (`0` when none). Lets a delayed
+/// restore (e.g. [`crate::commands::library::reapply_wallpaper`]) tell "the user clicked
+/// something meanwhile" apart from "still in the state the release left behind" even when
+/// the manual change landed on the *same* source the release had switched to.
+pub(crate) fn apply_ticket(monitor_id: &str) -> u64 {
+    APPLY_TICKETS.lock().get(monitor_id).copied().unwrap_or(0)
+}
+
 /// Multi-monitor applies always lock sorted, unique IDs to avoid opposing clone deadlocks.
 pub(crate) async fn lock_monitor_applies<'a>(
     monitor_ids: impl IntoIterator<Item = &'a str>,
@@ -217,9 +246,274 @@ pub(crate) async fn lock_monitor_applies<'a>(
     guards
 }
 
+/// Library-wallpaper applies currently in flight, by monitor. Registered by
+/// [`show_library_wallpaper`] for its whole snapshot→install span, so property/adjustment
+/// writers know which monitors to serialize against even before the wallpaper is showing.
+static PENDING_WALLPAPER_APPLIES: LazyLock<parking_lot::Mutex<HashMap<String, String>>> =
+    LazyLock::new(Default::default);
+
+struct PendingApplyGuard {
+    monitor_id: String,
+    wallpaper_id: String,
+}
+
+impl PendingApplyGuard {
+    fn register(monitor_id: &str, wallpaper_id: &str) -> Self {
+        PENDING_WALLPAPER_APPLIES
+            .lock()
+            .insert(monitor_id.to_string(), wallpaper_id.to_string());
+        Self {
+            monitor_id: monitor_id.to_string(),
+            wallpaper_id: wallpaper_id.to_string(),
+        }
+    }
+}
+
+impl Drop for PendingApplyGuard {
+    fn drop(&mut self) {
+        let mut pending = PENDING_WALLPAPER_APPLIES.lock();
+        if pending.get(&self.monitor_id) == Some(&self.wallpaper_id) {
+            pending.remove(&self.monitor_id);
+        }
+    }
+}
+
+fn pending_apply_monitors(wallpaper_id: &str) -> Vec<String> {
+    PENDING_WALLPAPER_APPLIES
+        .lock()
+        .iter()
+        .filter(|(_, id)| id.as_str() == wallpaper_id)
+        .map(|(monitor, _)| monitor.clone())
+        .collect()
+}
+
+/// Monitors with an apply in flight for any of `wallpaper_ids` (deduped,
+/// sorted). Used by playlist deletion's second pass to visit displays
+/// whose first-time playlist apply registered a pending entry but had not
+/// yet persisted/installed the playlist source when the delete snapshot
+/// was taken — locking that monitor waits the apply out, after which the
+/// under-lock recheck sees the resurrected deleted source.
+pub(crate) fn pending_apply_monitors_for_wallpapers(wallpaper_ids: &[String]) -> Vec<String> {
+    let mut monitors: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for wallpaper_id in wallpaper_ids {
+        monitors.extend(pending_apply_monitors(wallpaper_id));
+    }
+    monitors.into_iter().collect()
+}
+
+/// Playlist applies currently in flight, by monitor (`monitor -> (playlist_id, count)`).
+/// Registered by [`apply_source`]/[`show_playlist_item`] at apply *start* — before the
+/// first-playable scan and for every item kind, including `PhotoApiDraw`, which never
+/// registers a workshop pending guard — so a playlist delete's second pass
+/// (`pending_apply_monitors_for_playlist`) can see a first-time apply that has read the
+/// playlist but persisted/installed nothing yet. The count lets the nested
+/// `apply_source` -> `show_playlist_item` registrations for one apply coexist.
+static PENDING_PLAYLIST_APPLIES: LazyLock<parking_lot::Mutex<HashMap<String, (String, usize)>>> =
+    LazyLock::new(Default::default);
+
+struct PendingPlaylistApplyGuard {
+    monitor_id: String,
+    playlist_id: String,
+}
+
+impl PendingPlaylistApplyGuard {
+    fn register(monitor_id: &str, playlist_id: &str) -> Self {
+        let mut pending = PENDING_PLAYLIST_APPLIES.lock();
+        let entry = pending
+            .entry(monitor_id.to_string())
+            .or_insert_with(|| (playlist_id.to_string(), 0));
+        entry.0 = playlist_id.to_string();
+        entry.1 += 1;
+        Self {
+            monitor_id: monitor_id.to_string(),
+            playlist_id: playlist_id.to_string(),
+        }
+    }
+}
+
+impl Drop for PendingPlaylistApplyGuard {
+    fn drop(&mut self) {
+        let mut pending = PENDING_PLAYLIST_APPLIES.lock();
+        let drained = match pending.get_mut(&self.monitor_id) {
+            Some((playlist_id, count)) if *playlist_id == self.playlist_id => {
+                *count = count.saturating_sub(1);
+                *count == 0
+            }
+            _ => false,
+        };
+        if drained {
+            pending.remove(&self.monitor_id);
+        }
+    }
+}
+
+/// Monitors with a playlist apply for `playlist_id` in flight right now (deduped,
+/// sorted). Used by playlist deletion's second pass alongside
+/// [`pending_apply_monitors_for_wallpapers`]: locking such a monitor waits the
+/// apply out, after which the under-lock recheck sees any resurrecting
+/// `Playlist{deleted}` source (and the apply's own recheck bails instead).
+pub(crate) fn pending_apply_monitors_for_playlist(playlist_id: &str) -> Vec<String> {
+    let pending = PENDING_PLAYLIST_APPLIES.lock();
+    let mut monitors: Vec<String> = pending
+        .iter()
+        .filter(|(_, (id, count))| id == playlist_id && *count > 0)
+        .map(|(monitor, _)| monitor.clone())
+        .collect();
+    monitors.sort();
+    monitors.dedup();
+    monitors
+}
+
+/// Every monitor a `wallpaper_id` write must serialize with right now: the ones already
+/// showing it *and* the ones with an apply for it in flight.
+fn wallpaper_write_targets(
+    state: &AppState,
+    wallpaper_id: &str,
+) -> std::collections::BTreeSet<String> {
+    state
+        .host
+        .monitors_showing(wallpaper_id)
+        .into_iter()
+        .map(|(id, _)| id)
+        .chain(pending_apply_monitors(wallpaper_id))
+        .collect()
+}
+
+/// Locks every monitor a property/adjustment write for `wallpaper_id` must serialize with.
+/// The target set is re-snapshotted after locking; if a new target appeared while waiting,
+/// release and retry with the expanded set (locking the extra monitor while holding the
+/// others could deadlock against an apply acquiring in sorted order). Returns the locked
+/// target set together with the guards, so callers can re-snapshot *after* their DB write
+/// (see [`lock_new_wallpaper_write_targets`]): the snapshot taken here is not atomic with
+/// that later write, and an apply that registered between the two must still be waited out
+/// before the update is forwarded to the live runtimes.
+pub(crate) async fn lock_wallpaper_write_targets(
+    state: &AppState,
+    wallpaper_id: &str,
+) -> (
+    std::collections::BTreeSet<String>,
+    Vec<tokio::sync::OwnedMutexGuard<()>>,
+) {
+    let mut targets = wallpaper_write_targets(state, wallpaper_id);
+    loop {
+        let guards = lock_monitor_applies(targets.iter().map(|s| s.as_str())).await;
+        let refreshed = wallpaper_write_targets(state, wallpaper_id);
+        if refreshed.iter().all(|id| targets.contains(id)) {
+            return (targets, guards);
+        }
+        targets.extend(refreshed);
+        drop(guards);
+    }
+}
+
+/// Locks every write target that appeared after `known` was locked (e.g. during the DB
+/// write itself), re-snapshotting until the set is stable under the held locks.
+///
+/// The guards for `known` are already held by the caller, but locking only the newly
+/// appeared monitors while holding them can deadlock: a new target that sorts *before* a
+/// held one may be held by another apply that is itself waiting for the held monitor
+/// (out-of-order acquisition). So when the target set grew, the known guards are dropped
+/// and the *full* union is re-acquired in sorted order (`lock_monitor_applies`); the
+/// caller adopts the returned guards (they cover `known` plus any newcomers). The returned
+/// flag is `true` when such a release-and-reacquire happened: during the brief release a
+/// concurrent writer for the same wallpaper can write a *newer* DB value and forward it
+/// before this caller forwards its own (older) one. Callers must therefore re-validate
+/// after a `true` return that the DB still holds *their* value before forwarding, and
+/// skip the forward when it does not (the newer writer owns it).
+pub(crate) async fn lock_new_wallpaper_write_targets(
+    state: &AppState,
+    wallpaper_id: &str,
+    known: std::collections::BTreeSet<String>,
+    known_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
+) -> (Vec<tokio::sync::OwnedMutexGuard<()>>, bool) {
+    let mut targets = known;
+    let mut guards = known_guards;
+    let mut reacquired = false;
+    loop {
+        let refreshed = wallpaper_write_targets(state, wallpaper_id);
+        if refreshed.iter().all(|id| targets.contains(id)) {
+            return (guards, reacquired);
+        }
+        targets.extend(refreshed);
+        // Release everything and re-acquire the full union in sorted order (see above).
+        drop(guards);
+        reacquired = true;
+        guards = lock_monitor_applies(targets.iter().map(|s| s.as_str())).await;
+    }
+}
+
+/// The persisted `(user_paused, volume)` for one monitor over an already-locked
+/// connection (per-monitor pause override or the global flag; stored volume when
+/// present and valid): callers hold the DB lock across the read *and* the host
+/// setters that follow it (see [`seed_persisted_pause_volume`]) — pause/volume
+/// writers persist under the same lock and apply to the host while still holding
+/// it, so a value read here is either already fully applied to the host or the
+/// writer is still blocked, never a half-landed stale one.
+fn persisted_pause_volume_locked(
+    conn: &rusqlite::Connection,
+    monitor_id: &str,
+) -> (bool, Option<f32>) {
+    let pause = crate::controls::load_pause(conn);
+    let paused = pause
+        .monitors
+        .get(monitor_id)
+        .copied()
+        .unwrap_or(pause.global);
+    let volume = crate::controls::load_monitor_volumes(conn)
+        .get(monitor_id)
+        .copied()
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+    (paused, volume)
+}
+
+/// Seeds a not-yet-created (or generation-0) host entry for `monitor_id` — and, in span
+/// mode, for the routed span-source entry the install will land on — from the persisted
+/// pause/volume, so a runtime installed *before* any `monitors_list` call (e.g. a
+/// reconnected display restored runtime-first) inherits them instead of host defaults.
+/// The host creates entries with defaults (`user_paused` = global, volume 1.0) at first
+/// touch, so seeding must happen at install/creation time, not only in `monitors_list`.
+/// Entries that already carry an installed runtime (generation > 0) are left alone: their
+/// in-memory values are newer than any persisted snapshot.
+fn seed_persisted_pause_volume(state: &AppState, monitor_id: &str) {
+    let mut targets = vec![monitor_id.to_string()];
+    let routed = state.host.route_apply(monitor_id, true);
+    if routed != monitor_id {
+        targets.push(routed);
+    }
+    for id in targets {
+        // Hold the DB lock across the read, the generation re-checks and both host
+        // setters: pause/volume writers (`apply_user_pause` / `monitor_set_volume`)
+        // persist-then-set under this same lock, so no fresher writer can land between
+        // the read and the setters and then be overwritten with the stale snapshot
+        // (which would diverge host/DB permanently once generation > 0, where the
+        // generation guard here no longer protects the entry). The generation is
+        // re-checked immediately before each setter for the remaining install race.
+        let conn = state.db.lock();
+        if state.host.monitor(&id).is_some_and(|rt| rt.generation != 0) {
+            continue;
+        }
+        let (paused, volume) = persisted_pause_volume_locked(&conn, &id);
+        // Re-check right before the write: a runtime installed since the check above
+        // must not have its (newer) pause clobbered by these persisted values.
+        if state.host.monitor(&id).is_some_and(|rt| rt.generation != 0) {
+            continue;
+        }
+        state.host.set_user_paused(Some(&id), paused);
+        if let Some(volume) = volume {
+            if state.host.monitor(&id).is_some_and(|rt| rt.generation != 0) {
+                continue;
+            }
+            state.host.set_monitor_volume(&id, volume);
+        }
+    }
+}
+
 /// Transition for what `source` shows: a playlist's own effect and length, otherwise the global
 /// (Photography) setting with no length override.
-fn transition_for(state: &AppState, source: &WallpaperSource) -> (IpcTransitionType, Option<f32>) {
+pub(crate) fn transition_for(
+    state: &AppState,
+    source: &WallpaperSource,
+) -> (IpcTransitionType, Option<f32>) {
     if let WallpaperSource::Playlist { playlist_id } = source {
         if let Ok(Some(playlist)) = db::get_playlist(&state.db.lock(), playlist_id) {
             if let Some(t) = playlist.transition {
@@ -231,6 +525,121 @@ fn transition_for(state: &AppState, source: &WallpaperSource) -> (IpcTransitionT
         }
     }
     (settings_modes(state).1, None)
+}
+
+/// Whether `source`'s backing row still exists: a playlist row for a
+/// `Playlist` source, a wallpaper row for a `Workshop` source (every
+/// Scene/Web/Video/Application wallpaper is row-backed this way, whatever
+/// runtime kind it installs). `PhotoApi`/`None` have no backing row and
+/// always exist. Row-backed kinds whose row is gone must never be
+/// persisted as a monitor source again — no apply can resolve them.
+pub(crate) fn source_still_exists(
+    state: &AppState,
+    source: &WallpaperSource,
+) -> Result<bool, String> {
+    match source {
+        WallpaperSource::Playlist { playlist_id } => {
+            Ok(db::get_playlist(&state.db.lock(), playlist_id)?.is_some())
+        }
+        WallpaperSource::Workshop { wallpaper_id } => {
+            Ok(db::get_wallpaper(&state.db.lock(), wallpaper_id)?.is_some())
+        }
+        WallpaperSource::PhotoApi | WallpaperSource::None => Ok(true),
+    }
+}
+
+/// Persists `source` for `monitor_id`, rechecking its backing row exists
+/// under the same DB-lock hold (the single choke point for the
+/// playlist/workshop persist paths: a row deleted while this apply was
+/// being prepared — snapshot-then-show across awaits — must not be
+/// persisted as a dangling source). Fails closed: a DB read error aborts
+/// rather than persisting unverified.
+pub(crate) fn persist_monitor_source_checked(
+    state: &AppState,
+    monitor_id: &str,
+    source: &WallpaperSource,
+) -> Result<(), String> {
+    let conn = state.db.lock();
+    match source {
+        WallpaperSource::Playlist { playlist_id } => {
+            if db::get_playlist(&conn, playlist_id)?.is_none() {
+                return Err(format!("Playlist '{playlist_id}' not found"));
+            }
+        }
+        WallpaperSource::Workshop { wallpaper_id } => {
+            if db::get_wallpaper(&conn, wallpaper_id)?.is_none() {
+                return Err(format!("Wallpaper '{wallpaper_id}' is not in the library"));
+            }
+        }
+        WallpaperSource::PhotoApi | WallpaperSource::None => {}
+    }
+    db::set_monitor_source(&conn, monitor_id, source)?;
+    Ok(())
+}
+
+/// Persists a rollback source for `monitor_id` plus its previous
+/// `current_photo_id`, under ONE DB-lock hold and ONE transaction: the
+/// backing-row existence check for `preferred`, the source write, and the
+/// photo-assignment restore all land together or not at all. Checking
+/// existence in one lock scope and persisting in another let a playlist /
+/// wallpaper delete between the two scopes leave a dangling persisted
+/// source (and a `current_photo_id` restored separately could resurrect an
+/// assignment for a source that was already gone). When the preferred
+/// source's backing row is gone (or it never had one to lose), the
+/// `PhotoApi` fallback — which needs no backing row — is persisted in the
+/// same transaction instead. A DB read/write error aborts fail-closed:
+/// nothing is persisted and the caller keeps the source it committed
+/// before the failed show. Returns the source actually persisted.
+pub(crate) fn persist_monitor_source_checked_with_photo(
+    state: &AppState,
+    monitor_id: &str,
+    preferred: &WallpaperSource,
+    current_photo_id: Option<&str>,
+) -> Result<WallpaperSource, String> {
+    let mut conn = state.db.lock();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let preferred_exists = match preferred {
+        WallpaperSource::Playlist { playlist_id } => db::get_playlist(&tx, playlist_id)?.is_some(),
+        WallpaperSource::Workshop { wallpaper_id } => {
+            db::get_wallpaper(&tx, wallpaper_id)?.is_some()
+        }
+        WallpaperSource::PhotoApi | WallpaperSource::None => true,
+    };
+    let chosen = if preferred_exists {
+        preferred.clone()
+    } else {
+        WallpaperSource::PhotoApi
+    };
+    db::set_monitor_source(&tx, monitor_id, &chosen)?;
+    if let Some(photo_id) = current_photo_id {
+        tx.execute(
+            "UPDATE monitor_assignments SET current_photo_id = ?1 WHERE monitor_id = ?2",
+            rusqlite::params![photo_id, monitor_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(chosen)
+}
+
+/// Persists one monitor volume (and its routed span-source entry, when it
+/// draws through a different entry) in ONE transaction, so a failure of
+/// the routed write cannot leave the target persisted while the routed
+/// entry keeps its old value (the two persisted values — and, after a
+/// restart, the target/routed volumes — would diverge). The caller runs
+/// the host setters only after this commits.
+fn persist_monitor_volumes_atomic(
+    conn: &mut rusqlite::Connection,
+    monitor_id: &str,
+    routed: &str,
+    volume: f32,
+) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    crate::controls::persist_monitor_volume(&tx, monitor_id, volume)?;
+    if routed != monitor_id {
+        crate::controls::persist_monitor_volume(&tx, routed, volume)?;
+    }
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn settings_modes(state: &AppState) -> (IpcFitMode, IpcTransitionType) {
@@ -287,6 +696,13 @@ pub(crate) fn application_exe_path(
     if rel.is_empty() {
         return Err("project.json has no executable 'file'".into());
     }
+    // Windows ADS pattern (`file.exe:stream`): the spawned path must name
+    // the file itself, never a named stream of it that the default-data
+    // hash/containment checks cannot see.
+    #[cfg(windows)]
+    if rel.contains(':') {
+        return Err("Application executable 'file' must not name an alternate data stream".into());
+    }
     let exe = install_dir.join(rel);
     if !exe.is_file() || !crate::commands::library::is_strictly_within(&exe, install_dir) {
         return Err(format!(
@@ -294,6 +710,2291 @@ pub(crate) fn application_exe_path(
         ));
     }
     Ok(exe)
+}
+
+/// Settings-table key under which the user's trust for an Application wallpaper's executable
+/// is recorded. The value is a fingerprint of the executable (resolved path + a streaming
+/// SHA-256 of its *contents*), so replacing the program — even preserving size and mtime —
+/// invalidates earlier consent.
+fn application_trust_key(wallpaper_id: &str) -> String {
+    format!("trusted_application:{wallpaper_id}")
+}
+
+/// Minimal streaming SHA-256 (FIPS 180-4). `sha2` is only a transitive dependency (via
+/// Tauri), not a direct one, and this change is scoped to `commands/**`, so the digest is
+/// implemented here rather than pulling a new dependency in `Cargo.toml`.
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total: u64,
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8]) {
+        debug_assert_eq!(block.len(), 64);
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+            self.state[0],
+            self.state[1],
+            self.state[2],
+            self.state[3],
+            self.state[4],
+            self.state[5],
+            self.state[6],
+            self.state[7],
+        );
+        for i in 0..64 {
+            let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(sum1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = sum0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, value) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            self.compress(&data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buf_len != 56 {
+            self.update(&[0]);
+        }
+        // `update` counted the padding in `total`; write the length directly.
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            out.push_str(&format!("{word:08x}"));
+        }
+        out
+    }
+}
+
+/// Largest executable whose SHA-256 trust fingerprint is computed (512 MiB): hashing is
+/// synchronous file I/O, so async callers run it via `spawn_blocking` and the size is capped
+/// (and re-checked while reading, for a file that grows after the stat) instead of being
+/// unbounded.
+const MAX_APPLICATION_HASH_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Aggregate cap on the total bytes hashed for one fingerprint (the
+/// executable plus every companion): the per-file cap alone would allow
+/// 512 companions just under it each, turning one trust check/spawn into
+/// hundreds of GiB of hashing. Beyond this total the fingerprint is
+/// refused (fail closed) instead of hashing unbounded volume.
+const MAX_TOTAL_HASH_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Streaming SHA-256 of `reader`, hex-encoded, refusing more than
+/// [`MAX_APPLICATION_HASH_BYTES`].
+fn sha256_reader<R: std::io::Read>(mut reader: R) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 8192];
+    let mut total: u64 = 0;
+    loop {
+        let read = reader.read(&mut chunk).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_APPLICATION_HASH_BYTES {
+            return Err(format!(
+                "Executable is larger than {} MiB; refusing to fingerprint it",
+                MAX_APPLICATION_HASH_BYTES / (1024 * 1024)
+            ));
+        }
+        hasher.update(&chunk[..read]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+/// Streaming SHA-256 of a file's contents, hex-encoded (size-capped; see
+/// [`MAX_APPLICATION_HASH_BYTES`]). Retained for tests; production fingerprinting
+/// goes through [`hash_open_exe`] so the exe segment is never trusted alone.
+#[allow(dead_code)]
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let file = open_exe_no_follow(path)?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > MAX_APPLICATION_HASH_BYTES {
+        return Err(format!(
+            "Executable is larger than {} MiB; refusing to fingerprint it",
+            MAX_APPLICATION_HASH_BYTES / (1024 * 1024)
+        ));
+    }
+    sha256_reader(file)
+}
+
+/// Identity of one opened file (size + mtime everywhere, device/inode on Unix, volume
+/// serial + file index on Windows), used to prove the path about to be spawned is still
+/// the file that was hashed. Size+mtime alone would pass a same-size/mtime rename or
+/// hard-link swap on Windows, so the index is read from the opened handle
+/// (`GetFileInformationByHandle`'s `nFileIndex` + `dwVolumeSerialNumber`).
+#[derive(PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    /// ctime (change time) on Unix: an in-place content rewrite updates it
+    /// even when mtime is restored afterwards (`utimensat` cannot set
+    /// ctime), so the memo key below changes on a timestamp-restored
+    /// rewrite instead of serving the stale fingerprint.
+    #[cfg(unix)]
+    ctime_nsec: i128,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
+}
+
+impl FileIdentity {
+    /// Stable string form of this identity (size + mtime + device/inode or
+    /// volume/file-index), for the short-TTL fingerprint memo key.
+    fn fingerprint_key(&self) -> String {
+        let nanos = self
+            .modified
+            .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut key = format!("{}:{nanos}:", self.len);
+        #[cfg(unix)]
+        key.push_str(&format!("{}:{}:{}:", self.dev, self.ino, self.ctime_nsec));
+        #[cfg(windows)]
+        key.push_str(&format!("{}:{}:", self.volume_serial, self.file_index));
+        key
+    }
+}
+
+/// `(volume serial, file index)` of an opened file on Windows, from its handle.
+#[cfg(windows)]
+fn windows_file_index(file: &std::fs::File) -> Result<(u32, u64), String> {
+    use std::os::windows::io::AsRawHandle as _;
+    // Declared directly (kernel32) rather than via the `windows` crate: the
+    // `Win32_Storage_FileSystem` feature is not enabled for this crate, and
+    // `MetadataExt::file_index` is still unstable (`windows_by_handle`).
+    // The real 52-byte `BY_HANDLE_FILE_INFORMATION`: omitting the size/link
+    // fields shifted `file_index_high/low` onto `nFileSizeHigh/Low`, so the
+    // identity compared file sizes instead of file indexes.
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_time: [0; 2],
+        last_access_time: [0; 2],
+        last_write_time: [0; 2],
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    // SAFETY: `file` is a live opened handle; `info` is a valid out-pointer for the call.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let index = ((u64::from(info.file_index_high)) << 32) | u64::from(info.file_index_low);
+    Ok((info.volume_serial_number, index))
+}
+
+/// Identity of an already-opened file, read from that handle.
+fn file_identity_for_handle(file: &std::fs::File) -> Result<FileIdentity, String> {
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let (volume_serial, file_index) = windows_file_index(file)?;
+    Ok(FileIdentity {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ctime_nsec: {
+            use std::os::unix::fs::MetadataExt as _;
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec())
+        },
+        #[cfg(unix)]
+        dev: {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.dev()
+        },
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.ino()
+        },
+        #[cfg(windows)]
+        volume_serial,
+        #[cfg(windows)]
+        file_index,
+    })
+}
+
+/// Identity of the file `path` currently resolves to, read from a freshly opened handle
+/// (so Windows compares the volume/file index of the file behind the path, not just
+/// size+mtime from a path stat).
+fn file_identity_for_path(path: &Path) -> Result<FileIdentity, String> {
+    let file = open_exe_no_follow(path)?;
+    file_identity_for_handle(&file)
+}
+
+/// Opens an executable without following symlinks and without ever blocking on
+/// a FIFO/device in place of the file: `path` is canonicalized first (the
+/// `photo_preview` walk requires a canonical path and refuses symlink
+/// components), then opened via `crate::photo_preview::open_no_follow_sync`
+/// (`O_NOFOLLOW | O_NONBLOCK` component walk on Unix; reparse/device-refusing
+/// `CreateFileW` on Windows). A non-regular open result (a FIFO swapped in
+/// after the caller's checks) is refused from its metadata before any read.
+fn open_exe_no_follow(path: &Path) -> Result<std::fs::File, String> {
+    let canon = path.canonicalize().map_err(|e| e.to_string())?;
+    let file = crate::photo_preview::open_no_follow_sync(&canon).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!(
+            "{} is not a regular file; refusing to open it",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+
+/// Short-TTL memo for [`hash_open_exe_inner`]: trust, playability and prompt
+/// checks for the same executable can land milliseconds apart, and re-hashing
+/// up to 512 MiB several times per apply is wasteful. Keyed by (canonical
+/// path, exe identity incl. Unix ctime, companion listing hash of rel-path +
+/// per-file size/mtime/inode) and expiring after [`FINGERPRINT_CACHE_TTL`].
+/// Honest residual: the key is metadata, not content proof — on Unix a
+/// same-size in-place rewrite that also restores mtime still moves ctime, so
+/// the key changes; on Windows there is no ctime in the identity (len +
+/// mtime + volume/file index only) and a metadata-preserving rewrite cannot
+/// be distinguished by the key at all. The memo is therefore never consulted
+/// or populated on Windows (`allow_memo` is forced off there in
+/// `hash_open_exe_inner`), and it is never consulted on the spawn path on
+/// any platform: spawning always re-hashes the executable and companions
+/// from content (`allow_memo = false` in `start_wallpaper_runtime`). On
+/// Windows every fingerprint additionally re-hashes exe + companions after
+/// the first pass and requires the two content fingerprints to agree (see
+/// the Windows verify pass in `hash_open_exe_inner`), so no metadata-only
+/// check can authorize launching different bytes than the ones hashed.
+const FINGERPRINT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+static FINGERPRINT_CACHE: LazyLock<
+    parking_lot::Mutex<HashMap<PathBuf, (std::time::Instant, String, String)>>,
+> = LazyLock::new(Default::default);
+
+fn fingerprint_cache_get(canon: &Path, key: &str) -> Option<String> {
+    let cache = FINGERPRINT_CACHE.lock();
+    let (expires, cached_key, fingerprint) = cache.get(canon)?;
+    (cached_key == key && *expires > std::time::Instant::now()).then(|| fingerprint.clone())
+}
+
+fn fingerprint_cache_put(canon: &Path, key: &str, fingerprint: &str) {
+    let mut cache = FINGERPRINT_CACHE.lock();
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(
+        canon.to_path_buf(),
+        (
+            std::time::Instant::now() + FINGERPRINT_CACHE_TTL,
+            key.to_string(),
+            fingerprint.to_string(),
+        ),
+    );
+}
+
+/// Opens `exe` once, hashes it *from that handle*, and verifies the handle still describes
+/// the same file afterwards (and that `exe` still resolves to it). Returns the trust
+/// fingerprint and the handle's identity, so a spawner can re-verify the path immediately
+/// before launching. Residual window: the OS spawn API takes a path, not our handle, so a
+/// symlink swap between the final stat and the exec itself cannot be fully excluded on every
+/// platform (on Unix a `/dev/fd` exec would close it, but is not portable); the identity +
+/// hash recheck makes the window a bare stat-to-exec race instead of a whole hash duration.
+#[allow(dead_code)] // test-only wrapper (production uses the inner fn)
+fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
+    hash_open_exe_inner(exe, None, true)
+}
+
+/// `install_root` (when given) bounds the companion walk: ancestors of the
+/// exe's folder up to the install root are walked too (see
+/// [`companion_candidates`]). `allow_memo = false` always re-hashes from
+/// content and neither reads nor populates the memo — the spawn path.
+fn hash_open_exe_inner(
+    exe: &Path,
+    install_root: Option<&Path>,
+    allow_memo: bool,
+) -> Result<(String, FileIdentity), String> {
+    // Windows has no ctime to bind the memo key to content changes: a
+    // same-size in-place rewrite with restored mtime keeps the metadata key
+    // (len + mtime + volume/file index) identical, so a memo hit could
+    // return a stale fingerprint for different bytes. Never consult or
+    // populate the memo on Windows — hash from content regardless (the
+    // Windows verify pass below then binds the result to a second content
+    // pass). Runtime `cfg!` (not `#[cfg]`) so the block below type-checks
+    // on every platform.
+    let allow_memo = allow_memo && !cfg!(windows);
+    // Bind the fingerprint to the *canonical* executable path (symlinks and
+    // swapped path components resolved), never the caller's spelling: two
+    // spellings of different files must not share a fingerprint, and the
+    // same file reached through a symlink must not mint a second one.
+    let canon = exe.canonicalize().map_err(|e| e.to_string())?;
+    // Two passes at most: a cache hit whose identity/listing recheck moved, or
+    // a post-hash re-enumeration that disagrees with the key the hashing used,
+    // recomputes once from a fresh enumeration instead of trusting either.
+    for _attempt in 0..2 {
+        // Enumerate companions (bounded walk, no canonicalization per entry) and stat
+        // the exe *before* the memo lookup, so a cache hit still costs a fresh
+        // identity + listing pass — only the content hashing is memoized.
+        let candidates = companion_candidates(&canon, install_root)?;
+        let key_identity = file_identity_for_path(&canon)?;
+        let listing_key = companion_listing_key(&candidates);
+        let cache_key = format!("{}|{}", key_identity.fingerprint_key(), listing_key);
+        if allow_memo {
+            if let Some(cached) = fingerprint_cache_get(&canon, &cache_key) {
+                // Cache-hit identity compared to the key identity (and the listing
+                // rechecked by re-enumeration): any mismatch recomputes below.
+                let identity = file_identity_for_path(&canon)?;
+                let listing_now =
+                    companion_listing_key(&companion_candidates(&canon, install_root)?);
+                if identity == key_identity && listing_now == listing_key {
+                    return Ok((cached, identity));
+                }
+                continue;
+            }
+        }
+        let mut file = open_exe_no_follow(&canon)?;
+        let identity = file_identity_for_handle(&file)?;
+        if identity.len > MAX_APPLICATION_HASH_BYTES {
+            return Err(format!(
+                "Executable is larger than {} MiB; refusing to fingerprint it",
+                MAX_APPLICATION_HASH_BYTES / (1024 * 1024)
+            ));
+        }
+        let hex = sha256_reader(&mut file)?;
+        if file_identity_for_handle(&file)? != identity {
+            return Err("Application executable changed while it was being checked".into());
+        }
+        if file_identity_for_path(&canon)? != identity {
+            return Err("Application executable changed while it was being checked".into());
+        }
+        // An Application executable can load companion libraries from its own
+        // folder (recursively, e.g. Unity `<stem>_Data/Plugins`) and launch sibling
+        // executables, so hashing only the executable would leave the trusted code
+        // incomplete: a swapped DLL beside a trusted exe would still spawn. Bind
+        // the relative paths + content hashes of every loadable companion
+        // (.dll/.dylib/.so) and sibling executable (.exe, or an executable-bit
+        // binary on Unix such as a Mach-O helper) under the exe's folder. The
+        // exe's own `sha256:` segment stays last (the frontend extracts the exe
+        // hex after the final `sha256:` for display compare only; trust storage
+        // compares the *full* fingerprint — see `application_set_trusted`).
+        let companions = companion_library_fingerprints(&canon, &candidates, identity.len)?;
+        let companions_segment = companions
+            .iter()
+            .map(|(name, hash)| format!("{}={hash}", escape_fingerprint_name(name)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let fingerprint = format!("{}|lib:{companions_segment}|sha256:{hex}", canon.display());
+        // Post-hash re-enumeration: the listing key (and the exe identity in
+        // the cache key) must still be the ones the hashing above used. A
+        // companion appearing, vanishing or changing after its own hash would
+        // otherwise return — and cache — a fingerprint for a folder that no
+        // longer matches it. One recompute, then refuse.
+        let key_now = format!(
+            "{}|{}",
+            file_identity_for_path(&canon)?.fingerprint_key(),
+            companion_listing_key(&companion_candidates(&canon, install_root)?)
+        );
+        if key_now != cache_key {
+            continue;
+        }
+        if cfg!(windows) {
+            // Windows identity is metadata-only (len + mtime + volume/file
+            // index — no ctime an in-place rewrite would move), so the
+            // metadata rechecks above cannot detect a same-size,
+            // mtime-restored rewrite landing after the exe hash but
+            // before/during the companion hashes, or a companion rewrite
+            // landing after its own hash. Bind the identity to content:
+            // re-enumerate, re-hash every companion, then re-hash the exe
+            // from a fresh handle (exe last, so a rewrite during the
+            // companion pass is caught by the exe comparison), and require
+            // the recomputed fingerprint to equal the first pass. The
+            // content fingerprint is the identity key here, not metadata.
+            // A mismatch retries once from a fresh enumeration, then the
+            // loop exhausts and refuses closed. Residual: a rewrite landing
+            // after the final exe read but before the OS spawn (which takes
+            // a path, not the handle) is the documented stat-to-exec gap;
+            // the spawn site re-hashes once more immediately before spawn.
+            let verify_candidates = companion_candidates(&canon, install_root)?;
+            let verify_companions =
+                companion_library_fingerprints(&canon, &verify_candidates, identity.len)?;
+            let verify_segment = verify_companions
+                .iter()
+                .map(|(name, hash)| format!("{}={hash}", escape_fingerprint_name(name)))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut verify_file = open_exe_no_follow(&canon)?;
+            let verify_hex = sha256_reader(&mut verify_file)?;
+            let verify_fingerprint = format!(
+                "{}|lib:{verify_segment}|sha256:{verify_hex}",
+                canon.display()
+            );
+            if verify_fingerprint != fingerprint {
+                continue;
+            }
+        }
+        if allow_memo {
+            fingerprint_cache_put(&canon, &cache_key, &fingerprint);
+        }
+        return Ok((fingerprint, identity));
+    }
+    Err("Application executable or companion changed while it was being checked".into())
+}
+
+/// Escapes the fingerprint separators in a companion file name so the
+/// segment cannot be forged by a crafted name.
+fn escape_fingerprint_name(name: &str) -> String {
+    name.replace('%', "%25")
+        .replace('|', "%7C")
+        .replace(',', "%2C")
+        .replace('=', "%3D")
+}
+
+/// One companion file bound into the fingerprint: `rel` is its `/`-joined path
+/// relative to the canonical exe dir (stable across spellings), `path` is
+/// `<canon exe dir>/<rel>` built from real directory entries — never a stored
+/// canonical target, so a symlinked companion cannot smuggle outside content
+/// under a trusted name (re-verified at hash time).
+struct CompanionCandidate {
+    rel: String,
+    path: PathBuf,
+    /// Canonical target hashed for this candidate: identical to `path`
+    /// for ordinary files, but for a candidate reached through a
+    /// symlinked directory it is the resolved target path. The `rel`
+    /// name stays bound in the fingerprint, and hash time re-verifies
+    /// that `path` still canonicalizes to exactly this target.
+    hash_path: PathBuf,
+}
+
+/// Folds `name` for extension comparison against the ASCII companion
+/// suffixes: ASCII chars lowercase directly, other chars go through
+/// `char::to_lowercase`, and the two letters whose Unicode lowercase is
+/// themselves but whose Windows/NTFS uppercase is ASCII — `ſ` (U+017F,
+/// upcases to `S`) and `ı` (U+0131, upcases to `I`) — map explicitly to
+/// `s`/`i`. An ASCII-only fold misses those, so `helper.pſ1` or
+/// `app.exe.confıg` would evade classification while NTFS resolves the
+/// canonical ASCII name (`.ps1`/`.config`) and the loader still loads it.
+fn fold_companion_name(name: &str) -> String {
+    let mut folded = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            'ſ' => folded.push('s'),
+            'ı' => folded.push('i'),
+            _ if c.is_ascii() => folded.push(c.to_ascii_lowercase()),
+            _ => folded.extend(c.to_lowercase()),
+        }
+    }
+    folded
+}
+
+/// Whether `name` names loadable code (.dll/.dylib/.so, incl. versioned .so).
+fn is_loadable_companion_name(name: &str) -> bool {
+    let lower = fold_companion_name(name);
+    lower.ends_with(".dll")
+        || lower.ends_with(".dylib")
+        || lower.ends_with(".so")
+        || lower.contains(".so.")
+}
+
+/// Whether `name` names a sibling executable by extension (Windows
+/// .exe/.com helpers and the script extensions a main process can hand to a
+/// script host: .bat/.cmd batch, .ps1 PowerShell scripts plus the module
+/// system around them — .psm1 module scripts, .psd1 module manifests (whose
+/// `RootModule` key can redirect loading to a module script/binary, so the
+/// manifest text itself is fingerprint-bound), .ps1xml type/format data and
+/// .psc1 script catalogs, .cdxml command-discovery documents and .pssc
+/// session-configuration files (both can redirect a PowerShell host to
+/// script/binary entry points), .psrc PowerShell role-capability files
+/// (FunctionDefinitions/ScriptsToProcess/VisibleExternalCommands can each
+/// name script/binary entry points a host loads) — .vbs/.vbe and .js/.jse
+/// Windows Script Host, .wsf/.wsh WSH files plus .sct/.wsc (the WSH
+/// scriptlet/component files a bound .wsf/.hta loads as plain-text script),
+/// and .hta HTML applications —
+/// plus the loader-redirect text files: .manifest external assembly
+/// manifests (the loader reads the manifest beside the exe, and its
+/// contents can redirect loading), .config (subsumes the `<exe>.config`
+/// form: .NET binder redirects — assembly binding redirects and file/http
+/// `codeBase` entries in `<exe>.config` name the assemblies the binder
+/// loads, so the config text is fingerprint-bound; this classifier is
+/// name-only and cannot compare stems against the exe, so any sibling
+/// `.config` is bound — over-inclusion only hashes a file, never executes
+/// it), .msc MMC console files (a PATHEXT executable extension: the
+/// console XML names snap-ins a host loads), and the .NET apphost
+/// companions .deps.json/.runtimeconfig.json/.runtimeconfig.dev.json (the
+/// host reads them beside the exe automatically; deps probing paths and
+/// runtimeconfig redirects can point loading elsewhere, so the text is
+/// fingerprint-bound like .config).
+/// Non-native code containers and interpreter scripts are bound too: .asar
+/// Electron archives and .jar Java archives (both can carry/extract code a
+/// host loads), .wasm WebAssembly modules, .pyc Python bytecode, and the
+/// text script formats an interpreter or script host can be handed by path —
+/// .py/.lua plus the other obvious interpreter scripts .rb/.pl/.php and the
+/// shells .sh/.bash/.zsh. Magic-byte probing cannot see these (text and
+/// archive payloads have no loadable-image signature), so the name-based
+/// fingerprint binding is the enforcement for them.
+/// Every name classified here is both hashed into the fingerprint by the
+/// companion walk and fail-closed when found under a skipped folder by the
+/// skipped-dir probe — the two call sites share this one classification.
+fn is_executable_companion_name(name: &str) -> bool {
+    let lower = fold_companion_name(name);
+    lower.ends_with(".exe")
+        || lower.ends_with(".com")
+        || lower.ends_with(".bat")
+        || lower.ends_with(".cmd")
+        || lower.ends_with(".ps1")
+        || lower.ends_with(".psm1")
+        || lower.ends_with(".psd1")
+        || lower.ends_with(".ps1xml")
+        || lower.ends_with(".psc1")
+        || lower.ends_with(".cdxml")
+        || lower.ends_with(".pssc")
+        || lower.ends_with(".psrc")
+        || lower.ends_with(".manifest")
+        || lower.ends_with(".config")
+        || lower.ends_with(".vbs")
+        || lower.ends_with(".vbe")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jse")
+        || lower.ends_with(".wsf")
+        || lower.ends_with(".wsh")
+        || lower.ends_with(".sct")
+        || lower.ends_with(".wsc")
+        || lower.ends_with(".hta")
+        || lower.ends_with(".msc")
+        || lower.ends_with(".deps.json")
+        || lower.ends_with(".runtimeconfig.json")
+        || lower.ends_with(".runtimeconfig.dev.json")
+        || lower.ends_with(".asar")
+        || lower.ends_with(".jar")
+        || lower.ends_with(".wasm")
+        || lower.ends_with(".pyc")
+        || lower.ends_with(".py")
+        || lower.ends_with(".lua")
+        || lower.ends_with(".rb")
+        || lower.ends_with(".pl")
+        || lower.ends_with(".php")
+        || lower.ends_with(".sh")
+        || lower.ends_with(".bash")
+        || lower.ends_with(".zsh")
+}
+
+/// Whether leading `bytes` identify loadable code by magic, regardless of
+/// file name/extension: ELF, Mach-O (incl. fat/fat64), or a PE/DOS image
+/// (`MZ` — the PE signature offset check is deliberately not required:
+/// over-including a file that merely starts with `MZ` only hashes it,
+/// never executes it). Name-based classification alone cannot be trusted:
+/// a library renamed to an innocuous name is still loaded by path.
+fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0x7f, b'E', b'L', b'F']) {
+        return true;
+    }
+    const MACHO_MAGICS: [&[u8]; 6] = [
+        &[0xfe, 0xed, 0xfa, 0xce],
+        &[0xce, 0xfa, 0xed, 0xfe],
+        &[0xfe, 0xed, 0xfa, 0xcf],
+        &[0xcf, 0xfa, 0xed, 0xfe],
+        &[0xca, 0xfe, 0xba, 0xbe],
+        &[0xca, 0xfe, 0xba, 0xbf],
+    ];
+    if MACHO_MAGICS.iter().any(|magic| bytes.starts_with(magic)) {
+        return true;
+    }
+    bytes.starts_with(b"MZ")
+}
+
+/// Reads just enough of `path` to classify it by magic bytes. Only regular
+/// files (per a fresh metadata stat, so a FIFO/device swapped onto the
+/// path cannot block the probe) are opened, and classification failure
+/// (unreadable, vanished) reads as "not loadable": hash time binds any
+/// candidate that *is* included, and an unreadable innocuous file cannot
+/// be loaded by the executable either.
+fn file_has_loadable_magic(path: &Path) -> bool {
+    use std::io::Read as _;
+    // Never a plain `File::open` on this path: a FIFO/device swapped in
+    // between the metadata stat and the open would block forever on a
+    // synchronous open. Unix opens `O_NOFOLLOW | O_NONBLOCK` (the caller
+    // passes a canonical target for symlinks, so the no-follow final
+    // component is safe) and refuses anything that is not a regular file
+    // from the opened handle; Windows uses the crate's no-follow helper
+    // (`open_no_follow_sync`: reparse/device attributes refused pre- and
+    // post-open, final path verified) on the canonical target, so no plain
+    // sync open on unverified attributes remains anywhere in the probe.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(target_os = "macos")]
+        const MAGIC_OPEN_FLAGS: i32 = 0x0100 | 0x0004 | 0x0100_0000; // NOFOLLOW|NONBLOCK|CLOEXEC
+        #[cfg(target_os = "linux")]
+        const MAGIC_OPEN_FLAGS: i32 = 0x2_0000 | 0x0800 | 0x8_0000;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const MAGIC_OPEN_FLAGS: i32 = 0;
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(MAGIC_OPEN_FLAGS)
+            .open(path)
+        else {
+            return false;
+        };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return false,
+            }
+        }
+        return bytes_have_loadable_magic(&buf[..filled]);
+    }
+    #[cfg(windows)]
+    {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+            return false;
+        }
+        // No plain `File::open` (and no probe-drop-then-reopen either): a
+        // pipe/device swapped onto the path between any check and a sync
+        // open would block the fingerprint/spawn indefinitely. Use the
+        // crate's no-follow helper on the canonical target: it refuses
+        // reparse-point/device attributes before opening, opens with
+        // `FILE_FLAG_OPEN_REPARSE_POINT` so a swapped-in symlink opens as
+        // itself (then refused), rechecks the handle attributes, and
+        // verifies the handle's final path — a non-regular swap never
+        // reaches a blocking read.
+        let Ok(canon) = path.canonicalize() else {
+            return false;
+        };
+        let Ok(mut file) = crate::photo_preview::open_no_follow_sync(&canon) else {
+            return false;
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return false,
+            }
+        }
+        return bytes_have_loadable_magic(&buf[..filled]);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return false;
+        }
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut buf = [0u8; 64];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return false,
+            }
+        }
+        bytes_have_loadable_magic(&buf[..filled])
+    }
+}
+
+/// Windows: whether the file at `path` carries any named alternate data
+/// streams (anything besides the default `:$DATA`). ADS content is
+/// loadable by path (`helper.txt:evil`) while invisible to a directory
+/// listing and to the main file's hash, so presence of a named stream
+/// fails the fingerprint closed at the call sites below.
+#[cfg(windows)]
+fn windows_has_named_alternate_stream(path: &Path) -> Result<bool, String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+
+    #[repr(C)]
+    struct Win32FindStreamData {
+        stream_size: i64,
+        c_stream_name: [u16; 296],
+    }
+    extern "system" {
+        fn FindFirstStreamW(
+            file_name: *const u16,
+            info_level: u32,
+            find_stream_data: *mut Win32FindStreamData,
+            flags: u32,
+        ) -> *mut c_void;
+        fn FindNextStreamW(
+            find_handle: *mut c_void,
+            find_stream_data: *mut Win32FindStreamData,
+        ) -> i32;
+        fn FindClose(find_handle: *mut c_void) -> i32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data = Win32FindStreamData {
+        stream_size: 0,
+        c_stream_name: [0; 296],
+    };
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path and `data` a
+    // valid out-buffer for the query; the returned handle (when valid)
+    // is closed before returning.
+    let handle = unsafe { FindFirstStreamW(wide.as_ptr(), 0, &mut data, 0) };
+    if handle.is_null() || handle as isize == -1 {
+        // Fail closed: an enumeration error must never read as "no named
+        // streams" (the call sites turn this into a fingerprint refusal).
+        return Err(format!(
+            "could not enumerate alternate data streams of {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut found = false;
+    loop {
+        let end = data
+            .c_stream_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.c_stream_name.len());
+        let name = String::from_utf16_lossy(&data.c_stream_name[..end]);
+        if name != ":$DATA" {
+            found = true;
+            break;
+        }
+        // SAFETY: `handle` is the live stream-enumeration handle and
+        // `data` a valid out-buffer for the next record.
+        if unsafe { FindNextStreamW(handle, &mut data) } == 0 {
+            let err = std::io::Error::last_os_error();
+            // `ERROR_HANDLE_EOF` (1717) is the documented end-of-streams
+            // result; anything else is a failed enumeration, fail closed.
+            if err.raw_os_error() == Some(1717) {
+                break;
+            }
+            // SAFETY: `handle` came from `FindFirstStreamW` above and is
+            // closed once on this path.
+            unsafe { FindClose(handle) };
+            return Err(format!(
+                "could not enumerate alternate data streams of {}: {err}",
+                path.display()
+            ));
+        }
+    }
+    // SAFETY: `handle` came from `FindFirstStreamW` above and is closed once.
+    unsafe { FindClose(handle) };
+    Ok(found)
+}
+
+/// Whether a skipped subtree (a dot-directory, or a directory past the walk
+/// depth cap) holds any loadable/sibling-executable file. Bounded like the
+/// main walk: a subtree too large to prove clean fails closed (the caller
+/// turns the error into a fingerprint refusal) instead of being silently
+/// omitted from the fingerprint. Symlinked directories are descended here
+/// too (bounded by the shared budget below and a visited set, so a link
+/// loop terminates in the budget error, never a hang). `probe_total` is
+/// the caller's cumulative entry budget across *all* skipped dirs in one
+/// walk: many skipped folders each just under a per-dir cap must not add
+/// up to unbounded probing work.
+fn skipped_dir_contains_loadable(dir: &Path, probe_total: &mut usize) -> Result<bool, String> {
+    const MAX_PROBE_ENTRIES: usize = 16_384;
+    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    if let Ok(canon) = dir.canonicalize() {
+        visited.insert(canon);
+    }
+    while let Some(cur) = stack.pop() {
+        for entry in std::fs::read_dir(&cur).map_err(|e| e.to_string())? {
+            *probe_total += 1;
+            if *probe_total > MAX_PROBE_ENTRIES {
+                return Err(format!(
+                    "Executable folder has more than {MAX_PROBE_ENTRIES} entries under skipped folders; refusing to fingerprint it"
+                ));
+            }
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            if kind.is_symlink() {
+                // A symlinked directory inside the skipped subtree is
+                // descended (bounded): its loadables are just as skipped
+                // from the fingerprint as real-subdir ones.
+                if let Ok(resolved) = entry.path().canonicalize() {
+                    if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir())
+                        && visited.insert(resolved)
+                    {
+                        stack.push(entry.path());
+                        continue;
+                    }
+                }
+            }
+            if !(kind.is_file() || kind.is_symlink()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            #[cfg(unix)]
+            let exec_bit = kind.is_file()
+                && entry
+                    .metadata()
+                    .map(|m| {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        m.permissions().mode() & 0o111 != 0
+                    })
+                    .unwrap_or(false);
+            #[cfg(not(unix))]
+            let exec_bit = false;
+            if is_loadable_companion_name(&name) || is_executable_companion_name(&name) || exec_bit
+            {
+                return Ok(true);
+            }
+            #[cfg(windows)]
+            {
+                // All companions, symlinks included: a symlink's ADS live
+                // on its resolved target, so probe that path (regular
+                // files only — a resolved directory has no file streams
+                // to smuggle and is handled by the dir walk above).
+                let ads_path =
+                    if kind.is_symlink() {
+                        entry.path().canonicalize().ok().filter(|resolved| {
+                            std::fs::metadata(resolved).is_ok_and(|m| m.is_file())
+                        })
+                    } else if kind.is_file() {
+                        Some(entry.path())
+                    } else {
+                        None
+                    };
+                if let Some(ads_path) = ads_path {
+                    if windows_has_named_alternate_stream(&ads_path)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            // Magic-byte classification (regular files by their own
+            // bytes; a symlink by its canonical target's bytes).
+            let magic_probe_path = if kind.is_symlink() {
+                entry.path().canonicalize().ok()
+            } else {
+                Some(entry.path())
+            };
+            if magic_probe_path.is_some_and(|probe| file_has_loadable_magic(&probe)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Companion candidates for the canonical exe: loadable libraries and
+/// sibling executables, found by a bounded recursive walk (depth and total
+/// entries capped *during* the walk, so a huge folder aborts early).
+/// Classification is by name *or* exec-bit *or* magic bytes
+/// ([`file_has_loadable_magic`]) regardless of name, and on Windows a
+/// regular file carrying a named alternate data stream fails closed
+/// (see [`windows_has_named_alternate_stream`]).
+///
+/// The walk root is the exe's folder, extended to `install_root` when the
+/// caller provides one and the exe sits inside it: ancestors of the exe
+/// folder up to the install root are walked too (an exe in `bin/` can
+/// load from a sibling `lib/`), with relative paths taken from the root
+/// and the depth cap grown by the exe's depth below the root. Without a
+/// usable install root the walk stays at the exe folder (the historical
+/// behavior). Symlinked directories are descended bounded (visited
+/// canonical targets + the same depth/entry caps; candidates under them
+/// are hashed by canonical target with their walked name bound — see
+/// [`CompanionCandidate::hash_path`]). Dot-directories are skipped —
+/// unless a skipped subtree (dot-directory or past the depth cap)
+/// contains loadable code, which fails closed instead of silently
+/// omitting it (see [`skipped_dir_contains_loadable`]); dot-directories
+/// on the path from the walk root down to the exe folder itself are
+/// descended, never skipped. Sorted by relative path for a stable
+/// fingerprint. A symlinked *file* candidate fails closed (its content
+/// would live outside the trusted folder under this name), except a
+/// symlink alias of the main executable itself, which the exe hash
+/// already binds.
+fn companion_candidates(
+    canon: &Path,
+    install_root: Option<&Path>,
+) -> Result<Vec<CompanionCandidate>, String> {
+    const MAX_COMPANION_LIBRARIES: usize = 512;
+    const MAX_WALK_ENTRIES: usize = 16_384;
+    const MAX_WALK_DEPTH: usize = 6;
+    let Some(exe_dir) = canon.parent() else {
+        return Ok(Vec::new());
+    };
+    // Walk root + exe-relative prefix: with a usable install root the
+    // walk starts there (ancestors of the exe folder included); the
+    // exe folder's own relative prefix exempts its ancestor chain from
+    // the dot-directory/depth skips below.
+    let (walk_root, max_depth, exe_rel_dir) = match install_root
+        .and_then(|root| root.canonicalize().ok())
+        .filter(|root| exe_dir == root.as_path() || exe_dir.starts_with(root))
+    {
+        Some(root) => {
+            let rel = exe_dir
+                .strip_prefix(&root)
+                .unwrap_or_else(|_| Path::new(""))
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let depth_below = rel.split('/').filter(|part| !part.is_empty()).count();
+            (root, depth_below + MAX_WALK_DEPTH, rel)
+        }
+        None => (exe_dir.to_path_buf(), MAX_WALK_DEPTH, String::new()),
+    };
+    let mut candidates: Vec<CompanionCandidate> = Vec::new();
+    let mut total_entries = 0usize;
+    // Cumulative skipped-subtree probe entries across every skipped dir.
+    let mut probe_total = 0usize;
+    // Canonical directories already descended through a symlink (loops).
+    let mut visited_symlink_dirs: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+    if let Ok(canon_root) = walk_root.canonicalize() {
+        visited_symlink_dirs.insert(canon_root);
+    }
+    // (directory, relative prefix, depth of this directory below the walk root)
+    let mut stack: Vec<(PathBuf, String, usize)> =
+        vec![(walk_root.to_path_buf(), String::new(), 0)];
+    while let Some((cur, prefix, depth)) = stack.pop() {
+        // Stream the directory: count (and abort over the cap) *during* the
+        // walk, before collecting anything — a huge folder must not be fully
+        // materialized and sorted first. Candidate order needs no per-directory
+        // sort: the final list is sorted by relative path below.
+        for entry in std::fs::read_dir(&cur).map_err(|e| e.to_string())? {
+            total_entries += 1;
+            if total_entries > MAX_WALK_ENTRIES {
+                return Err(format!(
+                    "Executable folder has more than {MAX_WALK_ENTRIES} entries; refusing to fingerprint it"
+                ));
+            }
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            // On the walk-root → exe-folder chain, descend regardless of
+            // dot-name/depth (the exe itself lives under there).
+            let on_exe_path = !exe_rel_dir.is_empty()
+                && (exe_rel_dir == rel || exe_rel_dir.starts_with(&format!("{rel}/")));
+            if kind.is_dir() {
+                if on_exe_path || (!name.starts_with('.') && depth < max_depth) {
+                    stack.push((entry.path(), rel, depth + 1));
+                } else if skipped_dir_contains_loadable(&entry.path(), &mut probe_total)? {
+                    // A skipped subtree (dot-directory / past the depth cap)
+                    // holding loadable code must fail closed: silently omitting
+                    // it would bind a fingerprint that does not cover code the
+                    // executable can actually load.
+                    return Err(format!(
+                        "Executable folder contains loadable companions under skipped folder {rel}; refusing to fingerprint it"
+                    ));
+                }
+                continue;
+            }
+            if kind.is_symlink() {
+                // A symlinked directory is descended bounded (canonical
+                // target visited-set + the global depth/entry caps):
+                // code it points at is loadable through the link name
+                // exactly like a real subfolder's. Candidates under it
+                // keep their walked relative name and are hashed by
+                // canonical target (see `hash_path` at push time).
+                if let Ok(resolved) = entry.path().canonicalize() {
+                    if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+                        if visited_symlink_dirs.contains(&resolved) {
+                            continue;
+                        }
+                        if on_exe_path || (!name.starts_with('.') && depth < max_depth) {
+                            visited_symlink_dirs.insert(resolved);
+                            stack.push((entry.path(), rel, depth + 1));
+                        } else if skipped_dir_contains_loadable(&entry.path(), &mut probe_total)? {
+                            return Err(format!(
+                                "Executable folder contains loadable companions under skipped folder {rel}; refusing to fingerprint it"
+                            ));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if !(kind.is_file() || kind.is_symlink()) {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                // All companions, symlinks included: a symlink's ADS live
+                // on its resolved target, so probe that path (regular
+                // files only). Checking only `kind.is_file()` would let
+                // a symlinked companion (e.g. an exe alias) smuggle a
+                // named stream past the fingerprint.
+                let ads_path =
+                    if kind.is_symlink() {
+                        entry.path().canonicalize().ok().filter(|resolved| {
+                            std::fs::metadata(resolved).is_ok_and(|m| m.is_file())
+                        })
+                    } else if kind.is_file() {
+                        Some(entry.path())
+                    } else {
+                        None
+                    };
+                if let Some(ads_path) = ads_path {
+                    if windows_has_named_alternate_stream(&ads_path)? {
+                        return Err(format!(
+                            "Companion {rel} carries a named alternate data stream; refusing to fingerprint it"
+                        ));
+                    }
+                }
+            }
+            // Executable-bit binaries (Mach-O helpers on Unix) count as sibling
+            // executables alongside .exe files; both are launchable by the main
+            // process, so both belong in the fingerprint.
+            #[cfg(unix)]
+            let exec_bit = kind.is_file()
+                && entry
+                    .metadata()
+                    .map(|m| {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        m.permissions().mode() & 0o111 != 0
+                    })
+                    .unwrap_or(false);
+            #[cfg(not(unix))]
+            let exec_bit = false;
+            // Magic-byte classification regardless of name: a regular
+            // file by its own bytes, a symlink by its canonical target's
+            // bytes (a symlinked *file* classified this way is then
+            // refused below unless it aliases the exe itself).
+            let magic = if kind.is_file() {
+                file_has_loadable_magic(&entry.path())
+            } else {
+                entry
+                    .path()
+                    .canonicalize()
+                    .is_ok_and(|resolved| file_has_loadable_magic(&resolved))
+            };
+            if !(is_loadable_companion_name(&name)
+                || is_executable_companion_name(&name)
+                || exec_bit
+                || magic)
+            {
+                continue;
+            }
+            let path = entry.path();
+            if kind.is_symlink() {
+                // Only an alias of the main exe itself is benign (the exe hash
+                // already binds that file under its canonical name).
+                match path.canonicalize() {
+                    Ok(resolved) if resolved == canon => continue,
+                    _ => {
+                        return Err(format!(
+                            "Companion {rel} is a symbolic link; refusing to fingerprint it"
+                        ))
+                    }
+                }
+            }
+            if path == canon {
+                continue;
+            }
+            // The companion cap is checked only after every exclusion above
+            // (the main exe itself and its symlink aliases): counting those
+            // would falsely refuse a folder with exactly the cap's worth of
+            // real companions whenever the exe enumerated after them.
+            if candidates.len() >= MAX_COMPANION_LIBRARIES {
+                return Err(format!(
+                    "Executable folder has more than {MAX_COMPANION_LIBRARIES} companion libraries; refusing to fingerprint it"
+                ));
+            }
+            // Canonical target for hashing (see `hash_path`): under a
+            // symlinked directory this resolves outside the walked
+            // lexical path; ordinary files resolve to themselves. A
+            // canonicalize failure keeps the lexical path and hash time
+            // refuses the candidate closed.
+            let hash_path = path.canonicalize().unwrap_or_else(|_| path.clone());
+            candidates.push(CompanionCandidate {
+                rel,
+                path,
+                hash_path,
+            });
+        }
+    }
+    candidates.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(candidates)
+}
+
+/// Listing key for the fingerprint memo: a hash over each candidate's relative
+/// path plus its (size, mtime, device/inode) identity, so any companion
+/// appearing, vanishing or being replaced changes the key (and a metadata
+/// failure folds in as a marker rather than silently matching). On Windows
+/// the identity is (volume serial, file index, size, mtime) read through the
+/// candidate's handle (`BY_HANDLE_FILE_INFORMATION`): size+mtime alone would
+/// pass a same-size/mtime replace and serve a stale memo hit.
+fn companion_listing_key(candidates: &[CompanionCandidate]) -> String {
+    let mut hasher = Sha256::new();
+    for candidate in candidates {
+        let identity = match std::fs::symlink_metadata(&candidate.path) {
+            Ok(meta) => {
+                let nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    // ctime included: a rewrite with restored mtime still
+                    // moves ctime (and usually the inode), changing the key.
+                    let ctime =
+                        i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+                    format!(
+                        "{}:{}:{}:{}:{ctime}",
+                        meta.len(),
+                        nanos,
+                        meta.dev(),
+                        meta.ino()
+                    )
+                }
+                #[cfg(windows)]
+                {
+                    // (volume serial, file index, size, mtime) via the opened
+                    // candidate's handle. Candidates are regular files (symlink
+                    // companions were refused/skipped at enumeration); an open
+                    // or info failure folds its error into the key so it cannot
+                    // match a key computed from a readable file. Never a plain
+                    // `File::open`: a named-pipe/device symlink swapped onto
+                    // the candidate path would block the fingerprint
+                    // indefinitely on a sync open. The no-follow helper on
+                    // the canonical hash path refuses reparse/device
+                    // attributes and non-regular handles instead; a symlink
+                    // already swapped in at `path` fails closed here too.
+                    let opened = if meta.file_type().is_symlink() || !meta.is_file() {
+                        Err("not a regular file".to_string())
+                    } else {
+                        crate::photo_preview::open_no_follow_sync(&candidate.hash_path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|file| {
+                                if !file.metadata().is_ok_and(|m| m.is_file()) {
+                                    return Err("not a regular file".to_string());
+                                }
+                                windows_file_index(&file).map(|(volume_serial, file_index)| {
+                                    format!("{}:{nanos}:{volume_serial}:{file_index}", meta.len())
+                                })
+                            })
+                    };
+                    match opened {
+                        Ok(identity) => identity,
+                        Err(err) => format!("{}:{nanos}:err:{err}", meta.len()),
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    format!("{}:{nanos}:", meta.len())
+                }
+            }
+            Err(_) => "missing".to_string(),
+        };
+        hasher.update(format!("{}={identity};", candidate.rel).as_bytes());
+    }
+    hasher.finalize_hex()
+}
+
+/// Reader charging the aggregate hash budget by *actual* bytes read: each
+/// successful read adds to the shared total and the read that pushes it
+/// past [`MAX_TOTAL_HASH_BYTES`] fails, aborting the hash mid-file instead
+/// of charging an identity-stat length (a file that grows between the
+/// stat and the read would otherwise slip past the aggregate cap).
+struct AggregateCountingReader<'a> {
+    inner: &'a mut std::fs::File,
+    total: &'a mut u64,
+}
+
+impl std::io::Read for AggregateCountingReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        *self.total = self.total.saturating_add(read as u64);
+        if *self.total > MAX_TOTAL_HASH_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Executable and companion libraries exceed {} MiB in total; refusing to fingerprint them",
+                    MAX_TOTAL_HASH_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        Ok(read)
+    }
+}
+
+/// `(relative path, sha256)` for each companion candidate, sorted by relative
+/// path. Each file is re-verified *by name* at hash time: the candidate's
+/// walked path must still canonicalize to exactly the canonical target
+/// captured at enumeration (`hash_path` — itself for ordinary files, the
+/// resolved target under a symlinked directory), so a symlink swapped in
+/// after enumeration is never hashed by (new) target alone: the walked
+/// name binds the target, and any retargeting fails closed. Hashing is
+/// from a no-follow handle on that canonical target with the same
+/// per-file size cap and identity recheck as the executable, plus the
+/// aggregate volume cap across exe + companions (`already_hashed` is the
+/// exe's length) charged by actual bytes read; any change or resolution
+/// mismatch fails the whole fingerprint closed.
+fn companion_library_fingerprints(
+    _canon: &Path,
+    candidates: &[CompanionCandidate],
+    already_hashed: u64,
+) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::with_capacity(candidates.len());
+    let mut total_hashed = already_hashed;
+    if total_hashed > MAX_TOTAL_HASH_BYTES {
+        return Err(format!(
+            "Executable and companion libraries exceed {} MiB in total; refusing to fingerprint them",
+            MAX_TOTAL_HASH_BYTES / (1024 * 1024)
+        ));
+    }
+    for candidate in candidates {
+        let path = &candidate.path;
+        if path.canonicalize().map_err(|e| e.to_string())? != candidate.hash_path {
+            return Err(format!(
+                "Companion {} no longer resolves to its enumerated target; refusing to fingerprint it",
+                candidate.rel
+            ));
+        }
+        let mut file = open_exe_no_follow(&candidate.hash_path)?;
+        let identity = file_identity_for_handle(&file)?;
+        if identity.len > MAX_APPLICATION_HASH_BYTES {
+            return Err(format!(
+                "Companion library is larger than {} MiB; refusing to fingerprint it",
+                MAX_APPLICATION_HASH_BYTES / (1024 * 1024)
+            ));
+        }
+        // Charged by actual bytes read (see `AggregateCountingReader`),
+        // aborting mid-hash once the aggregate cap is passed.
+        let hash = sha256_reader(AggregateCountingReader {
+            inner: &mut file,
+            total: &mut total_hashed,
+        })?;
+        if file_identity_for_handle(&file)? != identity
+            || file_identity_for_path(&candidate.hash_path)? != identity
+            || path.canonicalize().map_err(|e| e.to_string())? != candidate.hash_path
+        {
+            return Err("Application companion library changed while it was being checked".into());
+        }
+        out.push((candidate.rel.clone(), hash));
+    }
+    Ok(out)
+}
+
+/// Trust fingerprint for one concrete executable path: resolved path + content hash.
+/// The companion walk is rooted at the exe's own folder (no install root
+/// known to this caller — tests and ad-hoc checks).
+#[allow(dead_code)] // test-only wrapper (production passes the install root)
+fn application_fingerprint_for_exe(exe: &Path) -> Result<String, String> {
+    hash_open_exe(exe).map(|(fingerprint, _)| fingerprint)
+}
+
+/// Same, with the wallpaper's install root bounding the companion walk
+/// (ancestors of the exe folder up to the root included).
+fn application_fingerprint_for_exe_with_root(
+    exe: &Path,
+    install_root: &Path,
+) -> Result<String, String> {
+    hash_open_exe_inner(exe, Some(install_root), true).map(|(fingerprint, _)| fingerprint)
+}
+
+/// The executable an Application wallpaper would run, from its library row and `project.json`
+/// file entry (a fresh read), together with the row's install dir (the
+/// companion-walk root for fingerprinting).
+fn application_exe_for_db(
+    db: &Arc<parking_lot::Mutex<rusqlite::Connection>>,
+    wallpaper_id: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let row = db::get_wallpaper(&db.lock(), wallpaper_id)?
+        .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
+    if row.wallpaper_type != "application" {
+        return Err(format!(
+            "Wallpaper '{wallpaper_id}' is not an Application wallpaper"
+        ));
+    }
+    let install_dir = PathBuf::from(&row.install_dir);
+    let project = db::read_project_json(&install_dir)
+        .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' has no readable project.json"))?;
+    let file = project
+        .get("file")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let exe = application_exe_path(&install_dir, file)?;
+    Ok((exe, install_dir))
+}
+
+/// Full trust fingerprint (path + content hash) of the executable an Application wallpaper
+/// would run right now. Synchronous (hashing); async callers use `spawn_blocking`.
+fn application_fingerprint_for_db(
+    db: &Arc<parking_lot::Mutex<rusqlite::Connection>>,
+    wallpaper_id: &str,
+) -> Result<String, String> {
+    let (exe, install_dir) = application_exe_for_db(db, wallpaper_id)?;
+    application_fingerprint_for_exe_with_root(&exe, &install_dir)
+}
+
+fn stored_application_fingerprint_for_db(
+    db: &Arc<parking_lot::Mutex<rusqlite::Connection>>,
+    wallpaper_id: &str,
+) -> Option<String> {
+    truongpaper_core::get_setting::<String>(&db.lock(), &application_trust_key(wallpaper_id))
+        .ok()
+        .flatten()
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn stored_application_fingerprint(state: &AppState, wallpaper_id: &str) -> Option<String> {
+    stored_application_fingerprint_for_db(&state.db, wallpaper_id)
+}
+
+/// Whether the *specific executable* `exe` (from the single `project.json` snapshot the
+/// caller is about to spawn from) is the one the user trusted. Synchronous (hashing).
+fn application_trust_current_for_exe_for_db(
+    db: &Arc<parking_lot::Mutex<rusqlite::Connection>>,
+    wallpaper_id: &str,
+    exe: &Path,
+    install_dir: &Path,
+) -> bool {
+    let Ok(fingerprint) = application_fingerprint_for_exe_with_root(exe, install_dir) else {
+        return false;
+    };
+    stored_application_fingerprint_for_db(db, wallpaper_id).as_deref() == Some(fingerprint.as_str())
+}
+
+/// Whether the user has trusted the current executable of an Application wallpaper.
+/// Synchronous (hashing); async callers use `spawn_blocking`.
+fn application_trust_current_for_db(
+    db: &Arc<parking_lot::Mutex<rusqlite::Connection>>,
+    wallpaper_id: &str,
+) -> bool {
+    let Ok(fingerprint) = application_fingerprint_for_db(db, wallpaper_id) else {
+        return false;
+    };
+    stored_application_fingerprint_for_db(db, wallpaper_id).as_deref() == Some(fingerprint.as_str())
+}
+
+/// Whether the user has trusted the current executable of an Application wallpaper.
+/// Synchronous (hashing happens on the calling thread; see
+/// [`application_trust_current_for_db`]).
+#[allow(dead_code)]
+pub(crate) fn application_trust_current(state: &AppState, wallpaper_id: &str) -> bool {
+    application_trust_current_for_db(&state.db, wallpaper_id)
+}
+
+/// `application_is_trusted` for the Studio (drives the consent prompt before a direct apply).
+/// The fingerprint hash runs on a blocking worker, not the async runtime.
+#[tauri::command]
+pub async fn application_is_trusted(
+    state: State<'_, AppState>,
+    wallpaper_id: String,
+) -> Result<bool, String> {
+    if wallpaper_id.trim().is_empty() {
+        return Err("Invalid wallpaper id".into());
+    }
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || application_trust_current_for_db(&db, &wallpaper_id))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The current *full* trust fingerprint of an Application wallpaper's executable
+/// (canonical path + companion/sibling-executable hashes + exe SHA-256, size-capped),
+/// for the consent prompt: the UI passes this exact value back as
+/// `expectedFingerprint` to `application_set_trusted`, binding the recorded trust to
+/// the code the user actually reviewed — exe bytes alone would leave a swapped
+/// companion library or sibling helper outside the consent. Runs on a blocking worker.
+#[tauri::command]
+pub async fn application_fingerprint(
+    state: State<'_, AppState>,
+    wallpaper_id: String,
+) -> Result<String, String> {
+    if wallpaper_id.trim().is_empty() {
+        return Err("Invalid wallpaper id".into());
+    }
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || application_fingerprint_for_db(&db, &wallpaper_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Records trust for the Application wallpaper's current executable, but only when it still
+/// matches the *full* fingerprint the user reviewed (`expected_fingerprint`, from
+/// [`application_fingerprint`]: canonical path + companions + exe hash). An exe-hex-only
+/// expectation is refused: the consent must cover the whole trusted code set, not just
+/// the main executable. The hash and the comparison run inside the same blocking task
+/// as the write, so the executable cannot change between the check and recording trust.
+/// Called by the Studio only after the user confirms the prompt; every other path
+/// (playlist, scheduler, backup import, startup restore) reaches the spawn point
+/// without this and is refused there.
+#[tauri::command]
+pub async fn application_set_trusted(
+    state: State<'_, AppState>,
+    wallpaper_id: String,
+    expected_fingerprint: String,
+) -> Result<(), String> {
+    if wallpaper_id.trim().is_empty() {
+        return Err("Invalid wallpaper id".into());
+    }
+    let expected = expected_fingerprint.trim().to_string();
+    if expected.is_empty() {
+        return Err("Missing expected executable fingerprint".into());
+    }
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let current = application_fingerprint_for_db(&db, &wallpaper_id)?;
+        if expected != current {
+            return Err(
+                "The Application executable changed since it was reviewed; refusing to trust it"
+                    .into(),
+            );
+        }
+        truongpaper_core::set_setting(&db.lock(), &application_trust_key(&wallpaper_id), &current)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Whether a Workshop playlist item can actually be shown right now: installed, readable
+/// `project.json`, supported on this OS, and — for Application wallpapers — trusted.
+/// Off the async runtime: the check (which hashes Application executables, size-capped)
+/// runs on a blocking worker and yields `false` if that worker fails. Every caller is
+/// async (scheduler tick, controls Next, playlist applies), so there is deliberately no
+/// synchronous variant left to accidentally block a runtime thread with a hash.
+pub(crate) async fn workshop_playable_async(state: &AppState, wallpaper_id: &str) -> bool {
+    let db = Arc::clone(&state.db);
+    let settings = Arc::clone(&state.settings);
+    let wallpaper_id = wallpaper_id.to_string();
+    tokio::task::spawn_blocking(move || workshop_playable_db(&db, &settings, &wallpaper_id))
+        .await
+        .unwrap_or(false)
+}
+
+/// The synchronous core of [`workshop_playable_async`], over owned handles so it can
+/// run on a blocking worker (it hashes Application executables).
+fn workshop_playable_db(
+    db: &Arc<parking_lot::Mutex<rusqlite::Connection>>,
+    settings: &Arc<parking_lot::Mutex<truongpaper_core::AppSettings>>,
+    wallpaper_id: &str,
+) -> bool {
+    let fit = IpcFitMode::from_setting(&settings.lock().default_fit_mode);
+    let row = match db::get_wallpaper(&db.lock(), wallpaper_id) {
+        Ok(Some(row)) => row,
+        _ => return false,
+    };
+    if !is_wallpaper_type_supported_on_this_os(&row.wallpaper_type) {
+        return false;
+    }
+    if row.to_item(fit).is_none() {
+        return false;
+    }
+    row.wallpaper_type != "application" || application_trust_current_for_db(db, wallpaper_id)
+}
+
+/// Opens `canon_dir` (a canonical, contained directory) without following a final
+/// symlink, for enumeration through the held handle. Unix reuses the photo_preview
+/// no-follow walk; Windows needs a *local* helper because
+/// `photo_preview::open_windows_no_follow` lacks `FILE_FLAG_BACKUP_SEMANTICS`, so
+/// `CreateFileW` on a directory fails there (the hosts-side helper is for regular
+/// files and out of this change's scope).
+fn open_directory_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        open_windows_directory_no_follow(path)
+    }
+    #[cfg(not(windows))]
+    {
+        crate::photo_preview::open_no_follow_sync(path)
+    }
+}
+
+/// Windows directory open without following the final symlink: reparse/device
+/// attributes are refused, then `CreateFileW` with
+/// `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` (the latter is what
+/// makes opening a *directory* handle succeed), and the handle's final path is
+/// verified to name exactly the canonical `path`.
+#[cfg(windows)]
+fn open_windows_directory_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+    }
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+    const FILE_ATTRIBUTE_DEVICE: u32 = 0x0000_0040;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path for both calls; the
+    // returned handle is owned by the `File` constructed from it.
+    let file = unsafe {
+        let attrs = GetFileAttributesW(wide.as_ptr());
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            return Err(std::io::Error::last_os_error());
+        }
+        if attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to open a reparse point or device",
+            ));
+        }
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        );
+        if handle.is_null() || handle as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle)
+    };
+    if windows_final_path(&file).as_deref() != Some(normalize_windows_path(&path.to_string_lossy()))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "opened directory is not at the expected path",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn normalize_windows_path(p: &str) -> String {
+    let stripped = p
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or_else(|| p.strip_prefix(r"\\?\").unwrap_or(p).to_string());
+    stripped.replace('/', "\\").to_lowercase()
+}
+
+/// Raw final path of an open Windows handle (`None` on query failure), with
+/// any `\\?\` verbatim prefix *intact* as returned. That prefix is load-bearing
+/// for paths longer than `MAX_PATH`: stripping it (see
+/// [`windows_final_path`]) is only safe for comparisons, never for handing the
+/// path back to a Win32 path API, which would then truncate/refuse it.
+#[cfg(windows)]
+fn windows_final_path_raw(file: &std::fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut std::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+    let mut buf = vec![0u16; 1024];
+    let len = loop {
+        // SAFETY: `buf` is a valid writable UTF-16 buffer of `buf.len()` units.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as *mut std::ffi::c_void,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                0x0000_0000, // VOLUME_NAME_DOS (2 would be VOLUME_NAME_NT: a \Device\… path)
+            )
+        };
+        if n == 0 {
+            return None;
+        }
+        if (n as usize) < buf.len() {
+            break n as usize;
+        }
+        buf.resize(n as usize + 1, 0);
+    };
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Normalized final path of an open Windows handle (`None` on query failure):
+/// the raw final path ([`windows_final_path_raw`]) with any verbatim prefix
+/// stripped and case/slashes folded, for *comparison* against a canonical
+/// path only — never for reuse as a Win32 path argument (long paths would
+/// lose the `\\?\` prefix they need).
+#[cfg(windows)]
+fn windows_final_path(file: &std::fs::File) -> Option<String> {
+    windows_final_path_raw(file).map(|raw| normalize_windows_path(&raw))
+}
+
+/// Cap on entries enumerated for one apply across *all* `directory`-typed
+/// property folders (cumulative, threaded through
+/// [`list_directory_file_names`] via the shared budget): past this the
+/// listing is discarded (`None`) instead of materializing an unbounded
+/// name list (and JS snapshot) for a pathological folder — a per-folder
+/// cap alone would let many properties each enumerate up to the cap.
+const MAX_DIRECTORY_PROPERTY_FILES: usize = 16_384;
+
+/// File names inside the directory `handle` was opened on, enumerated *through the
+/// held handle* (never by re-resolving the path while a swap could redirect it):
+/// Unix via `fdopendir`/`readdir` on a dup of the dir fd (std has no fd-based
+/// `read_dir`, and `/dev/fd/N` cannot reopen a directory on macOS), Windows via
+/// `NtQueryDirectoryFile` on the held handle only — there is no path-based
+/// fallback, whose re-resolution between identity verifies a
+/// swap-and-restore during enumeration could slip past both verifies).
+/// `None` when the directory cannot be enumerated as the verified one.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn list_directory_file_names(
+    handle: &std::fs::File,
+    canon_dir: &Path,
+    expected_dir_identity: Option<(u64, u64)>,
+    entry_budget: &mut usize,
+) -> Option<Vec<String>> {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    // Verify the held handle *is* `canon_dir` by dev/inode (not merely
+    // that it is some directory): a handle opened on a different
+    // directory than the canonical one the caller checked must never be
+    // enumerated as if it were. Re-verified after the listing, like the
+    // Windows final-path/index checks. `None` on any mismatch/failure.
+    let dir_identity = |path: &Path| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    };
+    let handle_identity =
+        |file: &std::fs::File| file.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+    // Expected identity captured from `canon_dir` *before* the caller
+    // opened the handle (never re-stat the path here: a component swapped
+    // between capture and open would move a fresh stat along with the
+    // handle and pass, whereas the pre-open identity fails closed).
+    let expected = expected_dir_identity?;
+    if handle_identity(handle) != Some(expected) {
+        return None;
+    }
+
+    extern "C" {
+        fn dup(oldfd: i32) -> i32;
+        fn fdopendir(fd: i32) -> *mut c_void;
+        fn readdir(dir: *mut c_void) -> *mut u8;
+        fn closedir(dir: *mut c_void) -> i32;
+        fn openat(dirfd: i32, pathname: *const c_char, flags: i32, ...) -> i32;
+        // Errno location, to tell a `readdir` error (NULL with errno set) from
+        // EOF (NULL with errno untouched): Darwin exports `__error`, glibc and
+        // musl export `__errno_location`.
+        #[cfg(target_os = "macos")]
+        fn __error() -> *mut i32;
+        #[cfg(target_os = "linux")]
+        fn __errno_location() -> *mut i32;
+    }
+    fn errno_ptr() -> *mut i32 {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe { __error() }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            unsafe { __errno_location() }
+        }
+    }
+    // `struct dirent` field offsets: `d_type` then `d_name` (macOS today:
+    // ino(8) seekoff(8) reclen(2) namlen(2) type(1) name@21; Linux dirent64:
+    // ino(8) off(8) reclen(2) type(1) name@19).
+    #[cfg(target_os = "macos")]
+    const TYPE_OFF: usize = 20;
+    #[cfg(target_os = "macos")]
+    const NAME_OFF: usize = 21;
+    #[cfg(target_os = "linux")]
+    const TYPE_OFF: usize = 18;
+    #[cfg(target_os = "linux")]
+    const NAME_OFF: usize = 19;
+    const DT_UNKNOWN: u8 = 0;
+    const DT_REG: u8 = 8;
+    const O_RDONLY: i32 = 0;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: i32 = 0x0100_0000;
+    #[cfg(target_os = "linux")]
+    const O_NOFOLLOW: i32 = 0x2_0000;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0x0800;
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: i32 = 0x8_0000;
+
+    let dirfd = handle.as_raw_fd();
+    // SAFETY: plain dup/fdopendir/readdir/closedir on a live dir fd; the DIR owns
+    // the dup'd fd (closed by `closedir`), each name is copied out before the next
+    // `readdir`, and any `openat` fd is wrapped in a `File` immediately.
+    unsafe {
+        let dupfd = dup(dirfd);
+        if dupfd < 0 {
+            return None;
+        }
+        let dir = fdopendir(dupfd);
+        if dir.is_null() {
+            drop(std::fs::File::from_raw_fd(dupfd));
+            return None;
+        }
+        let mut names = Vec::new();
+        loop {
+            // POSIX: `readdir` returns NULL at EOF *and* on error, with errno
+            // set only on error. Clear errno before each call: EOF (errno
+            // still 0) ends the listing normally, an error discards the
+            // partial listing (`None`) instead of returning it as complete.
+            *errno_ptr() = 0;
+            let entry = readdir(dir);
+            if entry.is_null() {
+                if *errno_ptr() != 0 {
+                    closedir(dir);
+                    return None;
+                }
+                break;
+            }
+            let type_byte = *entry.add(TYPE_OFF);
+            let name_ptr = entry.add(NAME_OFF) as *const c_char;
+            let name_bytes = CStr::from_ptr(name_ptr).to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            *entry_budget += 1;
+            if *entry_budget > MAX_DIRECTORY_PROPERTY_FILES {
+                closedir(dir);
+                return None;
+            }
+            let is_file = match type_byte {
+                DT_REG => true,
+                DT_UNKNOWN => {
+                    let fd = openat(
+                        dirfd,
+                        name_ptr,
+                        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                    );
+                    if fd < 0 {
+                        false
+                    } else {
+                        std::fs::File::from_raw_fd(fd)
+                            .metadata()
+                            .is_ok_and(|meta| meta.is_file())
+                    }
+                }
+                _ => false,
+            };
+            if is_file {
+                names.push(
+                    std::ffi::OsString::from_vec(name_bytes.to_vec())
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+        closedir(dir);
+        // Post-listing identity re-verify (dev/inode vs `canon_dir`):
+        // the directory the listing came from must still be the
+        // canonical one the caller checked.
+        if handle_identity(handle) != Some(expected) || dir_identity(canon_dir) != Some(expected) {
+            return None;
+        }
+        Some(names)
+    }
+}
+
+/// Regular-file names inside the directory `handle` was opened on, via
+/// `NtQueryDirectoryFile` (ntdll) *on the held handle* with
+/// `FileDirectoryInformation` (class 1): genuinely handle-relative — no path
+/// is re-resolved at any point, so a component swapped after the handle was
+/// opened/verified cannot redirect the listing. This is the *only* Windows
+/// enumeration (no path-based `FindFirstFileExW` fallback: re-resolving the
+/// path between pre/post identity verifies would still trust a directory
+/// swapped in — and restored — *during* the enumeration). `None` when the NT
+/// query is unavailable or errors; an empty directory is `Some(vec![])`
+/// (`STATUS_NO_MORE_FILES` with no entries on the first call). Directories
+/// and reparse points are excluded, matching the other listings.
+#[cfg(windows)]
+fn enumerate_windows_dir_file_names_nt(
+    handle: &std::fs::File,
+    entry_budget: &mut usize,
+) -> Option<Vec<String>> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: isize,
+        information: usize,
+    }
+    // `FILE_DIRECTORY_INFORMATION` (class `FileDirectoryInformation`): only
+    // `NextEntryOffset`, `FileAttributes`, `FileNameLength` and `FileName`
+    // are read; the fixed fields are laid out exactly as the kernel fills
+    // them (`FileName` WCHARs begin at offset 64).
+    #[repr(C)]
+    struct FileDirectoryInformation {
+        next_entry_offset: u32,
+        file_index: u32,
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        end_of_file: i64,
+        allocation_size: i64,
+        file_attributes: u32,
+        file_name_length: u32,
+        file_name: [u16; 1],
+    }
+    const _: () = assert!(std::mem::offset_of!(FileDirectoryInformation, file_name) == 64);
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryDirectoryFile(
+            file_handle: *mut c_void,
+            event: *mut c_void,
+            apc_routine: *mut c_void,
+            apc_context: *mut c_void,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut c_void,
+            length: u32,
+            file_information_class: u32,
+            return_single_entry: u8,
+            file_name: *mut c_void,
+            restart_scan: u8,
+        ) -> i32;
+    }
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const STATUS_SUCCESS: i32 = 0;
+    const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+    const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
+
+    let mut names = Vec::new();
+    // Word-allocated so the buffer base is 8-aligned for the entry casts
+    // below (a `Vec<u8>` carries no such guarantee).
+    let mut buffer = vec![0u64; 64 * 1024 / 8];
+    let buffer_bytes = buffer.len() * 8;
+    let mut restart_scan: u8 = 1;
+    loop {
+        let mut io_status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: `buffer` is a valid writable output region of its length,
+        // `io_status` a valid query-result block, and the handle is the live
+        // directory handle the caller holds open for the whole listing. The
+        // call is synchronous (no event/APC), so it completes inline.
+        let status = unsafe {
+            NtQueryDirectoryFile(
+                handle.as_raw_handle() as *mut c_void,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut io_status,
+                buffer.as_mut_ptr() as *mut c_void,
+                buffer_bytes as u32,
+                1, // FileDirectoryInformation
+                0, // ReturnSingleEntry = FALSE
+                std::ptr::null_mut(),
+                restart_scan,
+            )
+        };
+        restart_scan = 0;
+        let info = io_status.information;
+        if info > buffer_bytes {
+            return None;
+        }
+        if info > 0 {
+            // Entries are `FILE_DIRECTORY_INFORMATION` records chained by
+            // `NextEntryOffset` (0 = last in this buffer), each at least the
+            // 64-byte fixed part plus its `FileNameLength` name bytes.
+            let mut offset = 0usize;
+            while offset + 64 <= info {
+                // SAFETY: `offset` is bounds-checked against `info` (itself
+                // checked against the buffer length) and the record's fixed
+                // 64-byte prefix lies within it.
+                let entry = unsafe {
+                    &*((buffer.as_ptr() as *const u8).add(offset)
+                        as *const FileDirectoryInformation)
+                };
+                let name_units = entry.file_name_length as usize / 2;
+                let name_start = offset + 64;
+                let name_end = name_start.checked_add(entry.file_name_length as usize)?;
+                if name_end > info {
+                    return None;
+                }
+                *entry_budget += 1;
+                if *entry_budget > MAX_DIRECTORY_PROPERTY_FILES {
+                    return None;
+                }
+                if entry.file_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                    == 0
+                {
+                    // SAFETY: `name_start..name_end` lies within the returned
+                    // bytes and holds `name_units` UTF-16 code units.
+                    let units = unsafe {
+                        std::slice::from_raw_parts(
+                            (buffer.as_ptr() as *const u8).add(name_start) as *const u16,
+                            name_units,
+                        )
+                    };
+                    let name = String::from_utf16_lossy(units);
+                    if name != "." && name != ".." {
+                        names.push(name);
+                    }
+                }
+                if entry.next_entry_offset == 0 {
+                    break;
+                }
+                offset = offset.checked_add(entry.next_entry_offset as usize)?;
+            }
+            if offset > info {
+                return None;
+            }
+        }
+        match status {
+            STATUS_NO_MORE_FILES => break,
+            STATUS_SUCCESS | STATUS_BUFFER_OVERFLOW => {
+                if info == 0 {
+                    // Success with no entries and more expected would spin
+                    // forever; treat it as the query being unavailable.
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(names)
+}
+
+#[cfg(windows)]
+fn list_directory_file_names(
+    handle: &std::fs::File,
+    canon_dir: &Path,
+    _expected_dir_identity: Option<(u64, u64)>,
+    entry_budget: &mut usize,
+) -> Option<Vec<String>> {
+    // No std fd-based listing on Windows, and a plain `read_dir(canon_dir)`
+    // between final-path verifies would re-resolve the path while a swap
+    // could redirect it: enumerate through the held handle only, via
+    // `NtQueryDirectoryFile` (genuinely handle-relative, no path resolution
+    // at all). There is deliberately no path-based fallback when the NT
+    // query is unavailable: deriving a `FindFirstFileExW` pattern between
+    // the pre/post identity verifies below would still trust a directory
+    // swapped in and restored again *during* the enumeration (both verifies
+    // pass, the names are the attacker's) — discarding the listing (`None`)
+    // is the safe failure. The verifies still run around the NT listing so
+    // a handle whose identity changed at any point is never trusted.
+    let expected = normalize_windows_path(&canon_dir.to_string_lossy());
+    let raw_final_path = windows_final_path_raw(handle)?;
+    if normalize_windows_path(&raw_final_path) != expected {
+        return None;
+    }
+    let handle_index = windows_file_index(handle).ok()?;
+    let names = enumerate_windows_dir_file_names_nt(handle, entry_budget)?;
+    if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
+        return None;
+    }
+    let path_index = open_windows_directory_no_follow(canon_dir)
+        .ok()
+        .and_then(|fresh| windows_file_index(&fresh).ok());
+    if path_index != Some(handle_index) {
+        return None;
+    }
+    Some(names)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn list_directory_file_names(
+    _handle: &std::fs::File,
+    canon_dir: &Path,
+    _expected_dir_identity: Option<(u64, u64)>,
+    entry_budget: &mut usize,
+) -> Option<Vec<String>> {
+    let entries = std::fs::read_dir(canon_dir).ok()?;
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        *entry_budget += 1;
+        if *entry_budget > MAX_DIRECTORY_PROPERTY_FILES {
+            return None;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    Some(names)
+}
+
+/// `window.__truongpaper_files_by_prop = {...};` for Web wallpapers: for every
+/// `directory`-typed user property, the files inside its (relative, contained) folder, so
+/// `wallpaperRequestRandomFileForProperty` can answer. `None` when there are none.
+fn directory_files_js(
+    item: &WallpaperItem,
+    install_dir: &Path,
+    props: &Map<String, Value>,
+) -> Option<String> {
+    let general_props = item
+        .project_json
+        .pointer("/general/properties")
+        .and_then(Value::as_object)?;
+    let mut map = Map::new();
+    // Cumulative entry budget across every property in this apply: many
+    // directory properties each just under the per-folder cap must not
+    // add up to unbounded enumeration (and JS snapshot) work.
+    let mut entry_budget = 0usize;
+    for (key, prop) in general_props {
+        if prop.get("type").and_then(Value::as_str) != Some("directory") {
+            continue;
+        }
+        let Some(rel) = props.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let rel_path = Path::new(rel);
+        // `.`/`./` (and `./sub`) name the install root / a subfolder of it:
+        // `CurDir` segments are dropped, `Normal` segments kept, anything
+        // else (`..`, root, prefix) fails closed. An all-`CurDir` value is
+        // the root itself — the install-root picker default — mapped to
+        // the root listing below instead of failing the all-Normal check.
+        let mut normal_parts: Vec<std::ffi::OsString> = Vec::new();
+        let mut rel_valid = !rel.trim().is_empty();
+        let mut saw_component = false;
+        for component in rel_path.components() {
+            saw_component = true;
+            match component {
+                std::path::Component::Normal(part) => normal_parts.push(part.to_os_string()),
+                std::path::Component::CurDir => {}
+                _ => {
+                    rel_valid = false;
+                    break;
+                }
+            }
+        }
+        if !rel_valid || !saw_component {
+            continue;
+        }
+        let is_root_rel = normal_parts.is_empty();
+        let mut effective_rel = PathBuf::new();
+        for part in &normal_parts {
+            effective_rel.push(part);
+        }
+        let dir = install_dir.join(&effective_rel);
+        // A symlinked/junctioned folder inside the install dir must not be followed out
+        // of it: canonical containment is what authorizes enumerating the folder. The
+        // canonical check alone is not enough — `read_dir` on the lexical path would
+        // re-resolve whatever the components point at *now*, so a symlink swapped in
+        // after the check would be enumerated instead. Open the canonical directory
+        // no-follow (component-wise `openat` on Unix, final-path-verified handle on
+        // Windows), confirm it is a directory, enumerate *through that held handle*,
+        // and re-canonicalize and compare before trusting the listing.
+        let (Ok(canon_dir), Ok(canon_parent)) = (dir.canonicalize(), install_dir.canonicalize())
+        else {
+            continue;
+        };
+        // Equality with the install root is the explicit `.` picker case
+        // above; a *named* subfolder resolving to the root (symlink/junction
+        // swap) still fails closed, as does anything escaping the root.
+        if (canon_dir == canon_parent && !is_root_rel) || !canon_dir.starts_with(&canon_parent) {
+            continue;
+        }
+        // Unix: capture the directory identity from the canonical path
+        // *before* opening the handle, so the listing can bind the handle
+        // to the directory checked here (see `list_directory_file_names`).
+        #[cfg(unix)]
+        let expected_dir_identity = std::fs::metadata(&canon_dir).ok().map(|meta| {
+            use std::os::unix::fs::MetadataExt as _;
+            (meta.dev(), meta.ino())
+        });
+        #[cfg(not(unix))]
+        let expected_dir_identity: Option<(u64, u64)> = None;
+        #[cfg(unix)]
+        if expected_dir_identity.is_none() {
+            continue;
+        }
+        let Ok(handle) = open_directory_no_follow(&canon_dir) else {
+            continue;
+        };
+        if !handle.metadata().is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        // Enumerate through the held handle (never drop it and `read_dir` the path
+        // again: a component swapped in after the re-canonicalize check would be
+        // enumerated instead), then re-canonicalize and compare while still holding
+        // it before trusting the listing.
+        let Some(names) = list_directory_file_names(
+            &handle,
+            &canon_dir,
+            expected_dir_identity,
+            &mut entry_budget,
+        ) else {
+            continue;
+        };
+        if canon_dir.canonicalize().ok() != Some(canon_dir.clone()) {
+            continue;
+        }
+        // Returned paths are relative to the install root with `/`
+        // separators: a root listing returns bare names, a subfolder
+        // listing its `<sub>/…` prefix (the effective segments, so a
+        // `./sub` value returns `sub/<name>`, matching the plain-`sub` form).
+        let base = normal_parts
+            .iter()
+            .map(|part| part.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        let files: Vec<Value> = names
+            .into_iter()
+            .map(|name| {
+                Value::String(if base.is_empty() {
+                    name
+                } else {
+                    format!("{base}/{name}")
+                })
+            })
+            .collect();
+        if !files.is_empty() {
+            map.insert(key.clone(), Value::Array(files));
+        }
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "window.__truongpaper_files_by_prop = {};",
+            Value::Object(map)
+        ))
+    }
 }
 
 /// Starts the live runtime for a library wallpaper on `monitor_id` (scene descriptor for the
@@ -323,7 +3024,18 @@ async fn start_wallpaper_runtime(
     let props = effective_user_properties(&item.project_json, &item.user_properties);
     let host = &state.host;
     let activate = || -> Result<(), String> {
-        db::set_monitor_source(&state.db.lock(), monitor_id, source)?;
+        // Spawn-point gate: an apply that started before the updater shutdown began
+        // must not install a runtime (scene/webview/application) once it has. For
+        // Web/Video this runs inside wallpaper_webview::show's activation callback,
+        // whose failure path destroys the just-built window instead of showing it.
+        crate::commands::updater::ensure_not_updater_shutdown()?;
+        // Backing-row recheck at the persist point (single choke point,
+        // `persist_monitor_source_checked`): an apply that snapshotted its
+        // playlist/wallpaper before a concurrent delete must not persist
+        // (or show) a dangling source when it finally activates — bail
+        // instead, under the caller's apply lock.
+        seed_persisted_pause_volume(state, monitor_id);
+        persist_monitor_source_checked(state, monitor_id, source)?;
         let (transition, secs) = transition_for(state, source);
         host.set_source(
             monitor_id,
@@ -334,12 +3046,9 @@ async fn start_wallpaper_runtime(
         host.set_transition_secs(monitor_id, secs);
         Ok(())
     };
-    if !matches!(
-        kind,
-        Ok(WallpaperRuntimeKind::Web | WallpaperRuntimeKind::Video)
-    ) {
-        activate()?;
-    }
+    // Scene/Application activate only after their fallible startup steps succeed (below),
+    // so a failure never leaves the monitor marked as showing a wallpaper that is not running.
+    // Web/Video activate inside their `show` callback, once the window exists.
     match kind {
         Ok(WallpaperRuntimeKind::Scene) => {
             let scene_file = if project_file.is_empty() {
@@ -353,6 +3062,7 @@ async fn start_wallpaper_runtime(
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
+            activate()?;
             host.set_runtime(
                 monitor_id,
                 ActiveRuntime::Scene(SceneDescriptor {
@@ -398,6 +3108,23 @@ async fn start_wallpaper_runtime(
             let url = url.ok_or_else(|| {
                 format!("'{}' has no valid entry file in project.json", item.title)
             })?;
+            let mut on_load_scripts = vec![on_load];
+            if k == WallpaperRuntimeKind::Web {
+                // Directory enumeration is blocking file I/O (capped at
+                // `MAX_DIRECTORY_PROPERTY_FILES` per folder): run it on a
+                // blocking worker, never the async runtime.
+                let (files_item, files_dir, files_props) =
+                    (item.clone(), install_dir.to_path_buf(), props.clone());
+                let files_js = tokio::task::spawn_blocking(move || {
+                    directory_files_js(&files_item, &files_dir, &files_props)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(files_js) = files_js {
+                    on_load_scripts.insert(0, files_js);
+                }
+            }
             let preview_path = PathBuf::from(&item.preview_path);
             let preview_path = (cfg!(target_os = "macos")
                 && preview_path.is_file()
@@ -414,7 +3141,7 @@ async fn start_wallpaper_runtime(
                     wallpaper_id: wallpaper_id.to_string(),
                     url,
                     audio_reactive,
-                    on_load_scripts: vec![on_load],
+                    on_load_scripts,
                 },
                 |label| {
                     activate()?;
@@ -437,22 +3164,127 @@ async fn start_wallpaper_runtime(
         #[cfg(target_os = "windows")]
         Ok(WallpaperRuntimeKind::Application) => {
             let exe = application_exe_path(install_dir, &project_file)?;
-            let rect = live_monitors(app)
+            let mut rect = live_monitors(app)
                 .iter()
                 .find(|m| m.id == monitor_id)
                 .map(crate::host::application_rect)
                 .ok_or_else(|| format!("Monitor '{monitor_id}' is not connected"))?;
+            // Re-verify the content fingerprint inside the spawning task, immediately before
+            // launch: the executable could have been replaced (same size/mtime included)
+            // since the trust check in `show_library_wallpaper`.
+            let trusted = stored_application_fingerprint(state, wallpaper_id)
+                .ok_or_else(|| format!("Application wallpaper '{}' is not trusted", item.title))?;
+            crate::commands::updater::ensure_not_updater_shutdown()?;
             // Spawn first: a launch failure must not leave the monitor marked Application
             // with no process.
             let spawn_exe = exe.clone();
+            let spawn_root = install_dir.to_path_buf();
             let process = tokio::task::spawn_blocking(move || {
+                // Hash from one open handle, compare against the trusted fingerprint, then
+                // re-stat the path against that handle's identity (size/mtime, dev+inode on
+                // Unix, volume+file index on Windows) immediately before spawning the same
+                // path. The OS spawn API takes a path rather than the handle, so a residual
+                // stat-to-exec symlink swap
+                // remains theoretically possible; it is no longer a whole-hash-duration
+                // window (see `hash_open_exe`).
+                // Spawn path: never the memo — always re-hash exe +
+                // companions from content (install-root walk included),
+                // so no metadata-keyed cache hit can authorize a launch.
+                let (current, identity) =
+                    hash_open_exe_inner(&spawn_exe, Some(&spawn_root), false)?;
+                if current != trusted {
+                    return Err(
+                        "Application wallpaper executable changed since it was trusted".to_string(),
+                    );
+                }
+                if file_identity_for_path(&spawn_exe)? != identity {
+                    return Err(
+                        "Application wallpaper executable changed since it was trusted".to_string(),
+                    );
+                }
+                // Last-moment spawn gate: the hash above runs for as long as the
+                // executable takes to read, plenty of time for the updater shutdown
+                // to begin after the arm-level check.
+                if crate::commands::updater::updater_shutdown_requested() {
+                    return Err(
+                        "TruongPaper is shutting down to install an update; please try again after it restarts"
+                            .to_string(),
+                    );
+                }
+                // Windows content-bound spawn recheck (this arm is
+                // Windows-only): the identity recheck above is metadata-only
+                // there (len + mtime + volume/file index, no ctime), so
+                // re-hash exe + companions from content one final time —
+                // never the memo — and compare against the trusted
+                // fingerprint immediately before spawning. The remaining
+                // window is the spawn call itself.
+                let (final_current, _final_identity) =
+                    hash_open_exe_inner(&spawn_exe, Some(&spawn_root), false)?;
+                if final_current != trusted {
+                    return Err(
+                        "Application wallpaper executable changed since it was trusted".to_string(),
+                    );
+                }
+                // The final hash above is a second long read: recheck
+                // shutdown immediately before the spawn, not only before
+                // it — a shutdown opening during the hash must not spawn
+                // even briefly (the resumed activate gate would kill it,
+                // but only after it had already run).
+                if crate::commands::updater::updater_shutdown_requested() {
+                    return Err(
+                        "TruongPaper is shutting down to install an update; please try again after it restarts"
+                            .to_string(),
+                    );
+                }
                 truongpaper_platform::application::ApplicationWallpaperProcess::spawn(
                     &spawn_exe, rect,
                 )
+                .map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("Could not start '{}': {e}", item.title))?;
+            let mut process = process;
+            // The rect and the monitor's presence were captured before the (potentially
+            // long) hash above: recheck both now — after the hash, before activating —
+            // and kill the just-spawned process instead of activating a wallpaper sized
+            // for a display that moved, resized or disconnected meanwhile.
+            let still_current = live_monitors(app)
+                .iter()
+                .find(|m| m.id == monitor_id)
+                .map(crate::host::application_rect)
+                == Some(rect);
+            if !still_current {
+                process.stop();
+                return Err(format!(
+                    "Monitor '{monitor_id}' changed while '{title}' was being checked; not starting it",
+                    title = item.title
+                ));
+            }
+            activate()?;
+            // Final rect recheck after `activate` (its DB/seeding work is another
+            // window for the display to move/resize/disconnect after the pre-activate
+            // recheck above): correct the just-spawned process to the current rect,
+            // or tear it down instead of activating a stale-sized wallpaper.
+            let rect_now = live_monitors(app)
+                .iter()
+                .find(|m| m.id == monitor_id)
+                .map(crate::host::application_rect);
+            match rect_now {
+                None => {
+                    process.stop();
+                    host.set_runtime(monitor_id, ActiveRuntime::None, adjustments, false);
+                    return Err(format!(
+                        "Monitor '{monitor_id}' changed while '{title}' was being checked; not starting it",
+                        title = item.title
+                    ));
+                }
+                Some(new_rect) if new_rect != rect => {
+                    process.reattach(Some(new_rect));
+                    rect = new_rect;
+                }
+                Some(_) => {}
+            }
             host.set_runtime(
                 monitor_id,
                 ActiveRuntime::Application { exe_path: exe },
@@ -460,6 +3292,28 @@ async fn start_wallpaper_runtime(
                 false,
             );
             host.set_application_process(monitor_id, process);
+            // And once more after `set_runtime`/store: a topology change landing in
+            // that gap is corrected via the host's reattach pass, while a disconnect
+            // tears the runtime down (the `set_runtime(None)` stops the stored
+            // process) instead of leaving an Application runtime for a gone display.
+            let final_live = live_monitors(app);
+            match final_live
+                .iter()
+                .find(|m| m.id == monitor_id)
+                .map(crate::host::application_rect)
+            {
+                None => {
+                    host.set_runtime(monitor_id, ActiveRuntime::None, adjustments, false);
+                    return Err(format!(
+                        "Monitor '{monitor_id}' changed while '{title}' was being checked; not starting it",
+                        title = item.title
+                    ));
+                }
+                Some(new_rect) if new_rect != rect => {
+                    host.reattach_applications(&final_live);
+                }
+                Some(_) => {}
+            }
             Ok(())
         }
         #[cfg(not(target_os = "windows"))]
@@ -469,6 +3323,7 @@ async fn start_wallpaper_runtime(
         )),
         Err(err) => {
             tracing::warn!("{}: {err}; nothing is rendered", item.title);
+            activate()?;
             host.set_runtime(monitor_id, ActiveRuntime::None, adjustments, false);
             Ok(())
         }
@@ -484,6 +3339,14 @@ pub(crate) async fn show_library_wallpaper(
     wallpaper_id: &str,
     source: WallpaperSource,
 ) -> Result<(), String> {
+    // Counted as an in-flight non-photo apply from entry: a WebView window built by
+    // this span is not in the hosts' `WINDOWS` registry until `activate` runs inside
+    // its show callback, so the updater drain must count the whole build span (the
+    // guard the `activate` closure itself cannot hold across `set_runtime`).
+    let _apply_guard = crate::commands::updater::ApplyGuard::new();
+    // Registered before the row/`project.json` snapshot below, so property/adjustment
+    // writes serialize against this in-flight apply (see `lock_wallpaper_write_targets`).
+    let _pending = PendingApplyGuard::register(monitor_id, wallpaper_id);
     let row = {
         let conn = state.db.lock();
         db::get_wallpaper(&conn, wallpaper_id)?
@@ -496,7 +3359,7 @@ pub(crate) async fn show_library_wallpaper(
         ));
     }
     let kind = crate::host::runtime_kind_for(&row.wallpaper_type);
-    let (default_fit, transition) = settings_modes(state);
+    let (default_fit, _) = settings_modes(state);
     let core_fallback = state.core_assets_root().join("assets");
     let install_dir = PathBuf::from(&row.install_dir);
     let mount_dir = install_dir.clone();
@@ -511,14 +3374,38 @@ pub(crate) async fn show_library_wallpaper(
     let item = item.ok_or_else(|| {
         format!("Wallpaper '{wallpaper_id}' has no readable project.json; re-sync the library")
     })?;
-    #[cfg(target_os = "windows")]
-    if kind == Ok(WallpaperRuntimeKind::Application) {
+    // One `project.json` snapshot (`item`, read above) drives both the trust check here and
+    // the spawn in `start_wallpaper_runtime`: deriving the executable from a second, live
+    // re-read would let the checked file differ from the spawned one.
+    let application_exe = if kind == Ok(WallpaperRuntimeKind::Application) {
         let file = item
             .project_json
             .get("file")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        application_exe_path(&install_dir, file)?;
+        Some(application_exe_path(&install_dir, file)?)
+    } else {
+        None
+    };
+    // Consent is enforced here, at the one choke point every path (direct apply, playlist,
+    // scheduler, backup import, startup restore) passes through before spawning a program.
+    if let Some(exe) = &application_exe {
+        // Hashing runs on a blocking worker, not the async runtime.
+        let db = Arc::clone(&state.db);
+        let exe = exe.clone();
+        let wallpaper_id_owned = wallpaper_id.to_string();
+        let install_root = install_dir.to_path_buf();
+        let trusted = tokio::task::spawn_blocking(move || {
+            application_trust_current_for_exe_for_db(&db, &wallpaper_id_owned, &exe, &install_root)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if !trusted {
+            return Err(format!(
+                "Application wallpaper '{}' has not been trusted to run its program yet",
+                item.title
+            ));
+        }
     }
 
     start_wallpaper_runtime(
@@ -541,15 +3428,62 @@ pub(crate) async fn show_library_wallpaper(
             monitor_id,
             source: &source,
             current_item: Some(&item),
-            transition_used: transition.as_str(),
+            // The transition the host actually uses (a playlist's own effect when it has one).
+            transition_used: transition_for(state, &source).0.as_str(),
         },
     );
     Ok(())
 }
 
+/// The `__truongpaper_files_by_prop` rebuild script for a property change touching a
+/// `directory`-typed property, or `None` when no changed key is directory-typed (or
+/// the wallpaper/row can no longer be read — the dispatch forward still happens).
+/// The rebuild itself is [`directory_files_js`] over the effective properties, so
+/// every directory prop's snapshot is refreshed together; when it comes back empty
+/// (folder cleared / no files) the snapshot is reset to `{}` explicitly.
+async fn directory_property_files_js(
+    state: &AppState,
+    wallpaper_id: &str,
+    changed: &Map<String, Value>,
+) -> Option<String> {
+    let row = {
+        let conn = state.db.lock();
+        db::get_wallpaper(&conn, wallpaper_id).ok().flatten()?
+    };
+    let (default_fit, _) = settings_modes(state);
+    let item = row.to_item(default_fit)?;
+    let general_props = item
+        .project_json
+        .pointer("/general/properties")?
+        .as_object()?;
+    let touches_directory = changed.keys().any(|key| {
+        general_props
+            .get(key)
+            .and_then(|prop| prop.get("type"))
+            .and_then(Value::as_str)
+            == Some("directory")
+    });
+    if !touches_directory {
+        return None;
+    }
+    let mut effective = effective_user_properties(&item.project_json, &row.user_properties());
+    for (key, value) in changed {
+        effective.insert(key.clone(), value.clone());
+    }
+    // The enumeration itself is blocking I/O: offload it (the caller is
+    // async; see `forward_properties`).
+    let install_dir = PathBuf::from(&row.install_dir);
+    let files_js =
+        tokio::task::spawn_blocking(move || directory_files_js(&item, &install_dir, &effective))
+            .await
+            .ok()
+            .flatten();
+    Some(files_js.unwrap_or_else(|| "window.__truongpaper_files_by_prop = {};".to_string()))
+}
+
 /// Forwards changed user properties (`{ key: value }`) to the live Web pages and scenes of
 /// `wallpaper_id`.
-pub(crate) fn forward_properties(
+pub(crate) async fn forward_properties(
     state: &AppState,
     wallpaper_id: &str,
     changed: &Map<String, Value>,
@@ -567,6 +3501,17 @@ pub(crate) fn forward_properties(
             }
         )
     }) {
+        // A directory-typed property change must also rebuild
+        // `window.__truongpaper_files_by_prop` (evaluated at property-update time,
+        // before the dispatch below, mirroring load order): the page's
+        // `wallpaperRequestRandomFileForProperty` serves from that snapshot, so a
+        // folder change would otherwise keep answering with the old folder's files
+        // until reload. Rebuilt over all directory props from the effective values
+        // (stored user props overlaid with `changed`); an empty result resets the
+        // snapshot instead of leaving the previous folder's files behind.
+        if let Some(files_js) = directory_property_files_js(state, wallpaper_id, changed).await {
+            wallpaper_webview::eval_for_wallpaper(wallpaper_id, WebviewKind::Web, &files_js);
+        }
         match web_properties_js(changed) {
             Ok(js) => wallpaper_webview::eval_for_wallpaper(wallpaper_id, WebviewKind::Web, &js),
             Err(err) => tracing::warn!("property update for {wallpaper_id}: {err}"),
@@ -589,20 +3534,245 @@ pub(crate) fn forward_adjustments(
     adjustments: &UniversalAdjustments,
     transition: IpcTransitionType,
 ) {
+    // Snapshot showing entries first: their per-entry transition (install
+    // semantics, see `transition_for`) must survive this forward. The bulk
+    // host update below writes ONE uniforms block (with the global
+    // `transition` handed in) onto every entry showing this wallpaper —
+    // including entries shown via a playlist carrying its own transition
+    // type, whose `transition_secs` stays playlist-owned while the type
+    // would silently switch to the global one mid-transition.
+    let showing_before = state.host.monitors_showing(wallpaper_id);
     state.host.update_adjustments_for_wallpaper(
         wallpaper_id,
         *adjustments,
         adjustments.compositor_uniforms(transition),
     );
+    // Restore each divergent entry's install-time transition mode (only
+    // the uniforms' transition differs; adjustments already landed above).
+    // Entries whose install semantics resolve to the global type —
+    // non-playlist sources and playlists without their own transition —
+    // already received exactly that from the bulk update. Generation +
+    // wallpaper rechecked so a concurrent apply that replaced the runtime
+    // meanwhile is never clobbered by the fixup.
+    //
+    // A span-shadowed secondary must never be fixed up with a plain
+    // routed `set_source(secondary, ...)`: `set_source` routes that write
+    // to the span source (the drawn entry), overwriting the drawn entry's
+    // source/uniforms with the secondary's shadow transition. There is no
+    // exact-target-entry uniforms writer on the host, so shadowed entries
+    // go first and their routed source is restored immediately after
+    // (synchronously, before this call returns): the routed write records
+    // the secondary's exact fields in the host's clobber stash (its own
+    // `transition_secs` is refreshed into that stash explicitly, since a
+    // routed `set_source` alone would snapshot the *source's* length), and the
+    // restoring direct `set_source` on the drawn source materializes
+    // those fields onto the secondary entry while leaving the drawn
+    // entry with its own source/uniforms — the final state writes only
+    // the secondary's transition onto the secondary. A routed group is
+    // only executed when every shadowed entry targeting that source
+    // passed its generation/wallpaper recheck and the source entry was
+    // snapshot beforehand, so the restore can never materialize a stale
+    // stash entry onto a secondary this fixup did not write.
+    let divergent: Vec<(String, crate::host::MonitorRuntime, IpcTransitionType)> = showing_before
+        .iter()
+        .filter_map(|(monitor_id, before)| {
+            let (entry_transition, _) = transition_for(state, &before.source);
+            (entry_transition != transition)
+                .then(|| (monitor_id.clone(), before.clone(), entry_transition))
+        })
+        .collect();
+    let mut shadowed: Vec<(String, crate::host::MonitorRuntime, IpcTransitionType)> = Vec::new();
+    let mut drawn_fixups: Vec<(String, crate::host::MonitorRuntime, IpcTransitionType)> =
+        Vec::new();
+    for entry in divergent {
+        if state.host.route_apply(&entry.0, true) != entry.0 {
+            shadowed.push(entry);
+        } else {
+            drawn_fixups.push(entry);
+        }
+    }
+    // Snapshot each distinct routed (drawn) source before any fixup write.
+    struct RoutedSnapshot {
+        id: String,
+        runtime: Option<crate::host::MonitorRuntime>,
+        in_showing: bool,
+    }
+    let mut routed_snapshots: Vec<RoutedSnapshot> = Vec::new();
+    for (monitor_id, _, _) in &shadowed {
+        let routed = state.host.route_apply(monitor_id, true);
+        if routed_snapshots.iter().any(|snap| snap.id == routed) {
+            continue;
+        }
+        let in_showing = showing_before.iter().any(|(id, _)| *id == routed);
+        routed_snapshots.push(RoutedSnapshot {
+            id: routed.clone(),
+            runtime: state.host.monitor(&routed),
+            in_showing,
+        });
+    }
+    // Eligible shadow writes: generation + wallpaper still match the
+    // pre-bulk snapshot for the secondary entry itself.
+    struct ShadowWrite {
+        monitor_id: String,
+        routed: String,
+        source: WallpaperSource,
+        wallpaper_id: Option<String>,
+        uniforms: truongpaper_renderer::CompositorUniforms,
+        // The secondary's own install-time transition length (its source's
+        // playlist duration, or the global `None`): the routed `set_source`
+        // stash snapshot would otherwise carry the *span source's*
+        // `transition_secs`, and the restoring direct write below
+        // materializes that snapshot onto the secondary — leaving an
+        // unspanned secondary with the source's duration instead of its own.
+        transition_secs: Option<f32>,
+    }
+    let mut shadow_writes: Vec<ShadowWrite> = Vec::new();
+    for (monitor_id, before, entry_transition) in &shadowed {
+        let routed = state.host.route_apply(monitor_id, true);
+        let Some(now) = state.host.monitor(monitor_id) else {
+            continue;
+        };
+        if now.wallpaper_id.as_deref() != Some(wallpaper_id) || now.generation != before.generation
+        {
+            continue;
+        }
+        shadow_writes.push(ShadowWrite {
+            monitor_id: monitor_id.clone(),
+            routed,
+            source: now.source.clone(),
+            wallpaper_id: now.wallpaper_id.clone(),
+            uniforms: adjustments.compositor_uniforms(*entry_transition),
+            transition_secs: transition_for(state, &now.source).1,
+        });
+    }
+    // A routed group executes only when complete (every shadow targeting
+    // that source is eligible) and restorable (its entry was snapshot).
+    let mut executed_routed: Vec<String> = Vec::new();
+    for snap in &routed_snapshots {
+        if snap.runtime.is_none() {
+            continue;
+        }
+        let group: Vec<&ShadowWrite> = shadow_writes
+            .iter()
+            .filter(|write| write.routed == snap.id)
+            .collect();
+        let complete = !group.is_empty()
+            && shadowed
+                .iter()
+                .filter(|(monitor_id, _, _)| state.host.route_apply(monitor_id, true) == snap.id)
+                .all(|(monitor_id, _, _)| {
+                    group.iter().any(|write| &write.monitor_id == monitor_id)
+                });
+        if !complete {
+            continue;
+        }
+        // Two passes: every routed `set_source` first, then every
+        // `set_transition_secs`. Interleaving them let a later write's
+        // routed `set_source` snapshot the routed entry's
+        // `transition_secs` (the previous secondary's length, just set)
+        // into its stash `written`, and a later write's standing refresh
+        // could overwrite an earlier entry's stashed length — so the
+        // restore below materialized a `written` snapshot captured
+        // *before* that secondary's own seconds were (last) refreshed.
+        // With all `set_source` writes landed first, this second pass
+        // refreshes each secondary's stash `written` AFTER its seconds
+        // are set (standing entry refresh, or the target's own
+        // `written.transition_secs` when not standing), and no later
+        // routed write in the group snapshots over it before the restore
+        // materializes each entry onto its own secondary.
+        for write in &group {
+            state.host.set_source(
+                &write.monitor_id,
+                write.source.clone(),
+                write.wallpaper_id.clone(),
+                write.uniforms,
+            );
+        }
+        for write in &group {
+            // Refresh this secondary's stash entry with its *own*
+            // transition length before the restore below materializes the
+            // stash onto it (see `ShadowWrite::transition_secs`): routed
+            // `set_transition_secs` lands on the span source entry now and
+            // updates the stash `written` snapshot, so the materialized
+            // secondary carries its own duration/global instead of the
+            // source's (or a sibling secondary's).
+            state
+                .host
+                .set_transition_secs(&write.monitor_id, write.transition_secs);
+        }
+        executed_routed.push(snap.id.clone());
+    }
+    // Restore each executed routed source with its own fields — its own
+    // transition uniforms when it was part of the bulk update, its exact
+    // pre-fixup uniforms otherwise. The direct write also materializes
+    // each executed secondary's stashed fields onto its own entry.
+    let mut restored: Vec<String> = Vec::new();
+    for snap in &routed_snapshots {
+        if !executed_routed.contains(&snap.id) {
+            continue;
+        }
+        let Some(rt) = &snap.runtime else {
+            continue;
+        };
+        let Some(now) = state.host.monitor(&snap.id) else {
+            continue;
+        };
+        if now.generation != rt.generation {
+            continue;
+        }
+        let uniforms = if snap.in_showing {
+            adjustments.compositor_uniforms(transition_for(state, &rt.source).0)
+        } else {
+            rt.uniforms
+        };
+        state.host.set_source(
+            &snap.id,
+            rt.source.clone(),
+            rt.wallpaper_id.clone(),
+            uniforms,
+        );
+        // The routed secondary writes above overwrote this entry's
+        // `transition_secs` with the last secondary's (their stash refresh
+        // lands here); the direct `set_source` does not touch that field,
+        // so put the source's own length back.
+        state.host.set_transition_secs(&snap.id, rt.transition_secs);
+        restored.push(snap.id.clone());
+    }
+    for (monitor_id, before, entry_transition) in &drawn_fixups {
+        if restored.contains(monitor_id) {
+            continue;
+        }
+        let Some(now) = state.host.monitor(monitor_id) else {
+            continue;
+        };
+        if now.wallpaper_id.as_deref() != Some(wallpaper_id) || now.generation != before.generation
+        {
+            continue;
+        }
+        state.host.set_source(
+            monitor_id,
+            now.source.clone(),
+            now.wallpaper_id.clone(),
+            adjustments.compositor_uniforms(*entry_transition),
+        );
+    }
     // Web / Video sound (volume, mute, playback speed) is pushed by the webview bridge from the
     // host state updated above, so the sound owner and display volume rules always apply.
 }
 
 /// Updates the source assignment and fit mode for the photo about to be shown.
+/// Returns the installed source and the transition actually installed with it
+/// (`transition_for(source)`: a playlist's own transition when the persisted
+/// source is a playlist, else the global setting) so callers' `wallpaper://changed`
+/// payloads report the transition that was installed, not an entry-time global
+/// snapshot taken before the source was known.
 pub(crate) fn set_photo_host_source(
     state: &AppState,
     monitor_id: &str,
-) -> Result<WallpaperSource, String> {
+) -> Result<(WallpaperSource, IpcTransitionType), String> {
+    // Creation-time seeding: the `set_source` below may be the first touch of this
+    // entry (runtime-first reconnect), and the host would create it with defaults.
+    seed_persisted_pause_volume(state, monitor_id);
     let (default_fit, _) = settings_modes(state);
     let source = {
         let conn = state.db.lock();
@@ -620,7 +3790,7 @@ pub(crate) fn set_photo_host_source(
         .host
         .set_source(monitor_id, source.clone(), None, uniforms);
     state.host.set_transition_secs(monitor_id, secs);
-    Ok(source)
+    Ok((source, transition))
 }
 
 /// Shows the monitor's current photo, or draws one from the queue. `draw_new` always draws the
@@ -632,7 +3802,13 @@ pub(crate) async fn show_photo(
     monitor_id: &str,
     draw_new: bool,
 ) -> Result<(), String> {
-    let (_, transition) = settings_modes(state);
+    // Updater install window: gate at entry and again at the spawn points below (a
+    // decode/rotation await can straddle the shutdown), register as a photo apply in
+    // flight so the updater drain waits for us, and bump the host epoch so the drain's
+    // quiet-window observes this apply even before anything is installed.
+    crate::commands::updater::ensure_not_updater_shutdown()?;
+    let _photo_guard = crate::commands::photo::PhotoApplyGuard::new();
+    state.host.wake();
     let current = if draw_new {
         None
     } else {
@@ -652,7 +3828,16 @@ pub(crate) async fn show_photo(
     match current {
         Some(item) => {
             let path = PathBuf::from(&item.file_path);
-            let on_screen = state.host.monitor(monitor_id).is_some_and(|rt| {
+            // In span mode the photo is drawn from the routed span-source entry, so
+            // "already on screen" must be checked there — the target's own entry
+            // may carry a stale Photo runtime that is not what is drawn.
+            let routed = state.host.route_apply(monitor_id, true);
+            // Initial check only decides whether the decode can be skipped: the
+            // decode await and `set_photo_host_source` below both give a
+            // concurrent apply to the routed entry time to replace it, so the
+            // install decision re-reads the routed entry *after* the source is
+            // installed (see `on_screen_now`).
+            let on_screen = state.host.monitor(&routed).is_some_and(|rt| {
                 rt.active
                     == ActiveRuntime::Photo {
                         path: Some(path.clone()),
@@ -663,11 +3848,27 @@ pub(crate) async fn show_photo(
             } else {
                 crate::commands::photo::decode_for_desktop(&state.host, &path).await
             };
-            let source = set_photo_host_source(state, monitor_id)?;
+            let (source, transition) = set_photo_host_source(state, monitor_id)?;
             crate::commands::photo::set_host_caption(app, state, &item);
-            if !on_screen {
+            let routed_now = state.host.route_apply(monitor_id, true);
+            let on_screen_now = state.host.monitor(&routed_now).is_some_and(|rt| {
+                rt.active
+                    == ActiveRuntime::Photo {
+                        path: Some(path.clone()),
+                    }
+            });
+            if !on_screen_now {
+                crate::commands::updater::ensure_not_updater_shutdown()?;
                 crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
+                let decoded_keep = decoded.clone();
+                let path_keep = path.clone();
                 state.host.set_photo(monitor_id, path, decoded);
+                crate::accent::photo_installed(
+                    app,
+                    monitor_id,
+                    &path_keep,
+                    decoded_keep.as_deref(),
+                );
             }
             let _ = app.emit(
                 EVENT_WALLPAPER_CHANGED,
@@ -680,6 +3881,41 @@ pub(crate) async fn show_photo(
             );
         }
         None => {
+            // Capture the rollback source *before* the rotate attempt: a failed
+            // rotate's `show_prepared`/`unshow_photo` calls
+            // `set_photo_host_source`, which rewrites the host source fields
+            // from the DB source committed for this show — recomputing the
+            // previous runtime afterwards could read those installed fields and
+            // persist them over the source that preceded this show. Selection:
+            // a *pinned* runtime on the target itself (its own
+            // Web/Video/Application — a per-display window/process that only
+            // ever lives on the target entry) wins when the target has one; it
+            // is this display's own previous wallpaper. Only when the target has
+            // no pinned runtime does the routed entry matter — in span mode a
+            // Scene drawn spanned lives on the span source's entry, and the
+            // target entry's own runtime (often Photo/None) would miss it,
+            // leaving the persisted PhotoApi source over the scene still on
+            // screen.
+            let previous_before_rotate = {
+                let routed = state.host.route_apply(monitor_id, true);
+                let target_pinned = state.host.monitor(monitor_id).filter(|rt| {
+                    matches!(
+                        rt.active,
+                        ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
+                    )
+                });
+                target_pinned
+                    .or_else(|| {
+                        state.host.monitor(&routed).filter(|rt| {
+                            !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
+                        })
+                    })
+                    .or_else(|| {
+                        state.host.monitor(monitor_id).filter(|rt| {
+                            !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
+                        })
+                    })
+            };
             // The source is already persisted; an empty queue / offline API is not fatal here.
             if let Err(err) =
                 rotate_photo_for_locked_monitor(app, photo, monitor_id, draw_new).await
@@ -687,25 +3923,95 @@ pub(crate) async fn show_photo(
                 tracing::warn!("no photo available for {monitor_id} yet: {err}");
                 if let Some(item) = current_any.filter(|item| Path::new(&item.file_path).exists()) {
                     let path = PathBuf::from(&item.file_path);
-                    let decoded =
-                        crate::commands::photo::decode_for_desktop(&state.host, &path).await;
-                    set_photo_host_source(state, monitor_id)?;
+                    // Same on-screen guard as the main branch above: the failed
+                    // rotate left the current photo installed, and decoding +
+                    // `set_photo`-ing it again would replay its transition on
+                    // every failed restore. Check the routed entry before the
+                    // decode (skip it when already on screen) and re-check
+                    // after `set_photo_host_source` (a concurrent apply may
+                    // have replaced it during the decode).
+                    let routed = state.host.route_apply(monitor_id, true);
+                    let on_screen = state.host.monitor(&routed).is_some_and(|rt| {
+                        rt.active
+                            == ActiveRuntime::Photo {
+                                path: Some(path.clone()),
+                            }
+                    });
+                    let decoded = if on_screen {
+                        None
+                    } else {
+                        crate::commands::photo::decode_for_desktop(&state.host, &path).await
+                    };
+                    let (source, transition) = set_photo_host_source(state, monitor_id)?;
                     crate::commands::photo::set_host_caption(app, state, &item);
-                    crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
-                    state.host.set_photo(monitor_id, path, decoded);
+                    let routed_now = state.host.route_apply(monitor_id, true);
+                    let on_screen_now = state.host.monitor(&routed_now).is_some_and(|rt| {
+                        rt.active
+                            == ActiveRuntime::Photo {
+                                path: Some(path.clone()),
+                            }
+                    });
+                    if !on_screen_now {
+                        crate::commands::updater::ensure_not_updater_shutdown()?;
+                        crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
+                        let decoded_keep = decoded.clone();
+                        let path_keep = path.clone();
+                        state.host.set_photo(monitor_id, path, decoded);
+                        crate::accent::photo_installed(
+                            app,
+                            monitor_id,
+                            &path_keep,
+                            decoded_keep.as_deref(),
+                        );
+                    }
+                    // Like every other apply path: tell listeners what is on screen now.
+                    let _ = app.emit(
+                        EVENT_WALLPAPER_CHANGED,
+                        WallpaperChangedPayload {
+                            monitor_id,
+                            source: &source,
+                            current_item: Some(&item),
+                            transition_used: transition.as_str(),
+                        },
+                    );
                     return Ok(());
                 }
-                if let Some(previous) = state.host.monitor(monitor_id).filter(|rt| {
-                    !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
-                }) {
-                    db::set_monitor_source(&state.db.lock(), monitor_id, &previous.source)?;
+                // Persist the source captured at rotate entry (above), not a
+                // runtime re-read after the failed rotate rewrote the host
+                // source fields via `set_photo_host_source`. A previous
+                // source naming a playlist that no longer exists (deleted
+                // while this show was drawing) must not be rolled back
+                // into persistence — that would resurrect the deleted
+                // playlist as a dangling source no apply can resolve;
+                // persist the safe PhotoApi fallback instead (the error
+                // still surfaces, so callers/scheduler can retry).
+                if let Some(previous) = previous_before_rotate {
+                    // Dangling-source guard for every row-backed previous
+                    // kind (Playlist row; Workshop row — which also covers
+                    // Scene/Web/Video/Application runtimes, all row-backed
+                    // Workshop sources whatever runtime they installed):
+                    // deleted during this show, rolling back to it would
+                    // persist a source no apply can resolve instead of the
+                    // safe PhotoApi fallback. A DB read error fails closed
+                    // to the fallback too. PhotoApi/None have no backing
+                    // row and always pass. The error still surfaces below.
+                    let rollback_source =
+                        if source_still_exists(state, &previous.source).unwrap_or(false) {
+                            previous.source.clone()
+                        } else {
+                            WallpaperSource::PhotoApi
+                        };
+                    db::set_monitor_source(&state.db.lock(), monitor_id, &rollback_source)?;
                     return Err(err);
                 }
-                let source = set_photo_host_source(state, monitor_id)?;
+                let (source, transition) = set_photo_host_source(state, monitor_id)?;
                 state.host.ensure_photo_runtime(monitor_id);
+                // Completion check on the routed entry (where `ensure_photo_runtime`
+                // installs in span mode), not the target's own entry.
+                let routed = state.host.route_apply(monitor_id, true);
                 if state
                     .host
-                    .monitor(monitor_id)
+                    .monitor(&routed)
                     .is_some_and(|rt| rt.active == (ActiveRuntime::Photo { path: None }))
                 {
                     crate::commands::photo::retry_empty_displays_later(app);
@@ -723,6 +4029,38 @@ pub(crate) async fn show_photo(
         }
     }
     Ok(())
+}
+
+/// Index of the first playlist item that can actually be shown right now (mode-allowed and
+/// playable: installed, readable, OS-supported, and trusted when it is an Application),
+/// off the async runtime: each Workshop candidate's playability check (which hashes
+/// Application executables) runs on a blocking worker.
+pub(crate) async fn first_playable_playlist_index_async(
+    state: &AppState,
+    playlist: &Playlist,
+) -> Option<usize> {
+    for (index, item) in playlist.items.iter().enumerate() {
+        if !crate::scheduler::playlist_item_allowed(playlist.mode, item) {
+            continue;
+        }
+        let playable = match item {
+            PlaylistItem::PhotoApiDraw => true,
+            PlaylistItem::Workshop { wallpaper_id } => {
+                let db = Arc::clone(&state.db);
+                let settings = Arc::clone(&state.settings);
+                let wallpaper_id = wallpaper_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    workshop_playable_db(&db, &settings, &wallpaper_id)
+                })
+                .await
+                .unwrap_or(false)
+            }
+        };
+        if playable {
+            return Some(index);
+        }
+    }
+    None
 }
 
 /// Index of the playlist item `monitor_apply_wallpaper` shows first (the first item allowed by
@@ -744,6 +4082,10 @@ pub(crate) async fn show_playlist_item(
     item: &PlaylistItem,
     draw_new_photo: bool,
 ) -> Result<(), String> {
+    // Registered at show start (all item kinds): a playlist delete's
+    // second pass must see this in-flight apply even before anything is
+    // persisted/installed (see `PENDING_PLAYLIST_APPLIES`).
+    let _pending_playlist = PendingPlaylistApplyGuard::register(monitor_id, playlist_id);
     let source = WallpaperSource::Playlist {
         playlist_id: playlist_id.to_string(),
     };
@@ -752,10 +4094,11 @@ pub(crate) async fn show_playlist_item(
             show_library_wallpaper(app, state, monitor_id, wallpaper_id, source).await
         }
         PlaylistItem::PhotoApiDraw => {
-            {
-                let conn = state.db.lock();
-                db::set_monitor_source(&conn, monitor_id, &source)?;
-            }
+            // Recheck at the persist point (single choke point, under one
+            // DB-lock hold with the write): a playlist deleted while this
+            // show was being prepared must not be persisted as a dangling
+            // source (bail under the caller's apply lock).
+            persist_monitor_source_checked(state, monitor_id, &source)?;
             show_photo(app, state, photo, monitor_id, draw_new_photo).await
         }
     }
@@ -770,10 +4113,8 @@ pub(crate) fn show_no_wallpaper(
     monitor_id: &str,
 ) -> Result<(), String> {
     let source = WallpaperSource::None;
-    {
-        let conn = state.db.lock();
-        db::set_monitor_source(&conn, monitor_id, &source)?;
-    }
+    seed_persisted_pause_volume(state, monitor_id);
+    persist_monitor_source_checked(state, monitor_id, &source)?;
     state.host.set_source(
         monitor_id,
         source.clone(),
@@ -807,12 +4148,12 @@ pub(crate) async fn apply_source(
     monitor_id: &str,
     source: &WallpaperSource,
 ) -> Result<(), String> {
+    // Seed a fresh host entry from the persisted pause/volume before any install
+    // path below creates it with host defaults (runtime-first reconnect).
+    seed_persisted_pause_volume(state, monitor_id);
     match source {
         WallpaperSource::PhotoApi => {
-            {
-                let conn = state.db.lock();
-                db::set_monitor_source(&conn, monitor_id, source)?;
-            }
+            persist_monitor_source_checked(state, monitor_id, source)?;
             show_photo(app, state, photo, monitor_id, false).await
         }
         WallpaperSource::Workshop { wallpaper_id } => {
@@ -823,6 +4164,12 @@ pub(crate) async fn apply_source(
             Ok(())
         }
         WallpaperSource::Playlist { playlist_id } => {
+            // Registered at apply START, before the playlist read and the
+            // first-playable scan below: that scan awaits per Workshop
+            // candidate, and a delete landing in the window must still see
+            // this monitor in its second pass (for PhotoApiDraw-chosen
+            // applies too, which never register a workshop pending guard).
+            let _pending_playlist = PendingPlaylistApplyGuard::register(monitor_id, playlist_id);
             let playlist = {
                 let conn = state.db.lock();
                 db::get_playlist(&conn, playlist_id)?
@@ -831,12 +4178,29 @@ pub(crate) async fn apply_source(
             if playlist.items.is_empty() {
                 return Err(format!("Playlist '{}' has no items", playlist.name));
             }
-            let index = first_playlist_index(&playlist).ok_or_else(|| {
-                format!(
-                    "Playlist '{}' has no items allowed by its mode",
-                    playlist.name
-                )
-            })?;
+            let index = first_playable_playlist_index_async(state, &playlist)
+                .await
+                .ok_or_else(|| {
+                    if first_playlist_index(&playlist).is_some() {
+                        format!("Playlist '{}' has no playable items", playlist.name)
+                    } else {
+                        format!(
+                            "Playlist '{}' has no items allowed by its mode",
+                            playlist.name
+                        )
+                    }
+                })?;
+            // Recheck after the first-playable scan (which awaited): a
+            // playlist deleted during the scan may already be gone, and
+            // showing/persisting from the stale snapshot would resurrect a
+            // dangling source. Bail under the caller's apply lock instead;
+            // the delete's own fallback visits this monitor next.
+            {
+                let conn = state.db.lock();
+                if db::get_playlist(&conn, playlist_id)?.is_none() {
+                    return Err(format!("Playlist '{playlist_id}' not found"));
+                }
+            }
             show_playlist_item(
                 app,
                 state,
@@ -851,40 +4215,246 @@ pub(crate) async fn apply_source(
     }
 }
 
+/// Snapshot-consistent drawn entry for `monitors_list`: `captured_routed` is
+/// the routed (span-source) entry id captured in the initial snapshot pass
+/// alongside `host_snapshot` — the one live `routed_entry_id` read that pass
+/// needs, since the span source itself is not part of the monitors snapshot.
+/// The pin/eligibility half of the routing decision is then re-derived from
+/// the snapshot itself (mirroring `routed_entry_id`'s decision table and
+/// `lock_screen::still_current_route`): a snapshot entry for this monitor
+/// pinned to its own Web/Video/Application runtime draws per-display, the
+/// captured span source counts only when its snapshot entry is
+/// span-eligible (Photo/Scene), otherwise the monitor's own entry.
+/// Re-reading live routing per monitor instead would pair a fresh span
+/// attribution with runtime/volume/source fields from the earlier snapshot
+/// when a span toggle or apply lands mid-list.
+fn snapshot_routed_id(
+    host_snapshot: &HashMap<String, crate::host::MonitorRuntime>,
+    monitor_id: &str,
+    captured_routed: &str,
+) -> String {
+    if captured_routed == monitor_id {
+        return monitor_id.to_string();
+    }
+    if host_snapshot
+        .get(monitor_id)
+        .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
+    {
+        return monitor_id.to_string();
+    }
+    match host_snapshot.get(captured_routed) {
+        Some(rt) if rt.active.span_eligible() => captured_routed.to_string(),
+        _ => monitor_id.to_string(),
+    }
+}
+
+/// The `(active_source, active_wallpaper_id)` `monitors_list` reports for a
+/// display: those of the entry actually drawn (`routed_id` — the span
+/// source for a spanned secondary, the display itself otherwise), exactly
+/// like the reported volume. A spanned secondary's own host entry and
+/// persisted source are stale leftovers its display never draws, so
+/// reporting them would name a wallpaper/source the display is not
+/// showing; its own *persisted* source is untouched (used internally for
+/// restore after un-spanning). A generation-0 / missing drawn entry falls
+/// back to the drawn entry's persisted source (never the secondary's own),
+/// with no wallpaper id until a runtime installs.
+fn reported_drawn_source_wallpaper(
+    host_snapshot: &HashMap<String, crate::host::MonitorRuntime>,
+    sources: &HashMap<String, WallpaperSource>,
+    monitor_id: &str,
+    routed_id: &str,
+) -> (WallpaperSource, Option<String>) {
+    let drawn_id = if routed_id != monitor_id {
+        routed_id
+    } else {
+        monitor_id
+    };
+    let runtime = host_snapshot.get(drawn_id).filter(|rt| rt.generation != 0);
+    (
+        runtime
+            .map(|rt| rt.source.clone())
+            .or_else(|| sources.get(drawn_id).cloned())
+            .unwrap_or_default(),
+        runtime.and_then(|rt| rt.wallpaper_id.clone()),
+    )
+}
+
 #[tauri::command]
 pub async fn monitors_list(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<MonitorInfo>, String> {
-    let sources = {
-        let conn = state.db.lock();
-        db::monitor_sources(&conn)?
-    };
-    Ok(live_monitors(&app)
-        .into_iter()
-        .map(|m| {
-            let runtime = state.host.monitor(&m.id).filter(|rt| rt.generation != 0);
-            let volume = state.host.monitor_volume(&m.id);
-            MonitorInfo {
-                active_source: runtime
-                    .as_ref()
-                    .map(|rt| rt.source.clone())
-                    .or_else(|| sources.get(&m.id).cloned())
-                    .unwrap_or_default(),
-                active_wallpaper_id: runtime.and_then(|rt| rt.wallpaper_id),
-                is_portrait: m.is_portrait(),
-                user_paused: state.host.user_paused(&m.id),
-                monitor_id: m.id,
-                name: m.name,
-                width: m.width,
-                height: m.height,
-                scale_factor: m.scale_factor,
-                refresh_rate_hz: DEFAULT_REFRESH_RATE_HZ,
-                is_primary: m.is_primary,
-                volume: Some(volume),
-            }
+    // Tauri's monitor API has no refresh rate; report the primary display's measured OS
+    // rate (queried off-thread — the macOS path hops to the main thread) for every
+    // display, falling back to the default when the OS does not report one.
+    let geoms = crate::desktop_host::monitor_geometries(&app);
+    let queried = {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::desktop_host::primary_refresh_hz(&app, &geoms)
         })
-        .collect())
+        .await
+    };
+    let refresh_rate_hz = queried
+        .ok()
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_REFRESH_RATE_HZ);
+    // The persisted reads happen only now, after the refresh-rate await, in one DB-lock
+    // scope: read before the await they could be arbitrarily stale by seeding/reporting
+    // time (a pause/volume changed during the await would be overwritten back onto a
+    // gen-0 entry below). The connected displays and the host runtimes are likewise
+    // snapshotted once (after the await), so the list is built from one consistent host
+    // snapshot rather than a per-monitor re-read that can straddle a concurrent apply.
+    let (sources, persisted_pause, persisted_volumes) = {
+        let conn = state.db.lock();
+        (
+            db::monitor_sources(&conn)?,
+            crate::controls::load_pause(&conn),
+            crate::controls::load_monitor_volumes(&conn),
+        )
+    };
+    let live = live_monitors(&app);
+    let host_snapshot: HashMap<String, crate::host::MonitorRuntime> =
+        state.host.monitors_snapshot().into_iter().collect();
+    // Captured in the same initial snapshot pass: the routed (span-source)
+    // entry id for every connected display, taken once up front. The
+    // per-monitor loop below derives each display's drawn entry from this
+    // capture + the snapshot (`snapshot_routed_id`) instead of re-reading
+    // live routing per monitor, which could mix a fresh span attribution
+    // with snapshot runtime/source/volume fields when an apply lands
+    // mid-list.
+    let routed_ids: HashMap<String, String> = live
+        .iter()
+        .map(|m| (m.id.clone(), state.host.routed_entry_id(&m.id)))
+        .collect();
+    let mut seeded: Vec<(String, bool, Option<f32>)> = Vec::new();
+    let mut out = Vec::with_capacity(live.len());
+    for m in live {
+        // `host_entry` is unfiltered: policy (and pause/volume seeding) can be recorded
+        // before any runtime is applied (generation 0), and must still be reported.
+        let host_entry = host_snapshot.get(&m.id);
+        // A recreated (reconnected) generation-0 entry carries host defaults that would
+        // shadow the persisted pause/volume. Seed it from the persisted values now (so the
+        // next runtime install inherits them) and report the persisted values for it.
+        let recreated = host_entry.is_some_and(|rt| rt.generation == 0);
+        let persisted_volume = persisted_volumes
+            .get(&m.id)
+            .copied()
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+        let persisted_paused = persisted_pause
+            .monitors
+            .get(&m.id)
+            .copied()
+            .unwrap_or(persisted_pause.global);
+        // Absent entries are seeded too: creating the generation-0 entry now (with the
+        // persisted values) keeps a later runtime-first install from shadowing them
+        // with host defaults.
+        if host_entry.is_none() || recreated {
+            seeded.push((m.id.clone(), persisted_paused, persisted_volume));
+        }
+        // Report the volume of the entry actually drawn: a spanned secondary
+        // draws (and sounds) via the span source entry, so its own entry's
+        // volume is stale/unheard. Resolve the routed entry the same way
+        // `monitor_set_volume` does and report its volume (host value for an
+        // installed entry, persisted value for a generation-0/missing one in
+        // the snapshot), falling back to the *source's* default (1.0) when
+        // the routed source has no persisted volume — never to this
+        // secondary's own persisted value, which would attribute the wrong
+        // display's volume to a source that moved mid-list.
+        let routed_id = routed_ids
+            .get(&m.id)
+            .map(|captured| snapshot_routed_id(&host_snapshot, &m.id, captured))
+            .unwrap_or_else(|| m.id.clone());
+        let routed_volume = if routed_id != m.id {
+            let routed_persisted = persisted_volumes
+                .get(&routed_id)
+                .copied()
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+            match host_snapshot.get(&routed_id) {
+                Some(rt) if rt.generation != 0 => Some(rt.monitor_volume),
+                _ => Some(routed_persisted.unwrap_or(1.0)),
+            }
+        } else {
+            None
+        };
+        let volume = if let Some(routed_volume) = routed_volume {
+            routed_volume
+        } else if recreated {
+            persisted_volume.unwrap_or(1.0)
+        } else {
+            match host_entry {
+                Some(rt) => rt.monitor_volume,
+                None => persisted_volume.unwrap_or(1.0),
+            }
+        };
+        let policy_state = host_entry
+            .map_or("playing", |rt| rt.policy.as_str())
+            .to_string();
+        let user_paused = if recreated {
+            persisted_paused
+        } else {
+            match host_entry {
+                Some(rt) => rt.user_paused,
+                None => persisted_paused,
+            }
+        };
+        // Report the source/wallpaper of the entry actually drawn, like the
+        // volume above: a spanned secondary's own entry/persisted source
+        // are stale leftovers. Its own persisted source stays in the DB
+        // untouched for restore after un-spanning.
+        let (active_source, active_wallpaper_id) =
+            reported_drawn_source_wallpaper(&host_snapshot, &sources, &m.id, &routed_id);
+        out.push(MonitorInfo {
+            active_source,
+            active_wallpaper_id,
+            is_portrait: m.is_portrait(),
+            user_paused,
+            policy_state,
+            monitor_id: m.id,
+            name: m.name,
+            width: m.width,
+            height: m.height,
+            scale_factor: m.scale_factor,
+            refresh_rate_hz,
+            is_primary: m.is_primary,
+            volume: Some(volume),
+        });
+    }
+    // Seed the recreated generation-0 (or absent) entries collected above from their
+    // persisted values. The host has no atomic check-and-set combining pause+volume,
+    // and a generation check alone does not stop a concurrent pause/volume writer:
+    // so before *each* setter, re-read the persisted values fresh (writers persist
+    // first, then host, so the fresh DB value is the newest intent) and re-check that
+    // the entry is still generation 0 / absent. A runtime installed after the snapshot
+    // (generation > 0) is never clobbered.
+    for (monitor_id, _paused_snapshot, _volume_snapshot) in seeded {
+        // Hold the DB lock across the fresh read, the generation re-checks and both
+        // host setters (see `seed_persisted_pause_volume`): writers persist-then-set
+        // under this lock, so the values read here cannot be a stale snapshot a writer
+        // has already superseded on the host.
+        let conn = state.db.lock();
+        let (paused, volume) = persisted_pause_volume_locked(&conn, &monitor_id);
+        if state
+            .host
+            .monitor(&monitor_id)
+            .is_some_and(|rt| rt.generation != 0)
+        {
+            continue;
+        }
+        state.host.set_user_paused(Some(&monitor_id), paused);
+        if let Some(volume) = volume {
+            if state
+                .host
+                .monitor(&monitor_id)
+                .is_some_and(|rt| rt.generation != 0)
+            {
+                continue;
+            }
+            state.host.set_monitor_volume(&monitor_id, volume);
+        }
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -895,18 +4465,29 @@ pub async fn monitor_apply_wallpaper(
     monitor_id: String,
     source: WallpaperSource,
 ) -> Result<(), String> {
+    // Install window: refuse before touching anything, so a late apply cannot respawn a
+    // wallpaper host the updater is tearing down (the scheduler's internal applies are
+    // stopped via `scheduler::stop()` instead).
+    crate::commands::updater::ensure_not_updater_shutdown()?;
     validate_monitor_id(&monitor_id)?;
+    ensure_live_monitor(&app, &monitor_id)?;
     let ticket = take_apply_ticket(&monitor_id);
     {
         let _apply = lock_monitor_apply(&monitor_id).await;
-        // A newer click arrived while this one waited behind a slower apply.
+        // A newer click arrived while this one waited behind a slower apply. This returns
+        // `Ok` deliberately: the frontend maps a rejected invoke to an error toast in most
+        // callers (MonitorsView, DetailsDrawer, Tray, PlaybackBar), which would show a
+        // spurious "could not set wallpaper" for an apply the user themselves superseded;
+        // only AllWallpapersView sequence-guards its toast. A cancelled-style `Err` is safe
+        // only once the frontend recognizes it (out of scope for this backend-only change).
         if !is_latest_apply(&monitor_id, ticket) {
             return Ok(());
         }
         apply_source(&app, &state, &photo, &monitor_id, &source).await?;
+        // Bump while still holding the apply lock (scheduler contract): a cloned
+        // draw rechecks the generation only after acquiring this same lock.
+        crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
     }
-    // The scheduler restarts this monitor's timer (and playlist position) from now.
-    crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
     Ok(())
 }
 
@@ -919,15 +4500,38 @@ pub async fn monitor_update_property(
     prop_value: Value,
 ) -> Result<(), String> {
     validate_property_update(&prop_key, &prop_value)?;
+    // Serialize with in-flight applies of this wallpaper (showing *and* pending): an apply
+    // snapshots the row/project before installing its runtime, and would otherwise overwrite
+    // this update with stale values (or forward the pre-update snapshot after it).
+    let (known_targets, mut _locks) = lock_wallpaper_write_targets(&state, &wallpaper_id).await;
     {
         let conn = state.db.lock();
         db::set_user_property(&conn, &wallpaper_id, &prop_key, &prop_value)?;
     }
+    // Re-snapshot after the DB write: an apply that registered between the first snapshot
+    // and the write is locked now, before the update is forwarded below, so its install
+    // cannot land after the forward with stale values.
+    let (locks, reacquired) =
+        lock_new_wallpaper_write_targets(&state, &wallpaper_id, known_targets, _locks).await;
+    _locks = locks;
     let key = prop_key.trim().to_string();
+    if reacquired {
+        // The lock set grew after our DB write, so the locks were released and
+        // re-acquired: a concurrent writer may have written (and forwarded) a newer
+        // value during that window. Forward ours only if the DB still holds it.
+        let still_ours = {
+            let conn = state.db.lock();
+            db::get_wallpaper(&conn, &wallpaper_id)?
+                .is_some_and(|row| row.user_properties().get(&key) == Some(&prop_value))
+        };
+        if !still_ours {
+            return Ok(());
+        }
+    }
     let scheme = key == crate::accent::SCHEME_COLOR_KEY;
     let mut changed = Map::new();
     changed.insert(key, prop_value);
-    forward_properties(&state, &wallpaper_id, &changed);
+    forward_properties(&state, &wallpaper_id, &changed).await;
     if scheme {
         crate::accent::refresh(&app);
     }
@@ -941,9 +4545,30 @@ pub async fn monitor_update_adjustments(
     adjustments: UniversalAdjustments,
 ) -> Result<(), String> {
     let adjustments = adjustments.sanitized();
+    // Same serialization as property updates: never let an in-flight apply's stale snapshot
+    // overwrite this write (or forward pre-write adjustments after it).
+    let (known_targets, mut _locks) = lock_wallpaper_write_targets(&state, &wallpaper_id).await;
     {
         let conn = state.db.lock();
         db::set_adjustments(&conn, &wallpaper_id, &adjustments)?;
+    }
+    // As in `monitor_update_property`: wait out applies that registered during the write
+    // before forwarding, so a stale install cannot overwrite this update afterwards.
+    let (locks, reacquired) =
+        lock_new_wallpaper_write_targets(&state, &wallpaper_id, known_targets, _locks).await;
+    _locks = locks;
+    if reacquired {
+        // Released and re-acquired after growth: forward only if the DB still holds
+        // our adjustments (a concurrent writer's newer value owns the forward).
+        let (default_fit, _) = settings_modes(&state);
+        let still_ours = {
+            let conn = state.db.lock();
+            db::get_wallpaper(&conn, &wallpaper_id)?
+                .is_some_and(|row| row.adjustments(default_fit) == adjustments)
+        };
+        if !still_ours {
+            return Ok(());
+        }
     }
     let (_, transition) = settings_modes(&state);
     forward_adjustments(&state, &wallpaper_id, &adjustments, transition);
@@ -973,20 +4598,32 @@ pub(crate) fn apply_user_pause(
         validate_monitor_id(id)?;
         ensure_live_monitor(app, id)?;
     }
-    state.host.set_user_paused(monitor_id.as_deref(), paused);
-    if let Err(err) =
-        crate::controls::persist_pause(&state.db.lock(), monitor_id.as_deref(), paused)
+    // Persist first (mirroring `monitor_set_volume`): if the write fails, the host
+    // keeps the old pause instead of diverging from the database until restart, and
+    // no host rollback is needed because the host was never touched. The DB lock is
+    // held across persist + host setter, so two concurrent writers cannot interleave
+    // persist-A, persist-B, host-B, host-A and leave host/DB diverged (and the
+    // pause/volume seeders, which take the same lock, cannot apply a stale snapshot
+    // over this write either).
     {
-        tracing::warn!("cannot persist the pause state: {err}");
+        let conn = state.db.lock();
+        crate::controls::persist_pause(&conn, monitor_id.as_deref(), paused)
+            .map_err(|err| err.to_string())?;
+        state.host.set_user_paused(monitor_id.as_deref(), paused);
+        // Emit *before releasing the lock*: emitting after the block let two
+        // concurrent writers interleave persist-A, persist-B, emit-B, emit-A, so
+        // listeners ended on A's stale pause. Under the lock, emit order is the
+        // persist order. (`emit` only enqueues to the frontend; it does not call
+        // back into the DB.)
+        let _ = app.emit(
+            EVENT_PLAYBACK_PAUSE_CHANGED,
+            PlaybackPauseChanged { monitor_id, paused },
+        );
     }
-    let _ = app.emit(
-        EVENT_PLAYBACK_PAUSE_CHANGED,
-        PlaybackPauseChanged { monitor_id, paused },
-    );
     Ok(())
 }
 
-fn ensure_live_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), String> {
+pub(crate) fn ensure_live_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), String> {
     if live_monitors(app).iter().any(|m| m.id == monitor_id) {
         Ok(())
     } else {
@@ -1005,13 +4642,357 @@ pub async fn monitor_set_volume(
     validate_monitor_id(&monitor_id)?;
     let volume = crate::controls::validate_volume(volume)?;
     ensure_live_monitor(&app, &monitor_id)?;
-    state.host.set_monitor_volume(&monitor_id, volume);
-    crate::controls::persist_monitor_volume(&state.db.lock(), &monitor_id, volume)
+    // Persist first: if the write fails the host keeps the old volume instead of diverging
+    // from the database until restart. The DB lock is held across persist + host setter
+    // (see `apply_user_pause`) so concurrent writers/seeders cannot leave host/DB
+    // diverged by interleaving their persist and setter steps.
+    {
+        let mut conn = state.db.lock();
+        // Route to the entry actually drawn: on a spanned secondary the
+        // audible runtime lives on the span source, whose `monitor_volume`
+        // governs playback — setting only the secondary's own entry would
+        // leave the slider lying (persisted, but never heard). Resolve the
+        // routed entry (the span source when this display draws via span,
+        // the monitor itself otherwise) and persist/set both entries so the
+        // persisted values, the host entries, and `monitors_list` reporting
+        // (which resolves the same routed entry) stay consistent, including
+        // after a later un-span. Both persists land in ONE transaction
+        // (`persist_monitor_volumes_atomic`): two autocommit writes let the
+        // routed write fail after the target committed, diverging DB/host
+        // until restart. The host setters run only after the commit.
+        let routed = state.host.routed_entry_id(&monitor_id);
+        persist_monitor_volumes_atomic(&mut conn, &monitor_id, &routed, volume)?;
+        state.host.set_monitor_volume(&monitor_id, volume);
+        if routed != monitor_id {
+            state.host.set_monitor_volume(&routed, volume);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_playlist_guard_is_visible_until_the_last_nested_guard_drops() {
+        let outer = PendingPlaylistApplyGuard::register("TEST-PL-MON", "pl-1");
+        assert_eq!(
+            pending_apply_monitors_for_playlist("pl-1"),
+            vec!["TEST-PL-MON".to_string()]
+        );
+        assert!(pending_apply_monitors_for_playlist("pl-other").is_empty());
+        // Nested registration (apply_source -> show_playlist_item for one
+        // apply) keeps the monitor pending until both guards drop.
+        let inner = PendingPlaylistApplyGuard::register("TEST-PL-MON", "pl-1");
+        drop(inner);
+        assert_eq!(
+            pending_apply_monitors_for_playlist("pl-1"),
+            vec!["TEST-PL-MON".to_string()]
+        );
+        drop(outer);
+        assert!(pending_apply_monitors_for_playlist("pl-1").is_empty());
+    }
+
+    #[test]
+    fn companion_name_classification_folds_unicode_case_evasions() {
+        // ſ (U+017F) upcases to S and ı (U+0131) to I on Windows/NTFS, so
+        // these names resolve to loadable/executable ASCII extensions.
+        assert!(is_executable_companion_name("helper.pſ1"));
+        assert!(is_executable_companion_name("app.exe.confıg"));
+        assert!(is_loadable_companion_name("lib.ſo"));
+        assert!(is_executable_companion_name("APP.EXE"));
+        // WSH scriptlets/components and .NET apphost companions bind.
+        assert!(is_executable_companion_name("x.wsf"));
+        assert!(is_executable_companion_name("x.sct"));
+        assert!(is_executable_companion_name("x.wsc"));
+        assert!(is_executable_companion_name("app.deps.json"));
+        assert!(is_executable_companion_name("app.runtimeconfig.json"));
+        assert!(is_executable_companion_name("app.runtimeconfig.dev.json"));
+        // Non-native containers and interpreter scripts bind by name (magic
+        // probing cannot see text/archive payloads).
+        for ext in [
+            "asar", "jar", "wasm", "pyc", "py", "lua", "rb", "pl", "php", "sh", "bash", "zsh",
+        ] {
+            assert!(
+                is_executable_companion_name(&format!("helper.{ext}")),
+                ".{ext} must be fingerprint-bound"
+            );
+            assert!(is_executable_companion_name(&format!(
+                "HELPER.{}",
+                ext.to_uppercase()
+            )));
+        }
+        assert!(!is_executable_companion_name("notes.txt"));
+        assert!(!is_executable_companion_name("xdeps.json"));
+        assert!(!is_loadable_companion_name("readme.md"));
+    }
+
+    #[test]
+    fn reported_source_follows_the_drawn_entry_for_a_spanned_secondary() {
+        fn runtime(
+            source: WallpaperSource,
+            wallpaper_id: Option<&str>,
+            generation: u64,
+        ) -> crate::host::MonitorRuntime {
+            crate::host::MonitorRuntime {
+                source,
+                wallpaper_id: wallpaper_id.map(str::to_string),
+                generation,
+                ..Default::default()
+            }
+        }
+        let mut snapshot: HashMap<String, crate::host::MonitorRuntime> = HashMap::new();
+        // Span source SRC installs a workshop wallpaper; secondary SEC's own
+        // stale entry still names a different one.
+        snapshot.insert(
+            "SRC".into(),
+            runtime(
+                WallpaperSource::Workshop {
+                    wallpaper_id: "drawn".into(),
+                },
+                Some("drawn"),
+                3,
+            ),
+        );
+        snapshot.insert(
+            "SEC".into(),
+            runtime(
+                WallpaperSource::Workshop {
+                    wallpaper_id: "stale".into(),
+                },
+                Some("stale"),
+                2,
+            ),
+        );
+        let mut sources: HashMap<String, WallpaperSource> = HashMap::new();
+        sources.insert(
+            "SEC".into(),
+            WallpaperSource::Workshop {
+                wallpaper_id: "stale".into(),
+            },
+        );
+        sources.insert("SRC".into(), WallpaperSource::PhotoApi);
+        // Spanned secondary reports the routed (drawn) source/wallpaper.
+        let (source, wallpaper) =
+            reported_drawn_source_wallpaper(&snapshot, &sources, "SEC", "SRC");
+        assert_eq!(
+            source,
+            WallpaperSource::Workshop {
+                wallpaper_id: "drawn".into(),
+            }
+        );
+        assert_eq!(wallpaper.as_deref(), Some("drawn"));
+        // Unrouted monitor reports its own entry.
+        let (source, wallpaper) =
+            reported_drawn_source_wallpaper(&snapshot, &sources, "SEC", "SEC");
+        assert_eq!(
+            source,
+            WallpaperSource::Workshop {
+                wallpaper_id: "stale".into(),
+            }
+        );
+        assert_eq!(wallpaper.as_deref(), Some("stale"));
+        // Generation-0 drawn entry: fall back to the drawn entry's persisted
+        // source (SRC's PhotoApi), never the secondary's own persisted one.
+        snapshot.insert("SRC".into(), runtime(WallpaperSource::default(), None, 0));
+        let (source, wallpaper) =
+            reported_drawn_source_wallpaper(&snapshot, &sources, "SEC", "SRC");
+        assert_eq!(source, WallpaperSource::PhotoApi);
+        assert_eq!(wallpaper, None);
+    }
+
+    #[test]
+    fn routed_volume_persists_both_entries_in_one_transaction() {
+        let mut conn = crate::state::test_db();
+        persist_monitor_volumes_atomic(&mut conn, "MON-A", "MON-B", 0.5).unwrap();
+        let volumes = crate::controls::load_monitor_volumes(&conn);
+        assert_eq!(volumes.get("MON-A"), Some(&0.5));
+        assert_eq!(volumes.get("MON-B"), Some(&0.5));
+
+        // A failure of the routed write must roll the target write back too:
+        // both persists are one transaction, committed only at the end.
+        crate::controls::persist_monitor_volume(&conn, "MON-A", 0.25).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_routed_volume
+             BEFORE UPDATE ON settings
+             WHEN NEW.key = 'monitor_volumes' AND NEW.value_json LIKE '%MON-B%'
+                 AND NEW.value_json LIKE '%0.5%'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        assert!(persist_monitor_volumes_atomic(&mut conn, "MON-A", "MON-B", 0.5).is_err());
+        let volumes = crate::controls::load_monitor_volumes(&conn);
+        assert_eq!(
+            volumes.get("MON-A"),
+            Some(&0.25),
+            "the target write must roll back with the failed routed write"
+        );
+    }
+
+    #[test]
+    fn rollback_source_persist_checks_and_restores_photo_atomically() {
+        let state = AppState::new(
+            crate::state::test_db(),
+            std::env::temp_dir(),
+            reqwest::Client::new(),
+        );
+        // Preferred source whose backing row is gone: falls back to PhotoApi
+        // in the same transaction, restoring the previous photo assignment.
+        let missing = WallpaperSource::Workshop {
+            wallpaper_id: "workshop:gone".into(),
+        };
+        let chosen =
+            persist_monitor_source_checked_with_photo(&state, "MON-1", &missing, Some("photo-1"))
+                .unwrap();
+        assert_eq!(chosen, WallpaperSource::PhotoApi);
+        {
+            let conn = state.db.lock();
+            let sources = db::monitor_sources(&conn).unwrap();
+            assert_eq!(sources.get("MON-1"), Some(&WallpaperSource::PhotoApi));
+            let current: String = conn
+                .query_row(
+                    "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = 'MON-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(current, "photo-1");
+        }
+        // Preferred source that still exists (a playlist row): persisted as-is.
+        {
+            let conn = state.db.lock();
+            db::save_playlist(
+                &conn,
+                Playlist {
+                    playlist_id: "pl-1".into(),
+                    name: "P".into(),
+                    mode: crate::models::PlaylistMode::Mixed,
+                    interval_seconds: 900,
+                    transition: None,
+                    items: vec![PlaylistItem::PhotoApiDraw],
+                },
+            )
+            .unwrap();
+        }
+        let playlist = WallpaperSource::Playlist {
+            playlist_id: "pl-1".into(),
+        };
+        let chosen =
+            persist_monitor_source_checked_with_photo(&state, "MON-1", &playlist, Some("photo-2"))
+                .unwrap();
+        assert_eq!(chosen, playlist);
+        {
+            let conn = state.db.lock();
+            let sources = db::monitor_sources(&conn).unwrap();
+            assert_eq!(sources.get("MON-1"), Some(&playlist));
+            let current: String = conn
+                .query_row(
+                    "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = 'MON-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(current, "photo-2");
+        }
+    }
+
+    #[test]
+    fn forward_adjustments_preserves_each_shadowed_secondarys_transition_secs() {
+        // SRC (span source) shows w1 via a crossfade playlist (2.5s); two
+        // secondaries installed their own playlists (blur-dissolve 1s and
+        // liquid-glass 2s — deliberately different transition types, so a
+        // stash written snapshot captured from a sibling's routed write
+        // cannot masquerade as this secondary's own) before span mode made
+        // SRC the drawn entry. A global-crossfade adjustments forward must
+        // restore each secondary's own transition length/mode from the stash
+        // written by its routed fixup, and put SRC's own 2.5s back — never a
+        // sibling's or the source's length.
+        let state = AppState::new(
+            crate::state::test_db(),
+            std::env::temp_dir(),
+            reqwest::Client::new(),
+        );
+        let save = |id: &str, kind: &str, secs: f32| {
+            let conn = state.db.lock();
+            db::save_playlist(
+                &conn,
+                Playlist {
+                    playlist_id: id.into(),
+                    name: id.into(),
+                    mode: crate::models::PlaylistMode::Mixed,
+                    interval_seconds: 900,
+                    transition: Some(crate::models::PlaylistTransition {
+                        transition_type: kind.into(),
+                        duration_seconds: secs,
+                    }),
+                    items: vec![PlaylistItem::Workshop {
+                        wallpaper_id: "w1".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        };
+        save("src-pl", "crossfade", 2.5);
+        save("sec-pl", "blur_dissolve", 1.0);
+        save("sec2-pl", "liquid_glass", 2.0);
+
+        let scene = || {
+            crate::host::ActiveRuntime::Scene(crate::host::SceneDescriptor {
+                install_dir: PathBuf::new(),
+                core_assets_dir: PathBuf::new(),
+                scene_file: String::new(),
+                content_revision: 0,
+                user_properties_json: String::new(),
+            })
+        };
+        let host = &state.host;
+        let install = |id: &str, playlist: &str, kind: IpcTransitionType, secs: f32| {
+            host.set_source(
+                id,
+                WallpaperSource::Playlist {
+                    playlist_id: playlist.into(),
+                },
+                Some("w1".into()),
+                UniversalAdjustments::default().compositor_uniforms(kind),
+            );
+            host.set_transition_secs(id, Some(secs));
+            host.set_runtime(id, scene(), UniversalAdjustments::default(), false);
+        };
+        install("SRC", "src-pl", IpcTransitionType::Crossfade, 2.5);
+        install("SEC", "sec-pl", IpcTransitionType::BlurDissolve, 1.0);
+        install("SEC2", "sec2-pl", IpcTransitionType::LiquidGlass, 2.0);
+        host.set_span_source(Some("SRC".into()));
+
+        let adjusted = UniversalAdjustments::default();
+        forward_adjustments(&state, "w1", &adjusted, IpcTransitionType::Crossfade);
+
+        let sec = host.monitor("SEC").unwrap();
+        assert_eq!(sec.transition_secs, Some(1.0), "SEC keeps its own 1s");
+        assert_eq!(
+            sec.source,
+            WallpaperSource::Playlist {
+                playlist_id: "sec-pl".into()
+            }
+        );
+        assert_eq!(
+            sec.uniforms.transition_mode,
+            truongpaper_renderer::TransitionMode::BlurDissolve as u32
+        );
+        let sec2 = host.monitor("SEC2").unwrap();
+        assert_eq!(sec2.transition_secs, Some(2.0), "SEC2 keeps its own 2s");
+        assert_eq!(
+            sec2.uniforms.transition_mode,
+            truongpaper_renderer::TransitionMode::LiquidGlass as u32,
+            "SEC2 keeps its own liquid-glass mode, not SEC's blur-dissolve"
+        );
+        let src = host.monitor("SRC").unwrap();
+        assert_eq!(src.transition_secs, Some(2.5), "SRC keeps its own 2.5s");
+        assert_eq!(
+            src.uniforms.transition_mode,
+            truongpaper_renderer::TransitionMode::Crossfade as u32
+        );
+    }
 
     #[test]
     fn only_the_newest_queued_apply_runs() {
@@ -1057,6 +5038,71 @@ mod tests {
         };
         assert!(m.is_portrait());
         assert_eq!(m.logical_rect(), (-1440.0, 0.0, 1440.0, 2560.0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_listing_through_handle_lists_only_regular_files() {
+        let root = std::env::temp_dir().join(format!("truongpaper-dirlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"b").unwrap();
+        std::os::unix::fs::symlink(root.join("a.txt"), root.join("link.txt")).unwrap();
+        // Production passes a canonicalized dir (the no-follow walk refuses symlink
+        // components such as macOS's `/var` -> `/private/var`).
+        let root = root.canonicalize().unwrap();
+        // Production captures the identity before opening the handle.
+        let expected = {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::metadata(&root).unwrap();
+            Some((meta.dev(), meta.ino()))
+        };
+        let handle = open_directory_no_follow(&root).unwrap();
+        let mut entry_budget = 0usize;
+        let mut names =
+            list_directory_file_names(&handle, &root, expected, &mut entry_budget).unwrap();
+        names.sort();
+        // Regular files only: no subdirectories, no `.`/`..`, no symlinks.
+        assert_eq!(names, vec!["a.txt".to_string()]);
+        drop(handle);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn directory_property_dot_and_dot_sub_map_to_root_and_sub_listings() {
+        let root = std::env::temp_dir().join(format!("truongpaper-dirprop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("index.html"), b"x").unwrap();
+        std::fs::write(root.join("sub/pic.png"), b"x").unwrap();
+        let item = crate::models::WallpaperItem {
+            wallpaper_id: "web:test".into(),
+            workshop_id: None,
+            title: "t".into(),
+            wallpaper_type: "web".into(),
+            preview_path: String::new(),
+            install_dir: root.to_string_lossy().into_owned(),
+            bytes: 0,
+            audio_reactive: false,
+            windows_only: false,
+            project_json: serde_json::json!({
+                "general": { "properties": {
+                    "rootdir": { "type": "directory" },
+                    "subdir": { "type": "directory" }
+                }}
+            }),
+            user_properties: Map::new(),
+            adjustments: crate::models::UniversalAdjustments::default(),
+            is_favorite: false,
+        };
+        let mut props = Map::new();
+        props.insert("rootdir".into(), Value::String(".".into()));
+        props.insert("subdir".into(), Value::String("./sub".into()));
+        let js = directory_files_js(&item, &root, &props).expect("dot directory props list files");
+        assert!(js.contains("\"rootdir\":[\"index.html\"]"), "{js}");
+        assert!(js.contains("\"subdir\":[\"sub/pic.png\"]"), "{js}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1114,6 +5160,345 @@ mod tests {
             "directories are rejected"
         );
         assert!(application_exe_path(&install, "  ").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exe_open_refuses_a_fifo_instead_of_blocking_on_it() {
+        let root = std::env::temp_dir().join(format!("truongpaper-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fifo = root.join("app.exe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // A plain File::open of a FIFO for reading blocks until a writer
+        // appears; the no-follow non-blocking open refuses it by metadata.
+        assert!(hash_open_exe(&fifo).is_err());
+        assert!(sha256_file_hex(&fifo).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_binds_companion_libraries_and_canonical_path() {
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-companions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, b"exe-v1").unwrap();
+        let dll = root.join("helper.dll");
+        std::fs::write(&dll, b"dll-v1").unwrap();
+        let other = root.join("notes.txt");
+        std::fs::write(&other, b"notes-v1").unwrap();
+        let before = application_fingerprint_for_exe(&file).unwrap();
+        let canon = file.canonicalize().unwrap();
+        assert!(
+            before.starts_with(&format!("{}|lib:", canon.display())),
+            "fingerprint binds the canonical path: {before}"
+        );
+        // A same-length companion swap changes the fingerprint even though
+        // the executable itself is untouched.
+        std::fs::write(&dll, b"dll-v2").unwrap();
+        assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        // Non-library siblings are not bound.
+        let with_new_dll = application_fingerprint_for_exe(&file).unwrap();
+        std::fs::write(&other, b"notes-v2").unwrap();
+        assert_eq!(
+            application_fingerprint_for_exe(&file).unwrap(),
+            with_new_dll
+        );
+        #[cfg(unix)]
+        {
+            // A symlink spelling of the same file mints the same fingerprint.
+            let link = root.join("app-link.exe");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(
+                application_fingerprint_for_exe(&link).unwrap(),
+                with_new_dll
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_binds_recursive_companions_and_sibling_exes() {
+        let root = std::env::temp_dir().join(format!(
+            "truongpaper-companions-deep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let plugins = root.join("app_Data").join("Plugins").join("x86_64");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, b"exe-v1").unwrap();
+        let deep_dll = plugins.join("deep.dll");
+        std::fs::write(&deep_dll, b"deep-v1").unwrap();
+        let helper = root.join("helper.exe");
+        std::fs::write(&helper, b"helper-v1").unwrap();
+        let before = application_fingerprint_for_exe(&file).unwrap();
+        assert!(
+            before.contains("app_Data/Plugins/x86_64/deep.dll="),
+            "recursive companion bound by relative path: {before}"
+        );
+        assert!(
+            before.contains("helper.exe="),
+            "sibling executable bound: {before}"
+        );
+        // A same-length swap of the deep companion or the sibling changes the
+        // fingerprint even though the main executable is untouched.
+        std::fs::write(&deep_dll, b"deep-v2").unwrap();
+        assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        std::fs::write(&deep_dll, b"deep-v1").unwrap();
+        std::fs::write(&helper, b"helper-v2").unwrap();
+        assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_binds_magic_classified_companions_regardless_of_name() {
+        let root = std::env::temp_dir().join(format!(
+            "truongpaper-companions-magic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, b"exe-v1").unwrap();
+        // Loadable code under innocuous names: ELF magic in a .bin and a
+        // PE/MZ header in a .txt must both be bound by content.
+        let elf = root.join("payload.bin");
+        std::fs::write(&elf, b"\x7fELF\x02\x01\x01\x00payload-v1").unwrap();
+        let pe = root.join("notes.txt");
+        std::fs::write(&pe, b"MZ\x90\x00payload-v1").unwrap();
+        let before = application_fingerprint_for_exe(&file).unwrap();
+        assert!(
+            before.contains("payload.bin=") && before.contains("notes.txt="),
+            "magic-classified companions bound regardless of name: {before}"
+        );
+        std::fs::write(&elf, b"\x7fELF\x02\x01\x01\x00payload-v2").unwrap();
+        assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_binds_companions_under_symlinked_dirs_and_install_root_parents() {
+        let base = std::env::temp_dir().join(format!(
+            "truongpaper-companions-linkdir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = base.join("install");
+        std::fs::create_dir_all(install.join("bin")).unwrap();
+        std::fs::create_dir_all(install.join("lib")).unwrap();
+        let file = install.join("bin/app.exe");
+        std::fs::write(&file, b"exe-v1").unwrap();
+        std::fs::write(install.join("bin/local.dll"), b"local-v1").unwrap();
+        // A companion in a sibling directory of the exe folder, inside
+        // the install root: only bound when the walk is rooted there.
+        let parent_lib = install.join("lib/parent.dll");
+        std::fs::write(&parent_lib, b"parent-v1").unwrap();
+        // A companion reached only through a symlinked directory whose
+        // target lives outside the install tree.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let linked = outside.join("linked.dll");
+        std::fs::write(&linked, b"linked-v1").unwrap();
+        std::os::unix::fs::symlink(&outside, install.join("bin/linkdir")).unwrap();
+
+        let rooted = application_fingerprint_for_exe_with_root(&file, &install).unwrap();
+        assert!(
+            rooted.contains("bin/local.dll="),
+            "exe-folder companion bound with install-root rel path: {rooted}"
+        );
+        assert!(
+            rooted.contains("lib/parent.dll="),
+            "parent-of-exe-dir companion under the install root bound: {rooted}"
+        );
+        assert!(
+            rooted.contains("bin/linkdir/linked.dll="),
+            "companion under a symlinked dir bound by walked name: {rooted}"
+        );
+        std::fs::write(&parent_lib, b"parent-v2").unwrap();
+        assert_ne!(
+            application_fingerprint_for_exe_with_root(&file, &install).unwrap(),
+            rooted
+        );
+        std::fs::write(&linked, b"linked-v2").unwrap();
+        assert_ne!(
+            application_fingerprint_for_exe_with_root(&file, &install).unwrap(),
+            rooted
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_refuses_symlinked_companion() {
+        let root = std::env::temp_dir().join(format!(
+            "truongpaper-companions-link-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, b"exe-v1").unwrap();
+        let outside = root
+            .parent()
+            .unwrap()
+            .join(format!("truongpaper-outside-{}.dll", std::process::id()));
+        std::fs::write(&outside, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked.dll")).unwrap();
+        assert!(
+            application_fingerprint_for_exe(&file).is_err(),
+            "a companion resolving outside the exe dir must fail closed, not hash by target"
+        );
+        let _ = std::fs::remove_file(&outside);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_fails_closed_on_loadables_in_skipped_dirs_and_binds_scripts() {
+        let root = std::env::temp_dir().join(format!(
+            "truongpaper-companions-skip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, b"exe-v1").unwrap();
+        // A loadable under a dot-directory must refuse, not be silently omitted.
+        let hidden = root.join(".hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(hidden.join("hidden.dll"), b"hidden").unwrap();
+        assert!(
+            application_fingerprint_for_exe(&file).is_err(),
+            "loadables in a skipped dot-directory must fail closed"
+        );
+        std::fs::remove_dir_all(&hidden).unwrap();
+        // A loadable past the depth cap must refuse as well.
+        let deep = root.join("a/b/c/d/e/f/g");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("deep.dll"), b"deep").unwrap();
+        assert!(
+            application_fingerprint_for_exe(&file).is_err(),
+            "loadables past the walk depth cap must fail closed"
+        );
+        std::fs::remove_dir_all(root.join("a")).unwrap();
+        // Sibling .bat/.cmd/.com scripts are bound like .exe helpers.
+        std::fs::write(root.join("helper.bat"), b"bat-v1").unwrap();
+        std::fs::write(root.join("helper.cmd"), b"cmd-v1").unwrap();
+        std::fs::write(root.join("helper.com"), b"com-v1").unwrap();
+        let before = application_fingerprint_for_exe(&file).unwrap();
+        assert!(
+            before.contains("helper.bat=")
+                && before.contains("helper.cmd=")
+                && before.contains("helper.com="),
+            "sibling script/com companions bound: {before}"
+        );
+        std::fs::write(root.join("helper.bat"), b"bat-v2").unwrap();
+        assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        std::fs::write(root.join("helper.bat"), b"bat-v1").unwrap();
+        // Script-host companions (launchable via powershell/wscript/cscript/
+        // mshta by the main process) are bound the same way.
+        for ext in [
+            "ps1",
+            "psm1",
+            "psd1",
+            "ps1xml",
+            "psc1",
+            "cdxml",
+            "pssc",
+            "psrc",
+            "vbs",
+            "vbe",
+            "js",
+            "jse",
+            "wsf",
+            "wsh",
+            "hta",
+            "manifest",
+            "exe.config",
+            "config",
+            "msc",
+        ] {
+            std::fs::write(root.join(format!("script.{ext}")), b"script-v1").unwrap();
+        }
+        let with_scripts = application_fingerprint_for_exe(&file).unwrap();
+        for ext in [
+            "ps1",
+            "psm1",
+            "psd1",
+            "ps1xml",
+            "psc1",
+            "cdxml",
+            "pssc",
+            "psrc",
+            "vbs",
+            "vbe",
+            "js",
+            "jse",
+            "wsf",
+            "wsh",
+            "hta",
+            "manifest",
+            "exe.config",
+            "config",
+            "msc",
+        ] {
+            assert!(
+                with_scripts.contains(&format!("script.{ext}=")),
+                "script-host companion .{ext} bound: {with_scripts}"
+            );
+        }
+        std::fs::write(root.join("script.ps1"), b"script-v2").unwrap();
+        assert_ne!(
+            application_fingerprint_for_exe(&file).unwrap(),
+            with_scripts
+        );
+        std::fs::remove_file(root.join("script.ps1")).unwrap();
+        // A script-host companion under a skipped dot-directory fails closed
+        // exactly like a loadable library there.
+        let hidden = root.join(".hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(hidden.join("hidden.ps1"), b"hidden").unwrap();
+        assert!(
+            application_fingerprint_for_exe(&file).is_err(),
+            "script-host companions in a skipped dot-directory must fail closed"
+        );
+        std::fs::remove_dir_all(&hidden).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors_and_detects_same_size_swaps() {
+        let root = std::env::temp_dir().join(format!("truongpaper-sha256-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(
+            sha256_file_hex(&file).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        std::fs::write(&file, b"abc").unwrap();
+        assert_eq!(
+            sha256_file_hex(&file).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // A same-length replacement must change the fingerprint (size/mtime would not).
+        let before = application_fingerprint_for_exe(&file).unwrap();
+        std::fs::write(&file, b"abd").unwrap();
+        assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        // Multi-block / streaming path (10_000 bytes crosses several blocks).
+        let big: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &big).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(&big);
+        assert_eq!(sha256_file_hex(&file).unwrap(), hasher.finalize_hex());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

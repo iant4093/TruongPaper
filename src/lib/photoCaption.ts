@@ -16,12 +16,19 @@ export const defaultCaption = (s: CaptionSettings | null | undefined): PhotoCapt
 export const captionOverrides = (s: CaptionSettings | null | undefined): Record<string, PhotoCaptionParts> =>
   s?.photoCaptionByMonitor ?? {};
 
+// hasOwn, not `in`/indexing: a monitorId like "toString" or "constructor" must not
+// resolve through Object.prototype and phantom-match an override.
 export const hasOwnCaption = (s: CaptionSettings | null | undefined, monitorId: string): boolean =>
-  monitorId !== ALL_DISPLAYS && monitorId in captionOverrides(s);
+  monitorId !== ALL_DISPLAYS && Object.hasOwn(captionOverrides(s), monitorId);
 
-/** What `monitorId` shows (`ALL_DISPLAYS`: the default). */
-export const captionFor = (s: CaptionSettings | null | undefined, monitorId: string): PhotoCaptionParts =>
-  (monitorId !== ALL_DISPLAYS && captionOverrides(s)[monitorId]) || defaultCaption(s);
+/** What `monitorId` shows (`ALL_DISPLAYS`: the default). A stored override
+  * is complete parts: missing fields are `false`, never `undefined`
+  * (uncontrolled-checkbox downstream). */
+export const captionFor = (s: CaptionSettings | null | undefined, monitorId: string): PhotoCaptionParts => {
+  if (!hasOwnCaption(s, monitorId)) return defaultCaption(s);
+  const o = captionOverrides(s)[monitorId];
+  return { time: o?.time ?? false, album: o?.album ?? false, exif: o?.exif ?? false };
+};
 
 /** Settings patch that sets one part of the caption for `monitorId` (or the default). */
 export const captionPatch = (

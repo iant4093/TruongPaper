@@ -7,8 +7,8 @@
 //! bind every value as a SQL parameter instead of interpolating strings.
 
 use crate::commands::monitor::{
-    live_monitor_orientations, lock_monitor_applies, lock_monitor_apply, set_photo_host_source,
-    validate_monitor_id, LiveMonitor,
+    live_monitor_orientations, lock_monitor_applies, set_photo_host_source, validate_monitor_id,
+    LiveMonitor,
 };
 use crate::host::WallpaperHost;
 use crate::models::{
@@ -21,7 +21,7 @@ use reqwest::Client;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use truongpaper_core::AppSettings;
@@ -30,6 +30,34 @@ use truongpaper_renderer::{RgbaImageData, MAX_PHOTO_TEXTURE_DIMENSION};
 
 /// How many queued photos `photo_rotate_next` tries per monitor when decoding fails.
 const MAX_DECODE_ATTEMPTS: usize = 3;
+
+/// Photo applies currently in flight (refill/decode/show), process-wide. The host
+/// exposes no in-flight apply count and photo applies bump no epoch while awaiting a
+/// decode, so the updater drain (`wait_for_host_quiesce`) consults this counter
+/// alongside the host epoch: a quiet epoch with photo applies still in flight is not
+/// quiescence. Held via [`PhotoApplyGuard`] for the whole apply span.
+static PHOTO_APPLIES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of photo applies in flight right now (see [`PHOTO_APPLIES_IN_FLIGHT`]).
+pub(crate) fn photo_applies_in_flight() -> usize {
+    PHOTO_APPLIES_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+/// RAII registration of one in-flight photo apply; drops decrement the counter.
+pub(crate) struct PhotoApplyGuard;
+
+impl PhotoApplyGuard {
+    pub(crate) fn new() -> Self {
+        PHOTO_APPLIES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for PhotoApplyGuard {
+    fn drop(&mut self) {
+        PHOTO_APPLIES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 /// Photos kept on disk per filter and display orientation before the daily download budget
 /// applies (a new install or a new album is not stuck on one photo for a day).
 const MIN_CACHED_PHOTOS: usize = 3;
@@ -53,6 +81,92 @@ fn quiet_period(outcome: &RefillOutcome) -> Option<std::time::Duration> {
 
 fn e(err: impl std::fmt::Display) -> String {
     err.to_string()
+}
+
+/// Removes a cached photo's final file and every sibling, retrying once
+/// after a short settle. `true` only when the final *and* every sibling are
+/// gone afterwards (see `truongpaper_core::remove_cached_photo_files`): a
+/// `false` with the final gone means a preview/kept sibling survived (e.g.
+/// briefly locked), and callers must not report success for it — they
+/// restore the cache row so a later clear/eviction can retry the sibling
+/// instead of orphaning it outside every budget forever.
+fn remove_cached_photo_files_retry(path: &Path) -> bool {
+    remove_cached_photo_files(path) || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        remove_cached_photo_files(path)
+    }
+}
+
+/// Whether `path` may be deleted as a cached photo: it must be a direct
+/// child of the no-follow-walked cache root (the same confinement the
+/// camera-settings sweep applies before its deletes). A stored path that
+/// escapes the root (`../` rel paths, a swapped-in symlink) must never be
+/// deleted on the strength of the DB row alone — callers treat `false`
+/// exactly like a removal failure (row restored/kept, retried later).
+fn confined_photo_delete(path: &Path, app_data_dir: &Path) -> bool {
+    crate::photo_caption::is_confined_cache_path(path, &crate::data_dir::photos_root(app_data_dir))
+}
+
+/// Ids of eviction-candidate rows whose stored file path is NOT confined to
+/// the photo cache (`confined_photo_delete` gate) while the file exists.
+///
+/// Command-side confinement for the delegated evictors: both
+/// `photo_set_cache_limit` and the refill path hand eviction to the core
+/// helper, whose plan selects rows from the DB alone. Passing these ids in
+/// the evictor's never-evict (`currently_displayed`) set keeps unconfined
+/// rows out of the evictable set before delegation, so their rows stay
+/// `file_present = 1` (retryable later, and restored-by-construction) instead
+/// of being claimed and deleted through a path outside the cache root.
+/// Candidates mirror the evictor's own selection (present, non-favorite,
+/// already shown, in history); a candidate whose file is simply gone is not
+/// unconfined — deleting nothing and marking its row evicted is truthful, so
+/// it is left evictable. The DB lock is held only for the row scan; the
+/// per-file confinement checks (canonicalization) run after it is dropped.
+/// A failed scan logs and yields no exclusions (the core evictor's own
+/// confinement gate, and the post-eviction restore in
+/// `photo_set_cache_limit`, remain as backstops) rather than failing the
+/// caller's cache operation.
+fn unconfined_evictable_photo_ids(db: &Arc<Mutex<Connection>>, app_data_dir: &Path) -> Vec<String> {
+    let rows: Vec<(String, String)> = {
+        let conn = db.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT id, file_path FROM photos_cache
+             WHERE file_present = 1 AND is_favorite = 0
+               AND last_shown_at IS NOT NULL
+               AND id IN (SELECT photo_id FROM photos_history)",
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) => {
+                tracing::warn!("photo eviction confinement scan failed to prepare: {err}");
+                return Vec::new();
+            }
+        };
+        let collected =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+        match collected {
+            Ok(rows) => match rows.collect::<Result<Vec<_>, _>>() {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!("photo eviction confinement scan failed: {err}");
+                    return Vec::new();
+                }
+            },
+            Err(err) => {
+                tracing::warn!("photo eviction confinement scan failed: {err}");
+                return Vec::new();
+            }
+        }
+    };
+    rows.into_iter()
+        .filter(|(_, rel)| {
+            let path = app_data_dir.join(rel);
+            // Gone files need no confinement: eviction deletes nothing for
+            // them. Anything present (incl. a symlink/dangling link, which
+            // `symlink_metadata` still sees) must pass the gate.
+            std::fs::symlink_metadata(&path).is_ok() && !confined_photo_delete(&path, app_data_dir)
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 
 #[derive(Clone)]
@@ -111,6 +225,62 @@ impl PhotoServiceState {
         ))
     }
 
+    /// Fetches the full public catalog through the shared rate limiter: every
+    /// page request acquires budget (`try_acquire`, which also refuses while a
+    /// cooldown is running instead of fetching into it) and records its
+    /// outcome (`note_success`/`note_throttled_with`/`note_network_error`), so
+    /// a ≤50-page catalog walk is accounted like every queue path and the
+    /// status budget never lies. A budget/cooldown refusal returns a
+    /// throttled error (with the remaining cooldown as `retry_after`) without
+    /// touching the network. Pagination mirrors
+    /// `PhotoApiClient::fetch_full_catalog` exactly (cursor progress check,
+    /// page cap), one page at a time via `fetch_catalog_page`.
+    pub(crate) async fn fetch_full_catalog_limited(
+        &self,
+    ) -> Result<Vec<PublicCatalogAlbum>, PhotoApiError> {
+        let client = PhotoApiClient::new(&self.http);
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _ in 0..truongpaper_photo_api::client::MAX_CATALOG_PAGES {
+            if !self.limiter.try_acquire() {
+                return Err(PhotoApiError::RateLimited {
+                    status: 429,
+                    retry_after: self.limiter.cooldown_remaining(),
+                });
+            }
+            let page = match client.fetch_catalog_page(cursor.as_deref()).await {
+                Ok(page) => {
+                    self.limiter.note_success();
+                    page
+                }
+                Err(err) => {
+                    if err.is_throttle() {
+                        self.limiter.note_throttled_with(err.retry_after());
+                    } else if err.is_network() {
+                        self.limiter.note_network_error();
+                    }
+                    return Err(err);
+                }
+            };
+            all.extend(page.items);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(PhotoApiError::Rejected(
+                            "catalog pagination did not progress".into(),
+                        ));
+                    }
+                    cursor = Some(next);
+                }
+                _ => return Ok(all),
+            }
+        }
+        Err(PhotoApiError::Rejected(
+            "catalog pagination truncated".into(),
+        ))
+    }
+
     /// Builds `PhotoStatus` synchronously (no I/O beyond SQLite).
     pub fn status(&self) -> Result<PhotoStatus, String> {
         let (mode, filter, max_cache_bytes, _) = self.load_active_filter(None)?;
@@ -137,6 +307,11 @@ impl PhotoServiceState {
             rate_limit_remaining: self.limiter.remaining(),
             downloads_today: photo_downloads_on(&conn, &local_day()).unwrap_or(0),
             downloads_per_day,
+            // Raw persisted preference (mode-independent), distinct from the
+            // effective filter.featured_only above (round-8 cross-agent field).
+            featured_only_persisted: truongpaper_core::repo::load_photo_settings(&conn)
+                .map(|s| s.featured_only)
+                .unwrap_or(false),
             album_titles: crate::photo_caption::all_album_titles(&conn),
         })
     }
@@ -158,23 +333,45 @@ impl PhotoServiceState {
         item: &PhotoItem,
         decoded: Option<Arc<RgbaImageData>>,
     ) -> Result<(), String> {
-        let source = if let Some(state) = app.try_state::<AppState>() {
-            let source = set_photo_host_source(&state, monitor_id)?;
+        // Updater install window: gate here (the spawn point) as well as at the
+        // commands' entries, register as an in-flight photo apply for the drain, and
+        // bump the host epoch so the drain observes this apply. Re-checked below
+        // immediately before `set_photo` (the shutdown can begin during the decode
+        // that preceded this call, or during `set_photo_host_source`).
+        crate::commands::updater::ensure_not_updater_shutdown()?;
+        let _photo_guard = PhotoApplyGuard::new();
+        if let Some(state) = app.try_state::<AppState>() {
+            state.host.wake();
+        }
+        let (source, installed_transition) = if let Some(state) = app.try_state::<AppState>() {
+            let (source, installed_transition) = set_photo_host_source(&state, monitor_id)?;
             set_host_caption(app, &state, item);
             let path = PathBuf::from(&item.file_path);
+            crate::commands::updater::ensure_not_updater_shutdown()?;
             crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
+            let decoded_keep = decoded.clone();
+            let path_keep = path.clone();
             state.host.set_photo(monitor_id, path, decoded);
-            source
+            // Install-time seq bump (round-9): closes the refresh stable-pair
+            // window across `set_photo` (hosts agent's `photo_installed`).
+            crate::accent::photo_installed(app, monitor_id, &path_keep, decoded_keep.as_deref());
+            (source, Some(installed_transition))
         } else {
-            WallpaperSource::PhotoApi
+            (WallpaperSource::PhotoApi, None)
         };
+        // Report the transition actually installed with the source (a
+        // playlist's own transition when the persisted source is a playlist),
+        // not the global setting: `set_photo_host_source` already resolved
+        // it, and the global snapshot would misreport playlist shows.
         let _ = app.emit(
             EVENT_WALLPAPER_CHANGED,
             WallpaperChangedPayload {
                 monitor_id,
                 source: &source,
                 current_item: Some(item),
-                transition_used: self.transition_used(),
+                transition_used: installed_transition
+                    .map(|transition| transition.as_str())
+                    .unwrap_or_else(|| self.transition_used()),
             },
         );
         Ok(())
@@ -329,6 +526,22 @@ impl PhotoServiceState {
             }
         }
         let budget = self.download_budget(filter);
+        // Command-side confinement for the delegated refill eviction: the
+        // refill's internal evictor selects rows from the DB alone, so
+        // unconfined eviction candidates join the never-evict (displayed) set
+        // for this pass — their rows stay present instead of being claimed
+        // and deleted through a path outside the cache root (see
+        // `unconfined_evictable_photo_ids`).
+        let mut displayed_with_unconfined = displayed.to_vec();
+        let unconfined = unconfined_evictable_photo_ids(&self.db, &self.app_data_dir);
+        if !unconfined.is_empty() {
+            tracing::warn!(
+                "photo refill: {} cached photo(s) point outside the photo cache; \
+                 excluding them from this refill's eviction",
+                unconfined.len()
+            );
+            displayed_with_unconfined.extend(unconfined);
+        }
         let outcome = refill_queue_with_deck(
             &self.http,
             &self.limiter,
@@ -336,7 +549,7 @@ impl PhotoServiceState {
             &self.app_data_dir,
             filter,
             max_cache_bytes,
-            displayed,
+            &displayed_with_unconfined,
             budget,
             force_deck_refresh,
         )
@@ -498,20 +711,345 @@ pub(crate) fn evict_undecodable_photo(
     Ok(PathBuf::from(&item.file_path))
 }
 
-/// [`evict_undecodable_photo`] plus the file removal (outside the SQLite mutex).
-async fn drop_undecodable_photo(state: &PhotoServiceState, item: &PhotoItem) {
-    // A favorite stays: the failure may be passing (file briefly locked, disk error), and a
-    // favorite would not come back on its own. It is only skipped for this rotation.
-    if item.is_favorite {
+/// Whether `photo_id` is assigned to a monitor other than `monitor_id`.
+fn photo_assigned_elsewhere(
+    conn: &Connection,
+    photo_id: &str,
+    monitor_id: &str,
+) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM monitor_assignments
+         WHERE current_photo_id = ?1 AND monitor_id != ?2)",
+        rusqlite::params![photo_id, monitor_id],
+        |r| r.get(0),
+    )
+    .map_err(e)
+}
+
+/// The runtime a photo install on `monitor_id` replaced, read from the entry the install
+/// actually lands on (the routed span source in span mode, not necessarily the target's
+/// own entry — restoring the target entry's stale runtime onto the source would clobber
+/// the source's previous photo with the wrong one). Deliberately *no* fallback to the
+/// target entry when the routed span source has no entry yet: the install will create
+/// that entry, so its previous runtime is `None`, and capturing the target's (e.g.
+/// Web/App) runtime would make `unshow_photo` restore that runtime onto the target
+/// while the shown photo stays installed on the span source. The target's own runtime
+/// is untouched by a routed install, so `None` (clear the source entry) is correct.
+fn routed_previous_runtime(
+    app: &AppHandle,
+    monitor_id: &str,
+) -> Option<crate::host::MonitorRuntime> {
+    let state = app.try_state::<AppState>()?;
+    let routed = state.host.route_apply(monitor_id, true);
+    // A generation-0 entry is a seeded placeholder (pause/volume seeding at
+    // creation), never an installed runtime: treating it as "previous" would make
+    // `unshow_photo` "restore" its defaults (Photo/None source fields) instead of
+    // falling back to the DB-source restore, stranding the monitor classified under
+    // the source this show installed. Treat it as no-previous.
+    state.host.monitor(&routed).filter(|rt| rt.generation != 0)
+}
+
+/// Undoes a photo just installed by `show_prepared` when the post-show recheck found it
+/// ineligible: clears the runtime this call installed (restoring the previous photo when
+/// there was one) so an ineligible photo is not left on screen while the caller reports
+/// failure/retry. The previous runtime *kind* is restored where there was one: a previous
+/// photo comes back as that photo, a previous scene as its descriptor, and a previous
+/// Web/Video/Application as its runtime entry (its window/process was torn down by the
+/// install and is not revived, but the monitor is not misclassified as an empty photo
+/// display invisible to recovery either). `Photo { path: None }` is only installed when
+/// the restored source actually shows photos (PhotoApi/Playlist); a Workshop/None
+/// source gets its proper `ActiveRuntime::None` runtime instead of being
+/// misclassified as an empty photo display. No-op when the monitor no longer shows the
+/// installed photo (a newer apply replaced it meanwhile).
+///
+/// Installs the empty fallback runtime for `source` after an unshow. `monitor_id`
+/// is the logical target the checked install was for and `routed` the entry it
+/// landed on. The install goes through the paired `set_source` + `set_runtime`
+/// path (the same pairing every other apply uses) instead of a bare
+/// `set_runtime` on the routed entry: a direct landing on the span source
+/// triggers the host's landing restore, which reverts the source fields the
+/// caller's paired `set_source` just installed (the restored source) back to
+/// the fields that preceded the show. The paired fields are the ones the
+/// caller just installed on the routed entry (read back as the snapshot), so
+/// re-installing them under `source` keeps runtime and source fields coherent:
+///
+/// * PhotoApi/Playlist (`Photo { path: None }`, span-eligible): pair on the
+///   logical target — `set_source(target)` routes its fields to the span
+///   source (stashing the previous ones) and `set_runtime(target)` lands
+///   there through the routed branch, which drains exactly that stash entry
+///   and keeps the paired fields.
+/// * Workshop/None (`ActiveRuntime::None`, not span-eligible): pair on the
+///   routed entry itself — `set_source(routed)` is a direct write that
+///   supersedes (drops) the pending routed stash entries, so the paired
+///   `set_runtime(routed)` landing has nothing left to restore over the
+///   fields just written, and the shown photo is cleared from the entry it
+///   landed on instead of being stranded there.
+fn install_unshow_fallback_runtime(
+    host: &crate::host::WallpaperHost,
+    monitor_id: &str,
+    routed: &str,
+    source: &WallpaperSource,
+) {
+    let (wallpaper_id, uniforms) = host
+        .monitor(routed)
+        .map(|rt| (rt.wallpaper_id, rt.uniforms))
+        .unwrap_or_default();
+    match source {
+        WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. } => {
+            host.set_source(monitor_id, source.clone(), wallpaper_id, uniforms);
+            host.set_runtime(
+                monitor_id,
+                crate::host::ActiveRuntime::Photo { path: None },
+                crate::models::UniversalAdjustments::default(),
+                false,
+            );
+        }
+        WallpaperSource::Workshop { .. } | WallpaperSource::None => {
+            host.set_source(routed, source.clone(), wallpaper_id, uniforms);
+            host.set_runtime(
+                routed,
+                crate::host::ActiveRuntime::None,
+                crate::models::UniversalAdjustments::default(),
+                false,
+            );
+        }
+    }
+}
+fn unshow_photo(
+    app: &AppHandle,
+    monitor_id: &str,
+    previous: Option<&crate::host::MonitorRuntime>,
+    shown_path: &Path,
+    transition_used: &'static str,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let host = &state.host;
+    let shows_shown = |active: &crate::host::ActiveRuntime| matches!(active, crate::host::ActiveRuntime::Photo { path: Some(p) } if p == shown_path);
+    // Both checks are tied to the *routed* entry for this monitor, generation-stable
+    // between one snapshot and a re-read: span routing draws the installed photo on
+    // the span source's entry, not necessarily the target's, so a target-entry
+    // coincidence (the same path legitimately showing there) must not license an
+    // unshow when the install landed elsewhere, and a stale secondary entry (span
+    // routing moved on, or its runtime was replaced after the snapshot) is not
+    // where this install landed either. The routed entry showing the path is
+    // sufficient on its own (`shown_here` when it is the target itself,
+    // `shown_on_routed_elsewhere` when it is the span source): other entries
+    // showing the same path do not veto it.
+    let routed_at_check = host.route_apply(monitor_id, true);
+    let routed_snapshot_generation = host
+        .monitors_snapshot()
+        .into_iter()
+        .find(|(id, _)| id == &routed_at_check)
+        .and_then(|(_, rt)| shows_shown(&rt.active).then_some(rt.generation));
+    let routed_still_shows = routed_snapshot_generation.is_some_and(|generation| {
+        host.route_apply(monitor_id, true) == routed_at_check
+            && host
+                .monitor(&routed_at_check)
+                .is_some_and(|rt| rt.generation == generation && shows_shown(&rt.active))
+    });
+    let shown_here = routed_at_check == monitor_id && routed_still_shows;
+    let shown_on_routed_elsewhere = routed_at_check != monitor_id && routed_still_shows;
+    if !shown_here && !shown_on_routed_elsewhere {
         return;
     }
+    let (restored_source, installed_transition) = match previous {
+        Some(prev) => {
+            host.set_source(
+                monitor_id,
+                prev.source.clone(),
+                prev.wallpaper_id.clone(),
+                prev.uniforms,
+            );
+            host.set_transition_secs(monitor_id, prev.transition_secs);
+            match &prev.active {
+                crate::host::ActiveRuntime::Photo { path: Some(p) } if p != shown_path => {
+                    host.set_photo(monitor_id, p.clone(), None);
+                }
+                // Previous Web/Video/Application/Scene: restore that runtime kind (the
+                // scene descriptor renders again; a webview/application entry at least
+                // keeps the monitor classified as its wallpaper's, not as an empty
+                // photo display no recovery path looks for).
+                crate::host::ActiveRuntime::Webview { .. }
+                | crate::host::ActiveRuntime::Scene(_)
+                | crate::host::ActiveRuntime::Application { .. } => {
+                    host.set_runtime(
+                        monitor_id,
+                        prev.active.clone(),
+                        prev.adjustments,
+                        prev.audio_reactive,
+                    );
+                }
+                _ => {
+                    install_unshow_fallback_runtime(
+                        host,
+                        monitor_id,
+                        &routed_at_check,
+                        &prev.source,
+                    );
+                }
+            }
+            // The restored source's own transition (a playlist's own effect
+            // when the previous source is a playlist), matching the
+            // transition_secs restored just above — not the caller's global
+            // snapshot, which misreports playlist restores.
+            let installed = crate::commands::monitor::transition_for(&state, &prev.source).0;
+            (prev.source.clone(), Some(installed))
+        }
+        None => {
+            // Restore the host source fields too: `show_prepared` installed the
+            // *current* DB source on the (routed) entry (e.g. PhotoApi committed
+            // just for this show), and leaving them in place would strand the
+            // monitor classified under that source after the DB source is rolled
+            // back to the previous one. `set_photo_host_source` re-reads the DB
+            // source (callers roll the DB back before unshowing) and re-installs
+            // it on the routed entry with the photo defaults.
+            let (restored, installed) = set_photo_host_source(&state, monitor_id)
+                .map(|(source, transition)| (source, Some(transition)))
+                .unwrap_or((WallpaperSource::PhotoApi, None));
+            install_unshow_fallback_runtime(host, monitor_id, &routed_at_check, &restored);
+            (restored, installed)
+        }
+    };
+    crate::accent::refresh(app);
+    // Emit the restored current item, not a blanket `None`: when the
+    // previous runtime was a photo that the unshow just put back on
+    // screen, listeners must see that photo as current — `None` left the
+    // restored display shown empty until some later refresh.
+    let restored_item: Option<PhotoItem> = previous.and_then(|prev| {
+        let crate::host::ActiveRuntime::Photo {
+            path: Some(restored_path),
+        } = &prev.active
+        else {
+            return None;
+        };
+        if restored_path.as_path() == shown_path {
+            return None;
+        }
+        let conn = state.db.lock();
+        let matches_restored = |item: &PhotoItem| Path::new(&item.file_path) == restored_path;
+        restored_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| {
+                query_photo_item_by_id(&conn, &state.app_data_dir, stem)
+                    .ok()
+                    .flatten()
+            })
+            .filter(matches_restored)
+            .or_else(|| {
+                current_photo_by_monitor(&conn, &state.app_data_dir)
+                    .ok()
+                    .and_then(|mut by_monitor| by_monitor.remove(monitor_id))
+                    .flatten()
+                    .filter(matches_restored)
+            })
+    });
+    let _ = app.emit(
+        EVENT_WALLPAPER_CHANGED,
+        WallpaperChangedPayload::<PhotoItem> {
+            monitor_id,
+            source: &restored_source,
+            current_item: restored_item.as_ref(),
+            // The transition installed with the restored source (see the
+            // match above); the caller's entry-time global snapshot is only
+            // the fallback when no source could be re-installed.
+            transition_used: installed_transition
+                .map(|transition| transition.as_str())
+                .unwrap_or(transition_used),
+        },
+    );
+    // The unshow installs on the routed entry (span source in span mode), so the
+    // empty-display retry check must look there too — the target's own entry may
+    // never have held the photo (or may hold a stale empty runtime).
+    let routed = host.route_apply(monitor_id, true);
+    if matches!(
+        host.monitor(&routed).map(|rt| rt.active),
+        Some(crate::host::ActiveRuntime::Photo { path: None })
+    ) {
+        retry_empty_displays_later(app);
+    }
+}
+
+/// [`evict_undecodable_photo`] plus the file removal (outside the SQLite mutex).
+async fn drop_undecodable_photo(state: &PhotoServiceState, item: &PhotoItem) {
+    use rusqlite::OptionalExtension as _;
+    // A favorite stays: the failure may be passing (file briefly locked, disk error), and a
+    // favorite would not come back on its own. It is only skipped for this rotation. The
+    // `item` snapshot's flag can be stale by now (the user may have favorited it during the
+    // decode), so re-check favorite/assigned under the DB lock — in the same critical
+    // section as the eviction — and evict only if it is still neither.
     let evicted = {
         let conn = state.db.lock();
-        evict_undecodable_photo(&conn, item)
+        let check: Result<(bool, bool), String> = (|| {
+            let favorite = conn
+                .query_row(
+                    "SELECT is_favorite FROM photos_cache WHERE id = ?1",
+                    rusqlite::params![item.id],
+                    |r| r.get::<_, i32>(0),
+                )
+                .optional()
+                .map_err(e)?
+                .is_some_and(|v| v != 0);
+            let assigned = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM monitor_assignments
+                     WHERE current_photo_id = ?1)",
+                    rusqlite::params![item.id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(e)?;
+            Ok((favorite, assigned))
+        })();
+        match check {
+            Ok((true, _)) | Ok((_, true)) => return,
+            Ok((false, false)) => evict_undecodable_photo(&conn, item),
+            Err(err) => {
+                tracing::warn!("could not re-check undecodable photo {}: {err}", item.id);
+                return;
+            }
+        }
     };
     match evicted {
         Ok(path) => {
-            let _ = tokio::task::spawn_blocking(move || remove_cached_photo_files(&path)).await;
+            let check_path = path.clone();
+            // Confinement gate (mirroring the camera-settings sweep): a path
+            // outside the cache root is never deleted; it reads as a removal
+            // failure below, so the evicted row is restored instead.
+            let removed = if confined_photo_delete(&path, &state.app_data_dir) {
+                tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await
+            } else {
+                tracing::warn!(
+                    "undecodable photo file {} is outside the photo cache; \
+                     skipping its deletion and restoring its cache row",
+                    path.display()
+                );
+                Ok(false)
+            };
+            // `Ok(false)` is a removal failure too: the final may be gone
+            // while a preview/kept sibling survives, which the final-only
+            // `exists()` check cannot see. Checking the returned bool (not
+            // just the final path) keeps the sibling accounted for.
+            if !matches!(removed, Ok(true)) || check_path.exists() {
+                // Removal failed (locked file, permission, task panic, or a
+                // surviving sibling): the row was already marked evicted, so
+                // restore `file_present` instead of leaving orphaned bytes
+                // on disk that the row claims are gone (the pattern
+                // `photo_clear_cache` uses). The photo is skipped for this
+                // rotation either way via `displayed_ids` at the call site.
+                let conn = state.db.lock();
+                let _ = conn.execute(
+                    "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                    rusqlite::params![item.id],
+                );
+                tracing::warn!(
+                    "could not remove undecodable photo file {} (removal task failed: {}); \
+                     restored its cache row",
+                    check_path.display(),
+                    removed.is_err()
+                );
+            }
         }
         Err(err) => tracing::warn!("could not evict undecodable photo {}: {err}", item.id),
     }
@@ -549,14 +1087,35 @@ pub(crate) fn drop_cached_photos_without_camera_settings(
             .map_err(e)?;
         rows
     };
-    // The file reads happen outside the SQLite mutex.
+    // The file reads happen outside the SQLite mutex. EXIF reads confine to the
+    // real app-data photos root (not merely any `wallpapers/photos` suffix).
+    let photos_root = crate::data_dir::photos_root(&app_data_dir);
     let stale: Vec<(String, PathBuf)> = rows
         .into_iter()
         .map(|(id, rel)| (id, app_data_dir.join(rel)))
-        .filter(|(_, path)| path.exists() && crate::photo_caption::read_exif_line(path).is_none())
+        .filter(|(_, path)| {
+            // Confinement is checked separately from the EXIF read:
+            // `read_exif_line_in` returning `None` conflates "no EXIF"
+            // with confinement-refused (a symlinked cache root, a stored
+            // rel path escaping the root, a same-named file outside it).
+            // Only a confined file with genuinely no EXIF line is stale;
+            // an unconfined file is skipped here and re-checked before
+            // any delete below, never dropped on the refused read alone.
+            path.exists()
+                && crate::photo_caption::is_confined_cache_path(path, &photos_root)
+                && crate::photo_caption::read_exif_line_in(path, Some(&photos_root)).is_none()
+        })
         .collect();
     let mut dropped = 0;
+    let mut removal_failed = false;
     for (id, path) in stale {
+        // Re-verify canonical containment immediately before claiming the
+        // row for deletion: a path swapped (or a root component replaced
+        // by a symlink) since the filter above must not be deleted, and
+        // must not be claimed at all.
+        if !crate::photo_caption::is_confined_cache_path(&path, &photos_root) {
+            continue;
+        }
         let claimed = {
             let conn = db.lock();
             if list_displayed_photo_ids(&conn).map_err(e)?.contains(&id) {
@@ -572,11 +1131,39 @@ pub(crate) fn drop_cached_photos_without_camera_settings(
             }
         };
         if claimed {
-            remove_cached_photo_files(&path);
+            // `false` covers a surviving preview/kept sibling even when the
+            // final itself is gone — the final-only `exists()` check below
+            // cannot see that, so gate on the removal result as well. The
+            // containment re-check is part of the gate: a swap landing
+            // between the claim above and this delete reads as a removal
+            // failure (row restored, retry next launch) instead of
+            // deleting whatever now sits at the path outside the root.
+            let removed = crate::photo_caption::is_confined_cache_path(&path, &photos_root)
+                && remove_cached_photo_files_retry(&path);
+            if !removed || path.exists() {
+                // Removal failed (locked file, permissions, surviving
+                // sibling): restore the row and leave the once-flag unset
+                // so the next launch retries instead of reusing the orphaned
+                // EXIF-less file forever.
+                removal_failed = true;
+                let conn = db.lock();
+                let _ = conn.execute(
+                    "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                    rusqlite::params![id],
+                );
+                tracing::warn!(
+                    "could not remove stale photo file {}; will retry next launch",
+                    path.display()
+                );
+                continue;
+            }
             dropped += 1;
         }
     }
-    truongpaper_core::set_setting(&db.lock(), CAMERA_SETTINGS_REFRESH_FLAG, &true).map_err(e)?;
+    if !removal_failed {
+        truongpaper_core::set_setting(&db.lock(), CAMERA_SETTINGS_REFRESH_FLAG, &true)
+            .map_err(e)?;
+    }
     Ok(dropped)
 }
 
@@ -632,10 +1219,7 @@ pub async fn photo_fetch_public_catalog(
     app: AppHandle,
     state: State<'_, PhotoServiceState>,
 ) -> Result<Vec<PublicCatalogAlbum>, String> {
-    let albums = PhotoApiClient::new(&state.http)
-        .fetch_full_catalog()
-        .await
-        .map_err(e)?;
+    let albums = state.fetch_full_catalog_limited().await.map_err(e)?;
     remember_album_titles(&app, &albums);
     Ok(albums)
 }
@@ -658,6 +1242,92 @@ pub(crate) fn photo_matches_display(app: &AppHandle, monitor_id: &str, photo: &P
     })
 }
 
+/// Every monitor a manual photo action on `drawn_ids` must be noted for: the
+/// drawn monitors themselves, each routed span source the draw landed on, and
+/// every candidate monitor whose routed source is one of those sources (a
+/// sibling displaying the same spanned runtime — a manual draw replaces what
+/// it sees, so its scheduler plan is just as superseded). A candidate pinned
+/// to its own Web/Video/Application runtime draws that runtime, not the
+/// span source's, so it is not sharing the drawn runtime and is excluded.
+/// Candidates are the caller's live-monitor ids plus every host-entry id.
+fn manual_note_ids(
+    host: Option<&WallpaperHost>,
+    drawn_ids: &[String],
+    candidate_ids: &[String],
+) -> Vec<String> {
+    let mut ids: Vec<String> = drawn_ids.to_vec();
+    if let Some(host) = host {
+        let drawn_sources: Vec<String> = drawn_ids
+            .iter()
+            .map(|id| host.route_apply(id, true))
+            .collect();
+        for source in &drawn_sources {
+            if !ids.contains(source) {
+                ids.push(source.clone());
+            }
+        }
+        let mut candidates: Vec<String> = candidate_ids.to_vec();
+        for (id, _) in host.monitors_snapshot() {
+            if !candidates.contains(&id) {
+                candidates.push(id);
+            }
+        }
+        for candidate in candidates {
+            if ids.contains(&candidate)
+                || !drawn_sources.contains(&host.route_apply(&candidate, true))
+            {
+                continue;
+            }
+            let pinned = host
+                .monitor(&candidate)
+                .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active));
+            if !pinned {
+                ids.push(candidate);
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Locks every monitor in [`manual_note_ids`] for `drawn_ids` (drawn monitors,
+/// their routed span sources, and siblings sharing those sources) in stable
+/// sorted order, re-snapshotting after locking: if routing gained a monitor
+/// while waiting, the full union is released and re-acquired (the pattern in
+/// `commands::monitor::lock_wallpaper_write_targets`), so the returned guards
+/// cover the drawn runtime's every logical monitor and manual-generation
+/// bumps made under them cannot race a sibling's scheduled draw. Returns the
+/// locked ids together with the guards.
+async fn lock_photo_action_monitors(
+    host: Option<&WallpaperHost>,
+    drawn_ids: &[String],
+    candidate_ids: &[String],
+) -> (Vec<String>, Vec<tokio::sync::OwnedMutexGuard<()>>) {
+    let mut ids = manual_note_ids(host, drawn_ids, candidate_ids);
+    loop {
+        let guards = lock_monitor_applies(ids.iter().map(|s| s.as_str())).await;
+        let refreshed = manual_note_ids(host, drawn_ids, candidate_ids);
+        if refreshed.iter().all(|id| ids.contains(id)) {
+            return (ids, guards);
+        }
+        // Union-grow, never shrink (mirroring
+        // `lock_wallpaper_write_targets`): a monitor that entered the
+        // routed set while waiting stays in the locked set even if a
+        // later snapshot drops it, so a routing oscillation cannot make
+        // the wait livelock or drop cover for it mid-acquisition. The
+        // full union is released and re-acquired in sorted order above.
+        for id in refreshed {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        drop(guards);
+    }
+}
+
 /// 3. `photo_rotate_next` (cloned or independent multi-monitor rotation).
 #[tauri::command]
 pub async fn photo_rotate_next(
@@ -665,9 +1335,41 @@ pub async fn photo_rotate_next(
     state: State<'_, PhotoServiceState>,
     monitor_id: Option<String>,
 ) -> Result<PhotoItem, String> {
-    let item = rotate_photo_next(&app, &state, monitor_id.clone()).await?;
-    crate::scheduler::note_manual_rotation(monitor_id.as_deref(), false);
-    Ok(item)
+    crate::commands::updater::ensure_not_updater_shutdown()?;
+    if let Some(id) = &monitor_id {
+        validate_monitor_id(id)?;
+    }
+    // Manual rotations bump their generation inside `rotate_photo_next` while it
+    // still holds the monitors' apply locks (scheduler contract), so a waiting
+    // cloned draw rechecks after acquiring the lock and sees the bump.
+    rotate_photo_next(&app, &state, monitor_id.clone(), true).await
+}
+
+/// Whether the entry a rotation target actually draws holds a photo
+/// runtime. The drawn entry is normally the routed (span-source) entry:
+/// a `Photo` runtime there counts. When the routed entry is *entryless*
+/// or present-but-`None`-active, the span source has nothing
+/// span-eligible of its own installed, so the display draws its own
+/// entry instead — an own `Photo` runtime then counts exactly like a
+/// routed one (treating a present-but-`None` routed entry as not drawn-own
+/// refused an explicit playlist rotation on a secondary drawing its own
+/// photo under a `None`-active span source).
+fn photo_runtime_on_drawn_entry(
+    routed_entry: Option<&crate::host::MonitorRuntime>,
+    own_entry: Option<&crate::host::MonitorRuntime>,
+    routed_is_other: bool,
+) -> bool {
+    if routed_entry.is_some_and(|rt| matches!(rt.active, crate::host::ActiveRuntime::Photo { .. }))
+    {
+        return true;
+    }
+    let routed_missing_or_none = match routed_entry {
+        None => true,
+        Some(rt) => matches!(rt.active, crate::host::ActiveRuntime::None),
+    };
+    routed_is_other
+        && routed_missing_or_none
+        && own_entry.is_some_and(|rt| matches!(rt.active, crate::host::ActiveRuntime::Photo { .. }))
 }
 
 /// Body of [`photo_rotate_next`], shared with the rotation scheduler (which must not reset its
@@ -676,40 +1378,238 @@ pub(crate) async fn rotate_photo_next(
     app: &AppHandle,
     state: &PhotoServiceState,
     monitor_id: Option<String>,
+    manual: bool,
 ) -> Result<PhotoItem, String> {
+    // Register from entry, before the apply-lock wait below: the updater drain must
+    // observe this apply even while it is still queued behind another apply (the
+    // per-monitor guards in `rotate_photo_targets`/`show_prepared` only start once
+    // the lock is ours and the show is imminent).
+    let _photo_guard = PhotoApplyGuard::new();
     let live = live_monitor_orientations(app);
     let assigned = crate::db::monitor_sources(&state.db.lock())?;
     let targets = select_rotation_targets(&live, &assigned, monitor_id.as_deref());
-    // Acquire every target in stable order, including clone-mode draws. Re-read the source
-    // after waiting: a queued photo command must not overwrite a Workshop apply.
-    let _apply = lock_monitor_applies(targets.iter().map(|(id, _)| id.as_str())).await;
-    let current = crate::db::monitor_sources(&state.db.lock())?;
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
-    let targets = targets
+    let candidate_ids: Vec<String> = live.iter().map(|(id, _)| id.clone()).collect();
+    let preselect_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+    // Acquire every target in stable order, including clone-mode draws — plus
+    // each target's routed span source and every sibling sharing that source
+    // (see `lock_photo_action_monitors`): the drawn photo runtime lives on the
+    // routed entry, so locking only the targets would let a concurrent apply
+    // to the span source (or a sibling's scheduled draw) land between the
+    // source re-read below and the show. Re-read the source after waiting: a
+    // queued photo command must not overwrite a Workshop apply.
+    let (locked_ids, _apply) =
+        lock_photo_action_monitors(host.as_deref(), &preselect_ids, &candidate_ids).await;
+    // Re-read the portrait flags now that the apply locks are held: the
+    // entry-time live list can be stale by a monitor rotation/reconnect
+    // that displaced the lock wait, and the flags drive each target's
+    // `required_orientation` below. A target no longer in the live list
+    // keeps its entry-time flag here and is dropped by the post-lock
+    // liveness recheck in the filter below.
+    let live_after_locks = live_monitor_orientations(app);
+    let targets: Vec<(String, bool)> = targets
+        .into_iter()
+        .map(|(id, portrait)| {
+            let refreshed = live_after_locks
+                .iter()
+                .find(|(live_id, _)| live_id == &id)
+                .map(|(_, p)| *p)
+                .unwrap_or(portrait);
+            (id, refreshed)
+        })
+        .collect();
+    let current = crate::db::monitor_sources(&state.db.lock())?;
+    let targets: Vec<(String, bool)> = targets
         .into_iter()
         .filter(|(id, _)| {
             let source = current.get(id).cloned().unwrap_or_default();
             let unchanged = assigned.get(id).cloned().unwrap_or_default() == source;
-            let photo_runtime = host
-                .as_ref()
-                .and_then(|h| h.monitor(id))
-                .is_some_and(|rt| matches!(rt.active, crate::host::ActiveRuntime::Photo { .. }));
-            unchanged && photo_rotation_allowed(&source, monitor_id.is_some(), photo_runtime)
+            // A target pinned to its own Web/Video/Application runtime draws
+            // that runtime on its own display, whatever the span source is
+            // showing: check the target first. Without this, an explicit
+            // playlist rotation would pass on the routed entry's photo runtime
+            // and clobber the span source while the pinned display never
+            // changes.
+            let target_pinned = host.as_ref().is_some_and(|h| {
+                h.monitor(id)
+                    .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
+            });
+            // In span mode the drawn photo runtime lives on the routed span-source
+            // entry, not the target's own: check there (a target entry that never
+            // held a photo would wrongly refuse a playlist rotation the span source
+            // is already serving photos for, and vice versa).
+            let photo_runtime = host.as_ref().is_some_and(|h| {
+                let routed = h.route_apply(id, true);
+                let routed_entry = h.monitor(&routed);
+                let own_entry = h.monitor(id);
+                // Entryless (or present-but-`None`-active) span source: the
+                // routed entry has nothing span-eligible installed while
+                // this secondary display still draws its own photo runtime.
+                // The secondary's own Photo runtime then proves photos are
+                // showing here, exactly like a routed Photo entry would
+                // (see `photo_runtime_on_drawn_entry`).
+                photo_runtime_on_drawn_entry(
+                    routed_entry.as_ref(),
+                    own_entry.as_ref(),
+                    routed != *id,
+                )
+            });
+            // Post-lock liveness recheck: a target that was live at entry
+            // but disconnected while waiting for the apply locks must not
+            // rotate on its stale host/DB state (the checks below can all
+            // pass on entries left behind by the disconnect). Targets
+            // that were never in the entry live list (explicit id, or the
+            // no-live fallback rows) keep the entry-time behaviour.
+            let was_live = live.iter().any(|(live_id, _)| live_id == id);
+            let still_live = !was_live || live_after_locks.iter().any(|(live_id, _)| live_id == id);
+            still_live
+                && unchanged
+                && !target_pinned
+                && photo_rotation_allowed(&source, monitor_id.is_some(), photo_runtime)
         })
         .collect();
-    rotate_photo_targets(app, state, targets, false).await
+    let (result, applied_ids) = rotate_photo_targets(app, state, targets, false).await;
+    // Manual bump under the still-held apply locks (see `note_manual_rotation`):
+    // a scheduler cloned draw waiting on these locks rechecks the generation
+    // only after acquiring them, so it observes this bump and stands down. The
+    // bump covers every monitor sharing a drawn runtime — the *applied*
+    // monitors, their routed span sources, and siblings routed to the same
+    // source — restricted to the monitors locked above (bumping a monitor
+    // whose lock is not held would race its draw's generation recheck). It
+    // runs for the applied monitors even when the rotation as a whole
+    // failed (partial failure): those monitors did rotate manually, so
+    // their timers/generations must say so; monitors that applied nothing
+    // are not bumped.
+    if manual && !applied_ids.is_empty() {
+        for id in manual_note_ids(host.as_deref(), &applied_ids, &candidate_ids)
+            .into_iter()
+            .filter(|id| locked_ids.contains(id))
+        {
+            crate::scheduler::note_manual_rotation(Some(&id), false);
+        }
+    }
+    result
 }
 
 /// Only called by `show_photo` while its caller holds this monitor's apply lock.
+/// Also locks the monitor's routed span source (when it is a different
+/// entry): the drawn runtime lives there in span mode, so a concurrent apply
+/// to the source must not land between this draw's re-reads and its show.
+/// The target lock itself is *not* re-acquired (the caller holds it; the
+/// apply mutexes are non-reentrant) — only the routed entry is taken, after
+/// the target, under a bounded wait: an unbounded wait could deadlock
+/// against `lock_photo_action_monitors`' sorted-order acquisition when the
+/// routed id sorts before the target, so a timeout refuses the draw instead
+/// of parking forever. Routing is re-read after locking; if it moved, the
+/// guard is dropped and the new routed entry is locked instead.
 pub(crate) async fn rotate_photo_for_locked_monitor(
     app: &AppHandle,
     state: &PhotoServiceState,
     monitor_id: &str,
     mix_favorites: bool,
 ) -> Result<PhotoItem, String> {
+    // Register from entry, before the routed-entry lock wait below (up to
+    // ~120s across attempts): the updater drain must observe this apply
+    // while it is still queued, exactly like `rotate_photo_next` and
+    // `photo_apply_favorite`. Callers holding the target's apply lock (the
+    // scheduler) create no guard of their own, so without this the drain
+    // could see quiescence and begin teardown while this draw is queued.
+    let _photo_guard = PhotoApplyGuard::new();
+    let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
+    let mut _routed_apply: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+    let mut settled_routed: Option<String> = None;
+    if let Some(host) = host.as_ref() {
+        let mut settled = false;
+        for _attempt in 0..4 {
+            let routed = host.route_apply(monitor_id, true);
+            if routed == monitor_id {
+                settled_routed = Some(routed);
+                settled = true;
+                break;
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                crate::commands::monitor::lock_monitor_apply(&routed),
+            )
+            .await
+            {
+                Ok(guard) => {
+                    if host.route_apply(monitor_id, true) == routed {
+                        _routed_apply = Some(guard);
+                        settled_routed = Some(routed);
+                        settled = true;
+                        break;
+                    }
+                    // Routing moved while waiting: drop and lock the new entry.
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "display {routed} stayed busy; photo rotation for {monitor_id} skipped"
+                    ));
+                }
+            }
+        }
+        if !settled {
+            return Err(format!(
+                "photo routing for {monitor_id} kept changing; rotation skipped"
+            ));
+        }
+        // Pinned guard (mirroring the target filter in `rotate_photo_next`):
+        // when this monitor keeps its own per-display Web/Application
+        // runtime and the draw would land on a *different* routed span
+        // entry, rotating here would clobber the span source's runtime
+        // while this display keeps showing its pinned wallpaper — refuse
+        // instead. When routing lands on this monitor itself (no span, or
+        // the source is pinned/ineligible), the draw replaces its own
+        // runtime, which is exactly what an explicit apply asks for, so it
+        // proceeds.
+        let routed = settled_routed.as_deref().unwrap_or(monitor_id);
+        if routed != monitor_id
+            && host
+                .monitor(monitor_id)
+                .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
+        {
+            return Err(format!(
+                "display {monitor_id} is showing a Web, video or application wallpaper; \
+                 photo rotation would land on the span source instead"
+            ));
+        }
+    }
     let live = live_monitor_orientations(app);
     let targets = select_rotation_targets(&live, &HashMap::new(), Some(monitor_id));
-    rotate_photo_targets(app, state, targets, mix_favorites).await
+    let (result, _applied_ids) = rotate_photo_targets(app, state, targets, mix_favorites).await;
+    result
+}
+
+/// Whether a cached row still matches `filter`, mirroring the SQL `filter_clause`
+/// (featured / orientation / normalized album slugs). Used to re-validate a picked photo
+/// after the decode window against the *current* filter.
+fn cached_row_matches_filter(row: &CachedPhotoRow, filter: &PhotoFilter) -> bool {
+    if filter.matches_nothing() {
+        return false;
+    }
+    if filter.featured_only && !row.featured {
+        return false;
+    }
+    if let Some(required) = filter.orientation() {
+        if row.orientation != required.as_str() {
+            return false;
+        }
+    }
+    if !filter.album_slugs.is_empty() {
+        let Some(slug) = parse_album_slug(&row.album_slug) else {
+            return false;
+        };
+        if !filter
+            .album_slugs
+            .iter()
+            .filter_map(|s| parse_album_slug(s))
+            .any(|s| s == slug)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn photo_rotation_allowed(source: &WallpaperSource, explicit: bool, photo_runtime: bool) -> bool {
@@ -717,31 +1617,113 @@ fn photo_rotation_allowed(source: &WallpaperSource, explicit: bool, photo_runtim
         || (explicit && photo_runtime && matches!(source, WallpaperSource::Playlist { .. }))
 }
 
+/// Rotates every target monitor, collecting per-monitor outcomes instead of
+/// aborting on the first failure: a monitor whose pick/decode/show fails
+/// records the first such error and the remaining monitors still rotate,
+/// the status emit and refill below still run, and the caller learns both
+/// the overall result and exactly which monitors applied (for manual-bump
+/// coverage on a partial failure). The overall result is `Ok` when at
+/// least one monitor applied (mirroring the post-show recording-error
+/// pattern), else the first collected failure (or the no-photo message).
 async fn rotate_photo_targets(
     app: &AppHandle,
     state: &PhotoServiceState,
     target_monitors: Vec<(String, bool)>,
     mix_favorites: bool,
-) -> Result<PhotoItem, String> {
+) -> (Result<PhotoItem, String>, Vec<String>) {
     if target_monitors.is_empty() {
-        return Err("No monitor is showing the Photos API source".into());
+        return (
+            Err("No monitor is showing the Photos API source".into()),
+            Vec::new(),
+        );
     }
     let (_, mut base_filter, max_cache_bytes, mut displayed_ids) =
-        state.load_active_filter(None)?;
+        match state.load_active_filter(None) {
+            Ok(loaded) => loaded,
+            Err(err) => return (Err(err), Vec::new()),
+        };
     base_filter.image_width = Some(photo_width_for_displays(app, state));
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
     // Every display draws its own photo; "span" is a presentation mode handled by the renderer
     // (the source display's runtime is stretched), so there is no clone branch here.
     let skip_mismatched: bool = {
         let conn = state.db.lock();
-        get_setting(&conn, SETTING_SKIP_MISMATCHED_ORIENTATION)
-            .map_err(e)?
-            .unwrap_or(true)
+        match get_setting(&conn, SETTING_SKIP_MISMATCHED_ORIENTATION).map_err(e) {
+            Ok(setting) => setting.unwrap_or(true),
+            Err(err) => return (Err(err), Vec::new()),
+        }
     };
     let mut last_applied_item: Option<PhotoItem> = None;
+    let mut applied_monitors: Vec<String> = Vec::new();
     let mut refill_needed = false;
+    // First per-monitor failure (pick, candidate, show, or post-show
+    // recording — see the sites below), collected instead of aborting the
+    // rotation: reported only when nothing applied.
+    let mut first_recording_error: Option<String> = None;
 
+    // Group targets by their routed entry and draw once per routed entry:
+    // span siblings share one drawn runtime on the routed source, so
+    // drawing per target would decode/refill repeatedly and let the last
+    // sibling's photo silently overwrite the earlier ones on the source
+    // (each still recorded as applied). The first target per routed entry
+    // (in caller order) carries the draw; sibling logical monitors sharing
+    // the runtime are covered by the callers' manual-note expansion. A
+    // target pinned to its own per-display runtime whose draw would land
+    // on a different routed entry is skipped (same guard as in
+    // `rotate_photo_for_locked_monitor`/`rotate_photo_next`): the draw
+    // would clobber the span source while the pinned display never changes.
+    // `(carrier monitor, carrier portrait?, routed entry)`. Members are
+    // grouped per routed entry first, skipping pinned targets *without*
+    // consuming the group's slot: a pinned first sibling must not block a
+    // drawable sibling sharing the same routed runtime from carrying the
+    // draw. The carrier is the routed entry's own monitor when it is among
+    // the drawable members (its orientation is the shared runtime's need),
+    // otherwise the first drawable member — never simply the first target
+    // in caller order, whose portrait flag would drive
+    // `required_orientation` when orientation skipping is on.
+    let mut grouped_targets: Vec<(String, bool, String)> = Vec::new();
+    let mut groups: Vec<(String, Vec<(String, bool)>)> = Vec::new();
     for (mid, is_portrait) in &target_monitors {
+        let routed = host
+            .as_ref()
+            .map(|h| h.route_apply(mid, true))
+            .unwrap_or_else(|| mid.clone());
+        let pinned_elsewhere = routed != *mid
+            && host.as_ref().is_some_and(|h| {
+                h.monitor(mid)
+                    .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
+            });
+        if pinned_elsewhere {
+            if first_recording_error.is_none() {
+                first_recording_error = Some(format!(
+                    "display {mid} is showing a Web, video or application wallpaper; \
+                     photo rotation would land on the span source instead"
+                ));
+            }
+            continue;
+        }
+        if let Some((_, members)) = groups.iter_mut().find(|(r, _)| r == &routed) {
+            members.push((mid.clone(), *is_portrait));
+        } else {
+            groups.push((routed, vec![(mid.clone(), *is_portrait)]));
+        }
+    }
+    for (routed, members) in &groups {
+        let carrier = members
+            .iter()
+            .find(|(mid, _)| mid == routed)
+            .unwrap_or(&members[0]);
+        grouped_targets.push((carrier.0.clone(), carrier.1, routed.clone()));
+    }
+
+    for (mid, is_portrait, group_routed) in &grouped_targets {
+        // Register this monitor's whole refill/decode/show span as an in-flight photo
+        // apply and bump the host epoch, so the updater drain observes the apply even
+        // while it awaits a refill/decode that installs nothing yet.
+        let _photo_guard = PhotoApplyGuard::new();
+        if let Some(host) = host.as_ref() {
+            host.wake();
+        }
         base_filter.required_orientation =
             skip_mismatched.then(|| display_orientation(*is_portrait).as_str().into());
 
@@ -759,14 +1741,50 @@ async fn rotate_photo_targets(
         )
         .await;
         // Pick, decode and record under the lock, reading what other displays show now.
+        // Reload the *filter* here too, not just the on-screen ids: it may have changed
+        // during the refill await above, and picking with the stale pre-refill filter
+        // would show photos the user just filtered out.
         let _rotating = state.rotation_mutex.lock().await;
-        let (_, _, _, on_screen) = state.load_active_filter(None)?;
+        let (_, mut active_filter, _, on_screen) = match state.load_active_filter(None) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                tracing::warn!("photo rotation for {mid} failed to load its filter: {err}");
+                if first_recording_error.is_none() {
+                    first_recording_error = Some(err);
+                }
+                continue;
+            }
+        };
+        active_filter.image_width = base_filter.image_width;
+        active_filter.required_orientation = base_filter.required_orientation.clone();
+        // Re-read the carrier's orientation after the refill await: a
+        // monitor rotation during the refill would otherwise pick with
+        // the stale pre-refill `required_orientation` above.
+        if skip_mismatched {
+            let portrait_now = live_monitor_orientations(app)
+                .iter()
+                .find(|(live_id, _)| live_id == mid)
+                .map(|(_, portrait)| *portrait)
+                .unwrap_or(*is_portrait);
+            active_filter.required_orientation =
+                Some(display_orientation(portrait_now).as_str().into());
+        }
         for id in on_screen {
             if !displayed_ids.contains(&id) {
                 displayed_ids.push(id);
             }
         }
-        let mut item = pick_for_rotation(state, &base_filter, &displayed_ids, prefer_favorite)?;
+        let mut item =
+            match pick_for_rotation(state, &active_filter, &displayed_ids, prefer_favorite) {
+                Ok(item) => item,
+                Err(err) => {
+                    tracing::warn!("photo rotation for {mid} failed to pick a photo: {err}");
+                    if first_recording_error.is_none() {
+                        first_recording_error = Some(err);
+                    }
+                    continue;
+                }
+            };
 
         let mut attempts = 0;
         while let Some(chosen) = item.take() {
@@ -780,24 +1798,263 @@ async fn rotate_photo_targets(
                     displayed_ids.push(chosen.id.clone());
                     attempts += 1;
                     if attempts < MAX_DECODE_ATTEMPTS {
-                        item = state.rotation_candidate(&base_filter, &displayed_ids, false)?;
+                        item = match state.rotation_candidate(&active_filter, &displayed_ids, false)
+                        {
+                            Ok(candidate) => candidate,
+                            Err(err) => {
+                                if first_recording_error.is_none() {
+                                    first_recording_error = Some(err);
+                                }
+                                break;
+                            }
+                        };
                     }
                     continue;
                 }
             };
+            // Re-read the carrier's orientation after the decode await
+            // too: a monitor rotation during the decode must be reflected
+            // in the revalidation filter below (which copies
+            // `active_filter.required_orientation`), or a now-mismatched
+            // photo would pass the post-decode eligibility check.
+            if skip_mismatched {
+                let portrait_now = live_monitor_orientations(app)
+                    .iter()
+                    .find(|(live_id, _)| live_id == mid)
+                    .map(|(_, portrait)| *portrait)
+                    .unwrap_or(*is_portrait);
+                active_filter.required_orientation =
+                    Some(display_orientation(portrait_now).as_str().into());
+            }
             {
+                // Revalidate after the decode window under ONE DB-lock scope: reload the
+                // current filter from the same locked connection used for the eligibility
+                // checks (blacklisted, evicted, assigned elsewhere), so the filter cannot
+                // change between the reload and the checks. Nothing is committed here yet:
+                // history/assignment are recorded only after the photo actually shows
+                // (below), so a failed show never enters history.
+                let eligible = {
+                    let checked: Result<bool, String> = (|| {
+                        let conn = state.db.lock();
+                        let (_, mut post_filter, _) =
+                            truongpaper_photo_api::load_active_filter(&conn, None).map_err(e)?;
+                        post_filter.image_width = active_filter.image_width;
+                        post_filter.required_orientation =
+                            active_filter.required_orientation.clone();
+                        active_filter = post_filter;
+                        let blacklisted: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                                rusqlite::params![chosen.id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(false);
+                        Ok(get_cached_photo(&conn, &chosen.id)
+                            .map_err(e)?
+                            .is_some_and(|row| {
+                                row.file_present && cached_row_matches_filter(&row, &active_filter)
+                            })
+                            && !blacklisted
+                            && !current_photo_by_monitor(&conn, &state.app_data_dir)
+                                .map_err(e)?
+                                .values()
+                                .flatten()
+                                .any(|shown| shown.id == chosen.id))
+                    })();
+                    match checked {
+                        Ok(eligible) => eligible,
+                        Err(err) => {
+                            // A revalidation DB failure reads as ineligible
+                            // for this candidate (collected like the other
+                            // per-monitor failures) instead of aborting the
+                            // monitors that already applied.
+                            tracing::warn!(
+                                "photo {} could not be revalidated for {mid}: {err}",
+                                chosen.id
+                            );
+                            if first_recording_error.is_none() {
+                                first_recording_error = Some(err);
+                            }
+                            false
+                        }
+                    }
+                };
+                if !eligible {
+                    tracing::warn!(
+                        "{} became ineligible during decode; skipping for {mid}",
+                        chosen.id
+                    );
+                    displayed_ids.push(chosen.id.clone());
+                    attempts += 1;
+                    if attempts < MAX_DECODE_ATTEMPTS {
+                        item = match state.rotation_candidate(&active_filter, &displayed_ids, false)
+                        {
+                            Ok(candidate) => candidate,
+                            Err(err) => {
+                                if first_recording_error.is_none() {
+                                    first_recording_error = Some(err);
+                                }
+                                break;
+                            }
+                        };
+                    }
+                    continue;
+                }
+            }
+            // Recheck pinned/routed after the refill and decode awaits
+            // (grouping ran before both): the user may have applied a
+            // Web/video/application wallpaper to this display, or the span
+            // routing may have changed, while the candidate decoded.
+            // Showing now would land on the wrong runtime (or clobber a new
+            // span source), so skip this monitor outright — the next
+            // rotation regroups from the current routing.
+            {
+                let routed_now = host
+                    .as_ref()
+                    .map(|h| h.route_apply(mid, true))
+                    .unwrap_or_else(|| mid.clone());
+                let pinned_now = routed_now != *mid
+                    && host.as_ref().is_some_and(|h| {
+                        h.monitor(mid)
+                            .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
+                    });
+                if pinned_now || routed_now != *group_routed {
+                    tracing::warn!(
+                        "photo {} not shown on {mid}: its routing changed during \
+                         refill/decode (routed {group_routed} -> {routed_now}); \
+                         skipping until the next rotation regroups",
+                        chosen.id
+                    );
+                    if first_recording_error.is_none() {
+                        first_recording_error = Some(format!(
+                            "display {mid} changed while its photo was being prepared; \
+                             photo rotation skipped it"
+                        ));
+                    }
+                    displayed_ids.push(chosen.id.clone());
+                    break;
+                }
+            }
+            // Show first; only a successful show is recorded as shown (history rule).
+            // Capture the runtime being replaced so a post-show ineligibility verdict
+            // can undo this show instead of leaving the photo on screen unrecorded.
+            let previous_runtime = routed_previous_runtime(app, mid);
+            let chosen_path = PathBuf::from(&chosen.file_path);
+            if let Err(err) = state.show_prepared(app, mid, &chosen, decoded) {
+                // Show failure on this monitor: collect it and move on to
+                // the remaining monitors (status emit, refill and the
+                // caller's manual bump for the monitors that did apply
+                // still run) instead of aborting the whole rotation.
+                tracing::warn!("photo {} failed to show on {mid}: {err}", chosen.id);
+                if first_recording_error.is_none() {
+                    first_recording_error = Some(err);
+                }
+                displayed_ids.push(chosen.id.clone());
+                break;
+            }
+            let post_show: Result<bool, String> = (|| {
+                // Record under one lock, re-checking eligibility at commit time (the show
+                // took time): a photo blacklisted/evicted/filtered out — or assigned to
+                // another display — meanwhile is not marked shown or assigned.
                 let mut conn = state.db.lock();
-                mark_photo_shown(&mut conn, &chosen.id).map_err(e)?;
-                assign_photo_to_monitor(&conn, mid, &chosen.id).map_err(e)?;
+                let (_, mut now_filter, _) =
+                    truongpaper_photo_api::load_active_filter(&conn, None).map_err(e)?;
+                now_filter.image_width = active_filter.image_width;
+                now_filter.required_orientation = active_filter.required_orientation.clone();
+                let blacklisted: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                        rusqlite::params![chosen.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                let assigned_elsewhere = photo_assigned_elsewhere(&conn, &chosen.id, mid)?;
+                let still_eligible = !blacklisted
+                    && !assigned_elsewhere
+                    && get_cached_photo(&conn, &chosen.id)
+                        .map_err(e)?
+                        .is_some_and(|row| {
+                            row.file_present && cached_row_matches_filter(&row, &now_filter)
+                        });
+                if still_eligible {
+                    // Assign + mark shown in ONE transaction (mirroring the favorite
+                    // path): separate autocommit statements could land the assignment
+                    // and then fail the history mark (or vice versa), leaving the
+                    // photo assigned-but-never-shown (or shown-but-unassigned) while
+                    // the error arm unshows it. The transaction makes both land
+                    // together or neither.
+                    let tx = conn.transaction().map_err(e)?;
+                    assign_photo_to_monitor(&tx, mid, &chosen.id).map_err(e)?;
+                    mark_photo_shown_in_transaction(&tx, &chosen.id).map_err(e)?;
+                    tx.commit().map_err(e)?;
+                }
+                Ok(still_eligible)
+            })();
+            let still_eligible = match post_show {
+                Ok(still_eligible) => still_eligible,
+                Err(err) => {
+                    // Post-show DB failure: unified with the ineligible path — unshow
+                    // what was just installed instead of leaving the photo on screen
+                    // unrecorded. Collect the failure and move on to the remaining
+                    // monitors instead of returning here: an early `return` discarded
+                    // photos already applied to earlier monitors and skipped the
+                    // status emit, refill and timer reset below.
+                    tracing::warn!(
+                        "photo {} shown but recording failed on {mid}: {err}; unshowing it",
+                        chosen.id
+                    );
+                    unshow_photo(
+                        app,
+                        mid,
+                        previous_runtime.as_ref(),
+                        &chosen_path,
+                        state.transition_used(),
+                    );
+                    if first_recording_error.is_none() {
+                        first_recording_error = Some(err);
+                    }
+                    displayed_ids.push(chosen.id.clone());
+                    break;
+                }
+            };
+            if !still_eligible {
+                // Not recorded — and not left on screen either: undo the show (restoring
+                // the previous photo where possible) and try the next candidate, so this
+                // rotation neither displays nor reports an ineligible photo as applied.
+                tracing::warn!(
+                    "photo {} became ineligible after showing; unshowing it on {mid}",
+                    chosen.id
+                );
+                unshow_photo(
+                    app,
+                    mid,
+                    previous_runtime.as_ref(),
+                    &chosen_path,
+                    state.transition_used(),
+                );
+                displayed_ids.push(chosen.id.clone());
+                attempts += 1;
+                if attempts < MAX_DECODE_ATTEMPTS {
+                    item = match state.rotation_candidate(&active_filter, &displayed_ids, false) {
+                        Ok(candidate) => candidate,
+                        Err(err) => {
+                            if first_recording_error.is_none() {
+                                first_recording_error = Some(err);
+                            }
+                            break;
+                        }
+                    };
+                }
+                continue;
             }
             displayed_ids.push(chosen.id.clone());
-            state.show_prepared(app, mid, &chosen, decoded)?;
+            applied_monitors.push(mid.clone());
             last_applied_item = Some(chosen);
         }
         refill_needed |= needs_deck_refill(
             &state.db.lock(),
             &state.app_data_dir,
-            &base_filter,
+            &active_filter,
             &displayed_ids,
             QUEUE_REFILL_THRESHOLD,
             QUEUE_TARGET_UNUSED,
@@ -806,16 +2063,20 @@ async fn rotate_photo_targets(
     }
 
     state.emit_status(app);
-    if refill_needed && last_applied_item.is_some() {
+    if refill_needed {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             if let Some(state) = app.try_state::<PhotoServiceState>() {
-                let _ = trigger_refill(&app, &state, false).await;
+                let _ = trigger_refill(&app, &state, false, false).await;
             }
         });
     }
 
-    last_applied_item.ok_or_else(no_other_photo_ready)
+    let result = match last_applied_item {
+        Some(item) => Ok(item),
+        None => Err(first_recording_error.unwrap_or_else(no_other_photo_ready)),
+    };
+    (result, applied_monitors)
 }
 
 fn no_other_photo_ready() -> String {
@@ -845,6 +2106,14 @@ async fn refill_for_rotation(
     displayed_ids: &[String],
     prefer_favorite: bool,
 ) {
+    // Counted as an in-flight photo apply (the updater drain must observe a refill
+    // that downloads and installs nothing yet) and gated: this path calls
+    // `state.refill` directly, bypassing `trigger_refill`'s updater gate, so it
+    // needs its own — checked again after the refill-mutex wait below.
+    let _photo_guard = PhotoApplyGuard::new();
+    if crate::commands::updater::ensure_not_updater_shutdown().is_err() {
+        return;
+    }
     let fresh = |state: &PhotoServiceState| {
         state
             .fresh_rotation_candidate(filter, displayed_ids, prefer_favorite)
@@ -862,6 +2131,9 @@ async fn refill_for_rotation(
         && (state.download_budget(filter) > 0 || filter.auto_reset_history_on_exhaustion);
     if can_refill {
         let _refill = state.refill_mutex.lock().await;
+        if crate::commands::updater::ensure_not_updater_shutdown().is_err() {
+            return;
+        }
         if fresh(state) {
             return;
         }
@@ -885,7 +2157,9 @@ pub(crate) fn set_host_caption(app: &AppHandle, state: &AppState, item: &PhotoIt
     let path = PathBuf::from(&item.file_path);
     let known = crate::photo_caption::known_album_title(&state.db.lock(), &item.album_slug);
     let title_known = known.is_some();
-    let caption = crate::photo_caption::caption_for(&item.album_slug, known, &path);
+    let photos_root = crate::data_dir::photos_root(&state.app_data_dir);
+    let caption =
+        crate::photo_caption::caption_for_in(&item.album_slug, known, &path, Some(&photos_root));
     state.host.set_photo_caption(path, caption);
     static CATALOG_FETCHED: AtomicBool = AtomicBool::new(false);
     if !title_known
@@ -898,11 +2172,15 @@ pub(crate) fn set_host_caption(app: &AppHandle, state: &AppState, item: &PhotoIt
             let Some(photo) = app.try_state::<PhotoServiceState>() else {
                 return;
             };
-            match PhotoApiClient::new(&photo.http).fetch_full_catalog().await {
+            match photo.fetch_full_catalog_limited().await {
                 Ok(albums) => remember_album_titles(&app, &albums),
                 Err(err) => {
                     tracing::debug!("album titles unavailable: {err}");
-                    CATALOG_FETCHED.store(false, Ordering::Release);
+                    // Do NOT reset `CATALOG_FETCHED` on error: that retried
+                    // the full catalog (≤50 pages) on every subsequent show,
+                    // ignoring the limiter cooldown the failed attempt just
+                    // recorded. The cached failure stands for this run; the
+                    // limited fetch itself also refuses during a cooldown.
                 }
             }
         });
@@ -939,6 +2217,13 @@ fn remember_album_titles(app: &AppHandle, albums: &[PublicCatalogAlbum]) {
     state
         .host
         .refresh_album_titles(|slug| crate::photo_caption::known_album_title(&db.lock(), slug));
+    // Emit status so the frontend's `albumTitles` picks up the just-stored
+    // titles now (both callers — the catalog fetch and the caption
+    // background fetch — otherwise leave it slug-prettified until some
+    // unrelated action emits a status).
+    if let Some(photo) = app.try_state::<PhotoServiceState>() {
+        photo.emit_status(app);
+    }
 }
 
 /// 4. `photo_trigger_refill`
@@ -949,7 +2234,7 @@ pub async fn photo_trigger_refill(
 ) -> Result<(), String> {
     // Asked for by the user: try again even where the last refill found nothing new.
     state.quiet_filters.lock().clear();
-    trigger_refill(&app, &state, true).await
+    trigger_refill(&app, &state, true, true).await
 }
 
 /// `photo_retry_now`: ends the offline / throttling backoff and refills right away.
@@ -960,19 +2245,46 @@ pub async fn photo_retry_now(
 ) -> Result<(), String> {
     state.limiter.clear_backoff();
     state.quiet_filters.lock().clear();
-    trigger_refill(&app, &state, true).await
+    trigger_refill(&app, &state, true, true).await
+}
+
+/// Resets `is_refilling` on drop, so a panic/aborted refill task cannot leave the status
+/// stuck on "refilling" — the manual store after the await was skipped on unwind.
+struct RefillingGuard(Arc<AtomicBool>);
+
+impl Drop for RefillingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Body of [`photo_trigger_refill`] (callable without a `State` guard).
+/// `wait` = explicit user request: queue behind a running refill instead of silently
+/// dropping the request (background callers coalesce with `try_lock`).
 pub(crate) async fn trigger_refill(
     app: &AppHandle,
     state: &PhotoServiceState,
     force_deck_refresh: bool,
+    wait: bool,
 ) -> Result<(), String> {
-    let Ok(_guard) = state.refill_mutex.try_lock() else {
-        return Ok(());
+    // Counted from entry (before the refill-mutex wait): a refill installs nothing
+    // until it finishes, so without this the updater drain's epoch-quiet check
+    // cannot see a refill still downloading/showing empty displays.
+    let _photo_guard = PhotoApplyGuard::new();
+    // Updater install window: a refill (manual, retry-task or rotation-spawned) must
+    // not download photos or show them on empty displays while hosts are torn down.
+    // Gating here covers every caller, including the detached retry task.
+    crate::commands::updater::ensure_not_updater_shutdown()?;
+    let _guard = if wait {
+        state.refill_mutex.lock().await
+    } else {
+        match state.refill_mutex.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return Ok(()),
+        }
     };
     state.is_refilling.store(true, Ordering::Relaxed);
+    let refilling_guard = RefillingGuard(Arc::clone(&state.is_refilling));
     state.emit_status(app);
 
     let res = async {
@@ -992,6 +2304,10 @@ pub(crate) async fn trigger_refill(
         };
         let mut first = true;
         for orientation in orientations {
+            // Per-iteration gate: the updater window can open during an earlier
+            // orientation's refill (or the refill-mutex wait above), and later
+            // passes must not keep downloading into it.
+            crate::commands::updater::ensure_not_updater_shutdown()?;
             filter.required_orientation = orientation;
             // Refresh the shared filter deck at most once across portrait/landscape passes.
             state
@@ -1009,7 +2325,9 @@ pub(crate) async fn trigger_refill(
     }
     .await;
 
-    state.is_refilling.store(false, Ordering::Relaxed);
+    // Drop before emitting, so the emitted status already reports `is_refilling = false`
+    // (on unwind the guard still resets the flag, just without an emit).
+    drop(refilling_guard);
     state.emit_status(app);
     if res.is_ok() {
         show_photos_on_empty_displays(app);
@@ -1026,9 +2344,33 @@ fn empty_photo_displays(app: &AppHandle) -> Vec<String> {
         .host
         .monitors_snapshot()
         .into_iter()
-        .filter(|(_, rt)| {
-            matches!(rt.source, WallpaperSource::PhotoApi)
-                && rt.active == crate::host::ActiveRuntime::Photo { path: None }
+        .filter(|(id, rt)| {
+            // A playlist showing photos keeps its `Playlist` source after a clear to an
+            // empty runtime (see `photo_blacklist_and_skip`), so matching only `PhotoApi`
+            // would never refill those displays.
+            let stranded_empty = matches!(
+                rt.source,
+                WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
+            ) && rt.active == crate::host::ActiveRuntime::Photo { path: None };
+            if !stranded_empty {
+                return false;
+            }
+            // Exclude stranded entries: a `Photo { None }` entry whose own
+            // display no longer draws it, decided by *drawn* attribution
+            // (`routed_entry_id`, from the installed runtimes) — not the
+            // apply-time `route_apply`, which treats a missing/`None`
+            // span source as eligible for an incoming runtime. When this
+            // entry's display draws a different span-source entry, it
+            // draws that runtime (another photo, or the source's own
+            // empty runtime — listed under the source's id), so this
+            // entry is stale leftovers that must not keep the empty retry
+            // loop alive or attract a recovery note. A missing or
+            // `None`-active span source has nothing span-eligible to
+            // draw, so the display draws this entry on its own and it
+            // stays listed (a `None`-active source previously excluded
+            // it here: the retry loop stopped and no recovery note ever
+            // named the blank display until the next rotation).
+            state.host.routed_entry_id(id) == *id
         })
         .map(|(id, _)| id)
         .collect()
@@ -1038,36 +2380,192 @@ fn empty_photo_displays(app: &AppHandle) -> Vec<String> {
 /// show one now instead of at their next rotation, which could be half an hour away or never
 /// with manual rotation.
 fn show_photos_on_empty_displays(app: &AppHandle) {
-    for id in empty_photo_displays(app) {
-        crate::scheduler::note_monitor_disconnected(&id);
+    // `empty_photo_displays` reports *host-entry* ids: in span mode the empty
+    // photo runtime lives on the routed span source's entry, so the entry id
+    // is the span source, not the logical display(s) left empty. The scheduler
+    // tracks logical monitors, so note one logical monitor per empty routed
+    // entry — the first (in candidate order) whose drawn runtime is that
+    // entry, whose own source shows photos, and which is not pinned to a
+    // per-display window — never the routed entry id as if it were the
+    // disconnected display, and never
+    // every sibling sharing the entry (they share one drawn runtime, so one
+    // recovery note/draw covers them). An unrouted empty entry is its own
+    // logical monitor, so it is noted as itself through the same mapping.
+    let empty_entries = empty_photo_displays(app);
+    if empty_entries.is_empty() {
+        return;
+    }
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let mut candidates: Vec<String> = live_monitor_orientations(app)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    for (id, _) in state.host.monitors_snapshot() {
+        if !candidates.contains(&id) {
+            candidates.push(id);
+        }
+    }
+    // The candidate's *own* source decides whether it may be noted: only a
+    // monitor whose own source shows photos (PhotoApi/Playlist) and which
+    // is not pinned to its own per-display runtime gets the recovery note.
+    // A sibling routed to the empty span source but showing its own
+    // Workshop/Web runtime must not be noted as an empty photo display —
+    // the scheduler would plan a photo draw for a display that is not
+    // supposed to show photos. Candidates have no host entry yet fall back
+    // to their persisted source (the scheduler plans from that).
+    let own_db_sources = {
+        let conn = state.db.lock();
+        crate::db::monitor_sources(&conn).unwrap_or_default()
+    };
+    let mut noted_entries: Vec<String> = Vec::new();
+    for logical_id in candidates {
+        // Match by drawn attribution (`routed_entry_id` from the installed
+        // runtimes), the same attribution `empty_photo_displays` lists by:
+        // the empty entry this logical monitor draws is the drawn entry
+        // itself. Under a missing or `None`-active span source the drawn
+        // entry is the logical monitor's own (its stranded `Photo { None }`
+        // entry is listed under its own id), and under a span-eligible
+        // source it is the source's entry — no entryless special case is
+        // needed, and a `None`-active source no longer strands the blank
+        // display without a recovery note.
+        let routed = state.host.routed_entry_id(&logical_id);
+        let entry_id = if empty_entries.contains(&routed) {
+            routed.clone()
+        } else {
+            continue;
+        };
+        if noted_entries.contains(&entry_id) {
+            continue;
+        }
+        // Recovery eligibility reads the *drawn* entry's source: for a
+        // routed secondary that is the span source's entry, not its own
+        // (possibly stale) one. A secondary pinned to its own per-display
+        // runtime still draws that runtime, so its own pin vetoes noting
+        // regardless. Entryless displays fall back to their persisted
+        // source, as before.
+        let own = state.host.monitor(&logical_id);
+        let own_pinned = own
+            .as_ref()
+            .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active));
+        let spanned = if routed != logical_id {
+            state.host.monitor(&routed)
+        } else {
+            None
+        };
+        let shows_photos = !own_pinned
+            && match spanned.as_ref().or(own.as_ref()) {
+                Some(rt) => {
+                    matches!(
+                        rt.source,
+                        WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
+                    ) && !crate::desktop_host::span_unsupported(&rt.active)
+                }
+                None => own_db_sources.get(&logical_id).is_some_and(|source| {
+                    matches!(
+                        source,
+                        WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
+                    )
+                }),
+            };
+        if shows_photos {
+            crate::scheduler::note_monitor_disconnected(&logical_id);
+            noted_entries.push(entry_id);
+        }
     }
 }
+
+/// Total refill attempts one empty-display episode may make (20 s doubling
+/// to 5 min ≈ the documented ~25 min): bound across every reschedule of the
+/// episode, so a display that stays empty stops being retried instead of
+/// looping forever at a fresh 20 s backoff.
+const MAX_EMPTY_DISPLAY_RETRY_ATTEMPTS: u32 = 8;
 
 /// A photo display was left empty because nothing could be downloaded: keep trying in the
 /// background (20 s, then up to every 5 min, for about 25 min), so photos appear once the
 /// network is up. One retry task at a time.
 pub(crate) fn retry_empty_displays_later(app: &AppHandle) {
+    retry_empty_displays_with_budget(app, 0, std::time::Duration::from_secs(20));
+}
+
+/// [`retry_empty_displays_later`] carrying the episode's spent attempt count
+/// and next backoff across the post-loop reschedule below: both used to
+/// reset unconditionally (fresh counter, 20 s), so the documented bounded
+/// retry repeated indefinitely while any display stayed empty.
+fn retry_empty_displays_with_budget(
+    app: &AppHandle,
+    attempts_used: u32,
+    wait: std::time::Duration,
+) {
     static RUNNING: AtomicBool = AtomicBool::new(false);
+    static RUN_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
+    let token = RUN_TOKEN.fetch_add(1, Ordering::AcqRel) + 1;
+    // RAII (mirrors `RefillingGuard`): reset the flag on drop too, so a panic or an aborted
+    // retry task cannot leave `RUNNING` stuck true and disable retries for the whole run.
+    // The token keeps this task's guard from clearing a *successor* task's flag (the
+    // post-loop recheck below may already have spawned one), and vice versa.
+    struct RetryGuard(u64);
+    impl Drop for RetryGuard {
+        fn drop(&mut self) {
+            if RUN_TOKEN.load(Ordering::Acquire) == self.0 {
+                RUNNING.store(false, Ordering::Release);
+            }
+        }
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut wait = std::time::Duration::from_secs(20);
-        for _ in 0..8 {
+        let _guard = RetryGuard(token);
+        let mut attempts_used = attempts_used;
+        let mut wait = wait;
+        while attempts_used < MAX_EMPTY_DISPLAY_RETRY_ATTEMPTS {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(std::time::Duration::from_secs(300));
+            attempts_used += 1;
             if empty_photo_displays(&app).is_empty() {
                 break;
             }
             if let Some(photo) = app.try_state::<PhotoServiceState>() {
-                if let Err(err) = trigger_refill(&app, &photo, false).await {
+                if let Err(err) = trigger_refill(&app, &photo, false, false).await {
                     tracing::debug!("photo retry for empty displays: {err}");
                 }
             }
         }
-        RUNNING.store(false, Ordering::Release);
+        // Recheck after clearing RUNNING: a display that went empty during the final
+        // window (after the loop's last empty check, while RUNNING was still ours)
+        // would otherwise have its `retry_empty_displays_later` call swallowed by the
+        // still-set flag and never retried. Clear first, then reschedule if any
+        // display is still empty and the episode's attempt budget is not spent;
+        // a racing new caller either wins the flag (its task handles it and ours
+        // no-ops) or sees ours.
+        if RUN_TOKEN.load(Ordering::Acquire) == token {
+            RUNNING.store(false, Ordering::Release);
+            if attempts_used < MAX_EMPTY_DISPLAY_RETRY_ATTEMPTS
+                && !empty_photo_displays(&app).is_empty()
+            {
+                retry_empty_displays_with_budget(&app, attempts_used, wait);
+            }
+        }
     });
+}
+
+/// The saved-album row a re-add preserves authoritative fields from (and the
+/// post-upsert re-read returns): the exact canonical row when one exists —
+/// it is the merge survivor the upsert keeps (legacy spellings are renamed
+/// onto it only when no canonical row exists, and deleted otherwise) — else
+/// the first (oldest) canonical-equivalent legacy row, which is the one the
+/// merge renames onto the canonical slug. Picking the first equivalent row
+/// unconditionally let an older legacy duplicate's fields overwrite the
+/// canonical row's on a catalog miss, even though the merge then deleted
+/// the legacy row and kept the canonical one.
+fn preservation_album_row<'a>(rows: &'a [SavedAlbumRow], slug: &str) -> Option<&'a SavedAlbumRow> {
+    rows.iter().find(|row| row.album_slug == slug).or_else(|| {
+        rows.iter()
+            .find(|row| parse_album_slug(&row.album_slug).as_deref() == Some(slug))
+    })
 }
 
 /// 5. `photo_add_album`
@@ -1085,68 +2583,219 @@ pub async fn photo_add_album(
         return Err("Photo API request budget reached; try again in a few minutes".into());
     }
     let client = PhotoApiClient::new(&state.http);
-    let sample = client
+    let sample = match client
         .fetch_random(&RandomPhotoQuery {
             album: Some(slug.clone()),
             // Metadata only (album URL, cover fallback): nothing is downloaded.
             ..Default::default()
         })
         .await
-        .map_err(|err| match err {
-            PhotoApiError::NoPhotos | PhotoApiError::InvalidParameters => {
-                format!("Album '{slug}' not found or has no public photos")
+    {
+        Ok(sample) => {
+            state.limiter.note_success();
+            sample
+        }
+        Err(err) => {
+            // Record the outcome like every queue path, so the offline/throttle state the
+            // status line shows reflects this attempt too.
+            if err.is_throttle() {
+                state.limiter.note_throttled_with(err.retry_after());
+            } else if err.is_network() {
+                state.limiter.note_network_error();
             }
-            other => other.to_string(),
-        })?;
+            return Err(match err {
+                PhotoApiError::NoPhotos | PhotoApiError::InvalidParameters => {
+                    format!("Album '{slug}' not found or has no public photos")
+                }
+                other => other.to_string(),
+            });
+        }
+    };
 
-    let catalog_entry = client
-        .fetch_full_catalog()
+    // Through the limiter like the sample above (each catalog page acquires
+    // budget and notes its outcome); a budget/cooldown refusal reads as a
+    // catalog miss here and the stored-metadata preservation below applies.
+    let catalog_entry = state
+        .fetch_full_catalog_limited()
         .await
         .ok()
         .and_then(|items| items.into_iter().find(|a| a.slug == slug));
 
-    let title = display_name
+    let explicit_title = display_name
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| catalog_entry.as_ref().map(|c| c.title.clone()))
+        .filter(|s| !s.is_empty());
+    // The catalog title gets the same trim/filter as the explicit path: a
+    // raw empty/whitespace catalog title would otherwise become the stored
+    // `displayName` verbatim (a blank album), instead of the slug-pretty
+    // fallback below.
+    let catalog_title = catalog_entry.as_ref().and_then(|c| {
+        let trimmed = c.title.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+    let mut title = explicit_title
+        .clone()
+        .or_else(|| catalog_title)
         .unwrap_or_else(|| slug.replace('-', " "));
-    let cover_thumb = catalog_entry
+    // A disallowed (or empty) catalog cover falls back to the sample image;
+    // a disallowed fallback yields `None` (the UI's own fallback), never
+    // `Some("")` stored/returned as a broken cover URL.
+    let catalog_cover_used = catalog_entry
+        .as_ref()
+        .is_some_and(|c| truongpaper_photo_api::is_allowed_image_url(&c.cover_thumbnail_url));
+    let mut cover_thumb = catalog_entry
         .as_ref()
         .map(|c| c.cover_thumbnail_url.clone())
-        .or_else(|| Some(sample.image_url.clone()));
-    let image_count = catalog_entry.as_ref().map(|c| c.image_count);
-    let added_at = now_ms();
+        .filter(|s| truongpaper_photo_api::is_allowed_image_url(s))
+        .or_else(|| Some(sample.image_url.clone()))
+        .filter(|s| truongpaper_photo_api::is_allowed_image_url(s));
+    // The stored album URL is canonicalized to the slug: a server-supplied album_url is never
+    // trusted verbatim for a later shell-open.
+    let album_url = format!("https://iantruongphotography.com/album/{slug}");
+    let mut description = catalog_entry.as_ref().map(|c| c.description.clone());
+    let mut category = catalog_entry.as_ref().map(|c| c.category.clone());
+    // The catalog blurhash belongs to the catalog cover only: when that
+    // cover was empty/disallowed and the cover fell back to the sample
+    // image, drop the blurhash instead of mispairing it with the sample
+    // (mirrors the stored-cover branch below, which pairs blurhash to the
+    // cover actually stored).
+    let mut cover_blurhash = if catalog_cover_used {
+        catalog_entry.as_ref().map(|c| c.cover_blurhash.clone())
+    } else {
+        None
+    };
+    let mut image_count = catalog_entry.as_ref().map(|c| c.image_count);
+    let mut added_at = now_ms();
+    // Whether this add changes the enabled album set (a brand-new album, or
+    // a re-enabled one): only then may a stale quiet-filter verdict be
+    // lifted below, exactly like `photo_toggle_album`'s refill.
+    let mut enabled_set_changed = true;
 
     {
         let conn = state.db.lock();
+        // Re-adding an existing album while the catalog fetch failed (or the
+        // album is absent from it) must not overwrite the stored metadata
+        // with slug/sample/`NULL` fallbacks: the `.ok()` above discards the
+        // failure, so preserve the stored fields on a catalog miss (an
+        // explicit `display_name` still wins for the title). The preservation
+        // source is the exact canonical row (the merge survivor) when one
+        // exists, else the oldest equivalent legacy row — see
+        // `preservation_album_row`. The rows vec is kept alive for the
+        // borrow; its fields are cloned/copied into the locals below.
+        let existing_rows = list_saved_albums(&conn).unwrap_or_default();
+        let existing = preservation_album_row(&existing_rows, &slug);
+        if let Some(existing) = &existing {
+            enabled_set_changed = !existing.is_enabled;
+            if catalog_entry.is_none() {
+                if explicit_title.is_none() && !existing.title.trim().is_empty() {
+                    title = existing.title.clone();
+                }
+                if description.is_none() {
+                    description = existing.description.clone();
+                }
+                if category.is_none() {
+                    category = existing.category.clone();
+                }
+                // Preserve the stored cover (and its blurhash, which belongs
+                // to that cover) over the sample-image fallback; pairing the
+                // stored blurhash with the sample would be wrong.
+                if let Some(stored_cover) = existing
+                    .cover_thumbnail_url
+                    .clone()
+                    .filter(|s| truongpaper_photo_api::is_allowed_image_url(s))
+                {
+                    cover_thumb = Some(stored_cover);
+                    if cover_blurhash.is_none() {
+                        cover_blurhash = existing.cover_blurhash.clone();
+                    }
+                }
+                if image_count.is_none() {
+                    image_count = existing.image_count;
+                }
+            }
+            // The upsert's conflict path preserves the stored `added_at`;
+            // returning a fresh timestamp would misplace the album in the
+            // frontend's sorted-by-addedAt order until reload.
+            added_at = existing.added_at;
+        }
         upsert_saved_album(
             &conn,
             &SavedAlbumUpsert {
                 album_slug: slug.clone(),
                 title: title.clone(),
-                description: catalog_entry.as_ref().map(|c| c.description.clone()),
-                category: catalog_entry.as_ref().map(|c| c.category.clone()),
-                album_url: sample.album_url.clone(),
+                description,
+                category,
+                album_url: album_url.clone(),
                 cover_thumbnail_url: cover_thumb.clone(),
-                cover_blurhash: catalog_entry.as_ref().map(|c| c.cover_blurhash.clone()),
+                cover_blurhash,
                 image_count,
                 added_at,
             },
         )
         .map_err(e)?;
+        // Return the authoritative stored values (also covers a legacy row
+        // merged onto the canonical slug by the upsert): fresh catalog
+        // counts were just stored, preserved ones stayed stored. The cover
+        // is authoritative too: when both the catalog and sample covers
+        // were disallowed, the upsert's COALESCE retained the stored cover
+        // in the DB while the local `cover_thumb` stayed `None` — returning
+        // the local value reported no cover for an album that has one
+        // stored. A stored cover is returned only when it passes the same
+        // allowlist `photo_list_albums` applies.
+        if let Ok(rows) = list_saved_albums(&conn) {
+            if let Some(stored) = preservation_album_row(&rows, &slug) {
+                added_at = stored.added_at;
+                image_count = stored.image_count;
+                cover_thumb = stored
+                    .cover_thumbnail_url
+                    .clone()
+                    .filter(|s| truongpaper_photo_api::is_allowed_image_url(s));
+            }
+        }
     }
 
     state.emit_status(&app);
 
+    // Re-adding/enabling an album changes the enabled filter set: clear any
+    // quiet (nothing-new) verdict and refill now, like `photo_toggle_album`
+    // — otherwise a filter exhausted before the re-add keeps suppressing
+    // downloads for up to the 6 h quiet period.
+    if enabled_set_changed {
+        let _ = photo_trigger_refill(app, state).await;
+    }
+
     Ok(SavedAlbum {
         album_slug: slug,
         title,
-        album_url: sample.album_url,
+        album_url,
         is_enabled: true,
         cover_thumbnail_url: cover_thumb,
         image_count,
         added_at,
     })
+}
+
+/// Canonical album slug for toggle/remove: the slug is normalized with the same parser the
+/// add path uses (URLs, case, whitespace), never matched verbatim.
+fn canonical_album_slug(input: &str) -> Result<String, String> {
+    parse_album_slug(input).ok_or_else(|| "Invalid album slug".to_string())
+}
+
+/// Resolves a toggle/remove input to the *stored* slug of the saved row it
+/// denotes: an exact stored-slug match first (the form `photo_list_albums`
+/// returns), else canonical equivalence (any row whose stored slug parses
+/// to the input's canonical slug). The core enable/remove helpers match
+/// the stored slug exactly, so operating on the canonical parse alone
+/// would miss legacy rows stored under a non-canonical spelling.
+fn resolve_stored_album_slug(conn: &Connection, input: &str) -> Result<String, String> {
+    let rows = list_saved_albums(conn).map_err(e)?;
+    if let Some(row) = rows.iter().find(|row| row.album_slug == input) {
+        return Ok(row.album_slug.clone());
+    }
+    let canonical = canonical_album_slug(input)?;
+    rows.iter()
+        .find(|row| parse_album_slug(&row.album_slug).as_deref() == Some(canonical.as_str()))
+        .map(|row| row.album_slug.clone())
+        .ok_or_else(|| format!("Album '{canonical}' is not saved"))
 }
 
 /// `photo_list_albums`: the saved albums, oldest first.
@@ -1156,7 +2805,34 @@ pub async fn photo_list_albums(
 ) -> Result<Vec<SavedAlbum>, String> {
     let conn = state.db.lock();
     let rows = list_saved_albums(&conn).map_err(e)?;
-    Ok(rows.iter().map(SavedAlbum::from).collect())
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let mut album = SavedAlbum::from(row);
+            // Canonicalize on read: legacy rows may carry a verbatim (even hostile)
+            // `album_url`; rebuild it from the canonical slug instead of returning the
+            // stored value to a shell-open sink. Unparseable slugs get no URL at all.
+            // Return the *stored* slug, not the canonicalized parse: the
+            // toggle/remove commands resolve the returned slug back to
+            // the stored row (see `resolve_stored_album_slug`), so the
+            // value the UI echoes matches the row it came from even for
+            // legacy non-canonical stored spellings. Only the URL is
+            // rebuilt (from the canonical parse when there is one).
+            match parse_album_slug(&row.album_slug) {
+                Some(slug) => {
+                    album.album_url = format!("https://iantruongphotography.com/album/{slug}");
+                }
+                None => album.album_url = String::new(),
+            }
+            // Stored covers from legacy/crafted rows are only returned when
+            // they pass the same allowlist the add path applies; anything
+            // else becomes `None` (the UI fallback), never a verbatim URL.
+            album.cover_thumbnail_url = album
+                .cover_thumbnail_url
+                .filter(|url| truongpaper_photo_api::is_allowed_image_url(url));
+            album
+        })
+        .collect())
 }
 
 /// 6. `photo_toggle_album`
@@ -1169,7 +2845,8 @@ pub async fn photo_toggle_album(
 ) -> Result<(), String> {
     {
         let conn = state.db.lock();
-        set_album_enabled(&conn, &album_slug, enabled).map_err(e)?;
+        let slug = resolve_stored_album_slug(&conn, &album_slug)?;
+        set_album_enabled(&conn, &slug, enabled).map_err(e)?;
     }
     let _ = photo_trigger_refill(app, state).await;
     Ok(())
@@ -1182,11 +2859,25 @@ pub async fn photo_remove_album(
     state: State<'_, PhotoServiceState>,
     album_slug: String,
 ) -> Result<(), String> {
-    {
+    let was_enabled = {
         let conn = state.db.lock();
-        remove_saved_album(&conn, &album_slug).map_err(e)?;
-    }
+        let slug = resolve_stored_album_slug(&conn, &album_slug)?;
+        let was_enabled = list_saved_albums(&conn)
+            .map_err(e)?
+            .iter()
+            .find(|row| row.album_slug == slug)
+            .is_some_and(|row| row.is_enabled);
+        remove_saved_album(&conn, &slug).map_err(e)?;
+        was_enabled
+    };
     state.emit_status(&app);
+    // Removing an enabled album changes the enabled filter set: clear any
+    // quiet (nothing-new) verdict and refill now, like `photo_toggle_album`
+    // — a later re-add must not inherit the stale exhausted-filter verdict
+    // (and suppress downloads for up to the 6 h quiet period).
+    if was_enabled {
+        let _ = photo_trigger_refill(app, state).await;
+    }
     Ok(())
 }
 
@@ -1216,6 +2907,35 @@ pub async fn photo_set_favorite(
 ) -> Result<(), String> {
     {
         let conn = state.db.lock();
+        // Fail loudly on a stale id instead of silently updating zero rows: the photo must
+        // exist, and favoriting requires its file to actually be present (unfavoriting an
+        // evicted photo is always allowed).
+        let row = get_cached_photo(&conn, &photo_id)
+            .map_err(e)?
+            .ok_or_else(|| format!("Photo '{photo_id}' is not in the cache"))?;
+        if favorite {
+            // A blacklisted photo can never become a favorite, even if a
+            // cache row with the file present reappeared (e.g. restored from
+            // a backup) while its blacklist row survived. Unfavoriting is
+            // always allowed.
+            let blacklisted: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                    rusqlite::params![photo_id],
+                    |r| r.get(0),
+                )
+                .map_err(e)?;
+            if blacklisted {
+                return Err(format!(
+                    "Photo '{photo_id}' is blacklisted; cannot favorite it"
+                ));
+            }
+        }
+        if favorite && !row.file_present {
+            return Err(format!(
+                "Photo '{photo_id}' is not downloaded; cannot favorite it"
+            ));
+        }
         set_favorite(&conn, &photo_id, favorite).map_err(e)?;
     }
     state.emit_status(&app);
@@ -1231,8 +2951,33 @@ pub async fn photo_apply_favorite(
     monitor_id: String,
     photo_id: String,
 ) -> Result<(), String> {
+    crate::commands::updater::ensure_not_updater_shutdown()?;
+    // Counted from entry, before the apply-lock wait and the decode below (the
+    // guards in `show_prepared` only start at the show): the updater drain must
+    // observe this whole apply span, not just its final install.
+    let _photo_guard = PhotoApplyGuard::new();
     validate_monitor_id(&monitor_id)?;
-    let _apply = lock_monitor_apply(&monitor_id).await;
+    // Lock the target, its routed span source, and every sibling sharing that
+    // source (see `lock_photo_action_monitors`): the favorite is drawn on the
+    // routed entry in span mode, so locking only the target would let a
+    // concurrent apply to the span source land between this apply's decode /
+    // source commit and its show (or have its own draw clobbered by it).
+    let favorite_candidates: Vec<String> = live_monitor_orientations(&app)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let (locked_ids, _apply) = lock_photo_action_monitors(
+        Some(&*runtime.host),
+        std::slice::from_ref(&monitor_id),
+        &favorite_candidates,
+    )
+    .await;
+    // The routed entry locked above: the favorite draws on this entry in span
+    // mode, so routing must still land here after the decode window below —
+    // a routing change during the decode would draw on an entry this apply
+    // never locked (and recorded `previous_runtime`/source against the old
+    // one). Rechecked against this capture right after the decode.
+    let routed_at_lock = runtime.host.route_apply(&monitor_id, true);
     let item = {
         let conn = state.db.lock();
         let item = query_photo_item_by_id(&conn, &state.app_data_dir, &photo_id)
@@ -1241,22 +2986,226 @@ pub async fn photo_apply_favorite(
         item.ok_or("This favorite is no longer available on disk")?
     };
     let decoded = prepare_photo(Some(&runtime.host), &item).await?;
+    if runtime.host.route_apply(&monitor_id, true) != routed_at_lock {
+        return Err(format!(
+            "Display {monitor_id} routing changed while the favorite was being prepared; \
+             please try applying it again"
+        ));
+    }
+    // Post-lock/pre-commit liveness recheck (mirroring `rotate_photo_next`):
+    // a display live at entry but disconnected while this apply waited on
+    // the apply locks / decoded must not commit its source or assignment
+    // on stale state — the commit below would persist PhotoApi and assign
+    // the favorite to a gone display (blocking the live display that
+    // actually shows it via `assigned_elsewhere`). A target never in the
+    // entry live list keeps entry-time behaviour.
+    let was_live = favorite_candidates.contains(&monitor_id);
+    let still_live = !was_live
+        || live_monitor_orientations(&app)
+            .iter()
+            .any(|(live_id, _)| live_id == &monitor_id);
+    if !still_live {
+        return Err(format!(
+            "Display {monitor_id} is no longer connected; please try applying the favorite again"
+        ));
+    }
+    // The persisted source this apply is about to replace with PhotoApi, captured
+    // before that commit so a failed show (or a post-show unshow) can roll the DB
+    // source back instead of leaving PhotoApi persisted over a different display.
+    let previous_db_source = crate::db::monitor_sources(&state.db.lock())?
+        .remove(&monitor_id)
+        .unwrap_or_default();
+    // The assignment this apply is about to replace: a non-PhotoApi previous source
+    // (e.g. a playlist showing a photo) keeps its `current_photo_id` only while the
+    // source stays put — `set_monitor_source` clears it for non-PhotoApi sources, so
+    // rolling the source back would clear it while `unshow_photo` restores that very
+    // photo on screen (evictable while displayed, invisible to status). Captured here
+    // so the rollback can put it back.
+    let previous_current_photo_id: Option<String> = {
+        use rusqlite::OptionalExtension as _;
+        let conn = state.db.lock();
+        conn.query_row(
+            "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = ?1",
+            rusqlite::params![monitor_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+    };
+    let rollback_db_source = |_state: &PhotoServiceState| {
+        // One DB lock + one transaction (single choke point in monitor.rs):
+        // the backing-row existence check for the previous source, the
+        // source write (falling back to PhotoApi when the row was deleted
+        // while this favorite was being shown), and the previous
+        // `current_photo_id` restore all land together or not at all. The
+        // previous split scopes let a delete between the check and the
+        // persist leave a dangling source persisted, and a delete between
+        // the source write and the `current_photo_id` update leave the
+        // restored assignment pointing at a source that was already gone.
+        if let Err(err) = crate::commands::monitor::persist_monitor_source_checked_with_photo(
+            &runtime,
+            &monitor_id,
+            &previous_db_source,
+            previous_current_photo_id.as_deref(),
+        ) {
+            tracing::warn!(
+                "favorite apply on {monitor_id}: could not roll its source back to \
+                 {previous_db_source:?}: {err}"
+            );
+        }
+    };
+    // Pinned-target check before the source commit (mirroring the rotation
+    // filter in `rotate_photo_next`): a target showing its own
+    // Web/Video/Application runtime draws that per-display runtime whatever
+    // the routed source would show, so committing PhotoApi here and then
+    // showing the favorite would clobber the pinned wallpaper instead of
+    // drawing on the target. Checked under the still-held apply locks,
+    // immediately before the commit that persists PhotoApi.
+    let target_pinned = runtime
+        .host
+        .monitor(&monitor_id)
+        .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active));
+    if target_pinned {
+        return Err(format!(
+            "Display {monitor_id} is showing a Web, video or application wallpaper; \
+             switch it to Photos before applying a favorite"
+        ));
+    }
     {
         let mut conn = state.db.lock();
         let tx = conn.transaction().map_err(e)?;
+        let blacklisted: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                rusqlite::params![photo_id],
+                |r| r.get(0),
+            )
+            .map_err(e)?;
         let still_available = get_cached_photo(&tx, &photo_id)
             .map_err(e)?
-            .is_some_and(|photo| photo.file_present && photo.is_favorite);
+            .is_some_and(|photo| photo.file_present && photo.is_favorite)
+            && !blacklisted;
         if !still_available {
             return Err("This favorite is no longer available on disk".into());
         }
+        // Re-checked in this transaction (after the decode window): a photo another
+        // display is currently showing must not be silently stolen by this apply.
+        use rusqlite::OptionalExtension as _;
+        let assigned_elsewhere: String = tx
+            .query_row(
+                "SELECT monitor_id FROM monitor_assignments
+                 WHERE current_photo_id = ?1 AND monitor_id != ?2 LIMIT 1",
+                rusqlite::params![photo_id, monitor_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(e)?
+            .unwrap_or_default();
+        if !assigned_elsewhere.is_empty() {
+            return Err(format!(
+                "This favorite is already showing on another display ({assigned_elsewhere})"
+            ));
+        }
         crate::db::set_monitor_source(&tx, &monitor_id, &WallpaperSource::PhotoApi)?;
-        mark_photo_shown_in_transaction(&tx, &photo_id).map_err(e)?;
-        assign_photo_to_monitor(&tx, &monitor_id, &photo_id).map_err(e)?;
         tx.commit().map_err(e)?;
     }
-    state.show_prepared(&app, &monitor_id, &item, decoded)?;
-    crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+    // Show first, record second (history rule): marking shown/assigning before a
+    // successful show would leave history claiming a photo that never reached the screen
+    // if `show_prepared` fails. Capture the replaced runtime so a failed post-show
+    // recheck can undo the show instead of leaving an unavailable/elsewhere-assigned
+    // favorite on screen while reporting success.
+    let previous_runtime = routed_previous_runtime(&app, &monitor_id);
+    let shown_path = PathBuf::from(&item.file_path);
+    if let Err(err) = state.show_prepared(&app, &monitor_id, &item, decoded) {
+        rollback_db_source(&state);
+        return Err(err);
+    }
+    let recorded: Result<bool, String> = (|| {
+        let mut conn = state.db.lock();
+        let tx = conn.transaction().map_err(e)?;
+        let blacklisted: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                rusqlite::params![photo_id],
+                |r| r.get(0),
+            )
+            .map_err(e)?;
+        let still_available = get_cached_photo(&tx, &photo_id)
+            .map_err(e)?
+            .is_some_and(|photo| photo.file_present && photo.is_favorite)
+            && !blacklisted;
+        // The pre-show transaction checked assignment elsewhere; re-check it now too —
+        // another display may have taken this favorite while ours was showing.
+        let assigned_elsewhere = photo_assigned_elsewhere(&tx, &photo_id, &monitor_id)?;
+        if still_available && !assigned_elsewhere {
+            mark_photo_shown_in_transaction(&tx, &photo_id).map_err(e)?;
+            assign_photo_to_monitor(&tx, &monitor_id, &photo_id).map_err(e)?;
+            tx.commit().map_err(e)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })();
+    match recorded {
+        Ok(true) => {}
+        // Every post-show failure path unshows first (mirroring rotation): an
+        // ineligible favorite or a DB error after the show must not leave the photo
+        // on screen unrecorded while reporting failure, and the persisted PhotoApi
+        // source committed before the show is rolled back either way.
+        Ok(false) => {
+            tracing::warn!(
+                "favorite {photo_id} showed but became unavailable or assigned elsewhere \
+                 before recording; unshowing it"
+            );
+            // Roll the DB back first: the no-previous unshow restores the host source
+            // from the DB, so it must already hold the previous source again.
+            rollback_db_source(&state);
+            unshow_photo(
+                &app,
+                &monitor_id,
+                previous_runtime.as_ref(),
+                &shown_path,
+                state.transition_used(),
+            );
+            // The unshow restored the previous display: refresh photo
+            // status too, or it keeps showing the failed favorite (or
+            // nothing) until an unrelated refresh.
+            state.emit_status(&app);
+            return Err("This favorite is no longer available on this display".into());
+        }
+        Err(err) => {
+            tracing::warn!(
+                "favorite {photo_id} showed but recording failed on {monitor_id}: {err}; unshowing it"
+            );
+            // DB rollback first (see the ineligible arm above).
+            rollback_db_source(&state);
+            unshow_photo(
+                &app,
+                &monitor_id,
+                previous_runtime.as_ref(),
+                &shown_path,
+                state.transition_used(),
+            );
+            state.emit_status(&app);
+            return Err(err);
+        }
+    }
+    // Manual bump under the still-held apply locks, covering every monitor
+    // sharing the drawn runtime (target, routed span source, siblings routed
+    // to the same source), restricted to the monitors locked above — see the
+    // matching bump in `rotate_photo_next`.
+    for id in manual_note_ids(
+        Some(&*runtime.host),
+        std::slice::from_ref(&monitor_id),
+        &favorite_candidates,
+    )
+    .into_iter()
+    .filter(|id| locked_ids.contains(id))
+    {
+        crate::scheduler::note_manual_rotation(Some(&id), true);
+    }
     state.emit_status(&app);
     Ok(())
 }
@@ -1268,23 +3217,292 @@ pub async fn photo_blacklist_and_skip(
     state: State<'_, PhotoServiceState>,
     photo_id: String,
 ) -> Result<(), String> {
+    crate::commands::updater::ensure_not_updater_shutdown()?;
+    // Photo paths shown *at entry*, before the blacklist write and every removal /
+    // rotation await below. The no-replacement clear guard compares against these
+    // (see there): an entry-time *generation* cannot be reused, because this call's
+    // own rotation attempt (show + unshow on failure) bumps the routed entry's
+    // generation even when it restores the blacklisted photo — a generation guard
+    // would then refuse to clear the very photo it just put back.
+    let mut photo_paths_at_entry: HashMap<String, PathBuf> = HashMap::new();
+    if let Some(app_state) = app.try_state::<AppState>() {
+        for (id, rt) in app_state.host.monitors_snapshot() {
+            if let crate::host::ActiveRuntime::Photo { path: Some(path) } = rt.active {
+                photo_paths_at_entry.insert(id, path);
+            }
+        }
+    }
     let (file_to_delete, affected_monitors) = {
         let conn = state.db.lock();
         let path = blacklist_photo(&conn, &state.app_data_dir, &photo_id).map_err(e)?;
-        let mons = monitors_showing_photo(&conn, &photo_id).map_err(e)?;
+        let mut mons = monitors_showing_photo(&conn, &photo_id).map_err(e)?;
+        // Union the DB assignments with the host entries that were showing
+        // this photo at entry (`photo_paths_at_entry`, snapshot above): a
+        // span-routed or entryless-assignment display can be drawing the
+        // photo while its `monitor_assignments.current_photo_id` row is
+        // missing/stale, and it must still get a replacement (or the clear
+        // below) instead of leaving the blacklisted file on screen. With
+        // no cache row there is no path to compare, so fall back to a
+        // file-stem match on the photo id (the cache layout names files
+        // by photo id).
+        for (mid, shown_path) in &photo_paths_at_entry {
+            let shows_blacklisted = match &path {
+                Some(want) => shown_path == want,
+                None => shown_path
+                    .file_stem()
+                    .is_some_and(|stem| stem == photo_id.as_str()),
+            };
+            if shows_blacklisted && !mons.contains(mid) {
+                mons.push(mid.clone());
+            }
+        }
+        // Clear the assignment in the same critical section: if no replacement photo is
+        // available, no monitor may keep pointing at (and status-showing) the deleted photo.
+        conn.execute(
+            "UPDATE monitor_assignments SET current_photo_id = NULL WHERE current_photo_id = ?1",
+            rusqlite::params![photo_id],
+        )
+        .map_err(e)?;
         (path, mons)
     };
 
+    // Kept for the no-replacement clear guard below (the removal consumes its copy).
+    let blacklisted_path = file_to_delete.clone();
     if let Some(path) = file_to_delete {
-        let _ = tokio::task::spawn_blocking(move || remove_cached_photo_files(&path)).await;
+        let check_path = path.clone();
+        // Confinement gate (mirroring the camera-settings sweep): a path
+        // outside the cache root is never deleted; it reads as a removal
+        // failure below, so the cache row is restored (the blacklist row
+        // itself still applies either way).
+        let removed = if confined_photo_delete(&path, &state.app_data_dir) {
+            tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await
+        } else {
+            tracing::warn!(
+                "photo_blacklist_and_skip: file {} is outside the photo cache; \
+                 skipping its deletion",
+                path.display()
+            );
+            Ok(false)
+        };
+        // `Ok(false)` (final gone, preview/kept sibling surviving) is a
+        // failure the final-only `exists()` check cannot see — gate on the
+        // removal result so the sibling stays accounted for and retryable.
+        if !matches!(removed, Ok(true)) || check_path.exists() {
+            // Removal failed: `blacklist_photo` already marked the file gone, so restore
+            // `file_present` to keep the row accounting consistent with the bytes still
+            // on disk. The blacklist row itself is untouched, so the photo still never
+            // rotates back in; a later cache clear can retry the removal.
+            let conn = state.db.lock();
+            let _ = conn.execute(
+                "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                rusqlite::params![photo_id],
+            );
+            tracing::warn!(
+                "photo_blacklist_and_skip: could not remove {} (removal task failed: {}); \
+                 restored its cache row (blacklist still applies)",
+                check_path.display(),
+                removed.is_err()
+            );
+        }
     }
 
-    for mid in affected_monitors {
-        let _ = photo_rotate_next(app.clone(), state.clone(), Some(mid)).await;
+    // Group affected monitors by routed entry, one draw per entry: span
+    // siblings share one drawn runtime on the routed source, so rotating
+    // per affected monitor would draw repeatedly onto that source (each
+    // sibling overwriting the last, with assignments for different
+    // photos against the one runtime actually shown). The carrier is
+    // the routed entry's own monitor when affected, else the first
+    // affected member (mirroring `rotate_photo_targets` grouping).
+    let mut routed_groups: Vec<(String, Vec<String>)> = Vec::new();
+    for affected in &affected_monitors {
+        let routed = app
+            .try_state::<AppState>()
+            .map(|state| state.host.route_apply(affected, true))
+            .unwrap_or_else(|| affected.clone());
+        if let Some((_, members)) = routed_groups.iter_mut().find(|(r, _)| r == &routed) {
+            members.push(affected.clone());
+        } else {
+            routed_groups.push((routed, vec![affected.clone()]));
+        }
+    }
+    let affected_carriers: Vec<String> = routed_groups
+        .iter()
+        .map(|(routed, members)| {
+            members
+                .iter()
+                .find(|member| *member == routed)
+                .cloned()
+                .unwrap_or_else(|| members[0].clone())
+        })
+        .collect();
+
+    let mut clear_error: Option<String> = None;
+    for mid in affected_carriers {
+        // This skip consumes a fallback draw attempt: clear the quiet
+        // filters first (mirroring `photo_clear_cache`), or a filter quietly
+        // exhausted by an earlier refill early-returns the rotation's refill
+        // (and the empty-display retry behind it) for hours, leaving the
+        // display empty until the quiet expiry or a manual action.
+        state.quiet_filters.lock().clear();
+        if photo_rotate_next(app.clone(), state.clone(), Some(mid.clone()))
+            .await
+            .is_err()
+        {
+            // No replacement arrived: clear the host runtime so the blacklisted photo is
+            // not left on screen — but only under this monitor's apply lock and only if
+            // the routed entry still shows the blacklisted photo. Re-reading the shown
+            // path (instead of comparing entry-time generations) excludes this call's
+            // own show+unshow attempts, which bump the generation even when they
+            // restore the blacklisted photo; a newer user apply that installed
+            // anything else also fails the check and is never clobbered to `None`.
+            if let Some(app_state) = app.try_state::<AppState>() {
+                // The clear below installs via `set_runtime(&mid, Photo{None})`,
+                // which routes span-eligible runtimes to the span source: guard on
+                // that routed entry, not the target's, which a spanned apply never
+                // touches — and hold the target's, the *routed* entry's and every
+                // sibling sharing that routed entry's apply locks (via
+                // `lock_photo_action_monitors`, sorted/re-snapshotted) across the
+                // check + clear, so an apply to the span source or a sibling's
+                // scheduled draw cannot land between them and be clobbered.
+                // Routing is re-read under the locks; if it moved since the
+                // candidate was computed, drop the guards and retry with the
+                // new routed entry. Bounded (like
+                // `rotate_photo_for_locked_monitor`): a flapping dock that
+                // keeps changing routing between the candidate snapshot and
+                // the lock must not retry forever — after a few attempts we
+                // give up and surface an error instead of parking.
+                let mut settled = false;
+                for _attempt in 0..4 {
+                    let routed_candidate = app_state.host.route_apply(&mid, true);
+                    let mut candidates: Vec<String> = live_monitor_orientations(&app)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    for (id, _) in app_state.host.monitors_snapshot() {
+                        if !candidates.contains(&id) {
+                            candidates.push(id);
+                        }
+                    }
+                    let (_locked_ids, _apply) = lock_photo_action_monitors(
+                        Some(&*app_state.host),
+                        std::slice::from_ref(&mid),
+                        &candidates,
+                    )
+                    .await;
+                    let routed = app_state.host.route_apply(&mid, true);
+                    if routed != routed_candidate {
+                        continue;
+                    }
+                    // Check the routed entry *and* the target's own entry: the
+                    // routed entry can be entryless (no runtime, or no photo
+                    // path) while the target's own entry is the one still
+                    // showing the blacklisted photo, and clearing only on the
+                    // routed entry would leave it on screen. The primary want
+                    // is the blacklisted file's path; the entry-time paths are
+                    // fallbacks for a missing cache row, the routed one as
+                    // before and the target's own only when the routed entry
+                    // is entryless.
+                    let shows = |id: &str, want: &Path| {
+                        app_state.host.monitor(id).is_some_and(|rt| {
+                            matches!(&rt.active, crate::host::ActiveRuntime::Photo { path: Some(p) } if p == want)
+                        })
+                    };
+                    let expected_path = blacklisted_path
+                        .as_ref()
+                        .or_else(|| photo_paths_at_entry.get(&routed));
+                    let routed_shows = expected_path.is_some_and(|want| shows(&routed, want));
+                    // Routed-aware own-entry check: the target's own entry
+                    // only counts as what's displayed when it is the entry
+                    // actually drawn. `routed_entry_id` decides that from
+                    // the installed runtimes (span source drawn only when
+                    // span-eligible Photo/Scene and the target is not pinned
+                    // per-display): a routed *Scene* (or Photo) entry is
+                    // what's on screen, so a stale own entry still naming
+                    // the blacklisted file must not trigger a clear that
+                    // `set_runtime(&mid, ..)` would land on the routed entry
+                    // — and wipe the displayed Scene. The own entry counts
+                    // only when routing lands on the target itself or the
+                    // routed entry draws nothing (missing / `None`-active),
+                    // which is exactly when `routed_entry_id` falls back to
+                    // the target.
+                    let routed_entryless = app_state.host.routed_entry_id(&mid) == mid;
+                    let own_shows = routed_entryless
+                        && (blacklisted_path
+                            .as_ref()
+                            .is_some_and(|want| shows(&mid, want))
+                            || (blacklisted_path.is_none()
+                                && photo_paths_at_entry
+                                    .get(&mid)
+                                    .is_some_and(|want| shows(&mid, want))));
+                    let still_shows_blacklisted = routed_shows || own_shows;
+                    if still_shows_blacklisted {
+                        // `Photo { path: None }`, not `None`: `empty_photo_displays` only finds
+                        // Photo-API displays still waiting for a photo, so an `ActiveRuntime::None`
+                        // clear would be invisible to the recovery refill forever.
+                        app_state.host.set_runtime(
+                            &mid,
+                            crate::host::ActiveRuntime::Photo { path: None },
+                            crate::models::UniversalAdjustments::default(),
+                            false,
+                        );
+                        // Accent for the empty install: the accent API takes
+                        // a `&Path` (no `None`-path variant), so the
+                        // `photo_installed` equivalent for `Photo { None }`
+                        // is an empty path with no decoded image — it still
+                        // bumps `PHOTO_SEQ` unconditionally at install time
+                        // (so any refresh pair straddling this clear re-reads
+                        // and no color decoded from the blacklisted photo can
+                        // land over the empty display) and claims no photo
+                        // color. Without it, a queued broadcast from the
+                        // blacklisted photo could land after the clear.
+                        crate::accent::photo_installed(&app, &mid, Path::new(""), None);
+                        // Tell listeners the blacklisted photo is gone: the
+                        // clear installed `Photo { path: None }` but emitted
+                        // nothing (unlike `unshow_photo`), so the frontend
+                        // kept showing the blacklisted photo as current until
+                        // an unrelated changed event repainted it. The source
+                        // reported is the drawn entry's, with its transition.
+                        let drawn_source = app_state
+                            .host
+                            .monitor(&app_state.host.routed_entry_id(&mid))
+                            .map(|rt| rt.source)
+                            .unwrap_or(WallpaperSource::PhotoApi);
+                        let _ = app.emit(
+                            EVENT_WALLPAPER_CHANGED,
+                            WallpaperChangedPayload::<PhotoItem> {
+                                monitor_id: &mid,
+                                source: &drawn_source,
+                                current_item: None,
+                                transition_used: crate::commands::monitor::transition_for(
+                                    &app_state,
+                                    &drawn_source,
+                                )
+                                .0
+                                .as_str(),
+                            },
+                        );
+                        retry_empty_displays_later(&app);
+                    }
+                    settled = true;
+                    break;
+                }
+                if !settled {
+                    clear_error.get_or_insert_with(|| {
+                        format!(
+                            "photo routing for {mid} kept changing; could not clear the \
+                             blacklisted photo from that display"
+                        )
+                    });
+                }
+            }
+        }
     }
 
     state.emit_status(&app);
-    Ok(())
+    match clear_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// 11. `photo_set_cache_limit`
@@ -1294,21 +3512,76 @@ pub async fn photo_set_cache_limit(
     state: State<'_, PhotoServiceState>,
     max_bytes: u64,
 ) -> Result<(), String> {
+    // Clamp once here: `save_max_cache_bytes` clamps for the DB, but the in-memory settings
+    // mirror and the eviction below used the raw value, diverging from the stored budget.
+    let max_bytes = truongpaper_core::clamp_max_cache_bytes(max_bytes);
+    // DB write + in-memory mirror under one lock span (settings lock held
+    // across the DB lock, the same ordering `settings_update` uses): a
+    // concurrent settings update cannot re-mirror a stale value between
+    // the save and the mirror assignment, and mirror readers never see
+    // the new DB value paired with the old mirror (or vice versa).
     let displayed_ids = {
+        let mut settings = state.settings.lock();
         let conn = state.db.lock();
         save_max_cache_bytes(&conn, max_bytes).map_err(e)?;
-        list_displayed_photo_ids(&conn).map_err(e)?
+        let displayed_ids = list_displayed_photo_ids(&conn).map_err(e)?;
+        settings.max_photo_cache_bytes = max_bytes;
+        displayed_ids
     };
-    state.settings.lock().max_photo_cache_bytes = max_bytes;
+
+    // Command-side confinement before delegating to the core evictor: the
+    // evictor selects rows from the DB alone, so unconfined eviction
+    // candidates join the never-evict (displayed) set for this pass — their
+    // rows stay present instead of being claimed and deleted through a path
+    // outside the cache root (see `unconfined_evictable_photo_ids`). The
+    // post-eviction restore below remains as a backstop for a path swapped
+    // between this scan and the evictor's claim.
+    let mut displayed_ids = displayed_ids;
+    let unconfined = unconfined_evictable_photo_ids(&state.db, &state.app_data_dir);
+    if !unconfined.is_empty() {
+        tracing::warn!(
+            "photo_set_cache_limit: {} cached photo(s) point outside the photo cache; \
+             excluding them from this eviction",
+            unconfined.len()
+        );
+        displayed_ids.extend(unconfined);
+    }
 
     let db = Arc::clone(&state.db);
     let dir = state.app_data_dir.clone();
-    tokio::task::spawn_blocking(move || {
+    let evicted = tokio::task::spawn_blocking(move || {
         evict_old_cached_files_preserving_history_unlocked(&db, &dir, 0, max_bytes, &displayed_ids)
     })
     .await
     .map_err(e)?
     .map_err(e)?;
+    // The core eviction claims `file_present = 0` before removing files and ignores
+    // removal failures: restore the flag for any evicted photo whose file is still on
+    // disk (locked/failed removal), mirroring `photo_clear_cache`, instead of leaving
+    // orphaned bytes the row claims are gone.
+    if !evicted.is_empty() {
+        let conn = state.db.lock();
+        for id in &evicted {
+            let still_there: Option<String> = conn
+                .query_row(
+                    "SELECT file_path FROM photos_cache WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok();
+            if let Some(rel) = still_there {
+                if state.app_data_dir.join(&rel).exists() {
+                    let _ = conn.execute(
+                        "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                        rusqlite::params![id],
+                    );
+                    tracing::warn!(
+                        "photo_set_cache_limit: could not remove evicted photo file {rel}; restored its cache row"
+                    );
+                }
+            }
+        }
+    }
 
     state.emit_status(&app);
     Ok(())
@@ -1320,6 +3593,11 @@ pub async fn photo_clear_cache(
     app: AppHandle,
     state: State<'_, PhotoServiceState>,
 ) -> Result<(), String> {
+    // User-asked cache clear: end any quiet (nothing-new) refill backoff so
+    // the next rotation refills immediately instead of holding the stale
+    // "nothing new" verdict over a just-emptied cache (mirrors
+    // `photo_trigger_refill` / `photo_retry_now`).
+    state.quiet_filters.lock().clear();
     let files_to_remove = {
         let conn = state.db.lock();
         let displayed_ids = list_displayed_photo_ids(&conn).map_err(e)?;
@@ -1327,9 +3605,63 @@ pub async fn photo_clear_cache(
     };
 
     for (id, full_path) in files_to_remove {
-        let _ = tokio::task::spawn_blocking(move || remove_cached_photo_files(&full_path)).await;
-        let conn = state.db.lock();
-        let _ = mark_file_evicted(&conn, &id);
+        // Re-check under the DB lock immediately before deleting: the initial plan is
+        // stale by now if the photo was favorited or assigned to a display meanwhile.
+        // Claiming `file_present = 0` in the same guarded UPDATE makes check-and-claim
+        // atomic against `photo_set_favorite`/assignment writers (both need this lock and
+        // an evicted row is no longer a rotation candidate). Only claimed rows lose files.
+        let claimed = {
+            let conn = state.db.lock();
+            conn.execute(
+                "UPDATE photos_cache SET file_present = 0
+                 WHERE id = ?1 AND file_present = 1 AND is_favorite = 0
+                   AND id NOT IN (SELECT current_photo_id FROM monitor_assignments
+                                  WHERE current_photo_id IS NOT NULL)",
+                rusqlite::params![id],
+            )
+            .map_err(e)?
+                > 0
+        };
+        if !claimed {
+            continue;
+        }
+        let path = full_path.clone();
+        // Confinement gate (mirroring the camera-settings sweep): a path
+        // outside the cache root is never deleted; it reads as a removal
+        // failure below, so the claimed row is restored and retried later.
+        let removed = if confined_photo_delete(&path, &state.app_data_dir) {
+            tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await
+        } else {
+            tracing::warn!(
+                "photo_clear_cache: file {} is outside the photo cache; \
+                 skipping its deletion",
+                path.display()
+            );
+            Ok(false)
+        };
+        // `Ok(false)` means a preview/kept sibling survived even though the
+        // final is gone — the final-only `exists()` check cannot see it, so
+        // gate on the removal result too. Without this the sibling is
+        // orphaned outside every budget while this clear reports success.
+        if !matches!(removed, Ok(true)) || full_path.exists() {
+            // Removal failed (locked file, permission, panic, surviving
+            // sibling): restore the row like the camera-settings drop does,
+            // instead of orphaning the bytes on disk with the row
+            // permanently claiming the file is gone. The next clear retries it.
+            let conn = state.db.lock();
+            // Guarded on still-evicted: a refill/download that landed meanwhile has
+            // already restored `file_present = 1` for the new bytes; an unguarded
+            // restore here must not resurrect bytes this call failed to remove over
+            // a row a concurrent writer now owns.
+            let _ = conn.execute(
+                "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                rusqlite::params![id],
+            );
+            tracing::warn!(
+                "photo_clear_cache: could not remove {}; restored its cache row",
+                full_path.display()
+            );
+        }
     }
 
     state.emit_status(&app);
@@ -1373,6 +3705,173 @@ mod tests {
             Client::new(),
             Arc::new(Mutex::new(AppSettings::default())),
         )
+    }
+
+    #[test]
+    fn unconfined_evictable_ids_cover_only_existing_outside_cache_candidates() {
+        let dir = std::env::temp_dir().join(format!(
+            "truongpaper-photo-unconfined-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photos = dir.join("wallpapers/photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::write(photos.join("confined.jpg"), b"x").unwrap();
+        std::fs::write(dir.join("outside.jpg"), b"x").unwrap();
+
+        let db = Arc::new(Mutex::new(test_db()));
+        {
+            let conn = db.lock();
+            let insert = |id: &str, rel: String, favorite: i64| {
+                conn.execute(
+                    "INSERT INTO photos_cache (id, file_path, file_present, album_slug, \
+                     album_url, featured, width, height, orientation, bytes, downloaded_at, \
+                     last_shown_at, is_favorite) VALUES (?1, ?2, 1, 'a', 'u', 0, 10, 10, 'l', 1, 1, 1, ?3)",
+                    rusqlite::params![id, rel, favorite],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO photos_history (photo_id, album_slug, featured, orientation, \
+                     first_shown_at, last_shown_at) VALUES (?1, 'a', 0, 'l', 1, 1)",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+            };
+            insert("confined", "wallpapers/photos/confined.jpg".into(), 0);
+            insert(
+                "outside",
+                dir.join("outside.jpg").to_string_lossy().into_owned(),
+                0,
+            );
+            // A missing file deletes nothing: left evictable so its row can
+            // be marked gone truthfully.
+            insert("missing", "wallpapers/photos/missing.jpg".into(), 0);
+            // A favorite is never an eviction candidate in the first place.
+            insert(
+                "fav-outside",
+                dir.join("outside.jpg").to_string_lossy().into_owned(),
+                1,
+            );
+        }
+
+        assert_eq!(
+            unconfined_evictable_photo_ids(&db, &dir),
+            vec!["outside".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_fetch_is_refused_by_an_exhausted_budget_without_network() {
+        let mut svc = service();
+        // Exhaust the window budget outright: the limited catalog fetch must
+        // refuse locally (throttled) instead of walking up to 50 pages free.
+        svc.limiter = Arc::new(SlidingRateLimiter::with_limits(
+            0,
+            std::time::Duration::from_secs(300),
+        ));
+        let err = tauri::async_runtime::block_on(svc.fetch_full_catalog_limited())
+            .expect_err("exhausted budget must refuse the catalog fetch");
+        assert!(err.is_throttle(), "expected throttled refusal, got {err}");
+
+        // A running cooldown (after a network failure) is likewise respected:
+        // refused with the remaining cooldown attached, no request made.
+        let svc = service();
+        svc.limiter.note_network_error();
+        let err = tauri::async_runtime::block_on(svc.fetch_full_catalog_limited())
+            .expect_err("cooldown must refuse the catalog fetch");
+        assert!(err.is_throttle(), "expected throttled refusal, got {err}");
+        assert!(
+            err.retry_after().is_some(),
+            "cooldown refusal must carry the remaining cooldown"
+        );
+    }
+
+    #[test]
+    fn preservation_row_prefers_the_exact_canonical_row_over_an_older_legacy_row() {
+        fn row(slug: &str, title: &str, added_at: i64) -> SavedAlbumRow {
+            SavedAlbumRow {
+                album_slug: slug.to_string(),
+                title: title.to_string(),
+                description: None,
+                category: None,
+                album_url: String::new(),
+                cover_thumbnail_url: None,
+                cover_blurhash: None,
+                image_count: None,
+                is_enabled: true,
+                added_at,
+            }
+        }
+        // Legacy duplicate listed first (oldest): preservation must still
+        // take the exact canonical row — the merge survivor.
+        let rows = vec![
+            row("Cape-Horn", "legacy title", 1),
+            row("cape-horn", "canonical title", 2),
+            row("other", "other", 0),
+        ];
+        let picked = preservation_album_row(&rows, "cape-horn").unwrap();
+        assert_eq!(picked.album_slug, "cape-horn");
+        assert_eq!(picked.title, "canonical title");
+        // No canonical row: the first (oldest) equivalent legacy row wins —
+        // it is the one the merge renames onto the canonical slug.
+        let rows = vec![
+            row("Cape-Horn", "older legacy", 1),
+            row("CAPE-HORN", "newer legacy", 2),
+        ];
+        let picked = preservation_album_row(&rows, "cape-horn").unwrap();
+        assert_eq!(picked.title, "older legacy");
+        assert!(preservation_album_row(&rows, "nope").is_none());
+    }
+
+    #[test]
+    fn drawn_own_photo_counts_under_a_missing_or_none_active_span_source() {
+        fn entry(active: crate::host::ActiveRuntime) -> crate::host::MonitorRuntime {
+            crate::host::MonitorRuntime {
+                active,
+                ..Default::default()
+            }
+        }
+        let own_photo = entry(crate::host::ActiveRuntime::Photo {
+            path: Some(PathBuf::from("p.jpg")),
+        });
+        let none_active = entry(crate::host::ActiveRuntime::None);
+        // Present-but-None-active routed entry: drawn-own.
+        assert!(photo_runtime_on_drawn_entry(
+            Some(&none_active),
+            Some(&own_photo),
+            true
+        ));
+        // Entryless routed entry: drawn-own (pre-existing case).
+        assert!(photo_runtime_on_drawn_entry(None, Some(&own_photo), true));
+        // Routed Photo entry: drawn via the span source.
+        assert!(photo_runtime_on_drawn_entry(
+            Some(&own_photo),
+            Some(&none_active),
+            true
+        ));
+        // Routed Scene entry: the display draws the scene, not its own
+        // stale photo entry.
+        let scene = entry(crate::host::ActiveRuntime::Scene(
+            crate::host::SceneDescriptor {
+                install_dir: PathBuf::new(),
+                core_assets_dir: PathBuf::new(),
+                scene_file: String::new(),
+                content_revision: 0,
+                user_properties_json: String::new(),
+            },
+        ));
+        assert!(!photo_runtime_on_drawn_entry(
+            Some(&scene),
+            Some(&own_photo),
+            true
+        ));
+        // No routed-other entry and no own photo: nothing drawn.
+        assert!(!photo_runtime_on_drawn_entry(
+            Some(&none_active),
+            Some(&none_active),
+            false
+        ));
     }
 
     #[test]
@@ -1655,13 +4154,16 @@ mod tests {
     fn cached_photos_without_camera_settings_are_dropped_once() {
         let (state, dir) = temp_state("camera-settings");
         let exif = crate::photo_caption::tests::sample_exif();
+        // Files live under the real cache layout (`wallpapers/photos/<id>.jpg`):
+        // `read_exif_line` confines its opens to that layout.
+        std::fs::create_dir_all(dir.join("wallpapers/photos")).unwrap();
         for (id, bytes) in [
             ("with-exif", exif.as_slice()),
             ("plain", TINY_PNG.as_slice()),
             ("favorite", TINY_PNG.as_slice()),
             ("on-screen", TINY_PNG.as_slice()),
         ] {
-            let rel_path = format!("{id}.jpg");
+            let rel_path = format!("wallpapers/photos/{id}.jpg");
             std::fs::write(dir.join(&rel_path), bytes).unwrap();
             std::fs::write(photo_preview_path(&dir.join(&rel_path)), b"preview").unwrap();
             let conn = state.db.lock();
@@ -1705,11 +4207,14 @@ mod tests {
                 == 1
         };
         assert!(!present("plain"));
-        assert!(!dir.join("plain.jpg").exists());
-        assert!(!photo_preview_path(&dir.join("plain.jpg")).exists());
+        assert!(!dir.join("wallpapers/photos/plain.jpg").exists());
+        assert!(!photo_preview_path(&dir.join("wallpapers/photos/plain.jpg")).exists());
         for kept in ["with-exif", "favorite", "on-screen"] {
             assert!(present(kept), "{kept}");
-            assert!(dir.join(format!("{kept}.jpg")).exists(), "{kept}");
+            assert!(
+                dir.join(format!("wallpapers/photos/{kept}.jpg")).exists(),
+                "{kept}"
+            );
         }
 
         // Once only: a later start leaves photos without EXIF alone.
@@ -1719,6 +4224,56 @@ mod tests {
             Ok(0)
         );
         assert!(present("on-screen"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_photos_outside_the_cache_root_are_not_dropped() {
+        // Confinement-refused must not read as EXIF-less: a stored rel path
+        // outside `wallpapers/photos` (same non-EXIF bytes) is skipped, its
+        // row stays present, and the file outside the root survives.
+        let (state, dir) = temp_state("camera-settings-unconfined");
+        std::fs::create_dir_all(dir.join("wallpapers/photos")).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let rel_path = "elsewhere/plain.jpg";
+        std::fs::write(dir.join(rel_path), TINY_PNG).unwrap();
+        {
+            let conn = state.db.lock();
+            upsert_cached_photo(
+                &conn,
+                &NewCachedPhoto {
+                    id: "outside".into(),
+                    rel_path: rel_path.into(),
+                    album_slug: "album".into(),
+                    album_url: "https://example.com/album".into(),
+                    featured: false,
+                    fallback_used: false,
+                    width: 1,
+                    height: 1,
+                    bytes: TINY_PNG.len() as u64,
+                    downloaded_at: 1,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            drop_cached_photos_without_camera_settings(&state.db, &dir),
+            Ok(0)
+        );
+        let present: i64 = state
+            .db
+            .lock()
+            .query_row(
+                "SELECT file_present FROM photos_cache WHERE id = 'outside'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(present, 1, "unconfined rows are never claimed for dropping");
+        assert!(
+            dir.join(rel_path).exists(),
+            "a file outside the cache root must not be deleted"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

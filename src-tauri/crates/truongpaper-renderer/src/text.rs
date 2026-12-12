@@ -4,11 +4,53 @@
 //! file; [`rasterize`] draws white glyph coverage into the alpha channel (the layer color,
 //! brightness and alpha are applied by the GPU when the bitmap is composited).
 
-use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontRef, FontVec, OutlineCurve, OutlinedGlyph, PxScale, ScaleFont};
+use std::collections::HashMap;
+use std::rc::Rc;
 use truongpaper_we_formats::WeVirtualFileSystem;
 
 /// Largest bitmap side in pixels; larger layers are scaled by the sampler.
 pub const MAX_TEXT_BITMAP_DIMENSION: u32 = 4096;
+/// Largest bitmap area in pixels (4096x4096). The per-side cap alone allowed the full
+/// 16.7 Mpx on every text layer; the aggregate cap scales oversized boxes down.
+pub const MAX_TEXT_BITMAP_PIXELS: u64 = 4096 * 4096;
+
+/// Scales `(width, height)` down proportionally until both the per-side cap
+/// ([`MAX_TEXT_BITMAP_DIMENSION`]) and the area fit
+/// ([`MAX_TEXT_BITMAP_PIXELS`], never below 1x1). The area cap alone let a
+/// `100000 x 10` box through at full width.
+fn cap_bitmap_dims(width: u32, height: u32) -> (u32, u32) {
+    let (mut w, mut h) = (width.max(1) as u64, height.max(1) as u64);
+    let max_side = w.max(h);
+    if max_side > MAX_TEXT_BITMAP_DIMENSION as u64 {
+        let side_scale = MAX_TEXT_BITMAP_DIMENSION as f64 / max_side as f64;
+        w = ((w as f64 * side_scale).floor() as u64).max(1);
+        h = ((h as f64 * side_scale).floor() as u64).max(1);
+    }
+    if w * h <= MAX_TEXT_BITMAP_PIXELS {
+        return (w as u32, h as u32);
+    }
+    let scale = (MAX_TEXT_BITMAP_PIXELS as f64 / (w * h) as f64).sqrt();
+    w = ((w as f64 * scale).floor() as u64).max(1);
+    h = ((h as f64 * scale).floor() as u64).max(1);
+    if w * h > MAX_TEXT_BITMAP_PIXELS {
+        // One direct proportional rescale (plus a hair under 1 for rounding)
+        // instead of shaving a pixel per iteration, which spins for a long
+        // time when the overshoot is large. Flooring can only shrink further.
+        let over = ((w * h) as f64 / MAX_TEXT_BITMAP_PIXELS as f64).sqrt() * 1.000_001;
+        w = (((w as f64 / over).floor()) as u64).max(1);
+        h = (((h as f64 / over).floor()) as u64).max(1);
+        if w * h > MAX_TEXT_BITMAP_PIXELS {
+            // Degenerate 1xN/Nx1 shapes: cap the long side directly.
+            if w > h {
+                w = (MAX_TEXT_BITMAP_PIXELS / h.max(1)).max(1);
+            } else {
+                h = (MAX_TEXT_BITMAP_PIXELS / w.max(1)).max(1);
+            }
+        }
+    }
+    (w as u32, h as u32)
+}
 /// Point size used when the scene gives none.
 pub const DEFAULT_POINT_SIZE: f32 = 32.0;
 
@@ -121,16 +163,36 @@ fn lines_of(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// A usable padding value: finite and non-negative, else none. (An infinite padding
+/// would otherwise inflate every measured box and push text out of its layer.)
+fn sane_padding(padding: f32) -> f32 {
+    if padding.is_finite() && padding > 0.0 {
+        padding
+    } else {
+        0.0
+    }
+}
+
+fn finite_or(v: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        default
+    }
+}
+
 /// Natural `(width, height)` of `text` including `padding` on every side.
 pub fn measure_text(metrics: &impl TextMetrics, text: &str, padding: f32) -> (f32, f32) {
+    let padding = sane_padding(padding);
     let lines = lines_of(text);
     let w = lines
         .iter()
-        .map(|l| metrics.line_width(l))
+        .map(|l| finite_or(metrics.line_width(l), 0.0))
         .fold(0.0f32, f32::max);
+    let line_h = finite_or(metrics.line_height(), 0.0).max(0.0);
     (
-        w + 2.0 * padding.max(0.0),
-        lines.len() as f32 * metrics.line_height() + 2.0 * padding.max(0.0),
+        w + 2.0 * padding,
+        lines.len() as f32 * line_h + 2.0 * padding,
     )
 }
 
@@ -148,16 +210,23 @@ pub fn layout_text(
     size: (f32, f32),
     style: &TextStyle,
 ) -> Vec<LaidOutLine> {
+    let size = (
+        finite_or(size.0, 0.0).max(0.0),
+        finite_or(size.1, 0.0).max(0.0),
+    );
     let lines = lines_of(text);
-    let line_h = metrics.line_height();
+    let line_h = finite_or(metrics.line_height(), 0.0).max(0.0);
+    // Freeze the ascent once per layout: `FontMetrics::ascent` re-derives
+    // the scaled face (mvar deltas on variable fonts) on every call, so
+    // per-line calls paid that per line of text.
+    let ascent = finite_or(metrics.ascent(), 0.0);
     let block_h = lines.len() as f32 * line_h;
     let max_pad = if style.inset_padding {
-        style.padding.max(0.0)
+        sane_padding(style.padding)
     } else {
         0.0
     };
     let pad = ((size.1 - block_h) / 2.0).clamp(0.0, max_pad);
-    let avail_w = (size.0 - 2.0 * pad).max(0.0);
     let avail_h = (size.1 - 2.0 * pad).max(0.0);
     let top = match style.valign {
         VAlign::Top => pad,
@@ -168,17 +237,23 @@ pub fn layout_text(
         .iter()
         .enumerate()
         .map(|(i, line)| {
-            let width = metrics.line_width(line);
+            let width = finite_or(metrics.line_width(line), 0.0);
             let pad_x = pad.min(((size.0 - width) / 2.0).max(0.0));
             let x = match style.halign {
                 HAlign::Left => pad_x,
-                HAlign::Center => pad + (avail_w - width) / 2.0,
+                // Center uses the same horizontal-slack clamp as Left/Right:
+                // the vertical-derived `pad` can exceed half the box width
+                // (a narrow, tall box), which made `avail_w` 0 and placed
+                // centred text at `pad - width / 2`, far outside the box.
+                // Recompute the available width from the clamped pad so
+                // centring is `(size.0 - width) / 2` whenever it fits.
+                HAlign::Center => pad_x + ((size.0 - 2.0 * pad_x).max(0.0) - width) / 2.0,
                 HAlign::Right => size.0 - pad_x - width,
             };
             LaidOutLine {
                 text: (*line).to_string(),
                 x,
-                baseline: top + i as f32 * line_h + metrics.ascent(),
+                baseline: top + i as f32 * line_h + ascent,
                 width,
             }
         })
@@ -190,11 +265,65 @@ pub fn layout_text(
 /// box is ~4.2 x pointsize x the font's line-height ratio.
 pub const TEXT_UNITS_PER_POINT: f32 = 300.0 / 72.0;
 
+/// Per-`FontMetrics` caches of `glyph_id`-derived measurements: a
+/// `glyph_id` lookup walks the face's cmap subtables linearly, so a
+/// crafted face with tens of thousands of duplicate unicode subtables
+/// made every repeated character (no-hit or hit) pay the full scan in
+/// `advance`/`kern`/`line_width` *before* any raster budget existed.
+/// Caching the derived advance/kern per char/pair bounds each distinct
+/// char to one cmap scan per metrics instance (the rasterize loop has
+/// its own `(font, char)` cache).
+const MAX_METRICS_GLYPH_CACHE: usize = 8192;
+
+/// Bounded cache insertion: past the cap, evict one arbitrary entry
+/// instead of stopping inserting altogether — a saturated cache used
+/// to re-walk the cmap for every repeated character past the cap
+/// (a many-subtable face froze there before any raster budget).
+fn cache_insert_bounded<K, V>(cache: &mut HashMap<K, V>, key: K, value: V)
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    if !cache.contains_key(&key) && cache.len() >= MAX_METRICS_GLYPH_CACHE {
+        if let Some(old) = cache.keys().next().cloned() {
+            cache.remove(&old);
+        }
+    }
+    cache.insert(key, value);
+}
+
 /// [`TextMetrics`] for an `ab_glyph` font at a Wallpaper Engine `pointsize`.
 pub struct FontMetrics<'a> {
     font: &'a FontVec,
     scale: PxScale,
-    pointsize: f32,
+    /// Pointsize before any cap scaling (the value `text_px_scale` clamped).
+    base_pointsize: f32,
+    /// Cap shrink applied *outside* the [`text_px_scale`] clamp (1.0 normally).
+    scale_factor: f32,
+    /// Memoised `advance` results by char (covers the fallback-font
+    /// branch too, whose per-char lookup re-walks every fallback face).
+    advance_cache: std::cell::RefCell<HashMap<char, f32>>,
+    /// Memoised `kern` results by char pair.
+    kern_cache: std::cell::RefCell<HashMap<(char, char), f32>>,
+    /// Per-char primary glyph id + fallback resolution, shared by the
+    /// `advance` and `kern` paths: `kern` alone re-ran
+    /// `fallback_font_for`/`glyph_id` (linear cmap walks) on every pair
+    /// cache miss, so pair-diverse text over a cmap-heavy face paid a
+    /// full walk per distinct pair instead of per distinct char.
+    glyph_cache: std::cell::RefCell<
+        HashMap<
+            char,
+            (
+                ab_glyph::GlyphId,
+                Option<(&'static FontRef<'static>, ab_glyph::GlyphId)>,
+            ),
+        >,
+    >,
+    /// Frozen vertical metrics: `as_scaled` re-parses variation deltas
+    /// (mvar/gvar phantoms on variable fonts) per call, and layout asked
+    /// per line — freeze each once per instance instead.
+    ascent_cache: std::cell::Cell<Option<f32>>,
+    descent_cache: std::cell::Cell<Option<f32>>,
+    line_gap_cache: std::cell::Cell<Option<f32>>,
 }
 
 impl<'a> FontMetrics<'a> {
@@ -202,13 +331,74 @@ impl<'a> FontMetrics<'a> {
         Self {
             font,
             scale: PxScale::from(text_px_scale(font, pointsize)),
-            pointsize,
+            base_pointsize: pointsize,
+            scale_factor: 1.0,
+            advance_cache: std::cell::RefCell::new(HashMap::new()),
+            kern_cache: std::cell::RefCell::new(HashMap::new()),
+            glyph_cache: std::cell::RefCell::new(HashMap::new()),
+            ascent_cache: std::cell::Cell::new(None),
+            descent_cache: std::cell::Cell::new(None),
+            line_gap_cache: std::cell::Cell::new(None),
         }
+    }
+
+    /// Measurements at `pointsize` shrunk by `cap_scale`, applied outside the
+    /// [`text_px_scale`] clamp: scaling the pointsize first let the clamp
+    /// `[1, 4096]` swallow the shrink for out-of-range pointsizes (a huge
+    /// pointsize stayed at the 4096 ceiling however far it was scaled down,
+    /// a tiny one stayed at the 1.0 floor), so layout and glyphs never moved.
+    pub fn with_cap_scale(font: &'a FontVec, pointsize: f32, cap_scale: f32) -> Self {
+        let factor = if cap_scale.is_finite() {
+            cap_scale.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Self {
+            font,
+            scale: PxScale::from(text_px_scale(font, pointsize) * factor),
+            base_pointsize: pointsize,
+            scale_factor: factor,
+            advance_cache: std::cell::RefCell::new(HashMap::new()),
+            kern_cache: std::cell::RefCell::new(HashMap::new()),
+            glyph_cache: std::cell::RefCell::new(HashMap::new()),
+            ascent_cache: std::cell::Cell::new(None),
+            descent_cache: std::cell::Cell::new(None),
+            line_gap_cache: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Cached `(primary glyph id, fallback face + its glyph id)` for `c`:
+    /// one cmap resolution per distinct char per instance, shared by the
+    /// `advance` and `kern` paths (the rasterize loop has its own cache).
+    fn cached_glyph(
+        &self,
+        c: char,
+    ) -> (
+        ab_glyph::GlyphId,
+        Option<(&'static FontRef<'static>, ab_glyph::GlyphId)>,
+    ) {
+        if let Some(&v) = self.glyph_cache.borrow().get(&c) {
+            return v;
+        }
+        let primary = self.font.glyph_id(c);
+        let fallback = if primary.0 == 0 {
+            fallback_font_for(self.font, c).map(|fb| (fb, fb.glyph_id(c)))
+        } else {
+            None
+        };
+        let v = (primary, fallback);
+        cache_insert_bounded(&mut self.glyph_cache.borrow_mut(), c, v);
+        v
     }
 }
 
 /// `ab_glyph` scale (ascent-to-descent height in units) for `pointsize`.
-pub fn text_px_scale(font: &FontVec, pointsize: f32) -> f32 {
+pub fn text_px_scale<F: Font>(font: &F, pointsize: f32) -> f32 {
+    let pointsize = if pointsize.is_finite() && pointsize > 0.0 {
+        pointsize
+    } else {
+        DEFAULT_POINT_SIZE
+    };
     let em = pointsize * TEXT_UNITS_PER_POINT;
     let ratio = font
         .units_per_em()
@@ -221,30 +411,65 @@ pub fn text_px_scale(font: &FontVec, pointsize: f32) -> f32 {
 
 impl TextMetrics for FontMetrics<'_> {
     fn advance(&self, c: char) -> f32 {
-        let f = self.font.as_scaled(self.scale);
-        if let Some(fb) = fallback_font_for(self.font, c) {
-            let fs = fb.as_scaled(PxScale::from(text_px_scale(fb, self.pointsize)));
-            return fs.h_advance(fs.glyph_id(c));
+        if let Some(&adv) = self.advance_cache.borrow().get(&c) {
+            return adv;
         }
-        f.h_advance(f.glyph_id(c))
+        let f = self.font.as_scaled(self.scale);
+        let (gid, fallback) = self.cached_glyph(c);
+        let adv = if let Some((fb, fb_id)) = fallback {
+            let fs = fb.as_scaled(PxScale::from(
+                text_px_scale(fb, self.base_pointsize) * self.scale_factor,
+            ));
+            fs.h_advance(fb_id)
+        } else {
+            f.h_advance(gid)
+        };
+        let mut cache = self.advance_cache.borrow_mut();
+        cache_insert_bounded(&mut cache, c, adv);
+        adv
     }
     fn ascent(&self) -> f32 {
-        self.font.as_scaled(self.scale).ascent()
+        if let Some(v) = self.ascent_cache.get() {
+            return v;
+        }
+        let v = self.font.as_scaled(self.scale).ascent();
+        self.ascent_cache.set(Some(v));
+        v
     }
     fn descent(&self) -> f32 {
-        self.font.as_scaled(self.scale).descent()
+        if let Some(v) = self.descent_cache.get() {
+            return v;
+        }
+        let v = self.font.as_scaled(self.scale).descent();
+        self.descent_cache.set(Some(v));
+        v
     }
     fn line_gap(&self) -> f32 {
-        self.font.as_scaled(self.scale).line_gap()
+        if let Some(v) = self.line_gap_cache.get() {
+            return v;
+        }
+        let v = self.font.as_scaled(self.scale).line_gap();
+        self.line_gap_cache.set(Some(v));
+        v
     }
     fn kern(&self, left: char, right: char) -> f32 {
-        if fallback_font_for(self.font, left).is_some()
-            || fallback_font_for(self.font, right).is_some()
-        {
-            return 0.0;
+        if let Some(&k) = self.kern_cache.borrow().get(&(left, right)) {
+            return k;
         }
-        let f = self.font.as_scaled(self.scale);
-        f.kern(f.glyph_id(left), f.glyph_id(right))
+        // Through the shared per-char glyph cache (not a bare
+        // `fallback_font_for`/`glyph_id` per pair): pair-diverse text
+        // re-walked the cmap for both chars on every kern-cache miss.
+        let (left_id, left_fb) = self.cached_glyph(left);
+        let (right_id, right_fb) = self.cached_glyph(right);
+        let k = if left_fb.is_some() || right_fb.is_some() {
+            0.0
+        } else {
+            let f = self.font.as_scaled(self.scale);
+            f.kern(left_id, right_id)
+        };
+        let mut cache = self.kern_cache.borrow_mut();
+        cache_insert_bounded(&mut cache, (left, right), k);
+        k
     }
 }
 
@@ -258,7 +483,11 @@ pub struct TextBitmap {
 
 impl TextBitmap {
     pub fn blank(width: u32, height: u32) -> Self {
-        let mut rgba = vec![255u8; (width * height * 4) as usize];
+        let (width, height) = cap_bitmap_dims(width.max(1), height.max(1));
+        let len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        let mut rgba = vec![255u8; len];
         for px in rgba.chunks_exact_mut(4) {
             px[3] = 0;
         }
@@ -280,6 +509,10 @@ pub fn grow_text_box(
     style: &TextStyle,
     size: (f32, f32),
 ) -> ((f32, f32), (f32, f32)) {
+    let size = (
+        finite_or(size.0, 0.0).max(0.0),
+        finite_or(size.1, 0.0).max(0.0),
+    );
     let (mw, mh) = measure_text(metrics, text, 0.0);
     let (w, h) = (size.0.max(mw.ceil()), size.1.max(mh.ceil()));
     let (gw, gh) = (w - size.0, h - size.1);
@@ -296,30 +529,60 @@ pub fn grow_text_box(
     ((w, h), (dx, dy))
 }
 
-/// Bitmap size for a layer: the layer size, or the measured text when the layer has none.
-pub fn bitmap_size(font: &FontVec, text: &str, style: &TextStyle, layer: (f32, f32)) -> (u32, u32) {
-    let clamp = |v: f32| (v.ceil().max(1.0) as u32).min(MAX_TEXT_BITMAP_DIMENSION);
+/// Native (pre-cap) bitmap box for a layer: the grown layer box, or the
+/// measured text when the layer has none. [`bitmap_size`] caps this into
+/// the allocatable bitmap; [`rasterize`] takes this native box and caps
+/// the bitmap itself, so layout starts from the pre-cap layer box instead
+/// of the already-shrunk one.
+pub fn native_bitmap_size(
+    font: &FontVec,
+    text: &str,
+    style: &TextStyle,
+    layer: (f32, f32),
+) -> (u32, u32) {
+    // Saturate into u32 range before the cast: a >u32::MAX magnitude `as u32`
+    // would wrap to a tiny side and distort the bitmap (the caps in
+    // `bitmap_size` would then see the wrapped value, not the real one).
+    let raw = |v: f32| (v.ceil().max(1.0) as u64).max(1).min(u32::MAX as u64) as u32;
     let valid = |v: f32| v.is_finite() && v >= 1.0;
     let (mut w, mut h) = layer;
     if valid(w) && valid(h) {
         let ((gw, gh), _) =
             grow_text_box(&FontMetrics::new(font, style.pointsize), text, style, layer);
-        return (clamp(gw), clamp(gh));
+        return (raw(gw), raw(gh));
     }
-    if !valid(w) || !valid(h) {
-        let (mw, mh) = measure_text(
-            &FontMetrics::new(font, style.pointsize),
-            text,
-            style.padding,
-        );
-        if !valid(w) {
-            w = mw;
+    let (mw, mh) = measure_text(
+        &FontMetrics::new(font, style.pointsize),
+        text,
+        style.padding,
+    );
+    // Either dim invalid: fall back to the grown/measured box for BOTH
+    // dims — the valid dim grows from the measured text instead of
+    // keeping a stale layer size the (longer) text overflows.
+    w = if valid(w) { w.max(mw) } else { mw };
+    h = if valid(h) { h.max(mh) } else { mh };
+    (raw(w), raw(h))
+}
+
+/// Bitmap size for a layer: the layer size, or the measured text when the layer has none.
+pub fn bitmap_size(font: &FontVec, text: &str, style: &TextStyle, layer: (f32, f32)) -> (u32, u32) {
+    // Area cap first (proportional), then the per-side cap (also proportional):
+    // clamping each side independently first distorts the aspect ratio before
+    // the area cap ever sees the real shape.
+    let sized = |nw: u32, nh: u32| -> (u32, u32) {
+        let (w, h) = cap_bitmap_dims(nw, nh);
+        let (mut w, mut h) = (w as u64, h as u64);
+        let side_scale = (MAX_TEXT_BITMAP_DIMENSION as f64 / w as f64)
+            .min(MAX_TEXT_BITMAP_DIMENSION as f64 / h as f64)
+            .min(1.0);
+        if side_scale < 1.0 {
+            w = ((w as f64 * side_scale).floor() as u64).max(1);
+            h = ((h as f64 * side_scale).floor() as u64).max(1);
         }
-        if !valid(h) {
-            h = mh;
-        }
-    }
-    (clamp(w), clamp(h))
+        (w as u32, h as u32)
+    };
+    let (nw, nh) = native_bitmap_size(font, text, style, layer);
+    sized(nw, nh)
 }
 
 /// Draws `text` into a `width` x `height` bitmap.
@@ -330,46 +593,3126 @@ pub fn rasterize(
     height: u32,
     style: &TextStyle,
 ) -> TextBitmap {
+    let (native_w, native_h) = (width.max(1), height.max(1));
+    let (width, height) = cap_bitmap_dims(native_w, native_h);
     let mut bitmap = TextBitmap::blank(width, height);
-    let metrics = FontMetrics::new(font, style.pointsize);
+    // The bitmap cap shrinks the box proportionally, but glyphs were laid out and
+    // rasterised at the *native* pointsize and simply clipped into the smaller
+    // bitmap (overflowing text lost its right/bottom). When the cap shrank the
+    // bitmap, scale the pointsize (and padding) by the same factor so layout and
+    // glyphs shrink together into the capped box.
+    //
+    // Callers pass the *native* (pre-cap) box (`native_bitmap_size`) and the
+    // cap is applied here, so the layout below grows from the pre-cap layer
+    // box: deriving it from the already-capped dims made any text measured
+    // at the native pointsize look oversized and shrink twice. Scale by
+    // capped-box / layout-box from that native layout.
+    let native_scale =
+        ((width as f64 / native_w as f64).min(height as f64 / native_h as f64)).clamp(0.0, 1.0);
+    let mut scaled_style = style.clone();
+    // Substitute the default for a zero/non-finite pointsize consistently:
+    // `text_px_scale` already renders those at `DEFAULT_POINT_SIZE`, but the
+    // style kept the invalid value and skipped the cap scaling below.
+    if !(scaled_style.pointsize.is_finite() && scaled_style.pointsize > 0.0) {
+        scaled_style.pointsize = DEFAULT_POINT_SIZE;
+    }
+    let ((layout_w, layout_h), _) = grow_text_box(
+        &FontMetrics::new(font, scaled_style.pointsize),
+        text,
+        &scaled_style,
+        (native_w as f32, native_h as f32),
+    );
+    let layout_scale =
+        if layout_w.is_finite() && layout_h.is_finite() && layout_w > 0.0 && layout_h > 0.0 {
+            ((width as f64 / layout_w as f64).min(height as f64 / layout_h as f64)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    let cap_scale = native_scale.min(layout_scale) as f32;
+    // Apply the shrink outside the `text_px_scale` clamp (see
+    // `FontMetrics::with_cap_scale`): the style pointsize is still scaled
+    // for padding/layout bookkeeping, but the actual glyph scale is the
+    // clamped native scale times this factor.
+    let base_pointsize = scaled_style.pointsize;
+    let cap_factor = if cap_scale < 1.0 { cap_scale } else { 1.0 };
+    if cap_scale < 1.0 && scaled_style.pointsize.is_finite() && scaled_style.pointsize > 0.0 {
+        scaled_style.pointsize *= cap_scale;
+        scaled_style.padding *= cap_scale;
+    }
+    let style = &scaled_style;
+    let metrics = FontMetrics::with_cap_scale(font, base_pointsize, cap_factor);
     let scaled = font.as_scaled(metrics.scale);
+    // Total rasterized-pixel budget for this `rasterize` call, shared by
+    // every glyph blit below (see `blit`): a pathological string (millions
+    // of zero-advance combining marks over one spot) must not rasterize
+    // unboundedly just because each individual glyph is small.
+    let mut raster_budget: u64 = MAX_TOTAL_RASTER_PIXELS;
+    let mut outline_cache = OutlineCache::default();
+    // Per-`rasterize` `(font, char) -> glyph_id` cache (and the fallback
+    // decision per char): `glyph_id` walks the face's cmap subtables
+    // linearly, so a crafted face with tens of thousands of duplicate
+    // unicode subtables froze repeated no-hit/hit chars here before the
+    // raster budget ever applied. Bounded by entry count; the fonts
+    // outlive the call, so pointer keys cannot alias within it.
+    let mut glyph_id_cache: HashMap<(usize, char), ab_glyph::GlyphId> = HashMap::new();
+    let mut fallback_cache: HashMap<char, Option<&'static FontRef<'static>>> = HashMap::new();
     for line in layout_text(&metrics, text, (width as f32, height as f32), style) {
         let mut x = line.x;
-        let mut prev: Option<ab_glyph::GlyphId> = None;
+        let mut prev: Option<char> = None;
         for c in line.text.chars() {
-            if let Some(fb) = fallback_font_for(font, c) {
+            let fb_cached = match fallback_cache.get(&c) {
+                Some(v) => *v,
+                None => {
+                    let v = fallback_font_for(font, c);
+                    cache_insert_bounded(&mut fallback_cache, c, v);
+                    v
+                }
+            };
+            if let Some(fb) = fb_cached {
                 // The scene's font lacks this glyph (CJK): draw it from a system font.
-                let fscale = PxScale::from(text_px_scale(fb, style.pointsize));
+                let fscale = PxScale::from(text_px_scale(fb, base_pointsize) * cap_factor);
                 let fs = fb.as_scaled(fscale);
-                let id = fs.glyph_id(c);
+                let fb_key = (fb as *const FontRef<'static> as usize, c);
+                let id = match glyph_id_cache.get(&fb_key) {
+                    Some(&id) => id,
+                    None => {
+                        let id = fs.glyph_id(c);
+                        cache_insert_bounded(&mut glyph_id_cache, fb_key, id);
+                        id
+                    }
+                };
                 prev = None;
                 let glyph = id.with_scale_and_position(fscale, point(x, line.baseline));
-                x += fs.h_advance(id);
-                if let Some(outlined) = fb.outline_glyph(glyph) {
-                    blit(&mut bitmap, &outlined);
+                // Through the `FontMetrics` cache, not a bare
+                // `fs.h_advance` per occurrence: on a variable font
+                // without `hvar` each raw call recomputes gvar phantoms,
+                // and this runs before the raster-budget gate below.
+                let adv = metrics.advance(c);
+                x += adv;
+                // Budget exhausted: skip the outline parse/raster entirely
+                // (for zero-advance repeats and for advancing glyphs alike):
+                // `outline_glyph` itself parses the outline curves, so
+                // checking only in `blit` still paid that per glyph.
+                if raster_budget == 0 {
+                    continue;
+                }
+                if let Some(outlined) =
+                    cached_outline_glyph(fb, glyph, &mut outline_cache, &mut raster_budget)
+                {
+                    blit(
+                        &mut bitmap,
+                        &outlined.outlined,
+                        outlined.curve_count,
+                        &mut raster_budget,
+                    );
                 }
                 continue;
             }
-            let id = scaled.glyph_id(c);
+            let primary_key = (font as *const FontVec as usize, c);
+            let id = match glyph_id_cache.get(&primary_key) {
+                Some(&id) => id,
+                None => {
+                    let id = scaled.glyph_id(c);
+                    cache_insert_bounded(&mut glyph_id_cache, primary_key, id);
+                    id
+                }
+            };
             if let Some(p) = prev {
-                x += scaled.kern(p, id);
+                // Cached per char pair in `FontMetrics` (see the fallback
+                // branch): a bare `scaled.kern`/`h_advance` per occurrence
+                // recomputed gvar phantoms on variable fonts lacking
+                // `hvar`, before any budget gate could stop it.
+                x += metrics.kern(p, c);
             }
-            prev = Some(id);
+            prev = Some(c);
             let glyph = id.with_scale_and_position(metrics.scale, point(x, line.baseline));
-            x += scaled.h_advance(id);
-            let Some(outlined) = font.outline_glyph(glyph) else {
+            let adv = metrics.advance(c);
+            x += adv;
+            // Budget exhausted: skip the outline parse for every glyph —
+            // zero-advance repeats, kern-cancelled repeats (`adv + kern ==
+            // 0`, the pen never moved), and plain advancing glyphs alike.
+            // The pen advance above is already applied, so layout is
+            // unaffected; only the (already unaffordable) raster is skipped.
+            if raster_budget == 0 {
+                continue;
+            }
+            let Some(outlined) =
+                cached_outline_glyph(font, glyph, &mut outline_cache, &mut raster_budget)
+            else {
                 continue;
             };
-            blit(&mut bitmap, &outlined);
+            blit(
+                &mut bitmap,
+                &outlined.outlined,
+                outlined.curve_count,
+                &mut raster_budget,
+            );
         }
     }
     bitmap
 }
 
+/// Total rasterized pixels one [`rasterize`] call may plot across all
+/// glyphs (about 4x the largest bitmap area, for legitimately overlapping
+/// glyphs). Charged per glyph by its *intersection* with the bitmap, so a
+/// glyph mostly outside the bitmap costs only its visible part.
+pub const MAX_TOTAL_RASTER_PIXELS: u64 = 64_000_000;
+
+/// Cache key for a memoised outline parse: (font identity, glyph id,
+/// scale, pen position). Position is part of the key because the parsed
+/// outline is translated by it (subpixel coverage differs).
+type OutlineCacheKey = (usize, u32, u32, u32, u32, u32);
+
+/// Per-`rasterize` outline cache with retained-curve byte accounting:
+/// the entry cap alone let thousands of composite-expanded glyphs
+/// retain unbounded curve memory for the call's duration.
+#[derive(Default)]
+struct OutlineCache {
+    /// `None` entries are negative-cache rejections (expansion bomb,
+    /// missing outline, over the curve cap): without them every repeat
+    /// of a rejected glyph within one rasterize re-paid the full
+    /// parse (or the raw-table expansion walk) per occurrence.
+    map: HashMap<OutlineCacheKey, Option<Rc<CachedOutline>>>,
+    bytes: usize,
+    /// Memoised expansion-check verdicts by `(font identity, glyph
+    /// id)`: the raw-table walk (glyf composite tree or CFF
+    /// charstring execution) is independent of scale/position, so
+    /// repeats of the same glyph at advancing pen positions must not
+    /// re-pay the full scan on every outline-cache miss. The stored
+    /// work estimate is still drained per `outline()` execution
+    /// (the outline cache key includes pen position, so advancing
+    /// repeats re-execute the outline — charging only on the
+    /// expansion miss let a ~65k-op no-curve glyph execute ~1e10 ops
+    /// over a long string for the flat parse charge alone). Bounded
+    /// by entry count (bool + work verdicts are small).
+    expansion_cache: HashMap<(usize, u32), (bool, u64)>,
+    /// Memoised CFF INDEX offset tables parsed by the expansion
+    /// precheck (shared across glyph ids in this rasterize call).
+    cff_index_memo: CffIndexMemo,
+}
+
+/// A cached outline plus its curve-segment count: `OutlinedGlyph` does
+/// not expose its curves, but every `blit` replays them through the
+/// rasterizer, so the count travels with the cached value to charge
+/// each draw (cache hits included) for the replay.
+struct CachedOutline {
+    outlined: OutlinedGlyph,
+    curve_count: usize,
+}
+
+/// Curve segments one glyph outline may expand to (composite components
+/// included) before it is skipped: legitimate CJK-class glyphs stay far
+/// below this; a crafted composite table expands past it immediately.
+const MAX_OUTLINE_CURVES: usize = 16_384;
+/// Retained outline-curve bytes one `rasterize` call may cache.
+const MAX_OUTLINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Flat parse-attempt charge drained from the raster budget on every
+/// cache-miss `outline()` call (on top of the per-point curve cost), so
+/// rejected/fully-outside glyphs cannot parse unboundedly for free.
+const OUTLINE_PARSE_BASE_COST: u64 = 64;
+
+/// Expanded composite-component nodes one glyph's `glyf` component tree
+/// may touch before the outline parse is refused outright.
+const MAX_EXPANDED_GLYPH_COMPONENTS: usize = 1024;
+/// Expanded outline points one glyph may touch (simple-glyph point
+/// counts summed per component reference): a single simple glyph can
+/// declare 65535 points in a few hundred bytes, which the node count
+/// alone never sees. 16384 aligns with [`MAX_OUTLINE_CURVES`], past
+/// which the post-parse cap rejects the outline anyway.
+const MAX_EXPANDED_GLYPH_POINTS: usize = 16_384;
+
+fn sfnt_be_u16(data: &[u8], at: usize) -> Option<u16> {
+    let b = data.get(at..at + 2)?;
+    Some(u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn sfnt_be_u32(data: &[u8], at: usize) -> Option<u32> {
+    let b = data.get(at..at + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// `(offset, end)` of an sfnt table in a raw face slice, bounds-checked.
+/// `None` for anything unrecognised (CFF faces without the table,
+/// malformed directories) — callers fail open to the post-parse curve
+/// cap.
+/// `sfnt_table_range_at` for the face starting at `base` (TTC face offsets
+/// are absolute from the file start). Duplicate records resolve LAST
+/// wins, mirroring ttf-parser's `collect_tables` (each record
+/// overwrites the previous assignment): a crafted first `glyf` record
+/// pointing at a benign table must not shadow the last record the
+/// parser actually parses outlines from.
+#[allow(dead_code)]
+fn sfnt_table_range_at(data: &[u8], base: usize, tag: &[u8; 4]) -> Option<(usize, usize)> {
+    sfnt_parse_directory(data, base)
+        .0
+        .get(tag)
+        .copied()
+        .flatten()
+}
+
+/// Parses a face's whole sfnt table directory in one scan: tag ->
+/// `(offset, end)` of its LAST record (`None` when that record's range
+/// falls outside the buffer), plus the records scanned. One scan per
+/// face instead of one 65535-record walk per looked-up tag.
+fn sfnt_parse_directory(
+    data: &[u8],
+    base: usize,
+) -> (HashMap<[u8; 4], Option<(usize, usize)>>, u64) {
+    let mut dir: HashMap<[u8; 4], Option<(usize, usize)>> = HashMap::new();
+    if base == 0 && data.get(..4) == Some(b"ttcf".as_slice()) {
+        return (dir, 0);
+    }
+    let Some(num_tables) = base
+        .checked_add(4)
+        .and_then(|at| sfnt_be_u16(data, at))
+        .map(|v| v as usize)
+    else {
+        return (dir, 0);
+    };
+    let mut scanned = 0u64;
+    for i in 0..num_tables {
+        let Some(rec) = base
+            .checked_add(12)
+            .and_then(|b| i.checked_mul(16).and_then(|o| b.checked_add(o)))
+        else {
+            break;
+        };
+        let Some(rec_tag) = data.get(rec..rec + 4) else {
+            break;
+        };
+        scanned = scanned.saturating_add(1);
+        let tag: [u8; 4] = [rec_tag[0], rec_tag[1], rec_tag[2], rec_tag[3]];
+        let range = match (sfnt_be_u32(data, rec + 8), sfnt_be_u32(data, rec + 12)) {
+            (Some(off), Some(len)) => {
+                let (off, len) = (off as usize, len as usize);
+                off.checked_add(len)
+                    .filter(|end| *end <= data.len())
+                    .map(|end| (off, end))
+            }
+            _ => None,
+        };
+        dir.insert(tag, range);
+    }
+    (dir, scanned)
+}
+
+/// Whether `glyph_id`'s composite expansion in the raw `glyf` table
+/// exceeds [`MAX_EXPANDED_GLYPH_COMPONENTS`] visited component nodes —
+/// checked *before* `font.outline()` expands the tree, since a small
+/// crafted composite DAG (`A` contains `B` twice, `B` contains `C`
+/// twice, …) expands exponentially while the file stays tiny, and the
+/// post-parse curve-count cap only fires after that work is paid.
+/// `ab_glyph` exposes no component metadata (`Font::glyph_bounds` is
+/// layout bounds, not outline components), so the count comes from the
+/// raw face tables (`head`/`maxp`/`loca`/`glyf`); any table shape this
+/// cannot read (CFF outlines, TTC faces, malformed offsets) fails open
+/// to the existing post-parse caps. The visit counter bounds the check
+/// itself, cycles included.
+#[cfg(test)]
+fn glyph_expansion_exceeds_cap(data: &[u8], glyph_id: u32) -> bool {
+    glyph_expansion_exceeds_cap_charged(data, glyph_id).0
+}
+
+/// [`glyph_expansion_exceeds_cap`] plus a work estimate (raw-table
+/// bytes/operations visited) the caller charges to the raster
+/// budget *before* `outline()` runs, so the pre-check scan itself
+/// is never free on an outline-cache miss.
+#[cfg(test)]
+fn glyph_expansion_exceeds_cap_charged(data: &[u8], glyph_id: u32) -> (bool, u64) {
+    // Cold-parse charges (no memo): the entry points that rasterize pass
+    // the per-call memo so repeated glyph ids share INDEX parses.
+    glyph_expansion_exceeds_cap_charged_memo(data, glyph_id, &mut CffIndexMemo::disabled())
+}
+
+fn glyph_expansion_exceeds_cap_charged_memo(
+    data: &[u8],
+    glyph_id: u32,
+    memo: &mut CffIndexMemo,
+) -> (bool, u64) {
+    // Every face of a TTC container is checked (bounded at 64 faces,
+    // mirroring `font_faces_from_bytes`): `font_data()` yields the
+    // whole container without the face index, so a bomb in any face's
+    // same-id glyph refuses the parse — conservative, and legit faces
+    // sharing a glyph id never approach the caps.
+    let mut bases: Vec<usize> = Vec::new();
+    if data.get(..4) == Some(b"ttcf".as_slice()) {
+        let num_faces = sfnt_be_u32(data, 8).unwrap_or(0).min(64) as usize;
+        for i in 0..num_faces {
+            if let Some(off) = sfnt_be_u32(data, 12 + 4 * i) {
+                let off = off as usize;
+                // Duplicate offsets (64 entries all aliasing one face)
+                // check that face once, not 64 times.
+                if !bases.contains(&off) {
+                    bases.push(off);
+                }
+            }
+        }
+        if bases.is_empty() {
+            return (false, 0);
+        }
+    } else {
+        bases.push(0);
+    }
+    let mut work = 0u64;
+    let mut exceeds = false;
+    for &base in &bases {
+        if glyph_expansion_exceeds_cap_in_face(data, base, glyph_id, &mut work, memo) {
+            exceeds = true;
+            break;
+        }
+    }
+    (exceeds, work)
+}
+
+/// Largest tuple×point work estimate (per expanded glyph instance,
+/// summed over the component expansion) a variable-font glyph's
+/// `gvar` outline may carry before it is refused: at the default
+/// instance coordinates (the only ones `ab_glyph` outlines with here)
+/// peak-0 tuples are active with scalar 1, and a crafted font can
+/// declare 4095 of them against a ~1k-point glyph — ttf-parser's
+/// `infer_deltas`/`PackedPoints` then pays points×tuples×(contour
+/// scans) inside `outline()` while the raster budget only charged
+/// curve points *after* the parse. Legitimate default-instance work
+/// (a handful of active tuples over normal glyphs) stays orders of
+/// magnitude below this.
+const MAX_GVAR_WORK: u64 = 4_194_304;
+
+/// Parsed `gvar` header facts (ttf-parser `gvar::Table::parse` shape),
+/// offsets slice-relative to the `gvar` table in the face bytes.
+struct GvarInfo {
+    axis_count: usize,
+    shared_tuples_offset: usize,
+    glyph_count: usize,
+    long_offsets: bool,
+    data_array_offset: usize,
+}
+
+fn gvar_parse(gvar: &[u8]) -> Option<GvarInfo> {
+    if sfnt_be_u32(gvar, 0)? != 0x0001_0000 {
+        return None;
+    }
+    let axis_count = sfnt_be_u16(gvar, 4)? as usize;
+    if axis_count == 0 {
+        return None;
+    }
+    let shared_count = sfnt_be_u16(gvar, 6)? as usize;
+    let shared_tuples_offset = sfnt_be_u32(gvar, 8)? as usize;
+    let glyph_count = sfnt_be_u16(gvar, 12)? as usize;
+    let flags = sfnt_be_u16(gvar, 14)?;
+    let data_array_offset = sfnt_be_u32(gvar, 16)? as usize;
+    // Shared tuple records must lie inside the table.
+    let shared_len = shared_count.checked_mul(axis_count)?.checked_mul(2)?;
+    let shared_end = shared_tuples_offset.checked_add(shared_len)?;
+    if shared_end > gvar.len() {
+        return None;
+    }
+    // The glyph-variation data array must start inside the table.
+    if data_array_offset > gvar.len() {
+        return None;
+    }
+    // The offsets array (glyph_count + 1 entries) sits right after the
+    // 20-byte header in the parser's stream and must fit as well.
+    let long_offsets = flags & 1 == 1;
+    let entry_size = if long_offsets { 4 } else { 2 };
+    let offsets_len = glyph_count.checked_add(1)?.checked_mul(entry_size)?;
+    if 20usize.checked_add(offsets_len)? > gvar.len() {
+        return None;
+    }
+    Some(GvarInfo {
+        axis_count,
+        shared_tuples_offset,
+        glyph_count,
+        long_offsets,
+        data_array_offset,
+    })
+}
+
+/// Normalized-coordinate count the parser outlines with (`coords`
+/// len): the fvar axis count (capped at 64) when `fvar` parses, else
+/// 0. Every coordinate is the default (0) here — this crate never
+/// calls `set_variation`.
+fn fvar_coords_len(fvar: Option<&[u8]>) -> usize {
+    let Some(fvar) = fvar else { return 0 };
+    if sfnt_be_u32(fvar, 0) != Some(0x0001_0000) {
+        return 0;
+    }
+    let Some(axes_offset) = sfnt_be_u16(fvar, 4).map(|v| v as usize) else {
+        return 0;
+    };
+    let Some(axis_count) = sfnt_be_u16(fvar, 8) else {
+        return 0;
+    };
+    if axis_count == 0 {
+        return 0;
+    }
+    let axes_len = (axis_count as usize).checked_mul(20).unwrap_or(usize::MAX);
+    if axes_offset
+        .checked_add(axes_len)
+        .is_none_or(|e| e > fvar.len())
+    {
+        return 0;
+    }
+    (axis_count as usize).min(64)
+}
+
+/// Glyph `gid`'s variation-data range within the `gvar` slice
+/// (offsets are relative to the data array), mirroring the parser's
+/// short (value ×2) / long offset arrays.
+fn gvar_glyph_range(gvar: &[u8], info: &GvarInfo, gid: u32) -> Option<(usize, usize)> {
+    if gid as usize >= info.glyph_count {
+        return None;
+    }
+    let read_off = |idx: u32| -> Option<usize> {
+        let at = 20usize.checked_add((idx as usize).checked_mul(if info.long_offsets {
+            4
+        } else {
+            2
+        })?)?;
+        if info.long_offsets {
+            sfnt_be_u32(gvar, at).map(|v| v as usize)
+        } else {
+            sfnt_be_u16(gvar, at).map(|v| v as usize * 2)
+        }
+    };
+    let start = info.data_array_offset.checked_add(read_off(gid)?)?;
+    let end = info.data_array_offset.checked_add(read_off(gid + 1)?)?;
+    if start > end || end > gvar.len() {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Parses one packed-point-numbers blob at `at` (ttf-parser
+/// `PackedPointsIter::new`): `(has_points, bytes_consumed)`. `has` is
+/// false only for a zero count ("no points"); malformed runs
+/// (overrun/undersized buffer) fail like the parser.
+fn gvar_packed_points(data: &[u8], at: usize) -> Option<(bool, usize, usize)> {
+    let b1 = *data.get(at)?;
+    let (count, mut p) = if b1 & 0x80 != 0 {
+        let b2 = *data.get(at.checked_add(1)?)?;
+        (
+            (((b1 & 0x7f) as usize) << 8) | b2 as usize,
+            at.checked_add(2)?,
+        )
+    } else {
+        (b1 as usize, at.checked_add(1)?)
+    };
+    if count == 0 {
+        return Some((false, p - at, 0));
+    }
+    // Points-data start (past the 1-2 byte count header): the parser
+    // bounds the packed data length from here (`s.offset() - start`),
+    // so a 65535-byte data block behind a 2-byte header is valid.
+    let data_start = p;
+    let mut i = 0usize;
+    while i < count {
+        let control = *data.get(p)?;
+        p += 1;
+        let run = ((control & 0x7f) as usize) + 1;
+        let adv = if control & 0x80 != 0 {
+            run.checked_mul(2)?
+        } else {
+            run
+        };
+        data.get(p..p.checked_add(adv)?)?;
+        p = p.checked_add(adv)?;
+        i = i.checked_add(run)?;
+    }
+    if i > count || p - data_start > u16::MAX as usize {
+        return None;
+    }
+    Some((true, p - at, i))
+}
+
+/// Tuple scalar at the all-zero instance coordinates (ttf-parser
+/// `parse_tuple_variation_header` with `v == 0` on every axis; raw
+/// F2DOT14 values keep the ratios exact). Peak-0 tuples keep scalar
+/// 1; non-intermediate non-zero peaks are out of range at `v == 0`.
+fn gvar_scalar_zero(peak: &[i16], start: Option<&[i16]>, end: Option<&[i16]>) -> f32 {
+    let mut scalar = 1.0f32;
+    for (ax, &peak_v) in peak.iter().enumerate() {
+        if peak_v == 0 {
+            continue;
+        }
+        if let (Some(s), Some(e)) = (start, end) {
+            let (s, e) = (s[ax], e[ax]);
+            if s > peak_v || peak_v > e || (s < 0 && e > 0) {
+                continue;
+            }
+            if 0 < s || 0 > e {
+                return 0.0;
+            }
+            if 0 < peak_v {
+                if peak_v != s {
+                    scalar *= (0 - s) as f32 / (peak_v - s) as f32;
+                }
+            } else if peak_v != e {
+                scalar *= (e - 0) as f32 / (e - peak_v) as f32;
+            }
+        } else {
+            return 0.0;
+        }
+    }
+    scalar
+}
+
+/// Work estimate for one glyph instance's `gvar` outline: active
+/// tuples (scalar > 0 at the default coordinates — peak-0 tuples are
+/// always active) times the glyph's point count (+ phantom points),
+/// squared for tuples carrying point numbers (shared or private),
+/// whose unreferenced points drive `infer_deltas` contour rescans in
+/// the parser. Header/data shapes the parser would refuse return the
+/// work accumulated so far (the outline then fails closed in the
+/// parser, bounded by the headers actually walked).
+fn gvar_work_for_glyph(
+    gvar: &[u8],
+    info: &GvarInfo,
+    coords_len: usize,
+    gid: u32,
+    points_len: usize,
+) -> u64 {
+    // Coordinate-count mismatch makes the parser's variation parse
+    // fail before any tuple work happens.
+    if coords_len != info.axis_count {
+        return 0;
+    }
+    let Some((ds, de)) = gvar_glyph_range(gvar, info, gid) else {
+        return 0;
+    };
+    if ds == de {
+        return 0;
+    }
+    let d = &gvar[ds..de];
+    let (Some(count_raw), Some(data_offset)) = (sfnt_be_u16(d, 0), sfnt_be_u16(d, 2)) else {
+        return 0;
+    };
+    let tuple_count = (count_raw & 0x0fff) as usize;
+    if tuple_count == 0 {
+        return 0;
+    }
+    let mut ser = data_offset as usize;
+    let mut shared_has_points = false;
+    let mut shared_point_count = 0usize;
+    if count_raw & 0x8000 != 0 {
+        match gvar_packed_points(d, ser) {
+            Some((has, consumed, points)) => {
+                shared_has_points = has;
+                shared_point_count = points;
+                ser += consumed;
+            }
+            None => return 0,
+        }
+    }
+    let points = points_len.saturating_add(4) as u64;
+    let read_tuple = |buf: &[u8], at: usize| -> Option<Vec<i16>> {
+        let mut out = Vec::with_capacity(info.axis_count);
+        for k in 0..info.axis_count {
+            out.push(sfnt_be_u16(buf, at.checked_add(k.checked_mul(2)?)?).map(|v| v as i16)?);
+        }
+        Some(out)
+    };
+    let mut pos = 4usize;
+    let mut work = 0u64;
+    for _ in 0..tuple_count {
+        // The parser walks every tuple header (`parse_variation_tuples`)
+        // whether or not its scalar ends up positive, reading the peak
+        // coordinate set (plus start/end sets for intermediate tuples)
+        // and evaluating the scalar over every axis: at the 64-axis cap
+        // that is up to 3 coord sets × 64 reads plus the scalar pass per
+        // tuple, so charge axes × coord-sets (peak + optional
+        // intermediate pair + the scalar evaluation pass), never a flat
+        // 1 per tuple.
+        let (Some(slen), Some(tidx)) = (sfnt_be_u16(d, pos), sfnt_be_u16(d, pos + 2)) else {
+            return work;
+        };
+        pos += 4;
+        let embedded = tidx & 0x8000 != 0;
+        let intermediate = tidx & 0x4000 != 0;
+        let coord_sets = 2u64 + if intermediate { 2 } else { 0 };
+        work = work.saturating_add(
+            1u64.saturating_add((info.axis_count as u64).saturating_mul(coord_sets)),
+        );
+        if work > MAX_GVAR_WORK {
+            return work;
+        }
+        let private_points = tidx & 0x2000 != 0;
+        let index = (tidx & 0x0fff) as usize;
+        let peak = if embedded {
+            let Some(p) = read_tuple(d, pos) else {
+                return work;
+            };
+            pos += info.axis_count * 2;
+            p
+        } else {
+            let at = info.shared_tuples_offset.checked_add(
+                index
+                    .checked_mul(info.axis_count)
+                    .and_then(|v| v.checked_mul(2))
+                    .unwrap_or(usize::MAX),
+            );
+            let Some(at) = at else { return work };
+            // Shared records live in the `gvar` table, not in this
+            // glyph's variation-data slice.
+            let Some(p) = read_tuple(gvar, at) else {
+                return work;
+            };
+            p
+        };
+        let (start_t, end_t) = if intermediate {
+            let (Some(s), Some(e)) = (read_tuple(d, pos), read_tuple(d, pos + info.axis_count * 2))
+            else {
+                return work;
+            };
+            pos += info.axis_count * 4;
+            (Some(s), Some(e))
+        } else {
+            (None, None)
+        };
+        let scalar = gvar_scalar_zero(&peak, start_t.as_deref(), end_t.as_deref());
+        if scalar > 0.0 {
+            let (has_points, referenced) = if private_points {
+                match gvar_packed_points(d, ser) {
+                    Some((has, _, count)) => (has, count as u64),
+                    None => return work,
+                }
+            } else {
+                (shared_has_points, shared_point_count as u64)
+            };
+            let per = if has_points {
+                points.saturating_mul(points)
+            } else {
+                points
+            };
+            // The parser's `point_numbers.clone().count()` scan walks
+            // every referenced point per active tuple evaluation
+            // (4095 peak-0 tuples × 32767 shared points ≈ 134M
+            // iterations the point-count charge alone missed), on top
+            // of the per-point `infer_deltas` contour rescans `per`
+            // approximates.
+            work = work.saturating_add(per).saturating_add(referenced);
+            if work > MAX_GVAR_WORK {
+                return work;
+            }
+        }
+        ser = ser.saturating_add(slen as usize);
+    }
+    work
+}
+
+fn glyph_expansion_exceeds_cap_in_face(
+    data: &[u8],
+    base: usize,
+    glyph_id: u32,
+    work: &mut u64,
+    memo: &mut CffIndexMemo,
+) -> bool {
+    // Table selection mirrors ttf-parser's `Face::outline_glyph`:
+    // it outlines from `glyf` only when the `loca` table parses
+    // (built from head format + maxp glyph count in `parse_tables`),
+    // else from `CFF `, else `CFF2`. A glyf record whose loca is
+    // missing/invalid (bad format, no glyph count, or an entry count
+    // past `u16::MAX`) must therefore fall through to the CFF
+    // checks instead of failing open — but the glyf walk below still
+    // runs when its basics are present (its per-glyph loca bounds
+    // mirror the parser's truncated-loca tolerance), so a
+    // truncated-loca composite bomb with no CFF table stays bounded
+    // too, and its `gvar` work is charged below.
+    // One directory scan per face (memoised across glyphs in the
+    // per-rasterize cache) instead of a full record walk per tag.
+    let (dir, dir_work) = memo.sfnt_directory(data, base);
+    *work = work.saturating_add(dir_work);
+    let table = |tag: &[u8; 4]| dir.get(tag).copied().flatten();
+    let glyf_range = table(b"glyf");
+    let loca_range = table(b"loca");
+    let head_range = table(b"head");
+    let maxp_range = table(b"maxp");
+    let num_glyphs_opt = maxp_range.and_then(|(off, _)| sfnt_be_u16(data, off + 4));
+    let loc_format_opt = head_range
+        .and_then(|(off, _)| sfnt_be_u16(data, off + 50))
+        .map(|v| v as i16);
+    // Mirror ttf-parser's `loca::Table::parse`: it refuses a loca whose
+    // entry count exceeds `u16::MAX` (`u16::try_from(actual_total)`), but
+    // a *truncated* loca still parses — the entry total is
+    // `min(numGlyphs + 1, available)` (with `numGlyphs == u16::MAX`
+    // clamped to `numGlyphs`), so a glyph whose two entries lie inside
+    // the available prefix outlines through `glyf`/`gvar` exactly like a
+    // full loca. Only the oversized-entry-count case falls back to
+    // CFF/CFF2 in the parser, so the CFF expansion check below must run
+    // for it instead of trusting `glyf` alone. The old full-length
+    // requirement therefore also disabled the `gvar` charge below for
+    // truncated-loca faces the parser happily outlines (repeatable
+    // sub-pixel positions re-paid the tuple×points² work for free).
+    let glyf_usable = matches!(
+        (glyf_range, loca_range, num_glyphs_opt, loc_format_opt),
+        (Some(_), Some((loca_off, loca_end)), Some(n), Some(f))
+            if n > 0
+                && (f == 0 || f == 1)
+                && (loca_end - loca_off) / if f == 0 { 2 } else { 4 } <= u16::MAX as usize
+    );
+    // Normalized-coordinate count for `blend` scalar evaluation (and
+    // the `gvar` charge below): the parser outlines at the face's
+    // fvar axis count, all-zero coordinates.
+    let gvar_coords_len = fvar_coords_len(table(b"fvar").map(|(off, end)| &data[off..end]));
+    let (cff_exceeds, cff_work) = if glyf_usable {
+        (false, 0)
+    } else {
+        let mut result = (false, 0u64);
+        for tag in [b"CFF ", b"CFF2"] {
+            if let Some((cff_off, cff_end)) = table(tag) {
+                let (exceeds, w) = cff_expansion_exceeds_cap_charged_memo(
+                    &data[cff_off..cff_end],
+                    glyph_id,
+                    memo,
+                    gvar_coords_len,
+                );
+                result.1 = result.1.saturating_add(w);
+                if exceeds {
+                    result.0 = true;
+                    break;
+                }
+            }
+        }
+        result
+    };
+    *work = work.saturating_add(cff_work);
+    let Some((glyf_off, glyf_end)) = glyf_range else {
+        // No glyf table: a CFF/CFF2 face bounds its charstring
+        // expansion instead (see `cff_expansion_exceeds_cap_charged`).
+        return cff_exceeds;
+    };
+    let Some((loca_off, loca_end)) = loca_range else {
+        return cff_exceeds;
+    };
+    let Some((head_off, _)) = head_range else {
+        return cff_exceeds;
+    };
+    let Some((maxp_off, _)) = maxp_range else {
+        return cff_exceeds;
+    };
+    let Some(num_glyphs) = sfnt_be_u16(data, maxp_off + 4) else {
+        return cff_exceeds;
+    };
+    if num_glyphs == 0 || glyph_id >= num_glyphs as u32 {
+        return cff_exceeds;
+    }
+    let loc_format = sfnt_be_u16(data, head_off + 50).map(|v| v as i16);
+    let glyph_range = |gid: u32| -> Option<(usize, usize)> {
+        // Mirror the parser's loca table: entries must lie inside the
+        // declared `loca` table and the glyph id inside `numGlyphs`.
+        // Reading past either (into whatever table follows) invented
+        // glyph ranges the parser never sees — charging expansion for
+        // bytes that are not glyph data at all.
+        if gid >= num_glyphs as u32 {
+            return None;
+        }
+        let (a, b) = match loc_format {
+            Some(0) => {
+                let at0 = loca_off.checked_add(2usize.checked_mul(gid as usize)?)?;
+                let at1 = at0.checked_add(2)?;
+                if at1.checked_add(2)? > loca_end {
+                    return None;
+                }
+                (
+                    sfnt_be_u16(data, at0)? as usize * 2,
+                    sfnt_be_u16(data, at1)? as usize * 2,
+                )
+            }
+            Some(1) => {
+                let at0 = loca_off.checked_add(4usize.checked_mul(gid as usize)?)?;
+                let at1 = at0.checked_add(4)?;
+                if at1.checked_add(4)? > loca_end {
+                    return None;
+                }
+                (
+                    sfnt_be_u32(data, at0)? as usize,
+                    sfnt_be_u32(data, at1)? as usize,
+                )
+            }
+            _ => return None,
+        };
+        let start = glyf_off.checked_add(a)?;
+        let end = glyf_off.checked_add(b)?;
+        if start > end || end > glyf_end {
+            return None;
+        }
+        Some((start, end))
+    };
+    // Variable-font `gvar` path: when the parser outlines through
+    // `gvar` (glyf usable + a parseable `gvar` table), tuple×point
+    // work is charged (and capped) per expanded instance below,
+    // before `outline()` runs it.
+    let gvar_range_opt = if glyf_usable { table(b"gvar") } else { None };
+    let gvar_parsed = gvar_range_opt.and_then(|(off, end)| gvar_parse(&data[off..end]));
+    let mut gvar_work_total: u64 = 0;
+    let mut visited = 0usize;
+    // Component references *pushed* so far (root included): bounding
+    // pushes, not just pops, caps the stack itself — one glyph record
+    // can carry length/4 components, so counting only on pop let the
+    // stack grow by that many entries per visited glyph (unbounded
+    // allocation in the pre-check itself) before the pop cap fired.
+    let mut pushed = 1usize;
+    let mut expanded_points = 0usize;
+    let mut stack = vec![glyph_id];
+    while let Some(gid) = stack.pop() {
+        visited += 1;
+        if visited > MAX_EXPANDED_GLYPH_COMPONENTS {
+            return true;
+        }
+        let Some((start, end)) = glyph_range(gid) else {
+            continue;
+        };
+        *work = work
+            .saturating_add(end.saturating_sub(start) as u64)
+            .saturating_add(16);
+        if end.saturating_sub(start) < 10 {
+            continue;
+        }
+        let contours = sfnt_be_u16(data, start).map(|v| v as i16);
+        match contours {
+            // Simple glyph: charge its point count (last endPt + 1) per
+            // reference, so a 65535-point glyph referenced repeatedly
+            // expands past the bound in the pre-check, not after parse.
+            // The charge mirrors ttf-parser's `points_total = last + 1`:
+            // its endpoints iterator saturates on non-monotonic endPts
+            // and the point iterator stops after `points_total`
+            // points, so a non-monotonic array cannot make the parser
+            // emit more points than the last endpoint charges here.
+            // The endpoints array must lie inside this glyph's own
+            // range: the parser rejects a truncated array outright, so
+            // refuse rather than charge a value read from whatever
+            // glyph/table bytes follow.
+            Some(c) if c > 0 => {
+                let n = c as usize;
+                let array_len = n
+                    .checked_mul(2)
+                    .and_then(|b| b.checked_add(10))
+                    .unwrap_or(usize::MAX);
+                if array_len > end.saturating_sub(start) {
+                    return true;
+                }
+                if let Some(last) = sfnt_be_u16(data, start + 10 + 2 * (n - 1)) {
+                    expanded_points = expanded_points.saturating_add(last as usize + 1);
+                    if expanded_points > MAX_EXPANDED_GLYPH_POINTS {
+                        return true;
+                    }
+                    if let (Some(info), Some((go, ge))) = (&gvar_parsed, gvar_range_opt) {
+                        let w = gvar_work_for_glyph(
+                            &data[go..ge],
+                            info,
+                            gvar_coords_len,
+                            gid,
+                            last as usize + 1,
+                        );
+                        *work = work.saturating_add(w);
+                        gvar_work_total = gvar_work_total.saturating_add(w);
+                        if gvar_work_total > MAX_GVAR_WORK {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Some(c) if c < 0 => {}
+            _ => continue,
+        }
+        // Composite glyph: walk component records (flags, glyph id, args,
+        // optional scale), pushing each referenced glyph for expansion.
+        // Consumption mirrors ttf-parser's composite iterator exactly
+        // (the parser `ab_glyph` actually expands through), not the
+        // spec text: argument bytes are read only when
+        // ARGS_ARE_XY_VALUES (0x0002) is set — word args (0x0001) 4
+        // bytes, byte args 2 — and point-number arguments (0x0002
+        // clear) consume nothing, so the next record starts right
+        // after the glyph id. Always consuming 2/4 argument bytes
+        // desynced this walk from the parser on XY-clear records: the
+        // parser's next component (a nested composite bomb) sat at
+        // the offset this walk skipped as "arguments". Scale-flag
+        // precedence likewise mirrors the iterator: two-by-two
+        // (0x0080, 8 bytes) wins over x-and-y scale (0x0040, 4) over
+        // uniform scale (0x0008, 2) when several bits are set. A
+        // record extending past the glyph end is dropped by the
+        // parser (its stream read fails and the component is never
+        // yielded), so it is not pushed here either.
+        if !matches!(contours, Some(c) if c < 0) {
+            continue;
+        }
+        let mut p = start + 10;
+        let mut comp_count = 0usize;
+        loop {
+            let Some(record_end) = p.checked_add(4).filter(|e| *e <= end) else {
+                break;
+            };
+            let (Some(flags), Some(comp)) = (sfnt_be_u16(data, p), sfnt_be_u16(data, p + 2)) else {
+                break;
+            };
+            let args_len = if flags & 0x0002 == 0 {
+                0
+            } else if flags & 0x0001 != 0 {
+                4
+            } else {
+                2
+            };
+            let scale_len = if flags & 0x0080 != 0 {
+                8
+            } else if flags & 0x0040 != 0 {
+                4
+            } else if flags & 0x0008 != 0 {
+                2
+            } else {
+                0
+            };
+            let total = 4 + args_len + scale_len;
+            if record_end.checked_add(total - 4).is_none_or(|e| e > end) {
+                break;
+            }
+            pushed += 1;
+            comp_count += 1;
+            if pushed > MAX_EXPANDED_GLYPH_COMPONENTS {
+                return true;
+            }
+            stack.push(comp as u32);
+            p += total;
+            if flags & 0x0020 == 0 {
+                break;
+            }
+        }
+        // Composite `gvar` work is per component (the parser's
+        // `points_len` for a composite glyph), charged like the
+        // simple-glyph arm above.
+        if let (Some(info), Some((go, ge))) = (&gvar_parsed, gvar_range_opt) {
+            let w = gvar_work_for_glyph(&data[go..ge], info, gvar_coords_len, gid, comp_count);
+            *work = work.saturating_add(w);
+            gvar_work_total = gvar_work_total.saturating_add(w);
+            if gvar_work_total > MAX_GVAR_WORK {
+                return true;
+            }
+        }
+    }
+    cff_exceeds
+}
+
+/// One CFF INDEX, parsed lazily per item like ttf-parser's
+/// `parse_index`: the raw offset table and the offset just past the
+/// index are recorded, and each entry's byte range is computed on
+/// demand by [`CffIndex::item`]. A malformed entry (zero first/next
+/// offset, non-monotonic, out of table, unreadable offset bytes)
+/// invalidates only that item — unused malformed entries must not
+/// disable the whole precheck. `after` is `None` only when the
+/// following structure cannot be located at all (last offset
+/// unreadable or past the buffer), which fails open at the caller.
+struct CffIndex {
+    count: usize,
+    data_start: usize,
+    offsets: CffOffsets,
+    after: Option<usize>,
+    /// Offset-table entries actually scanned while parsing this INDEX
+    /// (the allocation + per-entry read work). Charged to the caller's
+    /// raster budget by the expansion precheck: re-parsing a 65535-entry
+    /// INDEX per glyph id previously cost the budget nothing, so many
+    /// distinct glyph ids re-paid the scan for free.
+    scan_work: u64,
+}
+
+/// How a `CffIndex`'s offset table is stored. The u16-count CFF1 path
+/// materialises (count ≤ 65535, bounded); the u32-count CFF2 path
+/// streams: only the header facts are kept and each requested entry's
+/// offset is read on demand from the table bytes in `item()`, so a
+/// crafted ~64 MB offset table no longer allocates ~1 GB of
+/// `Vec<Option<usize>>` before the memo budget caps apply.
+enum CffOffsets {
+    Materialized(Vec<Option<usize>>),
+    Streamed {
+        offsets_start: usize,
+        off_size: usize,
+        /// Entries whose bytes lie inside the buffer (≤ count + 1).
+        available: usize,
+    },
+}
+
+impl CffIndex {
+    /// Raw offset-table entry `idx` (0-based over `count + 1` entries),
+    /// read on demand for streamed indexes.
+    fn offset_at(&self, data: &[u8], idx: usize) -> Option<usize> {
+        match &self.offsets {
+            CffOffsets::Materialized(offsets) => offsets.get(idx).copied().flatten(),
+            CffOffsets::Streamed {
+                offsets_start,
+                off_size,
+                available,
+            } => {
+                if idx >= *available {
+                    return None;
+                }
+                let at = offsets_start.checked_add(idx.checked_mul(*off_size)?)?;
+                let bytes = data.get(at..at.checked_add(*off_size)?)?;
+                let mut v = 0usize;
+                for &b in bytes {
+                    v = (v << 8) | b as usize;
+                }
+                Some(v)
+            }
+        }
+    }
+
+    /// Byte range of entry `idx` (absolute in the CFF table), or
+    /// `None` when this entry alone is malformed.
+    fn item(&self, data: &[u8], idx: usize) -> Option<(usize, usize)> {
+        let raw_start = self.offset_at(data, idx)?;
+        let raw_end = self.offset_at(data, idx + 1)?;
+        if raw_start == 0 || raw_end == 0 {
+            return None;
+        }
+        let s = self.data_start.checked_add(raw_start - 1)?;
+        let e = self.data_start.checked_add(raw_end - 1)?;
+        if s > e || e > data.len() {
+            return None;
+        }
+        Some((s, e))
+    }
+}
+
+/// Per-`rasterize` memo of parsed CFF INDEX offset tables, keyed by
+/// `(table pointer, index start, is-u32-count)`: many distinct glyph ids
+/// in one text layer re-parse the same Name/Top/String/Global/CharStrings
+/// (and local-subr) indexes, each up to 65535 scanned entries — without
+/// the memo every glyph id paid that allocation again. The font buffers
+/// behind a memo key stay alive for the whole `rasterize` call that owns
+/// the cache (the primary font by reference, fallbacks as statics), so a
+/// pointer key cannot alias a different buffer within the call. A miss
+/// charges its scanned entries (×4, like expanded ops); a hit charges a
+/// flat 1. Retained tables are capped by entry and total scanned entries.
+struct CffIndexMemo {
+    map: HashMap<(usize, usize, bool), Rc<CffIndex>>,
+    scanned_entries: u64,
+    enabled: bool,
+    /// Parsed sfnt table directories by `(data ptr, face base)`: a face
+    /// check looks up ~6 tags, and rescanning up to 65535 directory
+    /// records per tag per glyph froze on crafted faces.
+    sfnt_dirs: HashMap<(usize, usize), Rc<HashMap<[u8; 4], Option<(usize, usize)>>>>,
+    /// Insertion/access order of `sfnt_dirs` keys (oldest first) for
+    /// eviction once the aggregate retained-record cap is reached.
+    sfnt_dir_order: std::collections::VecDeque<(usize, usize)>,
+    /// Total directory records retained across `sfnt_dirs` (sum of the
+    /// per-face map lengths): the entry cap alone (64 faces) retained
+    /// 64 × 65535 records — hundreds of MB from a ~1 MB crafted TTC —
+    /// per `rasterize` call.
+    sfnt_dir_records: usize,
+}
+
+/// The memo owned by an `OutlineCache` is enabled; the standalone
+/// precheck entry points build a disabled one so their charges reflect
+/// a cold parse.
+impl Default for CffIndexMemo {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            scanned_entries: 0,
+            enabled: true,
+            sfnt_dirs: HashMap::new(),
+            sfnt_dir_order: std::collections::VecDeque::new(),
+            sfnt_dir_records: 0,
+        }
+    }
+}
+
+/// Retained sfnt directories per memo (in addition to the aggregate
+/// record cap below, which is the binding constraint for TTC faces
+/// with near-65535-record directories).
+const SFNT_DIR_MEMO_MAX_DIRS: usize = 64;
+/// Total directory records retained across all memoised sfnt
+/// directories plus the CFF INDEX scan budget: one 65535-record
+/// directory is a few MB of map entries, so this bounds the memo to
+/// a handful of MB even for a 64-face crafted TTC.
+const SFNT_DIR_MEMO_MAX_RECORDS: usize = 65_535;
+const CFF_INDEX_MEMO_MAX_ENTRIES: usize = 128;
+const CFF_INDEX_MEMO_MAX_SCANNED: u64 = 4_000_000;
+/// Budget units charged per INDEX offset entry scanned on a memo miss.
+const CFF_INDEX_WORK_PER_ENTRY: u64 = 4;
+
+impl CffIndexMemo {
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self {
+            map: HashMap::new(),
+            scanned_entries: 0,
+            enabled: false,
+            sfnt_dirs: HashMap::new(),
+            sfnt_dir_order: std::collections::VecDeque::new(),
+            sfnt_dir_records: 0,
+        }
+    }
+
+    /// The parsed sfnt directory of the face at `base` in `data`, plus
+    /// the budget charge (records scanned on a miss, flat 1 on a hit).
+    fn sfnt_directory(
+        &mut self,
+        data: &[u8],
+        base: usize,
+    ) -> (Rc<HashMap<[u8; 4], Option<(usize, usize)>>>, u64) {
+        let key = (data.as_ptr() as usize, base);
+        if self.enabled {
+            if let Some(dir) = self.sfnt_dirs.get(&key) {
+                // Refresh recency so eviction drops the least recently
+                // used directory first.
+                if let Some(pos) = self.sfnt_dir_order.iter().position(|k| *k == key) {
+                    if let Some(k) = self.sfnt_dir_order.remove(pos) {
+                        self.sfnt_dir_order.push_back(k);
+                    }
+                }
+                return (dir.clone(), 1);
+            }
+        }
+        let (dir, scanned) = sfnt_parse_directory(data, base);
+        let records = dir.len();
+        let rc = Rc::new(dir);
+        if self.enabled && records <= SFNT_DIR_MEMO_MAX_RECORDS {
+            // Aggregate record cap: evict oldest directories until the
+            // new one fits (total retained records and directory count).
+            while self.sfnt_dir_records.saturating_add(records) > SFNT_DIR_MEMO_MAX_RECORDS
+                || self.sfnt_dirs.len() >= SFNT_DIR_MEMO_MAX_DIRS
+            {
+                let Some(old_key) = self.sfnt_dir_order.pop_front() else {
+                    break;
+                };
+                if let Some(old) = self.sfnt_dirs.remove(&old_key) {
+                    self.sfnt_dir_records = self.sfnt_dir_records.saturating_sub(old.len());
+                }
+            }
+            if self.sfnt_dir_records.saturating_add(records) <= SFNT_DIR_MEMO_MAX_RECORDS
+                && self.sfnt_dirs.len() < SFNT_DIR_MEMO_MAX_DIRS
+            {
+                self.sfnt_dir_records = self.sfnt_dir_records.saturating_add(records);
+                self.sfnt_dir_order.push_back(key);
+                self.sfnt_dirs.insert(key, rc.clone());
+            }
+        }
+        (rc, scanned)
+    }
+
+    /// The INDEX at `start` in `data` (`cff2` selects the u32 count),
+    /// plus the budget charge for obtaining it.
+    fn index(&mut self, data: &[u8], start: usize, cff2: bool) -> (Option<Rc<CffIndex>>, u64) {
+        let key = (data.as_ptr() as usize, start, cff2);
+        if self.enabled {
+            if let Some(idx) = self.map.get(&key) {
+                return (Some(idx.clone()), 1);
+            }
+        }
+        let parsed = if cff2 {
+            cff_index_u32(data, start)
+        } else {
+            cff_index(data, start)
+        };
+        let Some(idx) = parsed else {
+            return (None, 1);
+        };
+        let charge = idx.scan_work.saturating_mul(CFF_INDEX_WORK_PER_ENTRY);
+        if self.enabled
+            && self.map.len() < CFF_INDEX_MEMO_MAX_ENTRIES
+            && self.scanned_entries.saturating_add(idx.scan_work) <= CFF_INDEX_MEMO_MAX_SCANNED
+        {
+            self.scanned_entries = self.scanned_entries.saturating_add(idx.scan_work);
+            let rc = Rc::new(idx);
+            self.map.insert(key, rc.clone());
+            return (Some(rc), charge);
+        }
+        (Some(Rc::new(idx)), charge)
+    }
+}
+
+fn cff_index(data: &[u8], start: usize) -> Option<CffIndex> {
+    let count = sfnt_be_u16(data, start)? as usize;
+    if count == 0 {
+        return Some(CffIndex {
+            count: 0,
+            data_start: start.checked_add(2)?,
+            offsets: CffOffsets::Materialized(Vec::new()),
+            after: start.checked_add(2),
+            scan_work: 1,
+        });
+    }
+    let off_size = *data.get(start.checked_add(2)?)? as usize;
+    if !(1..=4).contains(&off_size) {
+        return None;
+    }
+    let offsets_start = start.checked_add(3)?;
+    let data_start = offsets_start
+        .checked_add((count + 1).checked_mul(off_size)?)
+        .unwrap_or(usize::MAX);
+    let mut offsets = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        let raw = offsets_start
+            .checked_add(i.checked_mul(off_size)?)
+            .and_then(|at| {
+                let bytes = data.get(at..at.checked_add(off_size)?)?;
+                let mut v = 0usize;
+                for &b in bytes {
+                    v = (v << 8) | b as usize;
+                }
+                Some(v)
+            });
+        offsets.push(raw);
+    }
+    // Offset just past the index data (from the last raw offset,
+    // zero meaning empty data at `data_start`); `None` when the
+    // next structure cannot be located.
+    let after = match offsets.last().copied().flatten() {
+        Some(0) => (data_start <= data.len()).then_some(data_start),
+        Some(last) => data_start
+            .checked_add(last - 1)
+            .filter(|e| *e <= data.len()),
+        None => None,
+    };
+    Some(CffIndex {
+        count,
+        data_start,
+        offsets: CffOffsets::Materialized(offsets),
+        after,
+        scan_work: count as u64 + 1,
+    })
+}
+
+/// CFF2 INDEX (ttf-parser `parse_index::<u32>`): the count is a `u32`
+/// instead of the CFF1 `u16`. A count of 0 or `u32::MAX` is the empty
+/// index. The offset table is streamed (see `CffOffsets`): entries are
+/// read on demand in `item()`, so a crafted huge count allocates
+/// nothing past the header — the entries beyond the buffer read as
+/// malformed (`None`) items, exactly like unreadable CFF1 entries.
+fn cff_index_u32(data: &[u8], start: usize) -> Option<CffIndex> {
+    let count_raw = sfnt_be_u32(data, start)?;
+    let after_count = start.checked_add(4)?;
+    if count_raw == 0 || count_raw == u32::MAX {
+        return Some(CffIndex {
+            count: 0,
+            data_start: after_count,
+            offsets: CffOffsets::Materialized(Vec::new()),
+            after: Some(after_count),
+            scan_work: 1,
+        });
+    }
+    let count = count_raw as usize;
+    let off_size = *data.get(after_count)? as usize;
+    if !(1..=4).contains(&off_size) {
+        return None;
+    }
+    let offsets_start = after_count.checked_add(1)?;
+    let data_start = offsets_start
+        .checked_add((count + 1).checked_mul(off_size)?)
+        .unwrap_or(usize::MAX);
+    // Entries whose bytes lie inside the buffer. The offsets are NOT
+    // materialised: `available` is pure arithmetic, the last entry is
+    // read on demand below, and `item()` streams each requested entry.
+    // `scan_work` keeps counting the entries in the buffer so the
+    // memo/raster budget charges exactly as before (the memo retains
+    // only the streamed header, but the charge bounds table sizes).
+    let available = (data.len().saturating_sub(offsets_start) / off_size).min(count + 1);
+    // Entries past the buffer are present in count but unreadable:
+    // `item()` past `available` reads as a malformed entry, matching
+    // the parser's refusal of the table.
+    let scanned_all = available == count + 1;
+    let after = if scanned_all {
+        // Only the last offset locates the following structure; read
+        // just that entry instead of scanning the whole table.
+        let last_at = offsets_start + count * off_size;
+        let last = data.get(last_at..last_at + off_size).map(|bytes| {
+            let mut v = 0usize;
+            for &b in bytes {
+                v = (v << 8) | b as usize;
+            }
+            v
+        });
+        match last {
+            Some(0) => (data_start <= data.len()).then_some(data_start),
+            Some(last) => data_start
+                .checked_add(last - 1)
+                .filter(|e| *e <= data.len()),
+            None => None,
+        }
+    } else {
+        None
+    };
+    Some(CffIndex {
+        count,
+        data_start,
+        offsets: CffOffsets::Streamed {
+            offsets_start,
+            off_size,
+            available,
+        },
+        after,
+        scan_work: if scanned_all {
+            count as u64 + 1
+        } else {
+            available as u64
+        },
+    })
+}
+
+/// One DICT/Type2 number at `*i` (both encodings share these ranges),
+/// advancing `*i` past it.
+fn cff_number(data: &[u8], i: &mut usize) -> Option<f64> {
+    let b = *data.get(*i)?;
+    match b {
+        28 => {
+            let bytes = data.get(*i + 1..*i + 3)?;
+            let v = i16::from_be_bytes([bytes[0], bytes[1]]) as f64;
+            *i += 3;
+            Some(v)
+        }
+        32..=246 => {
+            *i += 1;
+            Some(b as f64 - 139.0)
+        }
+        247..=250 => {
+            let n = *data.get(*i + 1)? as f64;
+            *i += 2;
+            Some((b - 247) as f64 * 256.0 + n + 108.0)
+        }
+        251..=254 => {
+            let n = *data.get(*i + 1)? as f64;
+            *i += 2;
+            Some(-((b - 251) as f64 * 256.0 + n + 108.0))
+        }
+        255 => {
+            let bytes = data.get(*i + 1..*i + 5)?;
+            // Fixed16.16 converts through f32 in the parser
+            // (`Fixed(n as f32 / 65536.0)` on its f32 argument stack): an
+            // exact-f64 value here truncates differently at integer
+            // boundaries a large Fixed sits just below (f32 rounds it up
+            // to the integer), shifting a following subr/seac/blend
+            // operand by one versus the outline the parser executes.
+            let v = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32 / 65536.0;
+            *i += 5;
+            Some(f64::from(v))
+        }
+        _ => None,
+    }
+}
+
+/// One DICT number at `*i`: the Type2 ranges of [`cff_number`] plus
+/// the DICT-only encodings 29 (longint, i32) and 30 (real, nibble
+/// string) from ttf-parser's `parse_number`. The cursor advances
+/// only on success, so a malformed operand is non-fatal: callers
+/// drop it and resync one byte later instead of discarding the
+/// whole Top/Private scan. (255 is a reserved DICT operator, not a
+/// number — callers dispatch it as an operator before this.)
+fn cff_dict_number(data: &[u8], i: &mut usize) -> Option<f64> {
+    let b = *data.get(*i)?;
+    match b {
+        29 => {
+            let bytes = data.get(*i + 1..*i + 5)?;
+            let v = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64;
+            *i += 5;
+            Some(v)
+        }
+        30 => {
+            // Real number: nibble-encoded ASCII, `f` nibble ends it
+            // (the byte carrying it is consumed whole).
+            let mut j = *i + 1;
+            let mut text: Vec<u8> = Vec::new();
+            loop {
+                let byte = *data.get(j)?;
+                j += 1;
+                for nib in [byte >> 4, byte & 0x0f] {
+                    match nib {
+                        15 => {
+                            let s = std::str::from_utf8(&text).ok()?;
+                            let v = s.parse::<f64>().ok()?;
+                            *i = j;
+                            return Some(v);
+                        }
+                        0..=9 => text.push(b'0' + nib),
+                        10 => text.push(b'.'),
+                        11 => text.push(b'E'),
+                        12 => {
+                            text.push(b'E');
+                            text.push(b'-');
+                        }
+                        14 => text.push(b'-'),
+                        _ => return None,
+                    }
+                    if text.len() > 64 {
+                        return None;
+                    }
+                }
+            }
+        }
+        _ => cff_number(data, i),
+    }
+}
+
+/// Length-aware skip of one DICT number at `*i`, mirroring ttf-parser's
+/// `skip_number`: fixed-width payloads are skipped by length, and a
+/// real (30) is skipped to the byte carrying an `f` nibble regardless
+/// of nibble validity/length (invalid reals — nibble 13, unparseable
+/// text, past the 64-char float stack — are still consumed whole, so
+/// the following operator tokens stay aligned with the parser's
+/// operator search). `None` only when the payload runs past the
+/// buffer (truncated): the parser's operator search ends there.
+fn cff_dict_skip_number(data: &[u8], i: &mut usize) -> Option<()> {
+    let b = *data.get(*i)?;
+    match b {
+        28 => {
+            data.get(*i + 1..*i + 3)?;
+            *i += 3;
+        }
+        29 => {
+            data.get(*i + 1..*i + 5)?;
+            *i += 5;
+        }
+        30 => {
+            let mut j = *i + 1;
+            loop {
+                let byte = *data.get(j)?;
+                j += 1;
+                if byte >> 4 == 15 || byte & 0x0f == 15 {
+                    break;
+                }
+            }
+            *i = j;
+        }
+        32..=246 => {
+            *i += 1;
+        }
+        247..=254 => {
+            data.get(*i + 1)?;
+            *i += 2;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Outcome of reading one DICT number leniently (see
+/// [`cff_dict_skip_number`]): a strict value, a complete-but-invalid
+/// number (consumed whole, no value), or a truncated payload (the
+/// scan ends, retaining offsets found so far — the parser's operator
+/// search ends there instead of reinterpreting payload bytes as
+/// phantom operators that overwrite parsed offsets).
+enum DictNumber {
+    Value(f64),
+    Invalid,
+    Truncated,
+}
+
+fn cff_dict_number_lenient(data: &[u8], i: &mut usize) -> DictNumber {
+    let start = *i;
+    match cff_dict_number(data, i) {
+        Some(v) => DictNumber::Value(v),
+        None => {
+            let mut j = start;
+            match cff_dict_skip_number(data, &mut j) {
+                Some(()) => {
+                    *i = j;
+                    DictNumber::Invalid
+                }
+                None => DictNumber::Truncated,
+            }
+        }
+    }
+}
+
+/// One operator run of a DICT scan: operands are stored only up to the
+/// parser's arguments-buffer cap (ttf-parser `parse_operands` stops
+/// storing at the buffer length but keeps the operator search going),
+/// the total count is still tracked (exactly-one/two-operand forms
+/// fail closed when the run overflows the cap, exactly like the
+/// parser's truncated `operands_len == cap`), and a complete-but-
+/// invalid number poisons the run (the parser's `parse_number` fails
+/// for that operator's operands) without ending the scan. Numbers are
+/// always consumed by length, never rescanned byte-wise, so payload
+/// bytes can never be reinterpreted as phantom operators.
+struct DictRun {
+    operands: Vec<f64>,
+    total: usize,
+    invalid: bool,
+    cap: usize,
+}
+
+impl DictRun {
+    fn new(cap: usize) -> Self {
+        Self {
+            operands: Vec::new(),
+            total: 0,
+            invalid: false,
+            cap,
+        }
+    }
+    fn clear(&mut self) {
+        self.operands.clear();
+        self.total = 0;
+        self.invalid = false;
+    }
+    /// The stored operands when the run is exactly `n` valid operands
+    /// (parser `parse_offset`/`parse_range` shape), else `None`.
+    fn exact(&self, n: usize) -> Option<&[f64]> {
+        if self.invalid || self.total != n {
+            None
+        } else {
+            Some(&self.operands)
+        }
+    }
+    fn push(&mut self, v: f64) {
+        self.total = self.total.saturating_add(1);
+        if self.operands.len() < self.cap {
+            self.operands.push(v);
+        }
+    }
+}
+
+/// Whether `b` is a one-byte DICT operator (ttf-parser
+/// `is_dict_one_byte_op`): 0..=27, 31 and 255 are operators;
+/// 28/29/30/32..=254 are numbers.
+fn cff_dict_is_operator(b: u8) -> bool {
+    b <= 27 || b == 31 || b == 255
+}
+
+/// Offset operand -> `usize` the way ttf-parser's `parse_offset` does:
+/// through `i32` (`operands[0] as i32`, then `usize::try_from`), which
+/// truncates toward zero — so a fractional operand in `(-1, 0)` becomes
+/// offset 0 and resolves (a Private/Subrs offset of `-0.5` executes the
+/// locals at table offset 0 in the parser, and must here too, or the
+/// estimator dropped the Private DICT and treated its calls as leaves).
+/// Negative integers, non-finite and out-of-i32-range values still
+/// reject instead of saturating (`1e999 as usize` overflowed offsets
+/// into panics downstream).
+fn cff_offset_usize(v: f64) -> Option<usize> {
+    if !v.is_finite() {
+        return None;
+    }
+    let t = v.trunc();
+    (t >= 0.0 && t <= i32::MAX as f64).then_some(t as usize)
+}
+
+/// Top DICT scan: `(CharStrings offset, Private DICT (size, offset),
+/// is_cid, charset offset)`, mirroring ttf-parser's two-phase
+/// `DictionaryParser` (operator search with length-aware
+/// `skip_number`, operands parsed per operator): a truncated number
+/// ends the search retaining offsets found so far (payload bytes are
+/// never reinterpreted as phantom operators overwriting them), a
+/// complete-but-invalid number poisons only its operand run, and
+/// over-cap runs truncate the stored stack per operator instead of
+/// aborting the scan (the caller charges the dict bytes scanned).
+/// An op 17 whose operands do not parse as exactly one offset fails
+/// the whole scan, like the parser's `parse_offset()?`.
+fn cff_top_dict(
+    data: &[u8],
+) -> Option<(Option<usize>, Option<(usize, usize)>, bool, Option<usize>)> {
+    let mut run = DictRun::new(MAX_CFF_STACK);
+    let mut charstrings = None;
+    let mut private = None;
+    let mut cid = false;
+    let mut charset = None;
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        if b == 12 {
+            match data.get(i + 1) {
+                Some(&op2) => {
+                    if op2 == 30 {
+                        cid = true; // ROS: CID-keyed font
+                    }
+                    i += 2;
+                    run.clear();
+                }
+                None => break,
+            }
+        } else if cff_dict_is_operator(b) {
+            match b {
+                17 => {
+                    let v = run.exact(1).and_then(|ops| cff_offset_usize(ops[0]))?;
+                    charstrings = Some(v);
+                }
+                18 => {
+                    private = run.exact(2).and_then(|ops| {
+                        Some((cff_offset_usize(ops[0])?, cff_offset_usize(ops[1])?))
+                    });
+                }
+                15 => {
+                    // ttf-parser's `parse_offset` requires exactly one
+                    // operand; any other count leaves the default
+                    // (ISOAdobe) charset in place — taking the last of
+                    // several operands resolved seac codes through a
+                    // charset the parser never uses, so seac glyphs
+                    // expanded through the wrong glyphs uncounted.
+                    charset = run.exact(1).and_then(|ops| cff_offset_usize(ops[0]));
+                }
+                _ => {}
+            }
+            i += 1;
+            run.clear();
+        } else {
+            match cff_dict_number_lenient(data, &mut i) {
+                DictNumber::Value(v) => run.push(v),
+                DictNumber::Invalid => {
+                    run.invalid = true;
+                    run.total = run.total.saturating_add(1);
+                }
+                // Truncated payload: the parser's operator search ends
+                // here; offsets found so far stand.
+                DictNumber::Truncated => break,
+            }
+        }
+    }
+    Some((charstrings, private, cid, charset))
+}
+
+/// Private DICT scan: the `Subrs` offset (op 19, exactly one operand
+/// like the parser's `parse_offset`), if present. Number handling
+/// mirrors [`cff_top_dict`]: length-aware consumption, truncated
+/// payloads end the scan retaining the offset found so far, invalid
+/// or over-cap runs fail the operator's operands (assigning `None`,
+/// like the parser) without aborting the scan.
+fn cff_private_subrs(data: &[u8]) -> Option<usize> {
+    let mut run = DictRun::new(MAX_CFF_STACK);
+    let mut subrs = None;
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        if b == 12 {
+            match data.get(i + 1) {
+                Some(_) => {
+                    i += 2;
+                    run.clear();
+                }
+                None => break,
+            }
+        } else if cff_dict_is_operator(b) {
+            if b == 19 {
+                subrs = run.exact(1).and_then(|ops| cff_offset_usize(ops[0]));
+            }
+            i += 1;
+            run.clear();
+        } else {
+            match cff_dict_number_lenient(data, &mut i) {
+                DictNumber::Value(v) => run.push(v),
+                DictNumber::Invalid => {
+                    run.invalid = true;
+                    run.total = run.total.saturating_add(1);
+                }
+                DictNumber::Truncated => break,
+            }
+        }
+    }
+    subrs
+}
+
+/// ttf-parser `DictionaryParser::parse_offset`: exactly one operand,
+/// converted through `i32` (negative/huge operands fail).
+fn cff2_parse_offset(operands: &[f64]) -> Option<usize> {
+    if operands.len() == 1 {
+        cff_offset_usize(operands[0])
+    } else {
+        None
+    }
+}
+
+/// CFF2 Top DICT scan (ttf-parser `parse_top_dict`): `(CharStrings
+/// offset, FDArray offset, VariationStore offset)`. Two-byte operators
+/// read as `1200 + second byte` (FDArray is 12 36 → 1236). A CharStrings
+/// offset that does not parse exactly-one-operand fails the whole scan,
+/// as does a final offset of 0; FDArray/VariationStore offsets simply
+/// stay unset when malformed. Number handling mirrors the parser's
+/// `skip_number`/`parse_operands`: complete-but-invalid numbers
+/// (invalid/unparseable/over-long reals) are consumed whole as
+/// operands and scanning continues to later clean operators, over-cap
+/// runs truncate the stored stack per operator, and only a truncated
+/// payload ends the operator search.
+fn cff2_top_dict(data: &[u8]) -> Option<(usize, Option<usize>, Option<usize>)> {
+    let mut run = DictRun::new(MAX_CFF2_STACK);
+    let mut charstrings = None;
+    let mut fdarray = None;
+    let mut varstore = None;
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        if b == 12 {
+            let Some(&op2) = data.get(i + 1) else { break };
+            if op2 == 36 {
+                fdarray = run.exact(1).and_then(cff2_parse_offset);
+            }
+            i += 2;
+            run.clear();
+        } else if cff_dict_is_operator(b) {
+            match b {
+                17 => {
+                    charstrings = Some(run.exact(1).and_then(cff2_parse_offset)?);
+                }
+                24 => {
+                    varstore = run.exact(1).and_then(cff2_parse_offset);
+                }
+                _ => {}
+            }
+            i += 1;
+            run.clear();
+        } else {
+            match cff_dict_number_lenient(data, &mut i) {
+                DictNumber::Value(v) => run.push(v),
+                DictNumber::Invalid => {
+                    run.invalid = true;
+                    run.total = run.total.saturating_add(1);
+                }
+                DictNumber::Truncated => break,
+            }
+        }
+    }
+    let charstrings = charstrings?;
+    if charstrings == 0 {
+        return None;
+    }
+    Some((charstrings, fdarray, varstore))
+}
+
+/// CFF2 Font DICT scan: the Private DICT `(size, offset)` range from
+/// op 18 (exactly two operands, through `i32`), stopping at the first
+/// op 18 like the parser.
+fn cff2_font_dict_private(data: &[u8]) -> Option<(usize, usize)> {
+    let mut run = DictRun::new(MAX_CFF2_STACK);
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        if b == 12 {
+            data.get(i + 1)?;
+            i += 2;
+            run.clear();
+        } else if cff_dict_is_operator(b) {
+            if b == 18 {
+                // Invalid/over-cap/over-long operand runs fail this
+                // operator's operands (the parser stops the Font DICT
+                // search here with no range), like a wrong count.
+                let ops = run.exact(2)?;
+                let size = cff_offset_usize(ops[0])?;
+                let off = cff_offset_usize(ops[1])?;
+                return Some((size, off));
+            }
+            i += 1;
+            run.clear();
+        } else {
+            match cff_dict_number_lenient(data, &mut i) {
+                DictNumber::Value(v) => run.push(v),
+                DictNumber::Invalid => {
+                    run.invalid = true;
+                    run.total = run.total.saturating_add(1);
+                }
+                DictNumber::Truncated => break,
+            }
+        }
+    }
+    None
+}
+
+/// CFF2 Private DICT scan: the `Subrs` offset (op 19, exactly one
+/// operand), stopping at the first op 19 like the parser.
+fn cff2_private_subrs(data: &[u8]) -> Option<usize> {
+    let mut run = DictRun::new(MAX_CFF2_STACK);
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        if b == 12 {
+            data.get(i + 1)?;
+            i += 2;
+            run.clear();
+        } else if cff_dict_is_operator(b) {
+            if b == 19 {
+                return run.exact(1).and_then(cff2_parse_offset);
+            }
+            i += 1;
+            run.clear();
+        } else {
+            match cff_dict_number_lenient(data, &mut i) {
+                DictNumber::Value(v) => run.push(v),
+                DictNumber::Invalid => {
+                    run.invalid = true;
+                    run.total = run.total.saturating_add(1);
+                }
+                DictNumber::Truncated => break,
+            }
+        }
+    }
+    None
+}
+
+/// Expanded-work bounds for one glyph's charstring execution
+/// (mirrors the caps the old per-charstring scan traversal used).
+const MAX_CFF_EXPANDED_OPS: u64 = 65_536;
+const MAX_CFF_EXPANDED_VISITS: u64 = 4096;
+/// ttf-parser's CFF1 arguments-stack cap.
+const MAX_CFF_STACK: usize = 48;
+/// ttf-parser's CFF2 arguments-stack cap (DICT operand runs cap here too).
+const MAX_CFF2_STACK: usize = 513;
+/// ttf-parser's charstring nesting limit (`STACK_LIMIT`).
+const CFF_STACK_LIMIT: u8 = 10;
+
+/// Standard Encoding (Adobe TN #5176 App. B): seac code → SID,
+/// shared with ttf-parser's `seac_code_to_glyph_id`.
+const CFF_STANDARD_ENCODING: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+    51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74,
+    75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 96,
+    97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 0, 111, 112, 113, 114, 0,
+    115, 116, 117, 118, 119, 120, 121, 122, 0, 123, 0, 124, 125, 126, 127, 128, 129, 130, 131, 0,
+    132, 133, 0, 134, 135, 136, 137, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 138, 0, 139,
+    0, 0, 0, 0, 140, 141, 142, 143, 0, 0, 0, 0, 0, 144, 0, 0, 0, 145, 0, 0, 146, 147, 148, 149, 0,
+    0, 0, 0,
+];
+
+/// Charset resolution for seac codes (ttf-parser `seac_code_to_glyph_id`):
+/// ISOAdobe maps SID→GID directly, Expert/ExpertSubset never
+/// resolve a seac code, custom charsets go through their SID table.
+enum CffCharset {
+    IsoAdobe,
+    Unresolved,
+    SidToGid(Vec<u32>),
+}
+
+impl CffCharset {
+    fn seac_gid(&self, code: f64) -> Option<u32> {
+        // Mirror the parser's `u8::try_num_from`: truncate toward zero
+        // through `i32` (exclusive range `(MIN-1, MAX+1)`), then require
+        // the `u8` range. A fractional code (65.9) therefore executes
+        // base/accent glyph 65 in the parser and must be counted here;
+        // negative/huge truncations are real `InvalidSeacCode`
+        // failures (the caller aborts `exceeded`, fail-closed).
+        if !(code >= i32::MIN as f64 && code < 2_147_483_648.0) {
+            return None;
+        }
+        let code = u8::try_from(code.trunc() as i32).ok()? as usize;
+        let sid = CFF_STANDARD_ENCODING[code] as usize;
+        match self {
+            CffCharset::IsoAdobe => (code <= 228).then_some(sid as u32),
+            CffCharset::Unresolved => None,
+            CffCharset::SidToGid(map) => {
+                if sid == 0 {
+                    Some(0)
+                } else {
+                    map.get(sid).copied().filter(|g| *g != u32::MAX)
+                }
+            }
+        }
+    }
+}
+
+/// Parses the charset at the Top DICT `charset` offset (absent/0 =
+/// ISOAdobe, 1/2 = Expert (seac-unresolvable), else a format 0/1/2
+/// SID table at that offset), bounded by the CharStrings count and
+/// the buffer.
+fn cff_charset(cff: &[u8], offset: Option<usize>, num_glyphs: usize) -> CffCharset {
+    match offset {
+        None | Some(0) => return CffCharset::IsoAdobe,
+        Some(1) | Some(2) => return CffCharset::Unresolved,
+        Some(off) => {
+            let Some(&format) = cff.get(off) else {
+                return CffCharset::Unresolved;
+            };
+            let mut map = vec![u32::MAX; 65536];
+            map[0] = 0;
+            let mut record = |sid: usize, gid: usize| {
+                if sid < map.len() && map[sid] == u32::MAX {
+                    map[sid] = gid as u32;
+                }
+            };
+            let mut pos = off + 1;
+            let mut gid = 1usize;
+            match format {
+                0 => {
+                    while gid < num_glyphs {
+                        let Some(b) = cff.get(pos..pos + 2) else {
+                            return CffCharset::Unresolved;
+                        };
+                        record(u16::from_be_bytes([b[0], b[1]]) as usize, gid);
+                        pos += 2;
+                        gid += 1;
+                    }
+                }
+                1 | 2 => {
+                    while gid < num_glyphs {
+                        let Some(b) = cff.get(pos..pos + 2) else {
+                            return CffCharset::Unresolved;
+                        };
+                        let first = u16::from_be_bytes([b[0], b[1]]) as usize;
+                        pos += 2;
+                        let left = if format == 1 {
+                            let Some(&v) = cff.get(pos) else {
+                                return CffCharset::Unresolved;
+                            };
+                            pos += 1;
+                            v as usize
+                        } else {
+                            let Some(b) = cff.get(pos..pos + 2) else {
+                                return CffCharset::Unresolved;
+                            };
+                            pos += 2;
+                            u16::from_be_bytes([b[0], b[1]]) as usize
+                        };
+                        for k in 0..=left {
+                            record(first + k, gid);
+                            gid += 1;
+                        }
+                    }
+                }
+                _ => return CffCharset::Unresolved,
+            }
+            CffCharset::SidToGid(map)
+        }
+    }
+}
+
+/// Shared execution state across a charstring call chain, mirroring
+/// ttf-parser's single `ArgumentsStack` + stem/width context: a
+/// subroutine inherits the caller's operand stack (its call index
+/// may be an operand pushed before the call, or left below its own
+/// pushes), and hintmask/cntrmask byte counts derive from the
+/// cumulative stem count.
+struct CffExecState {
+    stack: Vec<f64>,
+    stems: u32,
+    width_seen: bool,
+    /// A plain `endchar` (or a completed seac) terminated the
+    /// innermost invocation.
+    ended: bool,
+    /// A seac ran somewhere in this glyph execution (the parser's
+    /// context-global flag): after a subroutine returns, the caller
+    /// only breaks on `ended` when no seac has run.
+    has_seac: bool,
+    /// The parser would error here (reserved op, bad subr index,
+    /// nesting limit, stack overflow, truncated stream): execution
+    /// stops entirely, exactly as `outline()` would fail.
+    failed: bool,
+}
+
+struct CffExec<'a> {
+    cff: &'a [u8],
+    charstrings: &'a CffIndex,
+    local: Option<&'a CffIndex>,
+    global: &'a CffIndex,
+    cid: bool,
+    charset: CffCharset,
+    ops: u64,
+    visits: u64,
+    exceeded: bool,
+    /// CFF2 charstrings: `vsindex`/`blend` replace `endchar`/seac, the
+    /// argument-stack cap is 513 (not 48), and stem/mask/width handling
+    /// follows ttf-parser's CFF2 interpreter.
+    cff2: bool,
+    max_stack: usize,
+    /// Region scalar *values* (`k` of them) for the current vsindex
+    /// selection, evaluated at the default (all-zero) instance
+    /// coordinates the parser outlines with; `None` when the store
+    /// (or the index) could not be read, which makes any `blend`
+    /// fail closed.
+    blend_scalars: Option<Vec<f32>>,
+    /// Normalized-coordinate count the parser outlines with (the
+    /// face's fvar axis count, capped at 64; 0 when no fvar parses):
+    /// region scalars evaluate over exactly this many axes.
+    coords_len: usize,
+    had_vsindex: bool,
+    had_blend: bool,
+    /// `(data_start, offsets_start, entry_count, regions_start,
+    /// axis_count, regions_end)` of the Item Variation Store data
+    /// (after its skipped length word), for resolving a vsindex to
+    /// its region scalars.
+    varstore: Option<(usize, usize, usize, usize, usize, usize)>,
+    /// Work charged for region-scalar evaluations: the parser
+    /// re-evaluates `update_scalars` on every `blend` (and once per
+    /// `vsindex`), each costing regions × axes, up to thousands of
+    /// evaluations per outline — charging only the op count left that
+    /// recomputation free.
+    scalar_work: u64,
+}
+
+/// The parser's `u16::try_num_from(f32)` (vsindex/blend operands):
+/// truncate toward zero through `i32` (exclusive `(MIN-1, MAX+1)`
+/// range), then require the `u16` range. Fractional operands execute
+/// at their truncated value in the parser; negative/huge truncations
+/// are real failures.
+fn cff_trunc_to_u16(raw: f64) -> Option<u16> {
+    if !(raw >= i32::MIN as f64 && raw < 2_147_483_648.0) {
+        return None;
+    }
+    u16::try_from(raw.trunc() as i32).ok()
+}
+
+fn cff_exec_call(exec: &mut CffExec, is_local: bool, depth: u8, st: &mut CffExecState) {
+    exec.visits = exec.visits.saturating_add(1);
+    if exec.visits > MAX_CFF_EXPANDED_VISITS {
+        exec.exceeded = true;
+        return;
+    }
+    let Some(raw) = st.stack.pop() else {
+        // Stack underflow on a call operand: in CFF2 also fail closed
+        // (`exceeded`), like blend underflow below.
+        if exec.cff2 {
+            exec.exceeded = true;
+        }
+        st.failed = true;
+        return;
+    };
+    if depth >= CFF_STACK_LIMIT {
+        st.failed = true;
+        return;
+    }
+    let index = if is_local {
+        exec.local
+    } else {
+        Some(exec.global)
+    };
+    // Mirror `conv_subroutine_index`: truncate the operand toward
+    // zero through `i32`, add the bias in `i32`, then require the
+    // unsigned range. A fractional operand therefore executes its
+    // truncated subroutine in the parser (and must be counted here);
+    // only a truncated index outside the subroutine range is a real
+    // failure, which aborts `exceeded` (fail-closed) instead of
+    // merely `failed` (which would let the outline run unchecked).
+    let mut index_invalid = false;
+    let range = index.and_then(|idx| {
+        let biased = (|| -> Option<i32> {
+            if !(raw >= i32::MIN as f64 && raw < 2_147_483_648.0) {
+                return None;
+            }
+            let bias = cff_subr_bias(idx.count);
+            (raw.trunc() as i32).checked_add(bias as i32)
+        })();
+        match biased {
+            Some(b) if b >= 0 => idx.item(exec.cff, b as usize),
+            _ => {
+                index_invalid = true;
+                None
+            }
+        }
+    });
+    // A truncated index inside the `i32` range but past the
+    // subroutine count is equally out of range (parser
+    // `InvalidSubroutineIndex`): fail closed.
+    if range.is_none() && index.is_some() {
+        index_invalid = true;
+    }
+    match range {
+        Some((s, e)) => {
+            let sub = &exec.cff[s..e];
+            cff_exec_charstring(exec, sub, depth + 1, st);
+        }
+        // CID fonts' per-FD local subroutines are not resolved here
+        // (documented residual): their calls stay leaf visits. A
+        // missing local index in a SID font errors in the parser.
+        None if is_local && exec.local.is_none() && exec.cid && !index_invalid => {}
+        None if index_invalid => {
+            exec.exceeded = true;
+            st.failed = true;
+        }
+        None => st.failed = true,
+    }
+}
+
+/// Executes one Type2 charstring against the shared state (see
+/// [`CffExecState`]), recursing into local/global subroutines and
+/// seac base/accent glyphs exactly as the parser interpreter does,
+/// counting expanded operators/visits against the caps.
+fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExecState) {
+    macro_rules! count_op {
+        () => {{
+            exec.ops = exec.ops.saturating_add(1);
+            if exec.ops > MAX_CFF_EXPANDED_OPS {
+                exec.exceeded = true;
+                return;
+            }
+        }};
+    }
+    let mut i = 0usize;
+    while i < cs.len() {
+        if exec.exceeded || st.failed {
+            return;
+        }
+        let b = cs[i];
+        if b == 28 || b >= 32 {
+            match cff_number(cs, &mut i) {
+                Some(v) => {
+                    if st.stack.len() >= exec.max_stack {
+                        st.failed = true;
+                        return;
+                    }
+                    st.stack.push(v);
+                }
+                None => {
+                    st.failed = true;
+                    return;
+                }
+            }
+            continue;
+        }
+        match b {
+            10 | 29 => {
+                count_op!();
+                i += 1;
+                cff_exec_call(exec, b == 10, depth, st);
+                if exec.exceeded || st.failed {
+                    return;
+                }
+                if st.ended && !st.has_seac {
+                    // The subr ran `endchar` (and no seac has run
+                    // in this glyph): the parser breaks the caller
+                    // here too (data after endchar errors).
+                    st.ended = false;
+                    return;
+                }
+                st.ended = false;
+            }
+            11 => {
+                count_op!();
+                return;
+            }
+            14 => {
+                count_op!();
+                if exec.cff2 {
+                    // CFF2 reserves `endchar` (14): the parser errors here,
+                    // so nothing after it executes (mirrors failure-stop).
+                    st.failed = true;
+                    return;
+                }
+                let is_seac = st.stack.len() == 4 || (st.stack.len() == 5 && !st.width_seen);
+                if is_seac {
+                    let accent = st.stack.pop();
+                    let base = st.stack.pop();
+                    let (accent, base) = match (accent, base) {
+                        (Some(a), Some(b)) => (a, b),
+                        _ => {
+                            st.failed = true;
+                            return;
+                        }
+                    };
+                    st.stack.pop(); // dy
+                    st.stack.pop(); // dx
+                    if !st.width_seen && !st.stack.is_empty() {
+                        st.width_seen = true;
+                        st.stack.pop();
+                    }
+                    if depth >= CFF_STACK_LIMIT {
+                        st.failed = true;
+                        return;
+                    }
+                    st.has_seac = true;
+                    let gids = (exec.charset.seac_gid(base), exec.charset.seac_gid(accent));
+                    let (Some(base_gid), Some(accent_gid)) = gids else {
+                        // Real seac failures (truncated code outside the
+                        // `u8` range, Expert charset, unmapped SID):
+                        // the parser errors here, so abort fail-closed
+                        // (`exceeded`) rather than merely `failed`.
+                        exec.exceeded = true;
+                        st.failed = true;
+                        return;
+                    };
+                    for gid in [base_gid, accent_gid] {
+                        exec.visits = exec.visits.saturating_add(1);
+                        if exec.visits > MAX_CFF_EXPANDED_VISITS {
+                            exec.exceeded = true;
+                            return;
+                        }
+                        match exec.charstrings.item(exec.cff, gid as usize) {
+                            Some((s, e)) => {
+                                let glyph_cs = &exec.cff[s..e];
+                                st.ended = false;
+                                cff_exec_charstring(exec, glyph_cs, depth + 1, st);
+                                if exec.exceeded || st.failed {
+                                    return;
+                                }
+                            }
+                            None => {
+                                // Missing seac charstring: parser
+                                // `InvalidSeacCode` — fail closed.
+                                exec.exceeded = true;
+                                st.failed = true;
+                                return;
+                            }
+                        }
+                    }
+                    st.ended = true;
+                    return;
+                }
+                if st.stack.len() == 1 && !st.width_seen {
+                    st.width_seen = true;
+                }
+                st.ended = true;
+                return;
+            }
+            1 | 3 | 18 | 23 => {
+                // hstem/vstem/hstemhm/vstemhm: an odd stack carries
+                // the width first (once).
+                count_op!();
+                let mut len = st.stack.len();
+                // CFF2's stem ops add `stack.len() >> 1` stems with no
+                // width-operand adjustment (ttf-parser cff2 stem arm).
+                if !exec.cff2 && len % 2 == 1 && !st.width_seen {
+                    st.width_seen = true;
+                    len -= 1;
+                }
+                st.stems = st.stems.saturating_add((len / 2) as u32);
+                st.stack.clear();
+                i += 1;
+            }
+            19 | 20 => {
+                // hintmask/cntrmask: skip ceil(cumulative stems / 8)
+                // mask bytes — they are not operators.
+                count_op!();
+                let mut len = st.stack.len();
+                // CFF2 hintmask/cntrmask add `stack.len() >> 1` stems with
+                // no width adjustment, like its stem ops.
+                if !exec.cff2 && len % 2 == 1 {
+                    if !st.width_seen {
+                        st.width_seen = true;
+                    }
+                    len -= 1;
+                }
+                st.stems = st.stems.saturating_add((len / 2) as u32);
+                st.stack.clear();
+                i += 1 + ((st.stems as usize + 7) / 8);
+                if i > cs.len() {
+                    // Mask overrun: the parser's unchecked stream
+                    // advance lands past the end and the charstring
+                    // loop simply ends — in a subroutine the caller
+                    // then continues (and its later calls still count).
+                    // End this charstring successfully, not failed.
+                    return;
+                }
+            }
+            12 => {
+                count_op!();
+                if i + 1 >= cs.len() {
+                    st.failed = true;
+                    return;
+                }
+                i += 2;
+                st.stack.clear();
+            }
+            15 if exec.cff2 => {
+                // vsindex (CFF2 only): select the variation-store index
+                // whose region scalars later `blend`s consume. Mirrors
+                // ttf-parser: at most once, never after a blend, exactly
+                // one operand; an unreadable store/index fails closed
+                // (blend counts would otherwise be unbounded guesses).
+                count_op!();
+                if exec.had_blend || exec.had_vsindex || st.stack.len() != 1 {
+                    st.failed = true;
+                    return;
+                }
+                let raw = st.stack.pop().unwrap_or(f64::NAN);
+                // Fractional operands truncate toward zero in the
+                // parser (`u16::try_num_from`); only a truncated value
+                // outside the `u16` range is a real failure, and it
+                // aborts fail-closed.
+                let Some(vsindex) = cff_trunc_to_u16(raw) else {
+                    exec.exceeded = true;
+                    st.failed = true;
+                    return;
+                };
+                exec.had_vsindex = true;
+                match cff2_varstore_scalars(
+                    exec.cff,
+                    exec.varstore,
+                    vsindex as usize,
+                    exec.coords_len,
+                ) {
+                    Some(scalars) => {
+                        // `update_scalars` runs once per vsindex: charge
+                        // regions × axes for this evaluation.
+                        let axes = exec
+                            .varstore
+                            .map(|vs| vs.4)
+                            .unwrap_or(0)
+                            .max(exec.coords_len) as u64;
+                        exec.scalar_work = exec
+                            .scalar_work
+                            .saturating_add((scalars.len() as u64).saturating_mul(axes));
+                        exec.blend_scalars = Some(scalars);
+                    }
+                    None => {
+                        exec.exceeded = true;
+                        return;
+                    }
+                }
+                st.stack.clear();
+                i += 1;
+            }
+            16 if exec.cff2 => {
+                // blend (CFF2 only): `n` base values are adjusted by
+                // `n * k` deltas (`k` = current region-scalar count) and
+                // stay on the stack: `base[i] += delta[i][j] * scalar[j]`
+                // in f32, exactly as ttf-parser applies it (it pops the
+                // deltas last-in-first, so each base accumulates its
+                // delta group from the last scalar down). Keeping the
+                // *modified* bases matters beyond stack shape: a
+                // following callsubr/callgsubr pops the modified base
+                // as its subroutine index, so leaving bases untouched
+                // estimated a benign subroutine while the parser
+                // executed the bomb the deltas select.
+                count_op!();
+                exec.had_blend = true;
+                let Some(scalars) = exec.blend_scalars.as_ref() else {
+                    exec.exceeded = true;
+                    return;
+                };
+                let k = scalars.len();
+                // The parser re-evaluates `update_scalars` on every
+                // blend (its scalars are recomputed for the current
+                // vsindex, up to thousands of times across subroutine
+                // visits in one outline): charge regions × axes per
+                // blend occurrence.
+                let scalar_cost = (k as u64).saturating_mul(
+                    exec.varstore
+                        .map(|vs| vs.4)
+                        .unwrap_or(0)
+                        .max(exec.coords_len) as u64,
+                );
+                let Some(raw) = st.stack.pop() else {
+                    // Empty-stack blend: ttf-parser pops an empty
+                    // ArgumentsStack here (length underflow panic in
+                    // `outline()`), so this must fail closed as
+                    // `exceeded` (skip the glyph), not merely `failed`.
+                    exec.exceeded = true;
+                    st.failed = true;
+                    return;
+                };
+                let Some(blend_n) = cff_trunc_to_u16(raw) else {
+                    exec.exceeded = true;
+                    st.failed = true;
+                    return;
+                };
+                let n = blend_n as usize;
+                let Some(blend_len) = n.checked_mul(k + 1) else {
+                    exec.exceeded = true;
+                    return;
+                };
+                if st.stack.len() < blend_len {
+                    // Short-stack blend is the same underflow class:
+                    // fail closed so `outline()` never runs it.
+                    exec.exceeded = true;
+                    st.failed = true;
+                    return;
+                }
+                let top = st.stack.len() - blend_len;
+                for base_i in 0..n {
+                    let mut base = st.stack[top + base_i] as f32;
+                    for j in (0..k).rev() {
+                        let delta = st.stack[top + n + base_i * k + j] as f32;
+                        base += delta * scalars[j];
+                    }
+                    st.stack[top + base_i] = f64::from(base);
+                }
+                exec.scalar_work = exec.scalar_work.saturating_add(scalar_cost);
+                st.stack.truncate(top + n);
+                i += 1;
+            }
+            0 | 2 | 9 | 13 | 15 | 16 | 17 => {
+                count_op!();
+                st.failed = true;
+                return;
+            }
+            _ => {
+                count_op!();
+                // Width-carrying movetos (rmoveto/vmoveto/hmoveto
+                // with one extra operand) mark the width seen.
+                let width_arity = match b {
+                    21 => 3,
+                    4 | 22 => 2,
+                    _ => 0,
+                };
+                if width_arity > 0 && st.stack.len() == width_arity && !st.width_seen {
+                    st.width_seen = true;
+                }
+                st.stack.clear();
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Parses the head of a CFF2 Item Variation Store at `offset` (past its
+/// skipped `length` word): `(data_start, offsets_start, count,
+/// regions_start, axis_count, regions_end)` where the per-index
+/// subtable offsets are `u32`s at `offsets_start`, relative to
+/// `data_start` (ttf-parser reads the store's `tail()` that way), and
+/// the region list (`axisCount`, `regionCount`, then that many
+/// 6-byte axis records per region) sits at `regions_start`.
+/// `None` when the format is not 1, the offset array runs past the
+/// buffer, or the region list does not fit — the parser's store
+/// parse fails the whole CFF2 table in every one of those shapes.
+fn cff2_varstore(cff: &[u8], offset: usize) -> Option<(usize, usize, usize, usize, usize, usize)> {
+    let pos = offset.checked_add(2)?;
+    if sfnt_be_u16(cff, pos)? != 1 {
+        return None;
+    }
+    let region_list_offset = sfnt_be_u32(cff, pos.checked_add(2)?)? as usize;
+    let count = sfnt_be_u16(cff, pos.checked_add(6)?)? as usize;
+    let offsets_start = pos.checked_add(8)?;
+    let offsets_end = offsets_start.checked_add(count.checked_mul(4)?)?;
+    if offsets_end > cff.len() {
+        return None;
+    }
+    let regions_start = pos.checked_add(region_list_offset)?;
+    let axis_count = sfnt_be_u16(cff, regions_start)? as usize;
+    let region_count = sfnt_be_u16(cff, regions_start.checked_add(2)?)? as usize;
+    let regions_end = regions_start
+        .checked_add(4)?
+        .checked_add(region_count.checked_mul(axis_count)?.checked_mul(6)?)?;
+    if regions_end > cff.len() {
+        return None;
+    }
+    Some((
+        pos,
+        offsets_start,
+        count,
+        regions_start,
+        axis_count,
+        regions_end,
+    ))
+}
+
+/// One region's scalar at the all-zero instance coordinates
+/// (ttf-parser `evaluate_region` over `coords_len` zero coordinates;
+/// a record index past the region list reads as scalar 0 there).
+fn cff2_region_scalar_zero(
+    cff: &[u8],
+    regions_start: usize,
+    axis_count: usize,
+    regions_end: usize,
+    region_index: usize,
+    coords_len: usize,
+) -> f32 {
+    let mut scalar = 1.0f32;
+    for i in 0..coords_len {
+        // Mirror ttf-parser's `evaluate_region`, which computes the
+        // record index in `u16` (wrapping in release): an out-of-range
+        // region index wraps onto an early record (e.g. peak-0, scalar 1)
+        // instead of reading past the region list as usize math would.
+        let record = (region_index as u16)
+            .wrapping_mul(axis_count as u16)
+            .wrapping_add(i as u16) as usize;
+        let Some(at) = record
+            .checked_mul(6)
+            .and_then(|o| regions_start.checked_add(4)?.checked_add(o))
+            .filter(|&at| at.checked_add(6).is_some_and(|e| e <= regions_end))
+        else {
+            return 0.0;
+        };
+        let (Some(start), Some(peak), Some(end)) = (
+            sfnt_be_u16(cff, at).map(|v| v as i16),
+            sfnt_be_u16(cff, at + 2).map(|v| v as i16),
+            sfnt_be_u16(cff, at + 4).map(|v| v as i16),
+        ) else {
+            return 0.0;
+        };
+        // `RegionAxisCoordinatesRecord::evaluate_axis(0)`.
+        let factor = if start > peak || peak > end {
+            1.0
+        } else if start < 0 && end > 0 && peak != 0 {
+            1.0
+        } else if peak == 0 {
+            1.0
+        } else if 0 <= start || end <= 0 {
+            0.0
+        } else if 0 < peak {
+            f32::from(0 - start) / f32::from(peak - start)
+        } else {
+            f32::from(end - 0) / f32::from(end - peak)
+        };
+        if factor == 0.0 {
+            return 0.0;
+        }
+        scalar *= factor;
+    }
+    scalar
+}
+
+/// Region-scalar *values* of variation-store index `ivs`, evaluated
+/// at the default instance coordinates: its subtable skips the
+/// item/word-delta counts, then reads the region-index count
+/// (ttf-parser `region_indices` + `evaluate_region`). `None` for an
+/// unreadable store/index or more than the parser's 64-scalar cap
+/// allows (its `update_scalars` fails the outline there).
+fn cff2_varstore_scalars(
+    cff: &[u8],
+    varstore: Option<(usize, usize, usize, usize, usize, usize)>,
+    ivs: usize,
+    coords_len: usize,
+) -> Option<Vec<f32>> {
+    let (data_start, offsets_start, count, regions_start, axis_count, regions_end) = varstore?;
+    if ivs >= count {
+        return None;
+    }
+    let off = sfnt_be_u32(cff, offsets_start.checked_add(ivs.checked_mul(4)?)?)? as usize;
+    let sub = data_start.checked_add(off)?;
+    let k = sfnt_be_u16(cff, sub.checked_add(4)?)? as usize;
+    if k > 64 {
+        return None;
+    }
+    let indices_end = sub.checked_add(6)?.checked_add(k.checked_mul(2)?)?;
+    if indices_end > cff.len() {
+        return None;
+    }
+    let mut scalars = Vec::with_capacity(k);
+    for j in 0..k {
+        let idx = sfnt_be_u16(cff, sub.checked_add(6)?.checked_add(j.checked_mul(2)?)?)? as usize;
+        scalars.push(cff2_region_scalar_zero(
+            cff,
+            regions_start,
+            axis_count,
+            regions_end,
+            idx,
+            coords_len,
+        ));
+    }
+    Some(scalars)
+}
+
+fn cff_subr_bias(count: usize) -> f64 {
+    // Mirrors ttf-parser `calc_subroutine_bias`.
+    if count < 1240 {
+        107.0
+    } else if count < 33_900 {
+        1131.0
+    } else {
+        32768.0
+    }
+}
+
+/// Whether expanding `glyph_id`'s CFF charstring (with local/global
+/// subroutine calls and seac base/accent recursion, depth-capped at
+/// ttf-parser's nesting limit of 10, executed against the shared
+/// argument stack/stem state) exceeds the expanded-ops/visits bound
+/// or carries an oversized charstring — checked before `outline()`
+/// executes the charstring interpreter, whose subroutine DAG expands
+/// exponentially from a tiny table otherwise. CID fonts' per-FD
+/// local subroutines are not resolved here (their calls count as
+/// leaf visits; the glyph charstring length cap and global
+/// subroutines still bound them). Returns the verdict plus a work
+/// estimate (expanded ops/visits) for the caller's raster budget.
+#[cfg(test)]
+fn cff_expansion_exceeds_cap(cff: &[u8], glyph_id: u32) -> bool {
+    cff_expansion_exceeds_cap_charged(cff, glyph_id).0
+}
+
+#[cfg(test)]
+fn cff_expansion_exceeds_cap_charged(cff: &[u8], glyph_id: u32) -> (bool, u64) {
+    // Raw CFF bytes carry no fvar: the parser outlines with zero
+    // coordinates, so every region scalar evaluates to 1.
+    cff_expansion_exceeds_cap_charged_memo(cff, glyph_id, &mut CffIndexMemo::disabled(), 0)
+}
+
+/// Charge for a CFF2 glyph whose container/execution could not be fully
+/// parsed and bounded: fail closed (refuse the outline) rather than fail
+/// open into an unbounded `outline()` expansion.
+const CFF2_UNBOUNDED_WORK: u64 = 1_000_000;
+
+fn cff_expansion_exceeds_cap_charged_memo(
+    cff: &[u8],
+    glyph_id: u32,
+    memo: &mut CffIndexMemo,
+    coords_len: usize,
+) -> (bool, u64) {
+    // A CFF2 table (major version 2) has a different container entirely:
+    // a raw Top DICT of header-declared length, u32-count INDEXes, an
+    // FDArray whose Font DICTs carry the Private DICTs, and
+    // vsindex/blend charstring operators. The CFF1 walk below reads all
+    // of that through CFF1 shapes and fails open (no glyph found, no
+    // charge), so dispatch on the major version.
+    if cff.first() == Some(&2) {
+        return cff2_expansion_exceeds_cap_charged(cff, glyph_id, memo, coords_len);
+    }
+    const MAX_CFF_CHARSTRING_BYTES: usize = 64 * 1024;
+    // Header size: values below the 4-byte fixed header are treated
+    // as 4 (ttf-parser only advances past 4), clamped to the buffer.
+    let Some(&hdr_raw) = cff.get(2) else {
+        return (false, 0);
+    };
+    let hdr_size = (hdr_raw as usize).max(4).min(cff.len());
+    // INDEX parses are memoised per rasterize call and their scanned
+    // entries charged on a miss (see `CffIndexMemo`): the early exits
+    // below return the charge accumulated so far instead of 0.
+    let mut index_charge = 0u64;
+    let fail_open = |index_charge: u64| (false, index_charge);
+    let (name_idx, chg) = memo.index(cff, hdr_size, false);
+    index_charge = index_charge.saturating_add(chg);
+    let Some(name_idx) = name_idx else {
+        return fail_open(index_charge);
+    };
+    let Some(after_name) = name_idx.after else {
+        return fail_open(index_charge);
+    };
+    let (top_idx, chg) = memo.index(cff, after_name, false);
+    index_charge = index_charge.saturating_add(chg);
+    let Some(top_idx) = top_idx else {
+        return fail_open(index_charge);
+    };
+    let Some(after_top) = top_idx.after else {
+        return fail_open(index_charge);
+    };
+    let (strings_idx, chg) = memo.index(cff, after_top, false);
+    index_charge = index_charge.saturating_add(chg);
+    let Some(strings_idx) = strings_idx else {
+        return fail_open(index_charge);
+    };
+    let Some(after_strings) = strings_idx.after else {
+        return fail_open(index_charge);
+    };
+    let (global_idx, chg) = memo.index(cff, after_strings, false);
+    index_charge = index_charge.saturating_add(chg);
+    let Some(global_idx) = global_idx else {
+        return fail_open(index_charge);
+    };
+    let Some((td_s, td_e)) = top_idx.item(cff, 0) else {
+        return fail_open(index_charge);
+    };
+    let Some((charstrings_off, private, cid, charset_off)) = cff_top_dict(&cff[td_s..td_e]) else {
+        return fail_open(index_charge);
+    };
+    // The Top DICT scan itself is work (rescanned per glyph id on a
+    // memo miss): charge its bytes like the INDEX scans.
+    index_charge = index_charge.saturating_add((td_e - td_s) as u64);
+    let Some(charstrings_off) = charstrings_off else {
+        return fail_open(index_charge);
+    };
+    let (charstrings_idx, chg) = memo.index(cff, charstrings_off, false);
+    index_charge = index_charge.saturating_add(chg);
+    let Some(charstrings_idx) = charstrings_idx else {
+        return fail_open(index_charge);
+    };
+    let Some((cs_s, cs_e)) = charstrings_idx.item(cff, glyph_id as usize) else {
+        return fail_open(index_charge);
+    };
+    let glyph_cs = &cff[cs_s..cs_e];
+    if glyph_cs.len() > MAX_CFF_CHARSTRING_BYTES {
+        return (true, glyph_cs.len() as u64 + index_charge);
+    }
+    // Local subroutines (non-CID only; see the doc comment): the
+    // INDEX itself, resolved lazily per call during execution —
+    // only subroutines actually reached are ever touched.
+    let local_idx: Option<Rc<CffIndex>> = if cid {
+        None
+    } else {
+        let parsed = private.and_then(|(size, off)| {
+            let dict = cff.get(off..off.checked_add(size)?)?;
+            let sub_off = cff_private_subrs(dict)?;
+            Some(off.checked_add(sub_off)?)
+        });
+        match parsed {
+            Some(start) => {
+                let (idx, chg) = memo.index(cff, start, false);
+                index_charge = index_charge.saturating_add(chg);
+                idx
+            }
+            None => None,
+        }
+    };
+    if let Some((priv_size, _)) = private {
+        index_charge = index_charge.saturating_add(priv_size as u64);
+    }
+    let charset = cff_charset(cff, charset_off, charstrings_idx.count);
+    // A custom charset scan walks (and allocates) per glyph id too.
+    let charset_charge = if matches!(charset, CffCharset::SidToGid(_)) {
+        charstrings_idx.count as u64 * CFF_INDEX_WORK_PER_ENTRY
+    } else {
+        0
+    };
+    let mut exec = CffExec {
+        cff,
+        charstrings: &charstrings_idx,
+        local: local_idx.as_deref(),
+        global: &global_idx,
+        cid,
+        charset,
+        ops: 0,
+        visits: 0,
+        exceeded: false,
+        cff2: false,
+        max_stack: MAX_CFF_STACK,
+        blend_scalars: None,
+        coords_len: 0,
+        had_vsindex: false,
+        had_blend: false,
+        varstore: None,
+        scalar_work: 0,
+    };
+    let mut state = CffExecState {
+        stack: Vec::new(),
+        stems: 0,
+        width_seen: false,
+        ended: false,
+        has_seac: false,
+        failed: false,
+    };
+    cff_exec_charstring(&mut exec, glyph_cs, 0, &mut state);
+    let work = exec
+        .ops
+        .saturating_mul(4)
+        .saturating_add(exec.visits.saturating_mul(16))
+        .saturating_add(64)
+        .saturating_add(index_charge)
+        .saturating_add(charset_charge);
+    (exec.exceeded, work)
+}
+
+/// CFF2 expansion precheck, mirroring ttf-parser's `cff2::Table::parse`
+/// container walk: 5-byte-minimum header (`major, minor, headerSize,
+/// topDictLength: u16`), the raw Top DICT next, then the Global Subr
+/// INDEX (u32 counts throughout), the CharStrings INDEX at the Top
+/// DICT's op-17 offset, and the local subroutines from the first FDArray
+/// Font DICT whose Private DICT names a Subrs INDEX — exactly the index
+/// the parser outlines `callsubr`s against. Any structural failure the
+/// parser would also fail on — and any failure to *locate* the glyph or
+/// its subroutine indexes — returns exceeded (fail closed): a CFF2
+/// glyph is only ever allowed through when its container parsed fully
+/// and its charstring execution stayed inside the expanded-op/visit caps.
+fn cff2_expansion_exceeds_cap_charged(
+    cff: &[u8],
+    glyph_id: u32,
+    memo: &mut CffIndexMemo,
+    coords_len: usize,
+) -> (bool, u64) {
+    const MAX_CFF_CHARSTRING_BYTES: usize = 64 * 1024;
+    /// FDArray entries examined for a usable Private/Subrs before
+    /// failing closed (real CID fonts declare a handful).
+    const MAX_FD_SCAN: usize = 4096;
+    let fail_closed = |charge: u64| (true, CFF2_UNBOUNDED_WORK.saturating_add(charge));
+    if cff.first() != Some(&2) {
+        return fail_closed(0);
+    }
+    let Some(&hdr_raw) = cff.get(2) else {
+        return fail_closed(0);
+    };
+    let Some(top_len) = sfnt_be_u16(cff, 3).map(|v| v as usize) else {
+        return fail_closed(0);
+    };
+    // The parser reads 5 header bytes, then skips to `headerSize` when
+    // that is larger (never backwards).
+    let top_start = (hdr_raw as usize).max(5);
+    let Some(top_end) = top_start.checked_add(top_len) else {
+        return fail_closed(0);
+    };
+    let Some(top_data) = cff.get(top_start..top_end) else {
+        return fail_closed(0);
+    };
+    // Charge the Top DICT scan (rescanned per glyph id on a memo miss).
+    let top_dict_charge = top_len as u64;
+    let Some((charstrings_off, fdarray_off, varstore_off)) = cff2_top_dict(top_data) else {
+        return fail_closed(top_dict_charge);
+    };
+    let mut index_charge = top_dict_charge;
+    let (global_idx, chg) = memo.index(cff, top_end, true);
+    index_charge = index_charge.saturating_add(chg);
+    let Some(global_idx) = global_idx else {
+        return fail_closed(index_charge);
+    };
+    let (charstrings_idx, chg) = memo.index(cff, charstrings_off, true);
+    index_charge = index_charge.saturating_add(chg);
+    let Some(charstrings_idx) = charstrings_idx else {
+        return fail_closed(index_charge);
+    };
+    let Some((cs_s, cs_e)) = charstrings_idx.item(cff, glyph_id as usize) else {
+        return fail_closed(index_charge);
+    };
+    let glyph_cs = &cff[cs_s..cs_e];
+    if glyph_cs.len() > MAX_CFF_CHARSTRING_BYTES {
+        return (true, glyph_cs.len() as u64 + index_charge);
+    }
+    // Variation store: a malformed header fails the parser's whole table
+    // parse, so fail closed here too; otherwise `blend` resolves its
+    // scalar count from it (unknown counts fail closed at the blend).
+    let varstore = match varstore_off {
+        Some(off) => match cff2_varstore(cff, off) {
+            Some(vs) => Some(vs),
+            None => return fail_closed(index_charge),
+        },
+        None => None,
+    };
+    // Local subroutines from the FDArray (ttf-parser uses the first FD
+    // with a parseable Private `Subrs` offset, for every glyph).
+    let mut local_idx: Option<Rc<CffIndex>> = None;
+    if let Some(fd_off) = fdarray_off {
+        let (fd_idx, chg) = memo.index(cff, fd_off, true);
+        index_charge = index_charge.saturating_add(chg);
+        let Some(fd_idx) = fd_idx else {
+            return fail_closed(index_charge);
+        };
+        for fd_i in 0..fd_idx.count.min(MAX_FD_SCAN) {
+            let Some((fs, fe)) = fd_idx.item(cff, fd_i) else {
+                break;
+            };
+            index_charge = index_charge
+                .saturating_add((fe - fs) as u64)
+                .saturating_add(1);
+            let Some((priv_size, priv_off)) = cff2_font_dict_private(&cff[fs..fe]) else {
+                continue;
+            };
+            let Some(priv_end) = priv_off.checked_add(priv_size) else {
+                return fail_closed(index_charge);
+            };
+            let Some(priv_data) = cff.get(priv_off..priv_end) else {
+                return fail_closed(index_charge);
+            };
+            index_charge = index_charge.saturating_add(priv_size as u64);
+            let Some(sub_off) = cff2_private_subrs(priv_data) else {
+                continue;
+            };
+            let Some(local_start) = priv_off.checked_add(sub_off) else {
+                return fail_closed(index_charge);
+            };
+            if local_start > cff.len() {
+                return fail_closed(index_charge);
+            }
+            let (idx, chg) = memo.index(cff, local_start, true);
+            index_charge = index_charge.saturating_add(chg);
+            let Some(idx) = idx else {
+                return fail_closed(index_charge);
+            };
+            local_idx = Some(idx);
+            break;
+        }
+        if fd_idx.count > MAX_FD_SCAN && local_idx.is_none() {
+            return fail_closed(index_charge);
+        }
+    }
+    let blend_scalars = varstore.and_then(|vs| cff2_varstore_scalars(cff, Some(vs), 0, coords_len));
+    // Charge the index-0 scalar evaluation itself (regions × axes):
+    // computing it here was previously free, and the parser
+    // re-evaluates `update_scalars(0)` per blend occurrence (charged
+    // per occurrence in the exec via `scalar_work`).
+    if let Some(scalars) = &blend_scalars {
+        let axes = varstore.map(|vs| vs.4).unwrap_or(0).max(coords_len) as u64;
+        index_charge = index_charge.saturating_add((scalars.len() as u64).saturating_mul(axes));
+    }
+    let mut exec = CffExec {
+        cff,
+        charstrings: &charstrings_idx,
+        local: local_idx.as_deref(),
+        global: &global_idx,
+        // No per-FD local index resolved: the parser errors on the call,
+        // so treating it as a leaf visit never undercounts an expansion
+        // the parser would actually run.
+        cid: true,
+        charset: CffCharset::Unresolved,
+        ops: 0,
+        visits: 0,
+        exceeded: false,
+        cff2: true,
+        max_stack: 513,
+        blend_scalars,
+        coords_len,
+        had_vsindex: false,
+        had_blend: false,
+        varstore,
+        scalar_work: 0,
+    };
+    let mut state = CffExecState {
+        stack: Vec::new(),
+        stems: 0,
+        width_seen: false,
+        ended: false,
+        has_seac: false,
+        failed: false,
+    };
+    cff_exec_charstring(&mut exec, glyph_cs, 0, &mut state);
+    let work = exec
+        .ops
+        .saturating_mul(4)
+        .saturating_add(exec.visits.saturating_mul(16))
+        .saturating_add(64)
+        .saturating_add(index_charge)
+        .saturating_add(exec.scalar_work);
+    (exec.exceeded, work)
+}
+
+/// `font.outline_glyph(glyph)` memoised per glyph+size+position within
+/// one `rasterize` call: `outline_glyph` re-parses the glyph curves on
+/// every call, so zero-advance repeats (combining marks stacked on one
+/// spot — the pathological case the raster budget bounds) and other
+/// same-position repeats paid a full parse each time even when the
+/// raster itself was about to be skipped as budget-exhausted or
+/// fully outside the bitmap. The cache is capped by retained curve
+/// bytes; past the cap glyphs parse as before. Every cache-miss parse
+/// drains `budget` by an estimate of its cost (base + curve points),
+/// including attempts whose glyph `blit` then rejects (fully outside,
+/// or over the remaining pixel budget) — those used to parse for free
+/// on every advancing repeat. Composite-expanded outlines over
+/// [`MAX_OUTLINE_CURVES`] segments are skipped outright.
+fn cached_outline_glyph<F: Font>(
+    font: &F,
+    glyph: ab_glyph::Glyph,
+    cache: &mut OutlineCache,
+    budget: &mut u64,
+) -> Option<Rc<CachedOutline>> {
+    let key: OutlineCacheKey = (
+        font as *const F as usize,
+        glyph.id.0 as u32,
+        glyph.scale.x.to_bits(),
+        glyph.scale.y.to_bits(),
+        glyph.position.x.to_bits(),
+        glyph.position.y.to_bits(),
+    );
+    if let Some(outlined) = cache.map.get(&key) {
+        return outlined.clone();
+    }
+    if *budget == 0 {
+        return None;
+    }
+    // Records a rejection in the negative cache (flat entry charge),
+    // once per glyph id: repeats return from the map above without
+    // re-walking the expansion check or re-parsing the outline. Each
+    // rejection site returns immediately after invoking this.
+    macro_rules! cache_rejection {
+        () => {
+            if cache.map.len() < 8192 && cache.bytes.saturating_add(128) <= MAX_OUTLINE_CACHE_BYTES
+            {
+                cache.bytes = cache.bytes.saturating_add(128);
+                cache.map.insert(key, None);
+            }
+        };
+    }
+    // Pre-outline component bound: refuse composite-expansion bombs
+    // before `outline()` pays the expansion (see
+    // `glyph_expansion_exceeds_cap`). The concrete fonts used here
+    // (`FontVec`/`FontRef`) implement `font_data()` over the raw face.
+    // The verdict is memoised per (font, glyph) in the cache (bounded)
+    // — the raw-table walk is scale/position-independent, so repeats
+    // at advancing pen positions do not re-scan — and on a memo miss
+    // the scan's work is charged to the budget *before* `outline()`
+    // runs (the budget previously drained only after the outline).
+    let verdict_key = (key.0, glyph.id.0 as u32);
+    let exceeds = match cache.expansion_cache.get(&verdict_key) {
+        Some(&(v, work)) => {
+            // Charged per `outline()` execution (this outline-cache
+            // miss re-executes the outline/charstring interpreter):
+            // the flat parse charge alone (~64) let a 65k-op
+            // no-curve glyph run ~1e10 ops over a long advancing
+            // string before the 64M budget drained.
+            *budget = budget.saturating_sub(work.max(1));
+            v
+        }
+        None => {
+            let (exceeds, work) = glyph_expansion_exceeds_cap_charged_memo(
+                font.font_data(),
+                glyph.id.0 as u32,
+                &mut cache.cff_index_memo,
+            );
+            *budget = budget.saturating_sub(work.max(1));
+            if cache.expansion_cache.len() < 8192 {
+                cache.expansion_cache.insert(verdict_key, (exceeds, work));
+            }
+            exceeds
+        }
+    };
+    if exceeds {
+        *budget = budget.saturating_sub(OUTLINE_PARSE_BASE_COST);
+        cache_rejection!();
+        return None;
+    }
+    let Some(outline) = font.outline(glyph.id) else {
+        *budget = budget.saturating_sub(OUTLINE_PARSE_BASE_COST);
+        cache_rejection!();
+        return None;
+    };
+    let curve_points: usize = outline
+        .curves
+        .iter()
+        .map(|curve| match curve {
+            OutlineCurve::Line(..) => 2usize,
+            OutlineCurve::Quad(..) => 3,
+            OutlineCurve::Cubic(..) => 4,
+        })
+        .sum();
+    *budget = budget.saturating_sub(OUTLINE_PARSE_BASE_COST.saturating_add(curve_points as u64));
+    let curve_count = outline.curves.len();
+    if curve_count > MAX_OUTLINE_CURVES {
+        cache_rejection!();
+        return None;
+    }
+    // Capacity-based accounting: the retained allocation is the curve
+    // Vec's capacity (which the outliner may have over-allocated past
+    // `len`), not its length — charging `len` under-counted every
+    // entry whose capacity rounded up.
+    let entry_bytes = 128usize.saturating_add(
+        outline
+            .curves
+            .capacity()
+            .saturating_mul(std::mem::size_of::<OutlineCurve>()),
+    );
+    let scale_factor = font.as_scaled(glyph.scale).scale_factor();
+    let outlined = CachedOutline {
+        outlined: OutlinedGlyph::new(glyph, outline, scale_factor),
+        curve_count,
+    };
+    let rc = Rc::new(outlined);
+    if cache.map.len() < 8192 && cache.bytes.saturating_add(entry_bytes) <= MAX_OUTLINE_CACHE_BYTES
+    {
+        cache.bytes = cache.bytes.saturating_add(entry_bytes);
+        cache.map.insert(key, Some(rc.clone()));
+    }
+    Some(rc)
+}
+
 /// Adds an outlined glyph's coverage into the bitmap's alpha channel.
-fn blit(bitmap: &mut TextBitmap, outlined: &ab_glyph::OutlinedGlyph) {
+fn blit(
+    bitmap: &mut TextBitmap,
+    outlined: &ab_glyph::OutlinedGlyph,
+    curve_count: usize,
+    budget: &mut u64,
+) {
     let (width, height) = (bitmap.width, bitmap.height);
     let bounds = outlined.px_bounds();
+    // Intersect the glyph bounds with the bitmap rect *before* `draw` rasterises:
+    // `draw` iterates every pixel of the glyph bounds even when the glyph sits
+    // fully outside (or astronomically far out via a huge pen position), and the
+    // per-pixel callback skip does not bound that work. Fully-outside glyphs are
+    // dropped here. A partially-outside glyph is charged its *full* bounds
+    // against the total budget (below), because that is the work `draw`
+    // actually performs; a glyph whose full bounds exceed the remaining
+    // budget is skipped rather than rasterized unboundedly.
+    {
+        let (min_x, min_y) = (bounds.min.x as f64, bounds.min.y as f64);
+        let (max_x, max_y) = (bounds.max.x as f64, bounds.max.y as f64);
+        if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+            return;
+        }
+        let ix0 = min_x.max(0.0);
+        let iy0 = min_y.max(0.0);
+        let ix1 = max_x.min(width as f64);
+        let iy1 = max_y.min(height as f64);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return;
+        }
+        if *budget == 0 {
+            return;
+        }
+        // Charge the *full* pixel bounds, not just the intersection:
+        // `outlined.draw` rasterizes (and iterates) every pixel inside
+        // `px_bounds` — the closure only skips out-of-bitmap writes, it
+        // does not bound the rasterizer's work. Charging the intersection
+        // let a glyph with astronomical bounds but a 1px visible corner
+        // force unbounded draw iterations for a 1px charge. With the full
+        // bounds charged (and the glyph skipped when they exceed the
+        // remaining budget), total draw work per `rasterize` call is
+        // bounded by the budget. Fully-outside glyphs already returned
+        // above without charging or drawing.
+        let full_area = (max_x - min_x).ceil() * (max_y - min_y).ceil();
+        if !(full_area >= 0.0) || full_area > *budget as f64 {
+            return;
+        }
+        // Per-draw curve-replay charge: `draw` replays every curve
+        // segment through the rasterizer on every blit, cache hits
+        // included (the parse charge in `cached_outline_glyph` is
+        // once per miss), and scanline filling touches each segment
+        // per row of the glyph bounds. Charge curves × height rows
+        // (plus the pixel area): without the row factor, a repeated
+        // glyph with many curves but a tiny pixel box replayed
+        // unboundedly for the price of its pixels alone.
+        let rows = (max_y - min_y).ceil().clamp(0.0, u64::MAX as f64) as u64;
+        let charge = (full_area as u64)
+            .max(1)
+            .saturating_add((curve_count as u64).saturating_mul(rows));
+        if charge > *budget {
+            return;
+        }
+        *budget = budget.saturating_sub(charge);
+    }
     outlined.draw(|gx, gy, coverage| {
         let px = bounds.min.x as i64 + gx as i64;
         let py = bounds.min.y as i64 + gy as i64;
@@ -400,19 +3743,32 @@ const CJK_FALLBACK_FONTS: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
 ];
 
-/// The `idx`th fallback font, read from disk on first use and then shared. `None` when the
-/// file is missing or unreadable.
-fn cjk_fallback_font(idx: usize) -> Option<&'static FontVec> {
-    static FONTS: [std::sync::OnceLock<Option<FontVec>>; CJK_FALLBACK_FONTS.len()] =
+/// Every face of a font file (`.ttc` collections included), sharing one leaked copy of
+/// the bytes. Face 0 of a collection often lacks glyphs other faces carry (e.g. Hangul
+/// in a later Hiragino/PingFang face), so fallback lookup must try them all.
+fn font_faces_from_bytes(bytes: Vec<u8>) -> Vec<FontRef<'static>> {
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    let mut faces = Vec::new();
+    for index in 0..64u32 {
+        match FontRef::try_from_slice_and_index(leaked, index) {
+            Ok(face) => faces.push(face),
+            Err(_) => break,
+        }
+    }
+    faces
+}
+
+/// All faces of the `idx`th fallback font file, read from disk on first use and shared.
+fn cjk_fallback_fonts(idx: usize) -> &'static [FontRef<'static>] {
+    static FONTS: [std::sync::OnceLock<Vec<FontRef<'static>>>; CJK_FALLBACK_FONTS.len()] =
         [const { std::sync::OnceLock::new() }; CJK_FALLBACK_FONTS.len()];
-    FONTS
-        .get(idx)?
-        .get_or_init(|| {
+    match FONTS.get(idx) {
+        Some(slot) => slot.get_or_init(|| {
             std::fs::read(CJK_FALLBACK_FONTS[idx])
-                .ok()
-                .and_then(font_from_bytes)
-        })
-        .as_ref()
+                .map_or_else(|_| Vec::new(), font_faces_from_bytes)
+        }),
+        None => &[],
+    }
 }
 
 /// True for characters worth a fallback lookup (not whitespace, controls or ASCII).
@@ -420,8 +3776,8 @@ fn wants_fallback(c: char) -> bool {
     !c.is_ascii() && !c.is_whitespace() && !c.is_control()
 }
 
-/// A system font that has a glyph for `c`, when `font` has none.
-fn fallback_font_for(font: &FontVec, c: char) -> Option<&'static FontVec> {
+/// A system font face that has a glyph for `c`, when `font` has none.
+pub(crate) fn fallback_font_for(font: &FontVec, c: char) -> Option<&'static FontRef<'static>> {
     if !wants_fallback(c) || font.glyph_id(c).0 != 0 {
         return None;
     }
@@ -434,9 +3790,10 @@ fn fallback_font_for(font: &FontVec, c: char) -> Option<&'static FontVec> {
     {
         return None;
     }
-    // Later fonts are only read when the earlier ones lack the glyph.
+    // Later fonts (and later faces within a collection) are only read when the earlier
+    // ones lack the glyph.
     let found = (0..CJK_FALLBACK_FONTS.len())
-        .filter_map(cjk_fallback_font)
+        .flat_map(cjk_fallback_fonts)
         .find(|f| f.glyph_id(c).0 != 0);
     if found.is_none() {
         if let Ok(mut m) = MISSING.lock() {
@@ -455,29 +3812,89 @@ pub struct TextKey {
     pub height: u32,
 }
 
-/// Remembers the last rasterization so unchanged text is never drawn twice.
-#[derive(Debug, Default)]
+/// Total retained bitmap bytes one [`TextCache`] may hold across all
+/// its entries (one maximum-size bitmap: 4096x4096 RGBA). The old
+/// single-entry cache retained one max-size bitmap per text layer with
+/// no aggregate bound beyond the per-layer 4096^2 cap.
+pub const MAX_TEXT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Retained entries one [`TextCache`] may hold, regardless of their
+/// byte size: thousands of tiny-bitmap entries (script-cycled strings)
+/// otherwise grew the retained key set and the linear `ensure` scan
+/// without bound while staying under the byte cap.
+pub const MAX_TEXT_CACHE_ENTRIES: usize = 256;
+
+/// Retained bytes of one cache entry: the bitmap allocation
+/// (capacity-based), the key's string allocations (`text` + style
+/// font name), and a flat allowance for the `TextKey`/`TextBitmap`
+/// values, their `String`/`Vec` headers, and the entries-vec slot.
+fn text_cache_entry_bytes(key: &TextKey, bitmap: &TextBitmap) -> usize {
+    bitmap
+        .rgba
+        .capacity()
+        .saturating_add(key.text.capacity())
+        .saturating_add(key.style.font.as_ref().map_or(0, |f| f.capacity()))
+        .saturating_add(256)
+}
+
+/// Remembers recent rasterizations so unchanged text is never drawn
+/// twice, bounded by [`MAX_TEXT_CACHE_BYTES`] of retained bitmap bytes
+/// with least-recently-used eviction.
 pub struct TextCache {
-    key: Option<TextKey>,
-    bitmap: Option<TextBitmap>,
+    /// Retained bitmaps in LRU order (most-recently-used last).
+    entries: Vec<(TextKey, TextBitmap)>,
+    last_key: Option<TextKey>,
+    total_bytes: usize,
+    cap_bytes: usize,
     renders: u32,
 }
 
+impl Default for TextCache {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            last_key: None,
+            total_bytes: 0,
+            cap_bytes: MAX_TEXT_CACHE_BYTES,
+            renders: 0,
+        }
+    }
+}
+
 impl TextCache {
-    /// Runs `render` only when `key` differs from the previous call. Returns `true` when the
-    /// bitmap was (re)built.
+    /// Runs `render` only when `key` is neither the previously ensured
+    /// key nor a retained cache entry. Returns `true` when the ensured
+    /// bitmap differs from the previous call's (rebuilt, or switched
+    /// back to a retained entry — the caller re-uploads either way).
     pub fn ensure(&mut self, key: TextKey, render: impl FnOnce(&TextKey) -> TextBitmap) -> bool {
-        if self.key.as_ref() == Some(&key) {
+        if self.last_key.as_ref() == Some(&key) {
             return false;
         }
-        self.bitmap = Some(render(&key));
-        self.key = Some(key);
+        self.last_key = Some(key.clone());
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+            return true;
+        }
+        let bitmap = render(&key);
         self.renders += 1;
+        let entry_bytes = text_cache_entry_bytes(&key, &bitmap);
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.entries.push((key, bitmap));
+        while (self.total_bytes > self.cap_bytes || self.entries.len() > MAX_TEXT_CACHE_ENTRIES)
+            && self.entries.len() > 1
+        {
+            let (evicted_key, evicted) = &self.entries[0];
+            let evicted_bytes = text_cache_entry_bytes(evicted_key, evicted);
+            let (_, evicted) = self.entries.remove(0);
+            drop(evicted);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+        }
         true
     }
 
     pub fn bitmap(&self) -> Option<&TextBitmap> {
-        self.bitmap.as_ref()
+        self.entries.last().map(|(_, bitmap)| bitmap)
     }
 
     /// How many times the bitmap has been rebuilt.
@@ -622,6 +4039,36 @@ mod tests {
     }
 
     #[test]
+    fn padding_and_box_edges_survive_non_finite_values() {
+        // Infinite/NaN/negative padding behaves as no padding, not as an infinite box.
+        for pad in [f32::INFINITY, f32::NAN, -4.0] {
+            assert_eq!(measure_text(&Fixed, "ab", pad), (20.0, 10.0), "pad {pad}");
+            let l = layout_text(
+                &Fixed,
+                "abc",
+                (100.0, 40.0),
+                &style(HAlign::Left, VAlign::Top, pad),
+            );
+            assert_eq!((l[0].x, l[0].baseline), (0.0, 8.0), "pad {pad}");
+        }
+        // A non-finite box falls back to the measured size instead of NaN offsets.
+        let ((w, h), (dx, dy)) = grow_text_box(
+            &Fixed,
+            "abc",
+            &style(HAlign::Left, VAlign::Top, 0.0),
+            (f32::INFINITY, f32::NAN),
+        );
+        assert_eq!(((w, h), (dx, dy)), ((30.0, 10.0), (15.0, -5.0)));
+        let l = layout_text(
+            &Fixed,
+            "abc",
+            (f32::NAN, f32::INFINITY),
+            &style(HAlign::Right, VAlign::Bottom, 0.0),
+        );
+        assert!(l[0].x.is_finite() && l[0].baseline.is_finite());
+    }
+
+    #[test]
     fn alignment_places_lines_inside_the_box() {
         let size = (100.0, 40.0);
         let l = layout_text(&Fixed, "abc", size, &style(HAlign::Left, VAlign::Top, 0.0));
@@ -642,6 +4089,46 @@ mod tests {
             &style(HAlign::Right, VAlign::Bottom, 0.0),
         );
         assert_eq!((l[0].x, l[0].baseline), (70.0, 30.0 + 8.0));
+    }
+
+    #[test]
+    fn round19_center_alignment_clamps_pad_by_horizontal_slack() {
+        // Narrow, tall box: the vertical-derived pad (82) exceeds half
+        // the box width, so avail_w was 0 and centred text sat at
+        // pad - width/2, far outside the box. Center now applies the
+        // same slack clamp as Left/Right.
+        let l = layout_text(
+            &Fixed,
+            "a",
+            (30.0, 1000.0),
+            &style(HAlign::Center, VAlign::Center, 82.0),
+        );
+        assert_eq!(l[0].x, 10.0);
+        // Wider than the box: centred overflow is symmetric.
+        let l = layout_text(
+            &Fixed,
+            "abcd",
+            (30.0, 1000.0),
+            &style(HAlign::Center, VAlign::Center, 82.0),
+        );
+        assert_eq!(l[0].x, -5.0);
+    }
+
+    #[test]
+    fn round19_charset_operator_requires_exactly_one_operand() {
+        let enc = |v: i16| vec![28u8, (v >> 8) as u8, (v & 0xff) as u8];
+        // Two operands before op 15: ttf-parser's parse_offset fails
+        // and the default ISOAdobe charset stays — taking the last
+        // operand resolved seac through a charset never in effect.
+        let mut dict = Vec::new();
+        dict.extend(enc(7));
+        dict.extend(enc(9));
+        dict.push(15);
+        assert_eq!(cff_top_dict(&dict), Some((None, None, false, None)));
+        let mut dict = Vec::new();
+        dict.extend(enc(9));
+        dict.push(15);
+        assert_eq!(cff_top_dict(&dict), Some((None, None, false, Some(9))));
     }
 
     /// Regression (3122339805): the default padding of 32 must not push left-aligned header
@@ -751,6 +4238,1078 @@ mod tests {
     }
 
     #[test]
+    fn round14_text_cache_switchback_and_byte_cap_eviction() {
+        let key = |text: &str, w: u32, h: u32| TextKey {
+            text: text.to_string(),
+            style: TextStyle::default(),
+            width: w,
+            height: h,
+        };
+        let mut cache = TextCache::default();
+        assert!(cache.ensure(key("a", 4, 4), |k| TextBitmap::blank(k.width, k.height)));
+        assert!(cache.ensure(key("b", 8, 8), |k| TextBitmap::blank(k.width, k.height)));
+        assert_eq!(cache.render_count(), 2);
+        // Switching back to a retained entry signals the switch (true)
+        // without re-rendering, and bitmap() is that entry again.
+        assert!(cache.ensure(key("a", 4, 4), |k| TextBitmap::blank(k.width, k.height)));
+        assert_eq!(cache.render_count(), 2);
+        assert_eq!(cache.bitmap().map(|b| b.width), Some(4));
+        // Byte cap evicts least-recently-used entries.
+        let mut small = TextCache {
+            cap_bytes: 100,
+            ..TextCache::default()
+        };
+        assert!(small.ensure(key("a", 4, 4), |k| TextBitmap::blank(k.width, k.height)));
+        assert!(small.ensure(key("b", 4, 4), |k| TextBitmap::blank(k.width, k.height)));
+        // 64B + 64B > 100B cap: "a" was evicted, so it re-renders.
+        assert!(small.ensure(key("a", 4, 4), |k| TextBitmap::blank(k.width, k.height)));
+        assert_eq!(small.render_count(), 3);
+    }
+
+    #[test]
+    fn round14_outline_parse_charges_budget_once_per_miss() {
+        let vfs = WeVirtualFileSystem::mount(
+            std::env::temp_dir(),
+            std::env::temp_dir().join("truongpaper-test-core"),
+        );
+        let Ok(font) = load_font(&vfs, None) else {
+            return;
+        };
+        let scale = PxScale::from(20.0);
+        let glyph = font
+            .as_scaled(scale)
+            .glyph_id('A')
+            .with_scale_and_position(scale, point(0.0, 0.0));
+        let mut cache = OutlineCache::default();
+        let mut budget: u64 = 1_000_000;
+        let first = cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget);
+        assert!(first.is_some());
+        let after_first = budget;
+        assert!(after_first < 1_000_000, "parse must drain the budget");
+        // Cache hit: no further parse charge.
+        let second = cached_outline_glyph(&font, glyph, &mut cache, &mut budget);
+        assert!(second.is_some());
+        assert_eq!(budget, after_first);
+    }
+
+    /// Minimal sfnt builder: header + records (duplicate tags allowed,
+    /// in order) + concatenated table data. Returns the font bytes and
+    /// each table's `(offset, end)` in record order.
+    fn build_sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0x0001_0000u32.to_be_bytes());
+        out.extend((tables.len() as u16).to_be_bytes());
+        out.extend([0u8; 6]);
+        let header_len = 12 + 16 * tables.len();
+        let mut offset = header_len;
+        let mut ranges = Vec::new();
+        for (tag, data) in tables {
+            out.extend(tag.iter().copied());
+            out.extend(0u32.to_be_bytes());
+            out.extend((offset as u32).to_be_bytes());
+            out.extend((data.len() as u32).to_be_bytes());
+            ranges.push((offset as u32, (offset + data.len()) as u32));
+            offset += data.len();
+        }
+        assert_eq!(out.len(), header_len);
+        for (_, data) in tables {
+            out.extend(data.iter().copied());
+        }
+        let _ = ranges;
+        out
+    }
+
+    fn simple_glyph(last_end_pt: u16) -> Vec<u8> {
+        let mut g = Vec::new();
+        g.extend(1i16.to_be_bytes()); // numberOfContours
+        g.extend([0u8; 8]); // bbox
+        g.extend(last_end_pt.to_be_bytes());
+        g.extend(0u16.to_be_bytes()); // instructionLength
+        g
+    }
+
+    fn sfnt_with_glyf(glyf: Vec<u8>, loca_entries: &[u16]) -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head[50..52].copy_from_slice(&0i16.to_be_bytes()); // short loca
+        let num_glyphs = (loca_entries.len() - 1) as u16;
+        let mut maxp = vec![0u8; 6];
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        let mut loca = Vec::new();
+        for e in loca_entries {
+            loca.extend(e.to_be_bytes());
+        }
+        build_sfnt(&[
+            (b"glyf", glyf),
+            (b"loca", loca),
+            (b"head", head),
+            (b"maxp", maxp),
+        ])
+    }
+
+    #[test]
+    fn round16_sfnt_last_record_wins_and_glyf_points_bound() {
+        // Duplicate `glyf` records: the LAST range wins (ttf-parser
+        // collect semantics), fetched here via the range helper and
+        // exercised end-to-end through the expansion pre-check.
+        let small = simple_glyph(0);
+        let bomb = simple_glyph(20_000);
+        let mut head = vec![0u8; 54];
+        head[50..52].copy_from_slice(&0i16.to_be_bytes());
+        let mut maxp = vec![0u8; 6];
+        maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+        let mut loca_v = Vec::new();
+        loca_v.extend(0u16.to_be_bytes());
+        loca_v.extend(((small.len() / 2) as u16).to_be_bytes());
+        let font = build_sfnt(&[
+            (b"glyf", small.clone()),
+            (b"loca", loca_v.clone()),
+            (b"head", head.clone()),
+            (b"maxp", maxp.clone()),
+            (b"glyf", bomb.clone()),
+        ]);
+        // glyf ranges: first table right after header (5 records), the
+        // LAST glyf record points at the bomb table.
+        let bomb_off = 12 + 16 * 5 + small.len() + loca_v.len() + head.len() + maxp.len();
+        assert_eq!(
+            sfnt_table_range_at(&font, 0, b"glyf"),
+            Some((bomb_off, bomb_off + bomb.len()))
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+        // Simple-glyph point counts count in the expansion bound.
+        let bomb_font = sfnt_with_glyf(bomb.clone(), &[0, (bomb.len() / 2) as u16]);
+        assert!(glyph_expansion_exceeds_cap(&bomb_font, 0));
+        let ok_font = sfnt_with_glyf(simple_glyph(100), &[0, 6]);
+        assert!(!glyph_expansion_exceeds_cap(&ok_font, 0));
+    }
+
+    #[test]
+    fn round16_composite_walk_args_and_scale_precedence() {
+        // Component 0: MORE|XY|WORDS|SCALE(0x08)|TWO_BY_TWO(0x80) ->
+        // word args (4 bytes, only read because XY is set) + two-by-two
+        // scale (8 bytes, ttf-parser precedence) land exactly on
+        // component 1 (gid 2, the bomb).
+        let mut glyf = Vec::new();
+        glyf.extend((-1i16).to_be_bytes());
+        glyf.extend([0u8; 8]);
+        glyf.extend(0x00abu16.to_be_bytes()); // flags
+        glyf.extend(1u16.to_be_bytes()); // gid 1 (tiny simple glyph)
+        glyf.extend([0u8; 4]); // word args
+        glyf.extend([0u8; 8]); // two-by-two scale
+        glyf.extend(0x0000u16.to_be_bytes()); // flags: last, byte args
+        glyf.extend(2u16.to_be_bytes()); // gid 2 (points bomb)
+        glyf.extend([0u8; 2]); // byte args
+        let g0_len = glyf.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        glyf.extend(g1);
+        let g2 = simple_glyph(20_000);
+        let g2_len = g2.len();
+        glyf.extend(g2);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[
+                0,
+                (g0_len / 2) as u16,
+                ((g0_len + g1_len) / 2) as u16,
+                ((g0_len + g1_len + g2_len) / 2) as u16,
+            ],
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+        assert!(!glyph_expansion_exceeds_cap(&font, 1));
+    }
+
+    #[test]
+    fn round17_composite_walk_mirrors_parser_arg_consumption() {
+        // XY-clear component 0 (MORE only): ttf-parser consumes NO
+        // argument bytes, so component 1 (gid 2, the points bomb)
+        // starts immediately after component 0's glyph id. The old
+        // always-consume-args walk skipped 2 bytes ("byte args") into
+        // component 1's header and never pushed the bomb.
+        let mut glyf = Vec::new();
+        glyf.extend((-1i16).to_be_bytes());
+        glyf.extend([0u8; 8]);
+        glyf.extend(0x0020u16.to_be_bytes()); // MORE, XY clear, no scale
+        glyf.extend(1u16.to_be_bytes()); // gid 1 (tiny)
+        glyf.extend(0x0000u16.to_be_bytes()); // last, XY clear
+        glyf.extend(2u16.to_be_bytes()); // gid 2 (points bomb)
+        let g0_len = glyf.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        glyf.extend(g1);
+        let g2 = simple_glyph(20_000);
+        let g2_len = g2.len();
+        glyf.extend(g2);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[
+                0,
+                (g0_len / 2) as u16,
+                ((g0_len + g1_len) / 2) as u16,
+                ((g0_len + g1_len + g2_len) / 2) as u16,
+            ],
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+        assert!(!glyph_expansion_exceeds_cap(&font, 1));
+
+        // XY-set components still consume their argument bytes (word
+        // args on component 0, byte args on component 1) before the
+        // bomb component is reached.
+        let mut glyf = Vec::new();
+        glyf.extend((-1i16).to_be_bytes());
+        glyf.extend([0u8; 8]);
+        glyf.extend(0x0023u16.to_be_bytes()); // MORE|XY|WORDS
+        glyf.extend(1u16.to_be_bytes()); // gid 1 (tiny)
+        glyf.extend([0u8; 4]); // word args
+        glyf.extend(0x0002u16.to_be_bytes()); // XY, last
+        glyf.extend(2u16.to_be_bytes()); // gid 2 (points bomb)
+        glyf.extend([0u8; 2]); // byte args
+        let g0_len = glyf.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        glyf.extend(g1);
+        let g2 = simple_glyph(20_000);
+        let g2_len = g2.len();
+        glyf.extend(g2);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[
+                0,
+                (g0_len / 2) as u16,
+                ((g0_len + g1_len) / 2) as u16,
+                ((g0_len + g1_len + g2_len) / 2) as u16,
+            ],
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+
+        // A component id outside numGlyphs is skipped by the parser's
+        // loca lookup; the pre-check must not invent a range for it by
+        // reading past the loca table.
+        let mut glyf = Vec::new();
+        glyf.extend((-1i16).to_be_bytes());
+        glyf.extend([0u8; 8]);
+        glyf.extend(0x0020u16.to_be_bytes()); // MORE
+        glyf.extend(99u16.to_be_bytes()); // gid 99: out of range
+        glyf.extend(0x0000u16.to_be_bytes());
+        glyf.extend(1u16.to_be_bytes()); // gid 1 (tiny)
+        let g0_len = glyf.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        glyf.extend(g1);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[0, (g0_len / 2) as u16, ((g0_len + g1_len) / 2) as u16],
+        );
+        assert!(!glyph_expansion_exceeds_cap(&font, 0));
+
+        // Truncated endpoints array (2 contours declared, 1 endpoint
+        // inside the glyph range): the parser rejects the glyph, and
+        // the pre-check must refuse instead of charging the last
+        // endpoint read from the following glyph's bytes.
+        let mut g0 = Vec::new();
+        g0.extend(2i16.to_be_bytes()); // numberOfContours
+        g0.extend([0u8; 8]);
+        g0.extend(0u16.to_be_bytes()); // only endpoint 0 fits in range
+        let g0_len = g0.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        let mut glyf = g0;
+        glyf.extend(g1);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[0, (g0_len / 2) as u16, ((g0_len + g1_len) / 2) as u16],
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+
+        // One glyph record carrying thousands of components: the
+        // push-count cap refuses during the walk instead of stacking
+        // every component reference first.
+        let mut glyf = Vec::new();
+        glyf.extend((-1i16).to_be_bytes());
+        glyf.extend([0u8; 8]);
+        for _ in 0..3000 {
+            glyf.extend(0x0020u16.to_be_bytes());
+            glyf.extend(1u16.to_be_bytes());
+        }
+        let g0_len = glyf.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        glyf.extend(g1);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[0, (g0_len / 2) as u16, ((g0_len + g1_len) / 2) as u16],
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+    }
+
+    /// Minimal CFF builder for the round-18 pre-check tests: fixed
+    /// header, empty Name/String indexes, one Top DICT (CharStrings
+    /// + Private via longint operands), the given Global Subr INDEX
+    /// (raw offsets overridable for malformed-entry cases), a
+    /// CharStrings INDEX, then the Private DICT + local Subrs INDEX.
+    fn cff_enc29(v: i32) -> Vec<u8> {
+        let mut out = vec![29u8];
+        out.extend(v.to_be_bytes());
+        out
+    }
+
+    fn cff_index_encode_raw(items: &[Vec<u8>], raw: Option<Vec<usize>>) -> Vec<u8> {
+        if items.is_empty() && raw.is_none() {
+            return vec![0, 0];
+        }
+        let offsets = raw.unwrap_or_else(|| {
+            let mut v = vec![1usize];
+            let mut cur = 1usize;
+            for it in items {
+                cur += it.len();
+                v.push(cur);
+            }
+            v
+        });
+        let count = offsets.len() - 1;
+        let max_off = offsets.iter().copied().max().unwrap_or(0);
+        let off_size = if max_off < 256 {
+            1
+        } else if max_off < 65536 {
+            2
+        } else {
+            3
+        };
+        let mut out = Vec::new();
+        out.extend((count as u16).to_be_bytes());
+        out.push(off_size as u8);
+        for off in &offsets {
+            let bytes = off.to_be_bytes();
+            out.extend(&bytes[8 - off_size..]);
+        }
+        for it in items {
+            out.extend(it.iter().copied());
+        }
+        out
+    }
+
+    fn cff_build(
+        glyphs: &[Vec<u8>],
+        globals: &[Vec<u8>],
+        global_raw: Option<Vec<usize>>,
+        private_subrs: Option<&[Vec<u8>]>,
+    ) -> Vec<u8> {
+        let global_idx = cff_index_encode_raw(globals, global_raw);
+        let cs_idx = cff_index_encode_raw(glyphs, None);
+        // Top DICT: [cs_off longint] 17 [priv_size] [priv_off] 18 —
+        // fixed-length encodings, so layout lengths are stable.
+        let topdict_len = 5 + 1 + 5 + 5 + 1;
+        let top_idx_len = 2 + 1 + 2 + topdict_len;
+        let cs_off = 4 + 2 + top_idx_len + 2 + global_idx.len();
+        let priv_off = cs_off + cs_idx.len();
+        let priv_size = if private_subrs.is_some() { 4 } else { 0 };
+        let mut topdict = Vec::new();
+        topdict.extend(cff_enc29(cs_off as i32));
+        topdict.push(17);
+        topdict.extend(cff_enc29(priv_size));
+        topdict.extend(cff_enc29(priv_off as i32));
+        topdict.push(18);
+        assert_eq!(topdict.len(), topdict_len);
+        let mut privdict = Vec::new();
+        if private_subrs.is_some() {
+            privdict.extend([28, 0, 4]); // Subrs at +4 (right after)
+            privdict.push(19);
+        }
+        let mut out = vec![1u8, 0, 4, 0];
+        out.extend([0, 0]); // Name INDEX (empty)
+        out.extend(cff_index_encode_raw(&[topdict], None));
+        out.extend([0, 0]); // String INDEX (empty)
+        out.extend(global_idx);
+        out.extend(cs_idx);
+        out.extend(privdict);
+        if let Some(subrs) = private_subrs {
+            out.extend(cff_index_encode_raw(subrs, None));
+        }
+        out
+    }
+
+    /// `n` rmoveto operators (2 operands each), then endchar.
+    fn cff_bomb_ops(n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 3 + 1);
+        for _ in 0..n {
+            out.extend([139, 139, 21]);
+        }
+        out.push(14);
+        out
+    }
+
+    #[test]
+    fn round18_cff_dict_numbers_nonfatal_and_unknown_ops() {
+        let enc28 = |v: i16| vec![28u8, (v >> 8) as u8, (v & 0xff) as u8];
+        let enc_real = |s: &str| -> Vec<u8> {
+            let mut out = vec![30u8];
+            let mut nibbles: Vec<u8> = Vec::new();
+            for ch in s.chars() {
+                nibbles.push(match ch {
+                    '0'..='9' => ch as u8 - b'0',
+                    '.' => 10,
+                    'E' => 11,
+                    '-' => 14,
+                    _ => panic!("bad real char {ch}"),
+                });
+            }
+            nibbles.push(15);
+            for pair in nibbles.chunks(2) {
+                out.push((pair[0] << 4) | pair.get(1).copied().unwrap_or(15));
+            }
+            out
+        };
+        // Real + longint operands, ROS-less, charset via longint.
+        let mut dict = Vec::new();
+        dict.extend(enc_real("0.001"));
+        dict.extend([12, 7]); // FontMatrix (operands discarded)
+        dict.extend(cff_enc29(4242));
+        dict.push(17); // CharStrings
+        dict.extend(cff_enc29(100));
+        dict.extend(cff_enc29(200));
+        dict.push(18); // Private
+        dict.extend(cff_enc29(7));
+        dict.push(15); // charset
+        assert_eq!(
+            cff_top_dict(&dict),
+            Some((Some(4242), Some((100, 200)), false, Some(7)))
+        );
+        // Truncated longint at the end: earlier offsets survive.
+        let mut dict = Vec::new();
+        dict.extend(enc28(55));
+        dict.push(17);
+        dict.extend([29, 0, 0]);
+        assert_eq!(cff_top_dict(&dict), Some((Some(55), None, false, None)));
+        // Reserved operators 31/255 clear operands like any operator.
+        let mut dict = Vec::new();
+        dict.extend(enc28(66));
+        dict.push(255);
+        dict.extend(enc28(77));
+        dict.push(17);
+        dict.extend(enc28(88));
+        dict.push(31);
+        dict.extend(enc28(99));
+        dict.push(17);
+        assert_eq!(cff_top_dict(&dict), Some((Some(99), None, false, None)));
+        // Private Subrs offset via longint.
+        let mut priv_dict = Vec::new();
+        priv_dict.extend(enc_real("-12.5"));
+        priv_dict.extend([12, 9]);
+        priv_dict.extend(cff_enc29(4096));
+        priv_dict.push(19);
+        assert_eq!(cff_private_subrs(&priv_dict), Some(4096));
+    }
+
+    #[test]
+    fn round18_cff_hintmask_shared_stack_and_seac() {
+        // hintmask: after 8 hstem pairs the mask is 1 byte; the
+        // 0xFF mask byte must be skipped, not tokenized, so the
+        // 4100 local calls after it surface (visit cap).
+        let mut glyph = vec![139u8; 16];
+        glyph.push(1); // hstem x8
+        glyph.push(19); // hintmask
+        glyph.push(0xff); // 1 mask byte
+        for _ in 0..4100 {
+            glyph.extend([32, 10]); // push -107 (local 0), callsubr
+        }
+        glyph.push(14);
+        let cff = cff_build(&[glyph], &[], None, Some(&[vec![11]]));
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+
+        // Shared stack: glyph pushes B's index below A's; A calls B
+        // with the inherited operand. B is the ops bomb.
+        let glyph = vec![33, 32, 10, 14]; // push -106, push -107, callsubr, endchar
+        let subr_a = vec![10, 11]; // callsubr (inherited idx), return
+        let subr_b = cff_bomb_ops(70_000);
+        let cff = cff_build(&[glyph], &[], None, Some(&[subr_a, subr_b]));
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+
+        // seac: endchar with 4 operands executes base (gid 2) and
+        // accent (gid 3) glyphs; both bombs blow the ops cap.
+        let root = vec![139, 139, 172, 173, 14]; // dx, dy, base=33, accent=34
+        let cff = cff_build(
+            &[root, vec![14], cff_bomb_ops(40_000), cff_bomb_ops(40_000)],
+            &[],
+            None,
+            None,
+        );
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+        assert!(!cff_expansion_exceeds_cap(&cff, 1));
+
+        // Seac inside a subroutine: the parser's global has_seac
+        // lets the caller continue after the subr returns, so the
+        // caller's own bomb ops after the call still count.
+        let mut glyph = vec![32, 10]; // push -107 (local 0), callsubr
+        glyph.extend(cff_bomb_ops(70_000));
+        let subr_seac = vec![139, 139, 172, 173, 14];
+        let cff = cff_build(
+            &[glyph, vec![14], vec![14], vec![14]],
+            &[],
+            None,
+            Some(&[subr_seac]),
+        );
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+    }
+
+    #[test]
+    fn round23_cff_fractional_operands_truncate_like_parser() {
+        let enc_fixed = |v: f64| -> Vec<u8> {
+            let mut out = vec![255u8];
+            out.extend(((v * 65536.0) as i32).to_be_bytes());
+            out
+        };
+        // Subroutine index -106.5 truncates to -106 (+107 bias = 1):
+        // the parser executes bomb subr 1, so the estimator must too.
+        let mut glyph = enc_fixed(-106.5);
+        glyph.extend([10, 14]);
+        let cff = cff_build(&[glyph], &[], None, Some(&[vec![11], cff_bomb_ops(70_000)]));
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+        // Truncated index out of range (-500 + 107 < 0): fail-closed.
+        let mut glyph = enc_fixed(-500.0);
+        glyph.extend([10, 14]);
+        let cff = cff_build(&[glyph], &[], None, Some(&[vec![11]]));
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+        // Seac base code 33.9 truncates to 33 (gid 2 bomb): counted.
+        let mut root = vec![139, 139];
+        root.extend(enc_fixed(33.9));
+        root.extend([173, 14]); // accent code 34, endchar
+        let cff = cff_build(
+            &[root, vec![14], cff_bomb_ops(40_000), cff_bomb_ops(40_000)],
+            &[],
+            None,
+            None,
+        );
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+        assert!(!cff_expansion_exceeds_cap(&cff, 1));
+        // Hintmask overrun inside a subroutine ends it successfully:
+        // the caller's bomb after the call still counts.
+        let mut glyph = vec![32, 10];
+        glyph.extend(cff_bomb_ops(70_000));
+        let subr = vec![139, 139, 1, 19]; // 1 stem, hintmask with no mask byte
+        let cff = cff_build(&[glyph], &[], None, Some(&[subr]));
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+        // vsindex/blend operand conversion mirrors `u16::try_num_from`.
+        assert_eq!(cff_trunc_to_u16(1.9), Some(1));
+        assert_eq!(cff_trunc_to_u16(-0.5), Some(0));
+        assert_eq!(cff_trunc_to_u16(65_535.9), Some(65_535));
+        assert_eq!(cff_trunc_to_u16(-1.2), None);
+        assert_eq!(cff_trunc_to_u16(65_536.0), None);
+        // Seac codes: fractional truncates; negative/huge fail.
+        let iso = CffCharset::IsoAdobe;
+        assert_eq!(iso.seac_gid(65.9), iso.seac_gid(65.0));
+        assert_eq!(iso.seac_gid(-1.0), None);
+        assert_eq!(iso.seac_gid(300.2), None);
+    }
+
+    #[test]
+    fn round23_gvar_packed_points_data_len_excludes_header() {
+        // 2-byte count header (32640 points) + 65535 bytes of packed
+        // data (255 word runs of 128 points): the parser bounds the
+        // data length from after the header, so this is valid.
+        let mut data = vec![0xffu8, 0x80];
+        for _ in 0..255 {
+            data.push(0xff); // word run, 128 points
+            data.extend(vec![0u8; 256]);
+        }
+        assert_eq!(data.len(), 65_537);
+        assert_eq!(gvar_packed_points(&data, 0), Some((true, 65_537, 32_640)));
+    }
+
+    #[test]
+    fn round18_cff_lazy_global_index_malformed_entries() {
+        let bomb = cff_bomb_ops(70_000);
+        // Non-monotonic middle entry: item 2 (the bomb) still valid.
+        let glyph = vec![34, 29, 14]; // push -105 (global 2), callgsubr
+        let filler = vec![139u8];
+        let mut items = vec![filler, bomb.clone()];
+        let raw = vec![1, 2, 1, 2 + bomb.len()];
+        let cff = cff_build(&[glyph], &items, Some(raw), None);
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+        // Zero first offset kills only item 0; item 1 (bomb) valid.
+        items = vec![Vec::new(), bomb.clone()];
+        let glyph = vec![33, 29, 14]; // push -106 (global 1), callgsubr
+        let raw = vec![0, 1, 1 + bomb.len()];
+        let cff = cff_build(&[glyph], &items, Some(raw), None);
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+        // Header size < 4 is treated as 4.
+        let mut small = cff_build(&[cff_bomb_ops(70_000)], &[], None, None);
+        small[2] = 1;
+        assert!(cff_expansion_exceeds_cap(&small, 0));
+    }
+
+    #[test]
+    fn round18_glyf_without_loca_falls_to_cff_then_cff2() {
+        let cff_bomb = cff_build(&[cff_bomb_ops(70_000)], &[], None, None);
+        // glyf record present but loca missing/invalid: CFF checked.
+        let font = build_sfnt(&[(b"glyf", simple_glyph(0)), (b"CFF ", cff_bomb.clone())]);
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+        let (exceeds, work) = glyph_expansion_exceeds_cap_charged(&font, 0);
+        assert!(exceeds && work > 0, "{exceeds} {work}");
+        // No glyf at all: CFF2 tag is tried after CFF.
+        let font = build_sfnt(&[(b"CFF2", cff_bomb)]);
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+        // Benign CFF under a glyf-less face does not refuse.
+        let font = build_sfnt(&[(
+            b"CFF ",
+            cff_build(&[vec![139, 139, 21, 14]], &[], None, None),
+        )]);
+        assert!(!glyph_expansion_exceeds_cap(&font, 0));
+    }
+
+    /// CFF2 INDEX encode (u32 count) for the round-19 builder below.
+    fn cff2_index_encode(items: &[Vec<u8>]) -> Vec<u8> {
+        if items.is_empty() {
+            return vec![0, 0, 0, 0];
+        }
+        let mut offsets = vec![1usize];
+        let mut cur = 1usize;
+        for it in items {
+            cur += it.len();
+            offsets.push(cur);
+        }
+        let max_off = *offsets.iter().max().unwrap();
+        let off_size = if max_off < 256 {
+            1
+        } else if max_off < 65536 {
+            2
+        } else {
+            3
+        };
+        let mut out = Vec::new();
+        out.extend((items.len() as u32).to_be_bytes());
+        out.push(off_size as u8);
+        for off in &offsets {
+            let bytes = off.to_be_bytes();
+            out.extend(&bytes[8 - off_size..]);
+        }
+        for it in items {
+            out.extend(it.iter().copied());
+        }
+        out
+    }
+
+    /// Minimal CFF2 container (ttf-parser `cff2::Table::parse` shape):
+    /// 5-byte header, raw Top DICT (CharStrings + optional FDArray),
+    /// Global Subr INDEX, CharStrings INDEX, then the FD Private DICT
+    /// and its local Subrs INDEX when `locals` is given.
+    fn cff2_build(glyphs: &[Vec<u8>], globals: &[Vec<u8>], locals: Option<&[Vec<u8>]>) -> Vec<u8> {
+        let cs_idx = cff2_index_encode(glyphs);
+        let global_idx = cff2_index_encode(globals);
+        let top_len = if locals.is_some() { 13 } else { 6 };
+        let mut pos = 5 + top_len + global_idx.len();
+        let fd_off = pos;
+        if locals.is_some() {
+            // FDArray index: one Font DICT of 11 fixed bytes.
+            pos += 4 + 1 + 2 + 11;
+        }
+        let cs_off = pos;
+        let priv_off = cs_off + cs_idx.len();
+        let mut topdict = Vec::new();
+        topdict.extend(cff_enc29(cs_off as i32));
+        topdict.push(17);
+        if locals.is_some() {
+            topdict.extend(cff_enc29(fd_off as i32));
+            topdict.extend([12, 36]);
+        }
+        assert_eq!(topdict.len(), top_len);
+        let mut out = vec![2u8, 0, 5];
+        out.extend((top_len as u16).to_be_bytes());
+        out.extend(topdict);
+        out.extend(global_idx);
+        if let Some(subrs) = locals {
+            let mut fontdict = Vec::new();
+            fontdict.extend(cff_enc29(4)); // Private size
+            fontdict.extend(cff_enc29(priv_off as i32));
+            fontdict.push(18);
+            assert_eq!(fontdict.len(), 11);
+            out.extend(cff2_index_encode(&[fontdict]));
+            out.extend(cs_idx);
+            out.extend([28, 0, 4, 19]); // Private: Subrs at +4
+            out.extend(cff2_index_encode(subrs));
+        } else {
+            out.extend(cs_idx);
+        }
+        out
+    }
+
+    #[test]
+    fn round20_dict_operands_capped_offsets_i32_and_blend_underflow_closed() {
+        // 100 bare operands before an operator: the scan fails closed
+        // at the parser cap (48) instead of allocating per dict byte.
+        let mut dict = vec![200u8; 100];
+        dict.push(17);
+        assert!(cff_top_dict(&dict).is_none());
+        let mut dict2 = vec![200u8; 600];
+        dict2.push(17);
+        dict2.push(0);
+        assert!(cff2_top_dict(&dict2).is_none(), "CFF2 cap is 513");
+        // Offset conversion rejects out-of-i32/non-finite instead of
+        // saturating (1E999-style) into a huge usize.
+        assert_eq!(cff_offset_usize(55.0), Some(55));
+        assert_eq!(cff_offset_usize(1e30), None);
+        assert_eq!(cff_offset_usize(f64::INFINITY), None);
+        assert_eq!(cff_offset_usize(f64::NAN), None);
+        assert_eq!(cff_offset_usize(-1.0), None);
+        // `as i32` truncates toward zero: (-1, 0) fractional offsets
+        // become 0 like the parser (Private at table offset 0), while
+        // out-of-i32 magnitudes still reject.
+        assert_eq!(cff_offset_usize(-0.5), Some(0));
+        assert_eq!(cff_offset_usize(-0.999), Some(0));
+        assert_eq!(cff_offset_usize(-1.5), None);
+        assert_eq!(cff_offset_usize(55.9), Some(55));
+        // Empty-stack blend sets exceeded (fail-closed): ttf-parser's
+        // outline() pops an empty ArgumentsStack here and panics.
+        let empty = CffIndex {
+            count: 0,
+            data_start: 0,
+            offsets: CffOffsets::Materialized(Vec::new()),
+            after: Some(0),
+            scan_work: 0,
+        };
+        let mut exec = CffExec {
+            cff: &[],
+            charstrings: &empty,
+            local: None,
+            global: &empty,
+            cid: true,
+            charset: CffCharset::Unresolved,
+            ops: 0,
+            visits: 0,
+            exceeded: false,
+            cff2: true,
+            max_stack: 513,
+            blend_scalars: Some(vec![1.0, 1.0]),
+            coords_len: 0,
+            had_vsindex: false,
+            had_blend: false,
+            varstore: None,
+            scalar_work: 0,
+        };
+        let mut st = CffExecState {
+            stack: Vec::new(),
+            stems: 0,
+            width_seen: false,
+            ended: false,
+            has_seac: false,
+            failed: false,
+        };
+        cff_exec_charstring(&mut exec, &[16], 0, &mut st);
+        assert!(exec.exceeded, "empty blend must fail closed");
+    }
+
+    #[test]
+    fn round19_cff2_container_bounds_global_and_local_bombs() {
+        // Benign glyph through the CFF2 container parses bounded.
+        let cff = cff2_build(&[vec![139, 139, 21]], &[], None);
+        assert!(!cff_expansion_exceeds_cap(&cff, 0), "benign CFF2 glyph");
+        // Global-subr bomb: push global 1 (bias 107 for 2 globals),
+        // callgsubr into a 70k-op subroutine.
+        let glyph = vec![33u8, 29];
+        let cff = cff2_build(&[glyph], &[vec![11], cff_bomb_ops(70_000)], None);
+        assert!(cff_expansion_exceeds_cap(&cff, 0), "CFF2 global bomb");
+        // Local-subr bomb via FDArray/Private.
+        let glyph = vec![32u8, 10]; // push -107 (local 0), callsubr
+        let cff = cff2_build(&[glyph], &[], Some(&[cff_bomb_ops(70_000)]));
+        assert!(cff_expansion_exceeds_cap(&cff, 0), "CFF2 local bomb");
+        // Benign local call stays allowed.
+        let cff = cff2_build(&[vec![32u8, 10]], &[], Some(&[vec![11]]));
+        assert!(!cff_expansion_exceeds_cap(&cff, 0), "benign CFF2 local");
+        // Malformed CFF2 (Top DICT length past the buffer) fails closed
+        // instead of failing open unbounded.
+        assert!(cff_expansion_exceeds_cap(&[2u8, 0, 5, 0xFF, 0xFF], 0));
+        // A glyph id the CharStrings INDEX cannot produce fails closed.
+        let cff = cff2_build(&[vec![139, 139, 21]], &[], None);
+        assert!(cff_expansion_exceeds_cap(&cff, 5));
+    }
+
+    #[test]
+    fn round19_index_parse_work_is_charged_and_oversized_loca_falls_to_cff() {
+        // A 65535-entry Global INDEX (all offsets pointing at the same
+        // empty data) charges its scan work even though the glyph is
+        // benign — distinct glyph ids used to re-pay the parse free.
+        let raw = vec![1usize; 65_536];
+        let cff = cff_build(&[vec![139, 139, 21, 14]], &[], Some(raw), None);
+        let (exceeds, work) = cff_expansion_exceeds_cap_charged(&cff, 0);
+        assert!(!exceeds, "benign glyph behind a huge index");
+        assert!(work > 200_000, "index scan charge missing: {work}");
+        // numGlyphs = u16::MAX needs 65536 loca entries — past the
+        // parser's cap, so the face falls back to CFF and the CFF bomb
+        // behind a benign glyf is caught.
+        let cff_bomb = cff_build(&[cff_bomb_ops(70_000)], &[], None, None);
+        let head = {
+            let mut head = vec![0u8; 54];
+            head[50..52].copy_from_slice(&0i16.to_be_bytes());
+            head
+        };
+        let mut maxp = vec![0u8; 6];
+        maxp[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+        let mut loca = Vec::new();
+        for _ in 0..65_536 {
+            loca.extend(0u16.to_be_bytes());
+        }
+        let font = build_sfnt(&[
+            (b"glyf", simple_glyph(0)),
+            (b"loca", loca),
+            (b"head", head),
+            (b"maxp", maxp),
+            (b"CFF ", cff_bomb),
+        ]);
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+    }
+
+    #[test]
+    fn round16_rejected_outlines_are_negative_cached() {
+        let vfs = WeVirtualFileSystem::mount(
+            std::env::temp_dir(),
+            std::env::temp_dir().join("truongpaper-test-core"),
+        );
+        let Ok(font) = load_font(&vfs, None) else {
+            return;
+        };
+        let scale = PxScale::from(20.0);
+        let mut glyph = font
+            .as_scaled(scale)
+            .glyph_id('A')
+            .with_scale_and_position(scale, point(0.0, 0.0));
+        glyph.id = ab_glyph::GlyphId(0xFFFF);
+        let mut cache = OutlineCache::default();
+        let mut budget: u64 = 1_000_000;
+        let first = cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget);
+        assert!(first.is_none());
+        let after_first = budget;
+        assert!(after_first < 1_000_000, "rejection must drain the budget");
+        // Negative-cache hit: no second parse charge.
+        let second = cached_outline_glyph(&font, glyph, &mut cache, &mut budget);
+        assert!(second.is_none());
+        assert_eq!(budget, after_first);
+    }
+
+    #[test]
+    fn round21_cff_dict_truncated_invalid_and_overcap_numbers_mirror_parser() {
+        let enc28 = |v: i16| vec![28u8, (v >> 8) as u8, (v & 0xff) as u8];
+        // (2) Truncated longint whose payload byte is a phantom op 17:
+        // the scan ends retaining the first CharStrings offset instead
+        // of overwriting it with None from the reinterpreted byte.
+        let mut dict = enc28(55);
+        dict.push(17);
+        dict.extend([29, 0x11]);
+        assert_eq!(cff_top_dict(&dict), Some((Some(55), None, false, None)));
+        // Truncated real (no terminating `f` nibble) ending in a phantom
+        // op 17 byte likewise retains.
+        let mut dict = enc28(56);
+        dict.push(17);
+        dict.extend([30, 0x11]);
+        assert_eq!(cff_top_dict(&dict), Some((Some(56), None, false, None)));
+        // Private Subrs: truncated longint with a phantom op 19 payload
+        // must not overwrite the parsed Subrs offset with None.
+        let mut priv_dict = enc28(33);
+        priv_dict.push(19);
+        priv_dict.extend([29, 0x13]);
+        assert_eq!(cff_private_subrs(&priv_dict), Some(33));
+        // (3) CFF2: a complete-but-invalid real (nibble 13) is consumed
+        // whole like the parser's `skip_number`; a later clean op 17
+        // after a dummy operator takes effect.
+        let mut dict = vec![30u8, 0x1d, 0xf0, 0];
+        dict.extend(enc28(77));
+        dict.push(17);
+        assert_eq!(cff2_top_dict(&dict), Some((77, None, None)));
+        // Over-long real (>64 nibbles) likewise.
+        let mut dict = vec![30u8];
+        dict.extend(vec![0x11u8; 50]);
+        dict.extend([0xf0, 0]);
+        dict.extend(enc28(78));
+        dict.push(17);
+        assert_eq!(cff2_top_dict(&dict), Some((78, None, None)));
+        // Invalid real in a CFF2 Font DICT / Private DICT scan: consumed,
+        // dummy clears the run, the clean op 18 / op 19 is honored.
+        let mut font_dict = vec![30u8, 0x1d, 0xf0, 0];
+        font_dict.extend(enc28(4));
+        font_dict.extend(enc28(200));
+        font_dict.push(18);
+        assert_eq!(cff2_font_dict_private(&font_dict), Some((4, 200)));
+        let mut priv2 = vec![30u8, 0x1d, 0xf0, 0];
+        priv2.extend(enc28(12));
+        priv2.push(19);
+        assert_eq!(cff2_private_subrs(&priv2), Some(12));
+        // (4) Over-cap bare-operand runs truncate per operator instead
+        // of aborting the scan: dummy op clears the run, the following
+        // clean op 17 / op 19 / op 18 is honored.
+        let mut dict = vec![200u8; 100];
+        dict.push(0);
+        dict.extend(enc28(66));
+        dict.push(17);
+        assert_eq!(cff_top_dict(&dict), Some((Some(66), None, false, None)));
+        let mut priv3 = vec![200u8; 100];
+        priv3.push(0);
+        priv3.extend(enc28(12));
+        priv3.push(19);
+        assert_eq!(cff_private_subrs(&priv3), Some(12));
+        let mut dict2 = vec![200u8; 600];
+        dict2.push(0);
+        dict2.extend(enc28(99));
+        dict2.push(17);
+        assert_eq!(cff2_top_dict(&dict2), Some((99, None, None)));
+        let mut font2 = vec![200u8; 600];
+        font2.push(0);
+        font2.extend(enc28(4));
+        font2.extend(enc28(200));
+        font2.push(18);
+        assert_eq!(cff2_font_dict_private(&font2), Some((4, 200)));
+    }
+
+    #[test]
+    fn round21_gvar_tuple_point_work_is_bounded_before_outline() {
+        // Variable font: 1 axis (fvar matching), short gvar offsets,
+        // one shared peak-0 tuple record (scalar 1 at the default
+        // coordinates), a shared packed-points blob, and `tuples`
+        // near-identical tuple headers. A ~1000-point simple glyph.
+        // `num_glyphs` is the maxp count; the loca below always carries
+        // only glyph 0's two entries.
+        let build = |tuples: u16, num_glyphs: u16| -> Vec<u8> {
+            let mut var = Vec::new();
+            var.extend((0x8000u16 | tuples).to_be_bytes());
+            var.extend(((4 + 4 * tuples as usize) as u16).to_be_bytes());
+            for _ in 0..tuples {
+                var.extend(2u16.to_be_bytes()); // serialized len
+                var.extend(0u16.to_be_bytes()); // shared tuple 0, peak 0
+            }
+            var.extend([1u8, 0x00, 0x00]); // shared packed points: 1 point
+            var.extend(vec![0u8; 2 * tuples as usize]);
+            if var.len() % 2 == 1 {
+                var.push(0);
+            }
+            let mut gvar = Vec::new();
+            gvar.extend(0x0001_0000u32.to_be_bytes());
+            gvar.extend(1u16.to_be_bytes()); // axisCount
+            gvar.extend(1u16.to_be_bytes()); // sharedTupleCount
+            gvar.extend(24u32.to_be_bytes()); // sharedTuples offset (20 + 2*2)
+            gvar.extend(1u16.to_be_bytes()); // glyphCount
+            gvar.extend(0u16.to_be_bytes()); // flags: short offsets
+            let data_off = 26u32;
+            gvar.extend(data_off.to_be_bytes());
+            gvar.extend(0u16.to_be_bytes());
+            gvar.extend(((var.len() / 2) as u16).to_be_bytes());
+            gvar.extend(0i16.to_be_bytes()); // shared peak tuple: (0)
+            assert_eq!(gvar.len(), data_off as usize);
+            gvar.extend(&var);
+            let mut fvar = Vec::new();
+            fvar.extend(0x0001_0000u32.to_be_bytes());
+            fvar.extend(16u16.to_be_bytes()); // axesArrayOffset
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend(1u16.to_be_bytes()); // axisCount
+            fvar.extend(20u16.to_be_bytes()); // axisSize
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend([0u8; 20]); // one axis record
+            let mut head = vec![0u8; 54];
+            head[50..52].copy_from_slice(&0i16.to_be_bytes());
+            let mut maxp = vec![0u8; 6];
+            maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+            let glyf = simple_glyph(999);
+            let mut loca = Vec::new();
+            loca.extend(0u16.to_be_bytes());
+            loca.extend(((glyf.len() / 2) as u16).to_be_bytes());
+            build_sfnt(&[
+                (b"glyf", glyf),
+                (b"loca", loca),
+                (b"head", head),
+                (b"maxp", maxp),
+                (b"gvar", gvar),
+                (b"fvar", fvar),
+            ])
+        };
+        // 100 active peak-0 tuples × 1004 points² (shared points)
+        // blows the work bound before any outline parse.
+        let bomb = build(100, 1);
+        assert!(glyph_expansion_exceeds_cap(&bomb, 0));
+        let (_, work) = glyph_expansion_exceeds_cap_charged(&bomb, 0);
+        assert!(work > MAX_GVAR_WORK, "gvar work must be charged: {work}");
+        // A single active tuple over the same glyph stays bounded.
+        assert!(!glyph_expansion_exceeds_cap(&build(1, 1), 0));
+        // Truncated loca (100 glyphs declared, only glyph 0's entries
+        // present): ttf-parser tolerates it and outlines glyph 0 via
+        // gvar, so the tuple×points² work must be charged here too.
+        let truncated_bomb = build(100, 100);
+        assert!(
+            glyph_expansion_exceeds_cap(&truncated_bomb, 0),
+            "truncated-loca gvar bomb must be charged"
+        );
+        let (_, work) = glyph_expansion_exceeds_cap_charged(&truncated_bomb, 0);
+        assert!(
+            work > MAX_GVAR_WORK,
+            "truncated-loca gvar work must be charged: {work}"
+        );
+        assert!(!glyph_expansion_exceeds_cap(&build(1, 100), 0));
+    }
+
+    #[test]
+    fn round21_sfnt_memo_caps_total_retained_records() {
+        let build = |seed: u32| -> Vec<u8> {
+            let mut data = Vec::with_capacity(12 + 16 * 65535);
+            data.extend(0x0001_0000u32.to_be_bytes());
+            data.extend(65535u16.to_be_bytes());
+            data.extend([0u8; 6]);
+            for i in 0..65535u32 {
+                data.extend((seed.wrapping_add(i)).to_be_bytes());
+                data.extend([0u8; 12]);
+            }
+            data
+        };
+        let a = build(0);
+        let b = build(1_000_000);
+        let mut memo = CffIndexMemo::default();
+        memo.sfnt_directory(&a, 0);
+        assert_eq!(memo.sfnt_dir_records, 65535);
+        assert_eq!(memo.sfnt_dirs.len(), 1);
+        // Inserting a second maximal directory evicts the oldest: the
+        // aggregate retained records never exceed the cap.
+        memo.sfnt_directory(&b, 0);
+        assert_eq!(memo.sfnt_dir_records, 65535);
+        assert_eq!(memo.sfnt_dirs.len(), 1);
+        assert!(memo.sfnt_dirs.contains_key(&(b.as_ptr() as usize, 0)));
+        assert!(!memo.sfnt_dirs.contains_key(&(a.as_ptr() as usize, 0)));
+    }
+
+    #[test]
+    fn round21_metrics_and_expansion_caches_charge_and_hit() {
+        let vfs = WeVirtualFileSystem::mount(
+            std::env::temp_dir(),
+            std::env::temp_dir().join("truongpaper-test-core"),
+        );
+        let Ok(font) = load_font(&vfs, None) else {
+            return;
+        };
+        // Prefilled advance/kern caches are served without a cmap walk.
+        let metrics = FontMetrics::new(&font, 20.0);
+        metrics.advance_cache.borrow_mut().insert('A', 42.0);
+        metrics.kern_cache.borrow_mut().insert(('a', 'b'), 7.0);
+        assert_eq!(metrics.advance('A'), 42.0);
+        assert_eq!(metrics.kern('a', 'b'), 7.0);
+        assert_eq!(metrics.advance('A'), 42.0);
+        // Expansion-cache hit (advancing pen position = outline-cache
+        // miss, so `outline()` re-executes) still drains the stored
+        // work estimate; an outline-cache hit drains nothing.
+        let scale = PxScale::from(20.0);
+        let glyph = font
+            .as_scaled(scale)
+            .glyph_id('A')
+            .with_scale_and_position(scale, point(10.0, 0.0));
+        let mut cache = OutlineCache::default();
+        cache.expansion_cache.insert(
+            (&font as *const FontVec as usize, glyph.id.0 as u32),
+            (false, 12_345),
+        );
+        let mut budget: u64 = 1_000_000;
+        assert!(cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget).is_some());
+        assert!(
+            budget <= 1_000_000 - 12_345,
+            "expansion work not charged: {budget}"
+        );
+        let after_first = budget;
+        assert!(cached_outline_glyph(&font, glyph, &mut cache, &mut budget).is_some());
+        assert_eq!(budget, after_first);
+    }
+
+    #[test]
     fn blank_bitmap_is_transparent_white() {
         let b = TextBitmap::blank(2, 1);
         assert_eq!(b.rgba, vec![255, 255, 255, 0, 255, 255, 255, 0]);
@@ -842,12 +5401,13 @@ mod tests {
 
     #[test]
     fn fallback_fonts_are_lazy_and_shared() {
-        assert!(cjk_fallback_font(CJK_FALLBACK_FONTS.len()).is_none());
+        assert!(cjk_fallback_fonts(CJK_FALLBACK_FONTS.len()).is_empty());
         for i in 0..CJK_FALLBACK_FONTS.len() {
-            let (a, b) = (cjk_fallback_font(i), cjk_fallback_font(i));
-            assert_eq!(
-                a.map(|f| f as *const FontVec),
-                b.map(|f| f as *const FontVec)
+            let a = cjk_fallback_fonts(i);
+            let b = cjk_fallback_fonts(i);
+            assert!(
+                std::ptr::eq(a, b),
+                "faces of fallback {i} must be shared, not re-read"
             );
         }
         // ASCII never triggers a fallback lookup.
@@ -857,7 +5417,10 @@ mod tests {
     #[test]
     fn cjk_text_falls_back_to_a_system_font() {
         assert!(!wants_fallback('a') && !wants_fallback(' ') && wants_fallback('\u{3042}'));
-        let Some(cjk) = (0..CJK_FALLBACK_FONTS.len()).find_map(cjk_fallback_font) else {
+        let Some(cjk) = (0..CJK_FALLBACK_FONTS.len())
+            .flat_map(cjk_fallback_fonts)
+            .next()
+        else {
             return; // no CJK system font on this machine
         };
         if cjk.glyph_id('\u{3042}').0 == 0 {
@@ -877,5 +5440,129 @@ mod tests {
         let (w, h) = bitmap_size(&font, "\u{3042}\u{3044}", &style, (0.0, 0.0));
         let bmp = rasterize(&font, "\u{3042}\u{3044}", w, h, &style);
         assert!(bmp.rgba.chunks_exact(4).any(|p| p[3] > 128));
+    }
+
+    #[test]
+    fn round24_blend_modifies_bases_fixed_f32_and_cache_eviction() {
+        // (2) Fixed16.16 converts through f32 like the parser: the
+        // largest 16.16 below 4096 rounds *up* to 4096.0 in f32
+        // (exact in f64), which is the value truncating operands
+        // (subr/blend indexes) must see.
+        let raw = (4096i32 * 65536 - 1).to_be_bytes();
+        let mut data = vec![255u8];
+        data.extend(raw);
+        let mut i = 0usize;
+        assert_eq!(cff_number(&data, &mut i), Some(4096.0));
+        assert_eq!(i, 5);
+        // (1) Varstore region scalars evaluate at the default
+        // coordinates: region 0 (peak 0) is 1, region 1 (peak at the
+        // positive extreme, coord 0 out of band) is 0 with one axis,
+        // and both are 1 with zero coordinates (no fvar).
+        let mut vs: Vec<u8> = Vec::new();
+        vs.extend(0u16.to_be_bytes()); // skipped length word
+        let data_start = vs.len();
+        vs.extend(1u16.to_be_bytes()); // format
+        vs.extend(0u32.to_be_bytes()); // regionListOffset (patched)
+        vs.extend(1u16.to_be_bytes()); // item variation count
+        vs.extend(12u32.to_be_bytes()); // subtable offset from data_start
+                                        // Subtable: itemCount, wordDeltaCount, regionIndexCount=2, [0, 1].
+        vs.extend(1u16.to_be_bytes());
+        vs.extend(0u16.to_be_bytes());
+        vs.extend(2u16.to_be_bytes());
+        vs.extend(0u16.to_be_bytes());
+        vs.extend(1u16.to_be_bytes());
+        let region_list_offset = (vs.len() - data_start) as u32;
+        vs[data_start + 2..data_start + 6].copy_from_slice(&region_list_offset.to_be_bytes());
+        vs.extend(1u16.to_be_bytes()); // axisCount
+        vs.extend(2u16.to_be_bytes()); // regionCount
+        vs.extend(0i16.to_be_bytes()); // region 0: start/peak/end all 0
+        vs.extend(0i16.to_be_bytes());
+        vs.extend(0i16.to_be_bytes());
+        vs.extend(0i16.to_be_bytes()); // region 1: peak at +max
+        vs.extend(i16::MAX.to_be_bytes());
+        vs.extend(i16::MAX.to_be_bytes());
+        let varstore = cff2_varstore(&vs, 0);
+        assert!(varstore.is_some());
+        assert_eq!(
+            cff2_varstore_scalars(&vs, varstore, 0, 1),
+            Some(vec![1.0, 0.0])
+        );
+        assert_eq!(
+            cff2_varstore_scalars(&vs, varstore, 0, 0),
+            Some(vec![1.0, 1.0])
+        );
+        // (1) Blend modifies the base operand in f32 before a
+        // following callsubr pops it: base -107 (local 0, benign)
+        // plus delta 1 * scalar 1 selects local 1 (the bomb), so
+        // the estimator must now fail closed; scalar 0 leaves the
+        // benign subroutine selected.
+        let locals = cff2_index_encode(&[vec![11], cff_bomb_ops(70_000)]);
+        let parsed = cff_index_u32(&locals, 0).expect("locals index");
+        let empty = CffIndex {
+            count: 0,
+            data_start: 0,
+            offsets: CffOffsets::Materialized(Vec::new()),
+            after: Some(0),
+            scan_work: 0,
+        };
+        let run = |scalar: f32| {
+            let mut exec = CffExec {
+                cff: &locals,
+                charstrings: &empty,
+                local: Some(&parsed),
+                global: &empty,
+                cid: false,
+                charset: CffCharset::Unresolved,
+                ops: 0,
+                visits: 0,
+                exceeded: false,
+                cff2: true,
+                max_stack: 513,
+                blend_scalars: Some(vec![scalar]),
+                coords_len: 0,
+                had_vsindex: false,
+                had_blend: false,
+                varstore: None,
+                scalar_work: 0,
+            };
+            let mut st = CffExecState {
+                stack: Vec::new(),
+                stems: 0,
+                width_seen: false,
+                ended: false,
+                has_seac: false,
+                failed: false,
+            };
+            // push -107, push 1 (delta), push 1 (n), blend, callsubr, return
+            cff_exec_charstring(&mut exec, &[32, 140, 140, 16, 10, 11], 0, &mut st);
+            exec.exceeded
+        };
+        assert!(run(1.0), "blend-modified index must reach the bomb subr");
+        assert!(!run(0.0), "zero scalar must keep the benign subr");
+        // (3) Saturated caches evict instead of refusing inserts:
+        // the newest key is present at the cap, and the map stays
+        // bounded.
+        let mut cache: HashMap<u32, u32> = HashMap::new();
+        for n in 0..(MAX_METRICS_GLYPH_CACHE as u32 + 100) {
+            cache_insert_bounded(&mut cache, n, n);
+        }
+        assert_eq!(cache.len(), MAX_METRICS_GLYPH_CACHE);
+        assert_eq!(
+            cache.get(&(MAX_METRICS_GLYPH_CACHE as u32 + 99)),
+            Some(&(MAX_METRICS_GLYPH_CACHE as u32 + 99))
+        );
+    }
+
+    #[test]
+    fn bitmap_dims_respect_the_aggregate_area_cap() {
+        assert_eq!(cap_bitmap_dims(8192, 8192), (4096, 4096));
+        // The per-side cap applies proportionally even when the area fits.
+        let (w, h) = cap_bitmap_dims(100_000, 10);
+        assert!(w <= 4096 && h >= 1, "{w}x{h}");
+        let (w, h) = cap_bitmap_dims(8192, 1024);
+        assert!(u64::from(w) * u64::from(h) <= MAX_TEXT_BITMAP_PIXELS);
+        let bmp = TextBitmap::blank(16384, 16384);
+        assert!(u64::from(bmp.width) * u64::from(bmp.height) <= MAX_TEXT_BITMAP_PIXELS);
+        assert_eq!(bmp.rgba.len(), bmp.width as usize * bmp.height as usize * 4);
     }
 }

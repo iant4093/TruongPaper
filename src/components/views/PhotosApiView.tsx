@@ -1,6 +1,7 @@
 // src/components/views/PhotosApiView.tsx
 // View 1: "Ian's Photos API" Studio View
 import React, { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { open as openExternal } from '@tauri-apps/plugin-shell';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
@@ -15,17 +16,18 @@ import {
   Trash2,
   Monitor as MonitorIcon,
 } from 'lucide-react';
-import { useAppStore } from '../../store/useAppStore';
+import { compareSavedAlbums, useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, safeAlbumUrl } from '../../lib/format';
-import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem } from '../../types/ipc';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, rustTrim, safeAlbumUrl } from '../../lib/format';
+import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem, PhotoStatus, SavedAlbum } from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, cardGrid } from '../ui';
 import { Dropdown } from '../Dropdown';
 import { ColorPicker, normalizeHex } from '../ColorPicker';
 import { isWindowsPlatform } from '../WindowControls';
-import { PhotoTransitionControls } from '../SourceDetails';
+import { PhotoTransitionControls, persistedAlbumsFeaturedOnly, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly } from '../SourceDetails';
+import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
 
 const MIN_CACHE = 100 * MB;
 const MAX_CACHE = 10 * GB;
@@ -48,19 +50,20 @@ const photoDims = (p: PhotoItem) =>
 /** Album titles from the latest photo status (read where a tile renders). */
 const photoAlbumName = (photo: PhotoItem) => photoAlbumTitle(photo, useAppStore.getState().photoStatus?.albumTitles);
 
-const PhotoBadges: React.FC<{ photo: PhotoItem }> = ({ photo }) => (
-  <div className="photo-badges" title={photoAlbumName(photo)}>
-    <Badge>{photoAlbumName(photo)}</Badge>
+const PhotoBadges: React.FC<{ photo: PhotoItem; title?: string }> = ({ photo, title }) => (
+  <div className="photo-badges" title={title ?? photoAlbumName(photo)}>
+    <Badge>{title ?? photoAlbumName(photo)}</Badge>
     {photo.featured && <Badge tone="warn">Featured</Badge>}
   </div>
 );
 
-/** Photo status events replace every photo object, so compare by what the tile shows. */
+/** Photo status events replace every photo object, so compare by what the tile shows —
+ *  including dimensions, file and the resolved album title. */
 const PhotoTileMedia = React.memo(
-  ({ photo }: { photo: PhotoItem }) => (
+  ({ photo, albumTitle }: { photo: PhotoItem; albumTitle: string }) => (
     <>
-      <Thumb src={photoPreviewSrc(photo)} alt={photoAlbumName(photo)} height={112} lazy contain />
-      <PhotoBadges photo={photo} />
+      <Thumb src={photoPreviewSrc(photo)} alt={albumTitle} height={112} lazy contain />
+      <PhotoBadges photo={photo} title={albumTitle} />
       <div className="photo-meta">{photoDims(photo)} · {formatBytes(photo.bytes)}</div>
     </>
   ),
@@ -68,12 +71,17 @@ const PhotoTileMedia = React.memo(
     a.photo.id === b.photo.id &&
     a.photo.featured === b.photo.featured &&
     a.photo.bytes === b.photo.bytes &&
-    a.photo.albumSlug === b.photo.albumSlug,
+    a.photo.albumSlug === b.photo.albumSlug &&
+    a.photo.width === b.photo.width &&
+    a.photo.height === b.photo.height &&
+    a.photo.downloadedAt === b.photo.downloadedAt &&
+    a.photo.filePath === b.photo.filePath &&
+    a.albumTitle === b.albumTitle,
 );
 
 const PhotoTile: React.FC<{ photo: PhotoItem; children: React.ReactNode }> = ({ photo, children }) => (
   <article className="card photo-tile">
-    <PhotoTileMedia photo={photo} />
+    <PhotoTileMedia photo={photo} albumTitle={photoAlbumName(photo)} />
     <div className="photo-actions">{children}</div>
   </article>
 );
@@ -85,8 +93,15 @@ export const CaptionControls: React.FC<{
   onChange: (patch: Partial<AppSettings>) => void;
 }> = ({ settings, monitors, onChange }) => {
   const [scope, setScope] = useState<string>(ALL_DISPLAYS);
-  // A display that was unplugged falls back to "All displays".
-  const current = monitors.some((m) => m.monitorId === scope) ? scope : ALL_DISPLAYS;
+  // With exactly one display there is no picker: scope to that display
+  // only while it HAS its own override (patching the All-displays default
+  // would leave the override shadowing the change on the only display that
+  // exists); with no override, edits go to the All-displays default it
+  // follows instead of minting a shadowing per-display override. With
+  // several displays, an unplugged selection falls back to "All displays".
+  const current = monitors.length === 1
+    ? (hasOwnCaption(settings, monitors[0].monitorId) ? monitors[0].monitorId : ALL_DISPLAYS)
+    : monitors.some((m) => m.monitorId === scope) ? scope : ALL_DISPLAYS;
   const parts = captionFor(settings, current);
   const own = hasOwnCaption(settings, current);
   const nameOf = (id: string) => monitors.find((m) => m.monitorId === id)?.name;
@@ -96,6 +111,7 @@ export const CaptionControls: React.FC<{
       label={label}
       description={description}
       checked={parts[part]}
+      disabled={settings === null}
       onChange={(next) => onChange(captionPatch(settings, current, part, next))}
     />
   );
@@ -130,6 +146,14 @@ export const CaptionControls: React.FC<{
           )}
         </div>
       )}
+      {monitors.length === 1 && own && (
+        <div>
+          <button type="button" className="button" style={{ marginTop: 6 }}
+            onClick={() => onChange(followDefaultCaptionPatch(settings, current))}>
+            Use All displays setting
+          </button>
+        </div>
+      )}
       {toggle('time', 'Time and date')}
       {toggle('album', 'Album name')}
       {toggle('exif', 'Camera settings', "Camera, lens, aperture, shutter and ISO from the photo's EXIF.")}
@@ -147,22 +171,33 @@ export const PhotoSchemeColorControls: React.FC<{
 }> = ({ settings, onChange }) => {
   const raw = settings?.photoSchemeColor ?? '';
   const custom = normalizeHex(raw);
-  const mode = raw === 'auto' ? 'auto' : custom ? 'custom' : '';
+  // Mirror the backend parse: 'auto' is trimmed/case-folded, and only a
+  // 6-digit hex is a stored custom color ('#abc' reads as Unchanged — the
+  // 3-digit expansion normalizeHex offers for picker input must not pose
+  // as a stored fixed color here).
+  const trimmed = rustTrim(raw);
+  const isSixDigitHex = /^#?[0-9a-f]{6}$/i.test(trimmed);
+  const mode = trimmed.toLowerCase() === 'auto' ? 'auto' : isSixDigitHex ? 'custom' : '';
   const turnedOff = settings?.adjustWindowsColor === false;
   return (
     <div className="settings-field" style={{ marginTop: 12 }}>
       <span>Windows color</span>
-      <Dropdown<string> label="Windows color for photos" value={mode}
+      {/* Settings not loaded yet: show a loading placeholder (value absent
+          from the options) and disable, instead of posing as "Don't change". */}
+      <Dropdown<string> label="Windows color for photos" value={settings === null ? '__loading_settings__' : mode}
+        placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null}
         options={[['', 'Don’t change'], ['auto', 'Match each photo'], ['custom', 'Custom color']]}
-        onChange={(next) => onChange({ photoSchemeColor: next === 'custom' ? custom ?? DEFAULT_PHOTO_SCHEME_COLOR : next })} />
+        onChange={(next) => onChange({ photoSchemeColor: next === 'custom' ? (isSixDigitHex ? custom ?? DEFAULT_PHOTO_SCHEME_COLOR : DEFAULT_PHOTO_SCHEME_COLOR) : next })} />
       {mode === 'custom' && (
         <ColorPicker label="Color" value={custom ?? DEFAULT_PHOTO_SCHEME_COLOR}
           onChange={(hex) => onChange({ photoSchemeColor: hex })} />
       )}
       <span className="view-subtitle">
-        {turnedOff
-          ? 'Turned off in Settings › Windows color.'
-          : 'The accent color Windows uses while the main display shows photos.'}
+        {settings === null
+          ? 'Loading settings…'
+          : turnedOff
+            ? 'Turned off in Settings › Windows color.'
+            : 'The accent color Windows uses while the main display shows photos.'}
       </span>
     </div>
   );
@@ -171,10 +206,10 @@ export const PhotoSchemeColorControls: React.FC<{
 /** Long lists show this many tiles first. */
 const TILE_PAGE = 60;
 
-const ShowMore: React.FC<{ shown: number; total: number; onMore: () => void }> = ({ shown, total, onMore }) =>
+const ShowMore: React.FC<{ shown: number; total: number; onMore: () => void; settleKey: string }> = ({ shown, total, onMore, settleKey }) =>
   total > shown ? (
     <div style={{ marginTop: 10 }}>
-      <button type="button" className="button" onClick={onMore}>Show more ({total - shown})</button>
+      <button type="button" className="button" data-settle-key={settleKey} onClick={onMore}>Show more ({total - shown})</button>
     </div>
   ) : null;
 
@@ -201,6 +236,7 @@ export const PhotosApiView: React.FC = () => {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const retryPhotoNow = useAppStore((s) => s.retryPhotoNow);
+  const refreshLive = useAppStore((s) => s.refreshLive);
 
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -210,15 +246,236 @@ export const PhotosApiView: React.FC = () => {
   // A counter, so the first action to finish does not re-enable buttons while another still runs.
   const [pendingActions, setPendingActions] = useState(0);
   const photoActionPending = pendingActions > 0;
+  // Synchronous mirror for async rechecks (post-confirm gates, reloads):
+  // the state counter lags a render behind a just-started mutation.
+  const pendingActionsRef = useRef(0);
+  // Settle refocus for pending-disabled controls (ToggleRow pattern): the
+  // current-photo Next/Hide buttons, the queue Show-next/Hide buttons, the
+  // raw album checkboxes, the storage slider and Get-new-photos all disable
+  // while a photo action is in flight, dropping a focused control's focus
+  // to <body>. Record the initiating control (focus capture, plus the
+  // click itself for engines where a mouse click never focuses) and hand
+  // focus back on settle — only from the stranded-<body> state, and to the
+  // view heading when the recorded control unmounted (a hidden photo's
+  // tile) or stayed disabled. A move away during the flight (away
+  // listeners below) ends the record.
+  const photosRootRef = useRef<HTMLDivElement>(null);
+  const settleFocusKeyRef = useRef<string | null>(null);
+  const settleElForKey = (key: string): HTMLElement | null => {
+    const el = photosRootRef.current?.querySelector<HTMLElement>(`[data-settle-key="${key.replace(/["\\]/g, '\\$&')}"]`) ?? null;
+    if (!el) return null;
+    // A key on a wrapper (the New photos Dropdown, whose trigger button
+    // carries no key of its own) resolves to the actual focusable control
+    // inside it — focusing the wrapper would not restore the control.
+    if (!/^(BUTTON|INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) {
+      return el.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)')
+        ?? el.querySelector<HTMLElement>('button, input, select, textarea') ?? el;
+    }
+    return el;
+  };
+  // Consume-or-clear for exit paths that never start a pending action
+  // (confirm cancels, post-confirm aborts, invalid submits): the away
+  // listeners only run while pending, so a key recorded before such an
+  // exit would otherwise survive and let a LATER settle steal focus to
+  // the stale control. Only the matching key is cleared — a record a
+  // newer initiation replaced belongs to that initiation.
+  const clearSettleFocusKey = (key: string) => {
+    if (settleFocusKeyRef.current === key) settleFocusKeyRef.current = null;
+  };
+  const focusPhotosHeading = () => photosRootRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"]')?.focus();
+  // Controls disabled solely by a refill (isRefilling) drop focus the same
+  // way pending-disabled ones do, so the settle watch and the away
+  // listeners must treat a refill as pending too — otherwise a refill-only
+  // disable strands focus on <body> and is never restored.
+  const isRefilling = !!photoStatus?.isRefilling;
+  const settlePending = photoActionPending || isRefilling;
+  const settlePendingRef = useRef(settlePending);
+  settlePendingRef.current = settlePending;
+  const prevPhotoPendingRef = useRef(settlePending);
+  useEffect(() => {
+    const was = prevPhotoPendingRef.current;
+    prevPhotoPendingRef.current = settlePending;
+    if (!was || settlePending) return;
+    const key = settleFocusKeyRef.current;
+    settleFocusKeyRef.current = null;
+    if (!key || document.activeElement !== document.body) return;
+    const el = settleElForKey(key);
+    if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) el.focus();
+    else focusPhotosHeading();
+  }, [settlePending]);
+  // Buttons that unmount ON ACTIVATION (Show more on its final page, the
+  // albums/catalog Retry buttons whose error blocks clear on click) never
+  // start a pending action, so the settle watch above cannot rescue their
+  // focus. Their clicks record a key here; the first commit after the
+  // click consumes it — landing on the heading when the button unmounted
+  // (focus stranded on <body>), refocusing it when it stayed mounted but
+  // the click never focused it (WKWebView), and leaving any real focus
+  // placement alone.
+  const unmountFocusKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const key = unmountFocusKeyRef.current;
+    if (!key) return;
+    unmountFocusKeyRef.current = null;
+    if (settleFocusKeyRef.current === key) settleFocusKeyRef.current = null;
+    if (document.activeElement !== document.body) return;
+    const el = settleElForKey(key);
+    if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) el.focus();
+    else focusPhotosHeading();
+  });
+  useEffect(() => {
+    const insideRecorded = (target: EventTarget | null): boolean => {
+      const key = settleFocusKeyRef.current;
+      if (!key || !(target instanceof Node)) return false;
+      return !!settleElForKey(key)?.contains(target);
+    };
+    const clearIfOutside = (event: Event) => {
+      if (!settlePendingRef.current) return;
+      if (!insideRecorded(event.target)) settleFocusKeyRef.current = null;
+    };
+    const clearAny = () => {
+      if (settlePendingRef.current) settleFocusKeyRef.current = null;
+    };
+    const onKeyDown = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      clearIfOutside(event);
+    };
+    document.addEventListener('pointerdown', clearIfOutside, true);
+    document.addEventListener('focusin', clearIfOutside, true);
+    document.addEventListener('wheel', clearAny, true);
+    document.addEventListener('touchmove', clearAny, true);
+    document.addEventListener('scroll', clearAny, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', clearIfOutside, true);
+      document.removeEventListener('focusin', clearIfOutside, true);
+      document.removeEventListener('wheel', clearAny, true);
+      document.removeEventListener('touchmove', clearAny, true);
+      document.removeEventListener('scroll', clearAny, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, []);
   const [favoritesShown, setFavoritesShown] = useState(TILE_PAGE);
   const [queueShown, setQueueShown] = useState(TILE_PAGE);
   const favoritesSection = useRef<HTMLElement>(null);
   const catalogSection = useRef<HTMLDivElement>(null);
+  // The albums-mode "featured only" preference, remembered while the derived status flag
+  // (forced false in All mode, true in Featured mode) must not overwrite it.
+  // Seeded from the persisted, mode-independent preference (see SourceDetails),
+  // not from a hardcoded false or the mode-derived status flag.
+  const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState<boolean>(() => storedAlbumsFeaturedOnly() ?? false);
+  // While a featured-only toggle write is in flight, the optimistic value
+  // is authoritative: a status event landing before the backend reflects
+  // the change must not re-sync (and snap the toggle back) from the
+  // not-yet-updated derived/persisted flags.
+  const albumsFeaturedOnlyFlightRef = useRef(0);
+  const [albumSubmitting, setAlbumSubmitting] = useState(false);
+  const catalogSeq = useRef(0);
+  const pendingCacheWrite = useRef<number | null>(null);
+  // 'ready' only after photo_list_albums succeeds: an empty list from a failed soft load
+  // must not be presented as "no saved albums".
+  const [albumsLoadState, setAlbumsLoadState] = useState<'unknown' | 'ready' | 'failed'>('unknown');
+  // Render-mirrored load state for async mutation settles (their closures
+  // would otherwise judge by the render that started the mutation).
+  const albumsLoadStateRef = useRef(albumsLoadState);
+  albumsLoadStateRef.current = albumsLoadState;
+  const [albumsRetry, setAlbumsRetry] = useState(0);
+  // Sequenced against add/toggle/remove below: a load that started before a mutation
+  // must not publish over it (the mutation bumps this sequence, discarding the load).
+  const albumsSeq = useRef(0);
+  // Albums removed while a load is in flight: the load's snapshot may still contain
+  // them, and the merge below must not resurrect a slug removed during the flight.
+  const tombstonedAlbumsRef = useRef<Set<string>>(new Set());
+  // Whether a photo_list_albums load is currently in flight (and would be
+  // discarded by a mutation's seq bump): a failed mutation must still take
+  // the load state out of 'unknown', or the view shows "Loading…" forever.
+  const albumsLoadInFlightRef = useRef(false);
+  useEffect(() => {
+    let alive = true;
+    const seq = ++albumsSeq.current;
+    albumsLoadInFlightRef.current = true;
+    // Preserve tombstones across a reload while mutations are pending: a
+    // snapshot read before a pending remove lands still contains the
+    // removed slug, and resetting here would resurrect it in the merge.
+    if (pendingActionsRef.current === 0) tombstonedAlbumsRef.current = new Set();
+    invoke<SavedAlbum[]>('photo_list_albums')
+      .then((list) => {
+        if (!alive || seq !== albumsSeq.current) return;
+        albumsLoadInFlightRef.current = false;
+        // Functional merge: entries already in the store win (they may be newer than
+        // this snapshot); only albums the store doesn't have yet (and that were not
+        // removed during this flight) are added from it.
+        useAppStore.setState((state) => {
+          const have = new Set(state.savedAlbums.map((a) => a.albumSlug));
+          // Merge result in BACKEND order (addedAt, slug code-unit): newly
+          // appended albums must slot into place and existing entries
+          // reorder accordingly, not sit after them until the next reload.
+          const merged = [...state.savedAlbums, ...list.filter((a) => !have.has(a.albumSlug) && !tombstonedAlbumsRef.current.has(a.albumSlug))];
+          merged.sort(compareSavedAlbums);
+          return { savedAlbums: merged };
+        });
+        setAlbumsLoadState('ready');
+      })
+      .catch(() => {
+        if (!alive || seq !== albumsSeq.current) return;
+        albumsLoadInFlightRef.current = false;
+        setAlbumsLoadState('failed');
+      });
+    return () => { alive = false; };
+  }, [albumsRetry]);
 
-  const mode = photoStatus?.filterMode ?? 'all';
+  // Unknown/legacy enum values fall back to a choice that exists, so pickers never look empty.
+  const mode = PHOTO_POOL_OPTIONS.some(([key]) => key === photoStatus?.filterMode) ? photoStatus!.filterMode : 'all';
+  const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
+  const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
+    ? PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)
+    : [...PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const), [rotationSeconds, `${rotationSeconds}s`] as const];
+  const fitMode = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
+  const downloadsPerDay = settings?.photoDownloadsPerDay ?? DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
+  const downloadsOptions = DOWNLOADS_PER_DAY.some(([value]) => value === downloadsPerDay)
+    ? DOWNLOADS_PER_DAY
+    : [...DOWNLOADS_PER_DAY, [downloadsPerDay, downloadsPerDay === 0 ? 'Unlimited' : `${downloadsPerDay} a day`] as const];
   const featuredOnly = photoStatus?.featuredOnly ?? false;
+  const persistedFeaturedOnly = persistedAlbumsFeaturedOnly(photoStatus);
+  // Sync only while already in albums mode: entering albums from All/Featured must not
+  // overwrite the remembered preference with that mode's derived flag.
+  const prevModeRef = useRef(mode);
+  const seenStatusRef = useRef(false);
+  useEffect(() => {
+    if (albumsFeaturedOnlyFlightRef.current > 0) {
+      prevModeRef.current = mode;
+      return;
+    }
+    if (persistedFeaturedOnly !== null) {
+      // The persisted field wins over the mirror in every mode: seed from
+      // it and reconcile the mirror to it when the status arrives.
+      rememberAlbumsFeaturedOnly(persistedFeaturedOnly);
+      seenStatusRef.current = true;
+      setAlbumsFeaturedOnly(persistedFeaturedOnly);
+    } else if (mode === 'albums') {
+      // In albums mode the derived flag is the persisted preference: remember it.
+      if (photoStatus) rememberAlbumsFeaturedOnly(featuredOnly);
+      // Status arriving after mount (mode was the 'all' fallback until then): seed
+      // the remembered preference from it when we first land in albums mode.
+      if (photoStatus && !seenStatusRef.current) {
+        seenStatusRef.current = true;
+        setAlbumsFeaturedOnly(featuredOnly);
+      }
+      if (prevModeRef.current === 'albums') setAlbumsFeaturedOnly(featuredOnly);
+    } else if (photoStatus) {
+      // Outside albums mode only a mode-independent stored preference may seed.
+      const stored = storedAlbumsFeaturedOnly();
+      if (stored !== null) setAlbumsFeaturedOnly(stored);
+    }
+    prevModeRef.current = mode;
+  }, [mode, featuredOnly, photoStatus, persistedFeaturedOnly]);
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
   const cached = photoStatus?.cachedBytes ?? 0;
+  // Storage is only presentable once BOTH settings and photo status have
+  // loaded: before that, the fallbacks above pose a fictitious 250 MB
+  // limit with 0 cached (and Clear would confirm "Clear 0 MB").
+  const storageLoading = settings === null || photoStatus === null;
   const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
   const currentPhoto =
@@ -226,15 +483,96 @@ export const PhotosApiView: React.FC = () => {
   const queue = offlinePhotosForDisplay(photoStatus, activeMonitor, settings?.skipMismatchedOrientation ?? true);
   const favorites = photoStatus?.favoritePhotos ?? [];
 
-  const runPhotoAction = async (action: () => Promise<void>, done?: string) => {
+  const runPhotoAction = async (action: () => Promise<void>, done?: string): Promise<boolean> => {
+    pendingActionsRef.current += 1;
     setPendingActions((n) => n + 1);
     try {
+      // Backup-restore gate for ALL photo mutations (filter, albums,
+      // favorites, cache/history writes, applies): a restore replaces
+      // settings/albums wholesale, so a mutation landing mid-restore would
+      // be silently overwritten (and a remove would falsely toast Removed
+      // when the restore re-inserts the album). Throwing here routes the
+      // reason through this action's error toast, like saveSettings.
+      if (isBackupImporting()) {
+        // Consume/clear the settle-focus record SYNCHRONOUSLY before
+        // throwing: this gate throws in the same tick as the pending
+        // increment above, so the decrement in `finally` batches into the
+        // same commit (pending never renders true) and the settle effect
+        // never runs for this action — a surviving key would be consumed
+        // by a LATER unrelated settle and steal focus to this stale
+        // control. Clearing here (the record this initiation just made)
+        // removes it before any later settle can see it.
+        settleFocusKeyRef.current = null;
+        throw new Error('A backup is being restored — wait for it to finish before changing photos');
+      }
       await action();
       if (done) toast.success(done);
+      return true;
     } catch (error) {
       toast.error(error);
+      return false;
     } finally {
+      pendingActionsRef.current = Math.max(0, pendingActionsRef.current - 1);
       setPendingActions((n) => n - 1);
+    }
+  };
+
+  // Settings writes go through the same backup-import gate as SettingsView:
+  // a backup restore replaces settings wholesale, so a change made mid-import
+  // must reject (runPhotoAction toasts the reason) instead of reporting
+  // "Saved" and then being overwritten by the restore. Also bumps the shared
+  // saving counter around the write, like SettingsView, so a tab switch
+  // mid-save keeps controls gated on return.
+  const saveSettings = async (patch: Partial<AppSettings>): Promise<void> => {
+    if (isBackupImporting()) {
+      throw new Error('A backup is being restored — wait for it to finish before changing settings');
+    }
+    bumpSavingCount(1);
+    try {
+      await updateSettings(patch);
+    } finally {
+      bumpSavingCount(-1);
+    }
+  };
+
+  // Album-mutation success settle: only mark the load 'ready' when it was
+  // neither discarded by this mutation's seq bump nor already failed — a
+  // success over a discarded/failed load would present a possibly-incomplete
+  // list as confirmed. Instead, reload a fresh snapshot (the load effect
+  // merges it over the store, store entries winning) so ready is earned by
+  // an actual landed snapshot rather than asserted over a discarded one.
+  const settleAlbumsAfterMutation = (loadDiscarded: boolean) => {
+    albumsLoadInFlightRef.current = false;
+    if (loadDiscarded || albumsLoadStateRef.current === 'failed') {
+      setAlbumsLoadState('failed');
+      setAlbumsRetry((n) => n + 1);
+    } else {
+      setAlbumsLoadState('ready');
+    }
+  };
+
+  // Cache-limit writes go through the SAME pending counter as every other
+  // photo action: without it, a long eviction write left Get-new/clear/
+  // album controls ungated, and a further slider drag started a second,
+  // uncounted concurrent write.
+  const writeCacheLimit = async (value: number): Promise<void> => {
+    pendingActionsRef.current += 1;
+    setPendingActions((n) => n + 1);
+    try {
+      if (isBackupImporting()) {
+        // Same synchronous-throw settle-key hazard as runPhotoAction: clear
+        // the record here, before the batched increment/decrement commit.
+        settleFocusKeyRef.current = null;
+        throw new Error('A backup is being restored — wait for it to finish before changing photos');
+      }
+      await setCacheLimit(value);
+    } catch (error) {
+      toast.error(error, 'Could not change the storage limit');
+    } finally {
+      pendingActionsRef.current = Math.max(0, pendingActionsRef.current - 1);
+      setPendingActions((n) => n - 1);
+      // A newer drag position may be waiting: only clear the draft this write sent.
+      setCacheDraft((draft) => (draft === value ? null : draft));
     }
   };
 
@@ -242,67 +580,235 @@ export const PhotosApiView: React.FC = () => {
   useEffect(() => {
     if (cacheDraft === null) return;
     const value = cacheDraft;
+    pendingCacheWrite.current = value;
     const t = window.setTimeout(() => {
-      setCacheLimit(value)
-        .catch((error) => toast.error(error, 'Could not change the storage limit'))
-        // A newer drag position may be waiting: only clear the draft this write sent.
-        .finally(() => setCacheDraft((draft) => (draft === value ? null : draft)));
+      pendingCacheWrite.current = null;
+      // A refill (or another photo action) may have started during the
+      // debounce window: the budget for that refill was already captured, so
+      // a write landing now would be ignored by it — drop the draft instead
+      // of issuing a write that looks saved but misses the in-flight refill.
+      // Dropping snaps the slider back, so say so like clear-cache/remove
+      // do instead of discarding the drag silently.
+      const refillingNow = !!useAppStore.getState().photoStatus?.isRefilling;
+      if (refillingNow || pendingActionsRef.current > 0) {
+        setCacheDraft((draft) => (draft === value ? null : draft));
+        toast.info(refillingNow
+          ? 'Photos are downloading right now — your storage limit change was not saved. Try changing the storage limit again in a moment.'
+          : 'Another photo change is in progress — your storage limit change was not saved. Try changing the storage limit again in a moment.');
+        return;
+      }
+      void writeCacheLimit(value);
     }, 400);
     return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cacheDraft, setCacheLimit]);
+
+  // A drag still inside its debounce window when the view unmounts must not be discarded.
+  useEffect(() => () => {
+    catalogSeq.current += 1;
+    const pending = pendingCacheWrite.current;
+    pendingCacheWrite.current = null;
+    if (pending === null) return;
+    const refillingNow = !!useAppStore.getState().photoStatus?.isRefilling;
+    if (!isBackupImporting() && !refillingNow && pendingActionsRef.current === 0) {
+      void setCacheLimit(pending).catch((error) => toast.error(error, 'Could not change the storage limit'));
+      return;
+    }
+    // Discarded on unmount (same gates as the debounce timer above): explain
+    // instead of silently losing the drag, like clear-cache/remove.
+    if (refillingNow) {
+      toast.info('Photos are downloading right now — your storage limit change was not saved. Try changing the storage limit again in a moment.');
+    } else if (pendingActionsRef.current > 0) {
+      toast.info('Another photo change is in progress — your storage limit change was not saved. Try changing the storage limit again in a moment.');
+    } else if (isBackupImporting()) {
+      toast.info('A backup is being restored — your storage limit change was not saved. Try changing the storage limit again in a moment.');
+    }
+  }, [setCacheLimit]);
+
+  // 'ready' only when the latest catalog load succeeded, so an empty catalog is
+  // distinguishable from one that is still loading (or superseded then closed).
+  const [catalogReady, setCatalogReady] = useState(false);
+  const loadCatalog = async () => {
+    const seq = ++catalogSeq.current;
+    setCatalogError(null);
+    setCatalogReady(false);
+    try {
+      await fetchPublicCatalog();
+      // Guard the success publish too: a superseded load settling late must not mark
+      // the (newer, still-loading) catalog ready or overwrite its error state.
+      if (seq === catalogSeq.current) setCatalogReady(true);
+    } catch (err) {
+      if (seq === catalogSeq.current) setCatalogError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const openCatalog = async () => {
     const next = !catalogOpen;
     setCatalogOpen(next);
+    if (!next) { catalogSeq.current += 1; setCatalogReady(false); }
     if (next) {
-      setCatalogError(null);
       requestAnimationFrame(() => catalogSection.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }));
-      try {
-        await fetchPublicCatalog();
-      } catch (err) {
-        setCatalogError(err instanceof Error ? err.message : String(err));
-      }
+      await loadCatalog();
     }
   };
 
   const useHere = () => {
     if (!activeMonitorId) return;
-    void runPhotoAction(() => applyMonitorSource(activeMonitorId, { kind: 'photo_api' }), `Photos are now on ${activeMonitor?.name ?? 'this display'}`);
+    const monitorId = activeMonitorId;
+    const displayName = activeMonitor?.name ?? 'this display';
+    void (async () => {
+      const ok = await runPhotoAction(() => applyMonitorSource(monitorId, { kind: 'photo_api' }));
+      if (!ok) return;
+      // Only claim success when the landing actually applied: the store
+      // discards a superseded apply's list landing silently, and a resolved
+      // promise over a discarded landing must not toast "now on" over a
+      // display showing something else.
+      const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+      if (landed?.activeSource.kind === 'photo_api') toast.success(`Photos are now on ${displayName}`);
+    })();
   };
   const onPhotos = activeMonitor?.activeSource.kind === 'photo_api';
   const hide = (photo: PhotoItem) =>
-    runPhotoAction(() => blacklistAndSkipPhoto(photo.id), 'Photo hidden. “Show all photos again” in Storage brings hidden photos back.');
+    // Honest wording: the backend has no un-hide path — `photo_reset_history`
+    // only clears shown history, never the blacklist — so a hidden photo
+    // does not come back via "Show all photos again".
+    runPhotoAction(() => blacklistAndSkipPhoto(photo.id), 'Photo hidden — it will not show again.');
   const clearCache = async () => {
-    if (!await confirmAction(`Clear ${formatBytes(cached)} of cached photos?`, 'Clear cache', 'They will be downloaded again when needed. Favorites stay.')) return;
+    // Not loaded yet: the cached figure would be the fictitious 0 fallback.
+    if (settings === null || photoStatus === null) { clearSettleFocusKey('clear-cache'); return; }
+    const confirmedCached = cached;
+    if (!await confirmAction(`Clear ${formatBytes(confirmedCached)} of cached photos?`, 'Clear cache', 'They will be downloaded again when needed. Favorites stay.')) { clearSettleFocusKey('clear-cache'); return; }
+    // A refill may have started while the confirm was open: recheck at action time.
+    if (useAppStore.getState().photoStatus?.isRefilling) {
+      clearSettleFocusKey('clear-cache');
+      toast.info('Photos are downloading right now — try clearing the cache again in a moment.');
+      return;
+    }
+    // A photo action may have started while the confirm was open: recheck
+    // the synchronous pending mirror at action time too.
+    if (pendingActionsRef.current > 0) {
+      clearSettleFocusKey('clear-cache');
+      toast.info('Another photo change is in progress — try clearing the cache again in a moment.');
+      return;
+    }
+    // The amount itself may have changed while the confirm was open (a
+    // refill that finished during the confirm no longer shows as
+    // refilling): the user consented to the amount at click time, so a
+    // different amount now is not what they agreed to clear. Re-read it
+    // and abort with a try-again message, like the rechecks above.
+    const currentCached = useAppStore.getState().photoStatus?.cachedBytes;
+    if (currentCached !== undefined && currentCached !== confirmedCached) {
+      clearSettleFocusKey('clear-cache');
+      toast.info(`Cached photos changed from ${formatBytes(confirmedCached)} to ${formatBytes(currentCached)} while confirming — try clearing the cache again in a moment.`);
+      return;
+    }
     await runPhotoAction(clearPhotoCache, 'Cache cleared');
   };
   const removeSavedAlbum = async (slug: string, name: string) => {
-    if (!await confirmAction(`Remove the album “${name}”?`, 'Remove album', 'Its photos will no longer be used.')) return;
-    await runPhotoAction(() => removeAlbum(slug), `Removed ${name}`);
+    const settleKey = `remove-album:${slug}`;
+    if (!await confirmAction(`Remove the album “${name}”?`, 'Remove album', 'It will be removed from your saved albums. Its downloaded photos stay on this computer.')) { clearSettleFocusKey(settleKey); return; }
+    // A refill may have started while the confirm was open: recheck at action
+    // time, like clearCache, instead of mutating under it.
+    if (useAppStore.getState().photoStatus?.isRefilling) {
+      clearSettleFocusKey(settleKey);
+      toast.info('Photos are downloading right now — try removing the album again in a moment.');
+      return;
+    }
+    // A mutation may have started while the confirm was open: recheck the
+    // synchronous pending mirror at action time, like isRefilling above.
+    if (pendingActionsRef.current > 0) {
+      clearSettleFocusKey(settleKey);
+      toast.info('Another photo change is in progress — try removing the album again in a moment.');
+      return;
+    }
+    // The seq bump + tombstone happen INSIDE runPhotoAction's action (after
+    // its backup-import gate): a backup-rejected remove must not discard
+    // an in-flight albums load (settling it failed + manual Retry) nor
+    // tombstone an album that was never removed. `discarded` records
+    // whether the bump actually ran.
+    let discarded = false;
+    const ok = await runPhotoAction(async () => {
+      discarded = albumsLoadInFlightRef.current;
+      tombstonedAlbumsRef.current.add(slug);
+      albumsSeq.current += 1;
+      await removeAlbum(slug);
+    }, `Removed ${name}`);
+    // The mutation discarded any in-flight load (seq bump): the store state it
+    // produced is authoritative, so mark ready instead of leaving "Loading…" —
+    // and on failure mark the discarded load failed, so the Retry path shows
+    // rather than a forever-loading hint.
+    if (ok) settleAlbumsAfterMutation(discarded);
+    else if (discarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
   };
 
   const submitAlbum = async (e: React.FormEvent) => {
     e.preventDefault();
-    const parsed = parseImportLink(albumInput);
+    // Every early exit below never starts a pending action, so the
+    // settle-focus record the Add click (or the input's focus) recorded
+    // must be cleared here — otherwise a later unrelated settle would
+    // consume it and steal focus to the stale control. The input key
+    // covers submits via Enter, where no Add-button record was made.
+    const clearSubmitSettleKeys = () => { clearSettleFocusKey('album-add'); clearSettleFocusKey('album-input'); };
+    if (albumSubmitting || photoActionPending || pendingActionsRef.current > 0 || photoStatus?.isRefilling || useAppStore.getState().photoStatus?.isRefilling) { clearSubmitSettleKeys(); return; }
+    // Backup-restore gate (this path bypasses runPhotoAction): an add landing
+    // mid-restore would be overwritten by the restored album list.
+    if (isBackupImporting()) {
+      clearSubmitSettleKeys();
+      setAlbumMsg('A backup is being restored — wait for it to finish before changing photos');
+      return;
+    }
+    const submittedInput = albumInput;
+    const parsed = parseImportLink(submittedInput);
     if (!parsed || parsed.kind !== 'photo_album') {
+      clearSubmitSettleKeys();
       setAlbumMsg('Enter an iantruongphotography.com album URL or slug');
       return;
     }
+    setAlbumSubmitting(true);
+    // Through the shared pendingActions counter too (not only the local
+    // submitting flag): every other photo control gates on the counter, so
+    // an add in flight must hold them all, and reloads preserve tombstones.
+    pendingActionsRef.current += 1;
+    setPendingActions((n) => n + 1);
+    const loadDiscarded = albumsLoadInFlightRef.current;
+    albumsSeq.current += 1;
     try {
       const saved = await addAlbum(parsed.albumSlug);
+      tombstonedAlbumsRef.current.delete(saved.albumSlug);
       setAlbumMsg(null);
+      settleAlbumsAfterMutation(loadDiscarded);
       toast.success(`Saved “${saved.displayName}”`);
-      setAlbumInput('');
+      // Clear only the text that was submitted; text typed during the flight stays.
+      setAlbumInput((current) => (current === submittedInput ? '' : current));
     } catch (err) {
       setAlbumMsg(err instanceof Error ? err.message : String(err));
+      // The seq bump discarded any in-flight load: surface its failure (with
+      // Retry) instead of leaving the saved-albums area on "Loading…".
+      if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
+    } finally {
+      pendingActionsRef.current = Math.max(0, pendingActionsRef.current - 1);
+      setPendingActions((n) => n - 1);
+      setAlbumSubmitting(false);
     }
   };
 
   const savedSlugs = new Set(savedAlbums.map((a) => a.albumSlug));
-  const displayedCache = cacheDraft ?? maxCache;
+  const albumsConfirmed = albumsLoadState === 'ready';
+  const noSavedAlbums = albumsConfirmed && savedAlbums.length === 0;
+  const noAlbumsEnabled = albumsConfirmed && savedAlbums.length > 0 && !savedAlbums.some((a) => a.isEnabled);
+  const effectiveMaxCache = Math.min(MAX_CACHE, Math.max(MIN_CACHE, maxCache));
+  const displayedCache = Math.min(MAX_CACHE, Math.max(MIN_CACHE, cacheDraft ?? effectiveMaxCache));
+  const storagePercent = effectiveMaxCache > 0 ? Math.min(100, Math.max(0, (cached / effectiveMaxCache) * 100)) : 0;
 
   return (
-    <div>
+    <div ref={photosRootRef}
+      onFocusCapture={(event) => {
+        // Only RECORD a keyed control's focus: never null a click-recorded
+        // key when focus lands on an unkeyed element (the away listeners
+        // below still cancel the record on a genuine move during a flight).
+        const key = (event.target as HTMLElement).closest?.('[data-settle-key]')?.getAttribute('data-settle-key') ?? null;
+        if (key) settleFocusKeyRef.current = key;
+      }}>
       <ViewHeader
         title="Ian Truong Photography"
         subtitle="Photo wallpapers from iantruongphotography.com"
@@ -320,7 +826,7 @@ export const PhotosApiView: React.FC = () => {
       {photoStatus?.offline && (
         <div role="status" className="offline-notice">
           <span>{OFFLINE_NOTICE}</span>
-          <button type="button" className="button" onClick={() => void runPhotoAction(retryPhotoNow)}>Retry now</button>
+          <button type="button" className="button" data-settle-key="retry-now" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'retry-now'; void runPhotoAction(retryPhotoNow); }}>Retry now</button>
         </div>
       )}
 
@@ -330,7 +836,7 @@ export const PhotosApiView: React.FC = () => {
         <div className="card photo-use-here">
           <MonitorIcon size={16} aria-hidden="true" />
           <span>{activeMonitor?.name} is not showing photos.</span>
-          <button type="button" className="button button-primary" disabled={photoActionPending} onClick={useHere}>Use photos here</button>
+          <button type="button" className="button button-primary" data-settle-key="use-photos" disabled={photoActionPending} onClick={() => { settleFocusKeyRef.current = 'use-photos'; useHere(); }}>Use photos here</button>
         </div>
       )}
       {currentPhoto ? (
@@ -342,32 +848,33 @@ export const PhotosApiView: React.FC = () => {
               {photoDims(currentPhoto)} · {formatBytes(currentPhoto.bytes)}
             </div>
             <div className="photo-actions">
-              <button type="button" className="button" disabled={!activeMonitorId || photoActionPending}
-                onClick={() => void runPhotoAction(() => rotateNextPhoto(activeMonitorId))}>
+              <button type="button" className="button" disabled={!activeMonitorId || photoActionPending} data-settle-key="next-photo"
+                onClick={() => { settleFocusKeyRef.current = 'next-photo'; void runPhotoAction(() => rotateNextPhoto(activeMonitorId)); }}>
                 <SkipForward size={14} /> Next photo
               </button>
               <button
                 type="button"
                 className="button"
                 aria-pressed={currentPhoto.isFavorite}
+                data-settle-key="favorite-current"
                 disabled={photoActionPending}
-                onClick={() => void runPhotoAction(() => setPhotoFavorite(currentPhoto.id, !currentPhoto.isFavorite))}
+                onClick={() => { settleFocusKeyRef.current = 'favorite-current'; void runPhotoAction(() => setPhotoFavorite(currentPhoto.id, !currentPhoto.isFavorite)); }}
               >
                 <Heart size={14} fill={currentPhoto.isFavorite ? 'currentColor' : 'none'} />
                 {currentPhoto.isFavorite ? 'Favorited' : 'Add to favorites'}
               </button>
-              <button type="button" className="button" disabled={photoActionPending}
-                onClick={() => void hide(currentPhoto)}>
+              <button type="button" className="button" disabled={photoActionPending} data-settle-key="hide-current-photo"
+                onClick={() => { settleFocusKeyRef.current = 'hide-current-photo'; void hide(currentPhoto); }}>
                 <EyeOff size={14} /> Hide
               </button>
-              <button type="button" className="button" onClick={() => void openExternal(safeAlbumUrl(currentPhoto))}>
+              <button type="button" className="button" onClick={() => void openExternal(safeAlbumUrl(currentPhoto)).catch((err) => toast.error(err, 'Could not open the album page'))}>
                 <ExternalLink size={14} /> View album
               </button>
             </div>
           </div>
         </div>
       ) : (
-        <div className="view-subtitle">No photo on this display yet.</div>
+        <div className="view-subtitle">{photoStatus === null ? 'Loading…' : 'No photo on this display yet.'}</div>
       )}
 
 
@@ -375,50 +882,92 @@ export const PhotosApiView: React.FC = () => {
       <div className="card" style={{ padding: 16, marginTop: 16 }}>
         <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>Photo source</div>
         <SegmentedControl
+          label="Photo source"
           value={mode}
           options={PHOTO_POOL_OPTIONS}
-          onChange={(next) => void runPhotoAction(() => setPhotoFilter(next, next === 'featured' ? true : featuredOnly))}
+          disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending}
+          onChange={(next) => { if (!photoStatus || photoStatus.isRefilling || pendingActionsRef.current > 0) return; void runPhotoAction(() => setPhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly)); }}
         />
         {mode === 'albums' && (
           <div style={{ marginTop: 12 }}>
             <ToggleRow
               label="Featured only"
-              checked={featuredOnly}
-              onChange={(next) => void runPhotoAction(() => setPhotoFilter('albums', next))}
+              // Bound to the OPTIMISTIC preference, not the backend-derived
+              // status flag: the derived flag only changes when the
+              // refill-start status lands, so binding to it snapped the
+              // toggle back until then (and the failure rollback below had
+              // no visual effect at all).
+              checked={albumsFeaturedOnly}
+              disabled={photoStatus?.isRefilling || photoActionPending}
+              onChange={(next) => {
+                if (photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
+                // Roll the remembered preference back when the save fails, so it never
+                // diverges from what the backend actually applied. The
+                // rollback is now visible (checked binds the optimistic
+                // value) and runPhotoAction toasts the failure.
+                const previous = albumsFeaturedOnly;
+                albumsFeaturedOnlyFlightRef.current += 1;
+                setAlbumsFeaturedOnly(next);
+                void runPhotoAction(() => setPhotoFilter('albums', next))
+                  .then((ok) => {
+                    albumsFeaturedOnlyFlightRef.current = Math.max(0, albumsFeaturedOnlyFlightRef.current - 1);
+                    if (ok) rememberAlbumsFeaturedOnly(next);
+                    else setAlbumsFeaturedOnly(previous);
+                  });
+              }}
             />
+          </div>
+        )}
+        {mode === 'albums' && albumsLoadState === 'failed' && (
+          <div role="alert" className="offline-notice" style={{ marginTop: 12, marginBottom: 0 }}>
+            <span>Your saved albums could not be loaded.</span>
+            <button type="button" className="button" data-settle-key="albums-retry" disabled={photoActionPending || albumSubmitting} onClick={() => { unmountFocusKeyRef.current = 'albums-retry'; setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button>
+          </div>
+        )}
+        {mode === 'albums' && noSavedAlbums && (
+          <div role="status" className="offline-notice" style={{ marginTop: 12, marginBottom: 0 }}>
+            <span>No saved albums yet. Add one below, or pick “All public photos” above.</span>
+          </div>
+        )}
+        {mode === 'albums' && noAlbumsEnabled && (
+          <div role="alert" className="offline-notice" style={{ marginTop: 12, marginBottom: 0 }}>
+            <span>No albums are turned on, so “Selected saved albums” can’t pick any photos. Turn on at least one album below.</span>
           </div>
         )}
         <div className="settings-field" style={{ marginTop: 12 }}>
           <span>Change photo every</span>
-          <Dropdown<number> label="Change photo every" value={settings?.rotationIntervalSeconds ?? 1800}
-            options={PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
-            onChange={(rotationIntervalSeconds) => void runPhotoAction(() => updateSettings({ rotationIntervalSeconds }), 'Saved')} />
+          <Dropdown<number> label="Change photo every" value={settings === null ? -1 : rotationSeconds}
+            placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null}
+            options={rotationOptions}
+            onChange={(rotationIntervalSeconds) => void runPhotoAction(() => saveSettings({ rotationIntervalSeconds }), 'Saved')} />
           <span className="view-subtitle">At least every 5 minutes. Playlists keep their own timer.</span>
         </div>
         <PhotoTransitionControls />
         <div className="settings-field" style={{ marginTop: 12 }}>
           <span>Photo fit</span>
-          <Dropdown<FitMode> label="Photo fit" value={settings?.defaultFitMode ?? 'fill'}
+          <Dropdown<FitMode> label="Photo fit" value={settings === null ? ('__loading_settings__' as FitMode) : fitMode}
+            placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null}
             options={(Object.keys(FIT_MODE_LABEL) as FitMode[]).map((k) => [k, FIT_MODE_LABEL[k]] as const)}
-            onChange={(defaultFitMode) => void runPhotoAction(() => updateSettings({ defaultFitMode }), 'Saved')} />
-          <span className="view-subtitle">{FIT_MODE_HINT[settings?.defaultFitMode ?? 'fill']}</span>
+            onChange={(defaultFitMode) => void runPhotoAction(() => saveSettings({ defaultFitMode }), 'Saved')} />
+          <span className="view-subtitle">{settings === null ? 'Loading settings…' : FIT_MODE_HINT[fitMode]}</span>
         </div>
         <div style={{ marginTop: 12 }}>
           <ToggleRow
             label="Match display orientation"
             checked={settings?.skipMismatchedOrientation ?? true}
-            onChange={(next) => void runPhotoAction(() => updateSettings({ skipMismatchedOrientation: next }))}
+            disabled={settings === null}
+            onChange={(next) => void runPhotoAction(() => saveSettings({ skipMismatchedOrientation: next }))}
           />
         </div>
         <CaptionControls
           settings={settings}
           monitors={monitors}
-          onChange={(patch) => void runPhotoAction(() => updateSettings(patch))}
+          onChange={(patch) => void runPhotoAction(() => saveSettings(patch))}
         />
         {isWindowsPlatform() && (
           <PhotoSchemeColorControls
             settings={settings}
-            onChange={(patch) => void runPhotoAction(() => updateSettings(patch))}
+            onChange={(patch) => void runPhotoAction(() => saveSettings(patch))}
           />
         )}
       </div>
@@ -435,30 +984,51 @@ export const PhotosApiView: React.FC = () => {
           >
             <div ref={catalogSection} />
             <SectionTitle>Album catalog</SectionTitle>
-            {catalogError && <div style={{ fontSize: 12, color: 'var(--danger-text)', marginBottom: 8 }}>{catalogError}</div>}
+            {catalogError && (
+              <div role="alert" style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--danger-text)', marginBottom: 8 }}>
+                <span>{catalogError}</span>
+                <button type="button" className="button" data-settle-key="catalog-retry" onClick={() => { unmountFocusKeyRef.current = 'catalog-retry'; void loadCatalog(); }}>Retry</button>
+              </div>
+            )}
             <div style={cardGrid}>
               {publicCatalog.map((album) => (
                 <div key={album.albumId} className="card" style={{ padding: 12 }}>
                   <Thumb src={album.coverThumbnailUrl} alt={album.title} height={110} lazy />
                   <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
                     <Badge>{album.category}</Badge>
-                    <Badge tone="muted">{album.imageCount} photos</Badge>
+                    <Badge tone="muted">{plural(album.imageCount, 'photo')}</Badge>
                   </div>
                   <div style={{ fontWeight: 600, marginTop: 6 }}>{album.title}</div>
                   <button
                     type="button"
                     className="button button-primary"
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
-                    disabled={savedSlugs.has(album.slug)}
-                    onClick={() => void runPhotoAction(async () => { await addAlbum(album.slug, album.title); }, 'Saved')}
+                    data-settle-key={`catalog-add:${album.slug}`}
+                    disabled={savedSlugs.has(album.slug) || photoActionPending || photoStatus?.isRefilling}
+                    onClick={() => {
+                      if (photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
+                      settleFocusKeyRef.current = `catalog-add:${album.slug}`;
+                      void runPhotoAction(async () => {
+                      const loadDiscarded = albumsLoadInFlightRef.current;
+                      albumsSeq.current += 1;
+                      try {
+                        const saved = await addAlbum(album.slug, album.title);
+                        tombstonedAlbumsRef.current.delete(saved.albumSlug);
+                        settleAlbumsAfterMutation(loadDiscarded);
+                      } catch (err) {
+                        if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
+                        throw err;
+                      }
+                      }, 'Saved');
+                    }}
                   >
                     {savedSlugs.has(album.slug) ? 'Saved' : 'Add album'}
                   </button>
                 </div>
               ))}
-              {publicCatalog.length === 0 && !catalogError && (
-                <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Loading catalog…</div>
-              )}
+              {publicCatalog.length === 0 && !catalogError && (catalogReady
+                ? <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>No albums in the catalog yet.</div>
+                : <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Loading catalog…</div>)}
             </div>
           </motion.div>
         )}
@@ -471,68 +1041,106 @@ export const PhotosApiView: React.FC = () => {
           type="text"
           aria-label="Ian Truong Photography album link or slug"
           value={albumInput}
-          onChange={(e) => setAlbumInput(e.target.value)}
+          data-settle-key="album-input"
+          disabled={albumSubmitting || photoActionPending || photoStatus?.isRefilling}
+          onChange={(e) => { setAlbumInput(e.target.value); setAlbumMsg(null); }}
           placeholder="Paste an album link or slug"
           className="button"
         />
-        <button type="submit" className="button">
-          <Plus size={14} /> Add
+        <button type="submit" className="button" data-settle-key="album-add" disabled={albumSubmitting || photoActionPending || photoStatus?.isRefilling} onClick={() => { settleFocusKeyRef.current = 'album-add'; }}>
+          <Plus size={14} /> {albumSubmitting ? 'Adding…' : 'Add'}
         </button>
       </form>
-      {albumMsg && <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>{albumMsg}</div>}
+      {albumMsg && <div role="alert" style={{ fontSize: 12, color: 'var(--danger-text)', marginBottom: 8 }}>{albumMsg}</div>}
+      {/* Failed-load banner for every non-Albums mode, ABOVE the grid: in the
+          ternary below the non-empty cached list took the grid branch and
+          masked the failure entirely (the Photo source card banner is
+          Albums-gated). Albums mode keeps its single banner there, so this
+          one is gated to the other modes — exactly one banner in all modes,
+          and the cached grid still shows under it. */}
+      {albumsLoadState === 'failed' && mode !== 'albums' && (
+        <p className="saved-album-hint" role="alert">Your saved albums could not be loaded. <button type="button" className="button" data-settle-key="saved-albums-retry" disabled={photoActionPending || albumSubmitting} onClick={() => { unmountFocusKeyRef.current = 'saved-albums-retry'; setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button></p>
+      )}
       {savedAlbums.length ? <div style={cardGrid}>
         {savedAlbums.map((album) => (
           <div key={album.albumSlug} className="card" style={{ padding: 12 }}>
             <Thumb src={album.coverThumbnailUrl} alt={album.displayName} height={90} lazy />
             <div className="album-title">{album.displayName}</div>
-            {album.imageCount !== undefined && <div className="view-subtitle" style={{ marginTop: 2 }}>{plural(album.imageCount, 'photo')}</div>}
+            {album.imageCount != null && <div className="view-subtitle" style={{ marginTop: 2 }}>{plural(album.imageCount, 'photo')}</div>}
             <label className="album-switch">
-              <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled}
-                onChange={(e) => void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked))} />
+              <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending || photoStatus?.isRefilling} data-settle-key={`album-toggle:${album.albumSlug}`}
+                onChange={(e) => {
+                  settleFocusKeyRef.current = `album-toggle:${album.albumSlug}`;
+                  // Seq bump INSIDE the action (after runPhotoAction's
+                  // backup-import gate, like catalog-add): a backup-
+                  // rejected toggle must not discard an in-flight albums
+                  // load and strand it in the failed/Retry state.
+                  let discarded = false;
+                  void runPhotoAction(async () => {
+                    discarded = albumsLoadInFlightRef.current;
+                    albumsSeq.current += 1;
+                    await toggleAlbum(album.albumSlug, e.target.checked);
+                  }).then((ok) => {
+                    if (ok) settleAlbumsAfterMutation(discarded);
+                    else if (discarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
+                  });
+                }} />
               <span>{album.isEnabled ? 'On' : 'Off'}</span>
             </label>
             <div className="album-actions">
               <button type="button" className="icon-button" title="Open on the website" aria-label={`Open ${album.displayName} on the website`}
-                onClick={() => void openExternal(album.albumUrl)}>
+                onClick={() => void openExternal(safeAlbumUrl(album)).catch((err) => toast.error(err, 'Could not open the album page'))}>
                 <ExternalLink size={14} />
               </button>
-              <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`}
-                onClick={() => void removeSavedAlbum(album.albumSlug, album.displayName)}>
+              <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`} data-settle-key={`remove-album:${album.albumSlug}`} disabled={photoActionPending || photoStatus?.isRefilling}
+                onClick={() => { settleFocusKeyRef.current = `remove-album:${album.albumSlug}`; void removeSavedAlbum(album.albumSlug, album.displayName); }}>
                 <Trash2 size={13} /> Remove…
               </button>
             </div>
           </div>
         ))}
-      </div> : <p className="saved-album-hint">No saved albums yet.</p>}
+      </div> : albumsLoadState === 'failed'
+          // The failed-load banner already rendered above (Albums mode: the
+          // Photo source card banner; other modes: the alert above the
+          // grid) — dedupe to that one banner here (and don't fall through
+          // to the "Loading…" hint below).
+          ? null
+        : albumsConfirmed
+          ? <p className="saved-album-hint">No saved albums yet.</p>
+          : <p className="saved-album-hint">Loading saved albums…</p>}
 
       <section ref={favoritesSection} className="photo-favorites" aria-labelledby="photo-favorites-title">
-        <h3 className="section-title" id="photo-favorites-title">Favorites{favorites.length ? ` · ${favorites.length}` : ''}</h3>
+        <h3 className="section-title" id="photo-favorites-title">Favorites{photoStatus !== null && favorites.length ? ` · ${favorites.length}` : ''}</h3>
         <p className="photo-section-description">Kept on disk and mixed into rotation.</p>
         {favorites.length ? (
           <div style={cardGrid}>
             {favorites.slice(0, favoritesShown).map((photo) => (
               <PhotoTile key={photo.id} photo={photo}>
                 <button type="button" className="button button-primary"
+                  data-settle-key={`favorite-apply:${photo.id}`}
+                  aria-label={`Apply favorite photo ${photoAlbumName(photo)} (${photo.id})`}
                   disabled={!activeMonitorId || photoActionPending || currentPhoto?.id === photo.id}
                   onClick={() => {
+                    settleFocusKeyRef.current = `favorite-apply:${photo.id}`;
                     if (activeMonitorId) void runPhotoAction(() => applyFavoritePhoto(activeMonitorId, photo.id));
                   }}>
                   {currentPhoto?.id === photo.id ? 'Current' : 'Apply'}
                 </button>
                 <button type="button" className="icon-button" disabled={photoActionPending}
-                  aria-label={`Remove ${photoAlbumName(photo)} from favorites`}
-                  onClick={() => void runPhotoAction(() => setPhotoFavorite(photo.id, false))}>
+                  data-settle-key={`favorite-remove:${photo.id}`}
+                  aria-label={`Remove ${photoAlbumName(photo)} (${photo.id}) from favorites`}
+                  onClick={() => { settleFocusKeyRef.current = `favorite-remove:${photo.id}`; void runPhotoAction(() => setPhotoFavorite(photo.id, false)); }}>
                   <Heart size={14} fill="currentColor" />
                 </button>
               </PhotoTile>
             ))}
           </div>
-        ) : <div className="view-subtitle">No favorites yet.</div>}
-        <ShowMore shown={favoritesShown} total={favorites.length} onMore={() => setFavoritesShown((n) => n + TILE_PAGE)} />
+        ) : <div className="view-subtitle">{photoStatus === null ? 'Loading…' : 'No favorites yet.'}</div>}
+        <ShowMore shown={favoritesShown} total={favorites.length} settleKey="show-more-favorites" onMore={() => { unmountFocusKeyRef.current = 'show-more-favorites'; setFavoritesShown((n) => n + TILE_PAGE); }} />
       </section>
 
       {/* Up Next Queue */}
-      <SectionTitle>{formatOfflinePhotoCount(queue.length)}</SectionTitle>
+      <SectionTitle>{photoStatus === null ? 'Loading…' : formatOfflinePhotoCount(queue.length)}</SectionTitle>
       <div style={cardGrid}>
         {queue.slice(0, queueShown).map((photo, idx) => (
           <PhotoTile key={photo.id} photo={photo}>
@@ -540,8 +1148,9 @@ export const PhotosApiView: React.FC = () => {
                 <button
                   type="button"
                   className="button button-primary"
-                  disabled={photoActionPending || !activeMonitorId}
-                  onClick={() => void runPhotoAction(() => rotateNextPhoto(activeMonitorId))}
+                  data-settle-key="show-next-photo"
+                  disabled={photoActionPending || !activeMonitorId || !onPhotos}
+                  onClick={() => { settleFocusKeyRef.current = 'show-next-photo'; void runPhotoAction(() => rotateNextPhoto(activeMonitorId)); }}
                 >
                   <SkipForward size={12} /> Show next
                 </button>
@@ -550,7 +1159,9 @@ export const PhotosApiView: React.FC = () => {
                 type="button"
                 className="button"
                 disabled={photoActionPending}
-                onClick={() => void hide(photo)}
+                data-settle-key={`hide-queue:${photo.id}`}
+                aria-label={`Hide photo from ${photoAlbumName(photo)} (${photo.id})`}
+                onClick={() => { settleFocusKeyRef.current = `hide-queue:${photo.id}`; void hide(photo); }}
               >
                 <EyeOff size={12} /> Hide
               </button>
@@ -558,13 +1169,15 @@ export const PhotosApiView: React.FC = () => {
         ))}
         {queue.length === 0 && (
           <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-            {settings?.skipMismatchedOrientation ?? true
-              ? 'No new photos for this display yet.'
-              : 'No new photos yet.'}
+            {photoStatus === null
+              ? 'Loading…'
+              : settings?.skipMismatchedOrientation ?? true
+                ? 'No new photos for this display yet.'
+                : 'No new photos yet.'}
           </div>
         )}
       </div>
-      <ShowMore shown={queueShown} total={queue.length} onMore={() => setQueueShown((n) => n + TILE_PAGE)} />
+      <ShowMore shown={queueShown} total={queue.length} settleKey="show-more-queue" onMore={() => { unmountFocusKeyRef.current = 'show-more-queue'; setQueueShown((n) => n + TILE_PAGE); }} />
 
       {/* Storage & history Bar */}
       <SectionTitle>Storage & history</SectionTitle>
@@ -572,20 +1185,21 @@ export const PhotosApiView: React.FC = () => {
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 6 }}>
           <span>Photo storage</span>
           <span>
-            {formatBytes(cached)} / {formatBytes(maxCache)}
+            {storageLoading ? 'Loading…' : `${formatBytes(cached)} / ${formatBytes(effectiveMaxCache)}`}
           </span>
         </div>
         <div
           role="progressbar"
           aria-label="Photo storage used"
-          aria-valuenow={Math.round((cached / Math.max(maxCache, 1)) * 100)}
+          aria-valuenow={Math.round(storagePercent)}
           aria-valuemin={0}
           aria-valuemax={100}
+          aria-valuetext={storageLoading ? 'Loading…' : `${formatBytes(cached)} of ${formatBytes(effectiveMaxCache)} used`}
           style={{ height: 8, borderRadius: 999, background: 'rgba(255,255,255,0.12)', overflow: 'hidden' }}
         >
           <div
             style={{
-              width: `${Math.min(100, (cached / Math.max(maxCache, 1)) * 100)}%`,
+              width: `${storagePercent}%`,
               height: '100%',
               background: 'linear-gradient(90deg, var(--accent-blue), var(--accent-cyan))',
             }}
@@ -595,29 +1209,52 @@ export const PhotosApiView: React.FC = () => {
         <label style={{ display: 'block', fontSize: 13, marginTop: 16 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             <span>Storage limit</span>
-            <span>{formatBytes(displayedCache)}</span>
+            <span>{storageLoading ? 'Loading…' : formatBytes(displayedCache)}</span>
           </div>
           <input
             type="range"
             className="slider"
             aria-label="Storage limit"
+            aria-valuetext={storageLoading ? 'Loading…' : formatBytes(displayedCache)}
             min={MIN_CACHE}
             max={MAX_CACHE}
             step={50 * MB}
             value={displayedCache}
-            onChange={(e) => setCacheDraft(Number(e.target.value))}
+            disabled={storageLoading || photoActionPending || photoStatus?.isRefilling}
+            data-settle-key="storage-limit"
+            onChange={(e) => {
+              settleFocusKeyRef.current = 'storage-limit';
+              if (storageLoading || photoActionPending || photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
+              setCacheDraft(Number(e.target.value));
+            }}
           />
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-muted)' }} aria-hidden="true">
+            <span>{formatBytes(MIN_CACHE)}</span>
+            <span>{formatBytes(MAX_CACHE)}</span>
+          </div>
         </label>
 
         <div className="settings-field" style={{ marginTop: 14 }}>
           <span>New photos</span>
-          <Dropdown<number> label="New photos" value={settings?.photoDownloadsPerDay ?? DEFAULT_PHOTO_DOWNLOADS_PER_DAY}
-            options={DOWNLOADS_PER_DAY}
-            onChange={(photoDownloadsPerDay) => void runPhotoAction(() => updateSettings({ photoDownloadsPerDay }), 'Saved')} />
+          {/* Wrapper key (the Dropdown trigger carries no data-settle-key of
+              its own): the root focus capture records it from the trigger's
+              focus, settleElForKey resolves it back to the trigger, and the
+              explicit records below cover WKWebView clicks that never
+              focus. Without it, a refill starting while this dropdown is
+              focused disabled it, stranded focus on <body>, and no settle
+              ever restored it — unlike its refill-disabled siblings. */}
+          <div data-settle-key="new-photos-downloads-per-day" onPointerDown={() => { settleFocusKeyRef.current = 'new-photos-downloads-per-day'; }}>
+            <Dropdown<number> label="New photos" value={settings === null ? -1 : downloadsPerDay}
+              placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null || photoStatus?.isRefilling}
+              options={downloadsOptions}
+              onChange={(photoDownloadsPerDay) => { settleFocusKeyRef.current = 'new-photos-downloads-per-day'; void runPhotoAction(() => saveSettings({ photoDownloadsPerDay }), 'Saved'); }} />
+          </div>
           <span className="view-subtitle">
-            {photoStatus?.downloadsPerDay
-              ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday ?? 0} of ${photoStatus.downloadsPerDay} today.`
-              : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
+            {settings === null || photoStatus === null
+              ? 'Loading…'
+              : downloadsPerDay > 0
+                ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday ?? 0} of ${downloadsPerDay} today.`
+                : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
           </span>
           <span className="view-subtitle">
             Photos are high-quality JPEGs sized for your displays (2560–5120 px wide). Full-resolution originals are on iantruongphotography.com.
@@ -629,32 +1266,99 @@ export const PhotosApiView: React.FC = () => {
             label="Repeat photos after all are shown"
             description="New downloads can include photos you have seen."
             checked={settings?.exhaustionAutoReset ?? true}
-            onChange={(next) => void runPhotoAction(() => updateSettings({ exhaustionAutoReset: next }))}
+            disabled={settings === null}
+            onChange={(next) => void runPhotoAction(() => saveSettings({ exhaustionAutoReset: next }))}
           />
         </div>
 
         <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
-          {plural(photoStatus?.historyCount ?? 0, 'photo')} shown, {plural(photoStatus?.blacklistCount ?? 0, 'photo')} hidden
+          {photoStatus === null
+            ? 'Loading…'
+            : <>{plural(photoStatus.historyCount, 'photo')} shown, {plural(photoStatus.blacklistCount, 'photo')} hidden</>}
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="button button-primary" disabled={photoStatus?.isRefilling} onClick={() => void runPhotoAction(async () => {
-            const before = useAppStore.getState().photoStatus?.downloadsToday ?? 0;
+          <button type="button" className="button button-primary" data-settle-key="get-new-photos" disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'get-new-photos'; void runPhotoAction(async () => {
+            const beforeStatus = useAppStore.getState().photoStatus;
+            const before = beforeStatus?.downloadsToday ?? 0;
             await triggerPhotoRefill();
-            const after = useAppStore.getState().photoStatus;
+            // triggerPhotoRefill does not refresh status itself (unlike the
+            // other photo actions): the updated downloadsToday lands via a
+            // later status event / refresh. Wait for a settled landing (or
+            // a fresh refresh) before giving the verdict, instead of racing
+            // the event and reporting the pre-refill count.
+            const settled = await (async (): Promise<{ status: PhotoStatus | null; landed: boolean }> => {
+              const isSettledLanding = (st: PhotoStatus | null | undefined): boolean =>
+                !!st && !st.isRefilling && (st !== beforeStatus || (st.downloadsToday ?? 0) !== before);
+              const immediate = useAppStore.getState().photoStatus;
+              if (isSettledLanding(immediate)) return { status: immediate, landed: true };
+              const subRef: { fn: (() => void) | null } = { fn: null };
+              let timer: number | undefined;
+              const finishRef: { fn: ((st: PhotoStatus | null, landed: boolean) => void) | null } = { fn: null };
+              const waited = new Promise<{ status: PhotoStatus | null; landed: boolean }>((resolve) => {
+                let done = false;
+                const finish = (st: PhotoStatus | null, landed: boolean) => {
+                  if (done) return;
+                  done = true;
+                  if (timer !== undefined) window.clearTimeout(timer);
+                  try { subRef.fn?.(); } catch { /* already gone */ }
+                  resolve({ status: st, landed });
+                };
+                finishRef.fn = finish;
+                try {
+                  subRef.fn = useAppStore.subscribe((state) => {
+                    if (isSettledLanding(state.photoStatus)) finish(state.photoStatus, true);
+                  });
+                } catch { /* fall through to the refresh/timeout below */ }
+                timer = window.setTimeout(() => {
+                  const cur = useAppStore.getState().photoStatus;
+                  finish(cur, isSettledLanding(cur));
+                }, 15000);
+              });
+              // Kick a fresh status fetch through the store and re-check:
+              // a settled refreshed status resolves the wait immediately,
+              // while a still-refilling one keeps waiting for the event.
+              // Race the refresh against the SAME bounded wait: a refreshLive
+              // that never settles must not stick this action's pending
+              // counter for the rest of the mount — the timer-bounded
+              // `waited` promise always resolves, so the race (and then the
+              // wait below) still finishes.
+              try { await Promise.race([(async () => refreshLive())(), waited]); } catch { /* keep waiting below */ }
+              const refreshed = useAppStore.getState().photoStatus;
+              // Only a genuine settled landing may verdict here: the stale
+              // pre-refill status (same object, not refilling) after a
+              // REJECTED or superseded refresh must keep waiting on the
+              // subscription until the status actually advances — accepting
+              // it toasted a false "No new photos" verdict.
+              if (isSettledLanding(refreshed)) {
+                finishRef.fn?.(refreshed, true);
+                return { status: refreshed, landed: true };
+              }
+              return waited;
+            })();
+            const after = settled.status ?? useAppStore.getState().photoStatus;
+            if (!settled.landed) {
+              // Bound expired with no settled landing: no verdict from the
+              // stale status — say we could not confirm, nothing more.
+              toast.info('Couldn’t confirm new photos yet — try again in a moment.');
+              return;
+            }
             if ((after?.downloadsToday ?? 0) > before) return;
             toast.info(after?.downloadsPerDay && (after.downloadsToday ?? 0) >= after.downloadsPerDay
               ? 'Today’s new photos are downloaded. More tomorrow, or raise “New photos”.'
               : 'No new photos right now.');
-          })}>
+          })}}>
             <RefreshCw size={14} /> {photoStatus?.isRefilling ? 'Downloading…' : 'Get new photos'}
           </button>
-          <button type="button" className="button" onClick={() => void clearCache()}>
+          <button type="button" className="button" data-settle-key="clear-cache" disabled={storageLoading || photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'clear-cache'; void clearCache(); }}>
             <Trash2 size={14} /> Clear cache
           </button>
-          <button type="button" className="button" onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'All photos can show again')}>
-            <History size={14} /> Show all photos again
+          <button type="button" className="button" data-settle-key="clear-history" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'clear-history'; void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.'); }}>
+            <History size={14} /> Clear watch history
           </button>
+        </div>
+        <div className="view-subtitle" style={{ marginTop: 8 }}>
+          Photos you have seen can show again. Hidden photos stay hidden.
         </div>
       </div>
     </div>

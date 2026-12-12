@@ -1,5 +1,5 @@
 import { Dropdown } from './Dropdown';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ChevronLeft, ChevronRight, Search, SlidersHorizontal, Star } from 'lucide-react';
 import type { WorkshopBrowsePage, WorkshopBrowseQuery, WorkshopSort } from '../types/ipc';
@@ -7,14 +7,28 @@ import { useAppStore } from '../store/useAppStore';
 import { parseImportLink } from '../lib/importLinks';
 import { Thumb } from './ui';
 import { workshopTypeFromTags } from '../lib/format';
+import { safeWorkshopPreviewUrl } from './WorkshopPreviewModal';
 
 const DEFAULT_QUERY: WorkshopBrowseQuery = { search: '', sort: 'trending', page: 1, days: 7, tags: [] };
 const count = (value: number) => new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(value);
 
-export const WorkshopBrowser: React.FC = () => {
+export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const [query, setQuery] = useState(DEFAULT_QUERY);
   const [input, setInput] = useState('');
   const [data, setData] = useState<WorkshopBrowsePage | null>(null);
+  // Last successful page/total, PRESERVED across browse errors: the error
+  // path below clears `data` (so a stale page never poses as the failed
+  // query's results), but the pager must stay available on error so the
+  // user can STEP BACK from a deterministically failing page (e.g. a
+  // page beyond the last) instead of Retry-ing the same page forever.
+  // Keyed by query signature (search/sort/days/tags, page excluded): a
+  // retained pager belongs to the query that earned it, never to a later
+  // failed query with different filters.
+  const [lastGoodPager, setLastGoodPager] = useState<{ page: number; totalPages: number; signature: string } | null>(null);
+  // Last-good tag groups PRESERVED across errors (data is cleared on error):
+  // the active tag filter + Miscellaneous toggles render from these so a tag
+  // can still be cleared individually until a retry succeeds.
+  const [lastGoodTagGroups, setLastGoodTagGroups] = useState<WorkshopBrowsePage['tagGroups']>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -22,6 +36,7 @@ export const WorkshopBrowser: React.FC = () => {
   const [more, setMore] = useState(false);
   const [previewing, setPreviewing] = useState<string | null>(null);
   const inspect = useAppStore((s) => s.inspectWorkshopUrl);
+  const closePreview = useAppStore((s) => s.closeWorkshopPreview);
   const openAuth = useAppStore((s) => s.openSteamAuthModal);
   const wallpapers = useAppStore((s) => s.wallpapers);
   const guest = useAppStore((s) => s.guestAvailability);
@@ -29,22 +44,117 @@ export const WorkshopBrowser: React.FC = () => {
   const loadGuestAvailability = useAppStore((s) => s.loadGuestAvailability);
   const previewRequest = useRef(0);
   const top = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  // Pending debounced search, stored (not discarded) when the debounce
+  // timer fires after the preview token moved: a preview click inside the
+  // debounce window bumps the token, and the typed search must be re-armed
+  // for the latest box value instead of being lost until the next keystroke.
+  // While a preview modal is actually open the search stays pending (pushing
+  // it through setQuery would close that preview); the modal-close effect
+  // below re-arms it.
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  const previewingRef = useRef<string | null>(null);
+  previewingRef.current = previewing;
+  const pendingSearchRef = useRef<string | null>(null);
+  const debounceTimerRef = useRef<number | undefined>(undefined);
+  const armDebounce = useCallback(() => {
+    if (debounceTimerRef.current !== undefined) window.clearTimeout(debounceTimerRef.current);
+    pendingSearchRef.current = inputRef.current;
+    const scheduledForPreviewRequest = previewRequest.current;
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = undefined;
+      const latest = inputRef.current;
+      if (parseImportLink(latest)?.kind === 'steam_workshop') { pendingSearchRef.current = null; return; }
+      if (useAppStore.getState().inspectedWorkshop || previewingRef.current) { pendingSearchRef.current = latest; return; }
+      if (previewRequest.current !== scheduledForPreviewRequest) {
+        // Token moved again during this window: re-arm for the latest box
+        // value under the current token instead of dropping the search.
+        pendingSearchRef.current = latest;
+        armDebounce();
+        return;
+      }
+      pendingSearchRef.current = null;
+      setQuery((q) => q.search === latest.trim() ? q : { ...q, search: latest.trim(), page: 1 });
+    }, 450);
+  }, []);
+  // This view stays mounted but hidden between Workshop tabs. Becoming active again
+  // lands focus in the search box (the control that hid may have unmounted/was hidden);
+  // becoming hidden cancels any in-flight preview, like unmounting used to.
+  const wasActiveRef = useRef(false);
+  useEffect(() => {
+    if (active && !wasActiveRef.current) searchInputRef.current?.focus();
+    wasActiveRef.current = active;
+    if (!active) {
+      previewRequest.current++; closePreview(); setPreviewing(null); previewingRef.current = null;
+      // The token bump superseded any debounce armed under the old token:
+      // re-arm the pending search under the new token so it is not lost
+      // while this tab is hidden (it applies on return / its timer defers).
+      if (pendingSearchRef.current !== null) armDebounce();
+    }
+  }, [active, closePreview, armDebounce]);
+
+  // A preview error belongs to the search/filter context it failed in: changing
+  // the search, a filter/sort, the page, or the tab must clear it, not only
+  // the next preview attempt (which is where it was previously cleared). A
+  // query change also cancels any preview from the old context: bump the
+  // request token and close the store preview (which itself invalidates an
+  // in-flight inspect in the store), so a late inspect cannot open a modal
+  // for results the user has already moved away from.
+  const prevQueryRef = useRef({ search: query.search, sort: query.sort, days: query.days, tags: query.tags, page: query.page });
+  useEffect(() => {
+    setPreviewError(null);
+    const prev = prevQueryRef.current;
+    const cur = { search: query.search, sort: query.sort, days: query.days, tags: query.tags, page: query.page };
+    prevQueryRef.current = cur;
+    if (prev.search !== cur.search || prev.sort !== cur.sort || prev.days !== cur.days
+      || prev.page !== cur.page || JSON.stringify(prev.tags) !== JSON.stringify(cur.tags)) {
+      previewRequest.current += 1;
+      closePreview();
+      setPreviewing(null);
+      // This bump superseded any debounce armed under the old token:
+      // re-dispatch it now (for the latest box value) instead of losing it.
+      // A debounced search applying itself clears the pending slot before
+      // setQuery, so this does not re-arm its own application.
+      if (pendingSearchRef.current !== null) armDebounce();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, query.search, query.sort, query.days, query.tags, query.page]);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      if (parseImportLink(input)?.kind === 'steam_workshop') return;
-      setQuery((q) => q.search === input.trim() ? q : { ...q, search: input.trim(), page: 1 });
-    }, 450);
-    return () => clearTimeout(timer);
-  }, [input]);
+    armDebounce();
+    return () => {
+      if (debounceTimerRef.current !== undefined) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = undefined;
+      }
+    };
+  }, [input, armDebounce]);
 
   useEffect(() => {
     let cancelled = false;
+    const signature = JSON.stringify({ search: query.search, sort: query.sort, days: query.days, tags: query.tags });
     setLoading(true); setError(null);
     void invoke<WorkshopBrowsePage>('steam_browse_workshop', { query }).then((page) => {
-      if (!cancelled) { setData(page); setLoading(false); }
+      if (!cancelled) {
+        setData(page); setLoading(false);
+        setLastGoodTagGroups(page.tagGroups ?? []);
+        // Remember the last good pagination (retained across a later
+        // error, and across a beyond-last success that reports no pages:
+        // stepping back from there needs a total to render against).
+        setLastGoodPager((prev) => (page.totalPages > 1
+          ? { page: page.page, totalPages: page.totalPages, signature }
+          : page.page > 1 && page.items.length === 0 && prev && prev.totalPages > 1 && prev.signature === signature ? prev
+            : { page: page.page, totalPages: page.totalPages, signature }));
+      }
     }, (err) => {
-      if (!cancelled) { setError(String(err)); setLoading(false); }
+      // Clear the previous successful page on error: keeping it made the
+      // results/tag groups pose as the FAILED query's, with a stale
+      // totalPages from different filters. The PAGINATION survives via
+      // lastGoodPager (set on success, untouched here), so Previous can
+      // step back from the failed page; Retry alone would loop forever
+      // on a deterministic failure such as a page beyond the last.
+      if (!cancelled) { setData(null); setError(String(err)); setLoading(false); }
     });
     return () => { cancelled = true; };
   }, [query, retry]);
@@ -53,21 +163,111 @@ export const WorkshopBrowser: React.FC = () => {
     if (data?.items.length) void loadGuestAvailability(data.items.map((item) => item.workshopId));
   }, [data, loadGuestAvailability]);
 
-  useEffect(() => () => { previewRequest.current++; }, []);
+  // Loading unmounts the result tiles and disables pagination: focus held
+  // there drops to <body>. When the load settles, return it to the search box
+  // — only if focus was in the grid/pagination and was actually lost.
+  const hadGridFocusRef = useRef(false);
+  const prevLoadingRef = useRef(loading);
+  useEffect(() => {
+    const was = prevLoadingRef.current;
+    prevLoadingRef.current = loading;
+    if (was && !loading && hadGridFocusRef.current && document.activeElement === document.body) {
+      hadGridFocusRef.current = false;
+      searchInputRef.current?.focus();
+    }
+  }, [loading]);
+
+  // Unmounting cancels any preview this view started, in the store too, so a late
+  // inspect response cannot open the modal after the user has left.
+  useEffect(() => () => { previewRequest.current++; closePreview(); }, [closePreview]);
+  // Tiles are disabled while a preview opens, which drops the focused tile
+  // to <body>. Remember the activated tile so focus can be restored to it
+  // when the preview settles (failure) or its modal closes (success) — not
+  // only when a later browse load settles.
+  const activatedTileRef = useRef<string | null>(null);
+  const inspectedId = useAppStore((s) => s.inspectedWorkshop?.workshopId ?? null);
+  const focusPreviewTile = useCallback((id: string) => {
+    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
+    document.querySelector<HTMLElement>(`[data-workshop-tile="${escaped}"]`)?.focus();
+  }, []);
+  const prevInspectedRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = prevInspectedRef.current;
+    prevInspectedRef.current = inspectedId;
+    if (prev !== null && inspectedId === null) {
+      // The modal that held a pending search back is closed: re-arm its
+      // debounce for the latest box value now.
+      if (pendingSearchRef.current !== null) armDebounce();
+    }
+    if (prev !== null && inspectedId === null && activatedTileRef.current) {
+      const id = activatedTileRef.current;
+      activatedTileRef.current = null;
+      // The modal's own focus cleanup runs after this effect, and the
+      // dialog is still animating out (focus inside it) for several
+      // frames: retry until the dialog is gone and focus has actually
+      // landed on <body>, bounded so a user focus move wins immediately.
+      let attempts = 0;
+      const tryRestore = () => {
+        const dialog = document.querySelector('[role="dialog"]');
+        const ae = document.activeElement;
+        const inDialog = dialog !== null && ae instanceof Node && dialog.contains(ae);
+        if (active && ae === document.body && !dialog) { focusPreviewTile(id); return; }
+        if (attempts++ < 120 && (ae === document.body || inDialog)) requestAnimationFrame(tryRestore);
+      };
+      requestAnimationFrame(tryRestore);
+    }
+  }, [inspectedId, active, focusPreviewTile, armDebounce]);
   const preview = async (id: string) => {
     const request = ++previewRequest.current;
+    activatedTileRef.current = id;
+    previewingRef.current = id;
     setPreviewing(id); setPreviewError(null);
+    // This bump superseded the armed debounce's token: re-arm it under the
+    // new token so the pending search is rescheduled, not discarded. If
+    // this preview opens a modal, the timer defers until the modal closes.
+    if (pendingSearchRef.current !== null) armDebounce();
     try { await inspect(id); }
     catch (err) { if (request === previewRequest.current) setPreviewError(err instanceof Error ? err.message : String(err)); }
-    finally { if (request === previewRequest.current) setPreviewing(null); }
+    finally {
+      if (request === previewRequest.current) {
+        previewingRef.current = null;
+        setPreviewing(null);
+        if (pendingSearchRef.current !== null) armDebounce();
+        // Settle without a modal (inspect failed): restore the activated
+        // tile if the disable dropped focus to <body>. When a modal did
+        // open it owns focus now; the inspected-id effect above restores
+        // the tile when that modal closes instead.
+        requestAnimationFrame(() => {
+          if (request !== previewRequest.current) return;
+          if (!useAppStore.getState().inspectedWorkshop && document.activeElement === document.body) focusPreviewTile(id);
+        });
+      } else if (pendingSearchRef.current !== null) {
+        // Superseded settle (e.g. the tab-hide bump above): its token no
+        // longer owns the armed debounce, so re-arm a still-pending
+        // search under the current token instead of dropping it.
+        armDebounce();
+      }
+    }
   };
-  const update = (partial: Partial<WorkshopBrowseQuery>) => setQuery((q) => ({ ...q, ...partial, page: 1 }));
+  const update = (partial: Partial<WorkshopBrowseQuery>) => {
+    // Resubmitting the unchanged search at page 1 is a no-op: don't mint a new
+    // query object (which would refetch) when nothing actually changed.
+    const next = { ...query, ...partial, page: 1 };
+    if (JSON.stringify(next) === JSON.stringify(query)) return;
+    setQuery(next);
+  };
+  const effectiveTagGroups = data?.tagGroups ?? lastGoodTagGroups;
   const chooseTag = (name: string, value: string) => {
-    const group = data?.tagGroups.find((g) => g.name === name);
+    const group = effectiveTagGroups.find((g) => g.name === name);
     update({ tags: [...query.tags.filter((tag) => !group?.tags.some((t) => t.tag === tag)), ...(value ? [value] : [])] });
   };
   const changePage = (page: number) => {
-    setQuery((q) => (q.page === page ? q : { ...q, page }));
+    if (query.page === page) {
+      // Already on that page in the query: only a failed load of it refetches it.
+      if (error) setRetry((n) => n + 1);
+    } else {
+      setQuery((q) => (q.page === page ? q : { ...q, page }));
+    }
     scrollToTop(top.current);
   };
   // Steam pages hold 30 results, so use a column count that divides 30 (no half-empty last row).
@@ -81,7 +281,7 @@ export const WorkshopBrowser: React.FC = () => {
     return () => observer.disconnect();
   }, []);
   const selectFilter = (name: string, label: string) => {
-    const group = data?.tagGroups.find((g) => g.name === name);
+    const group = effectiveTagGroups.find((g) => g.name === name);
     return <div className="workshop-filter" key={name}><span>{label}</span>
       <Dropdown label={`Workshop ${label.toLowerCase()}`}
         value={query.tags.find((t) => group?.tags.some((tag) => tag.tag === t)) ?? ''}
@@ -90,7 +290,65 @@ export const WorkshopBrowser: React.FC = () => {
     </div>;
   };
 
-  return <div ref={top} className="workshop-discover">
+  // Page-jump draft lifted here so Prev/Next flush it first: clicking Next
+  // with an uncommitted typed page must step from that committed page, not
+  // from the stale fetched page the click handlers closed over.
+  const [jumpDraft, setJumpDraft] = useState('');
+  const displayedPage = data ? (error ? query.page : data.page) : query.page;
+  useEffect(() => { setJumpDraft(String(displayedPage)); }, [displayedPage]);
+  // Pager total: the live page's when it has one, else the last good
+  // success's FOR THIS QUERY SIGNATURE (on error `data` is cleared). The
+  // pager renders from the preserved total so step-back survives an
+  // error; Previous steps from the FAILED query page (`displayedPage`
+  // falls back to `query.page` with no data), never from a stale
+  // last-good page number. A failed page-1 query under NEW filters has
+  // no last-good of its own — suppressing the pager there avoids an
+  // inert "Page 1 of N" over a total this query never earned.
+  const querySignature = JSON.stringify({ search: query.search, sort: query.sort, days: query.days, tags: query.tags });
+  const lastGoodForQuery = lastGoodPager && lastGoodPager.signature === querySignature ? lastGoodPager : null;
+  const pagerTotalPages = data && data.totalPages > 1 ? data.totalPages : (lastGoodForQuery?.totalPages ?? data?.totalPages ?? 1);
+  const showPager = !!lastGoodForQuery && lastGoodForQuery.totalPages > 1
+    && (!data || data.totalPages > 1 || query.page > 1);
+  // Clamp the flushed jump draft against the PAGER total, not the raw
+  // page total: a beyond-last success reports totalPages 1 while the
+  // retained pager total is the real one — clamping to 1 wrongly
+  // disabled Previous and stepped Next from page 1.
+  const flushedJumpPage = (() => {
+    if (!data || pagerTotalPages < 1 || !jumpDraft.trim()) return null;
+    const wanted = Math.round(Number(jumpDraft));
+    return Number.isFinite(wanted) ? Math.min(pagerTotalPages, Math.max(1, wanted)) : null;
+  })();
+  const paginationBasePage = flushedJumpPage ?? displayedPage;
+  const stepPage = (delta: number) => changePage(paginationBasePage + delta);
+  // Tabbing OUT of the pager from a Prev/Next button (either direction)
+  // blur-commits the typed jump page, mirroring PageJump's own input-blur
+  // commit to a non-pager target: without it, a draft typed in the jump
+  // box and tabbed through the step buttons silently never commits.
+  const commitJumpIfLeavingPager = (event: React.FocusEvent<HTMLButtonElement>) => {
+    const next = event.relatedTarget as Node | null;
+    const pager = event.currentTarget.closest('.workshop-pagination');
+    if (next instanceof Node && pager?.contains(next)) return;
+    // Pager disabled by loading: skip the blur-commit (the steppers flush
+    // the draft themselves on click; a commit mid-load would race the
+    // in-flight fetch). The steppers' own click flush already happened.
+    if (loading) return;
+    if (flushedJumpPage === null) {
+      // Empty/invalid draft: reset it to the current page on pager exit
+      // instead of leaving the stale text for the next pager visit.
+      setJumpDraft(String(displayedPage));
+      return;
+    }
+    if (flushedJumpPage !== displayedPage) changePage(flushedJumpPage);
+  };
+
+  return <div ref={top} className="workshop-discover"
+    onFocusCapture={(event) => {
+      if ((event.target as HTMLElement).closest?.('.workshop-browse-grid, .workshop-pagination')) hadGridFocusRef.current = true;
+    }}
+    onBlurCapture={(event) => {
+      const next = event.relatedTarget as Node | null;
+      if (next && !(next instanceof Element && next.closest?.('.workshop-browse-grid, .workshop-pagination'))) hadGridFocusRef.current = false;
+    }}>
     <div className="workshop-search-row">
       <form className="workshop-search" onSubmit={(e) => {
         e.preventDefault();
@@ -99,7 +357,7 @@ export const WorkshopBrowser: React.FC = () => {
         else update({ search: input.trim() });
       }}>
         <Search size={16} aria-hidden="true" />
-        <input aria-label="Search Steam Workshop" type="search" maxLength={200} placeholder="Search wallpapers, or paste a Workshop link or ID…" value={input} onChange={(e) => setInput(e.target.value)} />
+        <input ref={searchInputRef} aria-label="Search Steam Workshop" type="search" maxLength={200} placeholder="Search wallpapers, or paste a Workshop link or ID…" value={input} onChange={(e) => setInput(e.target.value)} />
         <button className="button" type="submit">Search</button>
       </form>
     </div>
@@ -115,25 +373,29 @@ export const WorkshopBrowser: React.FC = () => {
           onChange={(days) => update({ days })} />
       </div>}
       <button className="button" aria-expanded={more} onClick={() => setMore(!more)}><SlidersHorizontal size={14} />Filters{query.tags.length > 0 ? ` (${query.tags.length})` : ''}</button>
-      {(query.tags.length > 0 || query.search) && <button className="button button-quiet" onClick={() => { setInput(''); update({ search: '', tags: [] }); }}>Clear</button>}
+      {(query.tags.length > 0 || query.search) && <button className="button button-quiet" onClick={() => { setInput(''); update({ search: '', tags: [] }); searchInputRef.current?.focus(); }}>Clear</button>}
     </div>
     {more && <div className="card workshop-more-filters">
       {selectFilter('Type', 'Type')}{selectFilter('Genre', 'Genre')}{selectFilter('Resolution', 'Resolution')}{selectFilter('Age Rating', 'Age rating')}
-      <div className="workshop-tags">{data?.tagGroups.find((g) => g.name === 'Miscellaneous')?.tags.map((tag) => <label key={tag.tag}>
+      <div className="workshop-tags">{effectiveTagGroups.find((g) => g.name === 'Miscellaneous')?.tags.map((tag) => <label key={tag.tag}>
         <input type="checkbox" checked={query.tags.includes(tag.tag)} onChange={(e) => update({ tags: e.target.checked ? [...query.tags, tag.tag] : query.tags.filter((t) => t !== tag.tag) })} />{tag.label}
       </label>)}</div>
     </div>}
     <div className="workshop-results-info" role="status">
-      {loading ? 'Loading Steam Workshop…' : data ? `${data.totalItems.toLocaleString()} wallpapers · Page ${data.page.toLocaleString()}` : ''}
+      {loading ? 'Loading Steam Workshop…' : !error && data ? `${data.totalItems.toLocaleString()} wallpapers · Page ${data.page.toLocaleString()}` : ''}
     </div>
-    {error && <div className="workshop-error" role="alert"><span>{error}</span><button className="button" onClick={() => setRetry((n) => n + 1)}>Retry</button></div>}
+    {error && <div className="workshop-error" role="alert"><span>{error}</span><button className="button" onClick={() => { setRetry((n) => n + 1); searchInputRef.current?.focus(); }}>Retry</button></div>}
     {previewError && <div className="workshop-error" role="alert"><span>{previewError}</span>
       {/^(sign in to steam|steam login required)/i.test(previewError) && <button className="button" onClick={openAuth}>Sign in</button>}</div>}
     <div ref={gridRef} className="wallpaper-grid workshop-browse-grid" aria-busy={loading}
       style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
-      {!loading && !error && data?.items.map((item) => <button key={item.workshopId} type="button" className="workshop-result card" aria-label={`Preview ${item.title}`} onClick={() => void preview(item.workshopId)} disabled={!!previewing}>
-        <Thumb src={item.previewUrl} alt={item.title} height={150} lazy />
-        <div className="workshop-result-body"><div className="workshop-result-type"><span>{workshopTypeFromTags(item.tags)}</span><span>{guest[item.workshopId] === 'available' && <span className="workshop-mirror-badge" title="Available on GGNetwork, a third-party mirror">GGNetwork</span>}{installedIds.has(item.workshopId) ? 'Installed' : previewing === item.workshopId ? 'Opening…' : ''}</span></div>
+      {!loading && !error && data?.items.map((item) => <button key={item.workshopId} type="button" className="workshop-result card" data-workshop-tile={item.workshopId} aria-label={`Preview ${item.title}`} aria-describedby={`workshop-tile-desc-${item.workshopId}`} onClick={() => void preview(item.workshopId)} disabled={!!previewing}>
+        <Thumb src={safeWorkshopPreviewUrl(item.previewUrl)} alt={item.title} height={150} lazy />
+        {/* The aria-label above would otherwise suppress this metadata for
+            assistive tech (a button's name replaces its contents): the
+            body is the tile's accessible DESCRIPTION, carrying type,
+            author, subscribers/rating and the badges. */}
+        <div className="workshop-result-body" id={`workshop-tile-desc-${item.workshopId}`}><div className="workshop-result-type"><span>{workshopTypeFromTags(item.tags)}</span><span>{guest[item.workshopId] === 'available' && <span className="workshop-mirror-badge" title="Available on GGNetwork, a third-party mirror">GGNetwork</span>}{installedIds.has(item.workshopId) ? 'Installed' : previewing === item.workshopId ? 'Opening…' : ''}</span></div>
           <div className="workshop-result-title" title={item.title}>{item.title}</div>
           <div className="workshop-result-author">{item.author || 'Workshop creator'}</div>
           <div className="workshop-result-stats"><span>{count(item.subscribers)} subscribers</span>{item.rating > 0 ? <span aria-label={`${item.rating} out of 5 stars`}><Star size={11} fill="currentColor" />{item.rating}/5</span> : <span className="workshop-result-unrated">Not rated</span>}</div>
@@ -142,24 +404,40 @@ export const WorkshopBrowser: React.FC = () => {
       {loading && Array.from({ length: cols * 2 }, (_, i) => <div className="workshop-skeleton card" key={i}><div /><span /></div>)}
     </div>
     {!loading && !error && data?.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
-    {data && data.totalPages > 1 && <div className="workshop-pagination">
-      <button className="button" aria-label="Previous Workshop page" disabled={loading || data.page <= 1} onClick={() => changePage(data.page - 1)}><ChevronLeft size={15} />Previous</button>
-      <PageJump page={data.page} totalPages={data.totalPages} disabled={loading} onGo={changePage} />
-      <button className="button" aria-label="Next Workshop page" disabled={loading || data.page >= data.totalPages} onClick={() => changePage(data.page + 1)}>Next<ChevronRight size={15} /></button>
+    {showPager && <div className="workshop-pagination">
+      {/* On error the pagination reflects the failed query page (e.g. page 1 after
+          a filter change), not the stale last-good data.page. Previous steps back
+          from the FAILED page under the current filters (clamped at 1), so it can
+          never jump to a stale last-good page number from the old filters; the
+          error banner's Retry refetches the failed page itself. Forward
+          navigation stays disabled while errored. */}
+      {/* mousedown preventDefault: keep the jump input's blur commit (and
+          the loading-disable it triggers) from pre-empting the click —
+          the click handler flushes the typed page first, then steps. */}
+      <button className="button" aria-label="Previous Workshop page" disabled={loading || paginationBasePage <= 1} onMouseDown={(e) => e.preventDefault()} onBlur={commitJumpIfLeavingPager} onClick={() => stepPage(-1)}><ChevronLeft size={15} />Previous</button>
+      <PageJump page={error || !data ? query.page : data.page} totalPages={pagerTotalPages} disabled={loading || !!error} onGo={changePage} value={jumpDraft} onValueChange={setJumpDraft} />
+      <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || paginationBasePage >= pagerTotalPages} onMouseDown={(e) => e.preventDefault()} onBlur={commitJumpIfLeavingPager} onClick={() => stepPage(1)}>Next<ChevronRight size={15} /></button>
     </div>}
   </div>;
 };
 
 /** "Page [n] of N": type a page number and press Enter (or leave the box) to go there. */
-export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: boolean; onGo: (page: number) => void }> = ({ page, totalPages, disabled, onGo }) => {
-  const [draft, setDraft] = useState(String(page));
-  useEffect(() => setDraft(String(page)), [page]);
+export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: boolean; onGo: (page: number) => void; value?: string; onValueChange?: (next: string) => void }> = ({ page, totalPages, disabled, onGo, value, onValueChange }) => {
+  const [internalDraft, setInternalDraft] = useState(String(page));
+  useEffect(() => { if (value === undefined) setInternalDraft(String(page)); }, [page, value]);
+  const draft = value ?? internalDraft;
+  const setDraft = (next: string) => {
+    if (value === undefined) setInternalDraft(next);
+    onValueChange?.(next);
+  };
   const go = () => {
     const wanted = Math.round(Number(draft));
     if (!draft.trim() || !Number.isFinite(wanted)) { setDraft(String(page)); return; }
     const next = Math.min(totalPages, Math.max(1, wanted));
     setDraft(String(next));
-    // Also when `next` is the page on screen: a failed load of another page left the query there.
+    // Only navigate when the value actually changed from the displayed page:
+    // leaving the box (blur) with the same page must not refetch/navigate.
+    if (next === page) return;
     onGo(next);
   };
   return <form className="workshop-page-jump" onSubmit={(e) => { e.preventDefault(); go(); }}>
@@ -167,7 +445,21 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
       <input type="text" inputMode="numeric" aria-label="Workshop page number" value={draft} disabled={disabled}
         size={Math.max(2, String(totalPages).length)}
         onChange={(e) => setDraft(e.target.value.replace(/[^0-9]/g, '').slice(0, 5))}
-        onBlur={go}
+        onBlur={(e) => {
+          // Disabled (loading/error): skip the commit entirely — this blur
+          // is our own disable dropping focus, and committing would navigate
+          // under an in-flight load. The steppers flush the draft on click.
+          if (disabled) return;
+          // Tab path: focus moving to the pager's Prev/Next buttons must not
+          // blur-commit — the commit's loading state would disable the very
+          // button being focused, dropping focus to <body>. Step buttons
+          // flush the typed draft themselves (paginationBasePage), so
+          // skipping the commit here still steps from the typed page.
+          const next = e.relatedTarget as Node | null;
+          const pager = e.currentTarget.closest('.workshop-pagination');
+          if (next && pager?.contains(next)) return;
+          go();
+        }}
         onFocus={(e) => e.target.select()} />
       of {totalPages.toLocaleString()}
     </label>

@@ -7,13 +7,52 @@ use crate::state::{merge_settings_patch, overlay_photo_keys, persist_settings, s
 use tauri::{AppHandle, Emitter, Manager, State};
 use truongpaper_core::AppSettings;
 
+/// Whether the live settings still match this update's `after` values for the
+/// fields `matches` selects. Used only for effects that re-read live settings
+/// themselves (`accent::refresh`, which cannot run under the lock because it
+/// reads settings): a concurrent update that completed first (e.g. a backup
+/// import's settings apply) must not be overwritten by a stale first call, so
+/// such an effect is skipped when a newer update superseded the fields it
+/// would apply (the newer update applies its own effects). Pure state/DB
+/// effects instead recheck-and-apply *under* the lock in `settings_update`,
+/// using the live guard's values, so no concurrent update can land between
+/// the currency check and the apply.
+/// Whether a settings patch carries either hotkey field. Only the camelCase
+/// spellings `merge_settings_patch` applies count; unknown keys are ignored
+/// there, so they must not trigger registration here either.
+fn patch_has_hotkey_fields(patch: &serde_json::Value) -> bool {
+    patch
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("nextHotkey") || obj.contains_key("pauseHotkey"))
+}
+
+fn settings_still_matching(
+    state: &AppState,
+    after: &AppSettings,
+    matches: impl Fn(&AppSettings, &AppSettings) -> bool,
+) -> bool {
+    // The updater-shutdown flag is rechecked *under* the settings lock, in the
+    // same critical section as the currency match: a pre-lock sample goes stale
+    // while this call waits for the lock, and the install window may have
+    // opened in between (see the post-lock effects in `settings_update`).
+    let current = state.settings.lock();
+    !crate::commands::updater::updater_shutdown_requested() && matches(&current, after)
+}
+
 #[tauri::command]
 pub async fn settings_get(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    let mut s = state.settings.lock().clone();
+    // Hold the settings lock across the DB overlay (settings → DB, the same
+    // order `settings_update`/`photo_set_cache_limit` use): cloning first and
+    // overlaying after releasing let a concurrent `settings_update` land in
+    // between, yielding a torn snapshot (old in-memory keys with new photo
+    // keys, or vice versa).
+    let guard = state.settings.lock();
+    let mut s = guard.clone();
     {
         let conn = state.db.lock();
         overlay_photo_keys(&conn, &mut s);
     }
+    drop(guard);
     Ok(s)
 }
 
@@ -26,67 +65,220 @@ pub async fn settings_update(
     let (before, after) = {
         let mut guard = state.settings.lock();
         let before = guard.clone();
-        let after = sanitize_settings(merge_settings_patch(&before, &settings)?);
+        let merged = merge_settings_patch(&before, &settings)?;
+        // Reject overlong accelerators outright: sanitizing would silently truncate them
+        // into different shortcuts than the ones shown.
+        if merged.next_hotkey.chars().count() > 64 || merged.pause_hotkey.chars().count() > 64 {
+            return Err("Shortcut is too long (64 characters maximum)".into());
+        }
+        let after = sanitize_settings(merged);
         let hotkeys_changed =
             before.next_hotkey != after.next_hotkey || before.pause_hotkey != after.pause_hotkey;
         // Registered first: a shortcut that is invalid or taken rejects the whole update.
-        if hotkeys_changed {
-            crate::controls::apply_hotkeys(&app, &after.next_hotkey, &after.pause_hotkey)?;
+        // Registration is attempted only for a changed pair or a patch carrying
+        // hotkey fields (see `should_attempt_hotkey_registration`): a same-value
+        // hotkey save retries recorded startup failures (lib.rs) and orphaned
+        // shortcuts (apply_hotkeys' first step), surfacing instead of staying
+        // configured-but-dead — but an unrelated patch must not route through
+        // the stored pair, or one unregistrable stored shortcut would reject
+        // every save (and every backup-import settings attempt) forever. On
+        // unrelated updates the recorded failures simply persist.
+        // During the updater install window registration is skipped entirely: the
+        // shutdown unregistered every shortcut on purpose, and re-arming them here would
+        // let a stray press respawn a host the installer is tearing down.
+        let retry_pending =
+            crate::controls::has_orphaned_hotkeys() || crate::has_startup_hotkey_failures();
+        let attempt_hotkeys = crate::should_attempt_hotkey_registration(
+            hotkeys_changed,
+            patch_has_hotkey_fields(&settings),
+        );
+        if retry_pending && !attempt_hotkeys {
+            tracing::debug!(
+                "skipping stored-hotkey registration for an unrelated settings update; \
+                 recorded hotkey failures persist until a hotkey-field save retries"
+            );
         }
-        let restore_hotkeys = |app: &AppHandle| {
-            if hotkeys_changed {
-                if let Err(err) =
-                    crate::controls::apply_hotkeys(app, &before.next_hotkey, &before.pause_hotkey)
-                {
-                    tracing::warn!("cannot restore the previous hotkeys: {err}");
-                }
-            }
-        };
-        // The OS autostart entry is part of the update: a failure rejects it and the stored
-        // setting keeps its old value.
-        let launch_changed = before.launch_at_login != after.launch_at_login;
-        if launch_changed {
-            if let Err(err) = apply_launch_at_login(&app, after.launch_at_login) {
-                restore_hotkeys(&app);
+        if attempt_hotkeys && !crate::commands::updater::updater_shutdown_requested() {
+            if let Err(err) =
+                crate::controls::apply_hotkeys(&app, &after.next_hotkey, &after.pause_hotkey)
+            {
+                // Keep (or seed) the failure record so the next same-value
+                // save retries again instead of skipping registration.
+                crate::record_startup_hotkey_failure(&after.next_hotkey);
+                crate::record_startup_hotkey_failure(&after.pause_hotkey);
                 return Err(err);
             }
+            // Double-check (settings-side; the atomic recheck belongs inside
+            // `apply_hotkeys`' own APPLYING lock in `controls.rs`): the flag check
+            // above and the registration are not atomic against the updater
+            // shutdown, which unregisters every shortcut — if the window opened
+            // during registration, unregister again so a stray press cannot
+            // respawn a host the installer is tearing down.
+            if crate::commands::updater::updater_shutdown_requested() {
+                let _ = crate::controls::apply_hotkeys(&app, "", "");
+                crate::record_startup_hotkey_failure(&after.next_hotkey);
+                crate::record_startup_hotkey_failure(&after.pause_hotkey);
+            } else {
+                // Both configured shortcuts are registered now: any startup
+                // failure record (for these or superseded values) is stale.
+                crate::clear_startup_hotkey_failures();
+            }
         }
+        // Rollback failures are reported, not just logged: the returned error must say when
+        // the hotkeys/autostart could not be put back, or the caller believes the previous
+        // state was fully restored when it was not.
+        let restore_hotkeys = |app: &AppHandle| -> Result<(), String> {
+            // Same gate as the forward registration above, but *re-read* now: the
+            // updater window may have opened after the sample taken at entry (while
+            // this update was registering/persisting), and a rollback then must not
+            // re-arm the shortcuts either.
+            if hotkeys_changed && !crate::commands::updater::updater_shutdown_requested() {
+                crate::controls::apply_hotkeys(app, &before.next_hotkey, &before.pause_hotkey)
+                    .map_err(|err| format!("could not restore the previous hotkeys: {err}"))?;
+                // Same post-registration double-check as the forward path above.
+                if crate::commands::updater::updater_shutdown_requested() {
+                    let _ = crate::controls::apply_hotkeys(app, "", "");
+                }
+                Ok(())
+            } else {
+                Ok(())
+            }
+        };
+        // Persist *before* applying the OS autostart entry: dying between
+        // the two (the DB-lock wait here can be long) must leave the stored
+        // setting matching the OS state the user picked — an OS-first
+        // enable with the setting still `false` is an invisible, permanent
+        // login item (startup only ever enabled, never disabled). Persist
+        // first and a crash between leaves setting=`true` visible in the
+        // UI, reconciled with the OS at the next launch (startup syncs the
+        // login item to the stored setting both ways). Failure semantics
+        // are unchanged in outcome: an OS failure rejects the update and
+        // rolls the persisted setting back to its old value.
+        let launch_changed = before.launch_at_login != after.launch_at_login;
         let persisted = {
             let conn = state.db.lock();
             persist_settings(&conn, &after)
         };
         if let Err(err) = persisted {
-            restore_hotkeys(&app);
-            if launch_changed {
-                let _ = apply_launch_at_login(&app, before.launch_at_login);
+            let mut messages = vec![err.to_string()];
+            if let Err(rollback_err) = restore_hotkeys(&app) {
+                messages.push(rollback_err);
             }
-            return Err(err.to_string());
+            return Err(messages.join("; "));
+        }
+        if launch_changed {
+            if let Err(err) = apply_launch_at_login(&app, after.launch_at_login) {
+                // Roll the persisted setting back to its old value (and make
+                // a best-effort OS restore), so a failed OS apply rejects
+                // the whole update exactly as the OS-first ordering did.
+                let mut messages = vec![err];
+                {
+                    let conn = state.db.lock();
+                    if let Err(rollback_err) = persist_settings(&conn, &before) {
+                        messages.push(format!(
+                            "could not restore the previous settings: {rollback_err}"
+                        ));
+                    }
+                }
+                if let Err(rollback_err) = restore_hotkeys(&app) {
+                    messages.push(rollback_err);
+                }
+                if let Err(rollback_err) = apply_launch_at_login(&app, before.launch_at_login) {
+                    messages.push(format!("could not restore launch-at-login: {rollback_err}"));
+                }
+                return Err(messages.join("; "));
+            }
         }
         *guard = after.clone();
         (before, after)
     };
 
-    if before.default_fit_mode != after.default_fit_mode
-        || before.transition_type != after.transition_type
+    // Post-lock effects are re-checked against the updater window one by one: the
+    // install window may have opened while this update waited on the settings lock,
+    // and none of these may respawn/restart a host (renderer restart, caption or
+    // lock-screen sync) the installer is tearing down. The settings themselves are
+    // already persisted above, so skipping an effect only defers it to the next
+    // launch's restore.
+    //
+    // Currency: this call released the settings lock above, so a concurrent
+    // update (e.g. a backup import's settings apply) may have completed first
+    // and applied its own effects. Rechecking currency and then releasing the
+    // lock before applying captured `after` values left a window where that
+    // concurrent update landed and this call's stale effects overwrote it.
+    // Pure state effects (photo defaults, renderer-restart flag, overlay
+    // prefs, quiet-filter clear, the lock-screen notify) therefore
+    // recheck-and-apply *while holding the settings lock*, using the live
+    // guard's current values — no update can land between the check and the
+    // apply, and a superseded call applies nothing (the newer update applied
+    // its own). Effects that cannot hold the lock re-read live state at apply
+    // time instead: `refresh_photo_captions` rebuilds captions from the
+    // host's live overlay prefs, `accent::refresh` re-reads settings itself,
+    // and the settings-changed emit below sends a freshly cloned live
+    // snapshot rather than this call's captured `after`.
+    //
+    // The updater flag is likewise rechecked *under* the settings lock at every
+    // site below (including `settings_still_matching`, whose match runs under
+    // the lock): the pre-lock samples are stale once the lock wait passes, and
+    // a restart fired from any of these effects mid-teardown is exactly what
+    // the install window exists to prevent.
+    let updater_shutdown = crate::commands::updater::updater_shutdown_requested;
+    if (before.default_fit_mode != after.default_fit_mode
+        || before.transition_type != after.transition_type)
+        && !updater_shutdown()
     {
-        state.host.update_photo_defaults(
-            crate::models::IpcFitMode::from_setting(&after.default_fit_mode),
-            crate::models::IpcTransitionType::from_setting(&after.transition_type),
-        );
+        let current = state.settings.lock();
+        // Rechecked under the lock: the pre-lock sample above is stale by the
+        // time the lock is acquired, and the install window may have opened
+        // while waiting (nothing may respawn a host from that point on).
+        if !updater_shutdown()
+            && current.default_fit_mode == after.default_fit_mode
+            && current.transition_type == after.transition_type
+        {
+            state.host.update_photo_defaults(
+                crate::models::IpcFitMode::from_setting(&current.default_fit_mode),
+                crate::models::IpcTransitionType::from_setting(&current.transition_type),
+            );
+        }
     }
 
-    if before.render_gpu != after.render_gpu {
-        state.host.request_renderer_restart();
+    if before.render_gpu != after.render_gpu && !updater_shutdown() {
+        let current = state.settings.lock();
+        if !updater_shutdown() && current.render_gpu == after.render_gpu {
+            state.host.request_renderer_restart();
+        }
     }
 
-    let overlay = crate::photo_caption::CaptionSettings::from_settings(&after);
-    if crate::photo_caption::CaptionSettings::from_settings(&before) != overlay {
-        state.host.set_overlay_prefs(overlay);
+    let overlay_after = crate::photo_caption::CaptionSettings::from_settings(&after);
+    let overlay_applied = if crate::photo_caption::CaptionSettings::from_settings(&before)
+        != overlay_after
+        && !updater_shutdown()
+    {
+        let current = state.settings.lock();
+        let overlay_current = crate::photo_caption::CaptionSettings::from_settings(&current);
+        if !updater_shutdown() && overlay_current == overlay_after {
+            state.host.set_overlay_prefs(overlay_current);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if overlay_applied {
+        // Captions are rebuilt from the host's live overlay prefs
+        // (`set_host_caption` consults `overlay_prefs()`), so a newer
+        // update landing after the lock released is reflected here rather
+        // than this call's captured overlay.
         crate::commands::photo::refresh_photo_captions(&app);
     }
 
-    if before.adjust_windows_color != after.adjust_windows_color
-        || before.photo_scheme_color != after.photo_scheme_color
+    if (before.adjust_windows_color != after.adjust_windows_color
+        || before.photo_scheme_color != after.photo_scheme_color)
+        && !updater_shutdown()
+        && settings_still_matching(&state, &after, |current, after| {
+            current.adjust_windows_color == after.adjust_windows_color
+                && current.photo_scheme_color == after.photo_scheme_color
+        })
     {
         crate::accent::refresh(&app);
     }
@@ -94,16 +286,31 @@ pub async fn settings_update(
     if before.photo_downloads_per_day != after.photo_downloads_per_day
         || before.exhaustion_auto_reset != after.exhaustion_auto_reset
     {
-        if let Some(photo) = app.try_state::<PhotoServiceState>() {
-            photo.quiet_filters.lock().clear();
+        let current = state.settings.lock();
+        if !updater_shutdown()
+            && current.photo_downloads_per_day == after.photo_downloads_per_day
+            && current.exhaustion_auto_reset == after.exhaustion_auto_reset
+        {
+            if let Some(photo) = app.try_state::<PhotoServiceState>() {
+                photo.quiet_filters.lock().clear();
+            }
         }
     }
 
     #[cfg(target_os = "windows")]
-    if before.sync_lock_screen != after.sync_lock_screen {
-        super::lock_screen::request_sync(&app);
+    if before.sync_lock_screen != after.sync_lock_screen && !updater_shutdown() {
+        let current = state.settings.lock();
+        if !updater_shutdown() && current.sync_lock_screen == after.sync_lock_screen {
+            super::lock_screen::request_sync(&app);
+        }
     }
-    let _ = app.emit(crate::models::EVENT_SETTINGS_CHANGED, after);
+    // Emit the live snapshot re-read at apply time, never this call's
+    // captured `after`: if a concurrent update superseded this one, the
+    // emit carries the current values (the newer update emits its own
+    // snapshot too), so the frontend cannot transiently revert to stale
+    // values from this call.
+    let current_snapshot = state.settings.lock().clone();
+    let _ = app.emit(crate::models::EVENT_SETTINGS_CHANGED, current_snapshot);
     Ok(())
 }
 
@@ -131,4 +338,27 @@ pub async fn gpu_list_adapters(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::gpu_select::GpuAdapterInfo>, String> {
     Ok(state.host.gpu_adapters())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_hotkey_detection_matches_the_applied_spellings() {
+        assert!(patch_has_hotkey_fields(
+            &serde_json::json!({"nextHotkey": ""})
+        ));
+        assert!(patch_has_hotkey_fields(
+            &serde_json::json!({"pauseHotkey": "Ctrl+Alt+P"})
+        ));
+        assert!(!patch_has_hotkey_fields(
+            &serde_json::json!({"transitionType": "crossfade"})
+        ));
+        // Unknown/non-object patches never trigger stored-pair registration.
+        assert!(!patch_has_hotkey_fields(
+            &serde_json::json!({"next_hotkey": ""})
+        ));
+        assert!(!patch_has_hotkey_fields(&serde_json::json!([])));
+    }
 }

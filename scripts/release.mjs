@@ -1,40 +1,1199 @@
 #!/usr/bin/env node
 // scripts/release.mjs
 // One-command release build:
-//   1. bundles DepotDownloader sidecar into src-tauri/bin/
+//   1. bundles DepotDownloader sidecar into src-tauri/bin/ (digest-pinned, see
+//      depotdownloader-pins.mjs; the bundled binary is re-verified before it is
+//      executed in step 2b)
 //   2. builds with Tauri, signing the updater archive with your private key
 //   3. writes latest.json (the manifest the in-app updater reads)
 //
-// Usage: npm run app:build [-- --notes "What changed"] [-- <extra tauri build args>]
+// Usage: npm run app:build [-- --notes "What changed"] [--target <triple>] [-- <extra tauri build args>]
 // Signing key: $TAURI_SIGNING_PRIVATE_KEY, or ~/.tauri/truongpaper.key (created by `tauri signer generate`).
+//
+// Every failure path exits nonzero: a failed release must never look successful.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertSidecarExecutableOnHost, effectiveHostTargetTriple, hostTargetTriple } from './depotdownloader-pins.mjs';
+
+/** @param {string} message @returns {never} */
+function fail(message) {
+  console.error(`[release] ${message}`);
+  process.exit(1);
+}
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const args = process.argv.slice(2);
-const notesIdx = args.indexOf('--notes');
-const notes = notesIdx >= 0 ? args.splice(notesIdx, 2)[1] : '';
+// Artifacts produced by this run must be newer than the run itself; an
+// archive left over from an earlier build (versioned or not) is stale.
+const startedAt = Date.now();
+const args = [...process.argv.slice(2)];
 
-const conf = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
-const cfgIdx = args.indexOf('--config');
-const override = cfgIdx >= 0 && args[cfgIdx + 1]?.trim().startsWith('{') ? JSON.parse(args[cfgIdx + 1]) : {};
-const version = override.version ?? conf.version;
-const endpoint = override.plugins?.updater?.endpoints?.[0] ?? conf.plugins?.updater?.endpoints?.[0] ?? '';
+// --- Argument parsing (validated; unknown shapes fail instead of being ignored) ---
+// `--notes` is release-only and is removed from the args forwarded to Tauri.
+// `--target`/`--config` stay in `args` (the Tauri CLI needs them); they are
+// only read here for validation.
+/** First `--` terminator: flags after it are Tauri's, not ours, and must not
+ *  be parsed here (a `--config`/`--target`/`--notes` after `--` stays forwarded
+ *  verbatim and must not drive this script's manifest decisions). */
+function flagEndIndex() {
+  const idx = args.indexOf('--');
+  return idx < 0 ? args.length : idx;
+}
 
-// 1. Bundle DepotDownloader sidecar
-execFileSync(process.execPath, [join(root, 'scripts', 'bundle-depotdownloader.mjs')], { stdio: 'inherit' });
+/** First occurrence IN ARGV ORDER wins (either form): a repeated flag's
+ *  later values are consumed (see removeAllFlagOccurrences) but never
+ *  override the first.
+ *  @param {string} flag @returns {string | undefined} */
+function peekValueFlag(flag) {
+  const end = flagEndIndex();
+  for (let i = 0; i < end; i += 1) {
+    const a = args[i];
+    if (a.startsWith(`${flag}=`)) return a.slice(flag.length + 1);
+    if (a === flag) {
+      const value = args[i + 1];
+      if (value === undefined || value.startsWith('--')) {
+        fail(`${flag} requires a value.`);
+      }
+      return value;
+    }
+  }
+  return undefined;
+}
+
+/** Remove EVERY occurrence of a value flag before `--` (both `--flag=v`
+ *  and `--flag v` forms), so a duplicate can never leak into the args
+ *  forwarded to the Tauri CLI. A valueless trailing occurrence loses only
+ *  itself, never the token after it.
+ *  @param {string} flag */
+function removeAllFlagOccurrences(flag) {
+  for (;;) {
+    const end = flagEndIndex();
+    let removed = false;
+    for (let i = 0; i < end; i += 1) {
+      const a = args[i];
+      if (a.startsWith(`${flag}=`)) {
+        args.splice(i, 1);
+        removed = true;
+        break;
+      }
+      if (a === flag) {
+        const hasValue = i + 1 < end && !args[i + 1].startsWith('--');
+        args.splice(i, hasValue ? 2 : 1);
+        removed = true;
+        break;
+      }
+    }
+    if (!removed) return;
+  }
+}
+
+const notes = peekValueFlag('--notes') ?? '';
+removeAllFlagOccurrences('--notes');
+/**
+ * The target triple as typed, in ANY form the Tauri CLI accepts: `--target v`,
+ * `--target=v`, `-t v`, `-tv`, `-t=v`, and boolean-short clusters carrying `-t`
+ * (`-dtv`, `-dt v`). The first occurrence before `--` wins here (the CLI itself
+ * rejects a repeated `--target`); a value-taking short (`-t`) owns the rest of
+ * its cluster, so `-tc…` is a target value, never a config.
+ * @returns {string | undefined}
+ */
+function peekTargetFlag() {
+  const end = flagEndIndex();
+  /** @param {number} idx @returns {string} */
+  const separateValue = (idx) => {
+    const value = args[idx + 1];
+    if (value === undefined || value.startsWith('--')) {
+      fail('--target requires a value.');
+    }
+    return value;
+  };
+  for (let i = 0; i < end; i += 1) {
+    const a = args[i];
+    if (a === '--target') return separateValue(i);
+    if (a.startsWith('--target=')) return a.slice('--target='.length);
+    if (a.startsWith('-') && !a.startsWith('--') && a.length > 1) {
+      const cluster = a.slice(1);
+      for (let j = 0; j < cluster.length; j += 1) {
+        const ch = cluster[j];
+        if (ch === 't') {
+          const rest = cluster.slice(j + 1);
+          if (rest.startsWith('=')) return rest.slice(1);
+          if (rest.length > 0) return rest;
+          return separateValue(i);
+        }
+        // Only known boolean shorts may precede `-t` in a cluster; any other
+        // short owns the rest of the arg as its value (or is rejected by the
+        // CLI later), so the scan stops there.
+        if (ch !== 'd' && ch !== 'v') break;
+      }
+    }
+  }
+  return undefined;
+}
+const targetArg = peekTargetFlag();
+// Tauri accepts `--config`, its `-c` alias, and `--config=<json>`, and merges
+// repeated occurrences in order (later values win). Mirror that here: collect
+// EVERY occurrence, validate each one (Tauri would reject a malformed config
+// anywhere in the list), deep-merge them in order, and extract version /
+// endpoint from the merged result — otherwise the manifest's version could
+// name a different release than the archive Tauri actually built (the
+// archive-version check below would catch that only after a full build).
+/** @returns {string[]} */
+function collectConfigValues() {
+  /** @type {string[]} */
+  const values = [];
+  const end = flagEndIndex();
+  for (let i = 0; i < end; i += 1) {
+    const a = args[i];
+    if (a === '--config' || a === '-c') {
+      const value = args[i + 1];
+      if (value === undefined || value.startsWith('--')) {
+        fail('--config requires a value.');
+      }
+      values.push(value);
+      i += 1;
+    } else if (a.startsWith('--config=')) {
+      values.push(a.slice('--config='.length));
+    } else if (a.startsWith('-') && !a.startsWith('--') && a.length > 1) {
+      // Short forms the CLI accepts: `-c<json>`, `-c=<json>`, and boolean-short
+      // clusters carrying `-c` (`-dc<json>`, `-dc <json>`). A `-t` earlier in
+      // the cluster owns the rest as ITS value, so `-tc…` is never a config.
+      const cluster = a.slice(1);
+      for (let j = 0; j < cluster.length; j += 1) {
+        const ch = cluster[j];
+        if (ch === 'c') {
+          const rest = cluster.slice(j + 1);
+          if (rest.startsWith('=')) {
+            values.push(rest.slice(1));
+          } else if (rest.length > 0) {
+            values.push(rest);
+          } else {
+            const value = args[i + 1];
+            if (value === undefined || value.startsWith('--')) {
+              fail('--config requires a value.');
+            }
+            values.push(value);
+            i += 1;
+          }
+          break;
+        }
+        if (ch !== 'd' && ch !== 'v') break;
+      }
+    }
+  }
+  return values;
+}
+/** Keys that must never be merged: assigning/merging through them walks the
+ *  prototype chain (`target["__proto__"]`, `target.constructor.prototype`)
+ *  and would pollute every object in the process. Tauri config files never
+ *  legitimately carry them at merge depth. */
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+/**
+ * Deep-merge `source` into `target` with RFC 7396 (JSON Merge Patch)
+ * semantics: plain objects merge key by key, `null` DELETES the key from the
+ * target, every other value (scalars, arrays) replaces — later configs win.
+ * Prototype-polluting keys are skipped at every depth, and object branches
+ * are copied through the merge (never aliased from the parsed source), so a
+ * hostile inline config cannot mutate `Object.prototype` or smuggle shared
+ * references into the effective config.
+ * @param {Record<string, unknown>} target
+ * @param {Record<string, unknown>} source
+ * @returns {Record<string, unknown>}
+ */
+function mergeConfig(target, source) {
+  for (const [key, value] of Object.entries(source)) {
+    if (PROTO_KEYS.has(key)) continue;
+    if (value === null) {
+      delete target[key];
+      continue;
+    }
+    const existing = target[key];
+    if (typeof value === 'object' && !Array.isArray(value)) {
+      if (existing !== null && typeof existing === 'object' && !Array.isArray(existing)) {
+        mergeConfig(/** @type {Record<string, unknown>} */ (existing), /** @type {Record<string, unknown>} */ (value));
+      } else {
+        target[key] = mergeConfig({}, /** @type {Record<string, unknown>} */ (value));
+      }
+    } else {
+      target[key] = value;
+    }
+  }
+  return target;
+}
+/** Deep-merge two `--config` PATCH objects among themselves, preserving
+ *  explicit `null`s (plain deep merge, later wins). This is phase one of
+ *  the two-phase RFC 7396 application below: nulls must survive the
+ *  patch-on-patch merge so the single RFC merge into base+platform can
+ *  delete the keys they target — merging each patch straight into the
+ *  effective config would let an intermediate patch's survivor values
+ *  (re)materialize keys a later patch nulled (and vice versa).
+ *  @param {Record<string, unknown>} target
+ *  @param {Record<string, unknown>} source
+ *  @returns {Record<string, unknown>} */
+function mergeConfigPatches(target, source) {
+  for (const [key, value] of Object.entries(source)) {
+    if (PROTO_KEYS.has(key)) continue;
+    const existing = target[key];
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      if (existing !== null && typeof existing === 'object' && !Array.isArray(existing)) {
+        mergeConfigPatches(/** @type {Record<string, unknown>} */ (existing), /** @type {Record<string, unknown>} */ (value));
+      } else {
+        target[key] = mergeConfigPatches({}, /** @type {Record<string, unknown>} */ (value));
+      }
+    } else if (Array.isArray(value)) {
+      target[key] = [...value];
+    } else {
+      // Scalars AND nulls: later wins, nulls preserved verbatim.
+      target[key] = value;
+    }
+  }
+  return target;
+}
+
+/** Split `text` on `separator` occurrences that sit outside strings and
+ *  nested brackets — the TOML array/inline-table splitter.
+ *  @param {string} text @param {string} separator @returns {string[]} */
+function splitTopLevel(text, separator) {
+  const parts = [];
+  let depth = 0;
+  let quote = '';
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') i += 1;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '[' || ch === '{') depth += 1;
+    else if (ch === ']' || ch === '}') depth -= 1;
+    else if (ch === separator && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+/** @param {string} text @returns {unknown} */
+function parseTomlScalarOrComposite(text) {
+  const value = text.trim();
+  if (value.startsWith('"')) {
+    try { return JSON.parse(value); } catch { throw new Error(`unsupported TOML string ${value} (minimal TOML subset)`); }
+  }
+  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) return value.slice(1, -1);
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  if (value.startsWith('[') && value.endsWith(']')) {
+    const inner = value.slice(1, -1).trim();
+    if (!inner) return [];
+    return splitTopLevel(inner, ',').map((p) => p.trim()).filter((p) => p.length > 0).map(parseTomlScalarOrComposite);
+  }
+  if (value.startsWith('{') && value.endsWith('}')) {
+    const inner = value.slice(1, -1).trim();
+    /** @type {Record<string, unknown>} */
+    const out = {};
+    if (inner) {
+      for (const part of splitTopLevel(inner, ',')) {
+        const eq = part.indexOf('=');
+        if (eq < 0) throw new Error(`unsupported TOML inline-table entry "${part.trim()}" (minimal TOML subset)`);
+        const key = part.slice(0, eq).trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1');
+        assignTomlKeys(out, key, parseTomlScalarOrComposite(part.slice(eq + 1)));
+      }
+    }
+    return out;
+  }
+  // Prefixed integers (0x/0o/0b): strip ALL underscores in the digit part
+  // (stripping only the first truncated 0xff_ff_ff… at the second `_`).
+  const prefixedInt = /^([+-]?)(0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+)$/.exec(value);
+  if (prefixedInt) {
+    const radix = prefixedInt[2][1] === 'x' ? 16 : prefixedInt[2][1] === 'o' ? 8 : 2;
+    const magnitude = Number.parseInt(prefixedInt[2].slice(2).replaceAll('_', ''), radix);
+    return prefixedInt[1] === '-' ? -magnitude : magnitude;
+  }
+  if (/^[+-]?[\d_]+(?:\.[\d_]+)?(?:[eE][+-]?[\d_]+)?$/.test(value)) return Number(value.replaceAll('_', ''));
+  // Bare tokens (datetimes and other TOML scalars a config may carry):
+  // keep the literal text rather than guessing a conversion.
+  return value;
+}
+/** @param {string} dottedKey @returns {string[]} */
+function tomlKeySegments(dottedKey) {
+  return splitTopLevel(dottedKey, '.').map((k) => k.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1')).filter((k) => k.length > 0);
+}
+/** @param {Record<string, unknown>} target @param {string} dottedKey @param {unknown} value */
+function assignTomlKeys(target, dottedKey, value) {
+  const keys = tomlKeySegments(dottedKey);
+  if (!keys.length) throw new Error('unsupported empty TOML key (minimal TOML subset)');
+  // Prototype-polluting segments are skipped whole, exactly like the JSON
+  // merge above: walking `__proto__`/`constructor.prototype` here would
+  // mutate Object.prototype for the whole process.
+  if (keys.some((k) => PROTO_KEYS.has(k))) return;
+  let node = target;
+  for (const key of keys.slice(0, -1)) {
+    let existing = node[key];
+    // An ARRAY intermediate (from a `[[a.b]]` header) descends into its
+    // LAST element — TOML dotted keys after an array-of-tables header
+    // address the newest element, not a fresh table replacing the array.
+    if (Array.isArray(existing)) {
+      if (!existing.length) existing.push({});
+      node = /** @type {Record<string, unknown>} */ (existing[existing.length - 1]);
+      continue;
+    }
+    if (existing === null || typeof existing !== 'object') node[key] = {};
+    node = /** @type {Record<string, unknown>} */ (node[key]);
+  }
+  node[keys[keys.length - 1]] = value;
+}
+/** Resolve (creating if needed) the table for a `[a.b]` header WITHOUT
+ *  clobbering an existing table: `[a.b]` already populated `a`, so a later
+ *  `[a]` header must merge into that object, not replace it. An ARRAY
+ *  intermediate (from a `[[a.b]]` header) descends into its LAST element,
+ *  like TOML: `[fruits.physical]` after `[[fruits]]` addresses the newest
+ *  fruit's physical table, never a replacement object that would orphan
+ *  the array. A header with a prototype-polluting segment is rejected
+ *  outright — silently skipping it would spill its following keys into
+ *  the previous scope.
+ *  @param {Record<string, unknown>} target @param {string} dottedKey
+ *  @returns {Record<string, unknown>} */
+function ensureTomlTable(target, dottedKey) {
+  const keys = tomlKeySegments(dottedKey);
+  if (!keys.length) throw new Error('unsupported empty TOML table header (minimal TOML subset)');
+  if (keys.some((k) => PROTO_KEYS.has(k))) {
+    throw new Error(`unsupported TOML table header "${dottedKey}": prototype-polluting segments are rejected`);
+  }
+  let node = target;
+  for (const key of keys) {
+    const existing = node[key];
+    if (Array.isArray(existing)) {
+      if (!existing.length) existing.push({});
+      const last = existing[existing.length - 1];
+      if (last === null || typeof last !== 'object' || Array.isArray(last)) node[key] = [{}];
+      node = /** @type {Record<string, unknown>} */ ((/** @type {unknown[]} */ (node[key]))[(/** @type {unknown[]} */ (node[key])).length - 1]);
+      continue;
+    }
+    if (existing === null || typeof existing !== 'object') node[key] = {};
+    node = /** @type {Record<string, unknown>} */ (node[key]);
+  }
+  return node;
+}
+/** Resolve (creating/appending as needed) the newest element for a
+ *  `[[a.b]]` array-of-tables header: the final segment is an ARRAY that
+ *  grows one fresh object per header occurrence, and intermediate
+ *  segments walk into the LAST element when they are arrays (so
+ *  `[[fruits]]` followed by `[[fruits.variety]]` nests under the latest
+ *  fruit). A header with a prototype-polluting segment is rejected,
+ *  like table headers. Returns the new element as the current scope.
+ *  @param {Record<string, unknown>} target @param {string} dottedKey
+ *  @returns {Record<string, unknown>} */
+function ensureTomlArrayTable(target, dottedKey) {
+  const keys = tomlKeySegments(dottedKey);
+  if (!keys.length) throw new Error('unsupported empty TOML array-of-tables header (minimal TOML subset)');
+  if (keys.some((k) => PROTO_KEYS.has(k))) {
+    throw new Error(`unsupported TOML array-of-tables header "${dottedKey}": prototype-polluting segments are rejected`);
+  }
+  /** @param {unknown} node @returns {Record<string, unknown>} */
+  const asTable = (node) => {
+    if (Array.isArray(node)) {
+      if (!node.length) node.push({});
+      const last = node[node.length - 1];
+      if (last === null || typeof last !== 'object' || Array.isArray(last)) throw new Error(`unsupported TOML array-of-tables header "${dottedKey}": array element is not a table (minimal TOML subset)`);
+      return /** @type {Record<string, unknown>} */ (last);
+    }
+    if (node === null || typeof node !== 'object') throw new Error(`unsupported TOML array-of-tables header "${dottedKey}": intermediate value is not a table (minimal TOML subset)`);
+    return /** @type {Record<string, unknown>} */ (node);
+  };
+  let node = target;
+  for (const key of keys.slice(0, -1)) {
+    const existing = node[key];
+    if (existing === undefined) node[key] = {};
+    node = asTable(node[key]);
+  }
+  const lastKey = keys[keys.length - 1];
+  const existing = node[lastKey];
+  if (existing === undefined) {
+    /** @type {Array<Record<string, unknown>>} */
+    const arr = [{}];
+    node[lastKey] = arr;
+    return arr[0];
+  }
+  if (Array.isArray(existing)) {
+    /** @type {Record<string, unknown>} */
+    const obj = {};
+    existing.push(obj);
+    return obj;
+  }
+  throw new Error(`unsupported TOML array-of-tables header "${dottedKey}": "${lastKey}" is already a ${existing === null ? 'null' : typeof existing}, not an array of tables (minimal TOML subset)`);
+}
+/** Strip a `#` comment that sits outside any string (per physical line).
+ *  @param {string} line @returns {string} */
+function stripTomlComment(line) {
+  let quote = '';
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') i += 1;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '#') return line.slice(0, i);
+  }
+  return line;
+}
+/** Minimal TOML subset sufficient for Tauri config files: table headers
+ *  (`[a.b]`), `key = value` with strings/numbers/booleans/arrays/inline
+ *  tables (possibly spanning lines), dotted keys, and `#` comments.
+ *  Anything outside that subset fails with an explicit limitation error
+ *  instead of being silently misread.
+ *  @param {string} text @param {string} label @returns {Record<string, unknown>} */
+function parseTomlMinimal(text, label) {
+  /** @type {Record<string, unknown>} */
+  const root = {};
+  let current = root;
+  const lines = text.split(/\r?\n/).map(stripTomlComment);
+  let pending = '';
+  /** @param {string} line */
+  const flushLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith('[[') && trimmed.endsWith(']]')) {
+      // Array-of-tables: APPEND a fresh element (never clobber prior ones).
+      current = ensureTomlArrayTable(root, trimmed.slice(2, -2).trim());
+      return;
+    }
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      // Merge into the existing table object when the header re-opens one
+      // already populated by a subtable/dotted keys — never clobber it.
+      current = ensureTomlTable(root, trimmed.slice(1, -1).trim());
+      return;
+    }
+    const eq = trimmed.indexOf('=');
+    if (eq < 0) throw new Error(`${label}: unsupported TOML line "${trimmed}" (minimal TOML subset)`);
+    assignTomlKeys(current, trimmed.slice(0, eq).trim(), parseTomlScalarOrComposite(trimmed.slice(eq + 1)));
+  };
+  for (const line of lines) {
+    pending = pending ? `${pending}\n${line}` : line;
+    // A logical line is complete only when brackets balance outside strings.
+    let depth = 0;
+    let quote = '';
+    for (let i = 0; i < pending.length; i += 1) {
+      const ch = pending[i];
+      if (quote) {
+        if (ch === '\\' && quote === '"') i += 1;
+        else if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '[' || ch === '{') depth += 1;
+      else if (ch === ']' || ch === '}') depth -= 1;
+    }
+    if (depth <= 0 && !quote) {
+      flushLine(pending);
+      pending = '';
+    }
+  }
+  if (pending.trim()) flushLine(pending);
+  return root;
+}
+/** Minimal JSON5 fallback: strip comments (string-aware), drop trailing
+ *  commas, convert single-quoted strings and unquoted keys, then strict
+ *  JSON.parse. Input outside that subset fails with an explicit
+ *  limitation error rather than a bare JSON syntax error.
+ *  @param {string} text @param {string} label @returns {unknown} */
+function parseJson5Minimal(text, label) {
+  try { return JSON.parse(text); } catch { /* fall through to the subset transforms */ }
+  let withoutComments = '';
+  let quote = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1] ?? '';
+    if (quote) {
+      withoutComments += ch;
+      if (ch === '\\') { withoutComments += next; i += 1; }
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; withoutComments += ch; continue; }
+    if (ch === '/' && next === '/') { while (i < text.length && text[i] !== '\n') i += 1; withoutComments += '\n'; continue; }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      i += 1;
+      withoutComments += ' ';
+      continue;
+    }
+    withoutComments += ch;
+  }
+  // Scanner-based subset transforms (NOT regexes over the whole text):
+  // a regex pass cannot tell string content from syntax — `'(?:...)*'`
+  // matches apostrophes INSIDE double-quoted strings ("it's"), and the
+  // trailing-comma / unquoted-key patterns rewrite commas and
+  // `word:`-shaped text inside string values ("a,}", "{k: v}"). Both
+  // passes below track double-quoted strings and only transform outside
+  // them.
+  let noSingleQuotes = '';
+  for (let i = 0; i < withoutComments.length; i += 1) {
+    const ch = withoutComments[i];
+    if (ch === '"') {
+      // Double-quoted string: copy through, DECODING the JSON5-only
+      // escapes JSON.parse rejects (\xHH, \v, \u{...}, \' and \0) into
+      // JSON-safe spellings in place; strict-JSON escapes (\n, \uHHHH,
+      // \\, \") pass through verbatim. Previously these were copied
+      // verbatim, so valid JSON5 like "a\x41b" or "a\vb" failed the
+      // final JSON.parse even though the single-quoted decoder below
+      // already handled the same escape set.
+      noSingleQuotes += ch;
+      i += 1;
+      while (i < withoutComments.length) {
+        const c = withoutComments[i];
+        if (c === '\\' && i + 1 < withoutComments.length) {
+          const esc = withoutComments[i + 1];
+          if (esc === 'v') { noSingleQuotes += '\\u000b'; i += 2; continue; }
+          if (esc === 'x') {
+            const hex = withoutComments.slice(i + 2, i + 4);
+            if (!/^[0-9a-fA-F]{2}$/.test(hex)) throw new Error(`${label}: invalid JSON5 \\x escape in a double-quoted string (minimal subset)`);
+            noSingleQuotes += `\\u00${hex.toLowerCase()}`;
+            i += 4;
+            continue;
+          }
+          if (esc === 'u' && withoutComments[i + 2] === '{') {
+            const close = withoutComments.indexOf('}', i + 3);
+            const hex = close < 0 ? '' : withoutComments.slice(i + 3, close);
+            const cp = /^[0-9a-fA-F]+$/.test(hex) ? Number.parseInt(hex, 16) : NaN;
+            if (close < 0 || !Number.isFinite(cp) || cp > 0x10ffff) throw new Error(`${label}: invalid JSON5 \\u{...} escape in a double-quoted string (minimal subset)`);
+            noSingleQuotes += JSON.stringify(String.fromCodePoint(cp)).slice(1, -1);
+            i = close + 1;
+            continue;
+          }
+          if (esc === "'") { noSingleQuotes += "'"; i += 2; continue; }
+          if (esc === '0' && !/[0-9]/.test(withoutComments[i + 2] ?? '')) { noSingleQuotes += '\\u0000'; i += 2; continue; }
+          if (esc === '\n' || esc === '\u2028' || esc === '\u2029') { i += 2; continue; } // line continuation: dropped
+          if (esc === '\r') { i += withoutComments[i + 2] === '\n' ? 3 : 2; continue; }
+          noSingleQuotes += c + esc;
+          i += 2;
+          continue;
+        }
+        noSingleQuotes += c;
+        i += 1;
+        if (c === '"') break;
+      }
+      i -= 1;
+      continue;
+    }
+    if (ch === "'") {
+      // Single-quoted string (outside any double-quoted string): decode
+      // the subset escapes and re-emit as a JSON string.
+      let value = '';
+      i += 1;
+      let closed = false;
+      while (i < withoutComments.length) {
+        const c = withoutComments[i];
+        if (c === "'") { closed = true; break; }
+        if (c === '\\' && i + 1 < withoutComments.length) {
+          // Full JSON5 single-quote escape set: \b \f \n \r \t \v \0
+          // (not followed by a digit), \xHH, \uHHHH, \u{H...}, line
+          // continuations (backslash + LF/CR/CRLF/LS/PS dropped), and
+          // any other escaped char as itself (\' \\ \/ …).
+          const esc = withoutComments[i + 1];
+          if (esc === 'b') { value += '\b'; i += 2; }
+          else if (esc === 'f') { value += '\f'; i += 2; }
+          else if (esc === 'n') { value += '\n'; i += 2; }
+          else if (esc === 'r') { value += '\r'; i += 2; }
+          else if (esc === 't') { value += '\t'; i += 2; }
+          else if (esc === 'v') { value += '\v'; i += 2; }
+          else if (esc === '0') { value += '\u0000'; i += 2; }
+          else if (esc === 'x') {
+            const hex = withoutComments.slice(i + 2, i + 4);
+            if (!/^[0-9a-fA-F]{2}$/.test(hex)) throw new Error(`${label}: invalid JSON5 \\x escape in a single-quoted string (minimal subset)`);
+            value += String.fromCharCode(Number.parseInt(hex, 16));
+            i += 4;
+          } else if (esc === 'u' && withoutComments[i + 2] === '{') {
+            const close = withoutComments.indexOf('}', i + 3);
+            const hex = close < 0 ? '' : withoutComments.slice(i + 3, close);
+            const cp = /^[0-9a-fA-F]+$/.test(hex) ? Number.parseInt(hex, 16) : NaN;
+            if (close < 0 || !Number.isFinite(cp) || cp > 0x10ffff) throw new Error(`${label}: invalid JSON5 \\u{...} escape in a single-quoted string (minimal subset)`);
+            value += String.fromCodePoint(cp);
+            i = close + 1;
+          } else if (esc === 'u') {
+            const hex = withoutComments.slice(i + 2, i + 6);
+            if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw new Error(`${label}: invalid JSON5 \\u escape in a single-quoted string (minimal subset)`);
+            value += String.fromCharCode(Number.parseInt(hex, 16));
+            i += 6;
+          } else if (esc === '\n' || esc === '\u2028' || esc === '\u2029') {
+            i += 2; // line continuation: dropped
+          } else if (esc === '\r') {
+            i += withoutComments[i + 2] === '\n' ? 3 : 2; // CRLF/CR continuation: dropped
+          } else {
+            value += esc;
+            i += 2;
+          }
+          continue;
+        }
+        value += c;
+        i += 1;
+      }
+      noSingleQuotes += closed ? JSON.stringify(value) : `'${value}`;
+      continue;
+    }
+    noSingleQuotes += ch;
+  }
+  let normalized = '';
+  let lastSignificant = '';
+  for (let i = 0; i < noSingleQuotes.length; i += 1) {
+    const ch = noSingleQuotes[i];
+    if (ch === '"') {
+      // String content is never rewritten (commas, `key:` shapes, …).
+      normalized += ch;
+      i += 1;
+      while (i < noSingleQuotes.length) {
+        const c = noSingleQuotes[i];
+        normalized += c;
+        if (c === '\\' && i + 1 < noSingleQuotes.length) { normalized += noSingleQuotes[i + 1]; i += 2; continue; }
+        i += 1;
+        if (c === '"') break;
+      }
+      i -= 1;
+      lastSignificant = '"';
+      continue;
+    }
+    if (ch === ',') {
+      // Trailing comma (outside strings): drop when the next
+      // non-whitespace char closes an object/array.
+      let j = i + 1;
+      while (j < noSingleQuotes.length && /\s/.test(noSingleQuotes[j])) j += 1;
+      if (noSingleQuotes[j] === '}' || noSingleQuotes[j] === ']') continue;
+      normalized += ch;
+      lastSignificant = ch;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch) && (lastSignificant === '' || lastSignificant === '{' || lastSignificant === ',')) {
+      // Candidate unquoted key: identifier followed (after optional
+      // whitespace) by ':'. Quote it; anything else passes through.
+      let j = i;
+      while (j < noSingleQuotes.length && /[A-Za-z0-9_$]/.test(noSingleQuotes[j])) j += 1;
+      let k = j;
+      while (k < noSingleQuotes.length && /\s/.test(noSingleQuotes[k])) k += 1;
+      if (noSingleQuotes[k] === ':') {
+        normalized += JSON.stringify(noSingleQuotes.slice(i, j));
+        lastSignificant = '"';
+        i = j - 1;
+        continue;
+      }
+    }
+    normalized += ch;
+    if (!/\s/.test(ch)) lastSignificant = ch;
+  }
+  try {
+    return JSON.parse(normalized);
+  } catch (err) {
+    fail(`${label} is not valid JSON/JSON5: ${err instanceof Error ? err.message : String(err)} (release.mjs reads JSON5 via a minimal subset: comments, trailing commas, single-quoted strings, unquoted keys — convert exotic JSON5 to JSON).`);
+  }
+}
+/** Parse a config file's text by extension (`.json` JSON5-first like
+ *  `.json5` — the Tauri CLI parses config files as JSON5 in either
+ *  spelling, strict JSON included via the subset's fast path — and
+ *  `.toml` via the minimal subset above), failing explicitly otherwise.
+ *  @param {string} text @param {string} ext @param {string} label @returns {unknown} */
+function parseConfigTextByExt(text, ext, label) {
+  if (ext === '.toml') {
+    try {
+      return parseTomlMinimal(text, label);
+    } catch (err) {
+      fail(`${label} is not valid TOML: ${err instanceof Error ? err.message : String(err)} (release.mjs reads TOML via a minimal subset: tables, key=value scalars/arrays/inline tables — convert exotic TOML to JSON).`);
+    }
+  }
+  if (ext === '.json5' || ext === '.json') return parseJson5Minimal(text, label);
+  fail(`${label} has unsupported config extension "${ext}": release.mjs reads .json/.json5/.toml config files.`);
+}
+/** Cargo config files in Cargo's lookup order: walking up from the crate
+ *  dir (`src-tauri`) through the repo root and EVERY ancestor above it to
+ *  the filesystem root, then `$CARGO_HOME` (default `~/.cargo`). Within
+ *  each directory the choice is EXCLUSIVE: the extensionless
+ *  `.cargo/config`, when present, shadows `.cargo/config.toml` in that
+ *  directory ENTIRELY (Cargo reads only the extensionless file there) —
+ *  merging keys across the pair would let a shadowed `.toml` supply a
+ *  `target-dir` the extensionless file never declared. */
+function cargoConfigCandidates() {
+  /** @type {string[]} */
+  const candidates = [];
+  /** @param {string} cargoDir */
+  const pushExclusive = (cargoDir) => {
+    const plain = join(cargoDir, 'config');
+    candidates.push(existsSync(plain) ? plain : join(cargoDir, 'config.toml'));
+  };
+  let dir = join(root, 'src-tauri');
+  for (;;) {
+    pushExclusive(join(dir, '.cargo'));
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  const cargoHome = process.env.CARGO_HOME?.trim() ? resolve(process.env.CARGO_HOME) : join(homedir(), '.cargo');
+  pushExclusive(cargoHome);
+  return [...new Set(candidates)];
+}
+/** `include` entries declared by a parsed Cargo config, in the shapes
+ *  Cargo accepts: a top-level `include = ["…", …]` array, an
+ *  `[include] path = "…"` / `path = ["…", …]` table, or an array of
+ *  inline tables carrying `path` and optional `optional = true`.
+ *  Relative paths resolve against the including file's directory
+ *  (`~/` against the home directory). `optional: true` entries are
+ *  honoured by the caller: a MISSING optional file is silently skipped
+ *  instead of failing the build (Cargo semantics).
+ *  @param {Record<string, unknown>} parsed @param {string} fromPath
+ *  @returns {Array<{ path: string, optional: boolean }>} */
+function cargoConfigIncludePaths(parsed, fromPath) {
+  /** @type {Array<{ path: string, optional: boolean }>} */
+  const entries = [];
+  /** @param {string} raw @param {boolean} optional */
+  const push = (raw, optional) => {
+    const trimmed = raw.trim();
+    entries.push({ path: trimmed.startsWith('~/') ? join(homedir(), trimmed.slice(2)) : resolve(dirname(fromPath), trimmed), optional });
+  };
+  /** @param {unknown} value @param {boolean} [inheritedOptional] */
+  const collect = (value, inheritedOptional = false) => {
+    if (typeof value === 'string') {
+      if (value.trim()) push(value, inheritedOptional);
+    } else if (Array.isArray(value)) {
+      for (const entry of value) collect(entry, inheritedOptional);
+    } else if (value && typeof value === 'object') {
+      const table = /** @type {Record<string, unknown>} */ (value);
+      collect(table.path, inheritedOptional || table.optional === true);
+    }
+  };
+  collect(parsed.include);
+  return entries;
+}
+/** `build.target` / `build.target-dir` from Cargo config files, read with
+ *  the minimal TOML subset. Each key is resolved independently in lookup
+ *  order (a closer file that omits a key does not block a farther file
+ *  that sets it — Cargo merges config files); `build.target` may be an
+ *  ARRAY (Cargo builds every listed triple) — Tauri builds one, so the
+ *  first entry is the one this manifest can name. A relative
+ *  `build.target-dir` resolves against the parent of the `.cargo`
+ *  directory the value came from (Cargo's config-relative paths; for
+ *  `$CARGO_HOME/config` that is CARGO_HOME's parent). */
+function cargoConfigBuildValues() {
+  /** @type {string | undefined} */
+  let target;
+  /** @type {{ value: string, baseDir: string } | undefined} */
+  let targetDir;
+  // Lookup queue: candidates in Cargo order, with each file's `include`
+  // targets inserted immediately behind it (the including file's own keys
+  // win over its includes, includes win over farther candidates — the
+  // same nearest-wins resolution). A seen-set bounds include cycles.
+  const queue = cargoConfigCandidates();
+  const seen = new Set();
+  for (let qi = 0; qi < queue.length; qi += 1) {
+    const path = queue[qi];
+    if (target !== undefined && targetDir !== undefined) break;
+    if (seen.has(path)) continue;
+    seen.add(path);
+    if (!existsSync(path)) continue;
+    /** @type {{ build?: { target?: unknown, 'target-dir'?: unknown }, include?: unknown }} */
+    let parsed;
+    try {
+      parsed = /** @type {{ build?: { target?: unknown, 'target-dir'?: unknown }, include?: unknown }} */ (
+        parseTomlMinimal(readFileSync(path, 'utf8'), `Cargo config ${path}`)
+      );
+    } catch (err) {
+      // A malformed cargo config is NOT silent: Cargo would refuse the
+      // build on it anyway, so surface the path + parse error here
+      // instead of resolving as if the file declared nothing (which
+      // could silently pick the wrong target dir).
+      fail(`Cargo config ${path} is not valid TOML: ${err instanceof Error ? err.message : String(err)} (release.mjs reads it via a minimal TOML subset: tables, key=value scalars/arrays/inline tables).`);
+    }
+    // Follow `include`: queued includes are real config Cargo merges, so
+    // their build.target/target-dir must be visible here too. A missing
+    // REQUIRED include target is surfaced (never skipped silently); a
+    // missing OPTIONAL (`optional = true`) one is skipped, per Cargo.
+    const includes = cargoConfigIncludePaths(/** @type {Record<string, unknown>} */ (parsed), path);
+    /** @type {string[]} */
+    const presentIncludes = [];
+    for (const include of includes) {
+      if (!existsSync(include.path)) {
+        if (include.optional) continue;
+        fail(`Cargo config ${path} includes ${include.path}, which does not exist.`);
+      }
+      presentIncludes.push(include.path);
+    }
+    // Include precedence (Cargo): files load LEFT-TO-RIGHT with LATER
+    // files taking precedence over earlier ones, recursing into nested
+    // includes, and the INCLUDER's own keys win over all of them. This
+    // queue is nearest/highest-precedence-first (the first file to set
+    // a key wins below), and the includer was just processed ahead of
+    // its includes — so splice the includes in REVERSE order: later
+    // includes are examined first (they win), nested includes land
+    // behind their own includer (the includer wins over nested), and
+    // the whole include subtree still precedes farther candidates.
+    queue.splice(qi + 1, 0, ...presentIncludes.reverse());
+    const build = parsed.build;
+    if (!build || typeof build !== 'object' || Array.isArray(build)) continue;
+    if (target === undefined) {
+      const raw = Array.isArray(build.target)
+        ? build.target.find((v) => typeof v === 'string' && v.trim())
+        : build.target;
+      if (typeof raw === 'string' && raw.trim()) target = raw.trim();
+    }
+    if (targetDir === undefined && typeof build['target-dir'] === 'string' && build['target-dir'].trim()) {
+      targetDir = { value: build['target-dir'].trim(), baseDir: dirname(dirname(path)) };
+    }
+  }
+  return { target, targetDir };
+}
+const cargoConfigBuild = cargoConfigBuildValues();
+const cargoConfigTargetDir = cargoConfigBuild.targetDir;
+/** `build.target` under the TAURI CLI's OWN cargo-config loader semantics —
+ *  deliberately SEPARATE from the Cargo-metadata resolution above (which
+ *  governs target-dir, because Cargo itself performs the build):
+ *  the CLI loader walks ancestors from `src-tauri` upward and the FIRST
+ *  file that declares `build.target` wins WHOLE-FILE (no per-key merging
+ *  with farther files, and no `include` following — the CLI loader does
+ *  not honour includes); `$CARGO_HOME` participates ONLY when the
+ *  `CARGO_HOME` env var is actually set (no `~/.cargo` default guess).
+ *  Per-directory the extensionless `.cargo/config` shadows
+ *  `.cargo/config.toml` entirely, as in Cargo. A malformed file met
+ *  BEFORE any winner surfaces (same refusal as the metadata pass);
+ *  malformed files past the winner are never read. */
+function tauriCliCargoTarget() {
+  /** @type {string[]} */
+  const candidates = [];
+  /** @param {string} cargoDir */
+  const pushExclusive = (cargoDir) => {
+    const plain = join(cargoDir, 'config');
+    candidates.push(existsSync(plain) ? plain : join(cargoDir, 'config.toml'));
+  };
+  let dir = join(root, 'src-tauri');
+  for (;;) {
+    pushExclusive(join(dir, '.cargo'));
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  const cargoHomeEnv = process.env.CARGO_HOME?.trim();
+  if (cargoHomeEnv) pushExclusive(resolve(cargoHomeEnv));
+  for (const path of candidates) {
+    if (!existsSync(path)) continue;
+    /** @type {{ build?: { target?: unknown } }} */
+    let parsed;
+    try {
+      parsed = /** @type {{ build?: { target?: unknown } }} */ (
+        parseTomlMinimal(readFileSync(path, 'utf8'), `Cargo config ${path}`)
+      );
+    } catch (err) {
+      fail(`Cargo config ${path} is not valid TOML: ${err instanceof Error ? err.message : String(err)} (release.mjs reads it via a minimal TOML subset: tables, key=value scalars/arrays/inline tables).`);
+    }
+    const build = parsed.build;
+    if (!build || typeof build !== 'object' || Array.isArray(build)) continue;
+    const raw = Array.isArray(build.target)
+      ? build.target.find((v) => typeof v === 'string' && v.trim())
+      : build.target;
+    if (typeof raw === 'string' && raw.trim()) return raw.trim(); // first file with build.target wins, whole-file
+  }
+  return undefined;
+}
+/** The `--target` for TRIPLE purposes, from the environment / the Tauri
+ *  CLI's cargo loader (NOT the Cargo-metadata merge above, which remains
+ *  authoritative for target-dir): CARGO_BUILD_TARGET wins over the CLI
+ *  loader's first-wins `build.target`. Host/native builds (neither set)
+ *  produce no `<triple>/` output segment. */
+const cargoConfigTarget = (() => {
+  const fromEnv = process.env.CARGO_BUILD_TARGET?.trim();
+  return fromEnv ? fromEnv : tauriCliCargoTarget();
+})();
+
+/** The triple whose platform config (if any) Tauri would merge for this build.
+ *  Resolved once here (validation happens below) because the effective-config
+ *  extraction needs the platform even when the triple turns out unsupported.
+ *  Precedence mirrors the CLI/Cargo: explicit `--target`, then
+ *  CARGO_BUILD_TARGET / `.cargo` `build.target`, then the host triple.
+ *  `TAURI_ENV_TARGET_TRIPLE` is deliberately NOT an input: the Tauri CLI
+ *  SETS it for hook commands (and the cargo subprocess) as an output, so a
+ *  stale export from an earlier hook run must never masquerade as the
+ *  requested target — see the env scrub at the CLI spawn below. */
+const requestedTriple = targetArg ?? cargoConfigTarget ?? hostTargetTriple();
+/** The triple whose PLATFORM config the CLI merges: explicit `--target`
+ *  or the host platform ONLY. A Cargo-resolved triple
+ *  (CARGO_BUILD_TARGET / `.cargo` build.target) must NOT divert the
+ *  platform selection — the CLI picks the platform file from the
+ *  requested/host target, so a stray cargo target for another OS would
+ *  otherwise merge the wrong platform's config into this build. */
+const platformTriple = targetArg ?? hostTargetTriple();
+/**
+ * Effective config = tauri.conf.json, merged with the platform config
+ * beside it, then patched by every `--config` value in TWO phases:
+ * the patches are first merged among themselves preserving `null`s
+ * (mergeConfigPatches), then the combined patch is RFC-7396-merged ONCE
+ * into base+platform (mergeConfig: `null` deletes from the effective
+ * config, so a nulled `version` falls through to Cargo.toml and an
+ * explicit empty `endpoints: []` does NOT resurrect the base endpoint).
+ * @type {Record<string, unknown>}
+ */
+/** Base config = the SOLE base file, first present wins — the same
+ *  chain the platform config below uses: `tauri.conf.json`, else
+ *  `tauri.conf.json5`, else `Tauri.toml`, each parsed JSON5-first (the
+ *  CLI reads config files as JSON5 in either spelling). Hardcoding the
+ *  `.json` spelling would silently ignore a repo whose base config is
+ *  `.json5`/`Tauri.toml` (or crash with a bare ENOENT). */
+const effectiveConf = (() => {
+  const baseCandidates = ['tauri.conf.json', 'tauri.conf.json5', 'Tauri.toml'];
+  for (const fileName of baseCandidates) {
+    const basePath = join(root, 'src-tauri', fileName);
+    if (!existsSync(basePath)) continue;
+    const ext = fileName.toLowerCase().match(/\.[^.]+$/)?.[0] ?? '';
+    const parsed = parseConfigTextByExt(readFileSync(basePath, 'utf8'), ext, `Base config ${basePath}`);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      fail(`Base config ${basePath} must be a JSON object.`);
+    }
+    return /** @type {Record<string, unknown>} */ (parsed);
+  }
+  fail(`No base Tauri config found in src-tauri (looked for ${baseCandidates.join(', ')}).`);
+})();
+{
+  const platformSlug = platformTriple?.includes('windows')
+    ? 'windows'
+    : platformTriple?.includes('darwin')
+      ? 'macos'
+      : platformTriple?.includes('linux')
+        ? 'linux'
+        : null;
+  if (platformSlug) {
+    // The CLI also looks up the JSON5/TOML spellings: when the .json
+    // platform file is absent, a sole `tauri.<platform>.conf.json5` or
+    // `Tauri.<platform>.toml` must still be merged (first present wins),
+    // parsed via the minimal subsets above — never silently ignored.
+    const platformCandidates = [
+      `tauri.${platformSlug}.conf.json`,
+      `tauri.${platformSlug}.conf.json5`,
+      `Tauri.${platformSlug}.toml`,
+    ];
+    for (const fileName of platformCandidates) {
+      const platformPath = join(root, 'src-tauri', fileName);
+      if (!existsSync(platformPath)) continue;
+      const ext = fileName.toLowerCase().match(/\.[^.]+$/)?.[0] ?? '';
+      const platformConf = parseConfigTextByExt(readFileSync(platformPath, 'utf8'), ext, `Platform config ${platformPath}`);
+      if (platformConf === null || typeof platformConf !== 'object' || Array.isArray(platformConf)) {
+        fail(`Platform config ${platformPath} must be a JSON object.`);
+      }
+      mergeConfig(effectiveConf, /** @type {Record<string, unknown>} */ (platformConf));
+      break;
+    }
+  }
+}
+/** Phase one accumulator: every `--config` patch merged among themselves
+ *  (nulls preserved), applied to the effective config in phase two. */
+const combinedConfigPatch = /** @type {Record<string, unknown>} */ ({});
+for (const configArg of collectConfigValues()) {
+  /** @type {string} */
+  let configText;
+  /** @type {string} */
+  let configLabel;
+  /** @type {string} */
+  let configExt;
+  if (configArg.trim().startsWith('{')) {
+    configText = configArg;
+    configLabel = 'inline --config value';
+    configExt = '.json5';
+  } else {
+    // File-path form (the CLI resolves it against the working directory,
+    // which the build below pins to the repo root — mirror that here).
+    const configPath = resolve(root, configArg);
+    if (!existsSync(configPath)) {
+      fail(`--config file not found: ${configArg} (looked at ${configPath}). Pass an inline JSON object or a path to a config file.`);
+    }
+    configExt = configPath.toLowerCase().match(/\.[^.]+$/)?.[0] ?? '';
+    if (!['.json', '.json5', '.toml'].includes(configExt)) {
+      fail(
+        `--config file "${configArg}" is ${configExt || '(no extension)'}: release.mjs reads .json/.json5/.toml config files (minimal subsets). ` +
+        'Convert the file to JSON and pass that path instead.',
+      );
+    }
+    configText = readFileSync(configPath, 'utf8');
+    configLabel = `--config file "${configArg}"`;
+  }
+  const parsed = parseConfigTextByExt(configText, configExt, configLabel);
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    fail(`${configLabel} must be a JSON object.`);
+  }
+  mergeConfigPatches(combinedConfigPatch, /** @type {Record<string, unknown>} */ (parsed));
+}
+// Phase two: ONE RFC 7396 merge of the combined patch into base+platform.
+mergeConfig(effectiveConf, combinedConfigPatch);
+/** `[package].version` from src-tauri/Cargo.toml: the fallback Tauri itself
+ *  uses when the effective config carries no version (absent, or deleted by
+ *  an RFC 7396 `null` patch). */
+function cargoPackageVersion() {
+  /** The body of `[header]` (whitespace inside the brackets allowed, as
+   *  TOML permits `[ package ]`), up to the next table header.
+   *  @param {string} text @param {string} header @returns {string | undefined} */
+  const sectionBody = (text, header) => {
+    const head = new RegExp(`^\\[\\s*${header}\\s*\\][^\\S\\n]*(?:#[^\\n]*)?$`, 'm').exec(text);
+    if (!head) return undefined;
+    const rest = text.slice(head.index + head[0].length);
+    const nextHead = /^\[/m.exec(rest);
+    return nextHead ? rest.slice(0, nextHead.index) : rest;
+  };
+  /** A `version = "…"` / `version = '…'` (basic or literal TOML string)
+   *  at line start within a section body.
+   *  @param {string | undefined} body @returns {string | undefined} */
+  const versionIn = (body) => {
+    if (body === undefined) return undefined;
+    return /^version\s*=\s*(?:"([^"]+)"|'([^']+)')/m.exec(body)?.slice(1).find((v) => v !== undefined);
+  };
+  try {
+    const cargo = readFileSync(join(root, 'src-tauri', 'Cargo.toml'), 'utf8');
+    const packageBody = sectionBody(cargo, 'package');
+    const direct = versionIn(packageBody);
+    if (direct !== undefined) return direct;
+    // Workspace inheritance: `version.workspace = true` (dotted) or
+    // `version = { workspace = true }` (inline) in [package] defers to
+    // [workspace.package].version — same file first, then ancestor
+    // workspace manifests walking up from src-tauri.
+    const inherited = packageBody !== undefined && (
+      /^version\s*\.\s*workspace\s*=\s*true\b/m.test(packageBody)
+      || /^version\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b/m.test(packageBody)
+    );
+    if (!inherited) return undefined;
+    const ownWorkspace = versionIn(sectionBody(cargo, 'workspace\\.package'));
+    if (ownWorkspace !== undefined) return ownWorkspace;
+    let dir = dirname(join(root, 'src-tauri'));
+    for (;;) {
+      try {
+        const ancestor = versionIn(sectionBody(readFileSync(join(dir, 'Cargo.toml'), 'utf8'), 'workspace\\.package'));
+        if (ancestor !== undefined) return ancestor;
+      } catch { /* no manifest at this level: keep walking */ }
+      const parent = dirname(dir);
+      if (parent === dir) return undefined;
+      dir = parent;
+    }
+  } catch {
+    return undefined;
+  }
+}
+/** Tauri also accepts a `version` that is a PATH to a JSON file holding
+ *  the real version (resolved relative to the tauri config in src-tauri/,
+ *  e.g. `"../package.json"`). Resolve it here so the manifest names the
+ *  version Tauri actually built — a missing/unreadable target fails
+ *  instead of falling through to Cargo with the wrong version.
+ *  @param {unknown} rawVersion @returns {unknown} */
+function resolveVersionValue(rawVersion) {
+  if (typeof rawVersion !== 'string') return rawVersion;
+  const trimmed = rawVersion.trim();
+  if (!/\.json$/i.test(trimmed) && !trimmed.includes('/') && !trimmed.includes('\\')) return rawVersion;
+  const versionPath = resolve(join(root, 'src-tauri'), trimmed);
+  /** @type {unknown} */
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(versionPath, 'utf8'));
+  } catch (err) {
+    fail(`Config version path "${rawVersion}" (resolved to ${versionPath}, relative to src-tauri/) could not be read as JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (parsed === null || typeof parsed !== 'object') {
+    fail(`Config version path "${rawVersion}" (${versionPath}) does not carry a string "version" field.`);
+  }
+  const fromFile = /** @type {{ version?: unknown }} */ (parsed).version;
+  if (typeof fromFile !== 'string' || !fromFile) {
+    fail(`Config version path "${rawVersion}" (${versionPath}) does not carry a string "version" field.`);
+  }
+  return fromFile;
+}
+const version = resolveVersionValue(effectiveConf.version) ?? cargoPackageVersion();
+if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(String(version))) {
+  fail(`Invalid version "${version}": expected <major>.<minor>.<patch> (optional -prerelease/+build).`);
+}
+const effectiveUpdater = /** @type {{ endpoints?: unknown } | undefined} */ (
+  /** @type {{ plugins?: { updater?: { endpoints?: unknown } } }} */ (effectiveConf).plugins?.updater
+);
+let endpoint = '';
+if (effectiveUpdater != null && typeof effectiveUpdater === 'object' && Object.hasOwn(effectiveUpdater, 'endpoints') && effectiveUpdater.endpoints !== undefined) {
+  // Present in the EFFECTIVE config (base, platform or any --config patch):
+  // it replaces the base list wholesale. An explicit [] therefore yields ''
+  // (refused below) instead of resurrecting the base endpoint Tauri did not
+  // build this archive with.
+  if (!Array.isArray(effectiveUpdater.endpoints)) {
+    fail('Invalid updater endpoints in the effective config: plugins.updater.endpoints must be an array of strings.');
+  }
+  const first = effectiveUpdater.endpoints[0];
+  if (first !== undefined && typeof first !== 'string') {
+    fail('Invalid updater endpoints in the effective config: plugins.updater.endpoints must be an array of strings.');
+  }
+  endpoint = first ?? '';
+}
+// Fail fast, before the sidecar bundle and the signed Tauri build below: an
+// empty or non-GitHub endpoint can never yield a publishable manifest, so
+// refuse now (next to the version validation above) instead of after the
+// expensive build has already run.
+if (!endpoint.trim()) {
+  fail('Updater endpoint is empty (tauri.conf plugins.updater.endpoints[0]); refusing to build a manifest with no download URL.');
+}
+if (!endpoint.includes('/releases/latest/download/')) {
+  fail(`Updater endpoint does not look like a GitHub latest-download URL, refusing to build a manifest for it: ${endpoint}`);
+}
+
+// --- Target / platform validation ---
+// The manifest platform key must be derived from a validated target triple,
+// never guessed from the host arch with a silent x86_64 fallback.
+/** @type {Record<string, string>} */
+const PLATFORM_BY_TARGET = {
+  'aarch64-apple-darwin': 'darwin-aarch64',
+  'x86_64-apple-darwin': 'darwin-x86_64',
+  'x86_64-pc-windows-msvc': 'windows-x86_64',
+  'aarch64-pc-windows-msvc': 'windows-aarch64',
+};
+let targetTriple = requestedTriple;
+// Object.hasOwn, not a truthiness read: PLATFORM_BY_TARGET['__proto__'] /
+// ['constructor'] / ['toString'] resolve through the prototype chain and
+// must not pass as a supported target.
+if (!targetTriple || !Object.hasOwn(PLATFORM_BY_TARGET, targetTriple)) {
+  fail(
+    `Unsupported or missing target triple "${targetTriple ?? '(none)'}". ` +
+      `Pass --target one of: ${Object.keys(PLATFORM_BY_TARGET).join(', ')}.`,
+  );
+}
+const platformKey = PLATFORM_BY_TARGET[targetTriple];
+const isWindowsTarget = targetTriple.includes('windows');
+
+// Cross-arch fail-fast BEFORE bundling/building (round-20 #4): an arm64
+// target on an x86_64 host (or any target for a different OS) can never
+// pass verify-depotdownloader.mjs's mandatory startup spawn. Prefer any
+// arm64 host indication (rustc triple, process.arch, or a Rosetta
+// translation probe via effectiveHostTargetTriple — sysctl
+// sysctl.proc_translated=1 covers the both-x86_64 Node/rustc-under-Rosetta
+// case where neither other candidate exists) so a Rosetta-hosted x64
+// Node on arm64 hardware is not falsely rejected; the x86_64-on-arm64
+// direction stays allowed here (Rosetta/emulation may run it) and the
+// verifier's same-arch spawn remains mandatory either way.
+{
+  const effectiveHostTriple = effectiveHostTargetTriple();
+  try {
+    assertSidecarExecutableOnHost(targetTriple, effectiveHostTriple);
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err));
+  }
+}
+
+// 1. Bundle DepotDownloader sidecar (pinned digests; exits nonzero on mismatch).
+//    Propagate the validated target triple so a --target build bundles (and
+//    later verifies) the sidecar for that triple, not the host's.
+execFileSync(process.execPath, [join(root, 'scripts', 'bundle-depotdownloader.mjs')], {
+  stdio: 'inherit',
+  env: { ...process.env, TAURI_ENV_TARGET_TRIPLE: targetTriple },
+});
 
 // 2. Signing key for updater artifacts
 const env = { ...process.env };
+// TAURI_ENV_TARGET_TRIPLE is set BY the Tauri CLI for its hook commands and
+// cargo subprocess; scrub any stale inherited value so the CLI computes the
+// triple from the requested target instead of a previous run's export.
+delete env.TAURI_ENV_TARGET_TRIPLE;
 if (!env.TAURI_SIGNING_PRIVATE_KEY) {
   const keyFile = join(homedir(), '.tauri', 'truongpaper.key');
   if (!existsSync(keyFile)) {
-    console.error('[release] No signing key. Run: npx tauri signer generate -w ~/.tauri/truongpaper.key');
-    process.exit(1);
+    fail('No signing key. Run: npx tauri signer generate -w ~/.tauri/truongpaper.key');
   }
   env.TAURI_SIGNING_PRIVATE_KEY = readFileSync(keyFile, 'utf8');
   env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ??= '';
@@ -44,43 +1203,265 @@ if (!env.TAURI_SIGNING_PRIVATE_KEY) {
 // start without a shell.
 const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
 const build = spawnSync(process.execPath, [tauriCli, 'build', ...args], { cwd: root, env, stdio: 'inherit' });
+if (build.error) fail(`Failed to run the Tauri build: ${build.error.message}`);
 if (build.status !== 0) process.exit(build.status ?? 1);
 
-// Catch signing/runtime failures in the actual bundled downloader before delivery.
-execFileSync(process.execPath, [join(root, 'scripts', 'verify-depotdownloader.mjs')], { cwd: root, stdio: 'inherit' });
+// Cargo's output dir is governed by MORE than the typed --target: the
+// target-dir base comes from `--target-dir` (a runner arg after `--`),
+// else CARGO_TARGET_DIR / CARGO_BUILD_TARGET_DIR, else `.cargo`
+// `build.target-dir`, else src-tauri/target; a relative CLI/env value
+// resolves against src-tauri (where Tauri runs Cargo), a relative config
+// value against the config file's parent-of-.cargo directory (Cargo's
+// config-relative rule). The `<triple>/` segment appears whenever the
+// triple came from --target / CARGO_BUILD_TARGET / `.cargo` build.target
+// (NOT for a plain native host build, and never from the CLI-output
+// TAURI_ENV_TARGET_TRIPLE), and the profile segment is the Cargo profile
+// dir (`--profile`, else `debug` for a Tauri `-d/--debug` build, else
+// `release`) — with Cargo's `dev` profile landing in `debug/`. Resolve
+// all three the way Cargo does instead of assuming
+// src-tauri/target[/<triple>]/release.
+/** First `--flag value` / `--flag=value` anywhere in the forwarded args
+ *  (runner args after `--` included); undefined when absent/valueless.
+ *  @param {string} flag @returns {string | undefined} */
+function findAnywhereFlagValue(flag) {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a.startsWith(`${flag}=`)) return a.slice(flag.length + 1);
+    if (a === flag) {
+      const value = args[i + 1];
+      return value !== undefined && !value.startsWith('--') ? value : undefined;
+    }
+  }
+  return undefined;
+}
+const cargoTargetDirArg = findAnywhereFlagValue('--target-dir');
+const cargoTargetDirEnv = process.env.CARGO_TARGET_DIR?.trim() || process.env.CARGO_BUILD_TARGET_DIR?.trim() || undefined;
+const srcTauriDir = join(root, 'src-tauri');
+const targetDirBase = cargoTargetDirArg
+  ? resolve(srcTauriDir, cargoTargetDirArg)
+  : cargoTargetDirEnv
+    ? resolve(srcTauriDir, cargoTargetDirEnv)
+    : cargoConfigTargetDir
+      ? resolve(cargoConfigTargetDir.baseDir, cargoConfigTargetDir.value)
+      : join(srcTauriDir, 'target');
+/** Token-aware scan for the Tauri `-d/--debug` flag and the Cargo
+ *  `--profile` value. A regex/cluster scan misreads VALUE tokens:
+ *  `-cdebug.json`, `-fdebug`, `-rdebug` carry the letter `d` inside a
+ *  `-c`/`-f`/`-r` VALUE (attached or separate), and a `--profile` that is
+ *  itself the value of `--config`/`-c` is not a profile either. This
+ *  walk consumes known value-taking flags' values (`-c`/`-t`/`-f`/`-r`
+ *  attached, `-c=v`, or the following token in separate form; long
+ *  `--config`/`--target`/`--features`/`--runner`/`--target-dir`
+ *  likewise) so a `d` or `--profile` inside a value can never count.
+ *  `-d` counts only before the `--` terminator (a runner arg's `-d` is
+ *  Cargo's, not Tauri's); `--profile` is read anywhere (before `--` is
+ *  Tauri-shaped, after it is the Cargo runner's). */
+function scanDebugAndProfile() {
+  const valueShorts = new Set(['c', 't', 'f', 'r']);
+  const valueLongs = new Set(['--config', '--features', '--runner', '--target', '--target-dir']);
+  let debug = false;
+  /** @type {string | undefined} */
+  let profile;
+  const end = flagEndIndex();
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a.startsWith('--profile=')) {
+      if (profile === undefined) profile = a.slice('--profile='.length);
+      continue;
+    }
+    if (a === '--profile') {
+      const value = args[i + 1];
+      if (profile === undefined && value !== undefined && !value.startsWith('--')) profile = value;
+      if (value !== undefined && !value.startsWith('--')) i += 1; // consume the value token
+      continue;
+    }
+    if (a === '--debug') {
+      if (i < end) debug = true;
+      continue;
+    }
+    if (a === '--features') {
+      // `--features` takes an OPTIONAL value in the Tauri CLI: a following
+      // `-d`/`--debug` (or any dash token) is that FLAG, not a features
+      // value — consume the next token only when it is not dash-leading.
+      // `--features=…` needs no consumption (value attached).
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('-')) i += 1;
+      continue;
+    }
+    if (valueLongs.has(a)) {
+      // Consume the separate value token (even if it looks like a flag
+      // value such as `debug`/`--profile`, it is data here, not a flag).
+      if (i + 1 < args.length) i += 1;
+      continue;
+    }
+    if (a.startsWith('-') && !a.startsWith('--') && a.length > 1) {
+      const cluster = a.slice(1);
+      for (let j = 0; j < cluster.length; j += 1) {
+        const ch = cluster[j];
+        if (ch === 'd') {
+          if (i < end) debug = true;
+          continue;
+        }
+        if (ch === 'v') continue;
+        if (valueShorts.has(ch)) {
+          // Rest of the cluster (after an optional '=') is the attached
+          // value; with no rest, the NEXT token is the value. Either
+          // way the walk stops here — characters inside the value are
+          // never flags. EXCEPT `-f` (features, optional value like its
+          // long form): a dash-leading next token is a flag (`-f -d`
+          // leaves `-d` a debug flag), not the features value.
+          if (cluster.slice(j + 1).length === 0 && i + 1 < args.length) {
+            const next = args[i + 1];
+            if (ch !== 'f' || !next.startsWith('-')) i += 1;
+          }
+          break;
+        }
+        // Unknown short: stop the cluster walk (it may own an attached
+        // value the CLI will judge) rather than guessing further flags.
+        break;
+      }
+    }
+  }
+  return { debug, profile };
+}
+const { debug: tauriDebugBuild, profile: scannedProfile } = scanDebugAndProfile();
+// Cargo's `dev` profile writes to the `debug/` segment, never `dev/`.
+const cargoProfileArg = scannedProfile ?? (tauriDebugBuild ? 'debug' : 'release');
+const cargoProfile = cargoProfileArg === 'dev' ? 'debug' : cargoProfileArg;
+const tripleSourced = targetArg ?? cargoConfigTarget;
+const targetReleaseDir = tripleSourced
+  ? join(targetDirBase, targetTriple, cargoProfile)
+  : join(targetDirBase, cargoProfile);
 
-// 3. latest.json — upload it plus the .tar.gz/.exe next to it to the GitHub release v<version>.
-const bundleDir = join(root, 'src-tauri', 'target', 'release', 'bundle');
-const platformKey = `${process.platform === 'darwin' ? 'darwin' : process.platform === 'win32' ? 'windows' : 'linux'}-${
-  process.arch === 'arm64' ? 'aarch64' : 'x86_64'
-}`;
+// 2b. Catch signing/runtime failures in the actual bundled downloader before delivery.
+// verify-depotdownloader.mjs re-checks the pinned SHA-256 before executing anything.
+// Tauri writes cross-target (--target) builds under target/<triple>/release/
+// and native builds under target/release/; pass that exact directory so the
+// verifier checks the copy this build packaged, with the pin for this triple.
+execFileSync(process.execPath, [join(root, 'scripts', 'verify-depotdownloader.mjs')], {
+  cwd: root,
+  stdio: 'inherit',
+  env: {
+    ...process.env,
+    TAURI_ENV_TARGET_TRIPLE: targetTriple,
+    TRUONGPAPER_PACKAGED_RELEASE_DIR: targetReleaseDir,
+  },
+});
+
+// 3. latest.json — upload it plus the (version-named) archive next to it to GitHub release v<version>.
+const bundleDir = join(targetReleaseDir, 'bundle');
 const downloadBase = endpoint.includes('/releases/latest/download/')
   ? endpoint.replace(/\/releases\/latest\/download\/.*$/, `/releases/download/v${version}/`)
   : '';
+// Empty / non-GitHub endpoints were already refused fail-fast above, before
+// the sidecar bundle and signed build.
 
 const archives = [];
 for (const sub of ['macos', 'nsis', 'msi', 'appimage']) {
   const dir = join(bundleDir, sub);
   if (!existsSync(dir)) continue;
   for (const f of readdirSync(dir)) {
-    if (f.endsWith('.sig')) archives.push({ file: f.slice(0, -4), dir, sig: readFileSync(join(dir, f), 'utf8').trim() });
+    if (f.endsWith('.sig')) {
+      const sigPath = join(dir, f);
+      archives.push({ file: f.slice(0, -4), dir, sig: readFileSync(sigPath, 'utf8').trim(), sigMtime: statSync(sigPath).mtimeMs });
+    }
   }
 }
 if (!archives.length) {
-  console.warn('[release] No signed updater archives found (is createUpdaterArtifacts enabled?)');
-  process.exit(0);
+  fail('No signed updater archives found (is createUpdaterArtifacts enabled?)');
 }
-// The Windows updater installs the NSIS setup, never the MSI.
-const pick = archives.find((a) => a.dir.endsWith('nsis')) ?? archives[0];
+// The Windows updater installs the NSIS setup, never the MSI. Never fall
+// back to whatever archive happens to be first (e.g. an MSI): if the
+// preferred artifact for this target is missing, the build failed — refuse.
+// Selection is filtered to THIS release first (preferred bundle dir +
+// filename version absent-or-current + archive AND signature fresh from
+// this run + non-blank signature), then the NEWEST surviving archive
+// wins — readdir order is unspecified, and a stale leftover from an
+// earlier build must be skipped in favour of the current one rather
+// than poisoning the pick (the freshness/version gates below then
+// re-verify the winner as a belt-and-braces check).
+const preferredDirSuffix = isWindowsTarget ? 'nsis' : 'macos';
+const archiveFileVersion = (/** @type {string} */ file) => basename(file).match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/)?.[1];
+const pickCandidates = archives
+  // An orphan .sig whose archive was deleted must not abort the release:
+  // filter it out before statSync, so a fresh valid archive can still win.
+  .filter((a) => existsSync(join(a.dir, a.file)))
+  .map((a) => ({ ...a, mtimeMs: statSync(join(a.dir, a.file)).mtimeMs }))
+  .filter((a) => a.dir.endsWith(preferredDirSuffix)
+    && (!archiveFileVersion(a.file) || archiveFileVersion(a.file) === String(version))
+    && a.mtimeMs >= startedAt
+    && a.sigMtime >= startedAt
+    && a.sig.trim())
+  .sort((x, y) => (y.mtimeMs - x.mtimeMs) || (y.sigMtime - x.sigMtime) || x.file.localeCompare(y.file));
+let pick = pickCandidates[0];
+if (!pick) {
+  fail(
+    `No signed ${isWindowsTarget ? 'NSIS' : 'macOS'} updater archive for version ${version} produced by this build ` +
+      `found for target ${targetTriple} (found: ${archives.map((a) => a.file).join(', ') || 'none'}); refusing to publish a different or stale artifact.`,
+  );
+}
+// The signature is half the published artifact: an empty/whitespace-only
+// .sig would land in latest.json as an empty signature the updater must
+// reject (or worse, trust nothing). Refuse before any staleness checks.
+if (!pick.sig.trim()) {
+  fail(`Signed archive ${pick.file} has an empty signature (${pick.file}.sig is blank after trimming); refusing to publish a manifest with no signature.`);
+}
+// A stale archive must never be published as this release: when the filename
+// carries a version, it has to be this version; and either way the file must
+// have been produced by this run (macOS archives are unversioned by name,
+// e.g. TruongPaper.app.tar.gz, so the version check alone cannot catch a
+// leftover from an earlier build).
+const fileVersion = basename(pick.file).match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/)?.[1];
+if (fileVersion && fileVersion !== String(version)) {
+  fail(`Signed archive ${pick.file} is for version ${fileVersion}, not ${version}; refusing to publish a stale artifact.`);
+}
+const pickMtime = statSync(join(pick.dir, pick.file)).mtimeMs;
+if (pickMtime < startedAt) {
+  fail(
+    `Signed archive ${pick.file} predates this build (modified ${new Date(pickMtime).toISOString()}); ` +
+      'refusing to publish a stale artifact. Delete old bundle output and rebuild.',
+  );
+}
+// The .sig is half of the published artifact (it lands in latest.json): a
+// fresh archive beside a stale signature would publish the old signature
+// for the new archive, so it gets the same mtime freshness gate.
+if (pick.sigMtime < startedAt) {
+  fail(
+    `Signature ${pick.file}.sig predates this build (modified ${new Date(pick.sigMtime).toISOString()}); ` +
+      'refusing to publish a stale signature. Delete old bundle output and rebuild.',
+  );
+}
+// Versioned archive name so artifacts from different releases cannot collide
+// when collected/uploaded side by side (e.g. TruongPaper.app.tar.gz has no
+// version in its name). The manifest URL points at the versioned name, which
+// is the file to upload.
+let uploadFile = pick.file;
+if (!pick.file.includes(String(version))) {
+  const ext = pick.file.endsWith('.app.tar.gz')
+    ? '.app.tar.gz'
+    : pick.file.endsWith('.tar.gz')
+      ? '.tar.gz'
+      : (pick.file.match(/\.[^.]+$/)?.[0] ?? '');
+  const stem = ext ? pick.file.slice(0, -ext.length) : pick.file;
+  uploadFile = `${stem}_v${version}${ext}`;
+  const srcPath = join(pick.dir, pick.file);
+  const destPath = join(bundleDir, uploadFile);
+  if (resolve(srcPath) !== resolve(destPath)) copyFileSync(srcPath, destPath);
+  console.log(`[release] Versioned updater archive: ${uploadFile}`);
+}
 const manifest = {
   version,
   notes: notes || `TruongPaper ${version}`,
   pub_date: new Date().toISOString(),
   platforms: {
-    [platformKey]: { signature: pick.sig, url: `${downloadBase}${encodeURIComponent(pick.file)}` },
+    [platformKey]: { signature: pick.sig, url: `${downloadBase}${encodeURIComponent(uploadFile)}` },
   },
 };
+// Atomic manifest write: complete temp file in the same directory, then rename
+// over latest.json so a reader never sees a partial manifest.
 const out = join(bundleDir, 'latest.json');
-writeFileSync(out, JSON.stringify(manifest, null, 2) + '\n');
-console.log(`\n[release] ${pick.file} (+ .sig) and latest.json are in ${bundleDir}`);
-console.log(`[release] Upload both to the GitHub release “v${version}”.`);
+const tmpOut = `${out}.tmp-${process.pid}`;
+writeFileSync(tmpOut, JSON.stringify(manifest, null, 2) + '\n');
+renameSync(tmpOut, out);
+console.log(`\n[release] ${uploadFile} and latest.json are in ${bundleDir} (signature is embedded in latest.json)`);
+console.log(`[release] Upload ${uploadFile} and latest.json to the GitHub release “v${version}”.`);

@@ -17,8 +17,8 @@ use std::sync::Arc;
 use glam::Vec3;
 
 use crate::particles::{
-    ParticleChildKind, ParticleChildSpec, ParticleFile, ParticleSystemInstance, SingleParticle,
-    SpriteParticleVertex,
+    ParticleChildKind, ParticleChildSpec, ParticleFile, ParticleOverrides, ParticleSystemInstance,
+    SingleParticle, SpriteParticleVertex,
 };
 use crate::sprite::SpriteSheet;
 
@@ -39,6 +39,84 @@ pub(crate) fn new_budget() -> Arc<AtomicUsize> {
     Arc::new(AtomicUsize::new(MAX_TREE_INSTANCES))
 }
 
+/// Process-wide per-instance seed source: every instance (root or
+/// child) draws a distinct seed so simultaneous instances never
+/// spawn byte-identical patterns from a shared constant RNG state.
+static NEXT_INSTANCE_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn next_instance_seed() -> u64 {
+    NEXT_INSTANCE_SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Splitmix64 of an instance seed, as a nonzero spawn-RNG state.
+pub(crate) fn seeded_rng_state(instance_seed: u64) -> u64 {
+    let mut z = instance_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let seeded = z ^ (z >> 31);
+    if seeded == 0 {
+        0x853C_49E6_748F_EA9B
+    } else {
+        seeded
+    }
+}
+
+/// Per-component fallback: a non-finite component keeps `fallback`'s component instead
+/// of discarding the whole vector (the old all-or-nothing zeroing teleported anchors).
+/// `a + b` per component in f64, saturated to the finite f32 range on
+/// cast (NaN stays NaN so `finite_or_per_component` fallbacks still
+/// apply): anchor/position sums in f32 overflowed to infinity for
+/// huge-but-finite operands whose true sum is representable after
+/// saturation, poisoning child anchors.
+fn sat_add(a: Vec3, b: Vec3) -> Vec3 {
+    let sat = |x: f32, y: f32| -> f32 {
+        // Non-finite operands stay non-finite (NaN), so callers'
+        // `finite_or_per_component` fallbacks keep their old behaviour;
+        // only finite operands saturate at the f32 bounds.
+        if !x.is_finite() || !y.is_finite() {
+            return f32::NAN;
+        }
+        let v = x as f64 + y as f64;
+        if v.is_nan() {
+            f32::NAN
+        } else {
+            v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        }
+    };
+    Vec3::new(sat(a.x, b.x), sat(a.y, b.y), sat(a.z, b.z))
+}
+
+fn finite_or_per_component(v: Vec3, fallback: Vec3) -> Vec3 {
+    Vec3::new(
+        if v.x.is_finite() { v.x } else { fallback.x },
+        if v.y.is_finite() { v.y } else { fallback.y },
+        if v.z.is_finite() { v.z } else { fallback.z },
+    )
+}
+
+/// Largest sane child draw scale: beyond this a crafted `scale` is treated as absent
+/// and the parent's scale is retained.
+const MAX_CHILD_DRAW_SCALE: f32 = 1024.0;
+/// Largest sane sprite-sequence multiplier (cycles per lifetime).
+const MAX_SEQUENCE_MULTIPLIER: f32 = 1024.0;
+
+/// One prewarm step's particle-step charge for a child of `file` under
+/// `overrides` — mirrors `ParticleSystemInstance::max_count` (with the
+/// `max(1)` floor `try_charge_prewarm_step` applies), so creation-time
+/// budget peeks charge exactly what the first step would.
+fn prewarm_step_charge(file: &ParticleFile, overrides: &ParticleOverrides) -> usize {
+    let base = file.maxcount.clamp(1, 10_000) as f32;
+    ((base * overrides.count.max(0.0)).round().clamp(0.0, base) as usize).max(1)
+}
+
+fn sane_draw_scale(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() && v > 0.0 && v <= MAX_CHILD_DRAW_SCALE {
+        v
+    } else {
+        fallback
+    }
+}
+
 /// One taken slot of the tree budget; the slot is returned when the instance is dropped.
 struct BudgetSlot(Arc<AtomicUsize>);
 
@@ -57,9 +135,12 @@ impl Drop for BudgetSlot {
     }
 }
 
-/// The instances of one entry of a particle file's `children`.
+/// The instances of one entry of a particle file's `children`. The spec is
+/// a shared `Arc` (built once per particle file, see
+/// `ParticleFile::shared_child_specs`): per-instance groups clone the
+/// `Arc`, never the spec's strings.
 pub struct ChildGroup {
-    spec: ParticleChildSpec,
+    spec: Arc<ParticleChildSpec>,
     file: Option<Arc<ParticleFile>>,
     instances: Vec<ChildInstance>,
 }
@@ -73,9 +154,120 @@ struct ChildInstance {
     _slot: BudgetSlot,
 }
 
+/// Recomputes every descendant instance's draw scale from a changed
+/// ancestor scale, top-down: each level mirrors `make_child`
+/// (`sane(parent * spec.scale.x, parent)`, f32 product), so a subtree
+/// whose root draw scale changed through a spec swap keeps its
+/// relative sizing instead of staying at birth scales (the child's
+/// own spec is unchanged, so its `reconcile_spec` early-return would
+/// otherwise never propagate the change to grandchildren).
+fn rescale_descendants(groups: &mut [ChildGroup], parent_scale: f32, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    let parent_scale = sane_draw_scale(parent_scale, 1.0);
+    for g in groups.iter_mut() {
+        for ci in &mut g.instances {
+            let prev = ci.inst.draw_scale;
+            let next = sane_draw_scale(parent_scale * g.spec.scale.x, parent_scale);
+            ci.inst.draw_scale = next;
+            if next != prev {
+                rescale_descendants(&mut ci.inst.groups, next, depth + 1);
+            }
+        }
+    }
+}
+
 impl ChildGroup {
+    /// Rebuilds the groups for a swapped-in spec, preserving live
+    /// child instances whose child file is unchanged (same `Arc`):
+    /// a spec swap must not drop running children (and their tree
+    /// budget slots) for entries that did not change, while entries
+    /// pointing at a different file start fresh.
+    pub(crate) fn reconcile(
+        mut old: Vec<ChildGroup>,
+        spec: &ParticleFile,
+        parent_draw_scale: f32,
+    ) -> Vec<ChildGroup> {
+        spec.shared_child_specs()
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let file = spec.child_files.get(i).cloned().flatten();
+                let instances = match old.get_mut(i) {
+                    Some(g)
+                        if match (&g.file, &file) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        } =>
+                    {
+                        let mut instances = std::mem::take(&mut g.instances);
+                        if g.spec.kind != c.kind {
+                            // Preserving instances across a kind change
+                            // strands them: burst/static stepping never
+                            // retires a pre-existing instance (a static or
+                            // follow instance preserved into a burst keeps
+                            // emitting from its stale anchor forever,
+                            // holding its budget slot; surplus follow
+                            // instances preserved into a static update no
+                            // anchor at all). Orphan them instead: they
+                            // stop emitting and drain out through the
+                            // normal retain, while the new kind spawns
+                            // fresh instances under its own rules.
+                            for ci in &mut instances {
+                                ci.orphan = true;
+                                ci.inst.emitting = false;
+                            }
+                        } else if g.spec.scale.x != c.scale.x {
+                            // Same kind, new scale: recompute the preserved
+                            // instances' draw scale exactly as `make_child`
+                            // would (`sane(parent * new, parent)`, f32
+                            // product) from the *actual* parent draw scale
+                            // (passed in by the reconciling instance).
+                            // Recovering it by inverting the birth scale
+                            // (`prev / old_s`) understated the parent
+                            // whenever the birth product exceeded the
+                            // sane cap and fell back to the parent scale
+                            // (prev == parent there, so the ratio read
+                            // the parent as ~1). `!=` (not an abs
+                            // difference) so a NaN new scale counts as
+                            // changed and lands on the make_child
+                            // fallback instead of silently keeping the
+                            // old multiplier. Changed instances push
+                            // the rescale down their own child groups:
+                            // their specs are unchanged (their
+                            // `reconcile_spec` early-returns), so
+                            // grandchildren would otherwise keep birth
+                            // scales under a resized parent.
+                            let parent_scale = sane_draw_scale(parent_draw_scale, 1.0);
+                            for ci in &mut instances {
+                                let prev = ci.inst.draw_scale;
+                                let next = sane_draw_scale(parent_scale * c.scale.x, parent_scale);
+                                ci.inst.draw_scale = next;
+                                if next != prev {
+                                    rescale_descendants(&mut ci.inst.groups, next, 0);
+                                }
+                            }
+                        }
+                        instances
+                    }
+                    _ => Vec::new(),
+                };
+                ChildGroup {
+                    spec: c.clone(),
+                    file,
+                    instances,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn build(spec: &ParticleFile) -> Vec<ChildGroup> {
-        spec.children
+        // Shared spec `Arc`s (built once per file) and capped at
+        // `MAX_PARTICLE_CHILDREN` (`shared_child_specs`): a huge
+        // `children` file must not clone spec strings per instance.
+        spec.shared_child_specs()
             .iter()
             .enumerate()
             .map(|(i, c)| ChildGroup {
@@ -92,7 +284,7 @@ impl ParticleSystemInstance {
         if self.worldspace {
             p.position
         } else {
-            self.anchor + p.position
+            sat_add(self.anchor, p.position)
         }
     }
 
@@ -102,18 +294,28 @@ impl ParticleSystemInstance {
         file: &Arc<ParticleFile>,
         anchor: Vec3,
         burst: bool,
+        cursor: Vec3,
     ) -> ParticleSystemInstance {
         let mut inst = ParticleSystemInstance::new_unwarmed(Arc::clone(file));
-        static NEXT_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        inst.instance_seed = NEXT_SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        inst.anchor = anchor;
-        inst.draw_scale = self.draw_scale * spec.scale.x;
+        // `new_unwarmed` already draws a distinct seed (shared with
+        // root instances); refresh it here so the child's seed is
+        // drawn at child-creation time, splitmix-seeded as before.
+        inst.instance_seed = next_instance_seed();
+        inst.rng_state = seeded_rng_state(inst.instance_seed);
+        inst.anchor = finite_or_per_component(anchor, self.anchor);
+        let parent_scale = sane_draw_scale(self.draw_scale, 1.0);
+        inst.draw_scale = sane_draw_scale(parent_scale * spec.scale.x, parent_scale);
         inst.overrides = self.overrides;
         inst.budget = self.budget.clone();
+        // The whole tree shares one live-particle budget.
+        inst.particle_budget = self.particle_budget.clone();
+        inst.prewarm_budget = self.prewarm_budget.clone();
         if burst {
             inst.emit_until = Some(BURST_SECS);
         } else {
-            inst.prewarm();
+            // Prewarm at the live cursor (layer space; the child converts
+            // by its own anchor in `step_self`), not at `ZERO`.
+            inst.prewarm_with_cursor(cursor);
         }
         inst
     }
@@ -135,12 +337,40 @@ impl ParticleSystemInstance {
             };
             let spec = g.spec.clone();
             let cap = (spec.maxcount.max(1) as usize).min(MAX_GROUP_INSTANCES);
+            // Prewarm-driven stepping (this system is in its own prewarm loop,
+            // or an ancestor's prewarm is stepping this system) charges every
+            // child step to the shared prewarm budget (see the stepping loop
+            // below). Computed before creation so burst creation can refuse
+            // to create instances the exhausted budget could never step.
+            let prewarm_context = self.prewarming || self.prewarm_driven;
             match spec.kind {
                 ParticleChildKind::Static => {
-                    if g.instances.is_empty() {
+                    // Orphan/expired parent chain first: when this system was
+                    // orphaned (its followed particle died) or its emission
+                    // window ended, a static child kept emitting (and
+                    // respawning its own static grandchildren) forever,
+                    // because nothing ever cleared it. Propagate the stop
+                    // down the chain — and check before creating anything:
+                    // creating (and prewarming) a child here first meant an
+                    // already-orphaned parent still spawned a fresh child
+                    // every time its instance list was empty.
+                    if !self.emitting {
+                        for ci in &mut g.instances {
+                            ci.orphan = true;
+                            ci.inst.emitting = false;
+                        }
+                    } else if !g.instances.iter().any(|ci| !ci.orphan) {
+                        // Orphans draining beside a fresh static must not
+                        // block the gate (`instances.is_empty()` held the
+                        // static slot hostage for their whole drain).
                         if let Some(slot) = BudgetSlot::acquire(&self.budget) {
-                            let inst =
-                                self.make_child(&spec, &file, self.anchor + spec.origin, false);
+                            let inst = self.make_child(
+                                &spec,
+                                &file,
+                                sat_add(self.anchor, spec.origin),
+                                false,
+                                cursor,
+                            );
                             g.instances.push(ChildInstance {
                                 parent_id: 0,
                                 inst,
@@ -149,8 +379,13 @@ impl ParticleSystemInstance {
                             });
                         }
                     }
-                    if let Some(first) = g.instances.first_mut() {
-                        first.inst.anchor = self.anchor + spec.origin;
+                    // Anchor follows only the live static instance; an
+                    // orphan keeps its birth anchor (overwriting it
+                    // teleported the draining particles).
+                    if let Some(first) = g.instances.iter_mut().find(|ci| !ci.orphan) {
+                        let prev = first.inst.anchor;
+                        first.inst.anchor =
+                            finite_or_per_component(sat_add(self.anchor, spec.origin), prev);
                     }
                 }
                 ParticleChildKind::EventFollow => {
@@ -167,9 +402,11 @@ impl ParticleSystemInstance {
                                 let pos = if self.worldspace {
                                     p.position
                                 } else {
-                                    self.anchor + p.position
+                                    sat_add(self.anchor, p.position)
                                 };
-                                ci.inst.anchor = pos + spec.origin;
+                                let prev = ci.inst.anchor;
+                                ci.inst.anchor =
+                                    finite_or_per_component(sat_add(pos, spec.origin), prev);
                             }
                             None => {
                                 ci.orphan = true;
@@ -188,8 +425,8 @@ impl ParticleSystemInstance {
                         let Some(slot) = BudgetSlot::acquire(&self.budget) else {
                             break;
                         };
-                        let pos = self.abs_position(p) + spec.origin;
-                        let inst = self.make_child(&spec, &file, pos, false);
+                        let pos = sat_add(self.abs_position(p), spec.origin);
+                        let inst = self.make_child(&spec, &file, pos, false, cursor);
                         g.instances.push(ChildInstance {
                             parent_id: p.id,
                             inst,
@@ -208,10 +445,23 @@ impl ParticleSystemInstance {
                         if g.instances.len() >= cap {
                             break;
                         }
+                        // During prewarm, a burst created after the shared
+                        // prewarm budget ran out could never be stepped
+                        // (charge-fail skipped it): it neither emitted nor
+                        // drained, held its slot, and fired with every other
+                        // stale burst after prewarm ended. Skip creation
+                        // entirely when one step no longer fits the budget.
+                        if prewarm_context
+                            && self.prewarm_budget.load(Ordering::Acquire)
+                                < prewarm_step_charge(&file, &self.overrides)
+                        {
+                            break;
+                        }
                         let Some(slot) = BudgetSlot::acquire(&self.budget) else {
                             break;
                         };
-                        let inst = self.make_child(&spec, &file, *pos + spec.origin, true);
+                        let inst =
+                            self.make_child(&spec, &file, sat_add(*pos, spec.origin), true, cursor);
                         g.instances.push(ChildInstance {
                             parent_id: 0,
                             inst,
@@ -222,9 +472,35 @@ impl ParticleSystemInstance {
                 }
             }
             let overrides = self.overrides;
+            // Prewarm-driven stepping charges every child step to the shared
+            // prewarm budget (`prewarm_context`, computed above). Without the
+            // charge, an ancestor's ~200 prewarm steps each stepped the whole
+            // subtree for free on top of every child's own prewarm claim.
             for ci in &mut g.instances {
                 ci.inst.overrides = overrides;
-                ci.inst.step(dt, cursor);
+                if prewarm_context {
+                    if !ci.inst.try_charge_prewarm_step() {
+                        // Burst children that can no longer be stepped in
+                        // prewarm must not linger unstepped (created this
+                        // frame, or missed by the creation peek when earlier
+                        // instances consumed the last charge): mark them dead
+                        // so the retain below drains fresh ones immediately
+                        // and frees their slots instead of firing stale.
+                        if matches!(
+                            spec.kind,
+                            ParticleChildKind::EventSpawn | ParticleChildKind::EventDeath
+                        ) {
+                            ci.orphan = true;
+                            ci.inst.emitting = false;
+                        }
+                        continue;
+                    }
+                    ci.inst.prewarm_driven = true;
+                    ci.inst.step(dt, cursor);
+                    ci.inst.prewarm_driven = false;
+                } else {
+                    ci.inst.step(dt, cursor);
+                }
             }
             g.instances
                 .retain(|ci| !((ci.orphan || !ci.inst.emitting) && ci.inst.is_drained()));
@@ -246,12 +522,28 @@ impl ParticleSystemInstance {
         sheets: &[Option<Arc<SpriteSheet>>],
         out: &mut [SetGeometry],
     ) {
+        // Index the plan by (rope, material) once per top-level call
+        // (one plan version): the linear scan string-compared the
+        // material for every instance every frame (2048 instances ×
+        // 4096 plan entries), while the lookup is now O(1). First
+        // entry wins on duplicate keys, matching `position` semantics.
+        let mut index: std::collections::HashMap<(bool, &str), usize> =
+            std::collections::HashMap::new();
+        for (i, s) in plan.iter().enumerate() {
+            index.entry((s.rope, s.material.as_str())).or_insert(i);
+        }
+        self.gather_geometry_indexed(&index, sheets, out);
+    }
+
+    fn gather_geometry_indexed(
+        &self,
+        index: &std::collections::HashMap<(bool, &str), usize>,
+        sheets: &[Option<Arc<SpriteSheet>>],
+        out: &mut [SetGeometry],
+    ) {
         if let Some(rope) = draw_kind(&self.spec) {
             let material = self.spec.material.as_str();
-            if let Some(i) = plan
-                .iter()
-                .position(|s| s.rope == rope && s.material == material)
-            {
+            if let Some(&i) = index.get(&(rope, material)) {
                 if let Some(geo) = out.get_mut(i) {
                     if rope {
                         self.push_rope(geo);
@@ -263,7 +555,7 @@ impl ParticleSystemInstance {
         }
         for g in &self.groups {
             for ci in &g.instances {
-                ci.inst.gather_geometry(plan, sheets, out);
+                ci.inst.gather_geometry_indexed(index, sheets, out);
             }
         }
     }
@@ -274,9 +566,22 @@ impl ParticleSystemInstance {
             if geo.vertices.len() + 4 > u16::MAX as usize {
                 break;
             }
+            // Size computed in f64 and saturated to the finite f32 range; a
+            // non-finite product (NaN inputs) drops the particle instead of
+            // emitting a poisoned vertex.
+            let half_size = p.size as f64 * 0.5 * self.draw_scale as f64;
+            if half_size.is_nan() {
+                continue;
+            }
+            let half_size = half_size.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
             let base = geo.vertices.len() as u16;
             let pos = self.abs_position(p).to_array();
-            let norm_age = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
+            // Anchor+position overflowed to inf/NaN (huge anchors): drop the
+            // particle instead of emitting poisoned vertices.
+            if !pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let norm_age = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
             // Sprite sheets play through their frames `sequencemultiplier` times per lifetime.
             let frame = sheet.map(|s| {
                 let n = s.frame_count().max(1);
@@ -289,7 +594,16 @@ impl ParticleSystemInstance {
                         s,
                     )
                 } else {
-                    let t = (norm_age * self.spec.sequence_multiplier).rem_euclid(1.0);
+                    // Finite-but-astronomical multipliers overflow `norm_age * seq` to
+                    // inf/NaN; clamp to a sane range (negative counts as absent).
+                    let seq = if self.spec.sequence_multiplier.is_finite()
+                        && self.spec.sequence_multiplier >= 0.0
+                    {
+                        self.spec.sequence_multiplier.min(MAX_SEQUENCE_MULTIPLIER)
+                    } else {
+                        1.0
+                    };
+                    let t = (norm_age * seq).rem_euclid(1.0);
                     (((t * n as f32) as usize).min(n - 1), s)
                 }
             });
@@ -301,12 +615,7 @@ impl ParticleSystemInstance {
                 };
                 geo.vertices.push(SpriteParticleVertex {
                     position: pos,
-                    texcoord_rot_size: [
-                        corner[0],
-                        corner[1],
-                        p.rotation.z,
-                        p.size * 0.5 * self.draw_scale,
-                    ],
+                    texcoord_rot_size: [corner[0], corner[1], p.rotation.z, half_size],
                     color: [p.color.x, p.color.y, p.color.z, p.alpha],
                     velocity_life: [p.velocity.x, p.velocity.y, p.velocity.z, norm_age],
                     rotation_xy: uv,
@@ -340,14 +649,44 @@ impl ParticleSystemInstance {
             }
             let prev = pt(i.saturating_sub(1));
             let next = pt((i + 1).min(n - 1));
-            let dir = (next - prev).truncate().normalize_or_zero();
+            // Direction normalised in f64: the f32 difference of huge
+            // opposite endpoints overflows to infinity and normalised to
+            // zero (dropping the rope direction) even though the true
+            // direction is perfectly representable.
+            let dir = {
+                let dx = next.x as f64 - prev.x as f64;
+                let dy = next.y as f64 - prev.y as f64;
+                let len = dx.hypot(dy);
+                if len.is_finite() && len > 0.0 {
+                    Vec3::new((dx / len) as f32, (dy / len) as f32, 0.0)
+                } else {
+                    Vec3::ZERO
+                }
+            };
             let normal = Vec3::new(-dir.y, dir.x, 0.0);
-            let half = p.size * 0.5 * self.draw_scale;
+            // Saturated in f64 like the sprite path; NaN drops this rope point.
+            let half_f64 = p.size as f64 * 0.5 * self.draw_scale as f64;
+            if half_f64.is_nan() {
+                continue;
+            }
+            let half = half_f64.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+            // Corners saturate in f64 (`sat_add`): a huge particle at a
+            // huge position overflowed f32 to infinity and the point was
+            // dropped, where the true corner saturates to the f32 bound.
+            // Non-finite inputs still yield NaN corners via `sat_add`,
+            // and those points drop rather than poisoning the vertex
+            // buffer (an index gap would follow, so skip both corners).
+            let offset = normal * half;
+            let corner_a = sat_add(pt(i), offset);
+            let corner_b = sat_add(pt(i), -offset);
+            if !corner_a.is_finite() || !corner_b.is_finite() {
+                continue;
+            }
             let v = i as f32 / (n - 1) as f32;
-            let norm_age = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
-            for (side, u) in [(1.0f32, 0.0f32), (-1.0, 1.0)] {
+            let norm_age = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
+            for (corner, u) in [(corner_a, 0.0f32), (corner_b, 1.0)] {
                 geo.vertices.push(SpriteParticleVertex {
-                    position: (pt(i) + normal * half * side).to_array(),
+                    position: corner.to_array(),
                     texcoord_rot_size: [u, v, 0.0, 0.0],
                     color: [p.color.x, p.color.y, p.color.z, p.alpha],
                     velocity_life: [p.velocity.x, p.velocity.y, p.velocity.z, norm_age],
@@ -369,10 +708,9 @@ impl ParticleSystemInstance {
 /// nothing itself (no renderer, only children).
 pub fn draw_kind(file: &ParticleFile) -> Option<bool> {
     match file.renderer.first() {
-        Some(r) => Some(matches!(
-            r.name.to_ascii_lowercase().as_str(),
-            "rope" | "ropetrail"
-        )),
+        Some(r) => {
+            Some(r.name.eq_ignore_ascii_case("rope") || r.name.eq_ignore_ascii_case("ropetrail"))
+        }
         // Stock presets without renderer and without children keep drawing as sprites.
         None if file.children.is_empty() => Some(false),
         None => None,
@@ -402,13 +740,17 @@ impl SetGeometry {
     /// Cuts the geometry to at most `capacity` quads, keeping only whole triangles whose
     /// vertices survive.
     pub fn fit(&mut self, capacity: usize) {
-        if (self.vertices.len() > capacity * 4 || self.indices.len() > capacity * 6)
+        // Checked products: a huge capacity wrapped `capacity * 4` to a
+        // small truncate length (or panicked in debug builds).
+        let vert_cap = capacity.checked_mul(4).unwrap_or(usize::MAX);
+        let index_cap = capacity.checked_mul(6).unwrap_or(usize::MAX);
+        if (self.vertices.len() > vert_cap || self.indices.len() > index_cap)
             && !CAP_LOGGED.swap(true, Ordering::Relaxed)
         {
             tracing::warn!("particle draw set exceeds {capacity} quads; extra particles dropped");
         }
-        self.vertices.truncate(capacity * 4);
-        self.indices.truncate(capacity * 6);
+        self.vertices.truncate(vert_cap);
+        self.indices.truncate(index_cap);
         let n = self.vertices.len();
         let keep = self
             .indices
@@ -461,6 +803,16 @@ fn plan_rec(file: &ParticleFile, instances: usize, out: &mut Vec<DrawSetPlan>, v
         };
         let n = match c.kind {
             ParticleChildKind::Static => instances,
+            // Burst children accumulate instances from spawn/death events over their
+            // whole burst lifetime, which can far exceed the live-parent count the
+            // bound below assumes — bound by the per-group instance cap that
+            // `step_children` actually enforces instead, so the draw-set capacity
+            // covers live burst geometry (the MAX_SET_QUADS clamp still bounds it;
+            // anything past that is dropped deterministically by `SetGeometry::fit`).
+            ParticleChildKind::EventSpawn | ParticleChildKind::EventDeath => (c.maxcount.max(1)
+                as usize)
+                .min(MAX_GROUP_INSTANCES)
+                .saturating_mul(instances),
             _ => particles.min((c.maxcount.max(1) as usize).saturating_mul(instances)),
         };
         plan_rec(child, n, out, visits);
@@ -690,6 +1042,14 @@ mod tests {
         assert_eq!(draw_kind(&f), Some(false));
         let f = parse(r#"{"children":[{"name":"x"}]}"#);
         assert_eq!(draw_kind(&f), None);
+        // Case-insensitive renderer names classify without allocating
+        // a lowercased copy per call.
+        let f = parse(r#"{"renderer":[{"name":"ROPE"}]}"#);
+        assert_eq!(draw_kind(&f), Some(true));
+        let f = parse(r#"{"renderer":[{"name":"RopeTrail"}]}"#);
+        assert_eq!(draw_kind(&f), Some(true));
+        let f = parse(r#"{"renderer":[{"name":"sprite"}]}"#);
+        assert_eq!(draw_kind(&f), Some(false));
     }
 
     #[test]
@@ -771,6 +1131,138 @@ mod tests {
     }
 
     #[test]
+    fn round20_tree_particle_budget_caps_total_live_particles() {
+        // Per-instance maxcount (10k) x instances was unbounded across the
+        // tree; the shared live-particle budget caps the total.
+        let mut root = parse(
+            r#"{"maxcount":10000,"renderer":[],
+                "emitter":[{"name":"sphererandom","rate":200000,"distancemin":0,"distancemax":0}],
+                "initializer":[{"name":"lifetimerandom","min":100,"max":100}],
+                "children":[
+                  {"name":"c/a.json","type":"eventfollow","maxcount":10000}]}"#,
+        );
+        root.resolve_children(&|_: &str| {
+            Some(
+                r#"{"maxcount":10000,"material":"m/a.json","renderer":[{"name":"sprite"}],
+                    "emitter":[{"name":"sphererandom","rate":200000,"distancemin":0,"distancemax":0}],
+                    "initializer":[{"name":"lifetimerandom","min":100,"max":100}]}"#
+                    .into(),
+            )
+        });
+        let mut sys = ParticleSystemInstance::new(root);
+        let budget = Arc::new(AtomicUsize::new(5_000));
+        sys.particle_budget = budget.clone();
+        for _ in 0..3 {
+            sys.step(0.05, Vec3::ZERO);
+        }
+        fn count_live(sys: &ParticleSystemInstance) -> usize {
+            sys.particles.len()
+                + sys
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.instances.iter().map(|ci| count_live(&ci.inst)))
+                    .sum::<usize>()
+        }
+        let total = count_live(&sys);
+        assert!(total <= 5_000, "{total} live particles over tree budget");
+        assert!(total > 0);
+        drop(sys);
+        assert_eq!(
+            budget.load(Ordering::Acquire),
+            5_000,
+            "slots returned on drop"
+        );
+    }
+
+    #[test]
+    fn round20_children_capped_and_specs_shared_across_instances() {
+        let many: Vec<String> = (0..200)
+            .map(|_| r#"{"name":"c.json"}"#.to_string())
+            .collect();
+        let file = parse(&format!(
+            r#"{{"maxcount":1,"children":[{}]}}"#,
+            many.join(",")
+        ));
+        assert_eq!(
+            file.children.len(),
+            crate::particles::MAX_PARTICLE_CHILDREN,
+            "children list capped at parse"
+        );
+        let arc = Arc::new(file);
+        let a = ParticleSystemInstance::new_unwarmed(arc.clone());
+        let b = ParticleSystemInstance::new_unwarmed(arc.clone());
+        assert_eq!(a.groups.len(), crate::particles::MAX_PARTICLE_CHILDREN);
+        assert!(
+            Arc::ptr_eq(&a.groups[0].spec, &b.groups[0].spec),
+            "spec Arc shared"
+        );
+        assert!(Arc::ptr_eq(&a.groups[0].spec, &arc.shared_child_specs()[0]));
+    }
+
+    #[test]
+    fn round20_orphan_static_does_not_block_gate_or_teleport() {
+        let mut root = parse(
+            r#"{"maxcount":1,"children":[{"name":"s.json","type":"static","origin":"60 0 0"}]}"#,
+        );
+        root.resolve_children(&|p| {
+            (p == "s.json").then(|| {
+                r#"{"maxcount":1,"material":"m","renderer":[{"name":"sprite"}],
+                    "emitter":[{"name":"sphererandom","rate":100,"distancemin":0,"distancemax":0}],
+                    "initializer":[{"name":"lifetimerandom","min":100,"max":100}]}"#
+                    .to_string()
+            })
+        });
+        let mut sys = ParticleSystemInstance::new(root);
+        sys.step(0.05, Vec3::ZERO);
+        assert_eq!(sys.groups[0].instances.len(), 1);
+        sys.groups[0].instances[0].orphan = true;
+        sys.groups[0].instances[0].inst.emitting = false;
+        sys.groups[0].instances[0].inst.anchor = Vec3::new(999.0, 0.0, 0.0);
+        sys.step(0.05, Vec3::ZERO);
+        let orphan = &sys.groups[0].instances[0];
+        assert!(orphan.orphan);
+        assert_eq!(
+            orphan.inst.anchor,
+            Vec3::new(999.0, 0.0, 0.0),
+            "orphan anchor untouched"
+        );
+        assert!(
+            sys.groups[0].instances.iter().any(|ci| !ci.orphan),
+            "fresh static created despite draining orphan"
+        );
+    }
+
+    #[test]
+    fn round20_child_cursor_linked_points_land_on_cursor_not_anchor() {
+        let mut root = parse(
+            r#"{"maxcount":1,"children":[{"name":"s.json","type":"static","origin":"60 0 0"}]}"#,
+        );
+        root.resolve_children(&|p| {
+            (p == "s.json").then(|| {
+                r#"{"maxcount":10,"material":"m","renderer":[{"name":"sprite"}],"starttime":1,
+                    "emitter":[{"name":"sphererandom","rate":100,"distancemin":0,"distancemax":0,"controlpoint":0}],
+                    "controlpoint":[{"id":0,"flags":1,"offset":"0 0 0"}],
+                    "initializer":[{"name":"lifetimerandom","min":100,"max":100},
+                                   {"name":"sizerandom","min":10,"max":10}]}"#
+                    .to_string()
+            })
+        });
+        let plan = plan_draw_sets(&root);
+        let mut sys = ParticleSystemInstance::new(root);
+        sys.step(0.05, Vec3::new(100.0, 0.0, 0.0));
+        let mut out = vec![SetGeometry::default(); plan.len()];
+        sys.gather_geometry(&plan, &[], &mut out);
+        assert!(!out[0].vertices.is_empty());
+        for v in &out[0].vertices {
+            assert!(
+                (v.position[0] - 100.0).abs() < 1e-3,
+                "child particle at cursor x=100, got {}",
+                v.position[0]
+            );
+        }
+    }
+
+    #[test]
     fn leaf_systems_do_not_accumulate_events() {
         let root = parse(
             r#"{"maxcount":50,"renderer":[],
@@ -801,6 +1293,182 @@ mod tests {
         assert!(sys.particles.iter().all(|p| p.position.is_finite()));
     }
     #[test]
+    fn non_finite_child_scale_keeps_parent_draw_scale() {
+        let mut root = parse(
+            r#"{"maxcount":1,"children":[{"name":"s.json","type":"static","scale":"2 2 2"}]}"#,
+        );
+        root.resolve_children(&|p| {
+            (p == "s.json")
+                .then(|| r#"{"maxcount":1,"operator":[{"name":"movement"}]}"#.to_string())
+        });
+        root.children[0].scale.x = f32::NAN;
+        root.children[0].origin = Vec3::splat(f32::INFINITY);
+        let mut sys = ParticleSystemInstance::new(root);
+        sys.step(0.05, Vec3::ZERO);
+        let child = &sys.groups[0].instances[0].inst;
+        assert_eq!(child.draw_scale, 1.0);
+        assert_eq!(child.anchor, Vec3::ZERO);
+    }
+
+    #[test]
+    fn round19_reconcile_orphans_kind_changes_and_rescales_same_kind() {
+        let child_json = r#"{"maxcount":1,"operator":[{"name":"movement"}]}"#;
+        let make_instance = |file: &Arc<ParticleFile>, draw_scale: f32| {
+            let mut inst = ParticleSystemInstance::new_unwarmed(file.clone());
+            inst.draw_scale = draw_scale;
+            ChildInstance {
+                parent_id: 0,
+                inst,
+                orphan: false,
+                _slot: BudgetSlot::acquire(&new_budget()).expect("budget slot"),
+            }
+        };
+        // Kind change (static -> eventspawn) on the same child file Arc:
+        // the preserved instance is orphaned and stopped, not left to
+        // emit from its stale anchor under burst rules forever.
+        let file: Arc<ParticleFile> = Arc::new(parse(child_json));
+        let mut old_spec = parse(child_json);
+        old_spec.children = vec![ParticleChildSpec {
+            name: "s.json".into(),
+            kind: ParticleChildKind::Static,
+            origin: Vec3::ZERO,
+            scale: Vec3::splat(2.0),
+            angles: Vec3::ZERO,
+            maxcount: 10,
+            probability: 1.0,
+        }];
+        let old_group = ChildGroup {
+            spec: Arc::new(old_spec.children[0].clone()),
+            file: Some(file.clone()),
+            instances: vec![make_instance(&file, 2.0)],
+        };
+        let mut new_spec = parse(child_json);
+        new_spec.children = vec![ParticleChildSpec {
+            kind: ParticleChildKind::EventSpawn,
+            ..old_spec.children[0].clone()
+        }];
+        new_spec.child_files = vec![Some(file.clone())];
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 1.0);
+        assert_eq!(groups[0].instances.len(), 1);
+        assert!(
+            groups[0].instances[0].orphan,
+            "kind-mismatched instance orphaned"
+        );
+        assert!(!groups[0].instances[0].inst.emitting);
+        // Scale-only change on the same kind refreshes the preserved
+        // instance's draw scale through the spec ratio (2 -> 3).
+        let old_group = ChildGroup {
+            spec: Arc::new(ParticleChildSpec {
+                kind: ParticleChildKind::Static,
+                ..old_spec.children[0].clone()
+            }),
+            file: Some(file.clone()),
+            instances: vec![make_instance(&file, 2.0)],
+        };
+        let mut new_spec = parse(child_json);
+        new_spec.children = vec![ParticleChildSpec {
+            scale: Vec3::splat(3.0),
+            ..old_spec.children[0].clone()
+        }];
+        new_spec.child_files = vec![Some(file.clone())];
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 1.0);
+        assert!(!groups[0].instances[0].orphan);
+        assert_eq!(groups[0].instances[0].inst.draw_scale, 3.0);
+        // NaN new scale counts as changed and lands on the make_child
+        // fallback (parent-relative scale = prev / old = 2 / 2 = 1),
+        // not the stale multiplier.
+        let old_group = ChildGroup {
+            spec: Arc::new(old_spec.children[0].clone()),
+            file: Some(file.clone()),
+            instances: vec![make_instance(&file, 2.0)],
+        };
+        let mut new_spec = parse(child_json);
+        new_spec.children = vec![ParticleChildSpec {
+            scale: Vec3::splat(f32::NAN),
+            ..old_spec.children[0].clone()
+        }];
+        new_spec.child_files = vec![Some(file.clone())];
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 1.0);
+        assert_eq!(groups[0].instances[0].inst.draw_scale, 1.0);
+        // Ratio product past the sane cap falls back to the
+        // parent-relative scale (parent 50), not to prev.
+        let old_group = ChildGroup {
+            spec: Arc::new(old_spec.children[0].clone()),
+            file: Some(file.clone()),
+            instances: vec![make_instance(&file, 100.0)],
+        };
+        let mut new_spec = parse(child_json);
+        new_spec.children = vec![ParticleChildSpec {
+            scale: Vec3::splat(100.0),
+            ..old_spec.children[0].clone()
+        }];
+        new_spec.child_files = vec![Some(file.clone())];
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 50.0);
+        assert_eq!(groups[0].instances[0].inst.draw_scale, 50.0);
+    }
+
+    #[test]
+    fn round21_rescale_uses_actual_parent_scale_and_propagates_to_grandchildren() {
+        let child_json = r#"{"maxcount":1,"operator":[{"name":"movement"}]}"#;
+        let make_instance = |file: &Arc<ParticleFile>, draw_scale: f32| {
+            let mut inst = ParticleSystemInstance::new_unwarmed(file.clone());
+            inst.draw_scale = draw_scale;
+            ChildInstance {
+                parent_id: 0,
+                inst,
+                orphan: false,
+                _slot: BudgetSlot::acquire(&new_budget()).expect("budget slot"),
+            }
+        };
+        let file: Arc<ParticleFile> = Arc::new(parse(child_json));
+        let child_spec = |scale: f32| ParticleChildSpec {
+            name: "s.json".into(),
+            kind: ParticleChildKind::Static,
+            origin: Vec3::ZERO,
+            scale: Vec3::splat(scale),
+            angles: Vec3::ZERO,
+            maxcount: 10,
+            probability: 1.0,
+        };
+        // Fallback-born child: parent 100 × old scale 100 exceeded the
+        // sane cap, so birth left draw_scale == parent (100). The old
+        // ratio inversion read the parent as 100/100 = 1; the actual
+        // parent scale gives sane(100 × 2) = 200 for the new scale.
+        let old_group = ChildGroup {
+            spec: Arc::new(child_spec(100.0)),
+            file: Some(file.clone()),
+            instances: vec![make_instance(&file, 100.0)],
+        };
+        let mut new_spec = parse(child_json);
+        new_spec.children = vec![child_spec(2.0)];
+        new_spec.child_files = vec![Some(file.clone())];
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 100.0);
+        assert_eq!(groups[0].instances[0].inst.draw_scale, 200.0);
+        // Grandchild propagation: parent 2, child scale 2 -> 5 rewrites
+        // the child 4 -> 10; the grandchild (scale 3, birth 12 under
+        // the old child scale) follows to 30 even though its own spec
+        // and the child's spec arc are unchanged.
+        let mut child_inst = make_instance(&file, 4.0);
+        child_inst.inst.groups = vec![ChildGroup {
+            spec: Arc::new(child_spec(3.0)),
+            file: Some(file.clone()),
+            instances: vec![make_instance(&file, 12.0)],
+        }];
+        let old_group = ChildGroup {
+            spec: Arc::new(child_spec(2.0)),
+            file: Some(file.clone()),
+            instances: vec![child_inst],
+        };
+        let mut new_spec = parse(child_json);
+        new_spec.children = vec![child_spec(5.0)];
+        new_spec.child_files = vec![Some(file.clone())];
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 2.0);
+        let child = &groups[0].instances[0].inst;
+        assert_eq!(child.draw_scale, 10.0);
+        assert_eq!(child.groups[0].instances[0].inst.draw_scale, 30.0);
+    }
+
+    #[test]
     fn child_instances_share_the_parsed_file() {
         let mut root = parse(r#"{"maxcount":1,"children":[{"name":"s.json","type":"static"}]}"#);
         root.resolve_children(&|p| {
@@ -812,6 +1480,70 @@ mod tests {
         let file = sys.groups[0].file.clone().unwrap();
         let child = &sys.groups[0].instances[0].inst;
         assert!(Arc::ptr_eq(&child.spec, &file));
+    }
+
+    #[test]
+    fn round14_rope_corners_saturate_instead_of_dropping_the_point() {
+        // Two huge particles diagonal from each other with huge sizes:
+        // the f32 corner sum overflowed to infinity and dropped the
+        // point; saturated f64 corners stay finite (at the f32 bound).
+        let spec = parse(
+            r#"{"maxcount":10,"flags":1,"material":"m/trail.json","renderer":[{"name":"rope"}],
+                "emitter":[{"name":"sphererandom","rate":0,"distancemin":0,"distancemax":0}]}"#,
+        );
+        let mut sys = ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(spec));
+        let particle = |position: Vec3, id: u64| SingleParticle {
+            position,
+            initial_position: position,
+            velocity: Vec3::ZERO,
+            rotation: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            color: Vec3::ONE,
+            initial_color: Vec3::ONE,
+            alpha: 1.0,
+            initial_alpha: 1.0,
+            size: 3e38,
+            initial_size: 3e38,
+            age: 0.0,
+            lifetime: 1.0,
+            noise_seed: 0.0,
+            alive: true,
+            id,
+        };
+        sys.particles.push(particle(Vec3::new(3e38, 0.0, 0.0), 1));
+        sys.particles.push(particle(Vec3::new(0.0, 3e38, 0.0), 2));
+        let mut geo = SetGeometry::default();
+        sys.push_rope(&mut geo);
+        assert_eq!(geo.vertices.len(), 4, "both rope points survive");
+        assert!(
+            geo.vertices
+                .iter()
+                .all(|v| v.position.iter().all(|c| c.is_finite())),
+            "{:?}",
+            geo.vertices
+        );
+    }
+
+    #[test]
+    fn round22_child_instances_get_distinct_rng_states() {
+        // Simultaneous burst/follow children must not spawn from the
+        // same constant RNG state (byte-identical patterns).
+        let parent = ParticleSystemInstance::new_unwarmed(Arc::new(tree()));
+        let file = Arc::new(parse(r#"{"maxcount":1}"#));
+        let spec = ParticleChildSpec {
+            name: "x.json".into(),
+            kind: ParticleChildKind::EventSpawn,
+            origin: Vec3::ZERO,
+            scale: Vec3::ONE,
+            angles: Vec3::ZERO,
+            maxcount: 1,
+            probability: 1.0,
+        };
+        let a = parent.make_child(&spec, &file, Vec3::ZERO, true, Vec3::ZERO);
+        let b = parent.make_child(&spec, &file, Vec3::ZERO, true, Vec3::ZERO);
+        assert_ne!(a.instance_seed, b.instance_seed);
+        assert_ne!(a.rng_state, b.rng_state);
+        assert_ne!(a.rng_state, 0x853C_49E6_748F_EA9B);
     }
 }
 

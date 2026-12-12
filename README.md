@@ -13,7 +13,7 @@ A native macOS and Windows desktop wallpaper engine built in Rust and WebGPU tha
 
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
-![Rust](https://img.shields.io/badge/Rust-1.82%2B-000000?logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.91%2B-000000?logo=rust&logoColor=white)
 ![Renderer](https://img.shields.io/badge/renderer-wgpu-6E3FA3)
 ![Platforms](https://img.shields.io/badge/platforms-macOS_(Apple_Silicon)_%7C_Windows_x64-555555)
 [![CI](https://github.com/iant4093/TruongPaper/actions/workflows/ci.yml/badge.svg)](https://github.com/iant4093/TruongPaper/actions/workflows/ci.yml)
@@ -93,16 +93,16 @@ The Workshop gallery below is the native macOS app using the public Steam catalo
 - Paste any Steam Workshop link (`https://steamcommunity.com/sharedfiles/filedetails/?id=...`) or Workshop ID into the Discover search box to inspect metadata and download the wallpaper directly inside TruongPaper. A running download has a **Cancel download** button in its preview dialog
 - **Import from computer…** copies a Wallpaper Engine item folder or a video file (`mp4`, `webm`, `mov`, `mkv`) from disk into the library
 - Library search (press `/` to focus it), sort by recent, name, size or type, a Favorites filter, and per-type filters
-- Built-in standalone Steam downloader powered by a bundled, checksum-verified `DepotDownloader` sidecar with Steam Mobile QR code and 2FA sign-in; TruongPaper keeps the account name in the OS credential store, while DepotDownloader manages remembered login data separately
+- Built-in standalone Steam downloader powered by a bundled, checksum-verified `DepotDownloader` sidecar with Steam Mobile QR code and 2FA sign-in; TruongPaper keeps the Steam account name in a plain `account-name.txt` file in its `steam-downloader` data folder (account names are not secret; an older OS-keychain copy is migrated once and cleared on sign-out), never stores passwords itself, and DepotDownloader manages its remembered login token separately in its own store
 - Automatic local Steam sync: discovers local Steam libraries (`libraryfolders.vdf`) and watches `steamapps/workshop/content/431960` in real time so subscriptions from the Steam client appear automatically
 - First-run core asset bootstrap: automatically fetches Wallpaper Engine's core shaders and materials (`Depot 431961`) on macOS or Windows machines where Wallpaper Engine isn't installed locally
 
 **Scene, Video, Web & Application Runtimes**
 
 - **Scene wallpapers**: native Rust `.pkg` (`PKGV0001`–`PKGV0022+`) memory-mapped archive reader, `.tex` (`TEXV0005` / `TEXB0001`–`TEXB0004` / `TEXS0001`–`TEXS0003`) LZ4/DXT1/DXT3/DXT5/RG88/R8/MP4 texture decoder, 4-layer Virtual File System, HLSL/GLSL-to-WGSL shader preprocessor, multi-pass FBO effects, GPU/SIMD particle systems, `.mdl` skeletal puppet warp, and an embedded `rquickjs` SceneScript runtime (`init`, `update`, `cursorMove`, `applyUserProperties`, `engine.registerAudioBuffers`)
-- **Scene engine summary**: image, text, particle, sound, group and static 3D model layers; 30 bundled clean-room stock effects plus translation of Workshop effect shaders; particle systems with 9 operators, child systems (static, follow, spawn, death), rope trails, sprite sheets and refracting sprites; skeletal puppets with animation layers; bloom, camera parallax and user-property bindings that apply live. Original stand-ins for Wallpaper Engine's stock textures are bundled, and text layers fall back to system fonts, including CJK fonts. Grading 124 Workshop scenes by eye against their preview images gave 77 "yes", 55 "mostly" and 2 "no"
+- **Scene engine summary**: image, text, particle, sound, group and static 3D model layers; 30 bundled clean-room stock effects plus translation of Workshop effect shaders; particle systems with 9 operators, child systems (static, follow, spawn, death), rope trails, sprite sheets and refracting sprites; skeletal puppets with animation layers; bloom, camera parallax and user-property bindings that apply live. Original stand-ins for Wallpaper Engine's stock textures are bundled, and text layers fall back to system fonts, including CJK fonts. Grading 134 renders of 124 Workshop scenes by eye against their preview images (ten scenes appear in two grading sets, so the grades sum to the 134 renders, not the 124 distinct scenes) gave 77 "yes", 55 "mostly" and 2 "no"
 - **Scene report**: warnings the renderer collects while loading a scene (skipped scripts, fallback shaders and similar) appear as a collapsed **Scene report** in the wallpaper's details panel
-- **Video wallpapers**: looping playback through WKWebView / WebView2 (codec support depends on the platform), plus AVFoundation decoding for embedded scene videos on macOS with gapless loop, playback speed (`0.1x`–`3.0x`) and volume control
+- **Video wallpapers**: looping playback through WKWebView / WebView2 (codec support depends on the platform), plus AVFoundation decoding for embedded scene videos on macOS with gapless loop, playback speed (`0.1x`–`2.0x`) and volume control
 - **Web wallpapers**: embedded `wry` desktop WebView with `window.wallpaperPropertyListener` and 60 Hz 128-band stereo `window.wallpaperRegisterAudioListener` injection
 - **Application wallpapers** (Windows): launches Windows application wallpapers with desktop bounds, asking once per wallpaper before running its program; flagged as `Windows Only` on macOS
 
@@ -132,7 +132,7 @@ The Workshop gallery below is the native macOS app using the public Steam catalo
 
 ## Install
 
-Download the latest installers from [GitHub Releases](https://github.com/iant4093/TruongPaper/releases/latest). Installed apps update themselves from there.
+Download the latest installers from [GitHub Releases](https://github.com/iant4093/TruongPaper/releases/latest). Installed apps can update themselves from there — manually, from **Settings › Updates** (see below).
 
 **macOS** (Apple Silicon, macOS 14.2 or later)
 
@@ -146,7 +146,7 @@ Download the latest installers from [GitHub Releases](https://github.com/iant409
 
 Ian's Photos API works without an account or API key. Steam sign-in is only needed for the built-in Workshop downloader; subscriptions from a local Steam install are picked up without it. The `DepotDownloader` sidecar is included, so no other software is required. The download buttons always point to the most recent successfully published release.
 
-Installed copies check for a new version once a day (or from **Settings › About**), show what changed, and install it when you choose after verifying its signature.
+Updates are manual only: TruongPaper does **not** check automatically on a daily schedule or at startup. Open **Settings › Updates** and choose **Check for Updates**; if a new version is available, its release notes are shown there and **Install \<version\> & Restart** downloads it, verifies its signature, and installs it when you choose. (If a check fails, the app retries once and then uses the backend `update_feed_status` diagnostic to explain, for example, that no update feed is available yet before the first release is published.)
 
 ## Tech stack
 
@@ -156,14 +156,14 @@ Installed copies check for a new version once a day (or from **Settings › Abou
 | Interface | React 19, TypeScript, Vite, Framer Motion, Zustand, lucide-react, custom cross-platform Apple neutral dark theme |
 | Desktop & GPU Engine | `wgpu` (Metal on macOS, DirectX 12 / Vulkan on Windows), `naga` (GLSL/WGSL shader translation), Win32 `Progman`/`WorkerW` (23H2 & 24H2) and macOS `NSWindow` (`kCGDesktopWindowLevel`) |
 | Wallpaper Engine Formats | Custom Rust `.pkg` memory-mapped VFS, `.tex` decoder (`lz4_flex`, BC1/BC2/BC3, RG88, R8, RGBA8, MP4 streams), `.mdl` puppet mesh deformer, `rquickjs` SceneScript sandbox |
-| Steam Workshop | Bundled checksum-verified `DepotDownloader` v3.4.0 sidecar, Steam Web API metadata client, `notify` local `431960` folder watcher, OS Keychain (`keyring`) |
+| Steam Workshop | Bundled checksum-verified `DepotDownloader` v3.4.0 sidecar, Steam Web API metadata client, `notify` local `431960` folder watcher, plain-file Steam account name (`account-name.txt`) |
 | Photo API & Storage | `reqwest` (rustls), `imagesize`, SQLite (`rusqlite` WAL mode) with a shuffled `photo_deck`, persistent `photos_history` and LRU disk cache eviction; caption text drawn with `ab_glyph` |
 | Audio DSP | `cpal` (WASAPI Loopback / macOS virtual loopback device), `rustfft` 2048-point Hann-windowed logarithmic 16/32/64-band stereo analyzer |
 | Delivery | GitHub Actions, macOS `.dmg`, Windows NSIS installer, signed auto-updates, SHA-256 checksums |
 
 ## Build locally
 
-Requires **Node 22.12+**, **Rust 1.82 or newer** (CI builds with 1.94.0) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
+Requires **Node 22.12+**, **Rust 1.91 or newer** (CI builds with 1.94.0) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
 
 ```bash
 npm install
@@ -183,7 +183,11 @@ npm run app:build
 
 Desktop dev/build commands automatically prepare the checksum-verified `DepotDownloader` sidecar and its license files. Run `npm run bundle:depotdownloader` before running Rust tests directly.
 
-`app:build` signs updates with `~/.tauri/truongpaper.key` or `$TAURI_SIGNING_PRIVATE_KEY`. Generate a key once with `npx tauri signer generate -w ~/.tauri/truongpaper.key`. Without it, use `npx tauri build` for an unsigned local build.
+`app:build` signs updates with `~/.tauri/truongpaper.key` or `$TAURI_SIGNING_PRIVATE_KEY`. Generate a key once with `npx tauri signer generate -w ~/.tauri/truongpaper.key`. Without a signing key, a plain `npx tauri build` fails: `tauri.conf.json` enables updater artifacts (`bundle.createUpdaterArtifacts`) for release builds, and signing those artifacts requires the private key. For an unsigned local build, disable updater artifacts with a `--config` override (the same override CI uses for pull-request builds):
+
+```bash
+npx tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
+```
 
 ## Tests
 
@@ -198,9 +202,19 @@ npm run build
 # .pkg/.tex/.mdl binary parsers, shader preprocessor, audio FFT, VFS and keychain vault
 cd src-tauri && cargo test --workspace --locked
 
+# Mandatory CI gates (both must pass; CI runs them on macOS and Windows).
+# CI pins the Rust toolchain to 1.94.0 for these gates
+# (`.github/workflows/ci.yml`: `rustup toolchain install 1.94.0` +
+# `cargo +1.94.0 …`): run them with the pinned toolchain locally, or an
+# older/default toolchain can pass locally while CI's lints/format fail
+# (a newer stable can also add lints — raise the pin deliberately, after
+# running clippy with the new version locally):
+cargo +1.94.0 fmt --all -- --check
+cargo +1.94.0 clippy --workspace --all-targets --locked -- -D warnings
+
 # Renderer smoke test: initializes a wgpu adapter and compiles the compositor and Kawase blur shaders.
-# With TRUONGPAPER_SMOKE_PROBE=1 on Windows it also verifies the Progman desktop window is found.
-cd src-tauri && cargo run --example wallpaper_smoke
+# TRUONGPAPER_SMOKE_PROBE=1 (Windows) also verifies the Progman desktop window is found.
+TRUONGPAPER_SMOKE_PROBE=1 cargo run --example wallpaper_smoke
 ```
 
 ## CI and releases
@@ -208,12 +222,12 @@ cd src-tauri && cargo run --example wallpaper_smoke
 Pull requests and pushes to `main` run:
 
 1. Vitest unit tests, a TypeScript check and a production frontend build.
-2. macOS and Windows builds: `DepotDownloader` sidecar bundling, Rust tests and installer packaging.
+2. macOS and Windows builds: `DepotDownloader` sidecar bundling, the mandatory Rust gates (`cargo +1.94.0 fmt --all -- --check` and `cargo +1.94.0 clippy --workspace --all-targets --locked -- -D warnings` on the pinned 1.94.0 toolchain — formatting drift or any clippy warning fails the build), Rust tests and installer packaging.
 3. A Windows wallpaper smoke test that initializes a `wgpu` adapter, compiles the compositor shaders and locates the `Progman` desktop window, failing the build if either step breaks.
 
-Pushes to `main` produce test installers in the Actions artifacts. After desktop acceptance testing, manually run **CI** on `main` with **publish** enabled to publish a GitHub Release `v<major>.<minor>.<run number>` containing `TruongPaper-macOS.dmg`, `TruongPaper-Windows-Setup.exe`, the macOS updater archive (`TruongPaper-macOS.app.tar.gz`), `latest.json` (with the update signatures) and `SHA256SUMS`. The release notes are generated from the commit messages since the previous release, and the same list appears in the app's update prompt. Installed apps pick up the new version through `latest.json`. Pull requests and ordinary pushes never publish.
+Pushes to `main` produce test installers in the Actions artifacts. After desktop acceptance testing, manually run **CI** on `main` with **publish** enabled to publish a GitHub Release `v<major>.<minor>.<run number>` containing `TruongPaper-macOS.dmg`, `TruongPaper-Windows-Setup.exe`, the macOS updater archive (`TruongPaper-macOS.app.tar.gz`), `latest.json` (with the update signatures) and `SHA256SUMS`. The release notes are generated from the commit messages since the previous release, and the same list appears in **Settings › Updates** when a user checks for updates. Installed apps find the new version through `latest.json` only when the user chooses **Check for Updates** there — there is no automatic daily or startup check, and no **Settings › About** update section. Pull requests and ordinary pushes never publish, and pull-request builds are unsigned (code-signing secrets are gated to non-`pull_request` events).
 
-The updater signing key is stored as the `TAURI_SIGNING_PRIVATE_KEY` repository secret. Builds without it (such as fork pull requests) still produce installers, just without update signatures. GitHub Actions are pinned to commit SHAs, and Dependabot checks them weekly.
+The updater signing key is stored as the `TAURI_SIGNING_PRIVATE_KEY` repository secret. Non-pull-request builds (pushes to `main` and manual `workflow_dispatch` runs) hard-fail when that secret is absent, so they never silently produce unsigned updater artifacts. Only pull-request builds — including fork pull requests, where signing secrets are unavailable — produce unsigned installers, just without update signatures. GitHub Actions are pinned to commit SHAs, and Dependabot checks them weekly.
 
 ## Repository layout
 

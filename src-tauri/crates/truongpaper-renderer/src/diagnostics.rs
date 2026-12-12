@@ -9,9 +9,24 @@ pub struct DiagnosticsLog {
 }
 
 impl DiagnosticsLog {
-    /// Adds `msg` unless it is empty, already present or the cap is reached.
+    /// Adds `msg` unless it is empty, already present or the cap is reached. Overlong
+    /// messages are truncated so a pathological path or shader dump cannot bloat the log.
     pub fn push(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
+        let mut msg = msg.into();
+        if msg.len() > 1024 {
+            let mut end = 1024;
+            while !msg.is_char_boundary(end) {
+                end -= 1;
+            }
+            msg.truncate(end);
+            msg.push('…');
+            // `truncate` keeps the original capacity: shrink so a
+            // pathological overlong message does not retain its full-size
+            // buffer for the log's lifetime (50 entries).
+            if msg.capacity() > msg.len() {
+                msg.shrink_to_fit();
+            }
+        }
         if msg.is_empty() || self.items.len() >= MAX_DIAGNOSTICS || self.items.contains(&msg) {
             return;
         }

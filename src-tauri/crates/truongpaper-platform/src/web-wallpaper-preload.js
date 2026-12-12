@@ -3,60 +3,1442 @@
   'use strict';
 
   const audioCallbacks = [];
+  const audioErrorCounts = new Map();
   window.__truongpaper_fps_limit = 60;
 
   // 1. Wallpaper Engine Audio Listener Registration (128-float array: 0..63 Left, 64..127 Right)
+  // Returns an unsubscribe function (Wallpaper Engine ignores the return value).
+  // Registrations are objects, not bare callbacks: the registration object is
+  // the epoch token an unsubscribe closure acts on. A stale unsubscribe (from
+  // an earlier registration of the same callback, called again after the
+  // callback re-registered) must be a no-op rather than removing the newer
+  // registration the way an `indexOf(callback)` lookup would.
+  // Wallpaper Engine keeps a SINGLE audio listener: a new registration
+  // replaces the previous one (the superseded callback never fires
+  // again), rather than accumulating distinct callbacks that all fire.
+  // Replacement invalidates the old registration object first, so its
+  // unsubscribe closure stays a no-op against the new registration.
   window.wallpaperRegisterAudioListener = function (callback) {
-    if (typeof callback === 'function' && !audioCallbacks.includes(callback)) {
-      audioCallbacks.push(callback);
+    if (typeof callback !== 'function') return function () {};
+    for (const old of audioCallbacks) {
+      old.active = false;
+      audioErrorCounts.delete(old.callback);
     }
+    audioCallbacks.length = 0;
+    const reg = { callback, active: true };
+    audioCallbacks.push(reg);
+    return function () {
+      if (!reg.active) return;
+      reg.active = false;
+      const at = audioCallbacks.indexOf(reg);
+      if (at >= 0) audioCallbacks.splice(at, 1);
+      audioErrorCounts.delete(callback);
+    };
   };
 
   // Called by Rust backend at 60 Hz with a 128-element Array<number>
   window.__truongpaper_dispatch_audio = function (stereo128Array) {
-    for (let i = 0; i < audioCallbacks.length; i++) {
+    // Iterate a snapshot copy: callbacks may register/unregister (or throw and be
+    // pruned) during dispatch, which would corrupt live-array index iteration.
+    // Each snapshot entry's live registration is rechecked before it is
+    // called: an earlier callback in this same dispatch may have
+    // unsubscribed a later one (or pruned it after repeated errors), and a
+    // registration removed mid-dispatch must not still fire this frame.
+    const snapshot = audioCallbacks.slice().reverse();
+    for (const reg of snapshot) {
+      if (!reg.active || !audioCallbacks.includes(reg)) continue;
+      const cb = reg.callback;
       try {
-        audioCallbacks[i](stereo128Array);
+        cb(stereo128Array);
+        audioErrorCounts.delete(cb);
       } catch (err) {
-        console.error('[TruongPaper WebBridge] Audio callback error:', err);
+        // A consistently throwing listener is pruned after 3 strikes instead of spamming
+        // the console (and burning frame time) forever; fresh closures from re-init are
+        // new registrations and get their own budget.
+        const n = (audioErrorCounts.get(cb) || 0) + 1;
+        if (n >= 3) {
+          reg.active = false;
+          const at = audioCallbacks.indexOf(reg);
+          if (at >= 0) audioCallbacks.splice(at, 1);
+          audioErrorCounts.delete(cb);
+          console.error('[TruongPaper WebBridge] Audio callback removed after repeated errors:', err);
+        } else {
+          audioErrorCounts.set(cb, n);
+          console.error('[TruongPaper WebBridge] Audio callback error:', err);
+        }
       }
     }
   };
 
-  // 2. Called by Rust backend on startup and whenever user changes a property in PropertyInspector
+  // 2. Property listener with buffering: the Rust backend fires dispatches fire-and-forget
+  // (initial props once at page load, then live deltas), but a page may install its
+  // listener asynchronously. Cache the merged payloads and replay them when a listener is
+  // assigned, instead of dropping everything that arrived before it existed.
+  let cachedProps = null;
+  let cachedGeneral = null;
+  let propertyListener = undefined;
+  // Copy own enumerable keys via defineProperty (never plain assignment /
+  // Object.assign): an own `__proto__` key from JSON must stay an own data
+  // property instead of invoking Object.prototype's __proto__ setter and
+  // replacing the target's prototype (losing the property entirely).
+  const hasOwnKey = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+  // Realm-tolerant `Object.prototype` check (a payload object literal
+  // evaluated in another realm carries that realm's `Object.prototype`):
+  // the object prototype is the null-prototyped object whose own
+  // `constructor`'s `prototype` points back at it.
+  const isObjectPrototype = (candidate) => {
+    if (candidate === Object.prototype) return true;
+    if (!candidate || typeof candidate !== 'object') return false;
+    try {
+      return Object.getPrototypeOf(candidate) === null
+        && hasOwnKey(candidate, 'constructor')
+        && typeof candidate.constructor === 'function'
+        && candidate.constructor.prototype === candidate;
+    } catch (err) { return false; }
+  };
+  // A `__proto__` entry in a JS object *literal* — and the Rust dispatch
+  // embeds the JSON payload as a literal
+  // (`__truongpaper_dispatch_properties({...}, null)`) — creates no own key:
+  // with an object/array value it sets the object's prototype instead, so
+  // `Object.keys`/`getOwnPropertyNames` never see it and the property would
+  // silently drop out of the cache merge and every delivery. (The
+  // files-by-prop snapshot below already recovers an array prototype the
+  // same way.) Recover that lost value from the prototype when it is data:
+  // a non-null object that is neither `Object.prototype` nor a genuine
+  // prototype object of a builtin/class (whose `constructor.prototype`
+  // points back at it), and that is itself plain data (array, or a plain
+  // object's prototype chain). A primitive/`null` literal `__proto__` value
+  // never reaches the prototype (ignored / null-proto, indistinguishable
+  // from `Object.create(null)`) and stays unrecoverable at this layer.
+  // Returns `undefined` when there is nothing to recover (a recovered value
+  // is always an object, so `undefined` is unambiguous).
+  const recoveredProtoValue = (source) => {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
+    if (hasOwnKey(source, '__proto__')) return undefined;
+    let proto;
+    try { proto = Object.getPrototypeOf(source); } catch (err) { return undefined; }
+    if (!proto || (typeof proto !== 'object' && typeof proto !== 'function')) return undefined;
+    if (isObjectPrototype(proto)) return undefined;
+    try {
+      const ctor = proto.constructor;
+      if (ctor && ctor.prototype === proto) return undefined;
+    } catch (err) { return undefined; }
+    if (Array.isArray(proto)) return proto;
+    let protoProto;
+    try { protoProto = Object.getPrototypeOf(proto); } catch (err) { return undefined; }
+    if (protoProto !== null && !isObjectPrototype(protoProto)) return undefined;
+    return proto;
+  };
+  // Own enumerable string keys (the `Object.keys` set, via
+  // `getOwnPropertyNames` + descriptor check so a non-enumerable own key is
+  // still excluded), plus a recovered literal `__proto__` (above) appended
+  // when present.
+  const payloadOwnKeys = (source) => {
+    if (!source || typeof source !== 'object') return [];
+    const keys = [];
+    for (const key of Object.getOwnPropertyNames(source)) {
+      const desc = Object.getOwnPropertyDescriptor(source, key);
+      if (desc && desc.enumerable) keys.push(key);
+    }
+    if (recoveredProtoValue(source) !== undefined) keys.push('__proto__');
+    return keys;
+  };
+  // Descriptor-safe value read for a payload key: a data descriptor's value
+  // is taken without invoking anything; an accessor goes through the normal
+  // read (the historical behavior); a recovered `__proto__` reads from the
+  // prototype.
+  const payloadOwnValue = (source, key) => {
+    if (key === '__proto__' && !hasOwnKey(source, key)) return recoveredProtoValue(source);
+    const desc = Object.getOwnPropertyDescriptor(source, key);
+    if (desc && 'value' in desc) return desc.value;
+    return source[key];
+  };
+  const assignOwnKeys = (target, source) => {
+    if (!source || typeof source !== 'object') return target;
+    for (const key of payloadOwnKeys(source)) {
+      Object.defineProperty(target, key, {
+        value: payloadOwnValue(source, key),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return target;
+  };
+  // Deep copy handed to a callback on each delivery (regular dispatch and
+  // every replay path): delivery records keep the original payload identity
+  // for dedupe, while the callback receives its own copy — deep, not just
+  // top-level — so a callback mutating a nested value (e.g.
+  // `payload.x.value = ...`, the shape of every user-property entry) cannot
+  // corrupt the buffered `cachedProps`/`cachedGeneral` objects later replays
+  // are built from, whose nested `{value}` wrappers the merge shares with
+  // the dispatched delta. Bounded (depth/node budget; subtrees past the
+  // budget are shared as-is) and cycle-safe (one clone per source object,
+  // so cycles and shared references stay consistent within a delivery).
+  // Only plain data is cloned (arrays, plain objects — including ones
+  // carrying a recovered literal `__proto__`, which arrive with a data
+  // object as their prototype); class instances and other builtins pass by
+  // reference, as payloads are JSON-shaped data. `Date`/`RegExp` values are
+  // cloned as themselves.
+  const PAYLOAD_COPY_MAX_DEPTH = 32;
+  const PAYLOAD_COPY_MAX_NODES = 10000;
+  const copyPayloadForDelivery = (payload) => {
+    if (!payload || typeof payload !== 'object') return payload;
+    const seen = new Map();
+    let nodes = 0;
+    const cloneValue = (value, depth) => {
+      if (!value || typeof value !== 'object') return value;
+      if (seen.has(value)) return seen.get(value);
+      if (depth > PAYLOAD_COPY_MAX_DEPTH || ++nodes > PAYLOAD_COPY_MAX_NODES) return value;
+      try {
+        // Tag-based (not `instanceof`) so cross-realm Dates/RegExps clone too.
+        const tag = Object.prototype.toString.call(value);
+        if (tag === '[object Date]') {
+          const copy = new Date(value.getTime());
+          seen.set(value, copy);
+          return copy;
+        }
+        if (tag === '[object RegExp]') {
+          const copy = new RegExp(value.source, value.flags);
+          seen.set(value, copy);
+          return copy;
+        }
+      } catch (err) { /* exotic value: fall through to the plain-object path */ }
+      if (Array.isArray(value)) {
+        const copy = [];
+        seen.set(value, copy);
+        for (let i = 0; i < value.length; i++) {
+          if (i in value) copy[i] = cloneValue(value[i], depth + 1);
+        }
+        return copy;
+      }
+      let proto;
+      try { proto = Object.getPrototypeOf(value); } catch (err) { return value; }
+      const cloneable =
+        proto === null || isObjectPrototype(proto) || recoveredProtoValue(value) !== undefined;
+      if (!cloneable) return value;
+      const copy = {};
+      seen.set(value, copy);
+      for (const key of payloadOwnKeys(value)) {
+        let nested;
+        try {
+          nested = payloadOwnValue(value, key);
+        } catch (err) {
+          continue; // a throwing accessor must not break delivery of the rest
+        }
+        Object.defineProperty(copy, key, {
+          value: cloneValue(nested, depth + 1),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+      return copy;
+    };
+    return cloneValue(payload, 0);
+  };
+  // Materialize a dispatched payload as a fresh plain object graph with any
+  // literal-arrived `__proto__` (at any depth) as own keys: deep copy for
+  // plain JSON-shaped payloads (preserving cycles/shared references within
+  // the payload), shallow own-key rebuild otherwise.
+  const normalizePayloadForDispatch = (payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+    let proto;
+    try { proto = Object.getPrototypeOf(payload); } catch (err) { return assignOwnKeys({}, payload); }
+    const plain =
+      proto === null || isObjectPrototype(proto) || recoveredProtoValue(payload) !== undefined;
+    return plain ? copyPayloadForDelivery(payload) : assignOwnKeys({}, payload);
+  };
+  // Successful deliveries per listener+method: a small bounded set of
+  // {fn, payload} pairs (by identity), so the late-appearance watcher below
+  // can replay a buffered payload to a newly-appearing method exactly once —
+  // never duplicating a delivery the setter/dispatch path already made with
+  // that same payload object, and never re-delivering to a method that
+  // returns (A -> B -> A) while the same payload is still buffered (a single
+  // remembered pair per method forgot A as soon as B was delivered to).
+  // Records are keyed by fn identity (WeakMaps listener -> fn -> method):
+  // deliveries to other methods no longer evict, in FIFO order, the record
+  // of a still-reachable stable method (only that fn's own oldest payloads
+  // are dropped past the per-fn bound, LRU-touched on a match), and a record
+  // disappears only when the fn itself becomes unreachable. A re-registered
+  // fn that is still reachable therefore still matches its earlier delivery.
+  const lastDelivered = new WeakMap();
+  const DELIVERED_SET_LIMIT = 32;
+  let deliverySeq = 0;
+  const recordDelivery = (listener, name, fn, payload) => {
+    try {
+      let byFn = lastDelivered.get(listener);
+      if (!byFn) {
+        byFn = new WeakMap();
+        lastDelivered.set(listener, byFn);
+      }
+      // Fallback wrappers (defined below) deliver through the resolved
+      // method they forward to: record under that unwrapped fn, not the
+      // wrapper, so watcher/setter replays resolving to the unwrapped fn
+      // match this delivery. Call sites that resolve the wrapper here
+      // before calling pass the resolved fn already (no-op then).
+      let keyFn = fn;
+      if (isFallbackWrapper(fn)) {
+        const unwrapped = unwrapFallbackWrapper(fn);
+        if (unwrapped && (typeof unwrapped === 'function' || typeof unwrapped === 'object')) {
+          keyFn = unwrapped;
+        }
+      }
+      let rec = byFn.get(keyFn);
+      if (!rec) {
+        rec = {};
+        byFn.set(keyFn, rec);
+      }
+      let entries = rec[name];
+      if (!Array.isArray(entries)) {
+        entries = [];
+        rec[name] = entries;
+      }
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].payload === payload) entries.splice(i, 1);
+      }
+      entries.push({ payload, seq: ++deliverySeq });
+      while (entries.length > DELIVERED_SET_LIMIT) entries.shift();
+    } catch (err) { /* non-object listener/fn: delivery tracking is best-effort */ }
+  };
+  const deliveredEntries = (listener, name, fn) => {
+    try {
+      const byFn = lastDelivered.get(listener);
+      // Match the key `recordDelivery` stored under (see there): a fallback
+      // wrapper resolves to its unwrapped fn.
+      let keyFn = fn;
+      if (isFallbackWrapper(fn)) {
+        const unwrapped = unwrapFallbackWrapper(fn);
+        if (unwrapped && (typeof unwrapped === 'function' || typeof unwrapped === 'object')) {
+          keyFn = unwrapped;
+        }
+      }
+      const rec = byFn && byFn.get(keyFn);
+      const entries = rec && rec[name];
+      return Array.isArray(entries) ? entries : undefined;
+    } catch (err) {
+      return undefined;
+    }
+  };
+  // Whether recorded `candidates` (payload objects actually delivered)
+  // collectively cover every key of `payload` with an identical value. This
+  // is the key-accurate form of dedupe: a fn that received {a} and later
+  // {b} as separate deltas has received the merged {a,b}, while a fn that
+  // received only {b} has not — identity-only matching against the merged
+  // object cannot tell those cases apart.
+  const payloadCoveredBy = (payload, candidates) => {
+    if (!payload || typeof payload !== 'object' || !candidates.length) return false;
+    // `payloadOwnKeys` (not `Object.keys`) so a literal-arrived `__proto__`
+    // recovered from the prototype counts as a key that must be covered,
+    // and `payloadOwnValue` so both sides read it descriptor-safely.
+    const keys = payloadOwnKeys(payload);
+    if (!keys.length) return false;
+    return keys.every((key) => candidates.some((c) =>
+      !!c && typeof c === 'object'
+      && payloadOwnKeys(c).includes(key)
+      && Object.is(payloadOwnValue(c, key), payloadOwnValue(payload, key))));
+  };
+  const deliveredMatches = (listener, name, fn, payload) => {
+    const entries = deliveredEntries(listener, name, fn);
+    if (!entries || !entries.length) return false;
+    const at = entries.findIndex((e) => e.payload === payload);
+    if (at >= 0) {
+      // LRU touch (sequence preserved): a matched re-registration keeps this
+      // payload at the recent end of this fn's own list.
+      entries.push(entries.splice(at, 1)[0]);
+      return true;
+    }
+    // General properties are wholesale replacements (`cachedGeneral` is
+    // replaced, never merged), so collective key coverage must not claim
+    // this fn received the current wholesale payload: it may only have
+    // received earlier wholesale payloads whose keys/values happen to
+    // cover it (e.g. `{a}` then `{b}` vs a later `{a,b}` it never got).
+    // Exact payload identity only for general; collective coverage is
+    // sound only for merged property deltas.
+    if (name === 'applyGeneralProperties') return false;
+    return payloadCoveredBy(payload, entries.map((e) => e.payload));
+  };
+  // Whether this fn+payload was recorded *after* `sinceSeq` — i.e. during the
+  // dispatch currently in progress, not by an earlier dispatch that happens
+  // to reuse the same payload object.
+  const deliveredMatchesSince = (listener, name, fn, payload, sinceSeq) => {
+    const entries = deliveredEntries(listener, name, fn);
+    return !!entries && entries.some((e) => e.payload === payload && e.seq > sinceSeq);
+  };
+  // Payloads recorded per listener+method (bounded list), regardless of the
+  // function identity they replayed to. A getter that returns a fresh bound
+  // function on every access defeats fn-identity dedupe (the resolved fn
+  // differs every 50 ms tick); the watcher still replays at most once per
+  // covered payload per method unless the payload itself changed. Matching
+  // is by identity or key coverage (`payloadCoveredBy`) over the recorded
+  // payloads, so a regular dispatch records only the delta actually passed
+  // (not the merged buffered payload) without losing suppression once the
+  // recorded deltas collectively cover the merged payload.
+  const watcherReplayed = new WeakMap();
+  const watcherReplayMatches = (listener, name, payload) => {
+    try {
+      const rec = watcherReplayed.get(listener);
+      const recorded = rec && rec[name];
+      if (!Array.isArray(recorded) || !recorded.length) return false;
+      if (recorded.some((e) => e && e.payload === payload)) return true;
+      // Wholesale general payloads: exact identity only (see
+      // `deliveredMatches`); collective coverage only for merged deltas.
+      if (name === 'applyGeneralProperties') return false;
+      return payloadCoveredBy(payload, recorded.map((e) => e && e.payload));
+    } catch (err) {
+      return false;
+    }
+  };
+  // Whether a watcher-replay delivery of `payload` was recorded after
+  // `sinceSeq` (i.e. during the dispatch currently in progress). Records
+  // carry the shared delivery sequence so the in-dispatch guard in
+  // `deliverProperties` can recognise a replay made by a callback earlier
+  // in the same dispatch even when the method resolves to a fresh fn
+  // identity on every access (per-fn records can never match there).
+  const watcherReplayMatchesSince = (listener, name, payload, sinceSeq) => {
+    try {
+      const rec = watcherReplayed.get(listener);
+      const recorded = rec && rec[name];
+      if (!Array.isArray(recorded) || !recorded.length) return false;
+      const since = recorded.filter((e) => e && e.seq > sinceSeq);
+      if (!since.length) return false;
+      if (since.some((e) => e.payload === payload)) return true;
+      if (name === 'applyGeneralProperties') return false;
+      return payloadCoveredBy(payload, since.map((e) => e.payload));
+    } catch (err) {
+      return false;
+    }
+  };
+  const recordWatcherReplay = (listener, name, payload) => {
+    try {
+      let rec = watcherReplayed.get(listener);
+      if (!rec) {
+        rec = {};
+        watcherReplayed.set(listener, rec);
+      }
+      let recorded = rec[name];
+      if (!Array.isArray(recorded)) {
+        recorded = [];
+        rec[name] = recorded;
+      }
+      const at = recorded.findIndex((e) => e && e.payload === payload);
+      if (at >= 0) recorded.splice(at, 1);
+      recorded.push({ payload, seq: ++deliverySeq });
+      while (recorded.length > DELIVERED_SET_LIMIT) recorded.shift();
+    } catch (err) { /* best-effort, as above */ }
+  };
+  // Listeners already instrumented, by object identity. A WeakSet needs no
+  // property on the listener, so it also covers frozen/non-extensible
+  // listeners whose marker property cannot be defined (those previously
+  // accumulated a fresh pair of watchers on every assignment).
+  const instrumentedListeners = new WeakSet();
+  // Active watcher count per listener (one watcher per method, so normally
+  // two), plus a per-method liveness token (`live[name]`) held by the one
+  // active watcher for that method. A stopping watcher must not delete the
+  // shared instrumented WeakSet entry/marker while its sibling watcher for
+  // the same listener is still active: the entry is cleared only when the
+  // last watcher for that listener stops (refcount reaches zero). The
+  // per-method token is what makes the dead watcher's method rewatchable
+  // in that window: on stop only its own token is cleared, the entry and
+  // the sibling's token stay, and a later reassignment of the same
+  // listener re-instruments (restarting just the dead method's watcher)
+  // instead of seeing the retained entry and giving up on that method.
+  const listenerWatcherCounts = new WeakMap();
+  // Per-listener method boxes (`own` below), kept across a watcher
+  // stop/reassignment cycle: reusing the same box preserves whether the
+  // method was an own assignment or a prototype method. Recapturing on
+  // re-instrumentation would call the getter once and freeze whatever it
+  // returned (e.g. a prototype method) as an own value forever, so later
+  // prototype replacements would never be seen again.
+  const listenerMethodOwn = new WeakMap();
+  // `consultDelivered` (setter replay only): skip a method that already
+  // received this exact buffered payload (see `deliveredMatches`), so
+  // re-assigning the same listener (A -> B -> A) does not re-deliver.
+  // Regular dispatches pass no flag and always deliver.
+  const deliverProperties = (propsPayload, generalSettings, consultDelivered) => {
+    // Capture the listener once at dispatch start: both methods go to the
+    // same snapshot even if the first callback reassigns
+    // `wallpaperPropertyListener` mid-dispatch.
+    const listener = propertyListener;
+    if (!listener) return;
+    const dispatchStartSeq = deliverySeq;
+    for (const [name, payload] of [
+      ['applyUserProperties', propsPayload],
+      ['applyGeneralProperties', generalSettings],
+    ]) {
+      if (!payload) continue;
+      // Two payload identities are in play. Both delivery records (per-fn
+      // and the fn-agnostic watcher marker) must name only what was
+      // actually called with (`payload`): on a regular dispatch that is
+      // just the delta, so recording the merged `cachedProps` would falsely
+      // claim this fn received keys it never saw (e.g. a method installed
+      // after an earlier dispatch) and watcher/setter replay would then
+      // wrongly suppress the merged payload it still needs. Matching keys
+      // off identity *or* collective key coverage (`payloadCoveredBy`)
+      // keeps suppression accurate once the recorded deltas do collectively
+      // cover the merged payload. `deliveredPayload` (merged buffered
+      // payload: `cachedProps`/`cachedGeneral`) is retained only for the
+      // consult checks and for throw-attempt marking below. (On the
+      // setter-replay path `payload` already is the merged payload, so the
+      // two coincide there.)
+      const deliveredPayload =
+        name === 'applyUserProperties' ? (cachedProps || payload) : (cachedGeneral || payload);
+      let fn;
+      let effectiveFn;
+      try {
+        // Resolve the method at call time through the listener's getter on
+        // every dispatch — never a function snapshot captured earlier, so a
+        // method replaced on the instance/prototype since is the one called.
+        // The read is inside the try: a throwing getter for one method must
+        // not break delivery of the other.
+        fn = listener[name];
+        if (typeof fn !== 'function') continue;
+        // A fallback wrapper forwards to its resolved method: consult and
+        // record deliveries under that unwrapped fn (watcher/setter
+        // replays resolve to it), not under the wrapper identity.
+        effectiveFn = effectiveListenerFn(listener, name, fn);
+        if (consultDelivered && deliveredMatches(listener, name, effectiveFn, deliveredPayload)) continue;
+        if (consultDelivered && watcherReplayMatches(listener, name, deliveredPayload)) {
+          // Fn-agnostic suppression is only sound for an unstable method
+          // identity (a getter returning a fresh bound fn per access, whose
+          // per-fn delivered record can never match). A STABLE fn that has
+          // not received this payload — e.g. a replacement installed while
+          // this listener was inactive and its watcher stopped — must still
+          // receive the buffered payload on reassignment: the earlier fn's
+          // delivery does not count for it. Detect fresh-per-access by
+          // re-resolving; identical identity means stable, so fall through.
+          let freshPerAccess = false;
+          try { freshPerAccess = listener[name] !== fn; } catch (err) { freshPerAccess = false; }
+          if (freshPerAccess) continue;
+        }
+        // Regular dispatch only suppresses a delivery already made *during
+        // this dispatch*: e.g. the applyUserProperties call above assigned
+        // applyGeneralProperties, whose accessor replay delivered this same
+        // general payload (recorded by replay) to this same fn before the
+        // outer loop reached general properties. An identical payload
+        // recorded by an earlier dispatch does not suppress (regular
+        // dispatches always deliver), hence the sequence guard.
+        if (!consultDelivered) {
+          if (deliveredMatchesSince(listener, name, effectiveFn, payload, dispatchStartSeq)) continue;
+          // Fresh-bound getter: the replay above recorded under the fn
+          // resolved *then*; this access resolved a different bound fn, so
+          // the per-fn check misses it. The fn-agnostic watcher record from
+          // this dispatch plus a fresh-per-access re-resolve identifies the
+          // same method slot and suppresses the duplicate general payload.
+          // A fallback wrapper is the same slot under its unwrapped fn.
+          if (watcherReplayMatchesSince(listener, name, payload, dispatchStartSeq)) {
+            const unwrapped = unwrapFallbackWrapper(fn);
+            if (unwrapped && unwrapped !== fn) continue;
+            let freshPerAccess = false;
+            try { freshPerAccess = listener[name] !== fn; } catch (err) { freshPerAccess = false; }
+            if (freshPerAccess) continue;
+          }
+        }
+        // Record the attempt BEFORE invoking the callback: a callback that
+        // reentrantly reassigns the same listener/method triggers setter
+        // replay synchronously, and that inner replay must see this attempt
+        // (per-fn and fn-agnostic records, exact payload passed) instead of
+        // duplicate-applying. On throw the catch below keeps/adds the
+        // attempt records per the round-13 semantics there.
+        recordDelivery(listener, name, effectiveFn, payload);
+        // Also record the watcher-replay marker (shared dedupe): a getter
+        // returning a fresh bound function per access defeats fn-identity
+        // `deliveredMatches` in the watcher, and without this marker the
+        // watcher would replay the same payload again on its next tick.
+        // Recorded with the exact payload passed, like the per-fn record.
+        recordWatcherReplay(listener, name, payload);
+        fn.call(listener, copyPayloadForDelivery(payload));
+      } catch (err) {
+        // Mark the attempt per-fn (like accessor replay) as well as
+        // fn-agnostically (per method name): a stable throwing fn must not
+        // be retried with the same payload by watcher/setter replay, and a
+        // throwing fresh-bound method is not retried every watcher tick.
+        // Success records only the delta actually passed, but a throw also
+        // records the merged buffered payload: watcher/setter replay checks
+        // that identity, and retrying a throwing method with the buffered
+        // payload would duplicate its partial init.
+        // Only a function that actually existed (and was called) earns a
+        // watcher record: a getter that threw before yielding any fn must
+        // not mark this payload as attempted for the method.
+        if (typeof fn === 'function') {
+          const recordFn = typeof effectiveFn === 'function' ? effectiveFn : fn;
+          recordDelivery(listener, name, recordFn, payload);
+          if (deliveredPayload !== payload) recordDelivery(listener, name, recordFn, deliveredPayload);
+          recordWatcherReplay(listener, name, payload);
+          if (deliveredPayload !== payload) recordWatcherReplay(listener, name, deliveredPayload);
+        }
+        console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
+      }
+    }
+  };
+  // A page may assign the listener object first and attach `applyUserProperties`
+  // (or `applyGeneralProperties`) to that existing object only later; assignment-
+  // time replay alone would then never deliver the buffered payloads. Instrument
+  // both methods with accessor properties so attaching a method later also
+  // replays the corresponding buffered payload.
+  // Tags marking our assignment-fallback wrappers (see the fallback in
+  // `instrumentPropertyListener`). A wrapper captures the previous method
+  // at install time; on re-instrumentation of a sealed listener (whose
+  // accessor marker/wrappers survive a watcher stop) that captured value
+  // can be an earlier wrapper of ours, and two such wrappers calling each
+  // other's resolved current method mutually recurse. Tagged wrappers are
+  // therefore always unwrapped to the first non-wrapper up the chain —
+  // both when capturing `previous` and when resolving at call time.
+  const FALLBACK_WRAPPER_MARK = '__truongpaperFallbackWrapper';
+  const FALLBACK_WRAPPER_PREV = '__truongpaperFallbackPrev';
+  const isFallbackWrapper = (fn) => {
+    try { return typeof fn === 'function' && fn[FALLBACK_WRAPPER_MARK] === true; }
+    catch (err) { return false; }
+  };
+  const unwrapFallbackWrapper = (fn) => {
+    let current = fn;
+    for (let hops = 0; hops < 32 && isFallbackWrapper(current); hops++) {
+      let prev;
+      try { prev = current[FALLBACK_WRAPPER_PREV]; } catch (err) { return undefined; }
+      if (prev === current) return undefined;
+      current = prev;
+    }
+    return current;
+  };
+  const tagFallbackWrapper = (wrapper, prev) => {
+    try {
+      Object.defineProperty(wrapper, FALLBACK_WRAPPER_MARK, { value: true, configurable: true });
+    } catch (err) { try { wrapper[FALLBACK_WRAPPER_MARK] = true; } catch (e) { /* best-effort */ } }
+    try {
+      Object.defineProperty(wrapper, FALLBACK_WRAPPER_PREV, { value: prev, configurable: true });
+    } catch (err) { try { wrapper[FALLBACK_WRAPPER_PREV] = prev; } catch (e) { /* best-effort */ } }
+    return wrapper;
+  };
+  // The getter a plain read on this listener would invoke from the
+  // prototype chain (first `name` descriptor up the chain wins, mirroring
+  // [[Get]]): only an accessor descriptor there carries a getter. Consulted
+  // live when a prototype setter pair stored a wrapped/bound method that
+  // the corresponding prototype getter returns.
+  const findPrototypeGetter = (listener, name) => {
+    try {
+      let proto = Object.getPrototypeOf(listener);
+      while (proto) {
+        const desc = Object.getOwnPropertyDescriptor(proto, name);
+        if (desc) return typeof desc.get === 'function' ? desc.get : undefined;
+        proto = Object.getPrototypeOf(proto);
+      }
+    } catch (err) { /* exotic prototype chain: no getter to consult */ }
+    return undefined;
+  };
+  // Resolve a listener method *now*, at call time: an own value set through
+  // the accessor wins; otherwise walk the prototype chain (skipping the
+  // listener itself, whose accessor would recurse) so a method replaced on a
+  // prototype after instrumentation is seen, not the snapshot captured when
+  // the accessor was installed.
+  const resolveListenerMethod = (listener, name, own) => {
+    // Live own-descriptor check on every resolve (no stale snapshot): a data
+    // property installed/replaced after instrumentation wins as-is; a foreign
+    // getter is called live; only *our* accessor defers to the own-value box
+    // / prototype walk below. If our accessor was deleted, the stale box is
+    // ignored and the prototype chain decides.
+    let ownDesc;
+    try {
+      ownDesc = Object.getOwnPropertyDescriptor(listener, name);
+    } catch (err) {
+      ownDesc = undefined;
+    }
+    if (ownDesc) {
+      if ('value' in ownDesc) return unwrapFallbackWrapper(ownDesc.value);
+      if (ownDesc.get && ownDesc.get !== own.getter) {
+        try { return unwrapFallbackWrapper(ownDesc.get.call(listener)); }
+        catch (err) { return undefined; }
+      }
+      // Bridge-owned requires BOTH halves of our accessor to still match:
+      // a partial redefinition that kept our getter but replaced/removed
+      // the setter (or vice versa) is not ours as a pair — assignments no
+      // longer flow through our setter into the box, so the box is stale
+      // and must not win. Such a descriptor falls through to the
+      // prototype walk below (and is recaptured on re-instrumentation)
+      // instead of being treated as bridge-owned on the getter alone.
+      const bridgeOwned = !!own.getter
+        && ownDesc.get === own.getter
+        && ownDesc.set === own.setter;
+      if (bridgeOwned) {
+        // A value assigned through our setter (`own.hasOwn`) normally wins
+        // over the original getter captured at instrumentation time: the
+        // page's later assignment replaces the method the getter used to
+        // return. Exception: when that assignment also ran through a
+        // foreign setter (an own `own.sourceGetter` pair, or a prototype
+        // getter/setter pair) that stored a wrapped/bound version readable
+        // via the getter, the getter result is the method a plain read of
+        // the property would now return, so dispatch must use it rather
+        // than the raw boxed assignment. The prototype getter is consulted
+        // only when a prototype setter existed AT ASSIGNMENT TIME (the
+        // `hadPrototypeSetterAtAssignment` flag recorded by our setter):
+        // without a setter then, the assignment never ran through a
+        // foreign setter, so a prototype getter gained/present later must
+        // not override the boxed value. The getter itself is looked up
+        // live. A getter that yields no function (side-effect-only
+        // setter) or throws keeps the boxed value, preserving delivery.
+        if (own.hasOwn) {
+          const effectiveGetter = own.sourceGetter ||
+            (own.sourceSetterFromPrototype && own.hadPrototypeSetterAtAssignment
+              ? findPrototypeGetter(listener, name) : undefined);
+          if (effectiveGetter) {
+            try {
+              const fromGetter = unwrapFallbackWrapper(effectiveGetter.call(listener));
+              if (typeof fromGetter === 'function' && fromGetter !== unwrapFallbackWrapper(own.value)) {
+                return fromGetter;
+              }
+            } catch (err) { /* fall through to the boxed assignment below */ }
+          }
+          return unwrapFallbackWrapper(own.value);
+        }
+        // Our accessor replaced the listener's own getter: call that
+        // original getter live on every resolve instead of the value it
+        // returned at instrumentation time, so later dynamic results
+        // (a getter over mutable state) are seen, not a frozen snapshot.
+        if (own.sourceGetter) {
+          try { return unwrapFallbackWrapper(own.sourceGetter.call(listener)); }
+          catch (err) { return undefined; }
+        }
+      }
+      if (!ownDesc.get) return undefined;
+    }
+    let proto = Object.getPrototypeOf(listener);
+    while (proto) {
+      const desc = Object.getOwnPropertyDescriptor(proto, name);
+      if (desc) {
+        if ('value' in desc) return unwrapFallbackWrapper(desc.value);
+        if (desc.get) {
+          try { return unwrapFallbackWrapper(desc.get.call(listener)); }
+          catch (err) { return undefined; }
+        }
+        return undefined;
+      }
+      proto = Object.getPrototypeOf(proto);
+    }
+    return undefined;
+  };
+  // The setter a plain assignment on this listener would invoke from the
+  // prototype chain: the first `name` descriptor up the chain wins (mirrors
+  // [[Set]]), and only an accessor descriptor there carries a setter worth
+  // preserving. Used when instrumentation installs an own accessor that
+  // would otherwise shadow a prototype setter-only (or getter+setter)
+  // foreign setter and silently discard its side effects.
+  const findPrototypeSetter = (listener, name) => {
+    try {
+      let proto = Object.getPrototypeOf(listener);
+      while (proto) {
+        const desc = Object.getOwnPropertyDescriptor(proto, name);
+        if (desc) return typeof desc.set === 'function' ? desc.set : undefined;
+        proto = Object.getPrototypeOf(proto);
+      }
+    } catch (err) { /* exotic prototype chain: no setter to preserve */ }
+    return undefined;
+  };
+  // The fn a fallback wrapper delivery should be recorded/checked under:
+  // the resolved (unwrapped) method the wrapper forwards to, resolved live
+  // through the listener's method box when available, else the wrapper's
+  // captured previous fn. Non-wrapper fns pass through unchanged.
+  const effectiveListenerFn = (listener, name, fn) => {
+    if (!isFallbackWrapper(fn)) return fn;
+    try {
+      const boxes = listenerMethodOwn.get(listener);
+      const own = boxes && boxes[name];
+      if (own) {
+        const resolved = unwrapFallbackWrapper(resolveListenerMethod(listener, name, own));
+        if (typeof resolved === 'function') return resolved;
+      }
+    } catch (err) { /* fall through to the captured previous fn */ }
+    const unwrapped = unwrapFallbackWrapper(fn);
+    return typeof unwrapped === 'function' ? unwrapped : fn;
+  };
+  // Polls the *resolved* identity of one listener method. This covers the
+  // two late-appearance paths no assignment-time hook can see: a method
+  // appearing on the prototype after the listener was assigned (instance
+  // accessors shadow the prototype, so nothing fires), and a page assignment
+  // overwriting the fallback wrapper (no setter exists on that path). When
+  // the resolved method changes to a function that has not yet received the
+  // current buffered payload, replay that payload to it (once per
+  // fn+payload, via `lastDelivered`). Stops when the listener is replaced.
+  const watchListenerMethod = (listener, name, own) => {
+    // Join this listener's watcher refcount and claim this method's
+    // liveness slot (see `listenerWatcherCounts`) before anything else: a
+    // second watcher for a method that already has a live one is a
+    // duplicate and must not start (no second timer, no extra refcount).
+    let watcherToken = {};
+    try {
+      let rec = listenerWatcherCounts.get(listener);
+      if (!rec) {
+        rec = { count: 0, live: Object.create(null) };
+        listenerWatcherCounts.set(listener, rec);
+      }
+      if (!rec.live) rec.live = Object.create(null);
+      if (rec.live[name]) return;
+      rec.live[name] = watcherToken;
+      rec.count += 1;
+    } catch (err) {
+      watcherToken = null; /* best-effort refcounting/liveness */
+    }
+    let lastSeen;
+    try {
+      lastSeen = resolveListenerMethod(listener, name, own);
+    } catch (err) {
+      lastSeen = undefined;
+    }
+    let stopped = false;
+    const releaseWatcher = (clearInstrumented) => {
+      try {
+        const rec = listenerWatcherCounts.get(listener);
+        if (!rec) return;
+        // Release only this watcher's own liveness slot: with a sibling
+        // active the shared entry stays, and the released method is the
+        // one a reassignment of this listener may rewatch.
+        if (watcherToken && rec.live && rec.live[name] === watcherToken) {
+          delete rec.live[name];
+        }
+        rec.count -= 1;
+        if (rec.count > 0) return; // sibling watcher still active: keep entry
+        listenerWatcherCounts.delete(listener);
+      } catch (err) { return; }
+      if (!clearInstrumented) return;
+      // Last watcher for this listener stopped: allow a later
+      // reassignment of this same listener to be instrumented (and
+      // watched) again — without clearing, the instrumented marker/
+      // WeakSet entry made re-instrumentation a no-op and no watcher
+      // ever restarted.
+      try { instrumentedListeners.delete(listener); } catch (err) { /* best-effort */ }
+      try { delete listener.__truongpaperPropsInstrumented; } catch (err) { /* best-effort */ }
+    };
+    try {
+      const timer = setInterval(() => {
+        try {
+          if (stopped) return;
+          if (propertyListener !== listener) {
+            stopped = true;
+            try { clearInterval(timer); } catch (err) { /* best-effort */ }
+            // Clears the shared instrumented entry only when no sibling
+            // watcher for this listener remains active (refcount).
+            releaseWatcher(true);
+            return;
+          }
+          const current = resolveListenerMethod(listener, name, own);
+          if (current === lastSeen) return;
+          lastSeen = current;
+          if (typeof current !== 'function') return;
+          const payload = name === 'applyUserProperties' ? cachedProps : cachedGeneral;
+          if (!payload) return;
+          if (deliveredMatches(listener, name, current, payload)) return;
+          // A getter returning a fresh bound function per access resolves
+          // to a different identity every tick, so fn-identity dedupe can
+          // never match and the same payload would replay every 50 ms.
+          // Detect that (a second resolve within this tick differs) and
+          // replay at most once per payload per method unless the payload
+          // changed. A stable replacement function resolves identically
+          // twice and still replays whenever it has not received this
+          // payload (above).
+          let freshPerAccess = false;
+          try {
+            freshPerAccess = resolveListenerMethod(listener, name, own) !== current;
+          } catch (err) { freshPerAccess = false; }
+          if (freshPerAccess && watcherReplayMatches(listener, name, payload)) return;
+          try {
+            // Record the attempt before invoking (see `deliverProperties`):
+            // a reentrant reassignment during the callback must not
+            // duplicate-apply via the inner accessor replay.
+            recordDelivery(listener, name, current, payload);
+            recordWatcherReplay(listener, name, payload);
+            current.call(listener, copyPayloadForDelivery(payload));
+          } catch (err) {
+            // Mark the attempt per-fn (like accessor replay) as well as
+            // fn-agnostically (per method name + payload): a throwing
+            // fresh-bound method resolves to a new identity every tick, so
+            // without these markers it would be retried (and log) every
+            // 50 ms with the same payload. It is retried only when the
+            // buffered payload itself changes.
+            recordDelivery(listener, name, current, payload);
+            recordWatcherReplay(listener, name, payload);
+            console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
+          }
+        } catch (err) { /* the watcher must never break the page */ }
+      }, 50);
+    } catch (err) {
+      // No timers in this environment: dispatch-time delivery still works.
+      // This watcher never started, so it must not hold a refcount share.
+      // It never became the active watcher, so it does not clear the
+      // instrumented entry either.
+      stopped = true;
+      releaseWatcher(false);
+    }
+  };
+  const instrumentPropertyListener = (listener) => {
+    if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
+    // Identity-based guard first: a WeakSet entry needs no property on the
+    // listener, so frozen/non-extensible listeners (whose marker property
+    // cannot be defined) are still instrumented exactly once instead of
+    // accumulating a fresh pair of watchers on every assignment. The
+    // watcher clears this entry when it stops (listener replaced), so a
+    // later reassignment of the same listener re-instruments.
+    // Already instrumented with *both* method watchers live: nothing to
+    // do. Instrumented with a watcher dead (it stopped while its sibling
+    // kept the shared entry — see `listenerWatcherCounts`): fall through
+    // so the loop below restarts just the dead method's watcher (and its
+    // accessor/wrapper) while skipping the live method, instead of the
+    // retained WeakSet entry making re-instrumentation a no-op and
+    // leaving that method unwatched for as long as this listener is
+    // active again.
+    let alreadyInstrumented = false;
+    try { alreadyInstrumented = instrumentedListeners.has(listener); } catch (err) { /* WeakSet is best-effort for exotic objects; fall through */ }
+    if (alreadyInstrumented) {
+      let allWatchersLive = false;
+      try {
+        const rec = listenerWatcherCounts.get(listener);
+        allWatchersLive = !!(
+          rec && rec.live
+          && rec.live.applyUserProperties && rec.live.applyGeneralProperties
+        );
+      } catch (err) { /* best-effort liveness check */ }
+      if (allWatchersLive) return;
+    } else {
+      try { instrumentedListeners.add(listener); } catch (err) { /* WeakSet is best-effort for exotic objects; fall through */ }
+    }
+    try {
+      Object.defineProperty(listener, '__truongpaperPropsInstrumented', {
+        configurable: true,
+        value: true,
+      });
+    } catch (err) {
+      // Marker cannot be defined (frozen/non-extensible listener): do NOT abort
+      // instrumentation wholesale — the WeakSet above already tracks this
+      // listener, and each method below is tried anyway (writable existing
+      // methods can still be wrapped by assignment). Assignment-time replay
+      // in the setter of `wallpaperPropertyListener` still applies regardless.
+    }
+    for (const name of ['applyUserProperties', 'applyGeneralProperties']) {
+      // A sibling watcher for this method is still live (re-instrumentation
+      // after the other method's watcher stopped): leave its accessor/
+      // wrapper and watcher exactly as they are — reinstalling either
+      // could duplicate the watcher or strand the live one's box.
+      let watcherLive = false;
+      try {
+        const rec = listenerWatcherCounts.get(listener);
+        watcherLive = !!(rec && rec.live && rec.live[name]);
+      } catch (err) { /* best-effort liveness check */ }
+      if (watcherLive) continue;
+      // Own value assigned through the accessor, if any. Kept in a box so the
+      // assignment fallback's wrapper can share the same call-time resolution.
+      // Reused across re-instrumentation of the same listener (see
+      // `listenerMethodOwn`): a box from an earlier instrumentation already
+      // distinguishes own assignments from prototype methods.
+      let own;
+      try {
+        const boxes = listenerMethodOwn.get(listener);
+        own = boxes && boxes[name];
+      } catch (err) { own = undefined; }
+      if (!own) {
+        own = { hasOwn: false, value: undefined, getter: undefined, sourceGetter: undefined, sourceSetter: undefined, sourceSetterFromPrototype: false, hadPrototypeSetterAtAssignment: false, setter: undefined, callingSourceSetter: false };
+        try {
+          let boxes = listenerMethodOwn.get(listener);
+          if (!boxes) {
+            boxes = {};
+            listenerMethodOwn.set(listener, boxes);
+          }
+          boxes[name] = own;
+        } catch (err) { /* box reuse is best-effort */ }
+      }
+      // Capture (first instrumentation) / recapture (re-instrumentation of a
+      // reused box) a pre-existing *own* method before the accessor below
+      // replaces its descriptor (an own data property shadows the prototype,
+      // so it is the current method; resolveListenerMethod's proto-walk
+      // alone would miss it and return undefined / a prototype method).
+      // Recapture runs whenever the descriptor changed since the box was
+      // filled — a page that deleted our accessor and assigned a new own
+      // method (or a new own getter) must not be hidden behind the box's
+      // stale snapshot when we now overwrite that descriptor. A descriptor
+      // that is still *our* accessor is the one unchanged case: page
+      // assignments then already flowed through our setter into the box,
+      // so the box is kept as-is. Prototype-only methods stay unresolved
+      // here so the getter tracks later prototype changes. An own getter
+      // is never snapshot-called: its function is kept (`sourceGetter`)
+      // and invoked live at every resolve (see resolveListenerMethod).
+      let preserveForeignSetter = false;
+      try {
+        const existing = Object.getOwnPropertyDescriptor(listener, name);
+        if (existing && 'value' in existing) {
+          own.hasOwn = true;
+          own.value = unwrapFallbackWrapper(existing.value);
+          own.sourceGetter = undefined;
+          // An own data property shadows any prototype setter (assignment
+          // never calls it), so there is no foreign setter to preserve.
+          own.sourceSetter = undefined;
+          own.sourceSetterFromPrototype = false;
+          own.hadPrototypeSetterAtAssignment = false;
+        } else if (existing && existing.get && existing.get === own.getter && existing.set !== own.setter) {
+          // Partial redefinition: our getter survived but the setter was
+          // replaced (or removed). Not bridge-owned as a pair (see
+          // `resolveListenerMethod`), so recapture the foreign setter for
+          // the accessor installed below — installing it must not silently
+          // discard the new setter's side effects. The box itself (an
+          // assignment made through our old setter, any source getter) is
+          // preserved; `own.getter`/`own.setter` are refreshed to the new
+          // pair once that installation is verified below.
+          own.sourceSetter = typeof existing.set === 'function' ? existing.set : undefined;
+          own.sourceSetterFromPrototype = false;
+          own.hadPrototypeSetterAtAssignment = false;
+        } else if (existing && existing.get && existing.get !== own.getter) {
+          own.sourceGetter = existing.get;
+          // Getter+setter foreign accessor: installing our accessor below
+          // would discard the foreign setter. Capture it (unless it is a
+          // setter of ours left behind by a mixed redefinition) so our
+          // setter can still run its side effects on assignment.
+          own.sourceSetter = (typeof existing.set === 'function' && existing.set !== own.setter)
+            ? existing.set : undefined;
+          // This setter (if any) came from the listener's own foreign
+          // accessor, which shadows the prototype: never recapture a
+          // prototype setter in its place.
+          own.sourceSetterFromPrototype = false;
+          own.hadPrototypeSetterAtAssignment = false;
+          own.hasOwn = false;
+          own.value = undefined;
+        } else if (existing && !existing.get && existing.set && existing.set !== own.setter) {
+          // Setter-only foreign accessor (not our setter left behind by a
+          // partial getter removal — that case falls through, preserving
+          // the box, and the full accessor below is reinstalled): there is
+          // no getter to capture the method through, so clear the
+          // (possibly stale, reused) box and
+          // preserve the foreign setter below instead of overwriting its
+          // descriptor (see the `preserveForeignSetter` guard).
+          own.hasOwn = false;
+          own.value = undefined;
+          own.sourceGetter = undefined;
+          own.sourceSetter = undefined;
+          own.sourceSetterFromPrototype = false;
+          own.hadPrototypeSetterAtAssignment = false;
+          preserveForeignSetter = true;
+        } else if (!existing) {
+          // No own descriptor on re-instrumentation (our accessor was
+          // deleted, or never installed): clear the reused box entirely —
+          // `hasOwn` plus the stale bridge getter/setter identities, so a
+          // later descriptor reusing the old getter function is not
+          // mistaken for our (both-halves-matching) accessor. The new
+          // pair below reclaims `own.getter`/`own.setter` only once its
+          // installation is descriptor-verified.
+          own.hasOwn = false;
+          own.value = undefined;
+          own.sourceGetter = undefined;
+          own.getter = undefined;
+          own.setter = undefined;
+          // No own descriptor: our accessor shadows any prototype setter
+          // (setter-only or getter+setter). Capture the nearest one so
+          // assignments through our setter still run its side effects;
+          // delivery itself stays via the own-value box. A prototype
+          // getter is not captured: resolve walks the chain live.
+          own.sourceSetter = findPrototypeSetter(listener, name);
+          // Remember this setter came from the prototype so the assignment
+          // path can recapture it if the prototype gains/replaces its
+          // setter after instrumentation (see listenerSetter).
+          own.sourceSetterFromPrototype = true;
+          // No assignment through our setter has happened for this box yet:
+          // a prototype getter may be consulted only once an assignment
+          // actually runs a prototype setter (see listenerSetter).
+          own.hadPrototypeSetterAtAssignment = false;
+        }
+      } catch (err) { /* unreadable descriptor: resolve dynamically below */ }
+      const replay = (fn) => {
+        let payload = null;
+        let targetFn = fn;
+        let effectiveFn = fn;
+        try {
+          // Only the *active* listener replays: an instrumented listener
+          // that has been replaced keeps its setter, and a late assignment
+          // on it must not receive payloads meant for the current listener.
+          if (propertyListener !== listener) return;
+          // Late-attach replay must keep the listener as receiver: pages may
+          // rely on `this` when a method is attached after the payload arrived.
+          // Consult the delivered set first: re-attaching (or re-assigning)
+          // a method that already received this exact buffered payload via
+          // dispatch/the watcher must not deliver it a second time.
+          payload =
+            name === 'applyUserProperties' ? cachedProps :
+            name === 'applyGeneralProperties' ? cachedGeneral : null;
+          if (!payload) return;
+          // If a foreign setter (own pair, or a prototype getter/setter
+          // pair) stored a wrapped/bound fn readable via its getter, replay
+          // to that getter result (see resolveListenerMethod box
+          // precedence), not the raw assigned fn. Skipped while a foreign
+          // setter is on the stack (reentrant inner assignment): that
+          // setter has not run for this fn, so its getter is stale.
+          if ((own.sourceGetter || own.sourceSetterFromPrototype) && !own.callingSourceSetter) {
+            try {
+              const resolved = resolveListenerMethod(listener, name, own);
+              if (typeof resolved === 'function') targetFn = resolved;
+            } catch (err) { /* keep the assigned fn */ }
+          }
+          // Record/check under the unwrapped resolved fn when the target
+          // is a fallback wrapper (e.g. this replay was triggered by the
+          // fallback assignment): the wrapper forwards to that fn, and
+          // outer setter/dispatch replays resolving to it must skip a
+          // payload the wrapper already delivered to it.
+          effectiveFn = effectiveListenerFn(listener, name, targetFn);
+          if (deliveredMatches(listener, name, effectiveFn, payload)) return;
+          // Watcher/fresh-bound guard parity with the setter replay in
+          // `deliverProperties`: a getter returning a fresh bound fn per
+          // access defeats the per-fn check above, so consult the
+          // fn-agnostic watcher record too — suppressing only when a
+          // re-resolve proves this access is fresh-per-access (a stable
+          // replacement fn must still receive this payload).
+          if (watcherReplayMatches(listener, name, payload)) {
+            let freshPerAccess = false;
+            try {
+              const reresolved = resolveListenerMethod(listener, name, own);
+              freshPerAccess = typeof reresolved === 'function' && reresolved !== effectiveFn;
+            } catch (err) { freshPerAccess = false; }
+            if (freshPerAccess) return;
+          }
+          // Record the attempt before invoking (see `deliverProperties`):
+          // a reentrant reassignment of this method during the callback
+          // must not duplicate-apply via the inner replay.
+          recordDelivery(listener, name, effectiveFn, payload);
+          recordWatcherReplay(listener, name, payload);
+          targetFn.call(listener, copyPayloadForDelivery(payload));
+        } catch (err) {
+          // Record the attempt per-fn as well as fn-agnostically: a stable
+          // throwing fn resolved by the watcher on its next tick must not be
+          // invoked a second time with the same payload (its `lastSeen`
+          // change would otherwise replay it, duplicating partial init).
+          if (payload) {
+            recordDelivery(listener, name, effectiveFn, payload);
+            recordWatcherReplay(listener, name, payload);
+          }
+          console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
+        }
+      };
+      if (preserveForeignSetter) {
+        // Do not overwrite the foreign setter-only descriptor (and do not
+        // assign through it either): a write-only method cannot be read
+        // back, so neither our accessor nor the assignment fallback can
+        // discover it. The watcher still notices a later descriptor
+        // replacement (e.g. the page deletes it and assigns a data method).
+        watchListenerMethod(listener, name, own);
+        continue;
+      }
+      try {
+        // Named getter/setter: `own.getter` lets resolveListenerMethod tell
+        // our accessor apart from a foreign/data descriptor installed later.
+        const listenerGetter = function () { return resolveListenerMethod(listener, name, own); };
+        const listenerSetter = function (fn) {
+          own.hasOwn = true;
+          own.value = fn;
+          // Run the shadowed foreign setter (own getter+setter's setter, or
+          // the nearest prototype setter) for its side effects: without
+          // this, installing our accessor would silently discard them.
+          // Delivery stays via the box above, so a side-effect-only foreign
+          // setter cannot break it. The reentry guard covers a foreign
+          // setter that assigns this same property. A throwing foreign
+          // setter is logged, not allowed to break replay below.
+          // A prototype setter captured at instrumentation time may since
+          // have been added/replaced on the prototype: when the captured
+          // setter came from the prototype (or none existed then), re-resolve
+          // it on every assignment instead of trusting the stale capture.
+          let sourceSetter = own.sourceSetter;
+          if (own.sourceSetterFromPrototype) {
+            sourceSetter = findPrototypeSetter(listener, name);
+            own.sourceSetter = sourceSetter;
+            // Captured-at-assignment flag for resolveListenerMethod: the
+            // prototype getter is consulted only when a prototype setter
+            // existed for THIS assignment (resolved live just now), not
+            // merely because one exists when the method is later read.
+            own.hadPrototypeSetterAtAssignment = typeof sourceSetter === 'function';
+          }
+          if (sourceSetter && sourceSetter !== listenerSetter && !own.callingSourceSetter) {
+            own.callingSourceSetter = true;
+            try {
+              sourceSetter.call(listener, fn);
+            } catch (err) {
+              console.error('[TruongPaper WebBridge] ' + name + ' setter error:', err);
+            } finally {
+              own.callingSourceSetter = false;
+            }
+          }
+          // Reentrant assignment during the foreign setter replaced the box
+          // (and the inner setter already replayed the newer fn): the outer
+          // assignment is superseded and must not replay its stale fn.
+          if (!own.hasOwn || own.value !== fn) return;
+          if (typeof fn !== 'function') return;
+          replay(fn);
+        };
+        Object.defineProperty(listener, name, {
+          configurable: true,
+          enumerable: true,
+          // Forward to the listener's *current* method at access time (own
+          // assignment or whatever the prototype chain now provides), never a
+          // value captured at instrumentation time.
+          get: listenerGetter,
+          set: listenerSetter,
+        });
+        // Only claim this accessor as ours (`own.getter`/`own.setter`, which
+        // resolveListenerMethod compares against the installed descriptor)
+        // once defineProperty has actually installed it — verified by
+        // descriptor identity. Pre-setting them before a define that is
+        // refused would make resolve treat a foreign/previous getter as
+        // ours (or recurse through it) instead of as a foreign getter.
+        const installedDesc = Object.getOwnPropertyDescriptor(listener, name);
+        if (!installedDesc || installedDesc.get !== listenerGetter || installedDesc.set !== listenerSetter) {
+          throw new Error('[TruongPaper WebBridge] accessor installation not verified for ' + name);
+        }
+        own.getter = listenerGetter;
+        own.setter = listenerSetter;
+        watchListenerMethod(listener, name, own);
+        continue;
+      } catch (err) {
+        // Accessor rejected (non-configurable method, sealed/frozen object):
+        // fall back to wrapping by assignment below instead of giving up on
+        // this method (and, previously, on all of them via the marker abort).
+      }
+      try {
+        // No accessor was installed (it was refused), so a plain lookup is
+        // safe and includes an existing own data property the proto-walk in
+        // resolveListenerMethod deliberately skips.
+        // Capture the first *non-wrapper* method up the chain: on
+        // re-instrumentation of a sealed listener `listener[name]` may be
+        // an earlier wrapper of ours, and capturing it as `previous` made
+        // the wrappers call each other in mutual recursion (each resolved
+        // "current" to the other's wrapper). Wrappers are tagged and
+        // unwrapped both here and at call time below.
+        const previous = unwrapFallbackWrapper(listener[name]);
+        // Dispatch-depth guard for this wrapper: a foreign setter that
+        // stored a bound/wrapped *copy* of this wrapper (e.g.
+        // `fn.bind(this)` or an arrow forwarding to it) defeats identity
+        // checks — the copy is neither `wrapper` nor tagged — and
+        // resolving `current` to that copy would call the wrapper from
+        // itself without bound. Depth in the reentrant branch below is
+        // capped by construction: level 1 may retry the active target
+        // once, deeper levels dispatch only the captured previous
+        // (unwrapped) fn, so a self-copy cycle terminates with the real
+        // fn called once instead of overflowing the stack.
+        let wrapperDispatchDepth = 0;
+        let activeWrapperTarget;
+        const wrapper = function (...args) {
+          if (wrapperDispatchDepth > 0) {
+            // Re-entered while this wrapper is already dispatching: this
+            // call arrived through a copy of the wrapper (or a recursive
+            // call from the active target). Do not resolve again —
+            // resolution is what produced the copy. At depth 1 the
+            // active target gets one retry (it may be the real fn,
+            // recursively calling the method); past that, resolve
+            // through the wrapper's captured target chain (`previous`,
+            // already unwrapped at install) only.
+            const resolvedPrevious = unwrapFallbackWrapper(previous);
+            const fromPrevious =
+              typeof resolvedPrevious === 'function' && resolvedPrevious !== wrapper
+                ? resolvedPrevious : undefined;
+            const fromActive =
+              wrapperDispatchDepth === 1
+              && typeof activeWrapperTarget === 'function'
+              && activeWrapperTarget !== wrapper
+              && !isFallbackWrapper(activeWrapperTarget)
+                ? activeWrapperTarget : undefined;
+            const target = fromActive || fromPrevious;
+            if (typeof target !== 'function') return undefined;
+            const savedActiveTarget = activeWrapperTarget;
+            activeWrapperTarget = target;
+            wrapperDispatchDepth += 1;
+            try {
+              if (args.length) recordDelivery(listener, name, target, args[0]);
+              const result = target.apply(this, args);
+              return result;
+            } catch (err) {
+              if (args.length) recordDelivery(listener, name, target, args[0]);
+              throw err;
+            } finally {
+              wrapperDispatchDepth -= 1;
+              activeWrapperTarget = savedActiveTarget;
+            }
+          }
+          // Resolve at call time: the prototype may have gained the real
+          // method since wrapping; never call a wrapper (ourselves or an
+          // earlier one), only the first non-wrapper up the chain.
+          const current = unwrapFallbackWrapper(resolveListenerMethod(listener, name, own));
+          const target =
+            typeof current === 'function' && current !== wrapper && !isFallbackWrapper(current)
+              ? current
+              : previous;
+          if (typeof target === 'function') {
+            // Record under the resolved (unwrapped) target actually called,
+            // not under this wrapper: dispatch/setter replays that resolve
+            // to `target` must recognise a payload already delivered
+            // through this fallback (e.g. when the assignment installing
+            // this wrapper itself triggered a replay through an outer
+            // setter, the outer replay then skips the same payload).
+            const savedActiveTarget = activeWrapperTarget;
+            activeWrapperTarget = target;
+            wrapperDispatchDepth += 1;
+            try {
+              // Record before invoking (see `deliverProperties`) so a
+              // reentrant reassignment during the target call cannot
+              // duplicate-apply via an inner replay.
+              if (args.length) recordDelivery(listener, name, target, args[0]);
+              const result = target.apply(this, args);
+              return result;
+            } catch (err) {
+              if (args.length) recordDelivery(listener, name, target, args[0]);
+              throw err;
+            } finally {
+              wrapperDispatchDepth -= 1;
+              activeWrapperTarget = savedActiveTarget;
+            }
+          }
+          return undefined;
+        };
+        tagFallbackWrapper(wrapper, previous);
+        // Plain assignment: works for an existing writable property even when
+        // defineProperty was refused. A later page assignment overwrites the
+        // wrapper with no setter to intercept: the identity watcher below
+        // (started unconditionally after this fallback) detects the resolved
+        // method change within ~50ms and replays the buffered payload.
+        listener[name] = wrapper;
+      } catch (err) {
+        // Frozen/non-extensible and unwritable: leave it alone; the dispatch
+        // path checks whatever is currently installed on the object.
+      }
+      watchListenerMethod(listener, name, own);
+    }
+  };
+
+  Object.defineProperty(window, 'wallpaperPropertyListener', {
+    configurable: true,
+    enumerable: true,
+    get() { return propertyListener; },
+    set(listener) {
+      propertyListener = listener;
+      if (listener) {
+        instrumentPropertyListener(listener);
+        // Setter replay: consult `lastDelivered` (via `deliverProperties`)
+        // so re-assigning a listener that already received the buffered
+        // payloads does not deliver them again.
+        deliverProperties(cachedProps, cachedGeneral, true);
+      }
+    },
+  });
+
+  // Called by Rust backend on startup and whenever user changes a property in PropertyInspector
   window.__truongpaper_dispatch_properties = function (propsPayload, generalSettings) {
-    if (window.wallpaperPropertyListener) {
-      if (
-        propsPayload &&
-        typeof window.wallpaperPropertyListener.applyUserProperties === 'function'
-      ) {
-        try {
-          window.wallpaperPropertyListener.applyUserProperties(propsPayload);
-        } catch (err) {
-          console.error('[TruongPaper WebBridge] applyUserProperties error:', err);
-        }
-      }
-      if (
-        generalSettings &&
-        typeof window.wallpaperPropertyListener.applyGeneralProperties === 'function'
-      ) {
-        try {
-          window.wallpaperPropertyListener.applyGeneralProperties(generalSettings);
-        } catch (err) {
-          console.error('[TruongPaper WebBridge] applyGeneralProperties error:', err);
-        }
-      }
+    // Normalize literal-arrived payloads up front: a `__proto__` property in
+    // the Rust JS-literal dispatch arrives as the object's prototype, not an
+    // own key (see `recoveredProtoValue`). Rebuilding each payload through
+    // `normalizePayloadForDispatch` materializes it (at any depth) as an own
+    // enumerable data property, so the cache merge, the delivery
+    // records/coverage checks, and listener reads all see the same key set.
+    if (propsPayload && typeof propsPayload === 'object' && !Array.isArray(propsPayload)) {
+      propsPayload = normalizePayloadForDispatch(propsPayload);
     }
+    if (generalSettings && typeof generalSettings === 'object' && !Array.isArray(generalSettings)) {
+      generalSettings = normalizePayloadForDispatch(generalSettings);
+    }
+    if (propsPayload) {
+      // Own-key merge via defineProperty (`assignOwnKeys`): Object.assign
+      // would route an own `__proto__` key through the prototype setter,
+      // replacing this object's prototype instead of storing the property.
+      cachedProps = assignOwnKeys(assignOwnKeys({}, cachedProps), propsPayload);
+    }
+    if (generalSettings) {
+      cachedGeneral = generalSettings;
+    }
+    deliverProperties(propsPayload, generalSettings);
   };
 
-  // 3. Random file helper for directory properties
-  window.wallpaperRequestRandomFileForProperty = function (propertyName, callback) {
-    if (window.__truongpaper_files_by_prop && window.__truongpaper_files_by_prop[propertyName]) {
-      const list = window.__truongpaper_files_by_prop[propertyName];
-      if (list.length > 0 && typeof callback === 'function') {
-        const pick = list[Math.floor(Math.random() * list.length)];
-        callback(propertyName, pick);
+  // 3. Random file helper for directory properties. Always answers the callback (with
+  // '' on a miss, as in WE) so pages awaiting it never hang. The answer is
+  // delivered asynchronously (queueMicrotask) with the callback's errors
+  // isolated, so a throwing callback never unwinds this caller. Picks come
+  // from a per-property shuffled bag (WE's shuffled cycle): every file is
+  // served once before any repeats, and a reshuffle avoids an immediate
+  // repeat of the previous pick when the list has more than one file.
+  const randomBags = new Map();
+  const sameFileList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  const pickFromBag = (propertyName, items) => {
+    let state = randomBags.get(propertyName);
+    // A changed list (a rebuilt snapshot, in-place edits) resets the bag;
+    // the previous pick is carried over so the no-immediate-repeat rule
+    // still applies against it when it is present in the new list.
+    if (!state || !sameFileList(state.items, items)) {
+      state = {
+        items: items.slice(),
+        bag: [],
+        lastPick: state ? state.lastPick : undefined,
+        hasLastPick: state ? state.hasLastPick : false,
+      };
+      randomBags.set(propertyName, state);
+    }
+    if (state.bag.length === 0) {
+      // Fisher-Yates shuffle of a fresh copy; draws pop from the end.
+      const bag = state.items.slice();
+      for (let i = bag.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [bag[i], bag[j]] = [bag[j], bag[i]];
       }
+      // Avoid an immediate repeat across the reshuffle boundary: if the
+      // next draw (the bag's end) is the previous pick, swap it with the
+      // last other entry that differs from it.
+      if (bag.length > 1 && state.hasLastPick && bag[bag.length - 1] === state.lastPick) {
+        for (let i = bag.length - 2; i >= 0; i--) {
+          if (bag[i] !== state.lastPick) {
+            [bag[bag.length - 1], bag[i]] = [bag[i], bag[bag.length - 1]];
+            break;
+          }
+        }
+      }
+      state.bag = bag;
+    }
+    const pick = state.bag.pop();
+    state.lastPick = pick;
+    state.hasLastPick = true;
+    return pick;
+  };
+  const deliverRandomFile = (propertyName, callback, value) => {
+    const invoke = () => {
+      try {
+        callback(propertyName, value);
+      } catch (err) {
+        console.error('[TruongPaper WebBridge] Random file callback error:', err);
+      }
+    };
+    // queueMicrotask where available (real webviews); some embeddings
+    // (fresh vm contexts) lack the global, where a resolved promise is
+    // the same microtask turn. Either way the callback never runs
+    // synchronously inside the request call.
+    if (typeof queueMicrotask === 'function') queueMicrotask(invoke);
+    else Promise.resolve().then(invoke);
+  };
+  window.wallpaperRequestRandomFileForProperty = function (propertyName, callback) {
+    // Own-property lookup only, through a Map: inherited members
+    // (`constructor`, `hasOwnProperty`, ...) are not file lists and must
+    // miss ('' below), and a Map (like an `Object.create(null)` map)
+    // treats `__proto__` as an ordinary key instead of the prototype
+    // accessor a plain-object read would hit. The Rust snapshot is an
+    // object literal, where a `__proto__` entry instead *sets the
+    // prototype* to its array value and creates no own property — recover
+    // that entry from an array prototype when no own one exists.
+    const filesByProp = window.__truongpaper_files_by_prop;
+    let list;
+    if (filesByProp && typeof filesByProp === 'object') {
+      try {
+        const byProp = new Map();
+        for (const key of Object.getOwnPropertyNames(filesByProp)) {
+          const desc = Object.getOwnPropertyDescriptor(filesByProp, key);
+          if (desc && 'value' in desc) byProp.set(key, desc.value);
+        }
+        if (!byProp.has('__proto__')) {
+          const proto = Object.getPrototypeOf(filesByProp);
+          if (Array.isArray(proto)) byProp.set('__proto__', proto);
+        }
+        list = byProp.get(propertyName);
+      } catch (err) { list = undefined; }
+    }
+    if (typeof callback !== 'function') return;
+    if (list && list.length > 0) {
+      const items = [];
+      for (let i = 0; i < list.length; i++) items.push(list[i]);
+      deliverRandomFile(propertyName, callback, pickFromBag(propertyName, items));
+    } else {
+      console.warn('[TruongPaper WebBridge] No files known for property:', propertyName);
+      deliverRandomFile(propertyName, callback, '');
     }
   };
 })();

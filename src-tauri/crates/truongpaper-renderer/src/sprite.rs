@@ -26,27 +26,70 @@ pub struct SpriteSheet {
     total: f32,
 }
 
+/// Most frames one sheet may hold: mirrors the TEXS parser cap in
+/// `truongpaper-we-formats` (65,536), enforced here too so this
+/// constructor's collect (and `frame_index`'s linear scan per call)
+/// stays bounded no matter what a caller hands it.
+pub const MAX_SPRITE_FRAMES: usize = 65_536;
+
 impl SpriteSheet {
     /// Builds a sheet from a parsed frame table. Returns `None` when there is nothing to animate
-    /// (fewer than two frames) or the texture size is degenerate.
+    /// (fewer than two frames), the frame count exceeds
+    /// [`MAX_SPRITE_FRAMES`], or the texture size is degenerate.
     pub fn new(frames: &[TexFrameInfo], texture_width: u32, texture_height: u32) -> Option<Self> {
-        if frames.len() < 2 || texture_width == 0 || texture_height == 0 {
+        if frames.len() < 2
+            || frames.len() > MAX_SPRITE_FRAMES
+            || texture_width == 0
+            || texture_height == 0
+        {
             return None;
         }
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let bounds = Vec2::new(texture_width as f32, texture_height as f32);
         let frames: Vec<SpriteFrame> = frames
             .iter()
-            .map(|f| SpriteFrame {
-                origin: Vec2::new(f.x, f.y),
-                u_axis: Vec2::new(f.width, f.width_y),
-                v_axis: Vec2::new(f.height_x, f.height),
-                duration: if f.frametime.is_finite() {
-                    f.frametime.max(0.0)
-                } else {
-                    0.0
-                },
+            .map(|f| {
+                // Intersect the frame rect (origin, +v, +v+u corners,
+                // measured from the RAW origin so texel alignment is
+                // preserved) with the texture: a hostile/lying table
+                // sampled outside the texture through the frame UV mapping.
+                let origin_raw = Vec2::new(finite(f.x), finite(f.y));
+                let origin = origin_raw.clamp(Vec2::ZERO, bounds);
+                let v_axis_raw = Vec2::new(finite(f.height_x), finite(f.height));
+                let v_end = (origin_raw + v_axis_raw).clamp(Vec2::ZERO, bounds);
+                let v_axis = v_end - origin;
+                let u_axis_raw = Vec2::new(finite(f.width), finite(f.width_y));
+                let u_end = (origin_raw + v_axis_raw + u_axis_raw).clamp(Vec2::ZERO, bounds);
+                let u_axis = u_end - v_end;
+                // The origin+u corner (`uv (1, 0)`) must lie inside the
+                // texture too: clamping origin and origin+v+u does not
+                // imply it for skewed frames (`origin + u_axis` can run
+                // past the edge when v_end was clamped the other way).
+                // Pulling u_axis back to the clamped corner keeps the
+                // (1, 1) corner inside as well (componentwise: the shift
+                // is toward the origin corner's clamped position).
+                let u_axis = (origin + u_axis).clamp(Vec2::ZERO, bounds) - origin;
+                SpriteFrame {
+                    origin,
+                    u_axis,
+                    v_axis,
+                    // Cap each frametime so a hostile table cannot overflow the total.
+                    duration: if f.frametime.is_finite() {
+                        f.frametime.clamp(0.0, 86_400.0)
+                    } else {
+                        0.0
+                    },
+                }
             })
             .collect();
-        let total = frames.iter().map(|f| f.duration).sum();
+        // Saturating total in f64, clamped to the finite f32 range: many large finite
+        // frametimes summed in f32 overflowed to infinity (`rem_euclid(inf)` poisoned
+        // every frame lookup).
+        let total = frames
+            .iter()
+            .map(|f| f.duration as f64)
+            .sum::<f64>()
+            .clamp(0.0, f32::MAX as f64) as f32;
         Some(Self {
             frames,
             texture_size: Vec2::new(texture_width as f32, texture_height as f32),
@@ -160,15 +203,24 @@ impl AtlasPacker {
             if sw == 0 || sh == 0 {
                 return None;
             }
+            // u64 math: with huge atlas dims the u32 products wrap and would pass the
+            // limits with a bogus layout (then panic indexing the tiny buffer in `add`).
+            // Consider every layout that fits both the dimension and byte budgets at
+            // this resolution before downscaling: the min-max-side layout can waste
+            // cells past the byte budget while another grid fits it at full resolution.
             let best = (1..=n)
                 .map(|cols| (cols, n.div_ceil(cols)))
-                .filter(|(c, r)| c * sw <= MAX_PACKED_DIMENSION && r * sh <= MAX_PACKED_DIMENSION)
-                .min_by_key(|(c, r)| (c * sw).max(r * sh));
+                .filter(|(c, r)| {
+                    u64::from(*c) * u64::from(sw) <= u64::from(MAX_PACKED_DIMENSION)
+                        && u64::from(*r) * u64::from(sh) <= u64::from(MAX_PACKED_DIMENSION)
+                        && u64::from(*c) * u64::from(sw) * (u64::from(*r) * u64::from(sh)) * 4
+                            <= MAX_PACKED_BYTES as u64
+                })
+                .min_by_key(|(c, r)| {
+                    (u64::from(*c) * u64::from(sw)).max(u64::from(*r) * u64::from(sh))
+                });
             if let Some((c, r)) = best {
-                let bytes = (c * sw) as usize * (r * sh) as usize * 4;
-                if bytes <= MAX_PACKED_BYTES {
-                    break (c, r, sw, sh);
-                }
+                break (c, r, sw, sh);
             }
             shift += 1;
         };
@@ -189,17 +241,19 @@ impl AtlasPacker {
     /// Box-filters part `i` (`pw` x `ph`, RGBA8) into its slot. `false` when the part does
     /// not fit the slot grid or its buffer is too short.
     pub fn add(&mut self, i: usize, src: &[u8], pw: u32, ph: u32) -> bool {
-        if i as u32 >= self.n
-            || pw > self.w
-            || ph > self.h
-            || src.len() < (pw as usize) * (ph as usize) * 4
+        // Checked: `pw * ph * 4` in usize wraps for huge parts and would pass the
+        // length guard with a too-short buffer, then panic on indexing below.
+        let needed = (pw as usize)
+            .checked_mul(ph as usize)
+            .and_then(|a| a.checked_mul(4));
+        if i as u32 >= self.n || pw > self.w || ph > self.h || needed.is_none_or(|n| src.len() < n)
         {
             return false;
         }
         let step = 1usize << self.shift;
         let (col, row) = (i as u32 % self.cols, i as u32 / self.cols);
         let (dw, dh) = (pw as usize / step, ph as usize / step);
-        let area = (step * step) as u32;
+        let area = (step as u64) * (step as u64);
         if step == 1 {
             // No downscale: copy whole rows.
             for y in 0..dh {
@@ -213,12 +267,12 @@ impl AtlasPacker {
         }
         for y in 0..dh {
             for x in 0..dw {
-                let mut acc = [0u32; 4];
+                let mut acc = [0u64; 4];
                 for sy in 0..step {
                     let base = ((y * step + sy) * pw as usize + x * step) * 4;
                     for sx in 0..step {
                         for (c, a) in acc.iter_mut().enumerate() {
-                            *a += src[base + sx * 4 + c] as u32;
+                            *a += src[base + sx * 4 + c] as u64;
                         }
                     }
                 }
@@ -236,15 +290,99 @@ impl AtlasPacker {
 
     /// Moves the frame rectangles into their slots and returns the packed texture.
     pub fn finish(self, frames: &mut [TexFrameInfo]) -> PackedAtlas {
-        let scale = 1.0 / (1usize << self.shift) as f32;
+        // Floor-consistent scaling: `add` box-filters whole `step x step` blocks and
+        // drops the remainder pixels, so frame origins/edges map through floor division
+        // by the same step. A fractional `v / step` rectangle would sample past the
+        // copied pixels into the slot padding (or the next slot).
+        let step = (1usize << self.shift) as f32;
+        let floor_div = |v: f32| {
+            if v.is_finite() {
+                (v / step).floor()
+            } else {
+                0.0
+            }
+        };
+        // Component sums in f64: `x + w + hx` in f32 overflowed to infinity for
+        // huge-but-finite frame components, and floor_div(inf) collapsed the far
+        // corner to 0 relative — dragging the residual adjustment with it.
+        let floor_div_sum = |a: f32, b: f32, c: f32| -> f32 {
+            let v = a as f64 + b as f64 + c as f64;
+            if v.is_finite() {
+                ((v / step as f64).floor()).clamp(f32::MIN as f64, f32::MAX as f64) as f32
+            } else {
+                0.0
+            }
+        };
         for f in frames.iter_mut() {
             let id = f.image_id.clamp(0, self.n as i32 - 1) as u32;
-            f.x = f.x * scale + (id % self.cols * self.sw) as f32;
-            f.y = f.y * scale + (id / self.cols * self.sh) as f32;
-            f.width *= scale;
-            f.width_y *= scale;
-            f.height_x *= scale;
-            f.height *= scale;
+            // Sanitize components first: a non-finite component used to floor to 0
+            // only via the sums below, collapsing that axis (origin and far edge
+            // both landed on 0) even when the other component was finite.
+            let sane = |v: f32| if v.is_finite() { v } else { 0.0 };
+            let (x, y) = (sane(f.x), sane(f.y));
+            let (w_comp, wy_comp) = (sane(f.width), sane(f.width_y));
+            let (hx_comp, h_comp) = (sane(f.height_x), sane(f.height));
+            let (nx, ny) = (floor_div(x), floor_div(y));
+            // Floor all four mapped corners, not just the axis endpoints: for a
+            // rotated/sheared frame the far corner (origin + both axes) must land
+            // on its own floored position, or the implied far corner drifts by a
+            // scaled pixel into the slot padding. The axis endpoints keep their
+            // floored edges; any far-corner residual is absorbed by the V axis.
+            // The residual arithmetic runs in f64: the per-corner quotients are
+            // individually clamped to the f32 range, but their *differences*
+            // (and the residual sums below) overflowed f32 back to infinity.
+            let clamp_f32 = |v: f64| -> f32 {
+                if v.is_nan() {
+                    0.0
+                } else {
+                    v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+                }
+            };
+            let (mut nx64, mut ny64) = (nx as f64, ny as f64);
+            let mut width = floor_div_sum(x, w_comp, 0.0) as f64 - nx64;
+            let mut width_y = floor_div_sum(y, wy_comp, 0.0) as f64 - ny64;
+            let mut height_x = floor_div_sum(x, hx_comp, 0.0) as f64 - nx64;
+            let mut height = floor_div_sum(y, h_comp, 0.0) as f64 - ny64;
+            let far_x = floor_div_sum(x, w_comp, hx_comp) as f64 - nx64;
+            let far_y = floor_div_sum(y, wy_comp, h_comp) as f64 - ny64;
+            height_x = height_x + (far_x - (width + height_x));
+            width_y = width_y + (far_y - (height + width_y));
+            // Clamp *every* corner into the slot rect (local slot spans
+            // [0, sw] x [0, sh] before the slot offset), origins included:
+            // clamping only the far corner left a frame whose origin fell
+            // outside the slot sampling neighbouring slots. Each component
+            // is clamped to the intersection of its own corner interval
+            // and the far-corner interval given the already-clamped sibling
+            // component (the origin corner itself is clamped first).
+            let (sw, sh) = (self.sw as f64, self.sh as f64);
+            // Visible intersection, origin+size clamped *jointly*: clamp the
+            // origin and each far edge into the slot, then derive the size
+            // from the clamped edges. Clamping the origin alone (then the
+            // size into the remaining span) shifted a partially-outside
+            // frame wholly into the slot at its original size, sampling
+            // pixels that were never in the visible part of the frame.
+            let ox = nx64.clamp(0.0, sw);
+            let oy = ny64.clamp(0.0, sh);
+            width = (nx64 + width).clamp(0.0, sw) - ox;
+            height = (ny64 + height).clamp(0.0, sh) - oy;
+            height_x = (nx64 + height_x).clamp(0.0, sw) - ox;
+            width_y = (ny64 + width_y).clamp(0.0, sh) - oy;
+            nx64 = ox;
+            ny64 = oy;
+            height_x = height_x.clamp(
+                (-nx64).max(-nx64 - width),
+                (sw - nx64).min(sw - nx64 - width),
+            );
+            width_y = width_y.clamp(
+                (-ny64).max(-ny64 - height),
+                (sh - ny64).min(sh - ny64 - height),
+            );
+            f.x = clamp_f32(nx64 + (id % self.cols * self.sw) as f64);
+            f.y = clamp_f32(ny64 + (id / self.cols * self.sh) as f64);
+            f.width = clamp_f32(width);
+            f.width_y = clamp_f32(width_y);
+            f.height_x = clamp_f32(height_x);
+            f.height = clamp_f32(height);
         }
         PackedAtlas {
             width: self.out_w,
@@ -291,6 +429,14 @@ mod tests {
     }
 
     #[test]
+    fn round17_frame_count_above_cap_is_rejected() {
+        let frames = vec![frame(0.0, 0.0, 8.0, 8.0, 0.1); MAX_SPRITE_FRAMES + 1];
+        assert!(SpriteSheet::new(&frames, 16, 16).is_none());
+        let frames = vec![frame(0.0, 0.0, 8.0, 8.0, 0.1); MAX_SPRITE_FRAMES];
+        assert!(SpriteSheet::new(&frames, 16, 16).is_some());
+    }
+
+    #[test]
     fn single_frame_is_not_animated() {
         assert!(SpriteSheet::new(&[frame(0.0, 0.0, 8.0, 8.0, 0.1)], 16, 16).is_none());
     }
@@ -328,6 +474,50 @@ mod tests {
         let (rot, tr) = s.uniforms(1.5);
         assert_eq!(rot, Vec4::new(0.5, 0.0, 0.0, 0.25));
         assert_eq!(tr, Vec2::new(0.5, 0.0));
+    }
+
+    #[test]
+    fn round14_frame_rects_clamp_to_texture() {
+        // Frame 1 starts inside but extends past the right/bottom edges;
+        // frame 2 starts off-texture. Both clamp into the 16x16 texture.
+        let s = SpriteSheet::new(
+            &[
+                frame(8.0, 8.0, 32.0, 32.0, 1.0),
+                frame(-4.0, 0.0, 8.0, 8.0, 1.0),
+                frame(0.0, 0.0, 4.0, 4.0, 1.0),
+            ],
+            16,
+            16,
+        )
+        .unwrap();
+        let (rot, tr) = s.frame_uniforms(0);
+        assert_eq!(tr, Vec2::new(0.5, 0.5));
+        assert_eq!(rot, Vec4::new(0.5, 0.0, 0.0, 0.5), "8px clamped axes");
+        let (rot, tr) = s.frame_uniforms(1);
+        assert_eq!(tr, Vec2::ZERO);
+        assert_eq!(rot.x, 4.0 / 16.0, "left part clipped to the texture");
+    }
+
+    #[test]
+    fn round15_skewed_frame_origin_plus_u_corner_clamps() {
+        // Skewed frame whose origin+u corner (250, 50) lies far outside
+        // the 100x100 texture while origin, origin+v and origin+v+u
+        // clamp inside: the (1, 0) UV corner must not sample outside.
+        let skewed = TexFrameInfo {
+            image_id: 0,
+            frametime: 1.0,
+            x: 100.0,
+            y: 50.0,
+            width: 150.0,
+            width_y: 0.0,
+            height_x: -150.0,
+            height: 0.0,
+        };
+        let s = SpriteSheet::new(&[skewed, frame(0.0, 0.0, 4.0, 4.0, 1.0)], 100, 100).unwrap();
+        let at_10 = s.map_uv(0, [1.0, 0.0]);
+        assert_eq!(at_10, [1.0, 0.5]);
+        let at_11 = s.map_uv(0, [1.0, 1.0]);
+        assert!(at_11[0] >= 0.0 && at_11[0] <= 1.0 && at_11[1] >= 0.0 && at_11[1] <= 1.0);
     }
 
     #[test]
@@ -416,6 +606,24 @@ mod tests {
         assert!(AtlasPacker::new(4, 4, MAX_ATLAS_IMAGES + 1).is_none());
         assert!(AtlasPacker::new(4, 4, 0).is_none());
         assert!(AtlasPacker::new(0, 4, 2).is_none());
+        // Huge dims must not wrap the u32 layout math into a bogus tiny layout.
+        assert!(AtlasPacker::new(u32::MAX, 1, MAX_ATLAS_IMAGES).is_none());
+    }
+
+    #[test]
+    fn non_finite_frame_geometry_becomes_zero() {
+        let s = SpriteSheet::new(
+            &[
+                frame(f32::NAN, 0.0, f32::INFINITY, 8.0, 1.0),
+                frame(8.0, 0.0, 8.0, 8.0, 1.0),
+            ],
+            16,
+            16,
+        )
+        .unwrap();
+        let (rot, tr) = s.uniforms(0.0);
+        assert!(rot.to_array().iter().all(|v| v.is_finite()));
+        assert!(tr.to_array().iter().all(|v| v.is_finite()));
     }
 
     #[test]
@@ -461,5 +669,45 @@ mod tests {
         assert_eq!(px(1, 1), a[12..16]);
         assert_eq!(px(fx, fy), b[0..4]);
         assert_eq!(px(fx + 1, fy + 1), b[12..16]);
+    }
+
+    #[test]
+    fn add_rejects_parts_whose_byte_size_would_wrap() {
+        let mut packer = AtlasPacker::new(16, 16, 1).unwrap();
+        assert!(!packer.add(0, &[], u32::MAX, u32::MAX));
+        assert!(!packer.add(0, &[0u8; 16], 2, 2_000_000));
+    }
+
+    #[test]
+    fn finish_floors_frame_rectangles_to_the_downscale_step() {
+        // step = 4 (shift 2): origins and far edges floor through the same division,
+        // matching the whole blocks `add` actually copied.
+        let mut packer = AtlasPacker {
+            rgba: Vec::new(),
+            cols: 1,
+            sw: 2,
+            sh: 2,
+            out_w: 2,
+            shift: 2,
+            n: 1,
+            w: 8,
+            h: 8,
+        };
+        let mut frame = atlas_frame(0, 1.0, 2.0);
+        frame.width = 5.0;
+        frame.height = 5.0;
+        let mut frames = [frame];
+        packer.finish(&mut frames);
+        assert_eq!((frames[0].x, frames[0].y), (0.0, 0.0));
+        assert_eq!((frames[0].width, frames[0].height), (1.0, 1.0));
+    }
+
+    #[test]
+    fn layout_search_fits_the_byte_budget_before_downscaling() {
+        // 11 parts of 700x2100: the min-max-side grids (12+ cells) exceed the byte
+        // budget, but the single-row 11x1 grid fits it at full resolution.
+        let packer = AtlasPacker::new(700, 2100, 11).unwrap();
+        assert_eq!(packer.shift, 0);
+        assert_eq!((packer.out_w, packer.cols), (7700, 11));
     }
 }

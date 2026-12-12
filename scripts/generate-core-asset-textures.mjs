@@ -6,7 +6,7 @@
 // and written as uncompressed RGBA8888 TEXV0005 / TEXB0003 files.
 //
 // Usage: node scripts/generate-core-asset-textures.mjs
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -727,7 +727,12 @@ for (const [dir, entries] of [
   mkdirSync(dir, { recursive: true });
   for (const [name, bytes] of Object.entries(entries)) {
     mkdirSync(dirname(join(dir, name)), { recursive: true });
-    writeFileSync(join(dir, name), bytes);
+    // Write via a sibling temp file + rename so an interrupted run cannot
+    // leave a truncated .tex that a later run mistakes for the complete asset.
+    const dest = join(dir, name);
+    const tmp = `${dest}.tmp-${process.pid}`;
+    writeFileSync(tmp, bytes);
+    renameSync(tmp, dest);
     console.log(`wrote ${name} (${bytes.length} bytes)`);
   }
 }

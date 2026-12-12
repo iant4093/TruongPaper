@@ -21,6 +21,16 @@ pub const SETTING_MULTI_MONITOR_MODE: &str = "multi_monitor_mode";
 /// rotation may download a new photo from the photographer's site, so it is minutes, not
 /// seconds; playlists keep their own (10 s) minimum.
 pub const MIN_PHOTO_ROTATION_INTERVAL_SECONDS: u64 = 5 * 60;
+/// Largest Photo API rotation interval (24 h, the UI's maximum preset; `0` = manual only).
+pub const MAX_PHOTO_ROTATION_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
+/// Photo cache bounds matching the UI slider contract (100 MB .. 10 GB).
+pub const MIN_PHOTO_CACHE_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_PHOTO_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Caps for the per-display caption overrides in [`sanitize_settings`]: real installs have
+/// a handful of displays, and monitor ids are well under this length, so a stored blob
+/// cannot force unbounded map/string retention.
+pub const MAX_PHOTO_CAPTION_MONITORS: usize = 64;
+pub const MAX_PHOTO_CAPTION_MONITOR_ID_LEN: usize = 256;
 
 pub struct AppState {
     pub settings: Arc<Mutex<AppSettings>>,
@@ -66,9 +76,14 @@ impl AppState {
     }
 
     /// Terminates DepotDownloader sidecars and releases every wallpaper host resource so the
-    /// updater can overwrite the binary.
+    /// updater can overwrite the binary. Awaits the sidecar tasks: aborting them without
+    /// waiting can leave a DepotDownloader child alive (its `kill_on_drop` runs at task
+    /// teardown) holding the binary being replaced.
     pub async fn shutdown_all_wallpaper_hosts(&self) {
-        self.shutdown_now();
+        self.steam.abort_all_and_wait().await;
+        crate::wallpaper_webview::close_all();
+        self.host.shutdown();
+        self.checkpoint_db();
     }
 
     /// Stops DepotDownloader, closes the Web / Video wallpaper windows, and shuts the host down
@@ -78,6 +93,16 @@ impl AppState {
         self.steam.abort_all();
         crate::wallpaper_webview::close_all();
         self.host.shutdown();
+        self.checkpoint_db();
+    }
+
+    /// Folds the WAL into the main database file so a clean exit (or an updater restart)
+    /// never leaves committed frames only in `-wal`. SQLite would fold them on last-close
+    /// anyway; this is belt-and-braces and logs instead of failing shutdown.
+    fn checkpoint_db(&self) {
+        if let Err(err) = crate::data_dir::wal_checkpoint(&self.db.lock()) {
+            tracing::warn!("shutdown WAL checkpoint failed: {err}");
+        }
     }
 }
 
@@ -99,25 +124,59 @@ pub fn merge_settings_patch(current: &AppSettings, patch: &Value) -> Result<AppS
             }
         }
     }
+    // Pre-filter whitespace-only caption keys before core's deserializer runs: it caps
+    // the map at MAX_PHOTO_CAPTION_MONITORS counting every non-empty key, and
+    // `sanitize_settings` (which drops whitespace-only keys) only runs afterwards —
+    // a blob/patch with many whitespace keys would crowd out real monitors.
+    if let Some(obj) = merged.as_object_mut() {
+        if let Some(captions) = obj
+            .get_mut("photoCaptionByMonitor")
+            .and_then(Value::as_object_mut)
+        {
+            captions.retain(|k, _| !k.trim().is_empty());
+        }
+    }
     serde_json::from_value(merged).map_err(|e| format!("Invalid settings: {e}"))
 }
 
 /// Normalizes values the backend depends on.
 pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
+    // Whitespace-only caption keys are dropped here; core's sanitize (below) drops
+    // empty/control-character/overlong keys and caps the count, so the union of both
+    // rules applies regardless of which side a stored blob came from.
+    s.photo_caption_by_monitor
+        .retain(|k, _| !k.trim().is_empty());
+    // Core-owned bounds (rotation-interval cap, cache-budget clamp, caption caps).
+    // Semantics are identical to the constants above, which now only name the
+    // app-level rotation minimum / UI contract for callers and tests.
+    s.sanitize();
     // 0 is the UI's "Never (Manual Only)"; any other value is at least the minimum (stored
-    // values from builds that offered shorter intervals are raised when loaded).
+    // values from builds that offered shorter intervals are raised when loaded). This
+    // 300 s floor is app-level (a rotation may download a photo); core's clamp only
+    // caps the maximum and preserves 1..=299 — a known divergence the core side is
+    // being aligned on separately. Until then this raise must stay here.
     if s.rotation_interval_seconds != 0 {
-        s.rotation_interval_seconds = s
-            .rotation_interval_seconds
-            .max(MIN_PHOTO_ROTATION_INTERVAL_SECONDS);
+        s.rotation_interval_seconds = s.rotation_interval_seconds.clamp(
+            MIN_PHOTO_ROTATION_INTERVAL_SECONDS,
+            MAX_PHOTO_ROTATION_INTERVAL_SECONDS,
+        );
     }
     s.transition_duration_seconds =
         truongpaper_renderer::clamp_transition_duration(s.transition_duration_seconds);
     if truongpaper_renderer::FitMode::from_setting_str(&s.default_fit_mode).is_none() {
         s.default_fit_mode = "fill".into();
     }
-    if truongpaper_renderer::TransitionMode::from_setting_str(&s.transition_type).is_none() {
-        s.transition_type = "liquid_glass".into();
+    match s.transition_type.as_str() {
+        // Legacy spellings the renderer still parses: canonicalize instead of
+        // keeping them (mirrors the battery-policy legacy handling below).
+        "smooth_crossfade" => s.transition_type = "crossfade".into(),
+        "liquid_glass_morph" => s.transition_type = "liquid_glass".into(),
+        _ => {
+            if truongpaper_renderer::TransitionMode::from_setting_str(&s.transition_type).is_none()
+            {
+                s.transition_type = "liquid_glass".into();
+            }
+        }
     }
     let fps_ok = s.fps_cap.as_str() == Some("display_native")
         || matches!(s.fps_cap.as_u64(), Some(30 | 60 | 120));
@@ -126,6 +185,26 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     }
     s.next_hotkey = s.next_hotkey.trim().chars().take(MAX_HOTKEY_LEN).collect();
     s.pause_hotkey = s.pause_hotkey.trim().chars().take(MAX_HOTKEY_LEN).collect();
+    if !matches!(
+        s.quality_preset.as_str(),
+        "low" | "medium" | "high" | "ultra"
+    ) {
+        s.quality_preset = "high".into();
+    }
+    match s.battery_policy.as_str() {
+        // Legacy name for "continue_playing" (core's sanitize does not map it, and
+        // the platform parser merely accepts it): canonicalize instead of
+        // falling through to the default.
+        "continue" => s.battery_policy = "continue_playing".into(),
+        "continue_playing" | "pause_animations" | "switch_to_photo" => {}
+        _ => s.battery_policy = "pause_animations".into(),
+    }
+    if !matches!(
+        s.multi_monitor_mode.as_str(),
+        "independent" | "span" | "clone"
+    ) {
+        s.multi_monitor_mode = "independent".into();
+    }
     // 0 means unlimited new photo downloads per day; positive values are capped.
     if s.photo_downloads_per_day > 0 {
         s.photo_downloads_per_day = s
@@ -153,19 +232,26 @@ pub fn migrate_legacy_hotkeys(conn: &Connection, s: &mut AppSettings) -> bool {
         return false;
     }
     let (old_next, old_pause) = truongpaper_core::LEGACY_HOTKEYS;
+    let mut candidate = s.clone();
     let mut changed = false;
-    if s.next_hotkey == old_next && old_next != truongpaper_core::DEFAULT_NEXT_HOTKEY {
-        s.next_hotkey = truongpaper_core::DEFAULT_NEXT_HOTKEY.into();
+    if candidate.next_hotkey == old_next && old_next != truongpaper_core::DEFAULT_NEXT_HOTKEY {
+        candidate.next_hotkey = truongpaper_core::DEFAULT_NEXT_HOTKEY.into();
         changed = true;
     }
-    if s.pause_hotkey == old_pause && old_pause != truongpaper_core::DEFAULT_PAUSE_HOTKEY {
-        s.pause_hotkey = truongpaper_core::DEFAULT_PAUSE_HOTKEY.into();
+    if candidate.pause_hotkey == old_pause && old_pause != truongpaper_core::DEFAULT_PAUSE_HOTKEY {
+        candidate.pause_hotkey = truongpaper_core::DEFAULT_PAUSE_HOTKEY.into();
         changed = true;
     }
-    if changed && persist_settings(conn, s).is_err() {
-        return false;
+    if changed {
+        if let Err(err) = persist_settings(conn, &candidate) {
+            tracing::warn!("hotkey migration could not be saved, will retry next launch: {err}");
+            return false;
+        }
+        *s = candidate;
     }
-    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    if let Err(err) = truongpaper_core::set_setting(conn, FLAG, &true) {
+        tracing::warn!("hotkey migration flag could not be saved, will rerun next launch: {err}");
+    }
     changed
 }
 
@@ -183,12 +269,17 @@ pub fn migrate_render_gpu_auto(conn: &Connection, s: &mut AppSettings) -> bool {
     }
     let changed = s.render_gpu == "integrated";
     if changed {
-        s.render_gpu = truongpaper_core::DEFAULT_RENDER_GPU.into();
-        if persist_settings(conn, s).is_err() {
+        let mut candidate = s.clone();
+        candidate.render_gpu = truongpaper_core::DEFAULT_RENDER_GPU.into();
+        if let Err(err) = persist_settings(conn, &candidate) {
+            tracing::warn!("GPU migration could not be saved, will retry next launch: {err}");
             return false;
         }
+        *s = candidate;
     }
-    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    if let Err(err) = truongpaper_core::set_setting(conn, FLAG, &true) {
+        tracing::warn!("GPU migration flag could not be saved, will rerun next launch: {err}");
+    }
     changed
 }
 
@@ -206,12 +297,21 @@ pub fn migrate_photo_downloads_unlimited(conn: &Connection, s: &mut AppSettings)
     }
     let changed = s.photo_downloads_per_day == 1;
     if changed {
-        s.photo_downloads_per_day = truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
-        if persist_settings(conn, s).is_err() {
+        let mut candidate = s.clone();
+        candidate.photo_downloads_per_day = truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
+        if let Err(err) = persist_settings(conn, &candidate) {
+            tracing::warn!(
+                "download-limit migration could not be saved, will retry next launch: {err}"
+            );
             return false;
         }
+        *s = candidate;
     }
-    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    if let Err(err) = truongpaper_core::set_setting(conn, FLAG, &true) {
+        tracing::warn!(
+            "download-limit migration flag could not be saved, will rerun next launch: {err}"
+        );
+    }
     changed
 }
 
@@ -230,12 +330,21 @@ pub fn migrate_photo_downloads_budget(conn: &Connection, s: &mut AppSettings) ->
     }
     let changed = s.photo_downloads_per_day == 0;
     if changed {
-        s.photo_downloads_per_day = truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
-        if persist_settings(conn, s).is_err() {
+        let mut candidate = s.clone();
+        candidate.photo_downloads_per_day = truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
+        if let Err(err) = persist_settings(conn, &candidate) {
+            tracing::warn!(
+                "download-budget migration could not be saved, will retry next launch: {err}"
+            );
             return false;
         }
+        *s = candidate;
     }
-    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    if let Err(err) = truongpaper_core::set_setting(conn, FLAG, &true) {
+        tracing::warn!(
+            "download-budget migration flag could not be saved, will rerun next launch: {err}"
+        );
+    }
     changed
 }
 
@@ -254,12 +363,21 @@ pub fn migrate_photo_cache_default(conn: &Connection, s: &mut AppSettings) -> bo
     }
     let changed = s.max_photo_cache_bytes == truongpaper_core::LEGACY_DEFAULT_MAX_CACHE_BYTES;
     if changed {
-        s.max_photo_cache_bytes = truongpaper_core::DEFAULT_MAX_CACHE_BYTES;
-        if persist_settings(conn, s).is_err() {
+        let mut candidate = s.clone();
+        candidate.max_photo_cache_bytes = truongpaper_core::DEFAULT_MAX_CACHE_BYTES;
+        if let Err(err) = persist_settings(conn, &candidate) {
+            tracing::warn!(
+                "photo-cache migration could not be saved, will retry next launch: {err}"
+            );
             return false;
         }
+        *s = candidate;
     }
-    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    if let Err(err) = truongpaper_core::set_setting(conn, FLAG, &true) {
+        tracing::warn!(
+            "photo-cache migration flag could not be saved, will rerun next launch: {err}"
+        );
+    }
     changed
 }
 
@@ -271,7 +389,29 @@ const MAX_HOTKEY_LEN: usize = 64;
 pub fn load_settings(conn: &Connection) -> AppSettings {
     let defaults = AppSettings::default();
     let mut s = match get_setting::<Value>(conn, SETTING_APP_SETTINGS) {
-        Ok(Some(stored)) => merge_settings_patch(&defaults, &stored).unwrap_or(defaults),
+        Ok(Some(stored)) => match merge_settings_patch(&defaults, &stored) {
+            Ok(merged) => merged,
+            Err(err) => {
+                // One wrongly-typed field must not discard every other stored setting:
+                // re-apply the blob key by key, keeping each field that parses on its own.
+                tracing::warn!(
+                    "stored settings blob does not merge cleanly ({err}); applying per-field"
+                );
+                let mut fallback = defaults.clone();
+                if let Some(obj) = stored.as_object() {
+                    for (key, value) in obj {
+                        let single = serde_json::json!({ key: value });
+                        match merge_settings_patch(&fallback, &single) {
+                            Ok(next) => fallback = next,
+                            Err(err) => {
+                                tracing::warn!("ignoring stored setting {key}: {err}");
+                            }
+                        }
+                    }
+                }
+                fallback
+            }
+        },
         _ => defaults,
     };
     overlay_photo_keys(conn, &mut s);
@@ -281,7 +421,9 @@ pub fn load_settings(conn: &Connection) -> AppSettings {
 /// Keys owned by the photo pipeline win over the settings blob.
 pub fn overlay_photo_keys(conn: &Connection, s: &mut AppSettings) {
     if let Ok(Some(v)) = get_setting::<u64>(conn, truongpaper_core::SETTING_MAX_CACHE_BYTES) {
-        s.max_photo_cache_bytes = v;
+        // `settings_get` overlays onto the live settings without a full sanitize, so
+        // clamp here: a legacy/directly-written key must not reach the UI unclamped.
+        s.max_photo_cache_bytes = truongpaper_core::clamp_max_cache_bytes(v);
     }
     if let Ok(Some(v)) = get_setting::<bool>(conn, truongpaper_core::SETTING_EXHAUSTION_AUTO_RESET)
     {
@@ -290,26 +432,41 @@ pub fn overlay_photo_keys(conn: &Connection, s: &mut AppSettings) {
     if let Ok(Some(v)) = get_setting::<bool>(conn, SETTING_SKIP_MISMATCHED_ORIENTATION) {
         s.skip_mismatched_orientation = v;
     }
+    if let Ok(Some(v)) = get_setting::<String>(conn, SETTING_MULTI_MONITOR_MODE) {
+        // `settings_get` overlays onto the live settings without a full sanitize, so
+        // apply the same enum fallback as `sanitize_settings` here.
+        s.multi_monitor_mode = if matches!(v.as_str(), "independent" | "span" | "clone") {
+            v
+        } else {
+            "independent".into()
+        };
+    }
 }
 
-/// Persists the settings blob and mirrors the keys read by the photo pipeline.
+/// Persists the settings blob and mirrors the keys read by the photo pipeline. All writes run in
+/// one transaction: callers treat a persist error as "nothing was stored" and roll back, so a
+/// half-written blob/mirror set must never commit.
 pub fn persist_settings(conn: &Connection, s: &AppSettings) -> CoreResult<()> {
-    set_setting(conn, SETTING_APP_SETTINGS, s)?;
+    let tx = conn.unchecked_transaction()?;
+    set_setting(&tx, SETTING_APP_SETTINGS, s)?;
     set_setting(
-        conn,
+        &tx,
         truongpaper_core::SETTING_MAX_CACHE_BYTES,
         &s.max_photo_cache_bytes,
     )?;
     set_setting(
-        conn,
+        &tx,
         truongpaper_core::SETTING_EXHAUSTION_AUTO_RESET,
         &s.exhaustion_auto_reset,
     )?;
     set_setting(
-        conn,
+        &tx,
         SETTING_SKIP_MISMATCHED_ORIENTATION,
         &s.skip_mismatched_orientation,
-    )
+    )?;
+    set_setting(&tx, SETTING_MULTI_MONITOR_MODE, &s.multi_monitor_mode)?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -333,7 +490,9 @@ mod tests {
             &json!({"rotationIntervalSeconds": 60, "pauseOnMaximized": true, "unknownKey": 1}),
         )
         .unwrap();
-        assert_eq!(merged.rotation_interval_seconds, 60);
+        // 60s is below the 5-minute non-zero minimum, so deserialize raises it (core
+        // clamp); sanitize_settings applies the same raise on the update path.
+        assert_eq!(merged.rotation_interval_seconds, 300);
         assert!(merged.pause_on_maximized);
         assert_eq!(merged.transition_type, base.transition_type);
         assert!(merge_settings_patch(&base, &json!({"pauseOnMaximized": "yes"})).is_err());
@@ -369,6 +528,44 @@ mod tests {
             });
             assert_eq!(s.rotation_interval_seconds, expected, "{raw}");
         }
+        // Cache size is clamped to the UI slider contract (100 MB .. 10 GB), and the
+        // rotation interval to at most 24 h.
+        for (raw, expected) in [
+            (0, MIN_PHOTO_CACHE_BYTES),
+            (1234, MIN_PHOTO_CACHE_BYTES),
+            (500 * 1024 * 1024, 500 * 1024 * 1024),
+            (u64::MAX, MAX_PHOTO_CACHE_BYTES),
+        ] {
+            let s = sanitize_settings(AppSettings {
+                max_photo_cache_bytes: raw,
+                ..AppSettings::default()
+            });
+            assert_eq!(s.max_photo_cache_bytes, expected, "{raw}");
+        }
+        let huge = sanitize_settings(AppSettings {
+            rotation_interval_seconds: u64::MAX,
+            ..AppSettings::default()
+        });
+        assert_eq!(
+            huge.rotation_interval_seconds,
+            MAX_PHOTO_ROTATION_INTERVAL_SECONDS
+        );
+        // Per-display caption overrides are capped in count and key length.
+        {
+            let mut captions = std::collections::BTreeMap::new();
+            for i in 0..(MAX_PHOTO_CAPTION_MONITORS + 5) {
+                captions.insert(format!("MONITOR-{i}"), Default::default());
+            }
+            captions.insert(
+                "x".repeat(MAX_PHOTO_CAPTION_MONITOR_ID_LEN + 1),
+                Default::default(),
+            );
+            let s = sanitize_settings(AppSettings {
+                photo_caption_by_monitor: captions,
+                ..AppSettings::default()
+            });
+            assert_eq!(s.photo_caption_by_monitor.len(), MAX_PHOTO_CAPTION_MONITORS);
+        }
         assert_eq!(s.transition_duration_seconds, 3.0);
         assert_eq!(s.default_fit_mode, "fill");
         assert_eq!(s.transition_type, "liquid_glass");
@@ -378,6 +575,115 @@ mod tests {
             ..AppSettings::default()
         });
         assert_eq!(native.fps_cap, json!("display_native"));
+        // Legacy battery policy "continue" canonicalizes to "continue_playing"
+        // (core's sanitize leaves it untouched); unknown values still default.
+        let legacy = sanitize_settings(AppSettings {
+            battery_policy: "continue".into(),
+            ..AppSettings::default()
+        });
+        assert_eq!(legacy.battery_policy, "continue_playing");
+        let unknown = sanitize_settings(AppSettings {
+            battery_policy: "bogus".into(),
+            ..AppSettings::default()
+        });
+        assert_eq!(unknown.battery_policy, "pause_animations");
+        // Legacy transition spellings canonicalize (the renderer parses both,
+        // but the stored/UI value is the canonical name).
+        for (raw, expected) in [
+            ("smooth_crossfade", "crossfade"),
+            ("liquid_glass_morph", "liquid_glass"),
+            ("crossfade", "crossfade"),
+            ("blur_dissolve", "blur_dissolve"),
+            ("liquid_glass", "liquid_glass"),
+        ] {
+            let s = sanitize_settings(AppSettings {
+                transition_type: raw.into(),
+                ..AppSettings::default()
+            });
+            assert_eq!(s.transition_type, expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn sanitize_drops_whitespace_only_and_control_caption_keys() {
+        let mut captions = std::collections::BTreeMap::new();
+        captions.insert("   ".to_string(), Default::default());
+        captions.insert("MON\tBAD".to_string(), Default::default());
+        captions.insert("".to_string(), Default::default());
+        captions.insert("MONITOR-1".to_string(), Default::default());
+        let s = sanitize_settings(AppSettings {
+            photo_caption_by_monitor: captions,
+            ..AppSettings::default()
+        });
+        assert_eq!(
+            s.photo_caption_by_monitor.keys().collect::<Vec<_>>(),
+            vec!["MONITOR-1"]
+        );
+    }
+
+    #[test]
+    fn overlay_clamps_the_direct_cache_key_for_settings_get() {
+        let conn = test_db();
+        // Written directly, bypassing the clamping write path (legacy blob).
+        truongpaper_core::set_setting(&conn, truongpaper_core::SETTING_MAX_CACHE_BYTES, &1234u64)
+            .unwrap();
+        let mut s = AppSettings {
+            max_photo_cache_bytes: 500 * 1024 * 1024,
+            ..AppSettings::default()
+        };
+        overlay_photo_keys(&conn, &mut s);
+        assert_eq!(s.max_photo_cache_bytes, MIN_PHOTO_CACHE_BYTES);
+        truongpaper_core::set_setting(&conn, truongpaper_core::SETTING_MAX_CACHE_BYTES, &u64::MAX)
+            .unwrap();
+        overlay_photo_keys(&conn, &mut s);
+        assert_eq!(s.max_photo_cache_bytes, MAX_PHOTO_CACHE_BYTES);
+    }
+
+    #[test]
+    fn overlay_falls_back_for_unknown_multi_monitor_mode() {
+        let conn = test_db();
+        truongpaper_core::set_setting(&conn, SETTING_MULTI_MONITOR_MODE, &"diagonal".to_string())
+            .unwrap();
+        let mut s = AppSettings {
+            multi_monitor_mode: "span".into(),
+            ..AppSettings::default()
+        };
+        overlay_photo_keys(&conn, &mut s);
+        assert_eq!(s.multi_monitor_mode, "independent");
+        for mode in ["independent", "span", "clone"] {
+            truongpaper_core::set_setting(&conn, SETTING_MULTI_MONITOR_MODE, &mode.to_string())
+                .unwrap();
+            overlay_photo_keys(&conn, &mut s);
+            assert_eq!(s.multi_monitor_mode, mode);
+        }
+    }
+
+    #[test]
+    fn merge_prefilters_whitespace_caption_keys_before_the_core_cap() {
+        // 70 distinct whitespace-only keys would fill core's 64-entry deserializer cap
+        // (they sort before real monitor ids) and crowd out the real entries.
+        let mut captions = serde_json::Map::new();
+        for n in 1..=70 {
+            captions.insert(
+                " ".repeat(n),
+                json!({"time": true, "album": true, "exif": true}),
+            );
+        }
+        captions.insert(
+            "MONITOR-1".into(),
+            json!({"time": true, "album": false, "exif": true}),
+        );
+        captions.insert(
+            "MONITOR-2".into(),
+            json!({"time": false, "album": true, "exif": false}),
+        );
+        let merged = merge_settings_patch(
+            &AppSettings::default(),
+            &json!({"photoCaptionByMonitor": captions}),
+        )
+        .unwrap();
+        let keys: Vec<&String> = merged.photo_caption_by_monitor.keys().collect();
+        assert_eq!(keys, vec!["MONITOR-1", "MONITOR-2"]);
     }
 
     #[test]
@@ -412,11 +718,11 @@ mod tests {
         };
         persist_settings(&conn, &s).unwrap();
         // photo_set_cache_limit writes the key directly; it must win over the blob.
-        truongpaper_core::save_max_cache_bytes(&conn, 1234).unwrap();
+        truongpaper_core::save_max_cache_bytes(&conn, 500 * 1024 * 1024).unwrap();
         let loaded = load_settings(&conn);
         assert_eq!(loaded.rotation_interval_seconds, 900);
         assert!(!loaded.skip_mismatched_orientation);
-        assert_eq!(loaded.max_photo_cache_bytes, 1234);
+        assert_eq!(loaded.max_photo_cache_bytes, 500 * 1024 * 1024);
         assert_eq!(
             get_setting::<bool>(&conn, SETTING_SKIP_MISMATCHED_ORIENTATION).unwrap(),
             Some(false)

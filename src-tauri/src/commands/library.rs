@@ -28,11 +28,651 @@ struct CachedProject {
     value: Value,
 }
 
+/// Folders with a wallpaper-folder removal in flight (refcounted by canonicalized
+/// dir spelling). Registration happens under the DB lock together with the
+/// owner/live-row recheck, before the guarded removal loop starts, and stays
+/// registered until the loop finishes. Import/download commits check this set
+/// under the same DB lock and refuse the folder while it is registered, which
+/// closes the check-then-act window between the removal guard (which drops the
+/// DB lock before `remove_dir_all`) and a recreate committing in between: a
+/// commit either lands strictly before registration (the guard then sees the
+/// live row and aborts) or is refused while the removal owns the folder.
+static DELETING_DIRS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// RAII registration in [`DELETING_DIRS`]; dropping unregisters.
+struct DeletingDirGuard(String);
+
+impl Drop for DeletingDirGuard {
+    fn drop(&mut self) {
+        unregister_wallpaper_deleting(&self.0);
+    }
+}
+
+fn deleting_dir_key(dir: &str) -> String {
+    canonical_or_lexical(Path::new(dir))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn register_wallpaper_deleting(dir: &str) -> DeletingDirGuard {
+    let key = deleting_dir_key(dir);
+    *DELETING_DIRS.lock().entry(key.clone()).or_default() += 1;
+    DeletingDirGuard(key)
+}
+
+fn unregister_wallpaper_deleting(key: &str) {
+    unregister_counted(&DELETING_DIRS, key);
+}
+
+fn register_counted(registry: &Mutex<HashMap<String, usize>>, dir: &str) -> String {
+    let key = deleting_dir_key(dir);
+    *registry.lock().entry(key.clone()).or_default() += 1;
+    key
+}
+
+fn unregister_counted(registry: &Mutex<HashMap<String, usize>>, key: &str) {
+    let mut entries = registry.lock();
+    match entries.get_mut(key) {
+        Some(count) if *count > 1 => *count -= 1,
+        _ => {
+            entries.remove(key);
+        }
+    }
+}
+
+fn counted_contains(registry: &Mutex<HashMap<String, usize>>, dir: &str) -> bool {
+    registry
+        .lock()
+        .keys()
+        .any(|registered| same_install_dir(registered, dir))
+}
+
+/// Folders with an import/download copy in flight (refcounted like
+/// [`DELETING_DIRS`], but a *separate* registry: an importer registering in
+/// the deleting-set itself would make every commit/sync check that consults
+/// the set refuse its own folder). Registration spans the whole
+/// copy/download until after the commit (see [`begin_wallpaper_import`]):
+/// a delete starting meanwhile can remove the row/tombstone, but its
+/// guarded file removal stands down while the destination is being written
+/// (see `pending_delete_removal_guard`), and the commit refuses via the
+/// completed-delete generation below if the delete completed during the
+/// copy (tombstone already cleared, deleting-set already unregistered).
+static IMPORTING_DIRS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// RAII registration in [`IMPORTING_DIRS`]; dropping unregisters.
+pub(crate) struct WallpaperImportGuard(String);
+
+impl Drop for WallpaperImportGuard {
+    fn drop(&mut self) {
+        unregister_counted(&IMPORTING_DIRS, &self.0);
+    }
+}
+
+/// Whether an import/download copy is in flight for `dir`.
+pub(crate) fn wallpaper_importing_contains(dir: &str) -> bool {
+    counted_contains(&IMPORTING_DIRS, dir)
+}
+
+/// Total importing registrations covering `dir` (canonically). Lets a
+/// cleanup that registered its own cover tell a *foreign* import (count
+/// beyond its own) from its own registration.
+fn wallpaper_importing_count_covering(dir: &str) -> usize {
+    IMPORTING_DIRS
+        .lock()
+        .iter()
+        .filter(|(registered, _)| same_install_dir(registered, dir))
+        .map(|(_, count)| *count)
+        .sum()
+}
+
+/// Monotonic per-folder *completed*-delete generation, bumped only when a
+/// delete's owned file removal succeeds (under the DB lock, at the
+/// tombstone-clear step) — never when a delete merely starts or later
+/// aborts/rolls back. An import/download snapshots it before its copy
+/// starts ([`begin_wallpaper_import`]) and refuses its commit if it changed
+/// meanwhile — including the case where the delete ran to completion during
+/// the copy and left neither a tombstone nor a deleting-set registration to
+/// refuse on. A delete still in flight is refused via the deleting-set
+/// itself; bumping at start as well would make an aborted delete (row
+/// removal failed, tombstone rolled back, row still live) permanently
+/// refuse commits that started before it, even though nothing was deleted.
+/// The bump is recorded at owned-removal success regardless of whether the
+/// tombstone clear that follows succeeds: the files and the row are gone
+/// either way (the sweep retries the clear), so a later commit must still
+/// refuse rather than resurrect the folder. Each bump is also persisted
+/// per-folder in the settings table (see
+/// [`COMPLETED_DELETE_GENERATION_PREFIX`]) so the generation survives a
+/// restart: Workshop backup markers record it, and comparing a
+/// previous-process marker against a reset in-memory counter would both
+/// delete a sole backup as "user-deleted" when nothing was deleted and
+/// restore a backup the user really deleted. The in-memory map is seeded
+/// from the persisted values at delete/import/download/sweep entry
+/// ([`seed_completed_delete_generations`]).
+static DELETE_GENERATIONS: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Settings key prefix for the persisted per-folder completed-delete
+/// generation (value: the generation `u64` under its canonical deleting-set
+/// key). Written by [`note_wallpaper_completed_delete`] whenever the caller
+/// holds a connection; read back by [`seed_completed_delete_generations`].
+const COMPLETED_DELETE_GENERATION_PREFIX: &str = "completed_delete_gen:";
+
+fn completed_delete_generation_key(canonical_dir: &str) -> String {
+    format!("{COMPLETED_DELETE_GENERATION_PREFIX}{canonical_dir}")
+}
+
+/// Merges every persisted completed-delete generation into the in-memory map
+/// (max wins, so seeding after a bump in this process is a no-op). Callers
+/// hold the DB lock; a missing settings table or unreadable rows degrade to
+/// the in-memory values only. Runs at the entry points that are about to
+/// snapshot, bump, or compare generations (delete start, import/download
+/// start, startup sweep) so a fresh process compares previous-process
+/// backup markers against the persisted counter, never against 0.
+pub(crate) fn seed_completed_delete_generations(conn: &rusqlite::Connection) {
+    let rows: Vec<(String, u64)> = (|| {
+        let mut stmt = conn.prepare(
+            "SELECT key, value_json FROM settings WHERE substr(key, 1, length(?1)) = ?1",
+        )?;
+        let mapped = stmt.query_map([COMPLETED_DELETE_GENERATION_PREFIX], |r| {
+            let key: String = r.get(0)?;
+            let raw: String = r.get(1)?;
+            Ok((key, raw))
+        })?;
+        let mut out = Vec::new();
+        for row in mapped {
+            let (key, raw) = row?;
+            let Some(dir) = key.strip_prefix(COMPLETED_DELETE_GENERATION_PREFIX) else {
+                continue;
+            };
+            if let Ok(generation) = serde_json::from_str::<u64>(&raw) {
+                out.push((dir.to_string(), generation));
+            }
+        }
+        Ok::<_, rusqlite::Error>(out)
+    })()
+    .unwrap_or_default();
+    if rows.is_empty() {
+        return;
+    }
+    let mut generations = DELETE_GENERATIONS.lock();
+    for (dir, generation) in rows {
+        let entry = generations.entry(dir).or_default();
+        *entry = (*entry).max(generation);
+    }
+}
+
+/// Process-wide completed-delete counter (any folder), bumped alongside the
+/// per-folder generation in [`note_wallpaper_completed_delete`]. Fallback
+/// snapshot for imports whose destination was not planned ahead (and for
+/// planned imports whose actual destination turned out different — the
+/// source changed between planning and copying): the per-folder snapshot
+/// cannot be taken for a folder not yet known, so such a commit refuses if
+/// *any* delete completed during its copy (conservative: an unrelated
+/// delete completing merely makes the import retry, never resurrect).
+static COMPLETED_DELETE_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current completed-delete generation for `dir` (0 if no delete ever
+/// completed for it in this process).
+pub(crate) fn wallpaper_completed_delete_generation(dir: &str) -> u64 {
+    DELETE_GENERATIONS
+        .lock()
+        .iter()
+        .find(|(registered, _)| same_install_dir(registered, dir))
+        .map(|(_, generation)| *generation)
+        .unwrap_or(0)
+}
+
+/// Records a *completed* delete of `dir`: bumps its completed-delete
+/// generation and the process-wide counter. Callers hold the DB lock (the
+/// completion and its tombstone clear both do), which serializes the bump
+/// against an importer's snapshot+commit checks under the same lock; pass
+/// that connection (`Some`) to persist the new generation (see
+/// [`COMPLETED_DELETE_GENERATION_PREFIX`]) — the persisted value is folded
+/// in with `max` first, so the counter stays monotonic across restarts even
+/// if this process never seeded. `None` (tests) keeps the in-memory bump
+/// only.
+/// Returns whether the bump is durable: `true` when there is no connection
+/// to persist through, or the persisted generation was written (after
+/// retries). `false` means persistence failed — callers must not clear the
+/// pending-delete tombstone on that path (an in-memory-only generation would
+/// reset at restart and let a later commit resurrect the folder unchecked);
+/// the kept tombstone makes the startup sweep retry the persist + clear.
+pub(crate) fn note_wallpaper_completed_delete(
+    conn: Option<&rusqlite::Connection>,
+    dir: &str,
+) -> bool {
+    let (key, inserted) = {
+        let mut generations = DELETE_GENERATIONS.lock();
+        let existing = generations
+            .keys()
+            .find(|registered| same_install_dir(registered, dir))
+            .cloned();
+        let key = existing.unwrap_or_else(|| deleting_dir_key(dir));
+        let mut current = *generations.get(&key).unwrap_or(&0);
+        if let Some(conn) = conn {
+            if let Ok(Some(persisted)) =
+                truongpaper_core::get_setting::<u64>(conn, &completed_delete_generation_key(&key))
+            {
+                current = current.max(persisted);
+            }
+        }
+        // Wrapping (defined in both debug and release builds, unlike `+`):
+        // change detection is equality against a snapshot (`!=`), not a
+        // monotonic `>` comparison, so a persisted `u64::MAX` generation
+        // (corrupt or hand-edited settings) must wrap to 0 — saturating
+        // would freeze it at MAX and a later completed delete would never
+        // register as a change, resurrecting the deleted folder.
+        let next = current.wrapping_add(1);
+        generations.insert(key.clone(), next);
+        (key, next)
+    };
+    // Re-read so a concurrent bump landing in between is the value persisted;
+    // fall back to the generation this call inserted rather than panicking if
+    // the entry is somehow gone (the map never removes entries today, but
+    // this path must not `expect` on any input-derived state).
+    let generation = DELETE_GENERATIONS
+        .lock()
+        .get(&key)
+        .copied()
+        .unwrap_or(inserted);
+    let persisted = if let Some(conn) = conn {
+        let mut persisted = false;
+        let mut last_err = None;
+        for _attempt in 0..3 {
+            match truongpaper_core::set_setting(
+                conn,
+                &completed_delete_generation_key(&key),
+                &generation,
+            ) {
+                Ok(()) => {
+                    persisted = true;
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if !persisted {
+            tracing::warn!(
+                "could not persist the completed-delete generation for {dir} \
+                 ({last_err:?}); keeping its pending-delete tombstone for retry"
+            );
+        }
+        persisted
+    } else {
+        true
+    };
+    COMPLETED_DELETE_GLOBAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    persisted
+}
+
+/// Current process-wide completed-delete counter (see
+/// [`COMPLETED_DELETE_GLOBAL`]).
+pub(crate) fn completed_delete_global_generation() -> u64 {
+    COMPLETED_DELETE_GLOBAL.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether any delete completed (any folder) since `generation` was
+/// snapshotted from [`completed_delete_global_generation`].
+pub(crate) fn wallpaper_delete_global_changed_since(generation: u64) -> bool {
+    completed_delete_global_generation() != generation
+}
+
+/// Whether a delete of `dir` *completed* since `generation` was snapshotted
+/// (see [`DELETE_GENERATIONS`]). Aborted deletes never move this.
+pub(crate) fn wallpaper_completed_delete_changed_since(dir: &str, generation: u64) -> bool {
+    wallpaper_completed_delete_generation(dir) != generation
+}
+
+/// Registers `dir` as being imported/downloaded and returns the guard plus
+/// the current *completed*-delete generation to snapshot. The caller must
+/// hold the DB lock across this call (together with its deleting/importing
+/// pre-check): a delete registers in the deleting-set under that same lock
+/// and bumps its completed generation under it at completion, so the
+/// snapshot cannot straddle a delete completing. Hold the guard until
+/// after the commit (and any rollback/restore) has run.
+pub(crate) fn begin_wallpaper_import(dir: &str) -> (WallpaperImportGuard, u64) {
+    let key = register_counted(&IMPORTING_DIRS, dir);
+    let generation = wallpaper_completed_delete_generation(dir);
+    (WallpaperImportGuard(key), generation)
+}
+
+/// Prefix of the hidden aside folder [`library_import_local`] moves the previous
+/// copy into before the import swap, so a commit refused by the deleting-set
+/// (registered while the copy ran) can put the previous copy back instead of
+/// leaving the just-swapped copy orphaned on disk. The `.truongpaper-backup-`
+/// prefix keeps the aside out of the local-root scan (dot-folders are not
+/// listed) and out of its `.previous`/stale-staging recovery rules.
+fn import_backup_prefix(folder: &str) -> String {
+    format!(".truongpaper-backup-{folder}-")
+}
+
+/// Sibling marker file recording when the aside at `aside` was created
+/// (unix seconds, one line). The aside folder's own mtime must *not* be
+/// used for staleness: a folder's mtime is when its contents last changed,
+/// so an aside created seconds ago by renaming an old folder looks ancient
+/// and a concurrent import's live aside could be cleaned up underneath it.
+/// Written *before* the aside rename, so a live aside always has one.
+fn import_backup_marker_path(aside: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.created", aside.display()))
+}
+
+/// Creation time recorded in the marker file at `marker` (`None` when the
+/// file is missing/unreadable/unparseable — a legacy pre-marker aside).
+fn import_backup_marker_time(marker: &Path) -> Option<SystemTime> {
+    let text = std::fs::read_to_string(marker).ok()?;
+    // First line only: the marker may carry a second origin-identity line
+    // (see `write_import_backup_marker_with_origin`).
+    let secs: u64 = text.lines().next()?.trim().parse().ok()?;
+    // Checked: a corrupt marker with a huge value (`> i64::MAX` secs) would
+    // overflow `SystemTime` and panic inside the import's blocking closure,
+    // failing every import naming that folder until the sweep runs. Treat
+    // overflow as invalid/`None` (fail closed, still sweepable).
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
+/// Stable identity string of the folder at `path` (device/inode on Unix,
+/// modified/created times elsewhere), for recording an aside's origin
+/// folder in its marker file.
+fn dir_identity_string(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        return Some(format!("{}:{}", meta.dev(), meta.ino()));
+    }
+    #[cfg(not(unix))]
+    {
+        let nanos = |time: std::io::Result<SystemTime>| {
+            time.ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        };
+        return Some(format!(
+            "{}:{}",
+            nanos(meta.modified()),
+            nanos(meta.created())
+        ));
+    }
+}
+
+/// Origin-folder identity recorded in the aside's marker file (second
+/// line), when present.
+fn import_backup_origin_identity(aside: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(import_backup_marker_path(aside)).ok()?;
+    text.lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+/// Creation time of the aside at `aside`, from its marker file.
+fn import_backup_created_at(aside: &Path) -> Option<SystemTime> {
+    import_backup_marker_time(&import_backup_marker_path(aside))
+}
+
+/// Records `aside`'s creation time in its marker file (best effort: a
+/// failed write only loses the freshness signal, the startup sweep still
+/// recovers a markerless aside).
+#[cfg(test)]
+fn write_import_backup_marker(aside: &Path) {
+    write_import_backup_marker_with_origin(aside, Some(aside));
+}
+
+/// As [`write_import_backup_marker`], plus the identity of `origin` (the
+/// previous-copy folder being moved aside to `aside`) on a second marker
+/// line, so the startup sweep can tell the original folder from a
+/// swapped-in refused copy at the destination (see `sweep_import_asides`).
+fn write_import_backup_marker_with_origin(aside: &Path, origin: Option<&Path>) {
+    let Ok(elapsed) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
+        return;
+    };
+    let mut content = format!("{}\n", elapsed.as_secs());
+    if let Some(identity) = origin.and_then(dir_identity_string) {
+        content.push_str(&identity);
+        content.push('\n');
+    }
+    let marker = import_backup_marker_path(aside);
+    if let Err(err) = std::fs::write(&marker, content) {
+        tracing::warn!(
+            "could not record the creation time of the import aside {}: {err}",
+            aside.display()
+        );
+    }
+}
+
+/// Sibling discard marker for an aside that must *never* be restored: the
+/// completed-delete rollback removes both copies, and if that removal fails
+/// (locked files) or the app crashes mid-removal, the leftover aside must
+/// not be renamed back over the missing destination by
+/// [`sweep_import_asides`] — that would resurrect the folder the user
+/// deleted, with no tombstone left to sweep it. Written *before* the
+/// removal attempt, so a crash during it still leaves the instruction.
+fn import_backup_discard_marker_path(aside: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.discard", aside.display()))
+}
+
+fn write_import_backup_discard_marker(aside: &Path) {
+    let marker = import_backup_discard_marker_path(aside);
+    if let Err(err) = std::fs::write(&marker, "discard\n") {
+        tracing::warn!(
+            "could not record the discard marker for the import aside {}: {err}",
+            aside.display()
+        );
+    }
+}
+
+/// The wallpaper folder an aside name denotes: strips the
+/// `.truongpaper-backup-` prefix and the trailing `-restore-<ms>-<n>`
+/// segment [`db::new_id`] appended, leaving the local folder slug.
+fn import_backup_folder(name: &str) -> Option<String> {
+    let rest = name.strip_prefix(".truongpaper-backup-")?;
+    let folder = rest.rsplit_once("-restore-")?.0;
+    (!folder.is_empty()).then(|| folder.to_string())
+}
+
+/// Removes the swapped-in folder at `new_dir` and renames the aside copy back
+/// to `dest` (the previous import). Best effort with loud logs: the caller is
+/// already on a refusal/error path, and a failed restore leaves the aside
+/// folder for the next import of the same folder to clean up. The restore
+/// runs under importing-set cover for both paths (registered here for the
+/// duration, in addition to any guard the caller already holds), so a
+/// delete's guarded removal stands down while the previous copy is being
+/// put back instead of deleting the folder mid-restore; the caller's DB
+/// lock is *not* held across the filesystem work itself.
+/// Retried folder removal for refusal/import-error rollbacks: `true` when the
+/// folder is gone. A single best-effort attempt leaves a locked swapped-in
+/// copy behind to be rediscovered as an orphan; callers tombstone the folder
+/// on `false` so sync/listings cannot resurrect it while it lingers.
+fn remove_dir_all_retry(path: &Path) -> bool {
+    remove_dir_all_with_retry_guarded(
+        path,
+        DELETE_RETRY_DELAYS,
+        |p| std::fs::remove_dir_all(p),
+        || Ok(()),
+    )
+    .is_ok()
+}
+
+/// Records a pending-delete tombstone for `dir` (best effort, logged): the
+/// startup sweep retries the folder removal and clears the tombstone once it
+/// is gone (or a verified live row licenses keeping the folder).
+fn tombstone_dir_best_effort(db: &std::sync::Arc<Mutex<rusqlite::Connection>>, dir: &Path) {
+    // Retried like the folder removals it complements (3 attempts): a single
+    // transient failure (locked DB) would otherwise lose the tombstone and
+    // let sync resurrect the stranded folder.
+    let mut last_err = None;
+    for attempt in 0..3 {
+        let result = {
+            let conn = db.lock();
+            db::add_pending_delete_dir(&conn, &dir.to_string_lossy()).map_err(|e| e.to_string())
+        };
+        match result {
+            Ok(()) => return,
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    tracing::warn!(
+        "could not tombstone {} after a failed import rollback: {}",
+        dir.display(),
+        last_err.unwrap_or_default()
+    );
+}
+
+/// Per-destination outcome of [`restore_import_backup`]: callers tombstone
+/// only the folders whose restore actually failed (the planned `dest` is
+/// not tombstoned when the previous copy verifiably landed there even
+/// though the swapped-in `new_dir` could not be removed, and vice versa).
+struct ImportRestoreOutcome {
+    /// The previous copy is verifiably in place at `dest`: either the
+    /// aside rename landed there, or the aside was already gone with
+    /// nothing left at `dest` to resurrect.
+    dest_restored: bool,
+    /// The swapped-in copy at `new_dir` is gone.
+    new_dir_cleared: bool,
+}
+
+/// Restores the aside copy at `dest`, removing the swapped-in folder at
+/// `new_dir` first. On a partial failure the caller tombstones the
+/// stranded folder(s) (per [`ImportRestoreOutcome`]) so sync cannot
+/// resurrect the refused copy while the aside/lock situation is retried
+/// by the startup sweep.
+fn restore_import_backup(new_dir: &Path, dest: &Path, backup: &Path) -> ImportRestoreOutcome {
+    let _dest_cover = register_wallpaper_importing(dest);
+    let _new_dir_cover = (new_dir != dest).then(|| register_wallpaper_importing(new_dir));
+    // Starts false even when `new_dir == dest`: the shared removal below
+    // is attempted and may fail, leaving the refused copy at `dest` — it
+    // only counts as cleared once that removal is verified (`dest` gone).
+    let mut new_dir_cleared = false;
+    if new_dir != dest {
+        if remove_dir_all_retry(new_dir) {
+            new_dir_cleared = true;
+        } else {
+            tracing::warn!(
+                "could not remove the swapped-in import {} while restoring {}",
+                new_dir.display(),
+                dest.display()
+            );
+        }
+    }
+    if !remove_dir_all_retry(dest) {
+        tracing::warn!(
+            "could not remove {} while restoring the previous import {}",
+            dest.display(),
+            backup.display()
+        );
+    }
+    // When `new_dir == dest` the removal above cleared both names at once.
+    if new_dir == dest && std::fs::symlink_metadata(dest).is_err() {
+        new_dir_cleared = true;
+    }
+    let mut rename_landed = false;
+    if backup.exists() {
+        // Never rename over a folder the removal could not take: the rename
+        // would fail anyway (Windows) or nest/replace (Unix), leaving the
+        // aside the only copy of the previous import. Leaving it in place
+        // lets the startup sweep restore it once `dest` is gone.
+        if std::fs::symlink_metadata(dest).is_ok() {
+            tracing::warn!(
+                "leaving the previous import {} aside: {} could not be removed",
+                backup.display(),
+                dest.display()
+            );
+        } else {
+            match std::fs::rename(backup, dest) {
+                Ok(()) => {
+                    rename_landed = true;
+                    let _ = std::fs::remove_file(import_backup_marker_path(backup));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "could not restore the previous import {} to {}: {err}",
+                        backup.display(),
+                        dest.display()
+                    );
+                }
+            }
+        }
+    }
+    let dest_restored =
+        rename_landed || (!backup.exists() && std::fs::symlink_metadata(dest).is_err());
+    ImportRestoreOutcome {
+        dest_restored,
+        new_dir_cleared,
+    }
+}
+
+fn register_wallpaper_importing(dir: &Path) -> WallpaperImportGuard {
+    WallpaperImportGuard(register_counted(&IMPORTING_DIRS, &dir.to_string_lossy()))
+}
+
+/// Whether a folder removal is in flight for `dir` (canonically; see [`DELETING_DIRS`]).
+pub(crate) fn wallpaper_deleting_contains(dir: &str) -> bool {
+    DELETING_DIRS
+        .lock()
+        .keys()
+        .any(|registered| same_install_dir(registered, dir))
+}
+
+/// Removal guard shared by the pre-registration check and every guarded attempt:
+/// this call must still own the tombstone and no live row may denote the folder.
+/// An import/download copy in flight for the folder also stands the removal
+/// down (the tombstone stays for the startup sweep): deleting files under a
+/// running copy would just be overwritten by the swap, and the importer's
+/// commit refuses via the delete generation in that case.
+fn pending_delete_removal_guard(
+    conn: &rusqlite::Connection,
+    pending_dir: &str,
+    delete_token: &str,
+) -> Result<(), String> {
+    if wallpaper_importing_contains(pending_dir) {
+        return Err(
+            "Removed from library but deleting files was skipped: the folder \
+             is being imported or downloaded"
+                .to_string(),
+        );
+    }
+    if pending_delete_owner_token(conn, pending_dir).as_deref() != Some(delete_token) {
+        return Err(
+            "Removed from library but deleting files was skipped: the pending \
+             delete is no longer owned by this call"
+                .to_string(),
+        );
+    }
+    match live_row_dirs_covering(conn, pending_dir) {
+        Ok(rows) if rows.is_empty() => Ok(()),
+        Ok(_) => Err(
+            "Removed from library but deleting files was skipped: the folder is live again"
+                .to_string(),
+        ),
+        Err(err) => Err(format!(
+            "Removed from library but deleting files was skipped: \
+             could not verify the folder has no live row: {err}"
+        )),
+    }
+}
+
 impl LibraryCache {
     /// Parsed `project.json` of `install_dir`, from the cache while the file is unchanged.
     pub fn project_json(&self, install_dir: &Path) -> Option<Value> {
         let path = install_dir.join("project.json");
         let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > db::MAX_PROJECT_JSON_BYTES {
+            tracing::warn!(
+                "refusing oversized or non-file project.json at {} ({} bytes)",
+                path.display(),
+                meta.len()
+            );
+            return None;
+        }
         let (modified, len) = (meta.modified().ok(), meta.len());
         if let Some(hit) = self.projects.lock().get(install_dir) {
             if hit.modified == modified && hit.len == len {
@@ -40,6 +680,20 @@ impl LibraryCache {
             }
         }
         let value = db::read_project_json(install_dir)?;
+        // The metadata check above is only a fast path (TOCTOU): `db::read_project_json`
+        // reads bounded (cap + 1) and refuses oversize, so oversize is `None` here too.
+        // Re-stat after the read and only cache when the file was stable across it —
+        // otherwise the cached `(mtime, len)` key would describe different bytes than the
+        // cached value.
+        let after = std::fs::metadata(&path).ok()?;
+        if after.len() > db::MAX_PROJECT_JSON_BYTES
+            || after.len() != len
+            || after.modified().ok() != modified
+        {
+            // Unstable across the read: don't cache it under a stat key that describes
+            // different bytes, but the parsed value itself is still usable this once.
+            return Some(value);
+        }
         self.projects.lock().insert(
             install_dir.to_path_buf(),
             CachedProject {
@@ -73,6 +727,18 @@ impl LibraryCache {
         self.allowed_previews.lock().insert(preview.to_path_buf())
     }
 
+    /// Whether `preview` was already granted this process (see
+    /// [`Self::mark_preview_allowed`]): a peek that lets repeat listings skip
+    /// the per-item `is_file`/canonicalize validation entirely.
+    fn is_preview_allowed(&self, preview: &Path) -> bool {
+        self.allowed_previews.lock().contains(preview)
+    }
+
+    /// Forgets the local dedup entry so a later listing can re-grant. Tauri's asset scope
+    /// has no "un-allow": `forbid_file` would revoke, but irreversibly for this process
+    /// (a re-imported wallpaper reusing the same preview path could then never be granted
+    /// again until restart). Grants are therefore kept exact-file and image-type-only (see
+    /// `library_list_wallpapers`) instead of forbidding on forget.
     fn forget_preview(&self, preview: &Path) {
         self.allowed_previews.lock().remove(preview);
     }
@@ -106,19 +772,63 @@ fn default_fit(state: &AppState) -> IpcFitMode {
 
 /// Lists library rows whose folder still has a readable `project.json`.
 pub async fn list_items(state: &AppState) -> Result<Vec<WallpaperItem>, String> {
-    let rows = {
+    // Snapshot rows, tombstones and live-row-override dirs under the DB lock, then do
+    // the canonicalized comparisons *outside* it: `tombstone_covers` canonicalizes
+    // (filesystem syscalls) per row/pending pair, and holding the SQLite mutex across
+    // that stalls every other DB user for the whole library.
+    let (rows, pending, override_dirs): (Vec<db::WallpaperRow>, Vec<String>, Vec<String>) = {
         let conn = state.db.lock();
-        db::list_wallpapers(&conn)?
+        let pending = db::pending_delete_dirs(&conn)?;
+        let override_dirs = live_row_override_dirs_snapshot(&conn);
+        let rows = db::list_wallpapers(&conn)?;
+        (rows, pending, override_dirs)
     };
+    // A folder whose deletion is still pending must not resurrect via a sync.
+    // Canonicalized comparison: a verbatim tombstone path must still match. A
+    // live-row override (a failed delete rollback that could not clear its
+    // tombstone) exempts the still-live row from hiding.
+    let mut rows: Vec<db::WallpaperRow> = rows
+        .into_iter()
+        .filter(|r| {
+            !tombstone_covers(&pending, &r.install_dir)
+                || override_dirs
+                    .iter()
+                    .any(|dir| same_install_dir(dir, &r.install_dir))
+        })
+        .collect();
+    // Re-check liveness by dir after releasing the snapshot lock: a row deleted (or a
+    // folder re-imported under a different dir) while the canonicalization above ran
+    // must not be listed from the stale snapshot. Exact-dir membership only — no
+    // canonicalization under this second lock either.
+    {
+        let conn = state.db.lock();
+        let live_dirs: HashSet<String> = db::list_wallpapers(&conn)?
+            .into_iter()
+            .map(|row| row.install_dir)
+            .collect();
+        rows.retain(|r| live_dirs.contains(&r.install_dir));
+    }
     let fit = default_fit(state);
     let cache = state.library.clone();
-    tokio::task::spawn_blocking(move || {
+    let mut items: Vec<WallpaperItem> = tokio::task::spawn_blocking(move || {
         let keep: HashSet<&str> = rows.iter().map(|r| r.install_dir.as_str()).collect();
         cache.retain_dirs(&keep);
         rows.iter().filter_map(|r| cache.item(r, fit)).collect()
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // Re-verify liveness by id (and dir) *after* the blocking project.json read:
+    // a row deleted (or re-imported under a different dir) while the read ran
+    // must not be listed from the stale snapshot taken before it.
+    {
+        let conn = state.db.lock();
+        let live: HashMap<String, String> = db::list_wallpapers(&conn)?
+            .into_iter()
+            .map(|row| (row.wallpaper_id, row.install_dir))
+            .collect();
+        items.retain(|item| live.get(&item.wallpaper_id) == Some(&item.install_dir));
+    }
+    Ok(items)
 }
 
 /// `<app_data>/wallpapers/local`: copies made by `library_import_local`.
@@ -156,54 +866,1283 @@ pub fn is_direct_child(child: &Path, parent: &Path) -> bool {
     }
 }
 
+/// Whether two install-dir strings denote the same folder: canonicalized when both exist
+/// (so a verbatim `.../wallpapers/local/x/../x` tombstone still matches the row's path),
+/// exact-string otherwise.
+fn same_install_dir(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    canonical_or_lexical(Path::new(a)) == canonical_or_lexical(Path::new(b))
+}
+
+/// Canonicalizes the longest existing ancestor of `path` and appends the remaining tail
+/// with `.`/`..` resolved lexically. Unlike a plain `canonicalize`, this also answers for
+/// a folder that is already gone (its parent still exists), so a verbatim tombstone for a
+/// deleted folder still compares equal to the row's path form.
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    loop {
+        if let Ok(canon) = existing.canonicalize() {
+            let mut out = canon;
+            if let Ok(rest) = path.strip_prefix(&existing) {
+                for component in rest.components() {
+                    match component {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other.as_os_str()),
+                    }
+                }
+            }
+            return out;
+        }
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    // No existing ancestor at all (relative path in a missing directory): lexical only.
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether any pending-delete tombstone covers `install_dir` (see [`same_install_dir`]).
+pub(crate) fn tombstone_covers(pending: &[String], install_dir: &str) -> bool {
+    pending.iter().any(|d| same_install_dir(d, install_dir))
+}
+
+/// Removes the pending-delete entry/entries denoting `dir`, comparing canonically
+/// ([`same_install_dir`]): the DB-level remover is exact-string, so clearing with a
+/// differently-spelled path (e.g. a recreated folder's canonical form vs the verbatim
+/// tombstone) would silently leave the tombstone behind and keep the live item hidden.
+pub(crate) fn clear_pending_delete_dir(
+    conn: &rusqlite::Connection,
+    dir: &str,
+) -> Result<(), String> {
+    let pending = db::pending_delete_dirs(conn)?;
+    let mut matched = false;
+    for entry in &pending {
+        if same_install_dir(entry, dir) {
+            db::remove_pending_delete_dir(conn, entry)?;
+            // The tombstone is gone, so its delete-owner token (see
+            // `pending_delete_owner_token`) must not survive it. Cleared
+            // canonically: the token key may be stored under a different
+            // spelling than the tombstone entry (e.g. a pre-move path), like
+            // the live-row markers.
+            clear_pending_delete_owner_tokens_canonical(conn, entry);
+            matched = true;
+        }
+    }
+    if !matched {
+        // Preserve the old exact-string behaviour (a no-op retain) for a dir that was
+        // never tombstoned under any spelling.
+        db::remove_pending_delete_dir(conn, dir)?;
+    }
+    Ok(())
+}
+
+/// [`clear_pending_delete_dir`] with a bounded retry loop, for the delete-rollback path
+/// where leaving the tombstone behind would hide (and endanger) a still-live row.
+fn clear_pending_delete_dir_with_retry(
+    conn: &rusqlite::Connection,
+    dir: &str,
+) -> Result<(), String> {
+    let mut last_err = String::new();
+    for _ in 0..3 {
+        match clear_pending_delete_dir(conn, dir) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+/// Marker distinguishing a *live* row whose pending-delete tombstone could not be cleared
+/// (failed delete rollback): listings must not hide that row and the startup sweep must
+/// not delete its folder. Stored per-dir as a boolean setting (there is no delete-setting
+/// API; `false` clears). Cleared once the tombstone clear eventually succeeds, and at the
+/// start of a fresh delete attempt for the same folder.
+const LIVE_ROW_OVERRIDE_PREFIX: &str = "pending_delete_live_row:";
+
+fn live_row_override_key(dir: &str) -> String {
+    format!("{LIVE_ROW_OVERRIDE_PREFIX}{dir}")
+}
+
+/// All live-row-override setting *keys* whose dir suffix denotes `dir` (canonically):
+/// the app-data move rewrites rows and tombstones but not marker keys, so an exact-key
+/// lookup misses a marker stored under the pre-move spelling. The sweep additionally
+/// checks live-row existence directly (defense in depth); this scan keeps listings and
+/// the marker check itself spelling-insensitive.
+fn live_row_override_keys_covering(conn: &rusqlite::Connection, dir: &str) -> Vec<String> {
+    live_row_override_entries(conn)
+        .into_iter()
+        .filter(|(_, suffix)| same_install_dir(suffix, dir))
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// `(setting key, dir suffix)` for every live-row-override marker currently set
+/// (`true`), under any spelling. Empty on any read failure (callers treat a missing
+/// marker as "no override", the pre-existing behaviour of the per-dir check).
+fn live_row_override_entries(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    let mut stmt = match conn
+        .prepare("SELECT key, value_json FROM settings WHERE substr(key, 1, length(?1)) = ?1")
+    {
+        Ok(stmt) => stmt,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt
+        .query_map([LIVE_ROW_OVERRIDE_PREFIX], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .ok();
+    let Some(rows) = rows else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter_map(|(key, value_json)| {
+            let is_true = serde_json::from_str::<Value>(&value_json)
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            is_true
+                .then(|| {
+                    key.strip_prefix(LIVE_ROW_OVERRIDE_PREFIX)
+                        .map(str::to_string)
+                })
+                .flatten()
+                .map(|suffix| (key, suffix))
+        })
+        .collect()
+}
+
+/// Dir suffixes of every live-row-override marker currently set — the snapshot
+/// [`list_items`] canonicalizes against outside the DB lock.
+fn live_row_override_dirs_snapshot(conn: &rusqlite::Connection) -> Vec<String> {
+    live_row_override_entries(conn)
+        .into_iter()
+        .map(|(_, suffix)| suffix)
+        .collect()
+}
+
+/// Clears every live-row-override marker denoting `dir`, under any spelling.
+fn clear_live_row_overrides_canonical(conn: &rusqlite::Connection, dir: &str) {
+    for key in live_row_override_keys_covering(conn, dir) {
+        let _ = truongpaper_core::set_setting(conn, &key, &false);
+    }
+    let _ = clear_live_row_override(conn, dir);
+}
+
+/// Live `wallpaper_configs` rows whose `install_dir` denotes `dir` (canonically).
+/// The sweep uses this as defense in depth: a still-live row must never have its
+/// folder deleted, whatever happened to its marker key. Errors propagate (fail
+/// closed): an unreadable row list must never be read as "no live row", which would
+/// license deleting a live folder (sweep) or clearing its tombstone (rollback).
+fn live_row_dirs_covering(conn: &rusqlite::Connection, dir: &str) -> Result<Vec<String>, String> {
+    Ok(db::list_wallpapers(conn)?
+        .into_iter()
+        .map(|row| row.install_dir)
+        .filter(|row_dir| same_install_dir(row_dir, dir))
+        .collect())
+}
+
+fn set_live_row_override(conn: &rusqlite::Connection, dir: &str) -> Result<(), String> {
+    truongpaper_core::set_setting(conn, &live_row_override_key(dir), &true)
+        .map_err(|e| e.to_string())
+}
+
+fn clear_live_row_override(conn: &rusqlite::Connection, dir: &str) -> Result<(), String> {
+    truongpaper_core::set_setting(conn, &live_row_override_key(dir), &false)
+        .map_err(|e| e.to_string())
+}
+
+/// Owner token of a pending delete, stored per-dir like the live-row marker: the unique
+/// token of the delete call that owns clearing the tombstone. Concurrent duplicate
+/// deletes generate distinct tokens; only the call whose token is stored may clear the
+/// tombstone, so the loser of the row-delete race cannot clear the winner's tombstone
+/// (which would let a sync resurrect the folder, or skip the startup sweep if the
+/// winner then crashes before removing the files). An empty/absent value means no
+/// recorded owner (legacy tombstone).
+const PENDING_DELETE_OWNER_PREFIX: &str = "pending_delete_owner:";
+
+fn pending_delete_owner_key(dir: &str) -> String {
+    format!("{PENDING_DELETE_OWNER_PREFIX}{dir}")
+}
+
+fn pending_delete_owner_token(conn: &rusqlite::Connection, dir: &str) -> Option<String> {
+    truongpaper_core::get_setting::<String>(conn, &pending_delete_owner_key(dir))
+        .ok()
+        .flatten()
+        .filter(|token| !token.is_empty())
+}
+
+fn set_pending_delete_owner_token(
+    conn: &rusqlite::Connection,
+    dir: &str,
+    token: &str,
+) -> Result<(), String> {
+    truongpaper_core::set_setting(conn, &pending_delete_owner_key(dir), &token)
+        .map_err(|e| e.to_string())
+}
+
+fn clear_pending_delete_owner_token(conn: &rusqlite::Connection, dir: &str) -> Result<(), String> {
+    truongpaper_core::set_setting(conn, &pending_delete_owner_key(dir), &"")
+        .map_err(|e| e.to_string())
+}
+
+/// `(setting key, dir suffix)` for every pending-delete-owner token key currently
+/// stored, under any spelling (see [`live_row_override_entries`]).
+fn pending_delete_owner_entries(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    let mut stmt =
+        match conn.prepare("SELECT key FROM settings WHERE substr(key, 1, length(?1)) = ?1") {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+    let rows = stmt
+        .query_map([PENDING_DELETE_OWNER_PREFIX], |r| r.get::<_, String>(0))
+        .ok();
+    let Some(rows) = rows else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter_map(|key| {
+            key.strip_prefix(PENDING_DELETE_OWNER_PREFIX)
+                .map(str::to_string)
+                .map(|suffix| (key.clone(), suffix))
+        })
+        .collect()
+}
+
+/// Clears every pending-delete-owner token denoting `dir`, under any spelling:
+/// the token key suffix is not rewritten by an app-data move (mirroring the
+/// live-row markers), so an exact-key clear by the tombstone's spelling would
+/// leave a token behind for a tombstone that is already gone.
+fn clear_pending_delete_owner_tokens_canonical(conn: &rusqlite::Connection, dir: &str) {
+    for (key, suffix) in pending_delete_owner_entries(conn) {
+        if same_install_dir(&suffix, dir) {
+            let _ = truongpaper_core::set_setting(conn, &key, &"");
+        }
+    }
+    let _ = clear_pending_delete_owner_token(conn, dir);
+}
+
+/// Rolls back the tombstone recorded before a delete whose row removal then failed, so the
+/// still-live row is not left hidden by it — but the tombstone is only *cleared* when this
+/// call owns it (`delete_token` is the stored owner, or the tombstone had no recorded
+/// owner and is adopted here). A concurrent duplicate delete that won the row race claims
+/// ownership at its row deletion, so the loser's rollback is a no-op when no live row
+/// remains; a non-owner with a still-live row sets the marker instead of clearing. On
+/// clear failure (after bounded retries) the live-row override marker is recorded instead
+/// and a loud combined error is returned.
+fn rollback_pending_delete(
+    conn: &rusqlite::Connection,
+    pending_dir: &str,
+    delete_token: &str,
+) -> Result<(), String> {
+    // Nothing to restore when no live row denotes the folder (a concurrent winner
+    // deleted it and owns the tombstone) — clearing or marking then would cancel
+    // the winner's pending deletion. A list failure proves nothing either way:
+    // fail closed — keep the tombstone, protect the possibly-live row with the
+    // marker (best effort), and surface the error instead of clearing anything.
+    match live_row_dirs_covering(conn, pending_dir) {
+        Ok(rows) if rows.is_empty() => return Ok(()),
+        Ok(_) => {}
+        Err(err) => {
+            let marker_note = match set_live_row_override(conn, pending_dir) {
+                Ok(()) => {
+                    "the folder is marked so a live row stays visible and unswept".to_string()
+                }
+                Err(marker_err) => {
+                    format!("could not even record the live-row marker ({marker_err})")
+                }
+            };
+            tracing::error!(
+                "could not verify live rows for {pending_dir} while rolling back its \
+                 pending delete: {err}; {marker_note}"
+            );
+            return Err(format!(
+                "could not verify whether {pending_dir} still has a live row ({err}); {marker_note}"
+            ));
+        }
+    }
+    let own = match pending_delete_owner_token(conn, pending_dir).as_deref() {
+        Some(token) => token == delete_token,
+        // No recorded owner (legacy/crashed delete): adopt the tombstone so this
+        // rollback can clear it instead of leaving the still-live row hidden with
+        // no marker — the sweep would otherwise delete its folder.
+        None => match set_pending_delete_owner_token(conn, pending_dir, delete_token) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!("could not adopt pending-delete ownership for {pending_dir}: {err}");
+                false
+            }
+        },
+    };
+    if !own {
+        // A foreign delete owns the tombstone: never clear it here, but protect the
+        // still-live row with the marker so listings keep showing it (and the sweep
+        // re-checks the live row directly) until the owner's outcome lands.
+        if let Err(err) = set_live_row_override(conn, pending_dir) {
+            tracing::warn!("could not record live-row marker for {pending_dir} on rollback: {err}");
+        }
+        return Ok(());
+    }
+    match clear_pending_delete_dir_with_retry(conn, pending_dir) {
+        Ok(()) => {
+            // The tombstone is gone, so a pre-existing live-row override marker
+            // (from an earlier failed rollback) is stale: clear it too. Left
+            // behind, it would exempt this folder's refused-copy handling and
+            // hide it from listings, and the startup aside sweep would treat
+            // the marker as proof the folder at the destination is the live
+            // row's own copy and discard the previous copy's aside instead
+            // of restoring it.
+            clear_live_row_overrides_canonical(conn, pending_dir);
+            Ok(())
+        }
+        Err(clear_err) => {
+            let marker_note = match set_live_row_override(conn, pending_dir) {
+                Ok(()) => "the live row is marked so it stays visible and its folder is not swept"
+                    .to_string(),
+                Err(err) => format!("could not even record the live-row marker ({err})"),
+            };
+            tracing::error!(
+                "could not clear pending delete for {pending_dir} after failed row deletion: \
+                 {clear_err}; {marker_note}"
+            );
+            Err(format!(
+                "could not clear its pending-delete record ({clear_err}); {marker_note}"
+            ))
+        }
+    }
+}
+
+/// Claims pending-delete ownership at `dir` (owner token, then tombstone) with
+/// a bounded retry for a transient DB write failure. Callers on the delete
+/// path must treat an `Err` here as fatal to the removal (fail closed): a
+/// missing claim at the folder's final path leaves that folder with no
+/// tombstone, so the next sync would resurrect it at the moved location
+/// while the removal guard stands down on the token check.
+fn claim_pending_delete_with_retry(
+    conn: &rusqlite::Connection,
+    dir: &str,
+    delete_token: &str,
+) -> Result<(), String> {
+    let mut last_err = String::new();
+    for _ in 0..3 {
+        match set_pending_delete_owner_token(conn, dir, delete_token)
+            .and_then(|()| db::add_pending_delete_dir(conn, dir))
+        {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
+/// Lexical (no filesystem access) "strictly inside `parent`", resolving `.`/`..` textually:
+/// for paths that no longer exist, where canonicalization cannot answer.
+fn lexically_within(child: &Path, parent: &Path) -> bool {
+    fn normalized(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    let (child, parent) = (normalized(child), normalized(parent));
+    child != parent && child.starts_with(&parent)
+}
+
+/// Lexical direct-child check (see [`lexically_within`]).
+fn lexically_direct_child(child: &Path, parent: &Path) -> bool {
+    fn normalized(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    let (child, parent) = (normalized(child), normalized(parent));
+    child.parent() == Some(parent.as_path())
+}
+
+/// `true` for preview files that are actually images. The asset-protocol grant in
+/// [`library_list_wallpapers`] is exact-file, but without a type check a `preview_path`
+/// pointing at e.g. an `.exe`/`.html` inside the wallpaper folder would also be granted.
+fn is_preview_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "avif" | "tga"
+            )
+        })
+}
+
+/// Grants the asset-protocol scope for every listed item's preview image.
+/// Shared by `library_list_wallpapers` and the Steam local-folder sync path
+/// (`steam_sync_local_folders`): newly discovered wallpapers returned by a
+/// sync must have their previews granted too, or they show broken thumbnails
+/// until a later list/restart grants them.
+pub(crate) fn grant_preview_asset_scope(
+    app: &AppHandle,
+    state: &AppState,
+    items: &[WallpaperItem],
+) {
+    let scope = app.asset_protocol_scope();
+    for item in items {
+        let preview = Path::new(&item.preview_path);
+        // Fast path: already granted this process — skip the `is_file` stat
+        // and the `is_strictly_within` canonicalization that every listing
+        // otherwise repeats for every item.
+        if state.library.is_preview_allowed(preview) {
+            continue;
+        }
+        // Local Steam installs live outside app data. Grant only a real preview image
+        // within its wallpaper directory, never the whole Steam library or a symlink escape.
+        // Validate first and mark only on success, so a missing/invalid preview (or a failed
+        // grant) is retried on the next listing instead of being remembered as done.
+        if preview.as_os_str().is_empty()
+            || !preview.is_file()
+            || !is_preview_image_path(preview)
+            || !is_strictly_within(preview, Path::new(&item.install_dir))
+            || !state.library.mark_preview_allowed(preview)
+        {
+            continue;
+        }
+        if let Err(err) = scope.allow_file(preview) {
+            state.library.forget_preview(preview);
+            tracing::warn!(
+                "cannot allow wallpaper preview {}: {err}",
+                preview.display()
+            );
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn library_list_wallpapers(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<WallpaperItem>, String> {
     let items = list_items(&state).await?;
-    let scope = app.asset_protocol_scope();
-    for item in &items {
-        let preview = Path::new(&item.preview_path);
-        // Local Steam installs live outside app data. Grant only a real preview image
-        // within its wallpaper directory, never the whole Steam library or a symlink escape.
-        if state.library.mark_preview_allowed(preview)
-            && preview.is_file()
-            && is_strictly_within(preview, Path::new(&item.install_dir))
-        {
-            if let Err(err) = scope.allow_file(preview) {
-                tracing::warn!(
-                    "cannot allow wallpaper preview {}: {err}",
-                    preview.display()
-                );
-            }
-        }
-    }
+    grant_preview_asset_scope(&app, &state, &items);
     Ok(items)
+}
+
+/// Identity snapshot of one local-root child taken before an import copy:
+/// directory mtime/creation time everywhere plus dev/inode on Unix. Used on
+/// the import error path to tell "this folder is still the pre-import copy"
+/// apart from "a copy was swapped in during the failed import" (identity
+/// changed), which a name-only snapshot cannot distinguish.
+#[derive(Debug, Clone, PartialEq)]
+struct DirSnapshotIdentity {
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn dir_snapshot_identity(path: &Path) -> Option<DirSnapshotIdentity> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(DirSnapshotIdentity {
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+        #[cfg(unix)]
+        dev: {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.dev()
+        },
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.ino()
+        },
+    })
 }
 
 /// Copies a Wallpaper Engine item folder (with `project.json`) or a video file
 /// (.mp4/.webm/.mov/.mkv) into the app's local library and returns the new item (`local:<slug>`).
 #[tauri::command]
 pub async fn library_import_local(
+    app: AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Result<WallpaperItem, String> {
     let root = local_dir(&state);
     let source = PathBuf::from(path);
-    let found = tokio::task::spawn_blocking(move || {
-        truongpaper_steam::local_import::import_local(&source, &root)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    let fit = default_fit(&state);
-    let row = {
-        let conn = state.db.lock();
-        upsert_local(&conn, &found)?;
-        db::get_wallpaper(&conn, &found.wallpaper_id)?
+    // Create the local root before planning: the planner canonicalizes it and
+    // yields `None` while it does not exist yet, which would leave even a
+    // valid first import unplanned (no importing registration and no
+    // per-folder completed-delete snapshot for its destination — see the
+    // global-counter fallback at the commit). `import_local` creates the
+    // root anyway; creating it here only makes the destination known ahead.
+    let _ = std::fs::create_dir_all(&root);
+    // Re-importing the item currently on screen replaces its folder: release (and later
+    // restore) its files first, like the Workshop download path — Windows cannot rename a
+    // folder with open/memory-mapped files.
+    let planned_id =
+        truongpaper_steam::local_import::planned_local_import_id_in(&source, Some(&root));
+    // A folder removal in flight owns its destination: refuse *before* releasing
+    // the showing copy or copying anything over it. The check runs under the DB
+    // lock, the same lock a delete holds while it registers in the deleting-set
+    // at its start and a commit holds while it checks the set, so the planned
+    // destination is judged against a registration state that cannot change
+    // underneath the check itself. (A removal registering after this check —
+    // while the copy below runs — is caught by the commit check under the DB
+    // lock, and the previous copy is restored then; see below.)
+    let planned_folder = planned_id
+        .as_deref()
+        .and_then(|id| id.strip_prefix("local:"))
+        .map(str::to_string);
+    // Importing registration + completed-delete-generation snapshot, taken
+    // under the DB lock together with the refusal checks and held for the
+    // whole copy/aside/commit span (released when this command returns,
+    // after every rollback/restore below): a delete completing during the
+    // copy (tombstone cleared, deleting-set unregistered) still refuses the
+    // commit via the generation, and a delete starting meanwhile stands
+    // its file removal down while the destination is being written. When
+    // no destination is planned ahead, there is no folder to register, so
+    // a process-wide completed-delete snapshot is taken under the DB lock
+    // instead and the commit refuses on *any* completed delete since (see
+    // there) — with the root created above, an unplanned destination now
+    // means the source did not validate at planning time, so this is only
+    // a safety net for a source that changed into validity mid-copy.
+    let mut import_guard: Option<WallpaperImportGuard> = None;
+    let mut import_generation: u64 = 0;
+    let mut import_completed_global: u64 = 0;
+    if let Some(folder) = &planned_folder {
+        let dest = root.join(folder);
+        let dest_string = dest.to_string_lossy().into_owned();
+        let refused = {
+            let _conn = state.db.lock();
+            seed_completed_delete_generations(&_conn);
+            if wallpaper_deleting_contains(&dest_string) {
+                Some("That wallpaper is being deleted; please try importing it again in a moment")
+            } else if wallpaper_importing_contains(&dest_string) {
+                Some("That wallpaper is already being imported; please try again in a moment")
+            } else {
+                let (guard, generation) = begin_wallpaper_import(&dest_string);
+                import_guard = Some(guard);
+                import_generation = generation;
+                import_completed_global = completed_delete_global_generation();
+                None
+            }
+        };
+        if let Some(message) = refused {
+            return Err(message.to_string());
+        }
+    } else {
+        let _conn = state.db.lock();
+        seed_completed_delete_generations(&_conn);
+        import_completed_global = completed_delete_global_generation();
+    }
+    let showing = match &planned_id {
+        Some(id) => release_wallpaper_files(&app, &state, id).await,
+        None => Vec::new(),
     };
+    // Move the previous copy of the planned destination aside *before* the
+    // import swap, so a commit refused by the deleting-set (registered while
+    // the copy ran) can remove the just-swapped folder and restore the
+    // previous one instead of stranding the new copy as an orphan the delete
+    // never owned (`import_local`'s own swap deletes its aside copy on
+    // success, so the previous copy would otherwise be unrecoverable by the
+    // time the commit check runs). The staging-validation swap inside
+    // `import_local` cannot be interposed from here, so this aside — created
+    // and restored on this command's own paths, never by path after a
+    // refusal — is the restore mechanism. The move itself runs on the
+    // blocking worker with the copy, while the importing registration taken
+    // above (before the release and this move) still covers the destination.
+    // A stale aside from a crashed earlier import of the same folder is
+    // cleaned up first (best effort, by creation marker age).
+    let planned_dest = planned_folder.as_ref().map(|folder| root.join(folder));
+    // String form captured before `root` moves into the blocking closure
+    // below, for the commit's destination-match check.
+    let planned_dest_string = planned_dest
+        .as_ref()
+        .map(|dest| dest.to_string_lossy().into_owned());
+    let backup_folder = planned_folder.clone();
+    let backup_root = root.clone();
+    // Snapshot of the local root's children *and their identities* before
+    // the copy, plus clones of source/root for the error path: if
+    // `import_local` fails after its swap (the staged copy installed, then
+    // unreadable), the *actual* destination is captured inside the
+    // blocking closure from the source state `import_local` itself starts
+    // from (never replanned from the source after the failure, when it may
+    // have changed again), and this snapshot proves whether a copy was
+    // actually swapped in there: a folder that did not exist before, or
+    // whose identity changed since the snapshot, holds this call's
+    // installed copy and is removed on the error path; a pre-existing
+    // folder with an unchanged identity was never touched (pre-swap
+    // failure) and stays (it may be a live row's copy, or a concurrent
+    // import's destination).
+    let preexisting_local_children: HashMap<String, Option<DirSnapshotIdentity>> =
+        std::fs::read_dir(&root)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| {
+                        (
+                            entry.file_name().to_string_lossy().into_owned(),
+                            dir_snapshot_identity(&entry.path()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    let preexisting_for_cleanup = preexisting_local_children.clone();
+    // Closure-shared aside state: published the moment the previous copy is
+    // moved aside, so a panic/JoinError in the blocking closure (which
+    // discards its return tuple) still leaves the error path below able to
+    // restore that previous copy in-session. Without it the aside is lost
+    // to the error path, and the startup sweep would then discard it as
+    // superseded once the swap landed — losing the previous copy for good.
+    let shared_backup: std::sync::Arc<Mutex<Option<(PathBuf, PathBuf)>>> =
+        std::sync::Arc::new(Mutex::new(None));
+    let shared_backup_in_closure = std::sync::Arc::clone(&shared_backup);
+    let join_result = tokio::task::spawn_blocking(move || {
+        let mut backup: Option<(PathBuf, PathBuf)> = None;
+        if let (Some(folder), Some(dest)) = (&backup_folder, &planned_dest) {
+            let prefix = import_backup_prefix(folder);
+            if let Ok(entries) = std::fs::read_dir(&backup_root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    // Exact folder match: parse the folder between the known
+                    // prefix and the `-restore-` suffix instead of a prefix
+                    // match, which would also clean up (delete!) asides of a
+                    // longer folder name — importing `a` matching aside names
+                    // for `a-b` and removing its live aside.
+                    if import_backup_folder(&name).as_deref() != Some(folder.as_str()) {
+                        continue;
+                    }
+                    // Staleness is judged by the aside's *creation marker*,
+                    // never the folder mtime (a just-renamed old folder
+                    // looks ancient by mtime — see
+                    // `import_backup_marker_path`). Only stale asides go:
+                    // a fresh one may belong to a concurrent import of the
+                    // same folder still in flight. A markerless (legacy)
+                    // aside is left for the startup sweep, which runs in a
+                    // fresh process where no import can be live.
+                    let stale = import_backup_created_at(&entry.path()).is_some_and(|created| {
+                        SystemTime::now()
+                            .duration_since(created)
+                            .is_ok_and(|age| age > Duration::from_secs(3600))
+                    });
+                    if stale {
+                        let _ = std::fs::remove_dir_all(entry.path());
+                        let _ = std::fs::remove_file(import_backup_marker_path(&entry.path()));
+                        let _ =
+                            std::fs::remove_file(import_backup_discard_marker_path(&entry.path()));
+                    }
+                }
+            }
+            if std::fs::symlink_metadata(dest).is_ok() {
+                let aside = backup_root.join(format!("{}{}", prefix, db::new_id("restore")));
+                // Creation marker first, then the move: the destination is
+                // already covered by this import's importing registration
+                // (taken before the copy/aside span), so no delete removal
+                // can interpose in the aside-move window. The marker also
+                // records `dest`'s identity (the aside's origin folder).
+                write_import_backup_marker_with_origin(&aside, Some(dest));
+                match std::fs::rename(dest, &aside) {
+                    Ok(()) => {
+                        backup = Some((dest.clone(), aside.clone()));
+                        *shared_backup_in_closure.lock() = Some((dest.clone(), aside.clone()));
+                    }
+                    Err(err) => {
+                        let _ = std::fs::remove_file(import_backup_marker_path(&aside));
+                        tracing::warn!(
+                            "could not move the previous import {} aside before re-import: {err}",
+                            dest.display()
+                        );
+                    }
+                }
+            }
+        }
+        // Capture the folder `import_local` will install into from the
+        // source state at copy start (the same state it derives its own
+        // destination folder from, immediately below) — never replanned
+        // from the source after a failure, when the source may have
+        // changed again and yield a different folder than the one swapped.
+        let captured_folder =
+            truongpaper_steam::local_import::planned_local_import_id_in(&source, Some(&root))
+                .and_then(|id| id.strip_prefix("local:").map(str::to_string));
+        let result = truongpaper_steam::local_import::import_local(&source, &root);
+        // On failure, the actual cleanup destination is that captured
+        // folder — but only when a copy was actually swapped in there:
+        // it did not exist before this import, or its identity differs
+        // from the pre-import snapshot. An unchanged pre-existing folder
+        // was never touched (pre-swap failure: a live row's copy or a
+        // concurrent import's destination) and is left alone.
+        let actual_cleanup_dest = if result.is_err() {
+            let swapped_in = |folder: &str| -> bool {
+                match preexisting_for_cleanup.get(folder) {
+                    None => true,
+                    Some(Some(before)) => {
+                        dir_snapshot_identity(&root.join(folder)).is_some_and(|now| &now != before)
+                    }
+                    Some(None) => false,
+                }
+            };
+            // The captured folder is the cleanup destination only when
+            // a copy was actually swapped in *there* (it exists now
+            // and is new/identity-changed vs the snapshot). Otherwise
+            // fall back to the actual swapped-in child by snapshot
+            // diff — but only when the captured folder cannot be an
+            // untouched pre-existing folder (no captured folder, or
+            // the captured folder is now missing, e.g. aside-moved
+            // while a mid-copy source change swapped into a
+            // differently-planned folder): an unchanged existing
+            // captured folder proves a pre-swap failure, and no other
+            // changed sibling is attributed to this call. Several
+            // changed children cannot be attributed — clean none.
+            let captured_swapped = match &captured_folder {
+                Some(folder) => {
+                    swapped_in(folder) && std::fs::symlink_metadata(root.join(folder)).is_ok()
+                }
+                None => false,
+            };
+            if captured_swapped {
+                captured_folder.as_ref().map(|folder| root.join(folder))
+            } else {
+                let captured_missing = match &captured_folder {
+                    Some(folder) => std::fs::symlink_metadata(root.join(folder)).is_err(),
+                    None => true,
+                };
+                if !captured_missing {
+                    None
+                } else {
+                    let mut changed: Vec<String> = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir(&root) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            // Every dot-prefixed child is a recovery/temp
+                            // aside, never a swapped-in library folder
+                            // (local discovery excludes dot folders):
+                            // `.truongpaper-backup-*` import asides,
+                            // `.import-*` staging, and Steam's
+                            // `.<folder>.previous` install asides. The
+                            // `.previous` aside must never be attributed
+                            // here — it can be the sole "changed" child
+                            // after an aside move, and deleting it would
+                            // destroy the recovery copy.
+                            if name.starts_with('.')
+                                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                            {
+                                continue;
+                            }
+                            if swapped_in(&name) {
+                                changed.push(name);
+                            }
+                        }
+                    }
+                    if changed.len() == 1 {
+                        Some(root.join(changed.pop().expect("one changed child")))
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        (backup, actual_cleanup_dest, result)
+    })
+    .await;
+    let (import_backup, captured_actual_cleanup_dest, found) = match join_result {
+        Ok((backup, actual_cleanup_dest, result)) => (
+            backup,
+            actual_cleanup_dest,
+            result.map_err(|e| e.to_string()),
+        ),
+        Err(join_err) => {
+            // Panic/cancellation in the blocking closure: recover the aside
+            // tuple it published to shared state before dying, so the error
+            // path below can still restore the previous copy in-session.
+            let recovered_backup = shared_backup.lock().clone();
+            tracing::warn!(
+                "import copy task failed ({join_err}); recovered aside state: {}",
+                recovered_backup.is_some()
+            );
+            (recovered_backup, None, Err(join_err.to_string()))
+        }
+    };
+    let found = match found {
+        Ok(found) => found,
+        Err(err) => {
+            // Put the previous copy back (and drop any partial swap) before
+            // re-showing: `import_local` never got to commit, so the folder on
+            // disk must again be the one the existing row denotes. The actual
+            // destination captured at copy start (see the blocking closure)
+            // is removed too, but only when a copy was actually swapped in
+            // there (new folder, or identity changed from the pre-import
+            // snapshot) — an untouched pre-existing folder stays. Removals
+            // that ultimately fail leave a tombstone so the stranded copy
+            // cannot be rediscovered by a sync.
+            let actual_cleanup_dest = captured_actual_cleanup_dest.clone();
+            let planned_dest_for_cleanup = planned_dest_string.clone().map(PathBuf::from);
+            let backup_for_cleanup = import_backup.clone();
+            let cleanup_db = std::sync::Arc::clone(&state.db);
+            let failed_dirs = tokio::task::spawn_blocking(move || {
+                let mut failed: Vec<PathBuf> = Vec::new();
+                let dest_restored = match &backup_for_cleanup {
+                    Some((dest, backup)) => {
+                        let outcome = restore_import_backup(dest, dest, backup);
+                        if !outcome.dest_restored {
+                            failed.push(dest.clone());
+                        }
+                        outcome.dest_restored
+                    }
+                    // No aside to restore from: nothing was verifiably
+                    // restored at the planned destination, so a swapped-in
+                    // copy there (the actual cleanup destination) must be
+                    // removed (and tombstoned on failure) like any other.
+                    None => false,
+                };
+                if let Some(actual) = actual_cleanup_dest {
+                    // Never remove the just-restored planned destination
+                    // (only when the previous copy was verifiably restored
+                    // there); when the restore failed, `dest` is already in
+                    // `failed` for tombstoning and the actual copy goes too
+                    // only if it is a different folder.
+                    let is_restored_planned =
+                        dest_restored && planned_dest_for_cleanup.as_ref() == Some(&actual);
+                    // The diff-attributed folder may not be this call's copy
+                    // at all: a concurrent different-folder import swapping
+                    // in meanwhile looks identical in the snapshot diff, and
+                    // deleting its folder would leave its committed row
+                    // dangling. Skip the removal when the folder is owned by
+                    // another in-flight import (`IMPORTING_DIRS`) or already
+                    // has a live row. This call's own planned destination is
+                    // exempt from both checks: its importing registration is
+                    // this call's guard (held until this command returns),
+                    // and the planned row is the pre-existing row the
+                    // restore-failure path above already accounts for.
+                    let actual_str = actual.to_string_lossy().into_owned();
+                    let is_own_planned = planned_dest_for_cleanup.as_ref().is_some_and(|planned| {
+                        same_install_dir(&planned.to_string_lossy(), &actual_str)
+                    });
+                    if !is_restored_planned {
+                        // Cover the destination with an importing
+                        // registration for the whole removal span: a
+                        // concurrent same-destination import checks the
+                        // importing set and refuses instead of swapping its
+                        // copy in during the retry backoff (which the blind
+                        // retry would then delete from under its live row).
+                        let _actual_cover = register_wallpaper_importing(&actual);
+                        // Ownership/live-row is rechecked before EVERY
+                        // attempt (the guarded retry re-runs the guard
+                        // after each backoff sleep), not once up front.
+                        // A live-row read *error* is distinguished from a
+                        // proven live row: deletes fail closed in both
+                        // cases, but only the proven-live/foreign cases
+                        // leave the folder untombstoned (it belongs to a
+                        // live row/another import); an unverifiable check
+                        // tombstones the stranded copy below.
+                        let guard_db = std::sync::Arc::clone(&cleanup_db);
+                        let guard_actual_str = actual_str.clone();
+                        let removal = remove_dir_all_with_retry_guarded(
+                            &actual,
+                            DELETE_RETRY_DELAYS,
+                            |p| std::fs::remove_dir_all(p),
+                            move || {
+                                if is_own_planned {
+                                    return Ok(());
+                                }
+                                // More than our own cover (1) covering this
+                                // folder: a foreign import owns it now.
+                                if wallpaper_importing_count_covering(&guard_actual_str) > 1 {
+                                    return Err("foreign-import".to_string());
+                                }
+                                let conn = guard_db.lock();
+                                match live_row_dirs_covering(&conn, &guard_actual_str) {
+                                    Ok(rows) if rows.is_empty() => Ok(()),
+                                    Ok(_) => Err("live-row".to_string()),
+                                    Err(err) => Err(format!("live-row-check-failed: {err}")),
+                                }
+                            },
+                        );
+                        match removal {
+                            Ok(()) => {}
+                            Err(reason) if reason == "foreign-import" || reason == "live-row" => {
+                                tracing::warn!(
+                                    "import error cleanup: leaving {} in place ({reason})",
+                                    actual.display()
+                                );
+                            }
+                            Err(reason) => {
+                                tracing::warn!(
+                                    "import error cleanup: could not remove {} ({reason}); \
+                                     tombstoning the stranded copy",
+                                    actual.display()
+                                );
+                                failed.push(actual);
+                            }
+                        }
+                    }
+                }
+                failed
+            })
+            .await
+            .unwrap_or_default();
+            for dir in &failed_dirs {
+                tombstone_dir_best_effort(&state.db, dir);
+            }
+            // The release above switched showing monitors to photos: put them back even
+            // though the import failed, instead of leaving them released.
+            if let Some(id) = &planned_id {
+                reapply_wallpaper(&app, &state, id, &showing).await;
+            }
+            return Err(err);
+        }
+    };
+    // Upsert *before* reapplying: reapplying first would re-show from the stale pre-import
+    // row. The tombstone clear is part of the commit: if it fails, the error is propagated
+    // (after putting the released monitors back) instead of silently leaving the new item
+    // hidden by its own pending-delete record.
+    let fit = default_fit(&state);
+    let mut refused_deleting = false;
+    let mut refused_delete_completed = false;
+    // Set only once the upsert itself has landed: a commit error before
+    // that point (the upsert failing) leaves no live row denoting the
+    // swapped-in copy, so it rolls back like a refusal below; errors
+    // after it (live-row marker / tombstone clear / re-read) keep the
+    // swapped folder under its live row.
+    let mut commit_upserted = false;
+    // Post-commit failures (live-row marker, tombstone clear, re-read),
+    // surfaced separately at the end (after the aside cleanup and
+    // reapply): they must not abort the commit path before the tombstone
+    // clear / aside cleanup below, or the aside cleanup would be skipped —
+    // leaving a committed live row hidden by its pre-existing tombstone
+    // (no marker) until a sweep/retry, and the aside in place.
+    let mut post_commit_errors: Vec<String> = Vec::new();
+    let outcome = {
+        let conn = state.db.lock();
+        (|| {
+            // A removal registered while the copy above ran owns this folder:
+            // refuse the commit (no upsert, no tombstone clear) so the imported
+            // copy cannot resurrect a row the in-flight delete is removing.
+            // A delete that *completed* during the copy (tombstone cleared,
+            // deleting-set unregistered) is caught by the completed-delete
+            // generation snapshot taken before the copy — the set alone would
+            // miss it; aborted deletes do not move that generation, so they
+            // never refuse a commit that started before them. When the actual
+            // destination matches the planned one the per-folder snapshot is
+            // precise; an unplanned (or, via a mid-copy source change,
+            // differently-planned) destination has no per-folder snapshot, so
+            // the process-wide completed-delete counter taken at the same
+            // moment is the fallback (conservatively refusing also on an
+            // unrelated folder's completed delete — the import retries).
+            let dest_matches_planned = planned_dest_string
+                .as_deref()
+                .is_some_and(|dest| same_install_dir(dest, &found.install_dir));
+            let generation_changed = if import_guard.is_some() && dest_matches_planned {
+                wallpaper_completed_delete_changed_since(&found.install_dir, import_generation)
+            } else {
+                wallpaper_delete_global_changed_since(import_completed_global)
+            };
+            // Also check the *planned* destination: when the actual destination
+            // differs (the source changed mid-copy), a delete registered for the
+            // planned folder during the copy must still refuse this commit —
+            // the actual-folder check alone would miss it (the global generation
+            // fallback only covers deletes that already completed).
+            let planned_deleting = planned_dest_string
+                .as_deref()
+                .is_some_and(|dest| wallpaper_deleting_contains(dest));
+            if wallpaper_deleting_contains(&found.install_dir)
+                || planned_deleting
+                || generation_changed
+            {
+                refused_deleting = true;
+                // Completed (vs still in flight): the per-folder generation
+                // moved — only a completed delete bumps it (persisted before
+                // any tombstone clear, regardless of that clear's outcome),
+                // so the bump alone proves completion; requiring the
+                // tombstone to already be gone would miss a completed
+                // delete whose clear failed/never ran and let the rollback
+                // below restore the previous copy over it, resurrecting
+                // the deleted folder. The deleting-set registration is
+                // likewise not required to be gone: the delete holds it
+                // until its function returns, after the bump, so in that
+                // final window the registration is still present while the
+                // delete is already complete. Only the per-folder snapshot
+                // proves *this* folder completed — a global-counter change
+                // may be an unrelated folder's delete, and the rollback
+                // below must not throw away the planned folder's aside
+                // copy on that suspicion alone. Decides the rollback below
+                // (a completed delete keeps no copy).
+                refused_delete_completed = import_guard.is_some()
+                    && dest_matches_planned
+                    && wallpaper_completed_delete_changed_since(
+                        &found.install_dir,
+                        import_generation,
+                    );
+                return Err(
+                    "That wallpaper is being deleted; please try importing it again in a moment"
+                        .to_string(),
+                );
+            }
+            upsert_local(&conn, &found)?;
+            commit_upserted = true;
+            // The upserted row is live now, so mark it *before* attempting the tombstone
+            // clear: if the clear fails, the marker keeps the row visible in listings and
+            // its folder out of the startup sweep instead of leaving a live row
+            // tombstoned. A successful (re)import into this folder is a legit recreate:
+            // clear any pending-delete tombstone for it (canonically: the tombstone may
+            // be stored under a different spelling than the recreated folder), or the
+            // new item stays hidden by `list_items`, and the marker goes with it.
+            if let Err(err) = set_live_row_override(&conn, &found.install_dir) {
+                tracing::warn!(
+                    "import committed {} but could not record its live-row marker: {err}",
+                    found.install_dir
+                );
+                post_commit_errors
+                    .push(format!("its live-row marker could not be recorded: {err}"));
+            }
+            // Cleared regardless of the marker outcome above: the marker only
+            // protects the row while the tombstone stands, and the error is
+            // surfaced (logged above, returned at the end) without skipping
+            // this clear or the aside cleanup on the committed path. A clear
+            // failure is likewise captured (not `?`): the commit already
+            // landed, so the aside cleanup and reapply below must still run
+            // and the error is surfaced at the end. The marker is only
+            // cleared when the tombstone actually went away — while it
+            // stands, the marker is the live row's protection.
+            let tombstone_cleared = match clear_pending_delete_dir(&conn, &found.install_dir) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        "import committed {} but could not clear its pending-delete \
+                             record: {err}",
+                        found.install_dir
+                    );
+                    post_commit_errors.push(format!(
+                        "its pending-delete record could not be cleared: {err}"
+                    ));
+                    false
+                }
+            };
+            if tombstone_cleared {
+                clear_live_row_overrides_canonical(&conn, &found.install_dir);
+            }
+            // A re-read failure after the upsert likewise defers to the end
+            // (captured, row treated as unreadable below) instead of
+            // skipping the aside cleanup on the committed path.
+            match db::get_wallpaper(&conn, &found.wallpaper_id) {
+                Ok(row) => Ok(row),
+                Err(err) => {
+                    post_commit_errors.push(format!(
+                        "the imported wallpaper could not be re-read: {err}"
+                    ));
+                    Ok(None)
+                }
+            }
+        })()
+    };
+    let row = match outcome {
+        Ok(row) => row,
+        Err(err) => {
+            if refused_deleting || !commit_upserted {
+                // The swap already landed before this refusal (or before
+                // the upsert failed — a non-refusal commit error with no
+                // live row denoting the new copy): remove the
+                // just-imported copy and restore the previous folder moved
+                // aside above, instead of leaving the new copy orphaned on
+                // disk (no row was upserted). Errors after the upsert
+                // (e.g. the tombstone clear) keep the swapped folder: a
+                // live row denotes the new copy.
+                // Exception: a delete that *completed* during the copy owns
+                // the outcome outright — restoring the previous copy would
+                // resurrect the very folder the user deleted (with no
+                // tombstone left to sweep it), so both copies go.
+                if refused_delete_completed {
+                    let (new_dir, backup) = (
+                        PathBuf::from(&found.install_dir),
+                        import_backup.as_ref().map(|(_, backup)| backup.clone()),
+                    );
+                    // Retried removals; a new copy that still cannot be
+                    // removed is tombstoned below (its delete already
+                    // completed, so no live row denotes it) so a sync cannot
+                    // resurrect it, while the deferred aside keeps its
+                    // discard marker for the startup sweep.
+                    let failed_dirs = tokio::task::spawn_blocking(move || {
+                        let dest_cover = register_wallpaper_importing(&new_dir);
+                        let mut failed = Vec::new();
+                        if !remove_dir_all_retry(&new_dir) {
+                            failed.push(new_dir.clone());
+                        }
+                        if let Some(backup) = &backup {
+                            // Discard marker first: if this removal fails
+                            // (locked) or the app crashes here, the startup
+                            // sweep must discard the leftover aside instead
+                            // of resurrecting the deleted folder from it.
+                            write_import_backup_discard_marker(backup);
+                            if remove_dir_all_retry(backup) {
+                                let _ = std::fs::remove_file(import_backup_marker_path(backup));
+                                let _ =
+                                    std::fs::remove_file(import_backup_discard_marker_path(backup));
+                            }
+                        }
+                        drop(dest_cover);
+                        failed
+                    })
+                    .await
+                    .unwrap_or_default();
+                    for dir in &failed_dirs {
+                        tombstone_dir_best_effort(&state.db, dir);
+                    }
+                } else if let Some((dest, backup)) = &import_backup {
+                    let (new_dir, dest, backup) = (
+                        PathBuf::from(&found.install_dir),
+                        dest.clone(),
+                        backup.clone(),
+                    );
+                    let (new_dir_for_tombstone, dest_for_tombstone) =
+                        (new_dir.clone(), dest.clone());
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        restore_import_backup(&new_dir, &dest, &backup)
+                    })
+                    .await
+                    .unwrap_or(ImportRestoreOutcome {
+                        dest_restored: false,
+                        new_dir_cleared: false,
+                    });
+                    // Per-destination tombstoning: only a folder whose
+                    // restore actually failed is tombstoned (the refused
+                    // copy still lingering at `new_dir`, or the planned
+                    // destination the previous copy could not be restored
+                    // over). A verified live row for the planned folder
+                    // makes the startup sweep clear the tombstone again
+                    // (and restore the aside) instead of deleting it.
+                    if !outcome.new_dir_cleared {
+                        tombstone_dir_best_effort(&state.db, &new_dir_for_tombstone);
+                    }
+                    if !outcome.dest_restored && dest_for_tombstone != new_dir_for_tombstone {
+                        tombstone_dir_best_effort(&state.db, &dest_for_tombstone);
+                    }
+                } else {
+                    // No previous copy was set aside (first import, or the
+                    // aside move failed): still remove the refused copy so it
+                    // cannot be rediscovered as an orphan. The importing
+                    // cover (registered for the actual destination, known
+                    // only now) keeps a starting delete's guarded removal
+                    // standing down while the refused copy is taken away.
+                    let new_dir = PathBuf::from(&found.install_dir);
+                    let removed = tokio::task::spawn_blocking(move || {
+                        let dest_cover = register_wallpaper_importing(&new_dir);
+                        let removed = remove_dir_all_retry(&new_dir);
+                        drop(dest_cover);
+                        removed
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !removed {
+                        tombstone_dir_best_effort(&state.db, &PathBuf::from(&found.install_dir));
+                    }
+                }
+            }
+            reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
+            return Err(err);
+        }
+    };
+    // Committed: the aside copy of the previous import is no longer needed.
+    if let Some((planned_dest, backup)) = &import_backup {
+        let planned_dest = planned_dest.clone();
+        let backup = backup.clone();
+        let actual_dest = found.install_dir.clone();
+        let db = std::sync::Arc::clone(&state.db);
+        let _ = tokio::task::spawn_blocking(move || {
+            // Actual destination differs from the planned one (the source
+            // changed between planning and copying): the aside holds the
+            // *planned* folder's previous copy, which a still-live row may
+            // denote. Deleting it here would destroy that copy from under
+            // its row; restore it to the planned destination instead
+            // (in-process below when that destination is missing). When the
+            // destinations match, the live row denotes the just-imported
+            // copy and the aside is the superseded previous one.
+            let planned_string = planned_dest.to_string_lossy().into_owned();
+            if !same_install_dir(&actual_dest, &planned_string) {
+                let live_denotes_planned = {
+                    let conn = db.lock();
+                    // Fail closed on a read error: keep the copy.
+                    live_row_dirs_covering(&conn, &planned_string)
+                        .map(|rows| !rows.is_empty())
+                        .unwrap_or(true)
+                };
+                if live_denotes_planned {
+                    // Restore the planned copy immediately, in-process, when
+                    // the planned destination is currently missing (the
+                    // aside move took it and nothing recreated it): waiting
+                    // for the startup sweep would leave the live row pointing
+                    // at a missing folder until the next launch. When the
+                    // destination exists (something recreated it) or the
+                    // rename fails, leave the aside (marker included) for
+                    // the sweep instead of displacing whatever is there.
+                    if std::fs::symlink_metadata(&planned_dest).is_err() {
+                        match std::fs::rename(&backup, &planned_dest) {
+                            Ok(()) => {
+                                let _ =
+                                    std::fs::remove_file(import_backup_marker_path(&backup));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "could not restore the planned import {} to {} in-process ({err}); leaving it for the startup sweep",
+                                    backup.display(),
+                                    planned_dest.display()
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Err(err) = std::fs::remove_dir_all(&backup) {
+                if backup.exists() {
+                    tracing::warn!(
+                        "import committed but removing the previous copy {} failed: {err}",
+                        backup.display()
+                    );
+                }
+            }
+            let _ = std::fs::remove_file(import_backup_marker_path(&backup));
+        })
+        .await;
+    }
+    reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
     state.library.invalidate(Path::new(&found.install_dir));
+    // The commit (row, tombstone clear, aside cleanup, reapply) all landed;
+    // only post-commit bookkeeping (live-row marker / tombstone clear /
+    // re-read) failed. Surface that separately now instead of aborting
+    // before the clear/cleanup above.
+    if !post_commit_errors.is_empty() {
+        return Err(format!("Imported, but {}.", post_commit_errors.join("; ")));
+    }
     row.and_then(|r| state.library.item(&r, fit))
         .ok_or_else(|| "The imported wallpaper could not be read".to_string())
 }
@@ -217,21 +2156,295 @@ pub async fn library_delete_wallpaper(
     state: State<'_, AppState>,
     wallpaper_id: String,
 ) -> Result<(), String> {
-    let switched = switch_monitors_off(&app, &state, &wallpaper_id).await;
+    // Record the pending folder deletion *before* switching monitors off or touching the
+    // row: if recording fails, abort here with everything intact (monitors still showing
+    // the wallpaper, row present). If file removal then fails (or the app exits), the
+    // startup sweep retries it and the folder cannot resurrect. This tombstones *every*
+    // folder, including Steam-managed ones (whose files are left for Steam below): without
+    // a record a sync would rediscover the folder and resurrect the library row the user
+    // just deleted. The sweep keeps non-owned tombstones (it only deletes files for
+    // app-owned folders) and sync/listings honor them.
+    // Unique owner token for this delete call: only the call whose token ends up stored
+    // (at tombstone creation below, or claimed by the row-deletion winner) may clear the
+    // tombstone, so a concurrent duplicate delete cannot clear the winner's tombstone.
+    let delete_token = db::new_id("pending-delete");
+    // Register the folder in the deleting-set at delete start, under the same
+    // DB lock as the tombstone/token writes below and *before* the row
+    // deletion and `switch_monitors_off`: an import/download/sync commit
+    // checks the set under this lock, so registering here (rather than only
+    // at the removal loop, after the row is gone and monitors are switched)
+    // closes the whole window in which a commit could recreate the folder
+    // being deleted. Held in this outer binding so every abort path (the
+    // `?`s below, a lost row-deletion race) unregisters by RAII drop, and the
+    // normal path keeps it until after the tombstone clear at the end.
+    let mut _deleting_registration: Option<DeletingDirGuard> = None;
+    // Registration for the row's *final* path, taken when the returned row
+    // (below) shows a sync moved the folder between the preamble snapshot
+    // above and the row deletion: the tombstone/guard must bind the final
+    // path the removal actually targets, or the moved-to folder has no
+    // tombstone and the next sync resurrects it.
+    let mut _deleting_registration_final: Option<DeletingDirGuard> = None;
+    let mut pending_dir = {
+        let conn = state.db.lock();
+        seed_completed_delete_generations(&conn);
+        let row = db::get_wallpaper(&conn, &wallpaper_id)?
+            .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
+        _deleting_registration = Some(register_wallpaper_deleting(&row.install_dir));
+        // No completed-delete generation bump here: registration in the
+        // deleting-set (same lock) is the in-flight signal import/download
+        // commits refuse on, and the completed generation moves only when
+        // this delete's owned removal actually completes (below) — an
+        // aborted delete that rolls back must not refuse commits that
+        // started before it.
+        // Claim ownership when this call creates the tombstone (the token is stored
+        // *before* the tombstone is added, so a token-write failure aborts with
+        // everything intact, and a concurrent duplicate that finds the tombstone
+        // already present never overwrites the creator's token), and also adopt a
+        // pre-existing tombstone that has no recorded owner (legacy/crashed delete):
+        // without an owner this retry could neither clear the tombstone on success
+        // nor roll it back on failure. All under this lock, so concurrent duplicates
+        // serialize and only the first adopts.
+        let already_pending = db::pending_delete_dirs(&conn)?
+            .iter()
+            .any(|d| same_install_dir(d, &row.install_dir));
+        if !already_pending || pending_delete_owner_token(&conn, &row.install_dir).is_none() {
+            set_pending_delete_owner_token(&conn, &row.install_dir, &delete_token)?;
+        }
+        db::add_pending_delete_dir(&conn, &row.install_dir).map_err(|err| {
+            tracing::error!(
+                "could not record pending delete for {}: {err}",
+                row.install_dir
+            );
+            format!(
+                "Could not record the pending deletion for '{}': {err}",
+                row.install_dir
+            )
+        })?;
+        // Only now that the token and tombstone writes have succeeded may a fresh
+        // attempt supersede any live-row override an earlier failed rollback left
+        // behind: from here on the tombstone must hide/sweep normally again.
+        // Cleared canonically: an exact-spelling clear would miss a marker stored
+        // under a pre-move spelling (the sweep/listings detect markers canonically).
+        // Clearing it before the fallible writes above would, on their failure,
+        // strip the protection from a still-live row whose delete just aborted.
+        clear_live_row_overrides_canonical(&conn, &row.install_dir);
+        row.install_dir.clone()
+    };
+    // Delete the row *first*, before switching monitors off or scrubbing playlists:
+    // those two are not rollback-able (a scrubbed playlist entry and a switched-away
+    // monitor cannot be restored from the tombstone alone), so if the row removal fails
+    // the only rollback needed is clearing the tombstone, with everything else intact.
+    // (The tombstone above still prevents a concurrent sync from resurrecting the folder
+    // in the window before the row goes; once the row is gone, a sync cannot recreate it
+    // while the switch/scrub below runs, and an apply read of the row simply fails.)
     let row = {
         let conn = state.db.lock();
-        db::delete_wallpaper(&conn, &wallpaper_id)?
+        // Final-path rebind *before* the row goes, under this same lock: a
+        // sync may have moved the row (and its folder) between the preamble
+        // snapshot and this lock acquisition, and the tombstone/guard must
+        // bind the folder the removal actually targets. Rebinding here —
+        // rather than from the already-deleted returned row — means a claim
+        // failure aborts fail-closed with the row and folder still
+        // consistent (row live at the final path, both tombstone claims
+        // rolled back), instead of proceeding unguarded past a deleted row
+        // with only the old-path tombstone (the removal guard would stand
+        // down on the token check, and the next sync would resurrect the
+        // moved folder). The lock is held across the read and the deletion
+        // below, so the returned row cannot diverge from this read.
+        match db::get_wallpaper(&conn, &wallpaper_id) {
+            Err(err) => {
+                return Err(
+                    match rollback_pending_delete(&conn, &pending_dir, &delete_token) {
+                        Ok(()) => err,
+                        Err(rollback_err) => format!("{err}; {rollback_err}"),
+                    },
+                );
+            }
+            Ok(None) => {
+                return Err(
+                    match rollback_pending_delete(&conn, &pending_dir, &delete_token) {
+                        Ok(()) => {
+                            format!("Wallpaper '{wallpaper_id}' is not in the library")
+                        }
+                        Err(rollback_err) => {
+                            format!(
+                                "Wallpaper '{wallpaper_id}' is not in the library; {rollback_err}"
+                            )
+                        }
+                    },
+                );
+            }
+            Ok(Some(pre_row)) if !same_install_dir(&pre_row.install_dir, &pending_dir) => {
+                let old_pending_dir = pending_dir.clone();
+                let old_owned_by_us = pending_delete_owner_token(&conn, &old_pending_dir)
+                    .as_deref()
+                    == Some(delete_token.as_str());
+                _deleting_registration_final =
+                    Some(register_wallpaper_deleting(&pre_row.install_dir));
+                pending_dir = pre_row.install_dir.clone();
+                if let Err(err) =
+                    claim_pending_delete_with_retry(&conn, &pending_dir, &delete_token)
+                {
+                    // Abort fail-closed: the row is still live at the final
+                    // path. Roll the final-path claim back (marking/clearing
+                    // per ownership) and clear the superseded preamble
+                    // tombstone when it is ours — its rollback would no-op
+                    // (no live row denotes the old path any more).
+                    let mut messages = vec![format!(
+                        "Could not record the pending deletion for '{pending_dir}' \
+                         (moved from '{old_pending_dir}'): {err}"
+                    )];
+                    if let Err(rollback_err) =
+                        rollback_pending_delete(&conn, &pending_dir, &delete_token)
+                    {
+                        messages.push(rollback_err);
+                    }
+                    if old_owned_by_us {
+                        if let Err(clear_err) = clear_pending_delete_dir(&conn, &old_pending_dir) {
+                            messages.push(format!(
+                                "could not clear its superseded pending-delete record \
+                                 at {old_pending_dir}: {clear_err}"
+                            ));
+                        }
+                    }
+                    return Err(messages.join("; "));
+                }
+                // The preamble tombstone at the old path is cleared only when
+                // this call owns it (its token is ours); a foreign owner's
+                // tombstone (a concurrent duplicate's) is left for its
+                // owner/sweep.
+                if old_owned_by_us {
+                    if let Err(err) = clear_pending_delete_dir(&conn, &old_pending_dir) {
+                        tracing::warn!(
+                            "deleted {pending_dir} but could not clear its superseded \
+                             pending-delete record at {old_pending_dir}: {err}"
+                        );
+                    }
+                }
+            }
+            Ok(Some(_)) => {}
+        }
+        match db::delete_wallpaper(&conn, &wallpaper_id) {
+            Ok(Some(row)) => {
+                // Defensive belt (unreachable while the pre-delete rebind
+                // above holds this lock across read+delete): if the returned
+                // row somehow diverged, claim the final path with the same
+                // bounded retry and abort the removal on failure — never
+                // proceed past a deleted row with no tombstone binding the
+                // folder being removed.
+                if !same_install_dir(&row.install_dir, &pending_dir) {
+                    let old_pending_dir = pending_dir.clone();
+                    _deleting_registration_final =
+                        Some(register_wallpaper_deleting(&row.install_dir));
+                    pending_dir = row.install_dir.clone();
+                    if let Err(err) =
+                        claim_pending_delete_with_retry(&conn, &pending_dir, &delete_token)
+                    {
+                        return Err(format!(
+                            "Deleted {old_pending_dir} (moved to {pending_dir}) but could \
+                             not record its pending-delete ownership at the final path: \
+                             {err}; the folder was left in place for the startup sweep"
+                        ));
+                    }
+                }
+                // This call won the row deletion, so it owns the tombstone from here:
+                // claim the token (overwriting a concurrent creator's) and re-assert the
+                // tombstone in case a loser's rollback cleared it. Fail closed (bounded
+                // retry first) like the rebinds above: proceeding would run the
+                // non-rollback-able switch/scrub below and only stand down later at
+                // the removal guard's owner check — leaving monitors switched and
+                // playlists scrubbed for a removal that never happens. Aborting here
+                // keeps the preamble tombstone for the startup sweep with the folder
+                // (and its files) untouched.
+                if let Err(err) =
+                    claim_pending_delete_with_retry(&conn, &pending_dir, &delete_token)
+                {
+                    tracing::error!(
+                        "deleted {pending_dir} but could not claim its pending-delete ownership: {err}"
+                    );
+                    return Err(format!(
+                        "Deleted {pending_dir} but could not claim its pending-delete \
+                         ownership: {err}; the folder was left in place for the startup sweep"
+                    ));
+                }
+                row
+            }
+            Err(err) => {
+                return Err(
+                    match rollback_pending_delete(&conn, &pending_dir, &delete_token) {
+                        Ok(()) => err,
+                        Err(rollback_err) => format!("{err}; {rollback_err}"),
+                    },
+                );
+            }
+            Ok(None) => {
+                // The row was already gone when this call's delete ran: a concurrent
+                // duplicate delete won (this call's preamble found the row moments
+                // earlier) and owns the tombstone. Never clear it here — that would
+                // cancel the winner's pending folder deletion. Its stored owner token
+                // is not ours, so the owner-checked rollback is a no-op in practice;
+                // it runs for symmetry and stays a no-op.
+                return Err(
+                    match rollback_pending_delete(&conn, &pending_dir, &delete_token) {
+                        Ok(()) => {
+                            format!("Wallpaper '{wallpaper_id}' is not in the library")
+                        }
+                        Err(rollback_err) => {
+                            format!(
+                                "Wallpaper '{wallpaper_id}' is not in the library; {rollback_err}"
+                            )
+                        }
+                    },
+                );
+            }
+        }
+    };
+    // The row is gone: any live-row override is stale now (a leftover would make the
+    // sweep skip this folder's pending deletion). Best effort with a loud log — failing
+    // windows here must not be reported as a failed delete, the row is already deleted.
+    {
+        let conn = state.db.lock();
+        // Canonical: a marker left under a different spelling would otherwise survive
+        // and (with the sweep's verified-live-row rule) linger misleadingly.
+        clear_live_row_overrides_canonical(&conn, &pending_dir);
     }
-    .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
+    let (switched, _captured, _switched_sources) =
+        switch_monitors_off(&app, &state, &wallpaper_id, true).await;
     state.host.unmount_if(&wallpaper_id);
 
     let install_dir = PathBuf::from(&row.install_dir);
+    // Recheck the row path at removal time, under the DB lock: the removal
+    // below targets the returned row's `install_dir`, so the tombstone and
+    // deleting-guard queried by the removal guard must bind that same path
+    // (the row-deletion rebind above normally already did; this covers any
+    // path that diverged since). Rebind here, before the removal clones
+    // `pending_dir`, so every removal-path check keys on the final folder.
+    {
+        let conn = state.db.lock();
+        if !same_install_dir(&row.install_dir, &pending_dir) {
+            let old_pending_dir = pending_dir.clone();
+            _deleting_registration_final = Some(register_wallpaper_deleting(&row.install_dir));
+            pending_dir = row.install_dir.clone();
+            // Fail closed like the row-deletion rebind: a failed claim here
+            // aborts the removal (bounded retry first) instead of proceeding
+            // toward the folder with no tombstone binding its final path.
+            if let Err(err) = claim_pending_delete_with_retry(&conn, &pending_dir, &delete_token) {
+                return Err(format!(
+                    "Deleted {old_pending_dir} (moved to {pending_dir}) but could not \
+                     rebind its pending-delete ownership at the final path: {err}; \
+                     the folder was left in place for the startup sweep"
+                ));
+            }
+        }
+    }
     state.library.invalidate(&install_dir);
     if let Some(preview) = &row.preview_path {
         state.library.forget_preview(Path::new(preview));
     }
     let workshop_root = state.workshop_dir();
     let local_root = local_dir(&state);
+    let owned = is_strictly_within(&install_dir, &workshop_root)
+        || is_direct_child(&install_dir, &local_root);
     // The render thread releases the scene (and its mmap of scene.pkg) a moment after the
     // monitor switched; give it that moment before the first attempt.
     let first_delay = if switched {
@@ -239,21 +2452,513 @@ pub async fn library_delete_wallpaper(
     } else {
         Duration::ZERO
     };
-    tokio::task::spawn_blocking(move || {
-        if is_strictly_within(&install_dir, &workshop_root)
-            || is_direct_child(&install_dir, &local_root)
-        {
-            std::thread::sleep(first_delay);
-            remove_dir_all_with_retry(&install_dir, DELETE_RETRY_DELAYS, |p| {
-                std::fs::remove_dir_all(p)
-            })
-            .map_err(|e| format!("Removed from library but deleting files failed: {e}"))
-        } else {
-            Ok(())
+    let db_for_removal = std::sync::Arc::clone(&state.db);
+    let pending_dir_for_removal = pending_dir.clone();
+    let delete_token_for_removal = delete_token.clone();
+    // The deleting-set registration taken at delete start (above) is still
+    // held here — before the removal loop and until after the tombstone clear
+    // below — so an import committing while the guard drops the DB lock
+    // before each `remove_dir_all` cannot recreate the folder being deleted.
+    // Re-run the owner/live-row recheck under the DB lock before starting.
+    let removed = if owned {
+        let checked = {
+            let conn = state.db.lock();
+            pending_delete_removal_guard(&conn, &pending_dir, &delete_token)
+        };
+        match checked {
+            Ok(()) => {
+                match tokio::task::spawn_blocking(move || {
+                    std::thread::sleep(first_delay);
+                    // Re-verify ownership + liveness before *every* removal attempt
+                    // (the guard runs inside the retry loop, including after each
+                    // backoff sleep): this call must still own the tombstone and no
+                    // live row may denote the folder again (a recreate / re-import
+                    // during the settle+switch window, or during the retries
+                    // themselves while Windows holds a file). Ownership or liveness
+                    // changed underneath us → do not delete; the new owner (or the
+                    // startup sweep, which re-checks live rows itself) handles the
+                    // files. A live-row read failure also aborts (fail closed).
+                    remove_dir_all_with_retry_guarded(
+                        &install_dir,
+                        DELETE_RETRY_DELAYS,
+                        |p| std::fs::remove_dir_all(p),
+                        || {
+                            let conn = db_for_removal.lock();
+                            if !wallpaper_deleting_contains(&pending_dir_for_removal) {
+                                return Err(
+                                    "Removed from library but deleting files was skipped: \
+                                     the pending delete is no longer registered"
+                                        .to_string(),
+                                );
+                            }
+                            pending_delete_removal_guard(
+                                &conn,
+                                &pending_dir_for_removal,
+                                &delete_token_for_removal,
+                            )
+                        },
+                    )
+                    .map_err(|e| {
+                        if e.starts_with("Removed from library but deleting files was skipped") {
+                            e
+                        } else {
+                            format!("Removed from library but deleting files failed: {e}")
+                        }
+                    })
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Err(err) => Err(err),
         }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    } else {
+        Ok(())
+    };
+    // `_deleting_registration` is released only after the tombstone clear
+    // below has run (it lives until the end of this function); dropping it
+    // here would reopen the folder to imports before its outcome is recorded.
+    // Only clear the tombstone when the files were actually deleted (app-owned). For a
+    // Steam-managed folder the files stay, so the tombstone must stay too, or the next
+    // sync resurrects the row.
+    if removed.is_ok() && owned {
+        // Owner-checked clear: only the call that claimed the tombstone at its row
+        // deletion may clear it (a concurrent duplicate's success/rollback must not).
+        let conn = state.db.lock();
+        // Completed-delete bump (same lock), recorded at owned-removal
+        // success *before* the tombstone clear and regardless of its
+        // outcome: the row and files are gone either way (a failed clear
+        // leaves the tombstone for the startup sweep), so an
+        // import/download that snapshotted the generation before this
+        // delete must still refuse its commit instead of resurrecting
+        // the folder — including when the clear itself fails. The bump
+        // also runs when the owner token no longer matches (a concurrent
+        // claim superseded ours after the files were removed): the row is
+        // gone, so the completed generation must still move; only the
+        // tombstone *clear* stays owner-checked.
+        // A persistence failure must not clear the tombstone: the in-memory
+        // generation alone would reset at restart, and the cleared tombstone
+        // would let a later commit resurrect the folder unchecked. Keeping
+        // the tombstone makes the startup sweep retry persist + clear.
+        let persisted = note_wallpaper_completed_delete(Some(&conn), &pending_dir);
+        if !persisted {
+            tracing::warn!(
+                "deleted {pending_dir} but its completed-delete generation could not be \
+                 persisted; keeping its pending-delete record for the startup sweep"
+            );
+        } else if pending_delete_owner_token(&conn, &pending_dir).as_deref()
+            == Some(delete_token.as_str())
+        {
+            if let Err(err) = clear_pending_delete_dir_with_retry(&conn, &pending_dir) {
+                tracing::warn!(
+                    "deleted {pending_dir} but could not clear its pending-delete record: {err}"
+                );
+            }
+        }
+    } else {
+        // Every remaining outcome also removed the library row (this call
+        // won the row deletion above; there is no rollback past that point):
+        // a non-owned (Steam-managed) folder keeps its files and tombstone
+        // by design, an importing stand-down skipped the files because an
+        // import owns the destination right now, and an owned removal that
+        // ultimately failed (locked files after the retries, or a guarded
+        // stand-down) leaves the tombstone for the startup sweep. In all
+        // cases the row this delete snapshotted against is gone, so an
+        // import/download that snapshotted the generation before this
+        // delete must still refuse its commit instead of resurrecting the
+        // row (the importer clears the tombstone on commit). Bump under
+        // the DB lock, like the owned-removal bump above; the tombstone
+        // stays in all these cases.
+        let conn = state.db.lock();
+        // The tombstone stays in this branch either way; a persistence
+        // failure is logged by the bump itself and retried by the sweep.
+        let _persisted = note_wallpaper_completed_delete(Some(&conn), &pending_dir);
+    }
+    removed
+}
+
+/// Startup recovery for import asides (see [`import_backup_prefix`]): an
+/// aside left by a crashed import is restored when its destination folder
+/// is missing (the crash landed between the aside move and the swap, so the
+/// previous copy is the folder the row denotes) and discarded when the
+/// destination exists (the swap landed; the aside is the superseded copy)
+/// or carries a discard marker (see [`import_backup_discard_marker_path`]:
+/// a completed-delete rollback left it behind on purpose).
+/// Runs only at startup, in a fresh process where no import can still own
+/// an aside, so marker age does not gate it — the creation marker governs
+/// the in-process stale cleanup instead. Runs *before* the pending-delete
+/// sweep below, so a restored folder under a pending delete is then removed
+/// by that sweep rather than resurrected after it.
+fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(local_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if let Some(marker_target) = name.strip_suffix(".created") {
+            // Orphan markers (aside already gone) are just litter.
+            if !local_root.join(marker_target).exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if let Some(marker_target) = name.strip_suffix(".discard") {
+            // Orphan discard markers (aside already gone) are just litter.
+            if !local_root.join(marker_target).exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        let Some(folder) = import_backup_folder(&name) else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let dest = local_root.join(folder);
+        let _deleting = register_wallpaper_deleting(&dest.to_string_lossy());
+        if std::fs::symlink_metadata(import_backup_discard_marker_path(&path)).is_ok() {
+            // Explicitly discarded aside (completed-delete rollback): never
+            // restore it, however the removal itself fared last time.
+            if std::fs::remove_dir_all(&path).is_ok() || std::fs::symlink_metadata(&path).is_err() {
+                let _ = std::fs::remove_file(import_backup_marker_path(&path));
+                let _ = std::fs::remove_file(import_backup_discard_marker_path(&path));
+            }
+            continue;
+        }
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            // Distinguish a tombstoned stranded destination from a
+            // legitimately swapped-in copy: when a tombstone covers
+            // `dest` *and* a live row still denotes it, the folder at
+            // `dest` is normally the refused copy a failed rollback could
+            // not restore over (the live row is the previous copy's), so
+            // the aside is restored OVER it (dest removed first) instead
+            // of being discarded as superseded. Two identity checks keep
+            // a legitimately committed copy at `dest` from being mistaken
+            // for that refused copy: a live-row override marker covering
+            // `dest` (set by a commit whose tombstone clear failed, which
+            // asserts the folder at `dest` is the live row's own copy),
+            // and the aside marker's recorded origin identity matching
+            // `dest` itself (the folder at `dest` *is* the original copy
+            // the aside was made from). Any read failure leaves the
+            // aside for a later sweep rather than guessing.
+            let dest_string = dest.to_string_lossy().into_owned();
+            let stranded = match (
+                db::pending_delete_dirs(conn),
+                live_row_dirs_covering(conn, &dest_string),
+            ) {
+                (Ok(pending), Ok(live_rows)) => {
+                    let dest_is_origin =
+                        import_backup_origin_identity(&path).is_some_and(|origin| {
+                            dir_identity_string(&dest).as_deref() == Some(origin.as_str())
+                        });
+                    let override_present =
+                        !live_row_override_keys_covering(conn, &dest_string).is_empty();
+                    tombstone_covers(&pending, &dest_string)
+                        && !live_rows.is_empty()
+                        && !override_present
+                        && !dest_is_origin
+                }
+                (Err(err), _) => {
+                    tracing::warn!(
+                        "startup sweep could not read pending deletes for aside {} ({err}); \
+                         leaving it for a later sweep",
+                        path.display()
+                    );
+                    continue;
+                }
+                (_, Err(err)) => {
+                    tracing::warn!(
+                        "startup sweep could not verify live rows for aside {} ({err}); \
+                         leaving it for a later sweep",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            if stranded {
+                if remove_dir_all_retry(&dest) {
+                    match std::fs::rename(&path, &dest) {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(import_backup_marker_path(&path));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "startup sweep could not restore the stranded import aside {} over {}: {err}",
+                                path.display(),
+                                dest.display()
+                            );
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        "startup sweep could not remove the stranded destination {} to restore aside {}; \
+                         leaving the aside for a later sweep",
+                        dest.display(),
+                        path.display()
+                    );
+                }
+            } else if std::fs::remove_dir_all(&path).is_ok() {
+                let _ = std::fs::remove_file(import_backup_marker_path(&path));
+            }
+        } else {
+            // Never resurrect a deleted folder from its aside: a live row
+            // denoting `dest` licenses the restore (the crash scenario this
+            // sweep exists for — the aside *is* that row's folder); a
+            // tombstone covering `dest`, or a completed-delete generation
+            // for it with no live row, proves the user deleted the folder
+            // and the aside is a deleted-aside to discard (with its markers),
+            // not to rename back into a discoverable orphan. A live-row read
+            // failure fails closed: leave the aside for a later sweep.
+            let dest_string = dest.to_string_lossy().into_owned();
+            let live_rows = match live_row_dirs_covering(conn, &dest_string) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(
+                        "startup sweep could not verify live rows for aside {} ({err}); \
+                         leaving it for a later sweep",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            // A pending-delete read failure defers the sweep for this
+            // aside (fail closed, keep it): reading it as "no tombstone"
+            // could restore a deleted folder from its aside below.
+            let pending_dirs = match db::pending_delete_dirs(conn) {
+                Ok(pending) => pending,
+                Err(err) => {
+                    tracing::warn!(
+                        "startup sweep could not read pending deletes for aside {} ({err}); \
+                         leaving it for a later sweep",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let deleted = live_rows.is_empty()
+                && (tombstone_covers(&pending_dirs, &dest_string)
+                    || wallpaper_completed_delete_generation(&dest_string) != 0);
+            if deleted {
+                if std::fs::remove_dir_all(&path).is_ok()
+                    || std::fs::symlink_metadata(&path).is_err()
+                {
+                    let _ = std::fs::remove_file(import_backup_marker_path(&path));
+                    let _ = std::fs::remove_file(import_backup_discard_marker_path(&path));
+                }
+                continue;
+            }
+            match std::fs::rename(&path, &dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(import_backup_marker_path(&path));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "startup sweep could not restore the import aside {} to {}: {err}",
+                        path.display(),
+                        dest.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Whether an import aside for `dir` is still pending restore over the
+/// folder at `dir`: an aside naming `dir`'s folder remains in `local_root`
+/// after [`sweep_import_asides`] ran, and the folder at `dir` is not the
+/// aside's recorded origin folder. That is the refused-copy state whose
+/// restore failed (locked destination): the pending sweep must keep the
+/// tombstone so a later sweep can retry the restore, instead of clearing
+/// it for a live row denoting the refused copy. A live-row override
+/// marker covering `dir` asserts the folder there is the live row's own
+/// copy, so it never defers. A markerless-origin aside still pending is
+/// unverifiable and defers (fail closed).
+fn import_aside_still_pending_for_dir(
+    conn: &rusqlite::Connection,
+    local_root: &Path,
+    dir: &str,
+) -> bool {
+    if !live_row_override_keys_covering(conn, dir).is_empty() {
+        return false;
+    }
+    let Some(folder) = Path::new(dir).file_name() else {
+        return false;
+    };
+    let folder = folder.to_string_lossy();
+    let Ok(entries) = std::fs::read_dir(local_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if import_backup_folder(&name).as_deref() != Some(folder.as_ref()) {
+            continue;
+        }
+        return match import_backup_origin_identity(&entry.path()) {
+            Some(origin) => dir_identity_string(Path::new(dir)).as_deref() != Some(origin.as_str()),
+            None => true,
+        };
+    }
+    false
+}
+
+/// Startup sweep for [`db::pending_delete_dirs`]: retries folder removals that a crash or a
+/// failed delete left behind, for app-owned folders only. Clears entries whose folder is gone.
+/// Non-owned (Steam-managed) tombstones are *kept*: their files are Steam's to delete, and
+/// the record is what stops a sync from resurrecting the deleted library row.
+pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
+    seed_completed_delete_generations(conn);
+    let workshop_root = crate::state::workshop_dir(app_data_dir);
+    let local_root = app_data_dir.join("wallpapers").join("local");
+    sweep_import_asides(conn, &local_root);
+    let dirs = db::pending_delete_dirs(conn).unwrap_or_default();
+    if dirs.is_empty() {
+        return;
+    }
+    for dir in dirs {
+        // Only a *verified* live row (a `wallpaper_configs` row denoting this folder
+        // canonically) licenses clearing the tombstone and skipping the deletion: a
+        // live-row marker alone must not — the marker is set best-effort on several
+        // paths and cleared exact-spelling on others, so a stale marker (row deleted
+        // afterwards, clear failed, pre-move spelling) would otherwise clear a real
+        // tombstone (letting a sync resurrect the folder) and skip its deletion
+        // forever. With a verified live row, retry clearing the tombstone (and the
+        // marker, on success) and move on.
+        // Fail closed on a list error: keep the tombstone for a later sweep instead
+        // of reading "unreadable" as "no live row" and deleting a live folder (or
+        // clearing a real tombstone below).
+        let live_rows = match live_row_dirs_covering(conn, &dir) {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(
+                    "startup sweep could not verify live rows for '{dir}' ({err}); \
+                     keeping its pending delete for a later retry"
+                );
+                continue;
+            }
+        };
+        if !live_rows.is_empty() {
+            // Not when the folder is a refused copy whose restore from
+            // its aside is still pending (see
+            // `import_aside_still_pending_for_dir`): clearing here would
+            // license that copy as the live row's folder and lose the
+            // tombstone a later aside restore needs.
+            if import_aside_still_pending_for_dir(conn, &local_root, &dir) {
+                tracing::warn!(
+                    "startup sweep keeps the pending delete for '{dir}': an import aside \
+                     is still pending restore over the folder there"
+                );
+                continue;
+            }
+            match clear_pending_delete_dir(conn, &dir) {
+                Ok(()) => {
+                    clear_live_row_overrides_canonical(conn, &dir);
+                    for live_dir in &live_rows {
+                        let _ = clear_live_row_override(conn, live_dir);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "startup sweep could not clear the stale pending delete for live \
+                         row '{dir}': {err}"
+                    );
+                }
+            }
+            continue;
+        }
+        let path = PathBuf::from(&dir);
+        // Canonical containment is what authorizes deleting files: a lexical match alone
+        // would let a symlinked/junctioned folder inside an owned root pass while its
+        // canonical target lives outside, and `remove_dir_all` would delete the target.
+        // Lexical containment is used only to recognize a folder that is already *gone*
+        // (canonicalization cannot answer for it) so its tombstone can be cleared.
+        let canonical_owned =
+            is_strictly_within(&path, &workshop_root) || is_direct_child(&path, &local_root);
+        // Only `NotFound` counts as gone: other metadata errors (permission, I/O)
+        // must keep the tombstone for a later retry instead of clearing it and
+        // abandoning a folder that is still there.
+        let gone = match std::fs::symlink_metadata(&path) {
+            Ok(_) => false,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(err) => {
+                tracing::warn!(
+                    "startup sweep could not stat '{dir}' ({err}); keeping its pending delete for a later retry"
+                );
+                continue;
+            }
+        };
+        if gone {
+            if lexically_within(&path, &workshop_root) || lexically_direct_child(&path, &local_root)
+            {
+                // The folder is already gone: this delete has completed, so
+                // record it in the completed generation (same lock the
+                // caller holds) before clearing the tombstone — an import
+                // snapshotting before this sweep must still refuse.
+                // Only a persisted generation may clear the tombstone: on
+                // persistence failure keep it so a later sweep retries.
+                if note_wallpaper_completed_delete(Some(conn), &dir) {
+                    let _ = clear_pending_delete_dir(conn, &dir);
+                    clear_live_row_overrides_canonical(conn, &dir);
+                }
+            }
+            continue;
+        }
+        if !canonical_owned {
+            // Steam-managed folder (or an owned-looking path that resolves outside the
+            // owned roots): never delete its files here, and keep the tombstone so
+            // syncs/listings continue to hide the deleted row (see `library_delete_wallpaper`).
+            continue;
+        }
+        // Re-check immediately before deleting: a live row denoting this folder (by
+        // canonical path) always wins over a tombstone. The guarded retry below
+        // re-verifies before every attempt as well; a list error fails closed.
+        match live_row_dirs_covering(conn, &dir) {
+            Ok(rows) if rows.is_empty() => {}
+            Ok(_) => continue,
+            Err(err) => {
+                tracing::warn!(
+                    "startup sweep could not re-verify live rows for '{dir}' ({err}); \
+                     keeping its pending delete for a later retry"
+                );
+                continue;
+            }
+        }
+        // Register in the deleting-set for the removal (see `DELETING_DIRS`):
+        // held across the guarded loop and its tombstone clear below.
+        let _deleting = register_wallpaper_deleting(&dir);
+        match remove_dir_all_with_retry_guarded(
+            &path,
+            DELETE_RETRY_DELAYS,
+            |p| std::fs::remove_dir_all(p),
+            || {
+                if !wallpaper_deleting_contains(&dir) {
+                    return Err(format!("'{dir}' is no longer registered as deleting"));
+                }
+                match live_row_dirs_covering(conn, &dir) {
+                    Ok(rows) if rows.is_empty() => Ok(()),
+                    Ok(_) => Err(format!("live row denotes '{dir}' again")),
+                    Err(err) => Err(err),
+                }
+            },
+        ) {
+            Ok(()) => {
+                // Removal succeeded: record the completed delete before the
+                // (best-effort) tombstone clear, regardless of its outcome.
+                // Only a persisted generation may clear the tombstone: on
+                // persistence failure keep it so a later sweep retries.
+                if note_wallpaper_completed_delete(Some(conn), &dir) {
+                    let _ = clear_pending_delete_dir(conn, &dir);
+                    clear_live_row_overrides_canonical(conn, &dir);
+                }
+            }
+            Err(err) => {
+                tracing::warn!("startup sweep could not finish deleting '{dir}': {err}");
+            }
+        }
+    }
 }
 
 /// Time the render thread gets to drop a scene after its monitor switched away.
@@ -271,12 +2976,16 @@ const DELETE_RETRY_DELAYS: &[Duration] = &[
 /// Before an install replaces `wallpaper_id`'s folder: switches every monitor showing it to
 /// photos and unmounts its files, then waits for the renderer to let go. Windows refuses to
 /// rename a folder while a file inside it is open or memory-mapped. Returns the monitors to
-/// give the wallpaper back to with [`reapply_wallpaper`].
+/// give the wallpaper back to with [`reapply_wallpaper`], each with the host generation and
+/// user-apply ticket captured *at switch time, under that monitor's apply lock* (see
+/// [`switch_monitors_off`]): capturing them later (after the settle wait below) would
+/// adopt a manual apply made during the settle as the "released" baseline and let the
+/// restore clobber it, ticket check included.
 pub(crate) async fn release_wallpaper_files(
     app: &AppHandle,
     state: &AppState,
     wallpaper_id: &str,
-) -> Vec<(String, crate::models::WallpaperSource)> {
+) -> Vec<(String, crate::models::WallpaperSource, u64, u64)> {
     // Each monitor's saved source (the wallpaper itself, or a playlist that is showing it).
     let saved = db::monitor_sources(&state.db.lock()).unwrap_or_default();
     let monitors: Vec<(String, crate::models::WallpaperSource)> = state
@@ -292,12 +3001,39 @@ pub(crate) async fn release_wallpaper_files(
             (id, source)
         })
         .collect();
-    let switched = switch_monitors_off(app, state, wallpaper_id).await;
+    let (switched, captured, switched_sources) =
+        switch_monitors_off(app, state, wallpaper_id, false).await;
     state.host.unmount_if(wallpaper_id);
     if switched {
         tokio::time::sleep(DELETE_SETTLE).await;
     }
-    monitors
+    // Union the release set captured above with the monitors
+    // `switch_monitors_off` actually switched: it re-enumerates showing
+    // monitors at its start, so a monitor that began showing the wallpaper
+    // between the enumeration above and that re-enumeration was switched
+    // off there but is absent here — without the union it would stay on
+    // photos forever (its captured pair exists, but no release entry would
+    // ever restore it). Switch-time sources win for monitors in both sets
+    // (they are the sources the switch actually replaced).
+    let mut release_set = monitors;
+    for (id, source) in &switched_sources {
+        if let Some(existing) = release_set.iter_mut().find(|(mid, _)| mid == id) {
+            existing.1 = source.clone();
+        } else {
+            release_set.push((id.clone(), source.clone()));
+        }
+    }
+    release_set
+        .into_iter()
+        .map(|(id, source)| {
+            // Generation/ticket captured at switch time under the apply lock. A monitor
+            // missing from the capture was not showing the wallpaper when its turn came
+            // (it raced away): the `u64::MAX` sentinel can never match a live entry, so
+            // [`reapply_wallpaper`] will leave it alone instead of restoring blindly.
+            let (generation, ticket) = captured.get(&id).copied().unwrap_or((u64::MAX, u64::MAX));
+            (id, source, generation, ticket)
+        })
+        .collect()
 }
 
 /// Gives each monitor its saved source back after [`release_wallpaper_files`].
@@ -305,13 +3041,37 @@ pub(crate) async fn reapply_wallpaper(
     app: &AppHandle,
     state: &AppState,
     wallpaper_id: &str,
-    monitors: &[(String, crate::models::WallpaperSource)],
+    monitors: &[(String, crate::models::WallpaperSource, u64, u64)],
 ) {
     let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() else {
         return;
     };
-    for (monitor_id, source) in monitors {
+    for (monitor_id, source, generation, ticket) in monitors {
         let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
+        // Only restore monitors still exactly in the state the release left them in: same
+        // Photo API source, same host generation, and no user apply issued meanwhile. A
+        // manual switch made during the (possibly long) reinstall — even back to the
+        // Photo API the release itself chose — must not be clobbered.
+        let still_released = state.host.monitor(monitor_id).is_some_and(|rt| {
+            rt.source == crate::models::WallpaperSource::PhotoApi && rt.generation == *generation
+        }) && crate::commands::monitor::apply_ticket(monitor_id) == *ticket;
+        if !still_released {
+            continue;
+        }
+        // Recheck the persisted source identity too: the release switch persisted
+        // PhotoApi for this monitor, so a DB source that is no longer PhotoApi
+        // means a newer choice landed meanwhile (even if the host runtime has
+        // not caught up) and must not be overwritten with the stale saved
+        // source. A DB read failure fails closed (no restore).
+        let db_still_released = db::monitor_sources(&state.db.lock())
+            .map(|sources| {
+                sources.get(monitor_id).cloned().unwrap_or_default()
+                    == crate::models::WallpaperSource::PhotoApi
+            })
+            .unwrap_or(false);
+        if !db_still_released {
+            continue;
+        }
         if let Err(err) =
             crate::commands::monitor::apply_source(app, state, &photo, monitor_id, source).await
         {
@@ -335,7 +3095,41 @@ pub(crate) fn with_io_retry<T>(mut op: impl FnMut() -> std::io::Result<T>) -> st
     }
 }
 
+/// Like [`remove_dir_all_with_retry`], but `guard` is re-run before *every* attempt
+/// (including the first and every retry after a backoff sleep): an `Err` aborts the
+/// removal immediately with that message instead of deleting. Used where a folder
+/// must not be deleted once its ownership/live-row state changes underneath the
+/// delete — the state can change during the retry sleeps themselves.
+fn remove_dir_all_with_retry_guarded<F, G>(
+    path: &Path,
+    delays: &[Duration],
+    remove: F,
+    mut guard: G,
+) -> Result<(), String>
+where
+    F: Fn(&Path) -> std::io::Result<()>,
+    G: FnMut() -> Result<(), String>,
+{
+    let mut attempt = 0;
+    loop {
+        guard()?;
+        match remove(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => match delays.get(attempt) {
+                Some(delay) => {
+                    std::thread::sleep(*delay);
+                    attempt += 1;
+                }
+                None => return Err(err.to_string()),
+            },
+        }
+    }
+}
+
 /// Retries `remove` on failure after each delay; a folder that is already gone counts as done.
+/// Production callers use the guarded variant; this plain form remains for the retry tests.
+#[cfg(test)]
 fn remove_dir_all_with_retry<F>(path: &Path, delays: &[Duration], remove: F) -> std::io::Result<()>
 where
     F: Fn(&Path) -> std::io::Result<()>,
@@ -356,33 +3150,204 @@ where
     }
 }
 
-/// Moves every monitor showing `wallpaper_id` back to the Photo API so nothing holds the
-/// wallpaper's files open. Returns whether any monitor was switched. Failures are logged: the
-/// delete still goes ahead.
-async fn switch_monitors_off(app: &AppHandle, state: &AppState, wallpaper_id: &str) -> bool {
+/// Whether a persisted source re-read under a monitor's apply lock shows a
+/// *different* wallpaper than the one being switched off. Only then is the
+/// switch skipped: the persisted source no longer describes what is on
+/// screen, so switching from it would clobber that newer choice. Every
+/// other shape switches *from the re-read source* — a same-wallpaper
+/// `Workshop` source, a `Playlist` source (the installed runtime already
+/// proved, under the same lock, that this playlist is showing the target;
+/// a playlist installed from a different source is a newer choice whose
+/// own apply is what the switch must replace), `PhotoApi`/`None` (which
+/// name no workshop wallpaper while the installed runtime proves the
+/// target is on screen), and no persisted source / a failed re-read
+/// (callers fall back to the direct workshop source). Skipping any of
+/// those would leave the target on screen with no captured baseline, so
+/// the caller's VFS unmount / file removal would run live under the
+/// still-mounted runtime and never restore it.
+fn re_read_source_shows_different_wallpaper(
+    current_source: Option<&crate::models::WallpaperSource>,
+    wallpaper_id: &str,
+    installed_source: &crate::models::WallpaperSource,
+    installed_wallpaper_id: Option<&str>,
+) -> bool {
+    use crate::models::WallpaperSource;
+    match current_source {
+        Some(WallpaperSource::Workshop {
+            wallpaper_id: other,
+        }) => other != wallpaper_id,
+        Some(WallpaperSource::Playlist { playlist_id }) if matches!(installed_source, WallpaperSource::Playlist { playlist_id: installed } if installed == playlist_id) => {
+            installed_wallpaper_id != Some(wallpaper_id)
+        }
+        _ => false,
+    }
+}
+
+/// Moves every monitor showing `wallpaper_id` so nothing holds its files open. Returns
+/// whether any monitor was switched, plus — per monitor this call actually switched,
+/// under its apply lock — the `(generation, ticket)` pair captured *at that moment*, right
+/// after its switch, and the pre-switch source that monitor was showing (in switch
+/// order). A monitor found already moved when its turn comes gets *no*
+/// captured pair (its newer apply must never become the release baseline; see the
+/// in-loop comment). Callers restoring later ([`release_wallpaper_files`]) compare against
+/// these to tell "still in the state the release left behind" from a manual apply made
+/// during the settle/reinstall that followed; capturing the pair after the whole loop
+/// would lose exactly that distinction. The returned sources let the caller union
+/// this call's switch set with its own earlier enumeration (a monitor that
+/// started showing between the two enumerations is switched here and must
+/// still be restored). Failures are logged: the delete still goes ahead.
+///
+/// With `scrub_playlists` (a real delete, not a reinstall release), the wallpaper is first
+/// removed from every playlist in the DB; monitors showing it *via a playlist* keep their
+/// playlist source and are advanced to the next remaining playable item instead of being
+/// permanently reassigned to the Photo API. Directly-showing monitors go to the Photo API.
+/// Each monitor is re-checked under its apply lock, so a concurrent user apply is not clobbered.
+async fn switch_monitors_off(
+    app: &AppHandle,
+    state: &AppState,
+    wallpaper_id: &str,
+    scrub_playlists: bool,
+) -> (
+    bool,
+    HashMap<String, (u64, u64)>,
+    Vec<(String, crate::models::WallpaperSource)>,
+) {
     let showing = state.host.monitors_showing(wallpaper_id);
     let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() else {
-        return false;
+        return (false, HashMap::new(), Vec::new());
     };
+    if scrub_playlists {
+        match db::scrub_wallpaper_from_playlists(&state.db.lock(), wallpaper_id) {
+            Ok(changed) if !changed.is_empty() => {
+                crate::scheduler::invalidate_playlist_cache();
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!("could not scrub {wallpaper_id} from playlists: {err}"),
+        }
+    }
     let mut switched = false;
+    let mut captured: HashMap<String, (u64, u64)> = HashMap::new();
+    // Pre-switch source per switched monitor, in switch order (see the
+    // return-value doc above): the source this switch replaced, re-read
+    // under the monitor's apply lock below (authoritative — see there).
+    let mut switched_sources: Vec<(String, crate::models::WallpaperSource)> = Vec::new();
+    // `(generation, ticket)` of a monitor right now; only called while its apply lock is
+    // held, so the pair is a consistent snapshot no apply of ours can straddle.
+    let current_pair = |monitor_id: &str| {
+        (
+            state.host.monitor(monitor_id).map_or(0, |rt| rt.generation),
+            crate::commands::monitor::apply_ticket(monitor_id),
+        )
+    };
     for (monitor_id, _) in showing {
         let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
-        match crate::commands::monitor::apply_source(
-            app,
-            state,
-            &photo,
-            &monitor_id,
-            &crate::models::WallpaperSource::PhotoApi,
-        )
-        .await
+        // Re-check under the lock: a newer user apply may have moved this monitor already.
+        let installed = state.host.monitor(&monitor_id);
+        let still_showing = installed
+            .as_ref()
+            .is_some_and(|rt| rt.wallpaper_id.as_deref() == Some(wallpaper_id));
+        if !still_showing {
+            // Already moved (by a newer user apply that landed while this
+            // monitor waited on its apply lock, or disconnected): capture
+            // *no* baseline. Recording the pair now would adopt that newer
+            // apply — including an intervening PhotoApi switch — as the
+            // release baseline, and `reapply_wallpaper` would restore the
+            // stale saved source over the user's newer choice. Leaving the
+            // monitor out of `captured` gives it the `(u64::MAX, u64::MAX)`
+            // sentinel in `release_wallpaper_files`, which never restores.
+            continue;
+        }
+        // Re-read this monitor's persisted source under its apply lock: it
+        // is authoritative for the switch below. A manual apply of the
+        // same wallpaper that landed after any earlier enumeration (while
+        // this monitor waited on its lock) recorded a newer source choice,
+        // and switching *from that current source* (not from a stale
+        // snapshot) is exactly right: the monitor still shows the target
+        // wallpaper (`still_showing` above), so it must still be switched
+        // off it — releasing its files for the delete/remove behind this
+        // call — whether the newer choice named it directly or via a
+        // playlist. Skipping here instead would leave the wallpaper on
+        // screen with no captured baseline, so the caller's VFS unmount
+        // would never restore it and the file removal would run live
+        // under the still-mounted runtime. Only a source naming a
+        // *different* wallpaper is skipped: the persisted source no
+        // longer describes what is on screen, so switching from it would
+        // clobber that newer choice. A read failure falls back to the
+        // direct workshop source (the `still_showing` check above already
+        // proved the target is on screen) rather than skipping: switching
+        // to PhotoApi is safe from either source shape.
+        let current_source = match db::monitor_sources(&state.db.lock()) {
+            Ok(sources) => sources.get(&monitor_id).cloned(),
+            Err(err) => {
+                tracing::warn!(
+                    "could not re-read the source for {monitor_id} before switching \
+                     it off {wallpaper_id}: {err}; falling back to the direct \
+                     workshop source"
+                );
+                None
+            }
+        };
+        if let Some(installed) = &installed {
+            if re_read_source_shows_different_wallpaper(
+                current_source.as_ref(),
+                wallpaper_id,
+                &installed.source,
+                installed.wallpaper_id.as_deref(),
+            ) {
+                continue;
+            }
+        }
+        // Still showing the target under the apply lock: record the exact
+        // source being replaced (the current source, or the direct
+        // workshop source when none was persisted) for the caller's
+        // restore set.
+        switched_sources.push((
+            monitor_id.clone(),
+            current_source
+                .clone()
+                .unwrap_or_else(|| crate::models::WallpaperSource::Workshop {
+                    wallpaper_id: wallpaper_id.to_string(),
+                }),
+        ));
+        let playlist_source = match &current_source {
+            Some(src @ crate::models::WallpaperSource::Playlist { .. }) if scrub_playlists => {
+                Some(src.clone())
+            }
+            _ => None,
+        };
+        let target = playlist_source
+            .clone()
+            .unwrap_or(crate::models::WallpaperSource::PhotoApi);
+        match crate::commands::monitor::apply_source(app, state, &photo, &monitor_id, &target).await
         {
             Ok(()) => switched = true,
             Err(err) => {
-                tracing::warn!("could not switch {monitor_id} off a deleted wallpaper: {err}");
+                tracing::warn!("could not switch {monitor_id} off {wallpaper_id}: {err}");
+                if playlist_source.is_some() {
+                    // Nothing playable remains in the playlist: fall back to photos so the
+                    // files can be released. A successful fallback is a switch too, so the
+                    // caller applies the renderer settle delay before deleting files.
+                    if crate::commands::monitor::apply_source(
+                        app,
+                        state,
+                        &photo,
+                        &monitor_id,
+                        &crate::models::WallpaperSource::PhotoApi,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        switched = true;
+                    }
+                }
             }
         }
+        // Still under this monitor's apply lock: record the exact state this switch
+        // left behind (failed switches record the pre-switch state, which no restore
+        // will match because the wallpaper is still showing there).
+        captured.insert(monitor_id.clone(), current_pair(&monitor_id));
     }
-    switched
+    (switched, captured, switched_sources)
 }
 
 /// Marks / unmarks any library wallpaper as a favorite.
@@ -414,13 +3379,51 @@ pub async fn wallpaper_apply_preset(
     preset_id: String,
 ) -> Result<(), String> {
     let fit = default_fit(&state);
+    // Serialize with in-flight applies and property/adjustment writes for this
+    // wallpaper (the `monitor_update_property`/`monitor_update_adjustments`
+    // pattern): committing the preset unlocked and forwarding afterwards let
+    // a concurrent apply install a stale snapshot, or a concurrent write land
+    // between the commit and the forwards, leaving the live wallpaper showing
+    // values the DB no longer holds.
+    let (known_targets, mut _locks) =
+        crate::commands::monitor::lock_wallpaper_write_targets(&state, &wallpaper_id).await;
     let (before, row) = {
         let conn = state.db.lock();
         let before = db::get_wallpaper(&conn, &wallpaper_id)?;
         db::apply_preset(&conn, &wallpaper_id, &preset_id)?;
         (before, db::get_wallpaper(&conn, &wallpaper_id)?)
     };
+    // Re-snapshot after the DB commit, as in the monitor write commands: an
+    // apply that registered during the commit is locked now, before any
+    // forward below, so its install cannot land after the forwards with the
+    // pre-preset snapshot.
+    let (locks, _reacquired) = crate::commands::monitor::lock_new_wallpaper_write_targets(
+        &state,
+        &wallpaper_id,
+        known_targets,
+        _locks,
+    )
+    .await;
+    _locks = locks;
     if let Some(row) = row {
+        // Still-ours recheck (mirroring the monitor write commands' reacquired
+        // guard, applied before *each* forward): the row snapshot taken at
+        // commit time is this apply's generation. If the DB no longer holds
+        // exactly those adjustments+properties (a concurrent preset/write
+        // committed during lock reacquisition or between the forwards), the
+        // newer writer owns the live wallpaper and this stale forward aborts.
+        let preset_snapshot_still_current = |state: &AppState| -> Result<bool, String> {
+            let conn = state.db.lock();
+            Ok(
+                db::get_wallpaper(&conn, &wallpaper_id)?.is_some_and(|current| {
+                    current.adjustments(fit) == row.adjustments(fit)
+                        && current.user_properties() == row.user_properties()
+                }),
+            )
+        };
+        if !preset_snapshot_still_current(&state)? {
+            return Ok(());
+        }
         let transition = IpcTransitionType::from_setting(&state.settings.lock().transition_type);
         // Live wallpapers pick up the preset's adjustments and properties.
         crate::commands::monitor::forward_adjustments(
@@ -429,6 +3432,9 @@ pub async fn wallpaper_apply_preset(
             &row.adjustments(fit),
             transition,
         );
+        if !preset_snapshot_still_current(&state)? {
+            return Ok(());
+        }
         // A preset stores only the values it overrides; properties it does not mention go back
         // to their defaults. Send every property whose effective value changes, including
         // those, so the wallpaper on screen matches the inspector.
@@ -438,7 +3444,7 @@ pub async fn wallpaper_apply_preset(
             .unwrap_or_default();
         let old_user = before.map(|b| b.user_properties()).unwrap_or_default();
         let changed = preset_property_changes(&project, &old_user, &row.user_properties());
-        crate::commands::monitor::forward_properties(&state, &wallpaper_id, &changed);
+        crate::commands::monitor::forward_properties(&state, &wallpaper_id, &changed).await;
     }
     Ok(())
 }
@@ -481,6 +3487,74 @@ mod tests {
             serde_json::Value::Object(changed),
             json!({"clouds": true, "tint": "1 1 1", "speed": 2})
         );
+    }
+
+    #[test]
+    fn switch_off_skips_only_when_the_re_read_source_shows_a_different_wallpaper() {
+        use crate::models::WallpaperSource as Source;
+        let workshop = |id: &str| Source::Workshop {
+            wallpaper_id: id.to_string(),
+        };
+        let playlist = |id: &str| Source::Playlist {
+            playlist_id: id.to_string(),
+        };
+        // Same workshop wallpaper: switch from the re-read source.
+        assert!(!re_read_source_shows_different_wallpaper(
+            Some(&workshop("w1")),
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
+        // Different workshop wallpaper: the newer choice owns the display.
+        assert!(re_read_source_shows_different_wallpaper(
+            Some(&workshop("w2")),
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
+        // Playlist showing the target through the installed runtime: switch.
+        assert!(!re_read_source_shows_different_wallpaper(
+            Some(&playlist("p1")),
+            "w1",
+            &playlist("p1"),
+            Some("w1"),
+        ));
+        // Same playlist installed but now showing a different item: skip.
+        assert!(re_read_source_shows_different_wallpaper(
+            Some(&playlist("p1")),
+            "w1",
+            &playlist("p1"),
+            Some("w2"),
+        ));
+        // A re-read playlist that is not the installed source is a newer
+        // choice not yet shown: switching replaces the target it still shows.
+        assert!(!re_read_source_shows_different_wallpaper(
+            Some(&playlist("p2")),
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
+        // PhotoApi / None name no workshop wallpaper: switch (the installed
+        // runtime proved the target is on screen under the same lock).
+        assert!(!re_read_source_shows_different_wallpaper(
+            Some(&Source::PhotoApi),
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
+        assert!(!re_read_source_shows_different_wallpaper(
+            Some(&Source::None),
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
+        // No persisted source (or a failed re-read): switch from the fallback.
+        assert!(!re_read_source_shows_different_wallpaper(
+            None,
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
     }
 
     #[test]
@@ -560,8 +3634,14 @@ mod tests {
         cache.project_json(&b);
         cache.retain_dirs(&HashSet::from([a.to_str().unwrap()]));
         assert_eq!(cache.projects.lock().len(), 1);
+        assert!(!cache.is_preview_allowed(&a));
         assert!(cache.mark_preview_allowed(&a));
+        assert!(cache.is_preview_allowed(&a), "peek sees the grant");
         assert!(!cache.mark_preview_allowed(&a), "granted once");
+        assert!(
+            cache.is_preview_allowed(&a),
+            "peek does not consume the grant"
+        );
         cache.forget_preview(&a);
         assert!(cache.mark_preview_allowed(&a));
         for d in [a, b] {
@@ -579,6 +3659,272 @@ mod tests {
         assert!(!is_strictly_within(&root.join("123/../.."), &root));
         assert!(!is_strictly_within(&std::env::temp_dir(), &root));
         assert!(!is_strictly_within(&root.join("missing"), &root));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn preview_grants_are_image_types_only() {
+        for ok in [
+            "preview.jpg",
+            "preview.JPG",
+            "preview.png",
+            "preview.webp",
+            "p.gif",
+        ] {
+            assert!(is_preview_image_path(Path::new(ok)), "{ok}");
+        }
+        for bad in [
+            "evil.exe",
+            "page.html",
+            "preview",
+            "preview.jpg.exe",
+            "data.json",
+        ] {
+            assert!(!is_preview_image_path(Path::new(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn deleting_set_registration_is_canonical_and_refcounted() {
+        let root = std::env::temp_dir()
+            .join(format!("truongpaper-deleting-{}", std::process::id()))
+            .join("item");
+        let dotted = format!("{}/../item", root.parent().unwrap().display());
+        assert!(!wallpaper_deleting_contains(&root.to_string_lossy()));
+        let first = register_wallpaper_deleting(&dotted);
+        let second = register_wallpaper_deleting(&root.to_string_lossy());
+        assert!(wallpaper_deleting_contains(&root.to_string_lossy()));
+        assert!(wallpaper_deleting_contains(&dotted));
+        drop(first);
+        assert!(
+            wallpaper_deleting_contains(&root.to_string_lossy()),
+            "refcounted: second registration still holds"
+        );
+        drop(second);
+        assert!(!wallpaper_deleting_contains(&root.to_string_lossy()));
+    }
+
+    #[test]
+    fn delete_generation_changes_on_completion_and_importing_guard_spans() {
+        let root = std::env::temp_dir()
+            .join(format!("truongpaper-gen-{}", std::process::id()))
+            .join("item");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+        std::fs::create_dir_all(&root).unwrap();
+        let dotted = format!("{}/../item", root.display());
+        let snapshot = wallpaper_completed_delete_generation(&root.to_string_lossy());
+        assert!(!wallpaper_completed_delete_changed_since(
+            &root.to_string_lossy(),
+            snapshot
+        ));
+        let (guard, snapshotted) = begin_wallpaper_import(&root.to_string_lossy());
+        assert_eq!(snapshotted, snapshot);
+        assert!(wallpaper_importing_contains(&dotted));
+        // Only a *completed* delete moves the generation an importer
+        // snapshots (an aborted delete must not) — and with it the global
+        // fallback counter for unplanned destinations.
+        let global_snapshot = completed_delete_global_generation();
+        note_wallpaper_completed_delete(None, &dotted);
+        assert!(wallpaper_delete_global_changed_since(global_snapshot));
+        assert!(
+            wallpaper_completed_delete_changed_since(&root.to_string_lossy(), snapshot),
+            "a delete completing during the copy (unregistered, tombstone cleared) \
+             still refuses the commit via the generation"
+        );
+        drop(guard);
+        assert!(!wallpaper_importing_contains(&root.to_string_lossy()));
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn import_aside_marker_records_creation_not_folder_mtime() {
+        let root = std::env::temp_dir().join(format!("truongpaper-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let aside = root.join(".truongpaper-backup-folder-restore-1-0");
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::write(aside.join("project.json"), "old").unwrap();
+        // A fresh marker makes the aside fresh even though the folder itself
+        // is old (its own mtime is the contents' last-change time).
+        write_import_backup_marker(&aside);
+        let created = import_backup_created_at(&aside).expect("marker written");
+        assert!(SystemTime::now().duration_since(created).unwrap() < Duration::from_secs(60));
+        assert_eq!(
+            import_backup_folder(".truongpaper-backup-my-folder-restore-42-3").as_deref(),
+            Some("my-folder")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn startup_aside_sweep_restores_missing_dest_and_discards_superseded() {
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-aside-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let local = root.join("wallpapers").join("local");
+        std::fs::create_dir_all(&local).unwrap();
+        // Crash between aside move and swap: dest gone, aside restored.
+        let aside = local.join(".truongpaper-backup-gone-restore-1-0");
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::write(aside.join("project.json"), "previous").unwrap();
+        write_import_backup_marker(&aside);
+        // Crash after swap: dest is the new copy, aside discarded.
+        let dest = local.join("kept");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("project.json"), "new").unwrap();
+        let stale_aside = local.join(".truongpaper-backup-kept-restore-2-1");
+        std::fs::create_dir_all(&stale_aside).unwrap();
+        std::fs::write(stale_aside.join("project.json"), "previous").unwrap();
+        write_import_backup_marker(&stale_aside);
+        let conn = crate::state::test_db();
+        sweep_pending_deletes(&conn, &root);
+        assert_eq!(
+            std::fs::read_to_string(local.join("gone").join("project.json")).unwrap(),
+            "previous"
+        );
+        assert!(!stale_aside.exists());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("project.json")).unwrap(),
+            "new"
+        );
+        assert!(
+            !import_backup_marker_path(&aside).exists(),
+            "marker removed after restore"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn clear_pending_delete_clears_owner_token_under_other_spelling() {
+        let root = std::env::temp_dir().join(format!("truongpaper-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("item")).unwrap();
+        let conn = crate::state::test_db();
+        let canonical = root.join("item").to_string_lossy().into_owned();
+        let dotted = format!("{}/item/../item", root.display());
+        db::add_pending_delete_dir(&conn, &dotted).unwrap();
+        set_pending_delete_owner_token(&conn, &canonical, "tok").unwrap();
+        clear_pending_delete_dir(&conn, &canonical).unwrap();
+        assert!(db::pending_delete_dirs(&conn).unwrap().is_empty());
+        assert_eq!(pending_delete_owner_token(&conn, &canonical), None);
+        // The token key stored under the canonical spelling is gone too, as is
+        // any key stored under the dotted spelling.
+        set_pending_delete_owner_token(&conn, &dotted, "tok2").unwrap();
+        db::add_pending_delete_dir(&conn, &canonical).unwrap();
+        clear_pending_delete_dir(&conn, &dotted).unwrap();
+        assert_eq!(pending_delete_owner_token(&conn, &dotted), None);
+        assert_eq!(pending_delete_owner_token(&conn, &canonical), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn completed_delete_generation_persists_and_seeds() {
+        let root = std::env::temp_dir()
+            .join(format!("truongpaper-gen-persist-{}", std::process::id()))
+            .join("item");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = crate::state::test_db();
+        let dir = root.to_string_lossy().into_owned();
+        note_wallpaper_completed_delete(Some(&conn), &dir);
+        let generation = wallpaper_completed_delete_generation(&dir);
+        assert!(generation >= 1);
+        let persisted: Option<u64> = truongpaper_core::get_setting(
+            &conn,
+            &completed_delete_generation_key(&deleting_dir_key(&dir)),
+        )
+        .unwrap();
+        assert_eq!(persisted, Some(generation));
+        // A persisted value from a previous process seeds the in-memory map.
+        let other = root.parent().unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let other_string = other.to_string_lossy().into_owned();
+        truongpaper_core::set_setting(
+            &conn,
+            &completed_delete_generation_key(&deleting_dir_key(&other_string)),
+            &41u64,
+        )
+        .unwrap();
+        assert_eq!(wallpaper_completed_delete_generation(&other_string), 0);
+        seed_completed_delete_generations(&conn);
+        assert_eq!(wallpaper_completed_delete_generation(&other_string), 41);
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn completed_delete_generation_wraps_at_max_so_changes_still_register() {
+        let root = std::env::temp_dir()
+            .join(format!("truongpaper-gen-max-{}", std::process::id()))
+            .join("item");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = crate::state::test_db();
+        let dir = root.to_string_lossy().into_owned();
+        // A corrupt/hand-edited persisted MAX must wrap, not freeze: equality
+        // change detection against a MAX snapshot has to see the next delete.
+        truongpaper_core::set_setting(
+            &conn,
+            &completed_delete_generation_key(&deleting_dir_key(&dir)),
+            &u64::MAX,
+        )
+        .unwrap();
+        seed_completed_delete_generations(&conn);
+        assert_eq!(wallpaper_completed_delete_generation(&dir), u64::MAX);
+        note_wallpaper_completed_delete(Some(&conn), &dir);
+        assert_eq!(wallpaper_completed_delete_generation(&dir), 0);
+        assert!(wallpaper_completed_delete_changed_since(&dir, u64::MAX));
+        note_wallpaper_completed_delete(Some(&conn), &dir);
+        assert!(wallpaper_completed_delete_changed_since(&dir, 0));
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn startup_aside_sweep_honors_discard_marker() {
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-aside-discard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let local = root.join("wallpapers").join("local");
+        std::fs::create_dir_all(&local).unwrap();
+        let aside = local.join(".truongpaper-backup-gone-restore-1-0");
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::write(aside.join("project.json"), "previous").unwrap();
+        write_import_backup_marker(&aside);
+        write_import_backup_discard_marker(&aside);
+        let conn = crate::state::test_db();
+        sweep_pending_deletes(&conn, &root);
+        assert!(!aside.exists(), "discarded aside is removed, not restored");
+        assert!(
+            !local.join("gone").exists(),
+            "the deleted folder is not resurrected from the aside"
+        );
+        assert!(!import_backup_discard_marker_path(&aside).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn startup_aside_sweep_discards_deleted_aside_without_live_row() {
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-aside-deleted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let local = root.join("wallpapers").join("local");
+        std::fs::create_dir_all(&local).unwrap();
+        // Tombstoned destination: the aside must be discarded, not restored.
+        let aside = local.join(".truongpaper-backup-gone-restore-1-0");
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::write(aside.join("project.json"), "previous").unwrap();
+        write_import_backup_marker(&aside);
+        let conn = crate::state::test_db();
+        let dest = local.join("gone");
+        db::add_pending_delete_dir(&conn, &dest.to_string_lossy()).unwrap();
+        sweep_pending_deletes(&conn, &root);
+        assert!(
+            !aside.exists(),
+            "tombstoned aside is discarded, not restored"
+        );
+        assert!(
+            !dest.exists(),
+            "the deleted folder is not resurrected from the aside"
+        );
+        assert!(!import_backup_marker_path(&aside).exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

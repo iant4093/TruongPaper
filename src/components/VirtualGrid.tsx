@@ -16,7 +16,10 @@ const SCROLL_STEP = 64;
 function scrollParent(node: HTMLElement | null): HTMLElement | null {
   for (let el = node?.parentElement ?? null; el; el = el.parentElement) {
     const overflowY = getComputedStyle(el).overflowY;
-    if (overflowY === 'auto' || overflowY === 'scroll') return el;
+    // An overflow:auto/scroll ancestor that cannot actually scroll right
+    // now (content fits) is not the scroller — keep walking to an ancestor
+    // that is scrollable, or the window-scroll fallback.
+    if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight) return el;
   }
   return null;
 }
@@ -34,23 +37,85 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [viewport, setViewport] = useState({ top: 0, height: 0 });
-  const [focusIndex, setFocusIndex] = useState(0);
-  const pendingFocus = useRef<number | null>(null);
+  // Focus is tracked by the item's stable key, not its index: filtering or reordering must
+  // not strand the roving tab stop on whatever now sits at the old index.
+  const [focusKey, setFocusKey] = useState<string | null>(null);
+  const pendingFocus = useRef<string | null>(null);
+  // True while focus is (or was last) on a tile in this grid: recovery may only
+  // reclaim focus that was lost from the grid, never steal it from elsewhere.
+  const hadFocusInGridRef = useRef(false);
+  // Keyboard-jump target offset in the no-scroller case, kept apart from viewport.top so
+  // a measure() pass cannot reset it to 0 and undo the jump before the tile renders.
+  const jumpTopRef = useRef<number | null>(null);
+  const clearPendingFocus = () => { pendingFocus.current = null; jumpTopRef.current = null; };
+  const [focusTick, setFocusTick] = useState(0);
 
-  const cols = Math.max(1, Math.floor((width + COL_GAP) / (minColumn + COL_GAP)));
+  // The stylesheet drops the grid minimum to 190px at ≤1150px viewport
+  // width; the inline column count must derive from that responsive
+  // minimum (by media query / viewport, or a container narrow enough to
+  // only occur there), not override it with the desktop minimum.
+  // Lazy-init from matchMedia itself (not the rounded innerWidth): the
+  // media query sees fractional CSS widths the first render must already
+  // agree with, instead of flashing the desktop column count at ≤1150px.
+  const [narrowViewport, setNarrowViewport] = useState(() => {
+    try {
+      return window.matchMedia?.('(max-width: 1150px)').matches
+        ?? (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 1150);
+    } catch {
+      return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 1150;
+    }
+  });
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let media: MediaQueryList | null = null;
+    try { media = window.matchMedia?.('(max-width: 1150px)') ?? null; } catch { media = null; }
+    // The media query alone decides when it exists: it sees fractional
+    // CSS widths (1150.5px is not ≤1150px) that the rounded innerWidth
+    // would misjudge. innerWidth is only the no-matchMedia fallback.
+    const update = () => setNarrowViewport(media ? media.matches : window.innerWidth <= 1150);
+    update();
+    window.addEventListener('resize', update);
+    media?.addEventListener?.('change', update);
+    return () => {
+      window.removeEventListener('resize', update);
+      media?.removeEventListener?.('change', update);
+    };
+  }, []);
+  // Exact breakpoint (mirrors the stylesheet): ≤1150px viewport → 190px
+  // minimum; wider → the desktop minimum. No container-width fallback.
+  const effectiveMinColumn = narrowViewport
+    ? Math.min(minColumn, 190)
+    : minColumn;
+  const cols = Math.max(1, Math.floor((width + COL_GAP) / (effectiveMinColumn + COL_GAP)));
   const colWidth = width > 0 ? (width - COL_GAP * (cols - 1)) / cols : 0;
   const rowHeight = colWidth * 0.625 + INFO_HEIGHT + ROW_GAP;
   const totalRows = Math.ceil(items.length / cols);
-  const windowed = items.length > VIRTUALIZE_ABOVE && width > 0 && viewport.height > 0;
+  // A measured width with a still-zero viewport height (no scroller found yet) must not
+  // strand the grid on the pre-measure cap: use a nominal first-screen height instead.
+  const effectiveHeight = viewport.height > 0 ? viewport.height
+    : typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 600;
+  const windowed = items.length > VIRTUALIZE_ABOVE && width > 0;
   // Before the first measure a big list shows only a first screenful, not every card.
-  const unmeasured = items.length > VIRTUALIZE_ABOVE && !windowed;
+  const unmeasured = items.length > VIRTUALIZE_ABOVE && width === 0;
 
   const measure = useCallback(() => {
     const node = ref.current;
     if (!node) return;
     setWidth(node.clientWidth);
     const scroller = scrollParent(node);
-    if (!scroller) { setViewport((v) => (v.height === 0 && v.top === 0 ? v : { top: 0, height: 0 })); return; }
+    if (!scroller) {
+      // No scroller element (document/window scrolls instead): derive the in-grid top
+      // from the window position — unless a keyboard jump is pending, which wins and
+      // must survive this measure instead of being reset to the top.
+      const windowTop = Math.floor(Math.max(0, -node.getBoundingClientRect().top) / SCROLL_STEP) * SCROLL_STEP;
+      const top = jumpTopRef.current ?? windowTop;
+      // Include height in the change comparison (the window height, which
+      // resize can change): bailing on top alone would strand a stale
+      // effective height after a resize in the no-scroller case.
+      const height = typeof window !== 'undefined' ? window.innerHeight : 0;
+      setViewport((v) => (v.top === top && v.height === height ? v : { top, height }));
+      return;
+    }
     const offset = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
     const top = Math.floor(Math.max(0, scroller.scrollTop - offset) / SCROLL_STEP) * SCROLL_STEP;
     const next = { top, height: scroller.clientHeight };
@@ -60,16 +125,32 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   useLayoutEffect(() => {
     measure();
     const node = ref.current;
-    const scroller = scrollParent(node);
     let frame = 0;
-    const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(measure); };
-    scroller?.addEventListener('scroll', schedule, { passive: true });
+    // The scroll container may differ from the mount-time one (or appear later): track
+    // the bound scroller and rebind whenever a scheduled pass finds a different parent,
+    // and also listen to window scroll for the document-scrolling case.
+    let boundScroller = scrollParent(node);
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const next = scrollParent(ref.current);
+        if (next !== boundScroller) {
+          boundScroller?.removeEventListener('scroll', schedule);
+          boundScroller = next;
+          boundScroller?.addEventListener('scroll', schedule, { passive: true });
+        }
+        measure();
+      });
+    };
+    boundScroller?.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule);
     const observer = typeof ResizeObserver !== 'undefined' && node ? new ResizeObserver(schedule) : null;
     if (node) observer?.observe(node);
     return () => {
       cancelAnimationFrame(frame);
-      scroller?.removeEventListener('scroll', schedule);
+      boundScroller?.removeEventListener('scroll', schedule);
+      window.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
       observer?.disconnect();
     };
@@ -79,35 +160,162 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   let endRow = totalRows;
   if (windowed) {
     startRow = Math.max(0, Math.floor(viewport.top / rowHeight) - OVERSCAN_ROWS);
-    endRow = Math.min(totalRows, Math.ceil((viewport.top + viewport.height) / rowHeight) + OVERSCAN_ROWS);
+    endRow = Math.min(totalRows, Math.ceil((viewport.top + effectiveHeight) / rowHeight) + OVERSCAN_ROWS);
+    // A stale viewport.top left over after the list shrinks must not blank the grid.
+    startRow = Math.min(startRow, Math.max(0, totalRows - 1));
+    endRow = Math.max(startRow, Math.min(totalRows, endRow));
   }
   const start = startRow * cols;
   const end = Math.min(items.length, unmeasured ? FIRST_RENDER_CAP : endRow * cols);
   const visible = useMemo(() => items.slice(start, end), [items, start, end]);
 
   const lastIndex = Math.max(0, items.length - 1);
-  const current = Math.min(focusIndex, lastIndex);
+  const focusIndex = focusKey === null ? -1 : items.findIndex((item) => getKey(item) === focusKey);
+  const current = focusIndex >= 0 ? focusIndex : Math.min(lastIndex, start);
   const tabbableIndex = current >= start && current < end ? current : start;
+
+  const tileForKey = (key: string) => {
+    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(key) : key.replace(/["\\]/g, '\\$&');
+    return ref.current?.querySelector<HTMLElement>(`[data-grid-key="${escaped}"] [data-grid-select]`) ?? null;
+  };
+
+  // A pending jump: the only assignments that must not also clear a no-scroller
+  // jump target are the no-scroller branches, which set jumpTopRef right after.
+  const setPendingFocus = (key: string) => { pendingFocus.current = key; jumpTopRef.current = null; };
+  const focusIsSelectTile = () => {
+    const active = document.activeElement;
+    return active instanceof HTMLElement && !!active.closest?.('[data-grid-select]') && !!ref.current?.contains(active);
+  };
+
+  // Recovery rights end when focus settles anywhere that is not a select
+  // tile: a focusin outside the grid, or on a non-select in-grid control
+  // (star/Apply), clears hadFocusInGrid — otherwise a later unmount of that
+  // non-select control to <body> would leave a stale had-focus that a
+  // rewindow could steal back to a tile.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node) || !ref.current) return;
+      if (!ref.current.contains(target)) { hadFocusInGridRef.current = false; return; }
+      const el = target as HTMLElement;
+      if (!el.closest?.('[data-grid-select]')) hadFocusInGridRef.current = false;
+    };
+    document.addEventListener('focusin', onFocusIn);
+    return () => document.removeEventListener('focusin', onFocusIn);
+  }, []);
 
   // After a keyboard jump into an unrendered row, focus the tile once it exists.
   useEffect(() => {
     const wanted = pendingFocus.current;
     if (wanted === null) return;
-    const target = ref.current?.querySelector<HTMLElement>(`[data-grid-index="${wanted}"] [data-grid-select]`);
-    if (target) { pendingFocus.current = null; target.focus(); }
-  }, [start, end, items]);
+    const target = tileForKey(wanted);
+    if (target) {
+      // Recheck current focus before applying: if the user has since moved
+      // focus to a real control outside the select tiles (search, a star/Apply
+      // button, anywhere not lost to <body>), the pending jump has expired —
+      // expire it instead of stealing focus back.
+      const active = document.activeElement;
+      if (active !== document.body && !focusIsSelectTile()) { clearPendingFocus(); return; }
+      // Focus lost to <body> is reclaimable only if it was lost FROM this
+      // grid: a pending jump whose focus was already abandoned (blur to
+      // <body> cleared hadFocus) must expire, not steal focus back.
+      if (active === document.body && !hadFocusInGridRef.current) { clearPendingFocus(); return; }
+      clearPendingFocus(); target.focus(); return;
+    }
+    // The wanted tile was filtered out of the list: forget it instead of pending forever.
+    if (!items.some((item) => getKey(item) === wanted)) clearPendingFocus();
+    // tileForKey reads the live DOM; re-check whenever the rendered window changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [start, end, items, focusTick]);
+
+  // A column-count or row-height change re-windows the grid and can unmount the
+  // focused tile: queue the focused key for recovery (the effect above refocuses
+  // it once it renders again) and scroll its row into the window so it can render.
+  // Only reclaim focus that was in this grid and lost to <body> (or is still in
+  // the grid) — a stale focusKey after the user deliberately tabbed away (resize,
+  // tab return) must not steal focus back.
+  const prevColsRef = useRef(cols);
+  const prevRowHeightRef = useRef(rowHeight);
+  const prevHeightRef = useRef(effectiveHeight);
+  // A focused tile that unmounts WITHOUT a rewindow (filtered out, scrolled
+  // away by pointer/wheel, star/Apply replacing content) must not leave a
+  // stale focusKey behind: a later rewindow's body fallback cannot tell that
+  // unmount from a rewindow unmount and would steal focus back to it. Clear
+  // the key (and any pending jump to it) on non-rewindow unmounts; a
+  // rewindow commit (cols/rowHeight/window-height change) keeps it for the
+  // recovery effect below. Runs before that effect, which owns prev* updates.
+  const prevVisibleKeysRef = useRef<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    const rewindowed = prevColsRef.current !== cols || prevRowHeightRef.current !== rowHeight
+      || prevHeightRef.current !== effectiveHeight;
+    const nowKeys = new Set(visible.map((item) => getKey(item)));
+    // A focusKey whose item left the filtered set entirely is stale even if
+    // it was never rendered (a pending jump target filtered before it
+    // mounted): clear it on the filter change instead of letting it linger
+    // as the roving tab stop or resurrect on a later rewindow.
+    if (focusKey && !items.some((item) => getKey(item) === focusKey)) {
+      if (pendingFocus.current === focusKey) pendingFocus.current = null;
+      setFocusKey(null);
+    } else if (focusKey && prevVisibleKeysRef.current.has(focusKey) && !nowKeys.has(focusKey) && !rewindowed) {
+      if (pendingFocus.current === focusKey) pendingFocus.current = null;
+      setFocusKey(null);
+    }
+    prevVisibleKeysRef.current = nowKeys;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, focusKey, cols, rowHeight, effectiveHeight]);
+  useEffect(() => {
+    const rewindowed = prevColsRef.current !== cols || prevRowHeightRef.current !== rowHeight
+      || prevHeightRef.current !== effectiveHeight;
+    prevColsRef.current = cols;
+    prevRowHeightRef.current = rowHeight;
+    prevHeightRef.current = effectiveHeight;
+    if (!rewindowed || !focusKey || !hadFocusInGridRef.current) return;
+    const activeEl = document.activeElement;
+    // focusKey ownership counts only while focus is on a select tile (or lost
+    // to <body>): a non-select control inside the grid (star, Apply) owns
+    // focus and must not be overridden by the stale roving key.
+    const inGrid = focusIsSelectTile();
+    if (activeEl !== document.body && !inGrid) return;
+    setPendingFocus(focusKey);
+    // If the tile is not currently rendered, move the window/scroller to its row
+    // so the pending-focus effect can find it (mirrors move()'s jump path).
+    if (!tileForKey(focusKey) && windowed) {
+      const index = items.findIndex((item) => getKey(item) === focusKey);
+      if (index >= 0) {
+        const node = ref.current;
+        const scroller = scrollParent(node);
+        if (node && scroller) {
+          const offset = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+          scroller.scrollTop = offset + Math.floor(index / cols) * rowHeight - 24;
+        } else {
+          jumpTopRef.current = Math.floor(index / cols) * rowHeight;
+          setViewport((v) => ({ ...v, top: jumpTopRef.current ?? 0 }));
+        }
+      }
+    }
+    setFocusTick((t) => t + 1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cols, rowHeight, effectiveHeight, focusKey]);
 
   const move = (to: number) => {
     const index = Math.min(lastIndex, Math.max(0, to));
-    setFocusIndex(index);
-    const target = ref.current?.querySelector<HTMLElement>(`[data-grid-index="${index}"] [data-grid-select]`);
-    if (target) { target.focus(); target.scrollIntoView?.({ block: 'nearest' }); return; }
-    pendingFocus.current = index;
+    const item = items[index];
+    if (!item) return;
+    const key = getKey(item);
+    setFocusKey(key);
+    const target = tileForKey(key);
+    if (target) { clearPendingFocus(); target.focus(); target.scrollIntoView?.({ block: 'nearest' }); return; }
+    setPendingFocus(key);
     const node = ref.current;
     const scroller = scrollParent(node);
     if (node && scroller && windowed) {
       const offset = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
       scroller.scrollTop = offset + Math.floor(index / cols) * rowHeight - 24;
+    } else if (windowed) {
+      // No scroller to scroll: move the window itself so the target row renders. The
+      // offset lives in jumpTopRef too, so measure() preserves it across passes.
+      jumpTopRef.current = Math.floor(index / cols) * rowHeight;
+      setViewport((v) => ({ ...v, top: jumpTopRef.current ?? 0 }));
     }
   };
 
@@ -120,6 +328,13 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     if (event.key in delta) { event.preventDefault(); move(index + delta[event.key]); }
     else if (event.key === 'Home') { event.preventDefault(); move(0); }
     else if (event.key === 'End') { event.preventDefault(); move(lastIndex); }
+    else if (event.key === 'PageDown' || event.key === 'PageUp') {
+      // Keep focus on a tile: page by whole visible rows, through the same move path
+      // that scrolls an unrendered target into view and refocuses it there.
+      event.preventDefault();
+      const visibleRows = Math.max(1, Math.floor(effectiveHeight / Math.max(1, rowHeight)));
+      move(index + (event.key === 'PageDown' ? visibleRows : -visibleRows) * cols);
+    }
   };
 
   const style: React.CSSProperties = {};
@@ -136,10 +351,33 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       onFocusCapture={(event) => {
         const target = event.target as HTMLElement;
         const cell = target.closest?.<HTMLElement>('[data-grid-index]');
-        if (target.matches?.('[data-grid-select]') && cell) setFocusIndex(Number(cell.dataset.gridIndex));
+        if (target.matches?.('[data-grid-select]') && cell) {
+          const item = items[Number(cell.dataset.gridIndex)];
+          if (item) { clearPendingFocus(); hadFocusInGridRef.current = true; setFocusKey(getKey(item)); }
+        } else if (cell) {
+          // Focus on a non-select control in the grid (star, Apply, …):
+          // tile recovery rights end here, so its later unmount-to-<body>
+          // cannot resurrect them (see the focusin listener above).
+          hadFocusInGridRef.current = false;
+        }
+      }}
+      onBlurCapture={(event) => {
+        // Focus moving to a specific control outside the grid ends recovery rights.
+        // Focus lost to <body> with no related target (clicking a non-focusable
+        // area outside, or the window losing focus) also ends them: a later
+        // rewindow must not reclaim focus the user deliberately abandoned. (A
+        // tile unmounting mid-rewindow drops focus without a blur capture on
+        // this subtree, so recovery there is unaffected.)
+        const next = event.relatedTarget as Node | null;
+        if (next) {
+          if (ref.current && !ref.current.contains(next)) hadFocusInGridRef.current = false;
+        } else if (document.activeElement === document.body) {
+          hadFocusInGridRef.current = false;
+          clearPendingFocus();
+        }
       }}>
       {visible.map((item, i) => (
-        <div key={getKey(item)} data-grid-index={start + i} style={{ display: 'contents' }}>
+        <div key={getKey(item)} data-grid-index={start + i} data-grid-key={getKey(item)} style={{ display: 'contents' }}>
           {renderItem(item, { index: start + i, tabIndex: start + i === tabbableIndex ? 0 : -1 })}
         </div>
       ))}

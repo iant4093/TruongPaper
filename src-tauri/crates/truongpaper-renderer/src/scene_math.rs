@@ -17,12 +17,48 @@ pub const SCENE_Z_FAR: f32 = 1000.0;
 
 /// Orthographic projection for a WE scene of `width x height` units.
 pub fn scene_orthographic_projection(width: f32, height: f32) -> Mat4 {
-    let (w, h) = if width > 0.0 && height > 0.0 {
-        (width, height)
-    } else {
-        (DEFAULT_SCENE_SIZE.x, DEFAULT_SCENE_SIZE.y)
+    // Same sanitation as `sane_ortho_size` in scene_graph: a subnormal positive
+    // size passed the old `> 0.0` check and made `2.0 / w` overflow to infinity
+    // in the projection; floor tiny positives, default non-finite/non-positive.
+    let sane = |v: f32, default: f32| {
+        if v.is_finite() && v > 0.0 {
+            v.max(1e-3)
+        } else {
+            default
+        }
     };
+    let (w, h) = (
+        sane(width, DEFAULT_SCENE_SIZE.x),
+        sane(height, DEFAULT_SCENE_SIZE.y),
+    );
     Mat4::orthographic_rh(0.0, w, 0.0, h, SCENE_Z_NEAR, SCENE_Z_FAR)
+}
+
+/// `a * b` with the product accumulated in f64 and clamped to the finite f32
+/// range when the plain f32 product overflows: huge-but-finite layer transforms
+/// (origins/scales near f32::MAX) otherwise multiplied to inf/NaN world matrices
+/// that uploaded poisoned uniforms. Sane products keep the exact f32 result.
+pub fn mat4_mul_sane(a: Mat4, b: Mat4) -> Mat4 {
+    let p = a * b;
+    if p.is_finite() {
+        return p;
+    }
+    let (a, b) = (a.to_cols_array(), b.to_cols_array());
+    let mut out = [0f32; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            let mut v = 0.0f64;
+            for k in 0..4 {
+                v += a[k * 4 + r] as f64 * b[c * 4 + k] as f64;
+            }
+            out[c * 4 + r] = if v.is_nan() {
+                0.0
+            } else {
+                v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+            };
+        }
+    }
+    Mat4::from_cols_array(&out)
 }
 
 /// Anchor offset (local units) applied for a layer `"alignment"` value. Unknown values -> center.
@@ -69,7 +105,10 @@ impl Default for LayerTransform {
 /// `T(origin) * R(angles) * S(scale) * T(alignment_offset)`.
 pub fn layer_model_matrix(t: &LayerTransform) -> Mat4 {
     let anchor = alignment_offset(&t.alignment, t.size);
-    layer_pivot_matrix(t) * Mat4::from_translation(anchor.extend(0.0))
+    mat4_mul_sane(
+        layer_pivot_matrix(t),
+        Mat4::from_translation(anchor.extend(0.0)),
+    )
 }
 
 /// `T(origin) * R(angles) * S(scale)` without the alignment anchor: the space children live in.
@@ -87,7 +126,12 @@ pub fn parallax_eye_offset(pointer: Vec2, amount: f32, mouse_influence: f32) -> 
 
 /// View matrix for an eye shifted by `eye_offset` in the XY plane.
 pub fn scene_view_matrix(eye_offset: Vec2) -> Mat4 {
-    Mat4::from_translation(Vec3::new(-eye_offset.x, -eye_offset.y, 0.0))
+    // Sanitise the stored view at the source: a non-finite eye offset
+    // (parallax product overflow, NaN pointer) otherwise stored inf/NaN
+    // translation in `PassMatrices.view` even where the surrounding
+    // products were clamped.
+    let sane = |v: f32| if v.is_finite() { v } else { 0.0 };
+    Mat4::from_translation(Vec3::new(-sane(eye_offset.x), -sane(eye_offset.y), 0.0))
 }
 
 /// Per-pass matrices bound as built-in uniforms.
@@ -103,6 +147,17 @@ pub struct PassMatrices {
     pub model_inverse: Mat4,
     /// `g_ViewProjectionMatrix`.
     pub view_projection: Mat4,
+    /// Capture/view matrix alone (the projection-free part of
+    /// `view_projection`): model draws key their cull flip to
+    /// model × capture determinants, which must exclude the projection.
+    pub view: Mat4,
+    /// Group/capture premultiply folded into `model_view_projection` and
+    /// `view_projection` for this pass (identity except inside composition
+    /// groups, where `scene_renderer::draw_layer` premultiplies by the
+    /// group capture). Model draws must include `det(capture)` in their
+    /// mirrored (front-face flip) key — folding it into the MVP alone
+    /// flipped winding under a mirrored group without flipping cull.
+    pub capture: Mat4,
 }
 
 /// Builds every matrix uniform for a layer pass.
@@ -112,14 +167,62 @@ pub fn build_pass_matrices(
     eye_offset: Vec2,
 ) -> PassMatrices {
     let projection = scene_orthographic_projection(scene_size.x, scene_size.y);
-    let view_projection = projection * scene_view_matrix(eye_offset);
+    let view = scene_view_matrix(eye_offset);
+    let view_projection = mat4_mul_sane(projection, view);
     let model = layer_model_matrix(layer);
-    let mvp = view_projection * model;
+    let mvp = mat4_mul_sane(view_projection, model);
+    // Sanitise the inverses at the source: a singular/huge layer transform
+    // inverts to inf/NaN entries, which uploaded as poisoned uniforms for
+    // every direct caller of this builder (not just the scene-graph path
+    // that re-checked finiteness afterwards). Identity is the finite fallback.
+    let finite_inverse = |m: &Mat4| {
+        let inv = m.inverse();
+        if inv.is_finite() {
+            inv
+        } else {
+            Mat4::IDENTITY
+        }
+    };
     PassMatrices {
         model_view_projection: mvp,
-        model_view_projection_inverse: mvp.inverse(),
+        model_view_projection_inverse: finite_inverse(&mvp),
         model,
-        model_inverse: model.inverse(),
+        model_inverse: finite_inverse(&model),
         view_projection,
+        view,
+        capture: Mat4::IDENTITY,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round12_stored_view_matrix_is_sanitised() {
+        assert_eq!(
+            scene_view_matrix(Vec2::new(f32::INFINITY, f32::NAN)),
+            Mat4::IDENTITY
+        );
+        let m = build_pass_matrices(
+            Vec2::new(800.0, 600.0),
+            &LayerTransform::default(),
+            Vec2::new(f32::INFINITY, 5.0),
+        );
+        assert!(m.view.is_finite());
+        assert_eq!(m.view, Mat4::from_translation(Vec3::new(0.0, -5.0, 0.0)));
+    }
+
+    #[test]
+    fn singular_layer_inverses_are_finite_identity_at_the_source() {
+        let layer = LayerTransform {
+            scale: Vec3::ZERO,
+            ..LayerTransform::default()
+        };
+        let m = build_pass_matrices(Vec2::new(800.0, 600.0), &layer, Vec2::ZERO);
+        assert!(m.model_inverse.is_finite());
+        assert_eq!(m.model_inverse, Mat4::IDENTITY);
+        assert!(m.model_view_projection_inverse.is_finite());
+        assert_eq!(m.model_view_projection_inverse, Mat4::IDENTITY);
     }
 }

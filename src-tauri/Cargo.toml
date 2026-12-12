@@ -1,9 +1,11 @@
 [package]
 name = "truongpaper"
-version = "1.0.0"
+version.workspace = true
+license.workspace = true
 description = "TruongPaper — dynamic desktop wallpaper engine & Ian Truong Photography API client"
 authors = ["Ian Truong"]
 edition = "2021"
+rust-version.workspace = true
 
 [lib]
 name = "truongpaper_lib"
@@ -27,7 +29,7 @@ members = [
 version = "1.0.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.82"
+rust-version = "1.91"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -48,7 +50,6 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 parking_lot.workspace = true
@@ -59,6 +60,7 @@ keyring.workspace = true
 wgpu.workspace = true
 pollster = "0.4"
 tauri.workspace = true
+tray-icon.workspace = true
 tauri-plugin-shell.workspace = true
 tauri-plugin-dialog.workspace = true
 tauri-plugin-autostart.workspace = true
@@ -90,14 +92,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.12"
 arc-swap = "1.7"
-crossbeam-channel = "0.5"
 rand = "0.8"
 url = "2.5"
 http = "1.2"
 percent-encoding = "2.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "query", "form", "rustls", "gzip", "brotli"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-keyring = { version = "3.6", features = ["apple-native", "windows-native"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust"] }
 wgpu = "23.0"
 naga = { version = "23.0", features = ["glsl-in", "wgsl-in", "wgsl-out", "spv-out"] }
 bytemuck = { version = "1.20", features = ["derive"] }
@@ -112,8 +113,13 @@ kira = "0.9"
 rquickjs = { version = "0.8", features = ["classes", "array-buffer", "loader", "parallel"] }
 keyvalues-parser = "0.2"
 notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
-raw-window-handle = "0.6"
 tauri = { version = "2.2", features = ["macos-private-api", "tray-icon", "protocol-asset"] }
+# Direct tray-icon dependency (same 0.25 spec Tauri uses) solely to enable its
+# `ksni` feature via feature unification: Tauri 2.x does not re-export a
+# tray-icon/ksni passthrough, and the Linux tray popover needs the ksni
+# backend. The ksni crate itself is target-gated to Linux/BSD in tray-icon,
+# so macOS/Windows builds are unaffected.
+tray-icon = { version = "0.25", default-features = false, features = ["serde", "libappindicator", "ksni"] }
 tauri-plugin-shell = "2.2"
 tauri-plugin-dialog = "2.2"
 tauri-plugin-autostart = "2.2"

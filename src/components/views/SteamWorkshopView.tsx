@@ -1,10 +1,10 @@
 // src/components/views/SteamWorkshopView.tsx
 // View 2: "Steam Workshop" Library View
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { RefreshCw, Search } from 'lucide-react';
 import { WorkshopBrowser } from '../WorkshopBrowser';
 import { WorkshopImport } from '../WorkshopImport';
-import { WallpaperCard } from '../WallpaperCard';
+import { WallpaperCard, clearDownloadCancelling, clearDownloadRetrying, getCancellingDownloadsSnapshot, isDownloadCancelling, isDownloadRetrying, markDownloadCancelling, markDownloadRetrying, useCancellingDownloads, useRetryingDownloads } from '../WallpaperCard';
 import { VirtualGrid } from '../VirtualGrid';
 import { isCancelMessage, useAppStore } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
@@ -12,6 +12,7 @@ import { WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
 import type { WallpaperItem } from '../../types/ipc';
 import { SectionTitle, SegmentedControl, ViewHeader } from '../ui';
+import { ensureApplicationTrusted } from '../applicationTrust';
 
 export type WorkshopFilter =
   | 'all'
@@ -33,6 +34,13 @@ const FILTERS = [
   ['local_steam', 'From Steam app'],
   ['downloaded', 'Downloaded'],
 ] as const satisfies ReadonlyArray<readonly [WorkshopFilter, string]>;
+
+/** Backend project metadata is untrusted-shaped at runtime: a non-array
+ *  `tags` (a number/object throws on spread; a string would spread into
+ *  per-character haystack entries) and non-string entries must never reach
+ *  the search haystack. Shared by the filter below as one sanitizer. */
+export const sanitizedProjectTags = (tags: unknown): string[] =>
+  Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string') : [];
 
 /** Items synced from the local Steam client live under `steamapps/workshop/content/431960`. */
 export const isLocalSteamItem = (w: WallpaperItem) =>
@@ -70,8 +78,8 @@ export function filterWorkshopItems(
       w.title,
       w.workshopId ?? '',
       w.wallpaperId,
-      ...(w.projectJson.tags ?? []),
-      w.projectJson.description ?? '',
+      ...sanitizedProjectTags(w.projectJson?.tags),
+      w.projectJson?.description ?? '',
     ]
       .join(' ')
       .toLowerCase();
@@ -91,26 +99,275 @@ export const SteamStatusLine: React.FC = () => {
   );
 };
 
-const DownloadsList: React.FC = () => {
+/** Retries in flight live in the shared registry from WallpaperCard
+ *  (subscribed via useSyncExternalStore, like Settings' busy registry):
+ *  this list unmounts when the user leaves the Workshop tab, and a
+ *  mount-snapshotted local set would strand its "Retrying…" mark after the
+ *  still-running retry settles while the view is gone. */
+
+const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFocus }) => {
   const downloadsById = useAppStore((s) => s.downloadsById);
   const downloadWorkshopItem = useAppStore((s) => s.downloadWorkshopItem);
   const dismissDownload = useAppStore((s) => s.dismissDownload);
   const cancelWorkshopDownload = useAppStore((s) => s.cancelWorkshopDownload);
-  const [cancelling, setCancelling] = useState<Set<string>>(new Set());
+  // Cancelling marks live in the shared registry (WallpaperCard, shared with
+  // the Library download cards): a remount mid-cancel keeps the mark and a
+  // duplicate cancel from either surface is disabled.
+  const cancelling = useCancellingDownloads();
+  const retrying = useRetryingDownloads();
+  // Recovery callback via ref so download-state effects don't churn on identity.
+  const recoverRef = useRef(onRecoverFocus);
+  recoverRef.current = onRecoverFocus;
+  // Dismiss/Cancel/Retry unmount or disable their focused button: when focus is
+  // lost to <body> on settle, mirror the Library and land on the search box —
+  // but only when focus was actually inside a download card at initiation
+  // (captured by the caller) and the user did not move away during the flight
+  // (away tracker below, mirroring AllWallpapersView's download recovery).
+  // A background settle after the user scrolled away (focus on <body>) must
+  // never yank focus to search.
+  const downloadHadFocusRef = useRef(false);
+  // The download card that last held focus (by workshop id): the
+  // prev-downloads settle recovery below must consult the SETTLING
+  // download's own away/focus records, not this global had-focus alone —
+  // a settle for card A while the user is mid-flight on card B (whose
+  // Cancel click set B's away tracking going) must not yank focus to
+  // search out from under B's flight.
+  const focusedDownloadIdRef = useRef<string | null>(null);
+  // Per-flight away records keyed by workshop id: a single shared flag
+  // reset by every initiation erased another flight's recorded away.
+  const downloadAwayByIdRef = useRef(new Map<string, boolean>());
+  const downloadInFlightRef = useRef(new Set<string>());
+  const downloadCardElRef = useRef(new Map<string, Element | null>());
+  useEffect(() => {
+    const insideCard = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest?.('.download-card');
+    const clearIfOutside = (event: Event) => {
+      if (!insideCard(event.target)) { downloadHadFocusRef.current = false; focusedDownloadIdRef.current = null; return; }
+      // A pointer PRESS inside a card (no focusin may follow for a press on
+      // a non-focusable part, or in WKWebView) re-establishes the
+      // had-focus/focused-id records and clears that card's stale away
+      // entry (the Library twin's pointerdown-inside return). Wheel/touch
+      // must NOT mint these records: merely scrolling with the cursor over
+      // a card while focus sits on <body> would let a later completion
+      // steal focus to search. (Wheel/touch OUTSIDE still clear above, and
+      // awayIfOutside still reads an in-card wheel/touch as a return for
+      // flights already tracking that card.)
+      if (event.type === 'pointerdown') {
+        const card = (event.target as Element).closest?.('.download-card');
+        const id = card?.getAttribute('data-workshop-id');
+        if (card && id) {
+          downloadHadFocusRef.current = true;
+          focusedDownloadIdRef.current = id;
+          downloadCardElRef.current.set(id, card);
+          downloadAwayByIdRef.current.delete(id);
+        }
+      }
+    };
+    const insideCardFor = (id: string, target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      const cardEl = downloadCardElRef.current.get(id);
+      if (cardEl) return cardEl.contains(target);
+      return insideCard(target);
+    };
+    const awayIfOutside = (event: Event) => {
+      for (const id of downloadInFlightRef.current) {
+        // An event inside this flight's card is a RETURN: clear its stale
+        // away record instead of leaving it set from an earlier move away.
+        if (insideCardFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
+        else downloadAwayByIdRef.current.set(id, true);
+      }
+    };
+    const onFocusIn = (event: Event) => {
+      downloadHadFocusRef.current = insideCard(event.target);
+      const card = event.target instanceof Element ? event.target.closest?.('.download-card') : null;
+      focusedDownloadIdRef.current = card instanceof Element ? card.getAttribute('data-workshop-id') : null;
+      // Focus RETURNING to a card clears that card's stale away record
+      // from a prior flight — without it, a later natural settle reads
+      // the retained away flag and strands focus on <body>.
+      if (focusedDownloadIdRef.current) {
+        downloadAwayByIdRef.current.delete(focusedDownloadIdRef.current);
+        downloadCardElRef.current.set(focusedDownloadIdRef.current, card);
+      }
+    };
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      clearIfOutside(event);
+      awayIfOutside(event);
+    };
+    document.addEventListener('pointerdown', clearIfOutside, true);
+    document.addEventListener('pointerdown', awayIfOutside, true);
+    document.addEventListener('wheel', clearIfOutside, true);
+    document.addEventListener('wheel', awayIfOutside, true);
+    // Touch-scroll / page-scroll away, like wheel (the Library gained
+    // these in R19): ends had-focus recovery and cancels a flight's
+    // recovery when the move outside happens via touch or scrollbar.
+    document.addEventListener('touchmove', clearIfOutside, true);
+    document.addEventListener('touchmove', awayIfOutside, true);
+    document.addEventListener('scroll', clearIfOutside, true);
+    document.addEventListener('scroll', awayIfOutside, true);
+    document.addEventListener('keydown', onScrollKey, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', clearIfOutside, true);
+      document.removeEventListener('pointerdown', awayIfOutside, true);
+      document.removeEventListener('wheel', clearIfOutside, true);
+      document.removeEventListener('wheel', awayIfOutside, true);
+      document.removeEventListener('touchmove', clearIfOutside, true);
+      document.removeEventListener('touchmove', awayIfOutside, true);
+      document.removeEventListener('scroll', clearIfOutside, true);
+      document.removeEventListener('scroll', awayIfOutside, true);
+      document.removeEventListener('keydown', onScrollKey, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
+  }, []);
+  const beginDownloadFlight = useCallback((workshopId: string) => {
+    const activeAtStart = document.activeElement;
+    const derived = activeAtStart instanceof Element ? activeAtStart.closest('.download-card') : null;
+    // Prefer the card the pointerdown tracker already captured for this id:
+    // in WKWebView the initiating click never focuses, so the
+    // activeElement-derived card is null (or a stale other card) and
+    // overwriting with it would lose the pointerdown card (the null
+    // fallback then reads EVERY card as inside this flight). Mirrors
+    // AllWallpapersView's beginDownloadFlight. A stale detached capture
+    // still enables the live-resolution refresh in insideCardFor.
+    const existing = downloadCardElRef.current.get(workshopId) ?? null;
+    downloadCardElRef.current.set(workshopId,
+      existing?.isConnected ? existing : (derived ?? existing));
+    downloadAwayByIdRef.current.delete(workshopId);
+    downloadInFlightRef.current.add(workshopId);
+  }, []);
+  const endDownloadFlight = useCallback((workshopId: string) => {
+    downloadInFlightRef.current.delete(workshopId);
+    downloadCardElRef.current.delete(workshopId);
+  }, []);
+  const recoverFocus = useCallback((hadFocusAtInitiation?: boolean, workshopId?: string) => {
+    if (hadFocusAtInitiation !== undefined && !hadFocusAtInitiation) return;
+    requestAnimationFrame(() => {
+      if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) return;
+      // Consult the focused-id / other-in-flight records like the settle
+      // effect below: this flight's late recovery must not yank focus to
+      // search out from under ANOTHER download the user is still with
+      // (its own settle owns that recovery). A focused id whose card is
+      // no longer mounted is stale and does not block.
+      if (workshopId !== undefined) {
+        let focusedId = focusedDownloadIdRef.current;
+        if (focusedId && focusedId !== workshopId) {
+          const escaped = focusedId.replace(/["\\]/g, '\\$&');
+          if (!document.querySelector(`.download-card[data-workshop-id="${escaped}"]`)) {
+            focusedDownloadIdRef.current = null;
+            focusedId = null;
+          }
+        }
+        if (focusedId && focusedId !== workshopId) return;
+        for (const other of downloadInFlightRef.current) {
+          if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) return;
+        }
+      }
+      if (document.activeElement === document.body) {
+        if (recoverRef.current) recoverRef.current();
+        else document.querySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
+      }
+    });
+  }, []);
   // A finished or cancelled card forgets its "Cancelling…" mark, so a new download starts clean.
   useEffect(() => {
-    setCancelling((set) => {
-      const kept = [...set].filter((id) => downloadsById[id]?.state === 'downloading');
-      return kept.length === set.size ? set : new Set(kept);
+    for (const id of getCancellingDownloadsSnapshot()) {
+      if (downloadsById[id]?.state !== 'downloading') clearDownloadCancelling(id);
+    }
+  }, [downloadsById]);
+  // A download card unmounting (dismissed, completed and pruned, or
+  // removed) clears the focused-id record FOR THAT CARD: a stale id would
+  // block a different card's settle recovery below. Runs before the
+  // settle effect (declaration order) so the same commit's recovery
+  // validates against the post-unmount records.
+  const prevDownloadIdsRef = useRef<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    const ids = new Set(Object.keys(downloadsById));
+    for (const id of prevDownloadIdsRef.current) {
+      if (!ids.has(id)) {
+        if (focusedDownloadIdRef.current === id) focusedDownloadIdRef.current = null;
+        downloadCardElRef.current.delete(id);
+      }
+    }
+    prevDownloadIdsRef.current = ids;
+  }, [downloadsById]);
+  // A download state flip swaps Cancel for Retry/Dismiss (or removes the card):
+  // recover focus lost to <body> the same way the Library does.
+  const prevDownloadsRef = useRef<Record<string, (typeof downloadsById)[string]>>({});
+  useEffect(() => {
+    const prev = prevDownloadsRef.current;
+    const settlingIds = Object.keys(prev).filter((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
+    prevDownloadsRef.current = downloadsById;
+    // Only reclaim focus lost FROM a download card (had-focus record above,
+    // cleared on any move away): a background settle while the user keyboard-
+    // scrolls (focus on <body>) must not yank focus to search. And only for
+    // the SETTLING download itself: its per-id away record must be clear,
+    // focus must last have been in ITS card, and no other in-flight
+    // download the user is still with may be mid-flight — card A's removal
+    // while card B's cancel is in flight must not yank focus to search
+    // (B's own settle owns that recovery).
+    const eligible = settlingIds.some((id) => {
+      if (downloadAwayByIdRef.current.get(id)) return false;
+      let focusedId = focusedDownloadIdRef.current;
+      // Validate the focused id is still MOUNTED: a completed/gone card
+      // has no element in the document, and its stale id must not block
+      // another flight's recovery (the unmount cleanup above normally
+      // clears it, but a settle in the same commit as the unmount — or a
+      // completed entry still in the map — must not pair with it). A
+      // still-mounted OTHER card is a genuine different-flight focus and
+      // keeps blocking, via the check below.
+      if (focusedId && focusedId !== id) {
+        const escaped = focusedId.replace(/["\\]/g, '\\$&');
+        const mounted = focusedId in downloadsById
+          && !!document.querySelector(`.download-card[data-workshop-id="${escaped}"]`);
+        if (!mounted) { focusedDownloadIdRef.current = null; focusedId = null; }
+      }
+      if (focusedId && focusedId !== id) return false;
+      for (const other of downloadInFlightRef.current) {
+        if (!settlingIds.includes(other) && !downloadAwayByIdRef.current.get(other)) return false;
+      }
+      return true;
     });
+    if (eligible && downloadHadFocusRef.current && document.activeElement === document.body) {
+      downloadHadFocusRef.current = false;
+      focusedDownloadIdRef.current = null;
+      if (recoverRef.current) recoverRef.current();
+      else document.querySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
+    }
   }, [downloadsById]);
   const active = Object.values(downloadsById).filter((d) => d.state !== 'completed');
+  const cancel = (workshopId: string) => {
+    if (isDownloadCancelling(workshopId)) return;
+    const hadFocusAtInitiation = downloadHadFocusRef.current;
+    beginDownloadFlight(workshopId);
+    markDownloadCancelling(workshopId);
+    const clear = () => clearDownloadCancelling(workshopId);
+    cancelWorkshopDownload(workshopId)
+      .then((found) => {
+        if (found) { endDownloadFlight(workshopId); return; }
+        clear();
+        toast.info('That download is not running yet. Try again in a moment.');
+        recoverFocus(hadFocusAtInitiation, workshopId);
+        endDownloadFlight(workshopId);
+      })
+      .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); recoverFocus(hadFocusAtInitiation, workshopId); endDownloadFlight(workshopId); });
+  };
+  const dismiss = (workshopId: string) => {
+    const hadFocusAtInitiation = downloadHadFocusRef.current;
+    beginDownloadFlight(workshopId);
+    dismissDownload(workshopId);
+    recoverFocus(hadFocusAtInitiation, workshopId);
+    endDownloadFlight(workshopId);
+  };
   if (active.length === 0) return null;
   return (
     <>
       <SectionTitle>Downloads</SectionTitle>
       {active.map((d) => (
-        <div key={d.workshopId} className="card download-card">
+        <div key={d.workshopId} className="card download-card" data-workshop-id={d.workshopId}>
           <div className="download-row">
             <span>{d.title}</span>
             <span>{d.state === 'error' ? 'Failed' : `${Math.round(d.progressPercent)}%`}</span>
@@ -119,21 +376,32 @@ const DownloadsList: React.FC = () => {
             <>
               <div className="download-error">{d.error}</div>
               <div className="download-actions">
-                <button type="button" className="button" onClick={() => {
-                  dismissDownload(d.workshopId);
-                  downloadWorkshopItem(d.workshopId).catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); });
-                }}>Retry</button>
-                <button type="button" className="button" onClick={() => dismissDownload(d.workshopId)}>Dismiss</button>
+                <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Retry download: ${d.title}`} aria-busy={retrying.has(d.workshopId)} onClick={() => {
+                  if (isDownloadRetrying(d.workshopId)) return;
+                  const hadFocusAtInitiation = downloadHadFocusRef.current;
+                  beginDownloadFlight(d.workshopId);
+                  markDownloadRetrying(d.workshopId);
+                  // Keep the failed card until the retry makes progress (or fails again):
+                  // the store replaces it with the downloading state on the first progress event.
+                  downloadWorkshopItem(d.workshopId)
+                    .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
+                    .finally(() => {
+                      clearDownloadRetrying(d.workshopId);
+                      recoverFocus(hadFocusAtInitiation, d.workshopId);
+                      endDownloadFlight(d.workshopId);
+                    });
+                }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>
+                <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Dismiss download: ${d.title}`} onClick={() => dismiss(d.workshopId)}>Dismiss</button>
               </div>
             </>
           ) : (
             <>
-              <div className="progress"><div style={{ width: `${Math.min(100, d.progressPercent)}%` }} /></div>
+              <div className="progress" role="progressbar" aria-label={`Downloading ${d.title}`}
+                aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.max(0, Math.min(100, Math.round(d.progressPercent)))}>
+                <div style={{ width: `${Math.min(100, d.progressPercent)}%` }} />
+              </div>
               <div className="download-actions">
-                <button type="button" className="button" disabled={cancelling.has(d.workshopId)} onClick={() => {
-                  setCancelling((set) => new Set(set).add(d.workshopId));
-                  cancelWorkshopDownload(d.workshopId).catch((e) => toast.error(e, 'Could not cancel the download'));
-                }}>{cancelling.has(d.workshopId) ? 'Cancelling…' : 'Cancel'}</button>
+                <button type="button" className="button" disabled={cancelling.has(d.workshopId)} aria-label={`Cancel download: ${d.title}`} onClick={() => cancel(d.workshopId)}>{cancelling.has(d.workshopId) ? 'Cancelling…' : 'Cancel'}</button>
               </div>
             </>
           )}
@@ -143,20 +411,47 @@ const DownloadsList: React.FC = () => {
   );
 };
 
-const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () => void }> = ({ onBrowse, onOpenDetails }) => {
+/** Library-refresh syncing lives in a shared module registry (like the
+ *  cancelling marks in WallpaperCard): the Installed view unmounts when
+ *  the user leaves the Workshop tab mid-scan, and a mount-local flag
+ *  would remount enabled — a second click fires a concurrent duplicate
+ *  scan (and a duplicate toast) while the first is still running. */
+let sharedSyncing = false;
+const syncingListeners = new Set<() => void>();
+const setSharedSyncing = (value: boolean): void => {
+  if (sharedSyncing === value) return;
+  sharedSyncing = value;
+  syncingListeners.forEach((listener) => listener());
+};
+const subscribeSharedSyncing = (listener: () => void): (() => void) => {
+  syncingListeners.add(listener);
+  return () => { syncingListeners.delete(listener); };
+};
+const useSharedSyncing = (): boolean =>
+  useSyncExternalStore(subscribeSharedSyncing, () => sharedSyncing, () => false);
+
+const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () => void; active?: boolean }> = ({ onBrowse, onOpenDetails, active = true }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
+  const loaded = useAppStore((s) => s.loaded);
+  const loadFailed = useAppStore((s) => s.loadFailed);
   const selectedMonitorId = useAppStore((s) => s.selectedMonitorId);
   const monitors = useAppStore((s) => s.monitors);
   const selectWallpaper = useAppStore((s) => s.selectWallpaper);
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const syncLocalSteamFolders = useAppStore((s) => s.syncLocalSteamFolders);
   const setWallpaperFavorite = useAppStore((s) => s.setWallpaperFavorite);
+  const refreshAll = useAppStore((s) => s.refreshAll);
 
   const [filter, setFilter] = useState<WorkshopFilter>('all');
   const [query, setQuery] = useState('');
-  const [syncing, setSyncing] = useState(false);
+  const syncing = useSharedSyncing();
+  const setSyncing = setSharedSyncing;
+  const [applyingId, setApplyingId] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  useSlashToFocus(searchRef);
+  // Both tab contents stay mounted (hidden) once visited: while Installed is hidden its
+  // search box must not answer "/" — pass an empty ref until this tab is the active one.
+  const inactiveSlashRef = useRef<HTMLInputElement>(null);
+  useSlashToFocus(active ? searchRef : inactiveSlashRef);
 
   const items = useMemo(() => filterWorkshopItems(wallpapers, filter, query), [wallpapers, filter, query]);
   const workshopCount = useMemo(() => wallpapers.filter((w) => w.type !== 'photo').length, [wallpapers]);
@@ -164,34 +459,162 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const activeMonitorId = activeMonitor?.monitorId ?? null;
   const activeSource = activeMonitor?.activeSource;
 
+  const syncBtnRef = useRef<HTMLButtonElement>(null);
+  const syncHadFocusRef = useRef(false);
+  const syncAwayRef = useRef(false);
+  const syncInFlightRef = useRef(false);
+  const loadRetryHadFocusRef = useRef(false);
+  // Away tracking for the load-retry / refresh recoveries below (mirroring
+  // AllWallpapersView): a pointer/wheel/focus/keyboard-scroll move outside
+  // the owning control during the flight (or before a background settle)
+  // ends its right to reclaim focus to search.
+  useEffect(() => {
+    const insideRetryBlock = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest?.('[data-focus-block="load-retry"]');
+    const insideSyncBtn = (target: EventTarget | null) =>
+      !!syncBtnRef.current && target instanceof Node && syncBtnRef.current.contains(target);
+    const onAway = (event: Event) => {
+      if (!insideRetryBlock(event.target)) loadRetryHadFocusRef.current = false;
+      if (syncInFlightRef.current && !insideSyncBtn(event.target)) syncAwayRef.current = true;
+    };
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      loadRetryHadFocusRef.current = false;
+      if (syncInFlightRef.current) syncAwayRef.current = true;
+    };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onAway, true);
+    // Touch-scroll / page-scroll away, like wheel (Library R19 parity).
+    document.addEventListener('touchmove', onAway, true);
+    document.addEventListener('scroll', onAway, true);
+    document.addEventListener('keydown', onScrollKey, true);
+    document.addEventListener('focusin', onAway, true);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('touchmove', onAway, true);
+      document.removeEventListener('scroll', onAway, true);
+      document.removeEventListener('keydown', onScrollKey, true);
+      document.removeEventListener('focusin', onAway, true);
+    };
+  }, []);
   const runSync = async () => {
+    // A sync already running (started from a previous mount of this view)
+    // owns the scan: never fire a concurrent duplicate.
+    if (sharedSyncing) return;
+    // Had-focus at initiation: only a refresh started from its own focused
+    // button may reclaim focus on settle (the disable drops it to <body>).
+    syncHadFocusRef.current = !!syncBtnRef.current && document.activeElement === syncBtnRef.current;
+    syncAwayRef.current = false;
+    syncInFlightRef.current = true;
     setSyncing(true);
     try {
       await syncLocalSteamFolders();
       toast.success('Library refreshed from the Steam app');
     } catch (err) {
       toast.error(err, 'Could not refresh');
-    } finally { setSyncing(false); }
+    } finally { syncInFlightRef.current = false; setSyncing(false); }
   };
   const apply = useCallback((id: string) => {
-    if (!activeMonitorId) return;
-    const title = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id)?.title ?? 'Wallpaper';
-    applyMonitorSource(activeMonitorId, { kind: 'workshop', wallpaperId: id }).then(
-      () => toast.success(`Now showing ${title}`),
-      (err) => toast.error(err, `Could not set ${title}`),
-    );
-  }, [activeMonitorId, applyMonitorSource]);
+    if (!activeMonitorId || applyingId) return;
+    const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id);
+    const title = wallpaper?.title ?? 'Wallpaper';
+    setApplyingId(id);
+    void (async () => {
+      if (wallpaper?.type === 'application' && !await ensureApplicationTrusted(wallpaper)) {
+        toast.info(`“${title}” was not run — it needs your trust first.`);
+        return;
+      }
+      await applyMonitorSource(activeMonitorId, { kind: 'workshop', wallpaperId: id });
+      toast.success(`Now showing ${title}`);
+    })()
+      .catch((err) => toast.error(err, `Could not set ${title}`))
+      .finally(() => setApplyingId((current) => (current === id ? null : current)));
+  }, [activeMonitorId, applyMonitorSource, applyingId]);
   const details = useCallback((id: string) => { selectWallpaper(id); onOpenDetails(); }, [selectWallpaper, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
-    setWallpaperFavorite(id, next).catch((err) => toast.error(err, 'Could not update favorites'));
+    return setWallpaperFavorite(id, next).catch((err) => { toast.error(err, 'Could not update favorites'); });
   }, [setWallpaperFavorite]);
+
+  // A load-error Retry button (banner or empty state) unmounts on success:
+  // move focus to the search box instead of dropping it on <body>, mirroring
+  // the Library. Only while this tab is the active one — while hidden, the
+  // search box must not steal focus from the Discover tab.
+  const wasLoadFailed = useRef(false);
+  useEffect(() => {
+    if (wasLoadFailed.current && !loadFailed) {
+      // Only clear when the focused control actually unmounted: the empty
+      // block can persist after a successful load (filtered no-match) with
+      // e.g. Browse Discover still focused inside it.
+      const activeEl = document.activeElement;
+      const focusStillInBlock = activeEl instanceof Element && !!activeEl.closest?.('[data-focus-block="load-retry"]');
+      if (loadRetryHadFocusRef.current && active && document.activeElement === document.body) searchRef.current?.focus();
+      if (!focusStillInBlock) loadRetryHadFocusRef.current = false;
+    }
+    wasLoadFailed.current = loadFailed;
+  }, [loadFailed, active]);
+  // Block-unmount reclaim on ANY path (not only the loadFailed transition
+  // above): the Retry lives in the load-error banner (stale list) or the
+  // empty state, and either block can unmount while loadFailed stays true
+  // — items becoming non-empty swaps the empty block for the banner, the
+  // unfiltered count dropping to 0 swaps the banner for the empty state.
+  // The focused Retry unmounts with its block (focus drops to <body>);
+  // reclaim to search once, and CLEAR the stale had-focus either way so a
+  // later unrelated transition never pairs with it.
+  const prevLoadRetryBlocksRef = useRef('');
+  const prevRetryKindRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    const banner = loadFailed && workshopCount > 0;
+    const emptyBlock = items.length === 0 && (loaded || loadFailed);
+    const key = `${banner ? 1 : 0}:${emptyBlock ? 1 : 0}`;
+    // Which Retry button is actually rendered: the banner's, or the empty
+    // state's (only while workshopCount is 0). The empty BLOCK can persist
+    // across a workshopCount 0→>0 swap (filtered items still empty) while
+    // its Retry unmounts for the banner's — presence of the specific Retry
+    // the focus record belongs to, not just of a block.
+    const retryKind = banner ? 'banner' : (loadFailed && workshopCount === 0 && emptyBlock) ? 'empty' : null;
+    const prevKey = prevLoadRetryBlocksRef.current;
+    const prevRetryKind = prevRetryKindRef.current;
+    prevLoadRetryBlocksRef.current = key;
+    prevRetryKindRef.current = retryKind;
+    if (!prevKey) return;
+    if (prevKey === key && prevRetryKind === retryKind) return;
+    const blockGone = (prevKey[0] === '1' && !banner) || (prevKey[2] === '1' && !emptyBlock);
+    const retrySwapped = !!prevRetryKind && prevRetryKind !== retryKind;
+    if ((!blockGone && !retrySwapped) || !loadRetryHadFocusRef.current) return;
+    // Only clear the record when the focused control ACTUALLY unmounted:
+    // a Retry swap (empty-state <-> banner) can leave the block that held
+    // focus mounted with its other control (e.g. Browse Discover) still
+    // focused — clearing here would strand that control when ITS block
+    // later unmounts. Focus still inside a mounted load-retry block means
+    // the control survived; keep the record for that later unmount.
+    const activeEl = document.activeElement;
+    if (activeEl instanceof Element && activeEl.closest?.('[data-focus-block="load-retry"]')) return;
+    loadRetryHadFocusRef.current = false;
+    if (active && document.activeElement === document.body) searchRef.current?.focus();
+  }, [loadFailed, workshopCount, items.length, loaded, active]);
+  // Refresh library is disabled while syncing, which drops its focus to
+  // <body>: on settle, mirror the Retry recovery above and land on search —
+  // only when the flight started from the focused button and the user did
+  // not move away during it.
+  const wasSyncing = useRef(false);
+  useEffect(() => {
+    if (wasSyncing.current && !syncing) {
+      if (syncHadFocusRef.current && !syncAwayRef.current && active && document.activeElement === document.body) searchRef.current?.focus();
+      syncHadFocusRef.current = false;
+    }
+    wasSyncing.current = syncing;
+  }, [syncing, active]);
 
   return (
     <div>
       <div className="workshop-installed-summary">{workshopCount} {workshopCount === 1 ? 'wallpaper' : 'wallpapers'}</div>
-      <DownloadsList />
+      <DownloadsList onRecoverFocus={() => searchRef.current?.focus()} />
       <div className="library-filters">
-        <SegmentedControl value={filter} options={FILTERS} onChange={setFilter} />
+        <SegmentedControl label="Workshop filter" value={filter} options={FILTERS} onChange={setFilter} />
       </div>
       <div className="library-toolbar">
         <label className="field-box library-search">
@@ -199,25 +622,44 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
           <input ref={searchRef} type="search" aria-label="Search Workshop library" value={query}
             onChange={(e) => setQuery(e.target.value)} placeholder="Search title, tags or Workshop ID…" />
         </label>
-        <button type="button" className="button" disabled={syncing} onClick={() => void runSync()}>
+        <button type="button" ref={syncBtnRef} className="button" disabled={syncing} onClick={() => void runSync()}>
           <RefreshCw size={14} /> {syncing ? 'Refreshing…' : 'Refresh library'}
         </button>
       </div>
 
+      {loadFailed && workshopCount > 0 && (
+        <div role="alert" className="offline-notice" style={{ marginBottom: 12 }} data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
+          <span>Could not refresh your installed wallpapers — showing the last loaded list.</span>
+          <button type="button" className="button" onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+        </div>
+      )}
       <VirtualGrid items={items} getKey={(w) => w.wallpaperId} label="Installed Workshop wallpapers"
         renderItem={(w, cell) => (
           <WallpaperCard id={w.wallpaperId} title={w.title} preview={wallpaperPreviewSrc(w)}
-            kind={WALLPAPER_TYPE_LABEL[w.type]} badge={isLocalSteamItem(w) ? 'Steam app' : w.windowsOnly ? 'Windows only' : undefined}
+            kind={WALLPAPER_TYPE_LABEL[w.type]} badge={w.windowsOnly ? 'Windows only' : isLocalSteamItem(w) ? 'Steam app' : undefined}
             audioReactive={w.audioReactive}
             active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === w.wallpaperId}
-            favorite={!!w.isFavorite} canApply={!!activeMonitorId} tabIndex={cell.tabIndex}
+            applying={applyingId === w.wallpaperId}
+            favorite={!!w.isFavorite} canApply={!!activeMonitorId && (applyingId === null || applyingId === w.wallpaperId)} tabIndex={cell.tabIndex}
             onApply={apply} onDetails={details} onFavorite={favorite} />
         )} />
-      {items.length === 0 && (
-        <div className="empty-state" role="status">
-          {workshopCount === 0 ? 'No Workshop wallpapers installed yet.' : 'No installed wallpapers match.'}
+      {items.length === 0 && !loaded && !loadFailed && (
+        <div className="view-loading" role="status">Loading…</div>
+      )}
+      {items.length === 0 && (loaded || loadFailed) && (
+        <div className="empty-state" role={loadFailed && workshopCount === 0 ? 'alert' : 'status'} data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
+          {/* Key off the unfiltered count: a stale list exists but the
+              filter/search excludes all of it — that is a no-match state,
+              not a load failure (the banner above carries the refresh
+              failure against the stale list). */}
+          {loadFailed && workshopCount === 0
+            ? 'Could not load your installed wallpapers.'
+            : workshopCount === 0 ? 'No Workshop wallpapers installed yet.' : 'No installed wallpapers match.'}
           <div className="empty-actions">
             <button type="button" className="button button-primary" onClick={onBrowse}>Browse Discover</button>
+            {/* Single Retry: with a stale list the banner above already carries
+                it, so the empty state only retries when there is no banner. */}
+            {loadFailed && workshopCount === 0 && <button type="button" className="button" onClick={() => void refreshAll().catch(() => {})}>Retry</button>}
           </div>
         </div>
       )}
@@ -225,12 +667,29 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   );
 };
 
+const WORKSHOP_TAB_KEY = 'truongpaper.workshopTab';
+
+function loadWorkshopTab(): 'discover' | 'installed' {
+  try { return localStorage.getItem(WORKSHOP_TAB_KEY) === 'installed' ? 'installed' : 'discover'; }
+  catch { return 'discover'; }
+}
+
 export const SteamWorkshopView: React.FC<{ onOpenDetails?: () => void }> = ({ onOpenDetails = () => {} }) => {
-  const [tab, setTab] = useState<'discover' | 'installed'>('discover');
+  // Remembered like the Library filters: leaving and coming back keeps the tab you were on.
+  const [tab, setTabState] = useState<'discover' | 'installed'>(loadWorkshopTab);
+  const setTab = (next: 'discover' | 'installed') => {
+    setTabState(next);
+    try { localStorage.setItem(WORKSHOP_TAB_KEY, next); } catch { /* preferences just reset next launch */ }
+  };
+  // Both tab contents stay mounted (hidden) once visited, so switching tabs preserves the
+  // Installed filter/search and any syncing/cancelling state instead of discarding them.
+  const [visited, setVisited] = useState<ReadonlySet<'discover' | 'installed'>>(() => new Set([loadWorkshopTab()]));
+  useEffect(() => { setVisited((set) => (set.has(tab) ? set : new Set(set).add(tab))); }, [tab]);
   return <div>
     <ViewHeader title="Workshop" subtitle="Find your next wallpaper." actions={<WorkshopImport />} />
     <SteamStatusLine />
-    <div className="workshop-tabs"><SegmentedControl value={tab} options={[["discover", "Discover"], ["installed", "Installed"]]} onChange={setTab} /></div>
-    {tab === 'discover' ? <WorkshopBrowser /> : <InstalledWorkshopView onBrowse={() => setTab('discover')} onOpenDetails={onOpenDetails} />}
+    <div className="workshop-tabs"><SegmentedControl label="Workshop section" value={tab} options={[["discover", "Discover"], ["installed", "Installed"]]} onChange={setTab} /></div>
+    {visited.has('discover') && <div hidden={tab !== 'discover'}><WorkshopBrowser active={tab === 'discover'} /></div>}
+    {visited.has('installed') && <div hidden={tab !== 'installed'}><InstalledWorkshopView active={tab === 'installed'} onBrowse={() => setTab('discover')} onOpenDetails={onOpenDetails} /></div>}
   </div>;
 };

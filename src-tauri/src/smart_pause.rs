@@ -39,6 +39,14 @@ pub fn evaluate_tick(
     system: SystemPowerState,
     battery: BatteryPolicy,
 ) -> Vec<PolicyStatePayload> {
+    // An empty occlusion list is an incomplete enumeration, not "every
+    // monitor unplugged": feeding it through would forget every tracked
+    // policy below (`retain_monitors` with an empty set), and the next good
+    // refresh would re-announce unchanged states as new transitions.
+    // Preserve the prior tracked state and report no changes.
+    if occlusion.is_empty() {
+        return Vec::new();
+    }
     let mut changes = Vec::new();
     for (id, occ) in occlusion {
         let decision = apply_system_policy(*occ, system, battery);
@@ -51,6 +59,145 @@ pub fn evaluate_tick(
     }
     pm.retain_monitors(occlusion.iter().map(|(id, _)| id.as_str()));
     changes
+}
+
+/// Splits one tick's transitions into the ones to announce to the frontend. Only while
+/// `seed_new` (the launch pass) is a monitor's first sighting seeded silently — recorded in
+/// `seeded` and applied to the host by the caller, but not emitted: the initial `Playing`
+/// (or an already-paused state at launch) is not a transition, and there is no
+/// frontend-ready event to replay it after. A monitor that (re)appears after launch is a
+/// real transition (its display just changed), so its first policy is announced like any
+/// other; the frontend's own re-seed on `monitors://changed` is a separate concern. Pure;
+/// unit tested.
+pub fn transitions_to_announce(
+    seeded: &mut std::collections::HashSet<String>,
+    changes: Vec<PolicyStatePayload>,
+    live: impl IntoIterator<Item = String>,
+    seed_new: bool,
+) -> Vec<PolicyStatePayload> {
+    let live: Vec<String> = live.into_iter().collect();
+    // An empty live set is an incomplete enumeration (see `evaluate_tick`):
+    // retaining against it would forget every seeded monitor, and its next
+    // good sighting would re-announce as a fresh transition. Preserve the
+    // seeded set; the changes pass through the seed filter below unchanged.
+    if !live.is_empty() {
+        let live: std::collections::HashSet<&str> = live.iter().map(|id| id.as_str()).collect();
+        seeded.retain(|id| live.contains(id.as_str()));
+    }
+    changes
+        .into_iter()
+        .filter(|change| {
+            if seeded.contains(&change.monitor_id) {
+                true
+            } else if seed_new {
+                seeded.insert(change.monitor_id.clone());
+                false
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+/// Whether a freshly enumerated monitor list may replace the prior one.
+/// An empty list never replaces a known one (incomplete enumeration), and a
+/// list missing previously known monitors is only accepted once the *same*
+/// list is enumerated twice in a row: a one-off partial enumeration (a
+/// per-monitor query failing mid-enumeration) keeps the prior list, while a
+/// genuine unplug is confirmed by the next refresh (2 s later) and accepted.
+/// `pending` carries the first suspect list between refreshes. Pure.
+///
+/// The two enumerations must be *distinct*: `stamp` identifies the
+/// enumeration `next` came from (the shared cache's store sequence on
+/// macOS/other, a per-refresh counter where the probe enumerates fresh).
+/// The monitor cache's TTL (5 s) outlives this loop's 2 s refresh cadence,
+/// so two reads of one cached snapshot used to count as two confirmations
+/// and accept a partial list with no fresh enumeration ever taken.
+fn enumeration_acceptable(
+    prior: &[String],
+    next: &[String],
+    pending: &mut Option<(Vec<String>, u64)>,
+    stamp: u64,
+) -> bool {
+    if next.is_empty() {
+        return prior.is_empty();
+    }
+    if prior.is_empty() {
+        *pending = None;
+        return true;
+    }
+    if prior.iter().all(|id| next.iter().any(|n| n == id)) {
+        *pending = None;
+        return true;
+    }
+    let mut sorted = next.to_vec();
+    sorted.sort();
+    match pending.as_ref() {
+        Some((pending_list, pending_stamp))
+            if *pending_list == sorted && *pending_stamp != stamp =>
+        {
+            *pending = None;
+            true
+        }
+        Some((pending_list, _)) if *pending_list == sorted => {
+            // Same list from the same enumeration (a cache hit): not a
+            // second confirmation. Keep the original stamp so a later
+            // fresh enumeration of the same list still confirms.
+            false
+        }
+        _ => {
+            *pending = Some((sorted, stamp));
+            false
+        }
+    }
+}
+
+/// The monitor list for one Smart Pause refresh, with its enumeration stamp.
+///
+/// Normally the shared cache's stamped snapshot suffices (cache hits return
+/// the same stamp, which [`enumeration_acceptable`] already refuses to count
+/// as a second confirmation). But when a suspect partial list is pending and
+/// this read is still that *same* cached enumeration (stamp unchanged), the
+/// confirmation probe must be a fresh enumeration, never a cache hit: bypass
+/// the cache (invalidate, then re-read stamped) so the confirming list comes
+/// from a query made now, with a new store sequence. This closes any residual
+/// stamp-collision path (e.g. another caller's store serving as the
+/// "confirmation") — a partial list is only ever accepted after a fresh
+/// enumeration returns it again.
+#[cfg(not(target_os = "windows"))]
+fn fresh_or_cached_monitors(
+    app: &AppHandle,
+    pending_enumeration: &Option<(Vec<String>, u64)>,
+) -> (Vec<crate::commands::monitor::LiveMonitor>, u64) {
+    let (cached, stamp) = crate::desktop_host::live_monitors_cached_stamped(app);
+    let same_as_pending = pending_enumeration
+        .as_ref()
+        .is_some_and(|(_, pending_stamp)| *pending_stamp == stamp);
+    if same_as_pending {
+        crate::desktop_host::invalidate_live_monitors();
+        return crate::desktop_host::live_monitors_cached_stamped(app);
+    }
+    (cached, stamp)
+}
+
+/// Re-evaluates a replayed occlusion decision against the *current* prefs
+/// (pure; unit tested): a decision recorded while fullscreen/maximized
+/// pausing was enabled must not keep a monitor paused after the user
+/// disables that pause kind during a snapshot outage — the pause it names
+/// no longer exists, so the monitor plays.
+fn replay_decision_under_prefs(
+    decision: MonitorPlaybackPolicy,
+    prefs: OcclusionPrefs,
+) -> MonitorPlaybackPolicy {
+    match decision {
+        MonitorPlaybackPolicy::PausedFullscreen if !prefs.pause_on_fullscreen => {
+            MonitorPlaybackPolicy::Playing
+        }
+        MonitorPlaybackPolicy::PausedMaximized if !prefs.pause_on_maximized => {
+            MonitorPlaybackPolicy::Playing
+        }
+        other => other,
+    }
 }
 
 fn prefs_from(settings: &AppSettings) -> (OcclusionPrefs, BatteryPolicy) {
@@ -66,6 +213,7 @@ fn prefs_from(settings: &AppSettings) -> (OcclusionPrefs, BatteryPolicy) {
 #[cfg(target_os = "macos")]
 struct OcclusionProbe {
     monitors: Vec<(String, truongpaper_platform::ScreenRect)>,
+    pending_enumeration: Option<(Vec<String>, u64)>,
 }
 
 #[cfg(target_os = "macos")]
@@ -73,17 +221,24 @@ impl OcclusionProbe {
     fn new() -> Self {
         Self {
             monitors: Vec::new(),
+            pending_enumeration: None,
         }
     }
 
     fn refresh_monitors(&mut self, app: &AppHandle) {
-        self.monitors = crate::desktop_host::live_monitors_cached(app)
+        let (cached, stamp) = fresh_or_cached_monitors(app, &mut self.pending_enumeration);
+        let next: Vec<(String, truongpaper_platform::ScreenRect)> = cached
             .into_iter()
             .map(|m| {
                 let (x, y, w, h) = m.logical_rect();
                 (m.id, truongpaper_platform::ScreenRect::new(x, y, w, h))
             })
             .collect();
+        let prior: Vec<String> = self.monitors.iter().map(|(id, _)| id.clone()).collect();
+        let ids: Vec<String> = next.iter().map(|(id, _)| id.clone()).collect();
+        if enumeration_acceptable(&prior, &ids, &mut self.pending_enumeration, stamp) {
+            self.monitors = next;
+        }
     }
 
     fn evaluate(&mut self, prefs: OcclusionPrefs) -> Vec<(String, MonitorPlaybackPolicy)> {
@@ -110,6 +265,17 @@ struct OcclusionProbe {
     monitors: Vec<truongpaper_platform::win_desktop::Win32MonitorDesc>,
     setup_attempts: u32,
     last_setup: Option<std::time::Instant>,
+    pending_enumeration: Option<(Vec<String>, u64)>,
+    enumeration_stamp: u64,
+    /// Last *real* occlusion decision per monitor, replayed while the desktop
+    /// snapshot is missing (below): a missing snapshot is not "nothing
+    /// covering the wallpaper", so defaulting to `Playing` would spuriously
+    /// unpause a fullscreen/maximized-paused monitor until handles return.
+    /// Replayed (effective) decisions are never stored here — only decisions
+    /// from a real snapshot are — so re-enabling a pause kind during an
+    /// outage re-derives it from the real decision instead of staying
+    /// `Playing` on a prefs-downgraded replay.
+    last_real_decisions: std::collections::HashMap<String, MonitorPlaybackPolicy>,
 }
 
 #[cfg(target_os = "windows")]
@@ -120,6 +286,9 @@ impl OcclusionProbe {
             monitors: Vec::new(),
             setup_attempts: 0,
             last_setup: None,
+            pending_enumeration: None,
+            enumeration_stamp: 0,
+            last_real_decisions: std::collections::HashMap::new(),
         }
     }
 
@@ -141,36 +310,103 @@ impl OcclusionProbe {
             {
                 self.desktop = truongpaper_platform::win_desktop::setup_desktop_layer();
             }
-            self.monitors = truongpaper_platform::win_desktop::enumerate_monitors_win32();
+            // `enumerate_monitors_win32` discards the enumeration's
+            // completeness flag (its snapshot sibling is crate-private to the
+            // platform crate), so a partial/empty list is gated here: keep
+            // the prior list until the same enumeration repeats (a genuine
+            // unplug) instead of forgetting tracked monitors on a transient
+            // per-monitor query failure.
+            let next = truongpaper_platform::win_desktop::enumerate_monitors_win32();
+            // Every call above enumerated fresh, so each refresh is its own
+            // distinct stamp.
+            self.enumeration_stamp = self.enumeration_stamp.wrapping_add(1);
+            let stamp = self.enumeration_stamp;
+            let prior: Vec<String> = self.monitors.iter().map(|m| m.monitor_id.clone()).collect();
+            let ids: Vec<String> = next.iter().map(|m| m.monitor_id.clone()).collect();
+            if enumeration_acceptable(&prior, &ids, &mut self.pending_enumeration, stamp) {
+                self.monitors = next;
+            }
+            // Forget preserved decisions for monitors no longer enumerated:
+            // a replugged display starts from a fresh decision, not the
+            // occlusion state from before it was unplugged.
+            let current_ids: std::collections::HashSet<&str> = self
+                .monitors
+                .iter()
+                .map(|m| m.monitor_id.as_str())
+                .collect();
+            self.last_real_decisions
+                .retain(|id, _| current_ids.contains(id.as_str()));
         }
     }
 
     fn evaluate(&mut self, prefs: OcclusionPrefs) -> Vec<(String, MonitorPlaybackPolicy)> {
-        self.monitors
-            .iter()
-            .map(|m| {
-                let decision = match &self.desktop {
-                    // SAFETY: handles come from setup_desktop_layer on this thread.
-                    Some(handles) => unsafe {
-                        truongpaper_platform::policy::evaluate_monitor_occlusion_win32(
-                            m.monitor_rect,
-                            m.work_rect,
-                            prefs.pause_on_fullscreen,
-                            prefs.pause_on_maximized,
-                            handles,
-                        )
-                    },
-                    None => MonitorPlaybackPolicy::Playing,
-                };
-                (m.monitor_id.clone(), decision)
-            })
-            .collect()
+        // One window enumeration per tick, shared by every monitor's decision (previously
+        // EnumWindows ran once per monitor, at 4 Hz with fast polling).
+        // SAFETY: handles come from setup_desktop_layer on this thread.
+        let snapshot = self.desktop.as_ref().map(|handles| unsafe {
+            truongpaper_platform::policy::collect_window_snapshot_win32(
+                handles,
+                prefs.pause_on_fullscreen || prefs.pause_on_maximized,
+            )
+        });
+        let mut out = Vec::with_capacity(self.monitors.len());
+        for m in &self.monitors {
+            let decision = match &snapshot {
+                Some(snapshot) => {
+                    let decision = truongpaper_platform::decide_occlusion_snapshot(
+                        truongpaper_platform::ScreenRect::from_ltrb(
+                            f64::from(m.monitor_rect.left),
+                            f64::from(m.monitor_rect.top),
+                            f64::from(m.monitor_rect.right),
+                            f64::from(m.monitor_rect.bottom),
+                        ),
+                        truongpaper_platform::ScreenRect::from_ltrb(
+                            f64::from(m.work_rect.left),
+                            f64::from(m.work_rect.top),
+                            f64::from(m.work_rect.right),
+                            f64::from(m.work_rect.bottom),
+                        ),
+                        snapshot,
+                        prefs,
+                    );
+                    self.last_real_decisions
+                        .insert(m.monitor_id.clone(), decision);
+                    decision
+                }
+                // No desktop handles (Explorer restart / setup not yet due):
+                // preserve the last real decision per monitor instead of
+                // defaulting to `Playing`, which spuriously unpaused a
+                // fullscreen/maximized-paused monitor for the gap. A monitor
+                // with no prior decision yet keeps the `Playing` default.
+                None => {
+                    // Replay the last REAL decision, re-evaluated against
+                    // the current prefs each tick: disabling
+                    // fullscreen/maximized pausing during the outage must
+                    // unpause now, not when the snapshot returns. The
+                    // replayed effective decision is deliberately NOT stored
+                    // over the real one: storing the prefs-downgraded
+                    // `Playing` would make a later re-enable during the same
+                    // outage stay `Playing`, because the replay would then
+                    // start from the downgraded value instead of the real
+                    // pause it came from.
+                    let last_real = self
+                        .last_real_decisions
+                        .get(&m.monitor_id)
+                        .copied()
+                        .unwrap_or(MonitorPlaybackPolicy::Playing);
+                    replay_decision_under_prefs(last_real, prefs)
+                }
+            };
+            out.push((m.monitor_id.clone(), decision));
+        }
+        out
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 struct OcclusionProbe {
     monitors: Vec<String>,
+    pending_enumeration: Option<(Vec<String>, u64)>,
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -178,14 +414,21 @@ impl OcclusionProbe {
     fn new() -> Self {
         Self {
             monitors: Vec::new(),
+            pending_enumeration: None,
         }
     }
 
     fn refresh_monitors(&mut self, app: &AppHandle) {
-        self.monitors = crate::desktop_host::live_monitors_cached(app)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
+        let (cached, stamp) = fresh_or_cached_monitors(app, &mut self.pending_enumeration);
+        let next: Vec<String> = cached.into_iter().map(|m| m.id).collect();
+        if enumeration_acceptable(
+            &self.monitors.clone(),
+            &next,
+            &mut self.pending_enumeration,
+            stamp,
+        ) {
+            self.monitors = next;
+        }
     }
 
     fn evaluate(&mut self, _prefs: OcclusionPrefs) -> Vec<(String, MonitorPlaybackPolicy)> {
@@ -202,10 +445,14 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
         .name("truongpaper-smart-pause".into())
         .spawn(move || {
             let mut pm = PolicyMonitor::new();
+            // Monitors whose initial policy was seeded silently (see `transitions_to_announce`).
+            let mut seeded: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut probe = OcclusionProbe::new();
             let mut on_battery = false;
             let mut refresh_at = std::time::Instant::now();
             let mut first = true;
+            // Only the first evaluated pass seeds silently (see `transitions_to_announce`).
+            let mut seeding = true;
             let mut stable_ticks: u32 = 0;
             loop {
                 if first || refresh_at.elapsed() >= SLOW_REFRESH {
@@ -221,16 +468,46 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
                     display_asleep: crate::power::rendering_suspended(),
                 };
                 let occlusion = probe.evaluate(prefs);
+                // Empty evaluation = no complete enumeration yet (startup, or
+                // every refresh so far came back empty): skip the tick entirely
+                // so PolicyMonitor/seeded/host policies keep their prior state
+                // instead of forgetting all monitors and re-announcing them as
+                // new on the next good refresh.
+                if occlusion.is_empty() {
+                    // Count empty ticks toward the stable backoff: a headless
+                    // run (no displays enumerated yet) otherwise polls at
+                    // 250 ms forever, re-enumerating windows every tick,
+                    // because `stable_ticks` only advanced on evaluated ticks.
+                    stable_ticks = stable_ticks.saturating_add(1);
+                    std::thread::sleep(next_poll_interval(stable_ticks));
+                    continue;
+                }
                 let changes = evaluate_tick(&mut pm, &occlusion, system, battery);
                 stable_ticks = if changes.is_empty() {
                     stable_ticks.saturating_add(1)
                 } else {
                     0
                 };
-                for change in changes {
+                // Apply every transition to the host (including silently seeded first
+                // sightings); emit only the ones after a monitor's initial state.
+                let announce = transitions_to_announce(
+                    &mut seeded,
+                    changes.clone(),
+                    occlusion.iter().map(|(id, _)| id.clone()),
+                    seeding,
+                );
+                // Keep seeding until a tick actually sees a monitor: a zero-monitor first
+                // tick (displays not enumerated yet) must not end the launch pass, or the
+                // first real sightings would be announced as transitions.
+                if !occlusion.is_empty() {
+                    seeding = false;
+                }
+                for change in &changes {
                     if let Some(policy) = pm.get(&change.monitor_id) {
                         host.set_policy(&change.monitor_id, policy);
                     }
+                }
+                for change in announce {
                     let _ = app.emit(EVENT_POLICY_STATE_CHANGED, change);
                 }
                 std::thread::sleep(next_poll_interval(stable_ticks));
@@ -275,6 +552,162 @@ mod tests {
         assert_eq!(changes[0].state, "paused_display_sleep");
         // Unplugged monitor B is forgotten and re-reported when it comes back.
         assert_eq!(pm.get("B"), None);
+    }
+
+    #[test]
+    fn replayed_decision_is_reevaluated_against_current_prefs() {
+        let both_off = OcclusionPrefs {
+            pause_on_fullscreen: false,
+            pause_on_maximized: false,
+        };
+        let fullscreen_only = OcclusionPrefs {
+            pause_on_fullscreen: true,
+            pause_on_maximized: false,
+        };
+        // Disabling the pause kind during an outage unpauses the replay...
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedFullscreen, both_off),
+            MonitorPlaybackPolicy::Playing
+        );
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedMaximized, both_off),
+            MonitorPlaybackPolicy::Playing
+        );
+        // ...while still-enabled kinds and unrelated policies replay as-is.
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedFullscreen, fullscreen_only),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedMaximized, fullscreen_only),
+            MonitorPlaybackPolicy::Playing
+        );
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedBattery, both_off),
+            MonitorPlaybackPolicy::PausedBattery
+        );
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::Playing, both_off),
+            MonitorPlaybackPolicy::Playing
+        );
+        // Replay is recomputed from the last REAL decision each tick (the
+        // Windows outage path never stores the replayed effective decision):
+        // disabling unpauses, then re-enabling during the same outage pauses
+        // again — storing the intermediate `Playing` would lose that.
+        let last_real = MonitorPlaybackPolicy::PausedFullscreen;
+        assert_eq!(
+            replay_decision_under_prefs(last_real, both_off),
+            MonitorPlaybackPolicy::Playing
+        );
+        assert_eq!(
+            replay_decision_under_prefs(last_real, fullscreen_only),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+    }
+
+    #[test]
+    fn first_sighting_is_seeded_silently_later_transitions_announce() {
+        let change = |id: &str, state: &'static str| PolicyStatePayload {
+            monitor_id: id.to_string(),
+            state,
+        };
+        let mut seeded = std::collections::HashSet::new();
+        // Launch-pass first sightings (initial Playing and already-paused alike) announce
+        // nothing.
+        let first = transitions_to_announce(
+            &mut seeded,
+            vec![change("A", "playing"), change("B", "paused_fullscreen")],
+            ["A".to_string(), "B".to_string()],
+            true,
+        );
+        assert!(first.is_empty());
+        assert_eq!(seeded.len(), 2);
+        // A later transition announces; a steady state announces nothing (no change passed).
+        let second = transitions_to_announce(
+            &mut seeded,
+            vec![change("A", "paused_maximized")],
+            ["A".to_string(), "B".to_string()],
+            false,
+        );
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].monitor_id, "A");
+        assert_eq!(second[0].state, "paused_maximized");
+        // B unplugged and replugged after launch: forgotten from `seeded`, but its next
+        // first sighting is a real transition and announces (no launch seeding any more).
+        let third = transitions_to_announce(
+            &mut seeded,
+            vec![change("A", "playing")],
+            ["A".to_string()],
+            false,
+        );
+        assert_eq!(third.len(), 1, "A stayed seeded");
+        assert!(!seeded.contains("B"));
+        let fourth = transitions_to_announce(
+            &mut seeded,
+            vec![change("B", "paused_battery")],
+            ["A".to_string(), "B".to_string()],
+            false,
+        );
+        assert_eq!(fourth.len(), 1, "reappeared monitor announces after launch");
+        assert_eq!(fourth[0].monitor_id, "B");
+    }
+
+    #[test]
+    fn empty_enumeration_preserves_tracked_and_seeded_state() {
+        let mut pm = PolicyMonitor::new();
+        let occ = vec![("A".to_string(), MonitorPlaybackPolicy::Playing)];
+        let idle = SystemPowerState::default();
+        assert_eq!(
+            evaluate_tick(&mut pm, &occ, idle, BatteryPolicy::PauseAnimations).len(),
+            1
+        );
+        // An empty (incomplete) enumeration forgets nothing and reports nothing.
+        assert!(evaluate_tick(&mut pm, &[], idle, BatteryPolicy::PauseAnimations).is_empty());
+        assert_eq!(pm.get("A"), Some(MonitorPlaybackPolicy::Playing));
+        // The same state re-evaluated after the gap is not a new transition.
+        assert!(evaluate_tick(&mut pm, &occ, idle, BatteryPolicy::PauseAnimations).is_empty());
+        // Seeded state likewise survives an empty live set.
+        let mut seeded: std::collections::HashSet<String> = ["A".to_string()].into_iter().collect();
+        let changes = vec![PolicyStatePayload {
+            monitor_id: "A".to_string(),
+            state: "playing",
+        }];
+        let announced = transitions_to_announce(&mut seeded, changes, Vec::<String>::new(), false);
+        assert_eq!(announced.len(), 1);
+        assert!(
+            seeded.contains("A"),
+            "empty live set must not forget seeded monitors"
+        );
+    }
+
+    #[test]
+    fn partial_enumeration_needs_confirmation_before_replacing_prior_list() {
+        let prior = vec!["A".to_string(), "B".to_string()];
+        let mut pending = None;
+        // Empty never replaces a known list.
+        assert!(!enumeration_acceptable(&prior, &[], &mut pending, 1));
+        // A superset/addition is accepted immediately.
+        assert!(enumeration_acceptable(
+            &prior,
+            &["A".to_string(), "B".to_string(), "C".to_string()],
+            &mut pending,
+            1
+        ));
+        // A missing monitor is suspect once, confirmed on the identical
+        // repeat *from a distinct enumeration* (new stamp).
+        let partial = vec!["A".to_string()];
+        assert!(!enumeration_acceptable(&prior, &partial, &mut pending, 2));
+        assert!(
+            !enumeration_acceptable(&prior, &partial, &mut pending, 2),
+            "the same cached enumeration (same stamp) is not a confirmation"
+        );
+        assert!(enumeration_acceptable(&prior, &partial, &mut pending, 3));
+        // A different partial list is suspect again (not carried over).
+        let other = vec!["B".to_string()];
+        assert!(!enumeration_acceptable(&prior, &other, &mut pending, 4));
+        // A full list clears the suspicion.
+        assert!(enumeration_acceptable(&prior, &prior, &mut pending, 4));
+        assert_eq!(pending, None);
     }
 
     #[test]

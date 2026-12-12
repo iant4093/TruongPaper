@@ -12,20 +12,48 @@
 //! 4. apply each slot's returned value (`apply_script_output`; slot results win),
 //! 5. step the camera (parallax / shake) and particles.
 //!
-//! [`SceneScriptEngine`] wraps a QuickJS runtime and is not `Send`: keep a `SceneRuntime` on the
-//! thread that created it (the monitor's render thread).
+//! [`SceneScriptEngine`] wraps a QuickJS runtime: it is `Send`, but not safe for simultaneous
+//! use from multiple threads. Ownership transfers between threads (scene-load worker → render
+//! thread, and drop on the reaper thread) only at quiescent boundaries where no script is
+//! running — never concurrent use.
 
 use std::collections::{HashMap, HashSet};
-use truongpaper_audio::{effective_volume, SoundLayerPlan, SoundPlaybackMode};
+use truongpaper_audio::SoundLayerPlan;
 use truongpaper_renderer::{
     CameraState, DiagnosticsLog, SceneGraph, SceneLayer, SceneLayerKind, ScriptProperty,
 };
 use truongpaper_scenescript::{
     CursorEventKind, FrameInput, InputState, LayerState, SceneLayers, SceneScriptEngine,
-    LOAD_BUDGET,
+    HANDLER_ERROR_STRIKES, LOAD_BUDGET,
 };
-use truongpaper_we_formats::scene_schema::{resolve_bound_bool, resolve_bound_value};
 use truongpaper_we_formats::WeVirtualFileSystem;
+
+/// Scene-time with only timer-active slots left and no output from them before
+/// the timer-active record is dropped (slow handler disables stop their timers
+/// in the engine, so an idle record must not keep stepping forever).
+const TIMER_ACTIVE_IDLE_CAP_SECS: f32 = 30.0;
+
+/// Context a [`SceneRuntime::drop_disabled_slots`] call observed a disable in,
+/// recorded per slot for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisableContext {
+    /// Frame step (`update`): engine separates throwers (`failed_slots`) from
+    /// frame-budget slow slots here.
+    Frame,
+    /// Cursor dispatch with no registered cursor handler (the engine's probe).
+    Probe,
+    /// A registered cursor handler.
+    Cursor,
+    /// `scriptProperties` update handler.
+    ScriptProps,
+    /// `applyUserProperties` handler.
+    ApplyUserProperties,
+    /// Layer exchange (`changed_layers` collect / `sync_layer_states` sync)
+    /// trap: the throwing slot is struck via the engine's read path (see
+    /// `strike_layer_exchange`) and its timers keep running (the engine
+    /// disables it without stopping timers), so it is timer-active.
+    LayerExchange,
+}
 
 /// `input.cursorWorldPosition` for a cursor in `[0,1]` with a top-left origin:
 /// `(x * scene_w, (1 - y) * scene_h, 0)`.
@@ -40,9 +68,116 @@ pub fn cursor_screen_position(cursor_norm: [f32; 2], monitor_size: [f32; 2]) -> 
     [x * monitor_size[0], y * monitor_size[1]]
 }
 
+/// Parses a stringified vector (`"x y z"`, `"x,y,z"` or `"[x, y, z]"` — the forms
+/// `property_value_string` produces) into its finite components.
+fn parse_vec_components(value: &str, count: usize) -> Option<Vec<f32>> {
+    let trimmed = value.trim().trim_matches('"');
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let parts: Vec<f32> = inner
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f32>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    (parts.len() == count && parts.iter().all(|n| n.is_finite())).then_some(parts)
+}
+
+/// Syncs a slot's engine `currentValue` with the *typed* value for its property kind,
+/// via the engine's typed JSON setter (`serde_json::Value`): `visible` as a boolean,
+/// alpha/brightness as a JS number, text as the raw string (never coerced), and vectors
+/// as JSON arrays (`[x, y, z]` / `[x, y]`), which the engine hands to `update` as real
+/// `Vec3`/`Vec2` instances — instead of inferring bool/number/string from the string
+/// form, which mistyped vectors and numeric/boolean-looking text.
+fn set_slot_typed(
+    engine: &SceneScriptEngine,
+    slot: &str,
+    prop: ScriptProperty,
+    value: &str,
+) -> anyhow::Result<()> {
+    match prop {
+        ScriptProperty::Visible => engine.set_slot_bool(slot, slot_bool_value(value)),
+        ScriptProperty::Alpha | ScriptProperty::Brightness => {
+            let number = value
+                .trim()
+                .trim_matches('"')
+                .parse::<f32>()
+                .ok()
+                .filter(|n| n.is_finite());
+            match number {
+                Some(n) => engine.set_slot_value(slot, serde_json::json!(f64::from(n))),
+                None => engine.set_slot_value(slot, serde_json::Value::String(value.to_string())),
+            }
+        }
+        ScriptProperty::Text => {
+            engine.set_slot_value(slot, serde_json::Value::String(value.to_string()))
+        }
+        ScriptProperty::Origin
+        | ScriptProperty::Scale
+        | ScriptProperty::Angles
+        | ScriptProperty::Color => match parse_vec_components(value, 3) {
+            Some(c) => engine.set_slot_value(slot, serde_json::json!([c[0], c[1], c[2]])),
+            None => engine.set_slot_value(slot, serde_json::Value::String(value.to_string())),
+        },
+        ScriptProperty::Size => match parse_vec_components(value, 2) {
+            Some(c) => engine.set_slot_value(slot, serde_json::json!([c[0], c[1]])),
+            None => engine.set_slot_value(slot, serde_json::Value::String(value.to_string())),
+        },
+    }
+}
+
+/// Boolean reading of a stringified script return (`"true"`/`"false"` or a number, the
+/// forms `apply_script_output` accepts for `visible`).
+fn slot_bool_value(value: &str) -> bool {
+    match value.trim().trim_matches('"') {
+        "true" => true,
+        "false" => false,
+        other => other.parse::<f32>().is_ok_and(|n| n != 0.0),
+    }
+}
+
 fn finite_cursor(c: [f32; 2]) -> [f32; 2] {
     let f = |v: f32| if v.is_finite() { v } else { 0.5 };
     [f(c[0]), f(c[1])]
+}
+
+/// The property kind whose initial-value typing a slot gets: an
+/// `effectvisible.<n>` slot is a boolean (its result drives effect
+/// visibility via [`slot_bool_value`]), so its authored `"true"`/`"false"`
+/// initial must parse as a real JS boolean — as a generic constant it
+/// fell through to a JS *string* (`"false"` is truthy), and scripts
+/// branching on the initial value misbehaved until their first update.
+fn initial_prop_for_slot(property: &str, prop: Option<ScriptProperty>) -> Option<ScriptProperty> {
+    if property
+        .strip_prefix("effectvisible.")
+        .is_some_and(|n| n.parse::<usize>().is_ok())
+    {
+        Some(ScriptProperty::Visible)
+    } else {
+        prop
+    }
+}
+
+/// Whether a slot disabled by the re-strike syncs of layer `name` is that
+/// layer's wedger: the candidates are recorded per victim layer from its
+/// single-layer syncs only (see `push_layers`), and the wedger is a
+/// *non-owner* slot among them. The exclusion is the victim's owner slot
+/// only (`owner_slot`, captured before the strikes drained anything): a
+/// slot on the *same* layer but a different property can be the freezer of
+/// a multi-slot layer — excluding every same-layer slot meant such a
+/// freeze was never attributed and the layer bailed every frame. A
+/// disable recorded for a different layer, or the victim's own owner (a
+/// self-freeze, accepted via the no-enabled-owner branch), never counts.
+fn wedger_disabled_for(
+    candidates: &HashMap<String, Vec<String>>,
+    name: &str,
+    owner_slot: Option<&str>,
+) -> bool {
+    candidates
+        .get(name)
+        .is_some_and(|slots| slots.iter().any(|slot| Some(slot.as_str()) != owner_slot))
 }
 
 /// JS expression for a slot's initial value: `register_property_script` evaluates it as code.
@@ -93,9 +228,9 @@ fn initial_value_expr(prop: Option<ScriptProperty>, raw: &str) -> String {
     }
 }
 
-/// Small deterministic RNG (SplitMix64) for `playbackmode: "random"` sound selection. The root
-/// package has no `rand` dependency and `truongpaper-audio` does not re-export it, so
-/// [`SceneRuntime::sound_plans`] mirrors `truongpaper_audio::plan_scene_sounds` with this RNG.
+/// Small deterministic RNG (SplitMix64) for `playbackmode: "random"` sound selection,
+/// implementing `rand::RngCore` so [`SceneRuntime::sound_plans`] can delegate to
+/// `truongpaper_audio::plan_scene_sounds` directly.
 #[derive(Debug, Clone)]
 pub struct SoundRng(u64);
 
@@ -127,6 +262,30 @@ impl SoundRng {
     }
 }
 
+impl rand::RngCore for SoundRng {
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.next_u64()
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for chunk in dest.chunks_mut(8) {
+            let bytes = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+// `rand::Rng` is blanket-implemented for every `RngCore` in rand 0.8.
+
 /// Normalizes a user-property JSON object to `{ key: value }`: `project.json`-style property
 /// objects (`{ "type": .., "value": v }`) are unwrapped to `v`. Invalid JSON is returned as is
 /// (the caller reports the parse error).
@@ -146,16 +305,38 @@ fn plain_properties_json(json: &str) -> String {
     serde_json::Value::Object(plain).to_string()
 }
 
+/// Real per-frame inputs of the last [`SceneRuntime::step`] call.
+#[derive(Clone, Copy)]
+struct LastInputs {
+    cursor_norm: [f32; 2],
+    left_down: bool,
+    left_64: [f32; 64],
+    right_64: [f32; 64],
+}
+
 pub struct SceneRuntime {
     graph: SceneGraph,
     engine: SceneScriptEngine,
     camera: CameraState,
     /// `(layer index, SceneScript layer name = SceneLayer::key())`, unique names only.
     script_layers: Vec<(usize, String)>,
+    /// Pseudo-group layer keys registered with the engine alongside
+    /// `script_layers` (see `register_scene_layers`): candidate layer
+    /// names for longest-prefix slot-owner resolution, mirroring the
+    /// engine's host-registered layer names.
+    group_layers: Vec<String>,
     /// Graph layer index each `script_layers` entry resolves to (`find_layer`, fixed at load).
     layer_idx: Vec<Option<usize>>,
     /// Layer state the script context currently holds (last push or pull).
     synced: HashMap<String, LayerState>,
+    /// Layers whose script-side object was frozen by *another* script (the
+    /// wedger): when the re-strike syncs disabled the wedger, the victim
+    /// layer's `setField` keeps being rejected for the rest of the scene
+    /// (a freeze is irreversible), so its pushes are accepted as synced
+    /// instead of bailing every frame and stopping all scripts behind the
+    /// victim's still-enabled owner. Recorded in `push_layers` when a
+    /// non-owner slot is disabled by the failed-layer re-strikes.
+    wedged_layers: Vec<String>,
     /// Last value each slot produced (the script step only reports changes).
     slot_values: HashMap<String, String>,
     registered_slots: Vec<String>,
@@ -164,9 +345,46 @@ pub struct SceneRuntime {
     disabled_slots: Vec<String>,
     /// Slots dropped for throwing on every frame (subset reported separately in diagnostics).
     failed_slots: Vec<String>,
+    /// Slots disabled by the engine during `applyUserProperties` whose timers keep
+    /// running in the engine (handler-throw disables never stop timers): stepping must
+    /// continue for their timers even when no slot remains registered. The engine
+    /// exposes no slow/throw split for handler disables, so slots disabled in a
+    /// handler context (apply / cursor / scriptProperties) are tracked here
+    /// conservatively. Slow disables stop their timers in the engine, so tracking
+    /// one would step an idle engine forever: `timer_active_idle_secs` caps that —
+    /// when no registered slot remains and stepped frames produce no slot/layer
+    /// output for a long stretch, the timer-active record is dropped.
+    timer_active_slots: Vec<String>,
+    /// Scene-time stepped with only timer-active slots left and no output from
+    /// them (see `timer_active_slots`); resets on any output, caps the record.
+    /// The same clock caps `failed_slots` holding the engine open (below).
+    timer_active_idle_secs: f32,
+    /// Why each disabled slot was dropped, recorded at drop time from the call
+    /// context that observed the disable (frame update throw / frame-budget
+    /// slow, cursor probe, cursor handler, `scriptProperties` handler,
+    /// `applyUserProperties` handler). Diagnostics reads this instead of
+    /// inferring the cause from timer-active membership, which mislabeled
+    /// cursor/scriptProps disables as `applyUserProperties` throws.
+    disable_reasons: HashMap<String, &'static str>,
     /// Something other than a slot result may have written graph properties since the slots
     /// were last applied (user properties, script layer writes, animations, load).
     reapply_all: bool,
+    /// Layer fields a script has written through `thisLayer` (pulled): user-property
+    /// re-resolution must not push those fields back over the script's accumulated state.
+    script_owned_fields: HashSet<(String, &'static str)>,
+    /// Last `effectvisible.*` value applied per `(layer key, effect index)`.
+    effect_visibility: HashMap<(String, usize), bool>,
+    /// Bumped whenever an `effectvisible.*` result changes the graph: the renderer bakes
+    /// effect visibility into its plan, and the host reloads when either the graph's
+    /// `render_epoch` or this counter moves (see `desktop_host`, debounced there).
+    effect_epoch: u64,
+    /// The most recent real inputs seen by [`Self::step`], replayed by the settle step
+    /// instead of fabricated cursor/silence values.
+    last_inputs: Option<LastInputs>,
+    /// Discrete cursor events whose dispatch failed at the layer push
+    /// (sync trap): buffered for redelivery after the sync recovers on a
+    /// later dispatch/frame instead of being dropped silently.
+    pending_cursor_events: std::collections::VecDeque<(CursorEventKind, [f32; 2])>,
     /// `render_epoch` seen at the last apply.
     applied_epoch: u64,
     elapsed: f32,
@@ -175,6 +393,13 @@ pub struct SceneRuntime {
     /// Notes merged in by the host (e.g. [`truongpaper_renderer::SceneRenderer::diagnostics`]).
     extra_diagnostics: DiagnosticsLog,
     script_stats: ScriptStats,
+    /// Layer-exchange sequence (one per `step_scripts` /
+    /// `apply_user_properties` / `dispatch_cursor` call, and per load
+    /// exchange in `load`) and the sequence `strike_layer_exchange`
+    /// last struck on: a strike re-issue that re-hangs on the very layer that
+    /// just overran must not add a second overrun to the same frame.
+    exchange_seq: u64,
+    exchange_struck_seq: u64,
 }
 
 /// Wall-clock cost of the per-frame script step. Printed on drop when the
@@ -249,11 +474,21 @@ impl SceneRuntime {
             engine,
             camera: CameraState::new(),
             script_layers,
+            group_layers: Vec::new(),
             layer_idx: Vec::new(),
             synced: HashMap::new(),
+            wedged_layers: Vec::new(),
             slot_values: HashMap::new(),
             failed_slots: Vec::new(),
+            timer_active_slots: Vec::new(),
+            timer_active_idle_secs: 0.0,
+            disable_reasons: HashMap::new(),
             reapply_all: true,
+            script_owned_fields: HashSet::new(),
+            effect_visibility: HashMap::new(),
+            effect_epoch: 0,
+            last_inputs: None,
+            pending_cursor_events: std::collections::VecDeque::new(),
             applied_epoch: 0,
             registered_slots: Vec::new(),
             skipped_slots: Vec::new(),
@@ -263,6 +498,8 @@ impl SceneRuntime {
             time_of_day: None,
             extra_diagnostics: DiagnosticsLog::default(),
             script_stats: ScriptStats::default(),
+            exchange_seq: 0,
+            exchange_struck_seq: u64::MAX,
         };
 
         rt.layer_idx = rt
@@ -282,7 +519,31 @@ impl SceneRuntime {
         }
 
         let mut init_outputs = Vec::new();
-        let mut pre_visible: HashMap<String, bool> = HashMap::new();
+        // Graph values before any `init` runs: afterwards, a slot whose bound property was
+        // written through `thisLayer` by `init` shows the pulled value here, and the init
+        // output below must not overwrite it with the stale initial return value. Covered
+        // for every pulled property (brightness has no `thisLayer` counterpart).
+        let mut pre_pulled: HashMap<String, String> = HashMap::new();
+        for slot in rt.graph.property_scripts() {
+            let Some(prop) = ScriptProperty::parse(&slot.property) else {
+                continue;
+            };
+            if prop == ScriptProperty::Brightness {
+                continue;
+            }
+            let layer_key = slot
+                .slot_key
+                .rsplit_once('/')
+                .map_or(slot.layer_name.as_str(), |(k, _)| k);
+            let li = if prop == ScriptProperty::Text {
+                rt.graph.find_text_layer(layer_key)
+            } else {
+                rt.graph.find_layer(layer_key)
+            };
+            if let Some(value) = li.and_then(|li| rt.graph.property_value_string(li, prop)) {
+                pre_pulled.insert(slot.slot_key.clone(), value);
+            }
+        }
         for slot in rt.graph.property_scripts() {
             let layer_key = slot
                 .slot_key
@@ -291,24 +552,25 @@ impl SceneRuntime {
                 .to_string();
             let prop = ScriptProperty::parse(&slot.property);
             let raw = if slot.initial_value.trim().is_empty() {
-                rt.graph
-                    .find_layer(&layer_key)
-                    .zip(prop)
+                // A `text` slot's initial value comes from its text layer, like the
+                // pre-pull above: plain `find_layer` would read a same-named picture
+                // layer's empty text instead of the clock's.
+                let li = if prop == Some(ScriptProperty::Text) {
+                    rt.graph.find_text_layer(&layer_key)
+                } else {
+                    rt.graph.find_layer(&layer_key)
+                };
+                li.zip(prop)
                     .and_then(|(li, p)| rt.graph.property_value_string(li, p))
                     .unwrap_or_default()
             } else {
                 slot.initial_value.clone()
             };
-            if prop == Some(ScriptProperty::Visible) {
-                if let Ok(Some(st)) = rt.engine.layer_state(&layer_key) {
-                    pre_visible.insert(slot.slot_key.clone(), st.visible);
-                }
-            }
             match rt.engine.register_property_script_with_props(
                 &slot.slot_key,
                 &layer_key,
                 &slot.script,
-                &initial_value_expr(prop, &raw),
+                &initial_value_expr(initial_prop_for_slot(&slot.property, prop), &raw),
                 &slot.script_properties_json,
             ) {
                 Ok(value) => {
@@ -324,58 +586,119 @@ impl SceneRuntime {
                 }
             }
         }
-        // `init` may also write `thisLayer`.
+        // `init` may also write `thisLayer`. A pull failure degrades only the
+        // failing script (recorded disabled below), never the whole scene.
+        // Each load exchange bumps the sequence so its strike guard is
+        // independent of the step exchange's (see `strike_layer_exchange`).
         if !rt.registered_slots.is_empty() {
-            rt.pull_layers()?;
+            rt.exchange_seq = rt.exchange_seq.wrapping_add(1);
+            rt.pull_layers_best_effort("init");
         }
         for (slot, mut value) in init_outputs {
-            // `init` assigning `thisLayer.visible` writes the bound property itself; `update`
-            // then receives that value, so it must not be overwritten by the stale initial one.
-            if slot.ends_with("/visible") {
-                if let Some(layer_key) = slot.rsplit_once('/').map(|(k, _)| k) {
-                    if let Ok(Some(st)) = rt.engine.layer_state(layer_key) {
-                        if pre_visible.get(&slot).is_some_and(|b| *b != st.visible) {
-                            value = st.visible.to_string();
-                            if let Err(err) = rt.engine.set_slot_bool(&slot, st.visible) {
-                                tracing::warn!("scene {scene_path}: {slot}: {err}");
+            // `init` assigning a bound property through `thisLayer` writes the property
+            // itself; `update` then receives that value, so it must not be overwritten by
+            // the stale initial return. Covers every pulled property, not just `visible`:
+            // the pull above already applied the written values to the graph.
+            if let Some((layer_key, prop_name)) = slot.rsplit_once('/') {
+                if let Some(prop) = ScriptProperty::parse(prop_name) {
+                    if prop != ScriptProperty::Brightness && pre_pulled.contains_key(&slot) {
+                        let li = if prop == ScriptProperty::Text {
+                            rt.graph.find_text_layer(layer_key)
+                        } else {
+                            rt.graph.find_layer(layer_key)
+                        };
+                        if let Some(current) =
+                            li.and_then(|li| rt.graph.property_value_string(li, prop))
+                        {
+                            if pre_pulled.get(&slot) != Some(&current) {
+                                value = current.clone();
+                                // Engine `currentValue` sync for every pulled prop (not
+                                // just Visible), typed per property kind, so the first
+                                // `update` after load sees the pulled value instead of the
+                                // stale init return. The corrected value also lands in host
+                                // `slot_values` below.
+                                if let Err(err) = set_slot_typed(&rt.engine, &slot, prop, &current)
+                                {
+                                    tracing::warn!("scene {scene_path}: {slot}: {err}");
+                                }
                             }
                         }
                     }
                 }
             }
-            rt.graph.apply_script_output(&slot, &value);
+            rt.slot_values.insert(slot.clone(), value.clone());
+            rt.apply_slot_output(&slot, &value);
         }
         // Scripts only exist now: give each its `applyUserProperties(all values)` call, as
         // Wallpaper Engine does at load, so saved origin/scale/... settings take effect.
+        // Push first: the init outputs applied above changed the graph after
+        // the last sync, so the handler must see the pushed (current) layer
+        // state, not the init-time snapshot — collect+push, then apply.
         if let Some(json) = &initial_props {
             if !rt.registered_slots.is_empty() && json != "{}" {
+                rt.exchange_seq = rt.exchange_seq.wrapping_add(1);
+                if let Err(err) = rt.push_layers() {
+                    tracing::warn!(
+                        "scene {scene_path}: pushing init outputs before \
+                         applyUserProperties at load: {err}"
+                    );
+                    rt.drop_disabled_slots(DisableContext::Frame);
+                }
                 if let Err(err) = rt.engine.apply_user_properties(json) {
                     tracing::warn!("scene {scene_path}: applyUserProperties at load: {err}");
                 }
-                rt.pull_layers()?;
+                rt.pull_layers_best_effort("applyUserProperties at load");
             }
         }
         // Nothing plays in a wallpaper host without media integration: tell scripts so.
         if !rt.registered_slots.is_empty() {
+            rt.exchange_seq = rt.exchange_seq.wrapping_add(1);
             if let Err(err) = rt.engine.dispatch_media_idle() {
                 tracing::warn!("scene {scene_path}: media idle events: {err}");
             }
-            rt.pull_layers()?;
+            rt.pull_layers_best_effort("media idle events");
         }
         rt.engine.end_load();
         rt.settle_scripts();
         Ok(rt)
     }
 
+    /// Whether the engine should step at all: while any slot is registered, and also while
+    /// only throwing-disabled slots remain — such a slot keeps its timers running in
+    /// the engine, and gating on `registered_slots` alone would stop them (and the
+    /// engine) for good when it was the sole slot. That covers update-throwers
+    /// (`failed_slots`) and `applyUserProperties`-throwers (`timer_active_slots`, whose
+    /// handler disables land in the engine's disabled list, not its failed list).
+    /// Slow-disabled slots are permanently off in the engine (timers stopped, never
+    /// re-enabled), so they must not hold this open: stepping the engine for them
+    /// alone would spin forever doing nothing.
+    fn wants_script_frames(&self) -> bool {
+        !self.registered_slots.is_empty()
+            || !self.failed_slots.is_empty()
+            || !self.timer_active_slots.is_empty()
+    }
+
     /// Runs one zero-length script frame so `update` outputs (text, origin, visibility) are in
     /// the graph before anything is drawn: a text layer must never show its editor placeholder.
+    /// Skipped while paused (a property change must not run scripts a paused scene froze,
+    /// the next real frame re-applies everything anyway) and keyed to the last real inputs
+    /// seen by [`Self::step`] instead of a fabricated center cursor and silence; only before
+    /// the first real frame (at load) does it fall back to those defaults.
     fn settle_scripts(&mut self) {
-        if self.registered_slots.is_empty() {
+        if !self.wants_script_frames() || self.paused {
             return;
         }
-        let cursor = [0.5, 0.5];
+        let (cursor, left_down, left, right) = match &self.last_inputs {
+            Some(inputs) => (
+                inputs.cursor_norm,
+                inputs.left_down,
+                inputs.left_64,
+                inputs.right_64,
+            ),
+            None => ([0.5, 0.5], false, [0.0; 64], [0.0; 64]),
+        };
         let world = cursor_world_position(cursor, self.scene_size());
-        if let Err(err) = self.step_scripts(0.0, cursor, world, false, &[0.0; 64], &[0.0; 64]) {
+        if let Err(err) = self.step_scripts(0.0, cursor, world, left_down, &left, &right) {
             tracing::warn!(
                 "scene {}: SceneScript settle failed: {err}",
                 self.graph.scene_path
@@ -430,14 +753,19 @@ impl SceneRuntime {
             ));
         }
         for slot in &self.disabled_slots {
-            if self.failed_slots.contains(slot) {
-                log.push(format!(
-                    "SceneScript {slot} disabled: its update threw on every frame"
-                ));
-            } else {
-                log.push(format!(
-                    "SceneScript {slot} disabled: repeatedly exceeded its time budget"
-                ));
+            // Recorded cause first (see `disable_reasons`); the membership
+            // inference is only a fallback for a slot dropped without one.
+            let reason = self.disable_reasons.get(slot).copied().or_else(|| {
+                if self.failed_slots.contains(slot) {
+                    Some("its update threw on every frame")
+                } else if self.timer_active_slots.contains(slot) {
+                    Some("its applyUserProperties handler repeatedly exceeded its time budget or threw")
+                } else {
+                    Some("repeatedly exceeded its time budget")
+                }
+            });
+            if let Some(reason) = reason {
+                log.push(format!("SceneScript {slot} disabled: {reason}"));
             }
         }
         log.extend(self.extra_diagnostics.to_vec());
@@ -447,6 +775,14 @@ impl SceneRuntime {
     /// Merges externally produced notes (e.g. `SceneRenderer::diagnostics()`) into
     /// [`Self::diagnostics`].
     pub fn add_diagnostics<I: IntoIterator<Item = String>>(&mut self, notes: I) {
+        self.extra_diagnostics.extend(notes);
+    }
+
+    /// Replaces the externally produced notes with a fresh set (a property
+    /// reload supersedes the previous renderer's notes, so stale load-time
+    /// notes must not accumulate across reloads).
+    pub fn replace_diagnostics<I: IntoIterator<Item = String>>(&mut self, notes: I) {
+        self.extra_diagnostics = DiagnosticsLog::default();
         self.extra_diagnostics.extend(notes);
     }
 
@@ -477,9 +813,15 @@ impl SceneRuntime {
         }
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.elapsed += dt;
+        self.last_inputs = Some(LastInputs {
+            cursor_norm,
+            left_down,
+            left_64: *left_64,
+            right_64: *right_64,
+        });
         let world = cursor_world_position(cursor_norm, self.scene_size());
         self.graph.step_animations(self.elapsed);
-        if !self.registered_slots.is_empty() {
+        if self.wants_script_frames() {
             let started = std::time::Instant::now();
             if let Err(err) =
                 self.step_scripts(dt, cursor_norm, world, left_down, left_64, right_64)
@@ -511,8 +853,21 @@ impl SceneRuntime {
         left_64: &[f32; 64],
         right_64: &[f32; 64],
     ) -> anyhow::Result<()> {
-        self.push_layers()?;
+        self.exchange_seq = self.exchange_seq.wrapping_add(1);
+        // Accrue the no-output idle cap on a push failure too (like the
+        // stepped-frame result below): bailing before the accrual froze the
+        // clock while the push error repeated every step.
+        if let Err(err) = self.push_layers() {
+            self.accrue_disable_idle(dt, false);
+            return Err(err);
+        }
+        // The sync recovered this frame: redeliver any cursor events an
+        // earlier push failure buffered, before the frame step runs.
+        if !self.pending_cursor_events.is_empty() {
+            self.drain_pending_cursor_events();
+        }
         let screen = cursor_screen_position(cursor_norm, self.graph.monitor_size.to_array());
+        let step_started = std::time::Instant::now();
         let stepped = self.engine.step_frame_diff(&FrameInput {
             dt,
             runtime: self.elapsed,
@@ -525,15 +880,57 @@ impl SceneRuntime {
             left_64,
             right_64,
         });
-        self.drop_disabled_slots();
-        let out = stepped?;
-        self.apply_pulled(out.layers);
+        self.drop_disabled_slots(DisableContext::Frame);
+        // Idle cap for timer-active/failed-only stepping (see
+        // `timer_active_slots`): output from the stepped frame proves a timer
+        // fired; a long output-free stretch means the tracked disables were
+        // slow ones whose timers the engine stopped, so drop the holding
+        // record instead of stepping forever. Accrued on the *result* before
+        // `?` propagation: an errored frame produced no output either, and
+        // bailing first froze the clock while the error repeated every step.
+        let produced_output = stepped
+            .as_ref()
+            .is_ok_and(|out| !out.slots.is_empty() || !out.layers.is_empty());
+        self.accrue_disable_idle(dt, produced_output);
+        // A non-hang trap out of `step_frame_diff` records no strike in the
+        // engine (only its overrun path does): strike via the layer-states
+        // re-issue like the pull/push paths before propagating, so a slot
+        // whose update traps every frame is disabled at threshold instead
+        // of aborting every step forever.
+        let out = match stepped {
+            Ok(out) => out,
+            Err(err) => {
+                // An overrun already recorded its strike inside the engine
+                // (elapsed >= the frame budget): re-issuing the layer read
+                // here would re-hang on the same layer and add a SECOND
+                // overrun to this frame, halving the frames-to-disable.
+                // Only non-hang traps (no engine strike) get the re-issue.
+                if step_started.elapsed() >= truongpaper_scenescript::FRAME_BUDGET {
+                    self.drop_disabled_slots(DisableContext::Frame);
+                } else {
+                    // Salvage this frame's `thisLayer` writes made before
+                    // the trap (partial-pull, like `pull_layers`' collect
+                    // trap) before striking/returning — the trap must not
+                    // silently drop the whole frame's script writes.
+                    // Overrun traps skip the salvage: re-reading there
+                    // would re-hang on the layer that just overran.
+                    self.partial_pull_layers();
+                    self.strike_layer_exchange();
+                }
+                return Err(err);
+            }
+        };
         let mut changed: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(out.slots.len());
         for (slot, value) in out.slots {
             changed.insert(slot.clone());
             self.slot_values.insert(slot, value);
         }
+        // Pulled `thisLayer` writes are applied after the reported slot values and sync the
+        // corresponding `slot_values` (see `apply_pulled`): a script that writes its bound
+        // property through `thisLayer` and returns the old value must not have the write
+        // overwritten by the re-apply below.
+        self.apply_pulled(out.layers);
         // Registration order keeps multiple slots on one layer deterministic. Slot results
         // must keep winning over other writers (animations, script layer state, user
         // properties), so every slot is re-applied whenever one of those may have written the
@@ -543,20 +940,51 @@ impl SceneRuntime {
             || self.graph.has_animations()
             || epoch != self.applied_epoch;
         self.applied_epoch = epoch;
-        for slot in &self.registered_slots {
-            if !all && !changed.contains(slot) {
+        for slot in self.registered_slots.clone() {
+            if !all && !changed.contains(&slot) {
                 continue;
             }
-            if let Some(value) = self.slot_values.get(slot) {
-                self.graph.apply_script_output(slot, value);
+            if let Some(value) = self.slot_values.get(&slot).cloned() {
+                self.apply_slot_output(&slot, &value);
             }
         }
         Ok(())
     }
 
+    /// Accrues one stepped frame toward the no-output cap that drops the
+    /// timer-active *and* failed holding records (both keep
+    /// [`Self::wants_script_frames`] open with no registered slot; neither may
+    /// hold the engine stepping forever when its timers produce nothing).
+    /// Any output resets the clock.
+    fn accrue_disable_idle(&mut self, dt: f32, produced_output: bool) {
+        if !self.registered_slots.is_empty()
+            || (self.timer_active_slots.is_empty() && self.failed_slots.is_empty())
+        {
+            return;
+        }
+        if produced_output {
+            self.timer_active_idle_secs = 0.0;
+        } else {
+            self.timer_active_idle_secs += dt;
+            if self.timer_active_idle_secs >= TIMER_ACTIVE_IDLE_CAP_SECS {
+                self.timer_active_slots.clear();
+                self.failed_slots.clear();
+                self.timer_active_idle_secs = 0.0;
+            }
+        }
+    }
+
     /// Forgets slots the engine disabled (frame-budget circuit breaker).
-    fn drop_disabled_slots(&mut self) {
-        self.failed_slots.extend(self.engine.take_failed_slots());
+    /// Handler contexts (`applyUserProperties`, cursor dispatch/probe,
+    /// `scriptProperties` updates — handler throws keep their timers running
+    /// in the engine) are recorded timer-active, so `wants_script_frames`
+    /// keeps stepping for them. Frame-step disables are not (throwers are
+    /// already in `failed_slots`; slow ones stop their timers in the engine).
+    /// The observing context is recorded per slot for diagnostics.
+    fn drop_disabled_slots(&mut self, context: DisableContext) {
+        let record_timer_active = context != DisableContext::Frame;
+        let failed = self.engine.take_failed_slots();
+        self.failed_slots.extend(failed.iter().cloned());
         for slot in self.engine.take_disabled_slots() {
             tracing::warn!(
                 "scene {}: SceneScript '{slot}' disabled after repeated frame-budget overruns",
@@ -564,6 +992,35 @@ impl SceneRuntime {
             );
             self.registered_slots.retain(|s| *s != slot);
             self.slot_values.remove(&slot);
+            if record_timer_active
+                && !failed.contains(&slot)
+                && !self.timer_active_slots.contains(&slot)
+            {
+                self.timer_active_slots.push(slot.clone());
+            }
+            let reason = if failed.contains(&slot) {
+                "its update threw on every frame"
+            } else {
+                match context {
+                    DisableContext::Frame => "repeatedly exceeded its time budget",
+                    DisableContext::Probe => {
+                        "disabled while probing cursor handlers (time budget or error)"
+                    }
+                    DisableContext::Cursor => {
+                        "its cursor handler repeatedly exceeded its time budget or threw"
+                    }
+                    DisableContext::ScriptProps => {
+                        "its scriptProperties handler repeatedly exceeded its time budget or threw"
+                    }
+                    DisableContext::ApplyUserProperties => {
+                        "its applyUserProperties handler repeatedly exceeded its time budget or threw"
+                    }
+                    DisableContext::LayerExchange => {
+                        "its layer read/sync trapped repeatedly (collect/sync strikes)"
+                    }
+                }
+            };
+            self.disable_reasons.insert(slot.clone(), reason);
             self.disabled_slots.push(slot);
         }
     }
@@ -571,13 +1028,114 @@ impl SceneRuntime {
     /// Brings back slots the breaker disabled: a property change may be what they were waiting
     /// for, and a disabled slot otherwise stays off for the rest of the scene.
     fn reenable_disabled_slots(&mut self) {
-        for (slot, value) in self.engine.reenable_disabled_slots() {
+        // Drain pending engine disables first: a slot disabled since the last
+        // host drain must be recorded (unregistered, reasoned) before any
+        // re-registration, or `reenable` below resurrects it over a host-side
+        // record that still lists it live with its stale value.
+        self.drop_disabled_slots(DisableContext::LayerExchange);
+        let reenabled = self.engine.reenable_disabled_slots();
+        // Only an actual re-enable resets the no-output idle clock: resetting
+        // on every property change extended the cap indefinitely while no
+        // slot ever came back.
+        if !reenabled.is_empty() {
+            self.timer_active_idle_secs = 0.0;
+        }
+        for (slot, value) in reenabled {
             self.disabled_slots.retain(|s| *s != slot);
             self.failed_slots.retain(|s| *s != slot);
+            self.timer_active_slots.retain(|s| *s != slot);
+            self.disable_reasons.remove(&slot);
             if !self.registered_slots.contains(&slot) {
                 self.registered_slots.push(slot.clone());
             }
             self.slot_values.insert(slot, value);
+        }
+    }
+
+    /// Applies one slot result to the graph. `effectvisible.<n>` results used to be discarded
+    /// (`apply_script_output` knows only layer properties and `effect.*` constants): they now
+    /// set the effect's visibility in the graph, which the renderer's plan reads on reload.
+    fn apply_slot_output(&mut self, slot: &str, value: &str) -> bool {
+        if let Some((layer_key, prop_name)) = slot.rsplit_once('/') {
+            if let Some(effect_index) = prop_name
+                .strip_prefix("effectvisible.")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                let visible = slot_bool_value(value);
+                return self.apply_effect_visible(layer_key, effect_index, visible);
+            }
+        }
+        self.graph.apply_script_output(slot, value)
+    }
+
+    fn apply_effect_visible(
+        &mut self,
+        layer_key: &str,
+        effect_index: usize,
+        visible: bool,
+    ) -> bool {
+        let Some(li) = self.graph.find_layer(layer_key) else {
+            return false;
+        };
+        if self
+            .graph
+            .layers
+            .get(li)
+            .is_none_or(|l| effect_index >= l.effects.len())
+        {
+            return false;
+        }
+        let key = (layer_key.to_string(), effect_index);
+        if self.effect_visibility.get(&key) == Some(&visible) {
+            return true;
+        }
+        self.effect_visibility.insert(key, visible);
+        self.graph.layers[li].effects[effect_index].visible =
+            truongpaper_we_formats::scene_schema::UserBoundValue::Plain(visible);
+        self.effect_epoch = self.effect_epoch.wrapping_add(1);
+        true
+    }
+
+    /// Bumped whenever an `effectvisible.*` result changes effect visibility. The host
+    /// reloads the scene renderer (debounced) when this or the graph's `render_epoch` moves.
+    pub fn effect_render_epoch(&self) -> u64 {
+        self.effect_epoch
+    }
+
+    /// Buffers a discrete cursor event whose layer push failed, for
+    /// redelivery after the sync recovers. Bounded: the oldest event is
+    /// dropped (and logged) past the cap rather than growing without limit
+    /// behind a permanently trapping sync.
+    fn buffer_cursor_event(&mut self, kind: CursorEventKind, cursor_norm: [f32; 2]) {
+        const MAX_PENDING_CURSOR_EVENTS: usize = 32;
+        if self.pending_cursor_events.len() >= MAX_PENDING_CURSOR_EVENTS {
+            let dropped = self.pending_cursor_events.pop_front();
+            tracing::warn!(
+                "scene {}: dropping buffered cursor event {dropped:?} past the pending cap",
+                self.graph.scene_path
+            );
+        }
+        self.pending_cursor_events.push_back((kind, cursor_norm));
+    }
+
+    /// Redelivers buffered cursor events after a successful layer push.
+    /// Each event is consumed by its dispatch attempt: a handler error is
+    /// logged and the next event still runs, so one trapping handler
+    /// cannot poison the buffer forever.
+    fn drain_pending_cursor_events(&mut self) {
+        while let Some((kind, cursor_norm)) = self.pending_cursor_events.pop_front() {
+            let world = cursor_world_position(cursor_norm, self.scene_size());
+            match self.engine.dispatch_cursor_event(kind, world[0], world[1]) {
+                Ok(()) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        "scene {}: buffered cursor event redelivery failed: {err}",
+                        self.graph.scene_path
+                    );
+                }
+            }
+            self.drop_disabled_slots(DisableContext::Cursor);
+            self.pull_layers_best_effort("buffered cursor event");
         }
     }
 
@@ -590,83 +1148,352 @@ impl SceneRuntime {
         if self.registered_slots.is_empty() {
             return Ok(());
         }
+        // One layer exchange per cursor dispatch (its push/dispatch/pull,
+        // plus any buffered redelivery): bump the sequence so a strike
+        // recorded by the frame step does not suppress this exchange's
+        // own strike (and vice versa).
+        self.exchange_seq = self.exchange_seq.wrapping_add(1);
+        // Redeliver events buffered by an earlier sync failure first: the
+        // push they failed on is retried here, and only a recovered sync
+        // (strike already recorded inside `push_layers`) dispatches them,
+        // in order, ahead of the new event.
+        if !self.pending_cursor_events.is_empty() {
+            match self.push_layers() {
+                Ok(()) => self.drain_pending_cursor_events(),
+                Err(err) => {
+                    self.buffer_cursor_event(kind, cursor_norm);
+                    return Err(err);
+                }
+            }
+        }
         let world = cursor_world_position(cursor_norm, self.scene_size());
         if !self.engine.has_cursor_handler(kind) {
             // No script listens: only the cursor input changes, no layer traffic.
-            return self.engine.dispatch_cursor_event(kind, world[0], world[1]);
+            // Slots the cursor probe/handler disabled keep their timers when they
+            // threw, so record them timer-active (the idle cap drops slow ones).
+            let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
+            self.drop_disabled_slots(DisableContext::Probe);
+            return result;
         }
-        self.push_layers()?;
-        self.engine
-            .dispatch_cursor_event(kind, world[0], world[1])?;
-        self.pull_layers()?;
+        // A push failure (sync trap, already struck inside `push_layers`)
+        // must not silently drop this discrete event: buffer it for
+        // redelivery after the sync recovers and propagate the error.
+        if let Err(err) = self.push_layers() {
+            self.buffer_cursor_event(kind, cursor_norm);
+            return Err(err);
+        }
+        let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
+        // A handler that overran its budget is disabled by the engine during dispatch:
+        // drop it here too, not only in the frame step (timer-active, as above).
+        self.drop_disabled_slots(DisableContext::Cursor);
+        // Pull layers before surfacing a handler error (like the buffered
+        // redelivery and `apply_user_properties` paths): the handler may have
+        // written `thisLayer` fields before throwing, and propagating first
+        // lost those writes — the next push would overwrite them with the
+        // stale synced copies. The error still propagates afterwards.
+        let pull_result = self.pull_layers();
+        result?;
+        pull_result?;
         Ok(())
+    }
+
+    /// Re-applies script-owned layer fields (see `script_owned_fields`) from the last synced
+    /// script state after user-property re-resolution rewrote the graph layer. Fields no
+    /// script wrote keep their newly resolved values, so property-bound changes still land.
+    fn preserve_script_owned_layers(&mut self) {
+        if self.script_owned_fields.is_empty() {
+            return;
+        }
+        let owned: Vec<(String, &'static str)> = self
+            .script_owned_fields
+            .iter()
+            .map(|(layer, field)| (layer.clone(), *field))
+            .collect();
+        let mut touched: Vec<String> = Vec::new();
+        for (layer, field) in owned {
+            let Some(state) = self.synced.get(&layer).cloned() else {
+                continue;
+            };
+            match field {
+                "text" => {
+                    // Script-owned text only ever preserves onto a text
+                    // layer (the same gate `apply_pulled` used when the
+                    // field was marked owned): a same-named text layer
+                    // behind a picture-first layer must not receive a
+                    // non-text layer's `thisLayer.text` scratch field via
+                    // the name-based `apply_layer_text` lookup.
+                    let is_text = self.graph.find_layer(&layer).is_some_and(|li| {
+                        matches!(self.graph.layers[li].kind, SceneLayerKind::Text { .. })
+                    });
+                    if is_text {
+                        self.graph.apply_layer_text(&layer, &state.text);
+                    }
+                }
+                _ => {
+                    let Some(li) = self.graph.find_layer(&layer) else {
+                        continue;
+                    };
+                    let target = &mut self.graph.layers[li];
+                    match field {
+                        "origin" => target.transform.origin = state.origin.into(),
+                        "scale" => target.transform.scale = state.scale.into(),
+                        "angles" => target.transform.angles = state.angles.into(),
+                        "size" => target.transform.size = state.size.into(),
+                        "color" => target.color = state.color.into(),
+                        "alpha" => target.alpha = state.alpha,
+                        "visible" => target.visible = state.visible,
+                        _ => {}
+                    }
+                    if !touched.contains(&layer) {
+                        touched.push(layer.clone());
+                    }
+                }
+            }
+        }
+        // The direct field writes above bypass the graph's world-matrix recompute (nodes
+        // copy layer transforms and recompute every world matrix only on the normal apply
+        // paths): re-apply each touched layer's current fields through `apply_layer_state`,
+        // which recomputes, so preserved transforms actually reach the drawn nodes.
+        for name in touched {
+            if let Some(li) = self.graph.find_layer(&name) {
+                let layer = &self.graph.layers[li];
+                let (origin, scale, angles, size, color, alpha, visible) = (
+                    layer.transform.origin,
+                    layer.transform.scale,
+                    layer.transform.angles,
+                    layer.transform.size,
+                    layer.color,
+                    layer.alpha,
+                    layer.visible,
+                );
+                self.graph
+                    .apply_layer_state(&name, origin, scale, angles, size, color, alpha, visible);
+            }
+        }
     }
 
     /// Applies changed user properties (JSON object of `key: value`) to the scene graph (bound
     /// values re-resolve) and calls `applyUserProperties(changedProps)` on every script.
     pub fn apply_user_properties(&mut self, changed_json: &str) -> anyhow::Result<()> {
         let changed_json = plain_properties_json(changed_json);
+        // Validate before any state change: re-enabling breaker-disabled slots first would
+        // resurrect them even when the payload is malformed and nothing is applied. Any
+        // valid JSON is not enough — the payload must be a properties *object*.
+        let parsed: serde_json::Value = serde_json::from_str(&changed_json)?;
+        anyhow::ensure!(
+            parsed.is_object(),
+            "user properties payload is not a JSON object"
+        );
+        self.exchange_seq = self.exchange_seq.wrapping_add(1);
         self.reapply_all = true;
         self.reenable_disabled_slots();
+        // Re-enabling re-runs the resurrected slots' init, whose
+        // `thisLayer` writes must be pulled into the graph/`synced`
+        // *before* the property apply + push below: pushing the
+        // pre-pull graph state first overwrote those init writes with
+        // the stale synced copies and lost them for good. (Best-effort:
+        // a trapping init write must not abort the property change.)
+        self.pull_layers_best_effort("property-change re-enable");
         self.graph.apply_user_properties(&changed_json)?;
-        // Instance-level `scriptproperties` bound to the changed properties.
+        // The graph re-resolution above rewrites bound layer values from the scene's
+        // bindings; fields a script accumulated through `thisLayer` must keep the script's
+        // state, or the push below would overwrite the script context with the re-resolved
+        // values and lose those writes for good.
+        self.preserve_script_owned_layers();
+        // Instance-level `scriptproperties` bound to the changed properties. A
+        // throwing slot must not abort the remaining slots (or the apply below):
+        // catch per slot, record any disable the engine struck (timer-active —
+        // throwing handler disables keep their timers), and continue.
         for slot in self.graph.property_scripts() {
             if slot.script_properties_json != "{}" && self.registered_slots.contains(&slot.slot_key)
             {
-                self.engine
-                    .update_script_properties(&slot.slot_key, &slot.script_properties_json)?;
+                if let Err(err) = self
+                    .engine
+                    .update_script_properties(&slot.slot_key, &slot.script_properties_json)
+                {
+                    tracing::warn!(
+                        "scene {}: script '{}' scriptProperties update failed: {err}",
+                        self.graph.scene_path,
+                        slot.slot_key
+                    );
+                    self.drop_disabled_slots(DisableContext::ScriptProps);
+                }
             }
         }
-        self.push_layers()?;
-        self.engine.apply_user_properties(&changed_json)?;
-        self.pull_layers()?;
+        // Deliver the graph keys to the scripts even when the layer push
+        // fails: buffer the push error (failed layers stay dirty vs
+        // `synced`, so the next push retries them) and still call
+        // `engine.apply_user_properties` — bailing on the push first meant
+        // a trapping sync swallowed the whole property change.
+        let push_result = self.push_layers();
+        let applied = self.engine.apply_user_properties(&changed_json);
+        // Slots the engine disabled while applying (slow/throwing `applyUserProperties`)
+        // are recorded host-side here: throwing ones keep their timers running in the
+        // engine (tracked timer-active), or `wants_script_frames` would drop a sole
+        // such slot and stop stepping — timers included — for good.
+        self.drop_disabled_slots(DisableContext::ApplyUserProperties);
+        // Pull + settle before surfacing any error: the handler may have
+        // written `thisLayer` fields before throwing, and the buffered
+        // push error surfaces only after the pull — returning on
+        // `applied?` first silently dropped both.
+        let pull_result = self.pull_layers();
         self.settle_scripts();
+        applied?;
+        push_result?;
+        pull_result?;
         Ok(())
     }
 
-    /// Sound layers ready for `SceneSoundPlayer::play_plans` (same rules as
-    /// `truongpaper_audio::plan_scene_sounds`: hidden objects, empty lists and unreadable files
-    /// are skipped; `volume` and `visible` resolve against the current user properties).
+    /// Visibility/volume signature of every sound layer (object index,
+    /// effective visibility, layer-volume bits), mirroring the inputs
+    /// [`Self::sound_plans`] plans from. Script `thisLayer` writes during
+    /// `step` move layers in/out of audibility without bumping the render
+    /// epochs, so the host's sound flush compares this signature instead
+    /// of keying off the epochs alone.
+    pub fn sound_layer_signature(&self) -> Vec<(usize, bool, u32)> {
+        let mut signature = Vec::new();
+        for (index, obj) in self.graph.scene.objects.iter().enumerate() {
+            if obj.sound.is_none() {
+                continue;
+            }
+            let layer_index = self
+                .graph
+                .layers
+                .iter()
+                .position(|l| l.object_index == index);
+            // Volume for a Sound-kind layer is the graph sound layer's; for any
+            // other kind (or no graph layer) `sound_plans` falls back to the
+            // object's bound volume resolved against user properties, so the
+            // signature must track that same value — 0.0 there hid bound-volume
+            // changes from the flush gate.
+            let object_volume = obj.volume.as_ref().map_or(1.0, |bound| {
+                truongpaper_we_formats::scene_schema::resolve_bound_value(
+                    bound,
+                    &self.graph.user_props,
+                )
+            });
+            let (visible, volume) = match layer_index {
+                Some(li) => {
+                    let volume = match &self.graph.layers[li].kind {
+                        SceneLayerKind::Sound { volume, .. } => *volume,
+                        _ => object_volume,
+                    };
+                    (self.graph.effective_visible(li), volume)
+                }
+                None => (
+                    truongpaper_we_formats::scene_schema::resolve_bound_bool(
+                        &obj.visible,
+                        &self.graph.user_props,
+                    ),
+                    object_volume,
+                ),
+            };
+            signature.push((index, visible, volume.to_bits()));
+        }
+        signature
+    }
+
+    /// User-property keys bound to a sound layer's visibility or volume:
+    /// a property change outside this set cannot change the sound plans
+    /// (script writes pulled by the apply are caught by
+    /// [`Self::sound_layer_signature`] instead), so the host only flags
+    /// its sound flush dirty for these keys.
+    pub fn sound_bound_property_keys(&self) -> HashSet<String> {
+        use truongpaper_we_formats::scene_schema::{UserBoundValue, UserConditionSpec};
+        fn bound_key<T>(bound: &UserBoundValue<T>) -> Option<String> {
+            match bound {
+                UserBoundValue::Bound {
+                    user:
+                        Some(
+                            UserConditionSpec::PropertyName(key)
+                            | UserConditionSpec::Conditional { name: key, .. },
+                        ),
+                    ..
+                } => Some(key.clone()),
+                _ => None,
+            }
+        }
+        let mut keys = HashSet::new();
+        for obj in &self.graph.scene.objects {
+            if obj.sound.is_none() {
+                continue;
+            }
+            if let Some(key) = bound_key(&obj.visible) {
+                keys.insert(key);
+            }
+            if let Some(volume) = &obj.volume {
+                if let Some(key) = bound_key(volume) {
+                    keys.insert(key);
+                }
+            }
+        }
+        keys
+    }
+
+    /// Sound layers ready for `SceneSoundPlayer::play_plans`. Delegates file/mode handling to
+    /// `truongpaper_audio::plan_scene_sounds`, but on the graph's terms: only objects whose
+    /// layer is *effectively* visible (own `visible` and every ancestor's, script writes
+    /// included) are planned — the crate's user-property resolution alone would play layers a
+    /// script hid — and each plan's layer volume is replaced with the graph sound layer's
+    /// resolved volume.
     pub fn sound_plans(
         &self,
         vfs: &WeVirtualFileSystem,
         master_volume: f32,
         rng: &mut SoundRng,
     ) -> Vec<SoundLayerPlan> {
-        let user_props = &self.graph.user_props;
-        let mut plans = Vec::new();
-        for obj in &self.graph.scene.objects {
-            let Some(paths) = obj.sound.as_ref().filter(|p| !p.is_empty()) else {
-                continue;
-            };
-            if !resolve_bound_bool(&obj.visible, user_props) {
-                continue;
-            }
-            let mode = SoundPlaybackMode::parse(obj.playbackmode.as_deref());
-            let rel = match mode {
-                SoundPlaybackMode::Random => &paths[rng.index(paths.len())],
-                SoundPlaybackMode::Loop | SoundPlaybackMode::Single => &paths[0],
-            };
-            let bytes = match vfs.read_bytes(rel) {
-                Ok(b) => b,
-                Err(err) => {
-                    tracing::warn!("Sound layer '{}': cannot read {rel}: {err}", obj.name);
-                    continue;
+        // Clone each planned object with the graph's *effective* visibility and sound
+        // volume baked in as plain values, matched by object index (never by name — two
+        // sound layers can share a name): `plan_scene_sounds` re-resolves the clone's
+        // bound `visible`/`volume` against user properties, which would otherwise undo
+        // script writes (a script-shown layer stayed silent; same-name layers took the
+        // first layer's volume).
+        let objects: Vec<truongpaper_we_formats::scene_schema::SceneObject> = self
+            .graph
+            .scene
+            .objects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, obj)| {
+                if obj.sound.is_none() {
+                    return None;
                 }
-            };
-            let layer_volume = obj
-                .volume
-                .as_ref()
-                .map(|v| resolve_bound_value(v, user_props))
-                .unwrap_or(1.0);
-            plans.push(SoundLayerPlan {
-                object_name: obj.name.clone(),
-                path: rel.clone(),
-                bytes,
-                mode,
-                volume: effective_volume(layer_volume, master_volume),
-            });
-        }
+                let layer_index = self
+                    .graph
+                    .layers
+                    .iter()
+                    .position(|l| l.object_index == index);
+                let visible = layer_index.map_or_else(
+                    || {
+                        truongpaper_we_formats::scene_schema::resolve_bound_bool(
+                            &obj.visible,
+                            &self.graph.user_props,
+                        )
+                    },
+                    |li| self.graph.effective_visible(li),
+                );
+                if !visible {
+                    return None;
+                }
+                let mut planned = obj.clone();
+                planned.visible = truongpaper_we_formats::scene_schema::UserBoundValue::Plain(true);
+                if let Some(li) = layer_index {
+                    if let SceneLayerKind::Sound { volume, .. } = &self.graph.layers[li].kind {
+                        planned.volume = Some(
+                            truongpaper_we_formats::scene_schema::UserBoundValue::Plain(*volume),
+                        );
+                    }
+                }
+                Some(planned)
+            })
+            .collect();
+        let plans = truongpaper_audio::plan_scene_sounds(
+            vfs,
+            &objects,
+            &self.graph.user_props,
+            master_volume,
+            rng,
+        );
         plans
     }
 
@@ -696,6 +1523,10 @@ impl SceneRuntime {
         }
         let mut groups = Vec::new();
         let mut parents = Vec::new();
+        // Child keys already emitted into `parents`, for the O(1) cycle check
+        // below (the old linear scan over `parents` made registration
+        // quadratic in the layer count).
+        let mut parent_child_keys: HashSet<String> = HashSet::new();
         for l in &self.graph.layers {
             let mut child = l.object_index;
             let mut parent = l.parent_object;
@@ -715,8 +1546,13 @@ impl SceneRuntime {
                         name.to_string()
                     };
                     if !used.insert(key.clone()) {
+                        // Recheck `used` for the fallback too: a literal
+                        // layer keyed `#p` must not alias this unnamed
+                        // group — keep appending until the key is fresh.
                         key = format!("#{p}");
-                        used.insert(key.clone());
+                        while !used.insert(key.clone()) {
+                            key.push('#');
+                        }
                     }
                     layers.push(LayerState {
                         name: key.clone(),
@@ -732,16 +1568,19 @@ impl SceneRuntime {
                     groups.push(key.clone());
                     keys.insert(p, key);
                 }
-                parents.push((keys[&child].clone(), keys[&p].clone()));
+                let child_key = keys[&child].clone();
+                parents.push((child_key.clone(), keys[&p].clone()));
+                parent_child_keys.insert(child_key);
                 child = p;
                 parent = self.graph.object_parent(p);
-                if parents.iter().any(|(c, _)| *c == keys[&child]) {
+                if parent_child_keys.contains(&keys[&child]) {
                     break;
                 }
             }
         }
         parents.sort();
         parents.dedup();
+        self.group_layers = groups.clone();
         let ids: Vec<(String, i32)> = self
             .graph
             .layers
@@ -787,6 +1626,76 @@ impl SceneRuntime {
         }
     }
 
+    /// The layer a slot key belongs to, resolved exactly as the engine
+    /// resolves owners: the LONGEST candidate layer name that is an
+    /// exact match for the slot key or a `name + '/'` prefix of it.
+    /// Candidates are the host-registered layer names (script layers
+    /// plus pseudo-groups, plus any names the engine has since pulled
+    /// into `synced`) and the layer being queried. A plain
+    /// `starts_with(name + '/')` test misattributes a slash-named
+    /// layer's slot (`a/b/text`) to its prefix layer (`a`): with `a`'s
+    /// owner disabled and `a/b`'s slot enabled, `a` would falsely
+    /// count as owned, `push_layers` would fail its read-back every
+    /// frame, and `step_scripts` would bail forever.
+    fn longest_slot_owner<'a>(&'a self, slot: &str, name: &'a str) -> Option<&'a str> {
+        let mut best: Option<&'a str> = None;
+        let mut consider = |cand: &'a str| {
+            if slot == cand || slot.strip_prefix(cand).is_some_and(|r| r.starts_with('/')) {
+                if best.is_none_or(|b| cand.len() > b.len()) {
+                    best = Some(cand);
+                }
+            }
+        };
+        for (_, key) in &self.script_layers {
+            consider(key);
+        }
+        for key in &self.group_layers {
+            consider(key);
+        }
+        for key in self.synced.keys() {
+            consider(key);
+        }
+        consider(name);
+        best
+    }
+
+    /// Whether any *enabled* slot owns `name`, by the engine's
+    /// longest-prefix resolution (see `longest_slot_owner`): a
+    /// `name/prop` prefix slot or the identity slot itself, counted
+    /// only when `name` is that slot's longest-prefix layer.
+    /// Disabled/failed slots are removed from `registered_slots` at
+    /// drop time, so membership is the enabled test. The engine's
+    /// collect/sync follow the same convention (enabled prefix owner
+    /// first, else identity owner; disabled owners skipped), so a
+    /// layer with no enabled owner has no script-side state to land:
+    /// pushes to it are accepted-and-synced host-side instead of failing
+    /// read-back forever (see `push_layers`).
+    fn layer_has_enabled_owner(&self, name: &str) -> bool {
+        self.registered_slots
+            .iter()
+            .any(|slot| self.longest_slot_owner(slot, name) == Some(name))
+    }
+
+    /// The engine's owner slot for `name`: the first enabled prefix
+    /// (`name/prop`) slot in registration order whose longest-prefix
+    /// layer is `name`, else the identity slot. Captured before a
+    /// re-strike loop drains anything, so the wedger attribution can
+    /// exclude exactly this slot (see `wedger_disabled_for`).
+    fn layer_owner_slot(&self, name: &str) -> Option<String> {
+        self.registered_slots
+            .iter()
+            .find(|slot| slot.as_str() != name && self.longest_slot_owner(slot, name) == Some(name))
+            .cloned()
+            .or_else(|| {
+                self.registered_slots
+                    .iter()
+                    .find(|slot| {
+                        slot.as_str() == name && self.longest_slot_owner(slot, name) == Some(name)
+                    })
+                    .cloned()
+            })
+    }
+
     /// True when the graph layer behind `script_layers[i]` still matches `st` (no allocation).
     fn layer_matches(&self, i: usize, st: &LayerState) -> bool {
         let Some(l) = self.layer_idx[i].map(|li| &self.graph.layers[li]) else {
@@ -803,32 +1712,428 @@ impl SceneRuntime {
                     .get(&self.script_layers[i].1)
                     .is_none_or(|st| !self.layer_matches(i, st))
             })
-            .map(|i| self.graph_layer_state(&self.script_layers[i].1))
+            .map(|i| {
+                let mut state = self.graph_layer_state(&self.script_layers[i].1);
+                // A non-text layer's `text` is the script's own `thisLayer.text`
+                // scratch field, not graph state: pushing the graph's empty
+                // text would erase it (and, for a picture-first name shared
+                // with a text layer behind it, clear that text layer on the
+                // next pull). Carry the synced text over instead.
+                let is_text = self.layer_idx[i].is_some_and(|li| {
+                    matches!(self.graph.layers[li].kind, SceneLayerKind::Text { .. })
+                });
+                if !is_text {
+                    if let Some(synced) = self.synced.get(&self.script_layers[i].1) {
+                        state.text = synced.text.clone();
+                    }
+                }
+                state
+            })
             .collect();
         if changed.is_empty() {
             return Ok(());
         }
-        self.engine.sync_layer_states(&changed)?;
-        for s in changed {
-            self.synced.insert(s.name.clone(), s);
+        if let Err(err) = self.engine.sync_layer_states(&changed) {
+            // Owner-resolution/descriptor traps inside `__sync` are attributed
+            // by the engine's current-slot at throw time, but
+            // `sync_layer_states` itself records no strike (unlike the read
+            // paths): strike via the read trigger below so the throwing slot
+            // is disabled at threshold and syncs stop aborting on it.
+            self.strike_layer_exchange();
+            return Err(err);
         }
-        Ok(())
+        // Per-phase read-back token: bump the exchange sequence between the
+        // sync phase and the read-back phase so a strike recorded by an earlier
+        // phase of this top-level exchange (a pull before this push, a cursor
+        // redelivery) cannot suppress this read-back — `readback_struck` below
+        // then starts unset and is set only by a trap in this read-back itself,
+        // for the layer that actually trapped.
+        self.exchange_seq = self.exchange_seq.wrapping_add(1);
+        // `__sync` catches per-layer setField failures (frozen/non-configurable
+        // layer fields) and returns Ok overall: verify by read-back and mark
+        // synced only the layers whose script-side state actually landed.
+        // Failed layers stay dirty and are retried next push (and surfaced
+        // as an error) instead of being silently marked written.
+        //
+        // Read-back strikes once per phase, per layer, enabled-owner
+        // layers only: a whole-set `layer_states()` read re-strikes inside
+        // the engine even when this read-back already struck its trap
+        // (`exchange_struck_seq` set by the trapping read below, in this
+        // phase's sequence), and an ownerless layer's trap would be attributed by
+        // the engine to its pinned last-running slot — striking an
+        // innocent script for a layer nobody owns. Per-layer reads for
+        // enabled owners attribute the trap correctly; the first trapping
+        // read marks the exchange struck and stops the read-back, and
+        // ownerless layers are accepted as synced without any read (the
+        // no-enabled-owner branch below).
+        let mut readback_struck = self.exchange_struck_seq == self.exchange_seq;
+        // Read-back landed a different state than synced (the sync's
+        // per-layer `setField` was rejected — frozen/non-writable field):
+        // re-strike through the sync below.
+        let mut failed: Vec<String> = Vec::new();
+        // Read-back itself trapped (or was short-circuited by an earlier
+        // trap in this phase): the read-path strike below handles these.
+        let mut trapped: Vec<String> = Vec::new();
+        for s in &changed {
+            if !self.layer_has_enabled_owner(&s.name) {
+                // No enabled owner: the engine's collect/sync skip disabled
+                // owners (and ownerless layers have no script state), so
+                // this layer can never land script-side — failing it would
+                // retry (and error) on every push forever. Accept the
+                // graph state as synced instead: the layer is dirty no
+                // longer, and if the owner is re-enabled later its writes
+                // pull fresh.
+                self.synced.insert(s.name.clone(), s.clone());
+            } else if readback_struck {
+                // This exchange already struck its trap: no re-read (a
+                // second engine strike for the same trap would halve the
+                // frames-to-disable). The layer stays dirty and surfaces
+                // as failed below; `strike_layer_exchange` there is
+                // token-guarded to a drop-disabled pass.
+                trapped.push(s.name.clone());
+            } else {
+                match self.engine.layer_state(&s.name) {
+                    Ok(Some(st)) if st == *s => {
+                        self.synced.insert(s.name.clone(), s.clone());
+                    }
+                    Ok(_) => {
+                        failed.push(s.name.clone());
+                    }
+                    Err(_) => {
+                        // The trapping read struck its attributed owner
+                        // inside the engine: mark the exchange struck so
+                        // no later read in this exchange re-strikes it.
+                        readback_struck = true;
+                        self.exchange_struck_seq = self.exchange_seq;
+                        trapped.push(s.name.clone());
+                    }
+                }
+            }
+        }
+        if !trapped.is_empty() {
+            // Trapping reads already struck their attributed owners inside
+            // the engine; re-issue the read trigger once (token-guarded)
+            // so any slot it disables drains here.
+            self.strike_layer_exchange();
+        }
+        if !failed.is_empty() {
+            // The sync above struck the wedger/owner for each rejected
+            // `setField` (the engine's layer-wedger tracking names the
+            // freezer), but the successful read-back just forgave that
+            // strike (`handler_ok` on the read's owner) — and a script
+            // that froze its *own* layer sync field would re-earn and
+            // re-forgive one strike per push forever, bailing every frame
+            // and freezing all scripts. Re-strike through the sync itself,
+            // with no intervening read-back to forgive: repeated syncs of
+            // the still-frozen field accumulate strikes on the tracked
+            // wedger (the freezer, here the owner itself) until the engine
+            // disables it; after which the layer takes the accept-as-synced
+            // branch above on this and later pushes. Bounded by the
+            // engine's disable threshold — a sync that starts landing
+            // (clean) stops mattering once its owner drains or the bound
+            // runs out, and the push still bails below.
+            // Wedger attribution is tied to the victim layer: each failed
+            // layer is re-struck with *single-layer* syncs, so a slot
+            // disabled by one of those syncs is the slot the engine's
+            // holder-wedge tracking struck for that layer (the tracked
+            // wedger that froze it, or its owner for a self-freeze) —
+            // never merely "some slot drained during the loop". The old
+            // batch sync plus any-new-disable treated an unrelated slot
+            // drained mid-loop (e.g. by a trapping sync's strike re-issue,
+            // which broke the loop before the real freezer accumulated
+            // its threshold) as the victim's wedger: the victim was
+            // tombstoned into `wedged_layers`, excluded from every later
+            // re-strike, and its pushes silently accepted while the
+            // still-enabled freezer was never struck again. Disables from
+            // a trapping sync are therefore recorded for no layer: that
+            // layer's re-strikes stop here and its attribution stays empty
+            // (it stays failed and is retried next push).
+            let failed_states: Vec<LayerState> = changed
+                .iter()
+                // Already-wedged layers need no further strikes: their
+                // freezer is disabled and the freeze is irreversible, so
+                // re-striking only re-accuses the tombstoned wedger.
+                .filter(|s| failed.contains(&s.name) && !self.wedged_layers.contains(&s.name))
+                .cloned()
+                .collect();
+            let mut wedger_candidates: HashMap<String, Vec<String>> = HashMap::new();
+            // Owner slots captured before any re-strike drains a slot: the
+            // wedger check below excludes exactly these, not every slot of
+            // the victim layer (a same-layer different-property freezer is
+            // a legitimate wedger on a multi-slot layer).
+            let owner_slots: HashMap<String, String> = failed_states
+                .iter()
+                .filter_map(|s| {
+                    self.layer_owner_slot(&s.name)
+                        .map(|owner| (s.name.clone(), owner))
+                })
+                .collect();
+            if !failed_states.is_empty() {
+                let mut trapped_layers: HashSet<String> = HashSet::new();
+                for _ in 0..HANDLER_ERROR_STRIKES {
+                    let mut any_owner_enabled = false;
+                    for state in &failed_states {
+                        if trapped_layers.contains(&state.name)
+                            || !self.layer_has_enabled_owner(&state.name)
+                        {
+                            continue;
+                        }
+                        any_owner_enabled = true;
+                        // Attribution is restricted to slots disabled BY this
+                        // single-layer sync call: drain any unattributed
+                        // pending disables first (from the batch sync / reads
+                        // above, or an earlier re-strike round), snapshot the
+                        // disabled set, then diff after this call's own drop.
+                        // A slot drained merely during the loop (pending from
+                        // before this sync) is never credited to this layer.
+                        self.drop_disabled_slots(DisableContext::LayerExchange);
+                        let disabled_before: HashSet<String> =
+                            self.disabled_slots.iter().cloned().collect();
+                        if self
+                            .engine
+                            .sync_layer_states(std::slice::from_ref(state))
+                            .is_err()
+                        {
+                            self.strike_layer_exchange();
+                            trapped_layers.insert(state.name.clone());
+                            continue;
+                        }
+                        self.drop_disabled_slots(DisableContext::LayerExchange);
+                        let drained: Vec<String> = self
+                            .disabled_slots
+                            .iter()
+                            .filter(|slot| !disabled_before.contains(*slot))
+                            .cloned()
+                            .collect();
+                        if !drained.is_empty() {
+                            wedger_candidates
+                                .entry(state.name.clone())
+                                .or_default()
+                                .extend(drained);
+                        }
+                    }
+                    if !any_owner_enabled {
+                        break;
+                    }
+                }
+            }
+            self.drop_disabled_slots(DisableContext::LayerExchange);
+            // Layers whose owner the strikes drained (a self-frozen layer's
+            // owner *is* the wedger) are accepted as synced, exactly like
+            // the no-enabled-owner branch above. So are layers whose wedger
+            // the strikes drained while the victim's own owner stayed
+            // enabled: the victim's `setField` failure is attributed to a
+            // non-owner slot disabled by this layer's own re-strike syncs
+            // (the tracked wedger), and the freeze is irreversible, so
+            // marking the snapshot synced lets later pushes proceed (each
+            // is accepted the same way via `wedged_layers`) instead of
+            // bailing every frame behind the victim — only the rest still
+            // failed.
+            let mut still_failed: Vec<String> = Vec::new();
+            for name in &failed {
+                let owner_enabled = self.layer_has_enabled_owner(name);
+                let wedger_disabled = wedger_disabled_for(
+                    &wedger_candidates,
+                    name,
+                    owner_slots.get(name).map(|s| s.as_str()),
+                );
+                if owner_enabled && !wedger_disabled && !self.wedged_layers.contains(name) {
+                    still_failed.push(name.clone());
+                } else if let Some(s) = changed.iter().find(|s| &s.name == name) {
+                    if owner_enabled && wedger_disabled && !self.wedged_layers.contains(name) {
+                        self.wedged_layers.push(name.clone());
+                    }
+                    self.synced.insert(name.clone(), s.clone());
+                }
+            }
+            failed = still_failed;
+        }
+        if failed.is_empty() && trapped.is_empty() {
+            Ok(())
+        } else {
+            let mut all_failed = trapped;
+            all_failed.extend(failed);
+            anyhow::bail!(
+                "scene {}: host sync of layer(s) {all_failed:?} failed (setField rejected)",
+                self.graph.scene_path
+            )
+        }
+    }
+
+    /// Records a strike against the slot a layer-exchange trap attributes to.
+    ///
+    /// `changed_layers` (collect) and `sync_layer_states` (`__sync`) surface
+    /// errors without striking, unlike `layer_state`/`layer_states`, whose
+    /// error paths record a handler strike against the attributed slot
+    /// (current-slot owner attribution from the collect/sync owner
+    /// resolution, not the last-running slot) and disable it at
+    /// `HANDLER_ERROR_STRIKES` / overrun threshold. Re-issuing the read here
+    /// therefore strikes the same trap the collect/sync just hit; its result
+    /// is discarded (the caller still propagates the original error), and any
+    /// slot the strike disabled is drained host-side. Once disabled, the
+    /// engine's collect/sync skip the tombstoned owner's layers, so the
+    /// exchange stops aborting. Residual: when no current-slot attribution
+    /// survives the trap, the engine falls back to its last-running slot —
+    /// a scenescript-crate fix (striking inside `changed_layers` /
+    /// `sync_layer_states` themselves) would be the exact equivalent.
+    fn strike_layer_exchange(&mut self) {
+        // One strike re-issue per exchange sequence: a second re-issue in
+        // the same step/apply re-hangs on the same layer and would add a
+        // second strike for one trap.
+        if self.exchange_struck_seq == self.exchange_seq {
+            self.drop_disabled_slots(DisableContext::LayerExchange);
+            return;
+        }
+        self.exchange_struck_seq = self.exchange_seq;
+        // Per-layer reads scan owner keys up to each layer's identity owner,
+        // so across every script layer the union scans (nearly) every slot
+        // key the way collect/sync's owner loop does — a single
+        // `layer_states()` pass breaks at the first identity match per
+        // layer and can miss a trapping `thisLayer` read on a later slot.
+        // Stop at the first error: its wrapper already struck the blamed
+        // slot. Residual: a trapping slot owning no script layer at all,
+        // after every identity owner, is still only reached by the crate's
+        // collect/sync loops (the exact fix lives in the engine's owner
+        // resolution, outside this module).
+        for (_, key) in &self.script_layers {
+            // Disabled-owner layers are skipped everywhere (collect
+            // semantics): reading them only re-traps on a tombstoned
+            // owner's `thisLayer`, wasting the recovery budget.
+            if !self.layer_has_enabled_owner(key) {
+                continue;
+            }
+            if self.engine.layer_state(key).is_err() {
+                break;
+            }
+        }
+        // No unattributed fallback read: once every enabled-owner layer
+        // reads clean, a whole-set `layer_states()` trap can only be
+        // attributed by the engine to its last-running slot — striking
+        // that slot for an ownerless layer's trap disables an innocent
+        // script. Unattributed strikes are ignored here until the engine
+        // surfaces them as such (the crates-side ownerless-`__sync` fix).
+        self.drop_disabled_slots(DisableContext::LayerExchange);
+    }
+
+    /// Partial pull salvage: a collect/step trap loses the writes the
+    /// scripts made before the trapping layer in that throw. Re-read
+    /// per layer in registration order (enabled-owner layers only —
+    /// disabled owners are skipped everywhere, and reading one would
+    /// stop the salvage at its trap) up to the first trap and apply
+    /// those writes now, so script writes from this frame are not
+    /// dropped just because a later layer traps. The trapping read
+    /// strikes its attributed owner inside the engine, exactly once:
+    /// marking the exchange struck here suppresses the callers'
+    /// `strike_layer_exchange` re-read, which would otherwise strike
+    /// the same trap a second time and halve the frames-to-disable.
+    fn partial_pull_layers(&mut self) {
+        let mut partial: Vec<LayerState> = Vec::new();
+        for (_, key) in &self.script_layers {
+            if !self.layer_has_enabled_owner(key) {
+                continue;
+            }
+            match self.engine.layer_state(key) {
+                Ok(Some(state)) => {
+                    if self.synced.get(&state.name) != Some(&state) {
+                        partial.push(state);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.exchange_struck_seq = self.exchange_seq;
+                    break;
+                }
+            }
+        }
+        if !partial.is_empty() {
+            self.apply_pulled(partial);
+        }
     }
 
     /// `thisLayer` write-back: applies layers whose script-side state changed since the last sync.
     fn pull_layers(&mut self) -> anyhow::Result<usize> {
-        let changed = self.engine.changed_layers()?;
+        let changed = match self.engine.changed_layers() {
+            Ok(changed) => changed,
+            Err(err) => {
+                self.partial_pull_layers();
+                self.strike_layer_exchange();
+                return Err(err);
+            }
+        };
+        // A successful collect can still disable a collect-wedged owner
+        // inside the engine (per-layer isolation: the other layers come
+        // back Ok). Drain those slots now, with layer-exchange attribution
+        // (their timers keep running engine-side, so they stay
+        // timer-active): deferring the drain to the next frame-step drain
+        // would stamp them `DisableContext::Frame`, and a sole such slot
+        // would then stop stepping entirely (`wants_script_frames` false)
+        // with its timers never firing again.
+        self.drop_disabled_slots(DisableContext::LayerExchange);
         Ok(self.apply_pulled(changed))
     }
 
+    /// Load-time pull that degrades per script instead of failing the whole
+    /// scene: a pull error logs, drops whatever slots the engine disabled
+    /// while failing, and load continues with the remaining scripts.
+    fn pull_layers_best_effort(&mut self, context: &str) {
+        if let Err(err) = self.pull_layers() {
+            tracing::warn!(
+                "scene {}: pulling script layers after {context} failed: {err}; \
+                 disabling the failing script(s) and continuing the load",
+                self.graph.scene_path
+            );
+            self.drop_disabled_slots(DisableContext::Frame);
+        }
+    }
+
     /// Applies script-side layer changes to the graph; layers equal to the synced copy are
-    /// skipped (compared in place).
+    /// skipped (compared in place). Fields the script actually changed versus the last synced
+    /// copy are marked script-owned (see `preserve_script_owned_layers`), and the bound slot
+    /// of each changed field is re-synced from the graph: a script writing its own bound
+    /// property through `thisLayer` does not change the engine's returned slot value, so
+    /// without this the slot re-apply would overwrite the pulled write with the stale value.
     fn apply_pulled(&mut self, layers: Vec<LayerState>) -> usize {
         let mut applied = 0;
         self.reapply_all |= !layers.is_empty();
         for s in layers {
             if self.synced.get(&s.name) == Some(&s) {
                 continue;
+            }
+            let previous = self.synced.get(&s.name).cloned();
+            // Only write text back (and only mark script-owned text) when
+            // the layer this state resolved to (`find_layer`) is itself a
+            // text layer. A picture layer's `thisLayer.text` is script
+            // scratch state, not graph text: marking it script-owned (or
+            // applying it via `find_text_layer` below) handed it to a
+            // same-named text layer, overwriting e.g. a clock that shares
+            // its name with a picture.
+            let layer_is_text = self.graph.find_layer(&s.name).is_some_and(|li| {
+                matches!(self.graph.layers[li].kind, SceneLayerKind::Text { .. })
+            });
+            let mut changed_props: Vec<ScriptProperty> = Vec::new();
+            if let Some(prev) = &previous {
+                let mut mark = |field: &'static str, prop: ScriptProperty, changed: bool| {
+                    if changed {
+                        self.script_owned_fields.insert((s.name.clone(), field));
+                        changed_props.push(prop);
+                    }
+                };
+                mark("origin", ScriptProperty::Origin, s.origin != prev.origin);
+                mark("scale", ScriptProperty::Scale, s.scale != prev.scale);
+                mark("angles", ScriptProperty::Angles, s.angles != prev.angles);
+                mark("size", ScriptProperty::Size, s.size != prev.size);
+                mark("color", ScriptProperty::Color, s.color != prev.color);
+                mark("alpha", ScriptProperty::Alpha, s.alpha != prev.alpha);
+                mark(
+                    "visible",
+                    ScriptProperty::Visible,
+                    s.visible != prev.visible,
+                );
+                mark(
+                    "text",
+                    ScriptProperty::Text,
+                    layer_is_text && s.text != prev.text,
+                );
             }
             if self.graph.apply_layer_state(
                 &s.name,
@@ -842,11 +2147,34 @@ impl SceneRuntime {
             ) {
                 applied += 1;
             }
-            self.graph.apply_layer_text(&s.name, &s.text);
+            if layer_is_text {
+                self.graph.apply_layer_text(&s.name, &s.text);
+            }
             match self.synced.get_mut(&s.name) {
-                Some(cur) => *cur = s,
+                Some(cur) => *cur = s.clone(),
                 None => {
-                    self.synced.insert(s.name.clone(), s);
+                    self.synced.insert(s.name.clone(), s.clone());
+                }
+            }
+            // Sync only the fields this pull changed, from the graph values just applied.
+            for prop in changed_props {
+                let slot_key = format!("{}/{}", s.name, prop.as_str());
+                if !self.registered_slots.contains(&slot_key) {
+                    continue;
+                }
+                let li = if prop == ScriptProperty::Text {
+                    self.graph.find_text_layer(&s.name)
+                } else {
+                    self.graph.find_layer(&s.name)
+                };
+                if let Some(value) = li.and_then(|li| self.graph.property_value_string(li, prop)) {
+                    self.slot_values.insert(slot_key.clone(), value.clone());
+                    // Sync the engine's own `currentValue` too, typed per property kind:
+                    // `slot_values` alone leaves the script reading its stale bound
+                    // value on the next frame.
+                    if let Err(err) = set_slot_typed(&self.engine, &slot_key, prop, &value) {
+                        tracing::warn!("scene {}: {slot_key}: {err}", self.graph.scene_path);
+                    }
                 }
             }
         }
@@ -856,9 +2184,13 @@ impl SceneRuntime {
 
 /// Field-by-field comparison of a graph layer with a script-side state.
 fn layer_equals(l: &SceneLayer, st: &LayerState) -> bool {
+    // Text equality is per-layer-class: only a text layer's graph text must
+    // match the synced text. A non-text layer's synced `text` is the
+    // script's own `thisLayer.text` value — requiring it empty there made
+    // every push re-send the layer (and erase `thisLayer.text`) each frame.
     let text_eq = match &l.kind {
         SceneLayerKind::Text { text, .. } => *text == st.text,
-        _ => st.text.is_empty(),
+        _ => true,
     };
     text_eq
         && l.transform.origin.to_array() == st.origin
@@ -994,6 +2326,64 @@ mod tests {
         assert_eq!(initial_value_expr(None, "x"), r#""x""#);
         assert_eq!(initial_value_expr(None, "0.3"), "0.3");
         assert_eq!(initial_value_expr(None, "0.5 0 1"), "new Vec3(0.5, 0, 1)");
+        // Effect-visibility slots are booleans: their authored initial
+        // parses as a JS boolean, never a truthy "false" string.
+        assert_eq!(
+            initial_prop_for_slot("effectvisible.0", None),
+            Some(Visible)
+        );
+        assert_eq!(
+            initial_value_expr(initial_prop_for_slot("effectvisible.2", None), "false"),
+            "false"
+        );
+        assert_eq!(
+            initial_value_expr(initial_prop_for_slot("effectvisible.2", None), "true"),
+            "true"
+        );
+        assert_eq!(initial_prop_for_slot("effectvisible.x", None), None);
+        assert_eq!(initial_prop_for_slot("alpha", Some(Alpha)), Some(Alpha));
+    }
+
+    #[test]
+    fn wedger_attribution_is_tied_to_the_victim_layer() {
+        // A slot disabled by some *other* layer's re-strike syncs, or by a
+        // trapping sync recorded for no layer, is not this victim's
+        // wedger — crediting it tombstoned the victim while the real
+        // freezer stayed enabled and unstruck.
+        let mut candidates: HashMap<String, Vec<String>> = HashMap::new();
+        assert!(!wedger_disabled_for(
+            &candidates,
+            "Victim",
+            Some("Victim/scale")
+        ));
+        candidates.insert("Other".into(), vec!["Unrelated/scale".into()]);
+        assert!(
+            !wedger_disabled_for(&candidates, "Victim", Some("Victim/scale")),
+            "another layer's drained slot must not wedge the victim"
+        );
+        candidates.insert("Victim".into(), vec!["Victim/scale".into()]);
+        assert!(
+            !wedger_disabled_for(&candidates, "Victim", Some("Victim/scale")),
+            "the victim's own owner is a self-freeze, not a wedger"
+        );
+        // A same-layer slot on a different property can be the freezer of a
+        // multi-slot layer: only the owner slot is excluded, so it counts.
+        candidates
+            .get_mut("Victim")
+            .unwrap()
+            .push("Victim/alpha".into());
+        assert!(
+            wedger_disabled_for(&candidates, "Victim", Some("Victim/scale")),
+            "a same-layer non-owner slot drained by the syncs is its wedger"
+        );
+        candidates
+            .get_mut("Victim")
+            .unwrap()
+            .push("Bad/alpha".into());
+        assert!(
+            wedger_disabled_for(&candidates, "Victim", Some("Victim/scale")),
+            "a non-owner drained by the victim's own syncs is its wedger"
+        );
     }
 
     #[test]
@@ -1341,6 +2731,33 @@ mod tests {
     }
 
     #[test]
+    fn cursor_handler_writes_before_throwing_are_pulled_before_the_error_surfaces() {
+        let t = TempDir::new("cursor-throw");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 10, "height": 10 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{ "general": { "orthogonalprojection": { "width": 1000, "height": 500 } }, "objects": [
+                { "name": "C", "image": "models/solid.json",
+                  "origin": { "script": "export function cursorClick(e) { thisLayer.origin = new Vec3(e.x, e.y, 0); while (true) {} }", "value": "0 0 0" } } ] }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, [2000.0, 1000.0]).unwrap();
+        // The handler writes its layer, then overruns its budget, so the
+        // dispatch surfaces an Err: the write must still be pulled into the
+        // graph before that error propagates (a per-handler throw alone is
+        // caught inside the engine and returns Ok, never reaching this path).
+        let result = rt.dispatch_cursor(CursorEventKind::Click, [0.1, 0.2]);
+        assert!(result.is_err(), "the handler error still propagates");
+        assert_eq!(
+            layer(&rt, "C").transform.origin.to_array(),
+            [100.0, 400.0, 0.0],
+            "thisLayer writes made before the failure are salvaged, not lost"
+        );
+    }
+
+    #[test]
     fn camera_and_particles_step() {
         let t = TempDir::new("camera");
         t.write(
@@ -1414,8 +2831,8 @@ mod tests {
         let names: Vec<&str> = plans.iter().map(|p| p.object_name.as_str()).collect();
         assert_eq!(names, ["Ambience", "Rain"]);
         assert!((plans[0].volume - 0.4).abs() < 1e-6);
-        assert_eq!(plans[0].mode, SoundPlaybackMode::Loop);
-        assert_eq!(plans[1].mode, SoundPlaybackMode::Random);
+        assert_eq!(plans[0].mode, truongpaper_audio::SoundPlaybackMode::Loop);
+        assert_eq!(plans[1].mode, truongpaper_audio::SoundPlaybackMode::Random);
         assert!(plans[1].path.starts_with("sounds/r"));
 
         let pick = |seed| {
@@ -1628,6 +3045,244 @@ mod tests {
             .diagnostics()
             .iter()
             .any(|d| d.contains("threw on every frame")));
+    }
+
+    #[test]
+    fn collect_wedged_sole_slot_drains_timer_active_on_pull_success() {
+        let t = TempDir::new("collectwedged");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Bad", "image": "models/solid.json", "origin": "0 0 0",
+                "alpha": { "script": "export function update(v) { thisLayer.origin = new Proxy({}, { getOwnPropertyDescriptor() { throw new Error('wedge'); } }); return v; }", "value": 1 } } ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        assert_eq!(rt.script_slots().len(), 1, "{:?}", rt.script_slots());
+        // Each successful pull collects past the wedged layer (per-layer
+        // isolation) and strikes its owner; at the threshold the engine
+        // disables it while still returning Ok.
+        for _ in 0..16 {
+            rt.pull_layers().expect("wedged collect isolates per layer");
+            if rt.script_slots().is_empty() {
+                break;
+            }
+        }
+        assert!(
+            rt.script_slots().is_empty(),
+            "the wedged sole slot must be drained by the pull itself: {:?}",
+            rt.script_slots()
+        );
+        assert!(
+            rt.timer_active_slots.iter().any(|s| s == "Bad/alpha"),
+            "pull-drained slot stays timer-active so its timers keep stepping: {:?}",
+            rt.timer_active_slots
+        );
+        assert!(rt.wants_script_frames());
+        assert!(rt
+            .diagnostics()
+            .iter()
+            .any(|d| d.contains("layer read/sync trapped")));
+    }
+
+    #[test]
+    fn self_frozen_layer_sync_field_disables_the_freezer_and_unwedges_step() {
+        let t = TempDir::new("selffreeze");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Bad", "image": "models/solid.json", "origin": "0 0 0",
+                "alpha": { "script": "let n = 1; export function update(v) { Object.freeze(thisLayer); return ++n; }", "value": 1 } },
+              { "name": "Still", "image": "models/solid.json", "origin": "0 0 0",
+                "scale": { "script": "export function update(v) { return new Vec3(2, 2, 2); }", "value": "1 1 1" } } ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        assert_eq!(rt.script_slots().len(), 2, "{:?}", rt.script_slots());
+        // Bad freezes its own layer on the first update; every later push
+        // then has its `setField` rejected. The read-back strikes must not
+        // be forgiven by the successful reads: the freezer (owner here)
+        // disables at threshold and pushes stop bailing, so Still keeps
+        // stepping instead of every script freezing behind the bail.
+        for _ in 0..8 {
+            step(&mut rt);
+        }
+        assert!(
+            !rt.script_slots().contains(&"Bad/alpha".to_string()),
+            "the self-freezing slot must be disabled: {:?}",
+            rt.script_slots()
+        );
+        assert!(
+            rt.script_slots().contains(&"Still/scale".to_string()),
+            "the innocent slot stays registered: {:?}",
+            rt.script_slots()
+        );
+        assert_eq!(layer(&rt, "Still").transform.scale.x, 2.0);
+        assert!(
+            rt.push_layers().is_ok(),
+            "pushes no longer bail every frame once the freezer is drained"
+        );
+    }
+
+    #[test]
+    fn frozen_by_another_script_layer_is_accepted_once_the_wedger_is_disabled() {
+        let t = TempDir::new("wedgervictim");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Bad", "image": "models/solid.json", "origin": "0 0 0",
+                "alpha": { "script": "let done = false; let n = 1; export function update(v) { if (!done) { done = true; Object.freeze(thisScene.getLayer('Victim')); } return ++n; }", "value": 1 } },
+              { "name": "Victim", "image": "models/solid.json", "origin": "0 0 0",
+                "scale": { "script": "let n = 1; export function update(v) { return new Vec3(++n, ++n, ++n); }", "value": "1 1 1" } } ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        assert_eq!(rt.script_slots().len(), 2, "{:?}", rt.script_slots());
+        // Bad freezes Victim's layer; every host push to Victim is then
+        // rejected. The re-strike syncs must disable the wedger (Bad), not
+        // the victim's owner, and the victim layer must then be accepted as
+        // synced so pushes stop bailing and Victim keeps stepping.
+        for _ in 0..10 {
+            step(&mut rt);
+        }
+        assert!(
+            !rt.script_slots().contains(&"Bad/alpha".to_string()),
+            "the freezing wedger slot must be disabled: {:?}",
+            rt.script_slots()
+        );
+        assert!(
+            rt.script_slots().contains(&"Victim/scale".to_string()),
+            "the victim owner stays registered: {:?}",
+            rt.script_slots()
+        );
+        assert!(
+            rt.push_layers().is_ok(),
+            "pushes no longer bail every frame once the wedger is drained"
+        );
+        let before = layer(&rt, "Victim").transform.scale.x;
+        step(&mut rt);
+        assert!(
+            layer(&rt, "Victim").transform.scale.x > before,
+            "the victim script keeps stepping after the wedger drained ({} -> {})",
+            before,
+            layer(&rt, "Victim").transform.scale.x
+        );
+        assert!(rt.push_layers().is_ok(), "later pushes stay accepted");
+    }
+
+    #[test]
+    fn pulled_thislayer_write_to_own_bound_property_survives_reapply() {
+        let t = TempDir::new("pulled-visible");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Gate", "image": "models/solid.json", "origin": "0 0 0",
+                "visible": { "script": "export function update(v) { thisLayer.visible = false; return v; }", "value": true } }
+            ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        step(&mut rt);
+        assert!(!layer(&rt, "Gate").visible, "pulled write applies");
+        step(&mut rt);
+        assert!(
+            !layer(&rt, "Gate").visible,
+            "slot re-apply must not overwrite the pulled write with the stale return value"
+        );
+    }
+
+    #[test]
+    fn settle_skips_scripts_while_paused() {
+        let t = TempDir::new("paused-settle");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Count", "image": "models/solid.json", "origin": "0 0 0",
+                "alpha": { "script": "let n = 0; export function update(v) { n += 1; return n; }", "value": 1 } }
+            ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        step(&mut rt);
+        assert_eq!(layer(&rt, "Count").alpha, 2.0);
+        rt.set_paused(true);
+        rt.apply_user_properties("{}").unwrap();
+        // The property change re-resolved the bound alpha to its scene value (1); a settle
+        // frame would have run the script again and left 3 there.
+        assert_eq!(
+            layer(&rt, "Count").alpha,
+            1.0,
+            "paused settle must not fabricate a frame"
+        );
+        rt.set_paused(false);
+        step(&mut rt);
+        assert_eq!(
+            layer(&rt, "Count").alpha,
+            3.0,
+            "exactly one more update ran"
+        );
+    }
+
+    #[test]
+    fn effectvisible_results_apply_to_graph_effect_visibility() {
+        let t = TempDir::new("fxvisible");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Fx", "image": "models/solid.json", "origin": "0 0 0",
+                "effects": [ { "file": "effects/fx.json",
+                  "visible": { "script": "export function update(v) { return false; }", "value": true } } ] }
+            ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        step(&mut rt);
+        let fx = layer(&rt, "Fx");
+        assert_eq!(fx.effects.len(), 1);
+        assert!(
+            !fx.effects[0].visible.default_value(),
+            "effectvisible result must reach the graph, not be discarded"
+        );
+        assert!(
+            rt.effect_render_epoch() > 0,
+            "the host must learn to reload the renderer"
+        );
     }
 
     #[test]

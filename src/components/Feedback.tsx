@@ -1,79 +1,893 @@
 // Toast stack and confirm dialog. Mount <FeedbackHost /> once per window.
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
-import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
-import { TOAST_ERROR_MS, TOAST_MS, useFeedback, type Toast } from '../store/feedback';
+import { useModalFocus } from '../lib/useModalFocus';
+import { CancelledError, TOAST_ERROR_MS, TOAST_MS, toast, useFeedback, type ConfirmRequest, type Toast } from '../store/feedback';
+import { useAppStore, type PendingUntrustedApplication } from '../store/useAppStore';
+import type { WallpaperSource } from '../types/ipc';
 
-const ToastItem: React.FC<{ toast: Toast }> = ({ toast }) => {
-  const dismiss = useFeedback((s) => s.dismiss);
+/** At most this many toasts on screen; the rest wait their turn in the queue below. */
+const MAX_VISIBLE_TOASTS = 3;
+
+/** Safe entry guards for store-seeded values: external setState can publish
+ *  non-arrays, null/foreign entries, throwing getters, or NaN ids. Every
+ *  render path below validates before dereferencing, and invalid entries
+ *  are skipped (never rendered, never thrown over). */
+const safeToastId = (entry: unknown): number | null => {
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    const id = (entry as { id?: unknown }).id;
+    return typeof id === 'number' && Number.isFinite(id) ? id : null;
+  } catch { return null; }
+};
+// Snapshot-at-validation: every field is read ONCE into a plain copy of
+// primitives, so a foreign entry whose getters return different (or
+// throwing) values on re-read cannot pass validation and then change shape
+// at render. Render paths only ever see these plain copies.
+const snapshotToast = (entry: unknown): Toast | null => {
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    const t = entry as Toast;
+    const id = t.id;
+    if (typeof id !== 'number' || !Number.isFinite(id)) return null;
+    const message = t.message;
+    if (typeof message !== 'string') return null;
+    const tone = t.tone;
+    if (tone !== 'info' && tone !== 'success' && tone !== 'error') return null;
+    const undo = t.undo;
+    if (undo !== undefined && typeof undo !== 'function') return null;
+    return undo !== undefined ? { id, message, tone, undo } : { id, message, tone };
+  } catch { return null; }
+};
+const isValidToast = (entry: unknown): entry is Toast => snapshotToast(entry) !== null;
+// Deduped by finite id within the batch (first wins): duplicate-id entries
+// never both enter the host queue / banner (seen-sets stay aligned).
+const safeToasts = (list: unknown): Toast[] => {
+  try {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set<number>();
+    const out: Toast[] = [];
+    for (const entry of list) {
+      const snap = snapshotToast(entry);
+      if (!snap || seen.has(snap.id)) continue;
+      seen.add(snap.id);
+      out.push(snap);
+    }
+    return out;
+  } catch { return []; }
+};
+/** Single-read confirm snapshot: the id and the render shape are decided by
+ *  ONE pass over the entry, so a malformed entry's authoritative id (used
+ *  for eviction) can never be a different read than the validation that
+ *  rejected it (a per-read-varying getter could otherwise pair one read's
+ *  id with another read's fields). */
+const snapshotConfirmEntry = (entry: unknown): { snapshot: ConfirmRequest | null; id: number | null } => {
+  // The id is read in its OWN guarded pass and preserved even when a LATER
+  // field getter throws (mirroring the store's safeConfirmSnapshot): losing
+  // it made eviction skip `answer(id)` promotion and identity-clear the
+  // entry instead, settling queued confirms `false` rather than promoting
+  // the queue head. A later-field throw yields the preserved id with a
+  // null snapshot so eviction can still answer by that id.
+  let r: ConfirmRequest;
+  let id: number;
+  try {
+    if (!entry || typeof entry !== 'object') return { snapshot: null, id: null };
+    r = entry as ConfirmRequest;
+    const readId = r.id;
+    if (typeof readId !== 'number' || !Number.isFinite(readId)) return { snapshot: null, id: null };
+    id = readId;
+  } catch { return { snapshot: null, id: null }; }
+  try {
+    const title = r.title;
+    const confirmLabel = r.confirmLabel;
+    if (typeof title !== 'string' || typeof confirmLabel !== 'string') return { snapshot: null, id };
+    const message = r.message;
+    if (message !== undefined && typeof message !== 'string') return { snapshot: null, id };
+    // resolve is read in its OWN guarded pass: a throwing resolve getter
+    // must not null an otherwise-valid confirm (the store ignores
+    // entry.resolve) — unreadable reads as missing, like a non-function.
+    let resolve: unknown;
+    try { resolve = r.resolve; } catch { resolve = undefined; }
+    return { snapshot: { id, title, message, confirmLabel, resolve: typeof resolve === 'function' ? (resolve as (ok: boolean) => void) : () => {} }, id };
+  } catch { return { snapshot: null, id }; }
+};
+// Strict pending validation, snapshotted: non-empty ids, and a
+// kind-specific source id (workshop sources must name THIS wallpaper;
+// playlist sources must name a playlist; photo_api carries no id).
+const snapshotPending = (entry: unknown): PendingUntrustedApplication | null => {
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    const p = entry as PendingUntrustedApplication;
+    const wallpaperId = p.wallpaperId;
+    const monitorId = p.monitorId;
+    if (typeof wallpaperId !== 'string' || !wallpaperId.trim() || typeof monitorId !== 'string' || !monitorId.trim()) return null;
+    const sourceRaw = p.source as { kind?: unknown; wallpaperId?: unknown; playlistId?: unknown } | null | undefined;
+    if (!sourceRaw || typeof sourceRaw !== 'object') return null;
+    let source: WallpaperSource;
+    if (sourceRaw.kind === 'workshop') {
+      const sid = sourceRaw.wallpaperId;
+      if (typeof sid !== 'string' || !sid.trim() || sid !== wallpaperId) return null;
+      source = { kind: 'workshop', wallpaperId: sid };
+    } else if (sourceRaw.kind === 'playlist') {
+      const sid = sourceRaw.playlistId;
+      if (typeof sid !== 'string' || !sid.trim()) return null;
+      source = { kind: 'playlist', playlistId: sid };
+    } else if (sourceRaw.kind === 'photo_api') {
+      source = { kind: 'photo_api' };
+    } else {
+      return null;
+    }
+    const fingerprint = p.fingerprint;
+    if (fingerprint !== undefined && fingerprint !== null && typeof fingerprint !== 'string') return null;
+    const expectedFingerprint = p.expectedFingerprint;
+    if (expectedFingerprint !== undefined && expectedFingerprint !== null && typeof expectedFingerprint !== 'string') return null;
+    const applySeq = p.applySeq;
+    const probeParked = p.probeParked;
+    return {
+      wallpaperId, monitorId, source, fingerprint, expectedFingerprint,
+      ...(typeof applySeq === 'number' && Number.isFinite(applySeq) ? { applySeq } : {}),
+      ...(typeof probeParked === 'boolean' ? { probeParked } : {}),
+    };
+  } catch { return null; }
+};
+/** Title lookup with own-property reads only: an inherited title (or a
+ *  throwing getter) never poses as this wallpaper's title. */
+const safeWallpaperTitle = (list: unknown, wallpaperId: string): string | undefined => {
+  try {
+    if (!Array.isArray(list)) return undefined;
+    for (const w of list) {
+      try {
+        if (!w || typeof w !== 'object') continue;
+        if (!Object.hasOwn(w, 'wallpaperId')) continue;
+        if ((w as { wallpaperId?: unknown }).wallpaperId !== wallpaperId) continue;
+        if (!Object.hasOwn(w, 'title')) return undefined;
+        const title = (w as { title?: unknown }).title;
+        return typeof title === 'string' && title.length > 0 ? title : undefined;
+      } catch { continue; }
+    }
+  } catch { /* foreign list: no title */ }
+  return undefined;
+};
+
+/** Seeded-store dispatch guards: a foreign store replacement (non-function
+ *  or throwing `push`/`dismiss`/`answer`, a throwing slot getter, a revoked
+ *  proxy error) must degrade silently instead of escaping into click/timer/
+ *  async handlers and crashing the host. */
+const safeToastSuccess = (message: string): void => {
+  try { toast.success(message); } catch { /* toast dispatch guarded */ }
+};
+const safeToastError = (err: unknown, prefix?: string): void => {
+  try { toast.error(err, prefix); } catch { /* toast dispatch guarded */ }
+};
+const isCancelledError = (err: unknown): boolean => {
+  try { return err instanceof CancelledError; } catch { return false; }
+};
+const safeErrorText = (err: unknown): string => {
+  try {
+    if (err instanceof Error) {
+      try {
+        const message: unknown = err.message;
+        return typeof message === 'string' ? message : 'Unknown error';
+      } catch { return 'Unknown error'; }
+    }
+  } catch { return 'Unknown error'; }
+  try { return String(err); } catch { return 'Unknown error'; }
+};
+const safePendingSlot = (): PendingUntrustedApplication | null => {
+  try { return snapshotPending(useAppStore.getState().pendingUntrustedApplication); } catch { return null; }
+};
+const safeFeedbackState = (): ReturnType<typeof useFeedback.getState> | null => {
+  try { return useFeedback.getState(); } catch { return null; }
+};
+const safeAppState = (): ReturnType<typeof useAppStore.getState> | null => {
+  try { return useAppStore.getState(); } catch { return null; }
+};
+/** Guarded zustand selectors: the slot read itself happens inside try, so a
+ *  throwing getter on the store state (foreign seeded state) degrades to
+ *  the fallback instead of crashing render — render must never throw on a
+ *  malformed store, and every slot read in this file routes through here
+ *  (or through the guarded getState() helpers above for dispatches). */
+const selectFeedback = <T,>(pick: (s: ReturnType<typeof useFeedback.getState>) => T, fallback: T) =>
+  (s: ReturnType<typeof useFeedback.getState>): T => { try { return pick(s); } catch { return fallback; } };
+const selectApp = <T,>(pick: (s: ReturnType<typeof useAppStore.getState>) => T, fallback: T) =>
+  (s: ReturnType<typeof useAppStore.getState>): T => { try { return pick(s); } catch { return fallback; } };
+
+/** Last known pointer position, tracked from module load so a toast/banner
+ *  mounting under a stationary cursor (promotion from the queue, replacement
+ *  in the same slot) can tell it is already hovered without a mouseenter. */
+let lastKnownPointer: { x: number; y: number } | null = null;
+try {
+  if (typeof window !== 'undefined') {
+    window.addEventListener('mousemove', (event) => { lastKnownPointer = { x: event.clientX, y: event.clientY }; }, { passive: true });
+  }
+} catch { /* pointer tracking unavailable */ }
+
+/** Whether the last pointer is over `el`: elementFromPoint decides first
+ *  (inside → true, a definitive outside hit → false); only a null/html/body
+ *  or ancestor-of-el hit is inconclusive and falls through to bounds. The
+ *  bounds fallback requires the point inside the rect on ALL edges, with
+ *  rounded corners approximated by radius: an ancestor hit in a corner
+ *  cutout (inside the rect, outside the painted corner) is NOT hover, and
+ *  an ancestor hit with the point outside the rect is false — neither may
+ *  leave a stale hover record stuck true. */
+function pointerInsideElement(el: HTMLElement, point: { x: number; y: number } | null, fallback: boolean): boolean {
+  if (!point) return fallback;
+  const { x, y } = point;
+  try {
+    const at = document.elementFromPoint?.(x, y);
+    if (at && el.contains(at)) return true;
+    if (at && at !== document.documentElement && at !== document.body && !at.contains(el)) return false;
+    // null / html / body / ancestor of el: inconclusive, bounds decide.
+  } catch { /* elementFromPoint unavailable: bounds decide */ }
+  const rect = el.getBoundingClientRect?.();
+  if (!rect || !(rect.width > 0 || rect.height > 0)) return fallback;
+  if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) return false;
+  let radius = 8;
+  try {
+    const parsed = parseFloat(getComputedStyle(el).borderRadius);
+    if (Number.isFinite(parsed)) radius = parsed;
+  } catch { /* keep the approx radius */ }
+  radius = Math.max(0, Math.min(radius, rect.width / 2, rect.height / 2));
+  if (radius > 0) {
+    const corner = (cx: number, cy: number) => (x - cx) ** 2 + (y - cy) ** 2 > radius ** 2;
+    if (x < rect.left + radius && y < rect.top + radius && corner(rect.left + radius, rect.top + radius)) return false;
+    if (x >= rect.right - radius && y < rect.top + radius && corner(rect.right - radius, rect.top + radius)) return false;
+    if (x < rect.left + radius && y >= rect.bottom - radius && corner(rect.left + radius, rect.bottom - radius)) return false;
+    if (x >= rect.right - radius && y >= rect.bottom - radius && corner(rect.right - radius, rect.bottom - radius)) return false;
+  }
+  return true;
+}
+
+const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void; stackSignature?: string }> = ({ toast, onDismiss: dismissAtRaw, stackSignature }) => {
+  // Snapshot ONCE: every field read below (effect deps/arm, render, Undo)
+  // uses this plain copy, so a foreign entry whose getters throw or change
+  // shape on re-read can never crash a hook or handler after validation.
+  const snap = snapshotToast(toast);
+  // Safe-call wrapper: a foreign/non-function dismiss (or one that throws)
+  // must never escape into timer/click handlers.
+  const dismissAt = useCallback((id: number) => {
+    try { if (typeof dismissAtRaw === 'function') dismissAtRaw(id); } catch { /* dismiss guarded */ }
+  }, [dismissAtRaw]);
+  // Dismiss by this toast's ID (via ref, so the auto-dismiss timer never
+  // re-arms on a shift): an index captured at render goes stale when an
+  // earlier toast is dismissed first, and two timers expiring in the same
+  // tick would splice by pre-removal indexes — removing the WRONG toast
+  // while the expired one stayed mounted with its timer already consumed.
+  const idRef = useRef<number | null>(snap?.id ?? null);
+  idRef.current = snap?.id ?? null;
+  const dismissSelf = useCallback(() => {
+    const id = idRef.current;
+    if (id !== null) dismissAt(id);
+  }, [dismissAt]);
   const hovered = useRef(false);
+  const focused = useRef(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const undoRef = useRef<HTMLButtonElement>(null);
+  const [undoing, setUndoing] = useState(false);
+  const undoingRef = useRef(false);
+  // Away during the undo flight (pointer/wheel/focus outside the toast)
+  // cancels the failure refocus below.
+  const undoAwayRef = useRef(false);
   useEffect(() => {
+    if (!undoing) return;
+    const onAway = (event: Event) => {
+      const target = event.target;
+      const away = !(target instanceof Node && rootRef.current?.contains(target));
+      undoAwayRef.current = away;
+      // Clear the focus record too: leaving it stale-true would re-arm the
+      // auto-dismiss forever (hover/focus pause) and block queue promotion.
+      if (away) focused.current = false;
+    };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onAway, true);
+    document.addEventListener('focusin', onAway, true);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('focusin', onAway, true);
+    };
+  }, [undoing]);
+  // Mount/promotion under a stationary cursor fires no mouseenter: recompute
+  // hover from the last known pointer (elementFromPoint/bounds) on mount.
+  useEffect(() => {
+    const sample = () => {
+      if (rootRef.current) hovered.current = pointerInsideElement(rootRef.current, lastKnownPointer, hovered.current);
+    };
+    sample();
+    // The entrance animation (toast-in, 140ms) still has the toast shifted
+    // at mount, so a stationary cursor over its settled spot can miss the
+    // first sample: re-sample once the entrance has settled.
+    const timer = window.setTimeout(sample, 140);
+    // Pointer moves re-sample against the live point (elementFromPoint
+    // under the cursor): the mouseenter/leave pair alone misses moves
+    // where the STACK shifts under a cursor that is already inside,
+    // stale-true hover pinning the toast forever (or stale-false
+    // dismissing it while hovered).
+    const onPointerMove = (event: PointerEvent) => {
+      lastKnownPointer = { x: event.clientX, y: event.clientY };
+      if (rootRef.current) hovered.current = pointerInsideElement(rootRef.current, lastKnownPointer, hovered.current);
+    };
+    document.addEventListener('pointermove', onPointerMove, { passive: true });
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('pointermove', onPointerMove);
+    };
+    // stackSignature changes whenever the visible stack's ids change
+    // (a dismissal above shifts this toast under a stationary cursor):
+    // re-sample on mount AND on every stack layout change.
+  }, [stackSignature]);
+  useEffect(() => {
+    // Pause auto-dismiss while an Undo is in flight: the timer must not take the
+    // toast away underneath the pending undo.
+    if (undoing) return;
     let timer: number;
     const arm = () => {
       timer = window.setTimeout(() => {
-        // Keep it while the pointer is over it, then give a short grace period.
-        if (hovered.current) arm(); else dismiss(toast.id);
-      }, toast.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
+        // Keep it while the pointer is over it (or keyboard focus is inside it —
+        // focus sits on Undo while operating it), then give a short grace period.
+        if (hovered.current || focused.current) arm(); else dismissSelf();
+      }, snap?.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
     };
     arm();
     return () => window.clearTimeout(timer);
-  }, [toast.id, toast.tone, dismiss]);
+  }, [snap?.id, snap?.tone, dismissSelf, undoing]);
+  // Belt-and-braces shape guard (the host already filters): an invalid
+  // entry never renders controls that could throw over its fields.
+  if (!snap) return null;
   return (
-    <div className={`toast toast-${toast.tone}`} role={toast.tone === 'error' ? 'alert' : 'status'}
-      onMouseEnter={() => { hovered.current = true; }} onMouseLeave={() => { hovered.current = false; }}>
-      <span className="toast-text">{toast.message}</span>
-      {toast.undo && (
-        <button type="button" className="button toast-undo"
-          onClick={() => { const undo = toast.undo; dismiss(toast.id); void Promise.resolve(undo?.()).catch(() => {}); }}>
-          Undo
+    <div ref={rootRef} className={`toast toast-${snap.tone}`} role={snap.tone === 'error' ? 'alert' : 'status'}
+      onMouseEnter={() => { hovered.current = true; }} onMouseLeave={() => { hovered.current = false; }}
+      onFocusCapture={() => { focused.current = true; }}
+      onBlurCapture={(event) => {
+        // The undo-disable blur is our own: keeping the focus record lets
+        // the failure path's recapture check it (away cancels separately).
+        if (undoingRef.current) return;
+        // relatedTarget can be a non-Node (Window) or null: guard before contains.
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) focused.current = false;
+      }}>
+      <span className="toast-text">{snap.message}</span>
+      {snap.undo && (
+        <button type="button" ref={undoRef} className="button toast-undo" disabled={undoing} aria-busy={undoing}
+          onClick={async () => {
+            // Await the undo before dismissing: on failure keep the toast (and say so)
+            // instead of silently losing both the action and the chance to retry.
+            const undoFn = snap.undo;
+            if (typeof undoFn !== 'function' || undoing) return;
+            const hadFocus = document.activeElement === undoRef.current;
+            undoAwayRef.current = false;
+            undoingRef.current = true;
+            setUndoing(true);
+            try { await undoFn(); dismissSelf(); }
+            catch (err) {
+              undoingRef.current = false;
+              setUndoing(false);
+              safeToastError(err, 'Undo failed');
+              // Disabling Undo dropped its focus to <body>; a failure leaves
+              // the toast here to retry, so give the button its focus back.
+              // The failure toast may have superseded this one, so fall back
+              // to a stable query for the successor Undo (or its dismiss).
+              if (hadFocus) requestAnimationFrame(() => {
+                // Shared-record check: only recapture when focus was in this
+                // toast and the user has not since moved away during the flight.
+                if (!focused.current || undoAwayRef.current) return;
+                if (document.activeElement !== document.body) return;
+                const mine = undoRef.current?.isConnected ? undoRef.current : null;
+                const successor = document.querySelector<HTMLButtonElement>('.toast-stack .toast-undo:not(:disabled)')
+                  ?? document.querySelector<HTMLButtonElement>('.toast-stack .toast-close:not(:disabled)');
+                (mine ?? successor)?.focus();
+              });
+            }
+          }}>
+          {undoing ? 'Undoing…' : 'Undo'}
         </button>
       )}
-      <button type="button" className="icon-button toast-close" aria-label="Dismiss message" onClick={() => dismiss(toast.id)}><X size={14} /></button>
+      <button type="button" className="icon-button toast-close" aria-label="Dismiss message" disabled={undoing} onClick={() => dismissSelf()}><X size={14} /></button>
     </div>
   );
 };
 
-const ConfirmDialog: React.FC = () => {
-  const request = useFeedback((s) => s.confirm);
-  const answer = useFeedback((s) => s.answer);
+/** Promotion for the local setState fallbacks below (mirror the store's
+ *  foreign-head eviction): when the visible confirm is cleared locally, the
+ *  oldest VALID queued confirm becomes visible instead of a bare
+ *  `confirm: null` — the bare clear orphan-settled every queued confirm
+ *  `false` via the store's reset subscription. Original entry objects are
+ *  promoted (identity/token preserved), malformed entries dropped. */
+const confirmPromotionFromQueue = (queue: unknown): { confirm: ConfirmRequest; confirmQueue: ConfirmRequest[] } | null => {
+  try {
+    if (!Array.isArray(queue)) return null;
+    const valid = queue.filter((entry) => snapshotConfirmEntry(entry).snapshot !== null) as ConfirmRequest[];
+    if (valid.length === 0) return null;
+    return { confirm: valid[0], confirmQueue: valid.slice(1) };
+  } catch { return null; }
+};
+
+const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }) => {
+  // Seeded-store guard: read `answer` fresh through guarded getState() (never
+  // a direct selector deref of a possibly-throwing slot), and never let a
+  // non-function/throwing/foreign no-op `answer` escape into click/Escape
+  // handlers (Escape goes through useModalFocus) — or strand an unclosable
+  // focus-trapped modal: after a failed dispatch, fall back to a local
+  // setState dismissal of THIS prompt (id-matched, like ToastItem's splice).
+  const answer = useCallback((ok: boolean, id: number) => {
+    let dispatched = false;
+    try {
+      const fresh = safeFeedbackState()?.answer;
+      if (typeof fresh === 'function') { fresh(ok, id); dispatched = true; }
+    } catch { dispatched = false; }
+    if (dispatched) {
+      // Verify the prompt actually left (a foreign no-op answer leaves it):
+      // a promoted successor (different id) or an empty slot means success.
+      // UNKNOWN state (getState threw / returned null, or the confirm read
+      // threw) is NOT success: `null !== id` used to skip the fallback and
+      // strand the dialog on every click — fall through instead.
+      let verifiedGone = false;
+      try {
+        const state = safeFeedbackState();
+        if (state) verifiedGone = snapshotConfirmEntry(state.confirm).id !== id;
+      } catch { verifiedGone = false; }
+      if (verifiedGone) return;
+    }
+    try {
+      useFeedback.setState((state) => {
+        try {
+          if (snapshotConfirmEntry(state.confirm).id !== id) return state;
+          return confirmPromotionFromQueue(state.confirmQueue) ?? { confirm: null };
+        }
+        catch { return state; }
+      });
+    } catch { /* fallback dismissal guarded */ }
+  }, []);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (!request) return;
-    const previous = document.activeElement as HTMLElement | null;
-    const layer = pushEscapeLayer();
-    cancelRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTopEscapeLayer(layer)) { event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); answer(false); }
-    };
-    document.addEventListener('keydown', onKey, true);
-    return () => { document.removeEventListener('keydown', onKey, true); popEscapeLayer(layer); if (previous?.isConnected) previous.focus(); };
-  }, [request, answer]);
-  if (!request) return null;
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // Shared modal behaviour: focus moves to Cancel, Tab stays inside, Escape cancels, focus returns.
+  // Every answer carries this prompt's id, so it can never resolve a different (newer) prompt.
+  useModalFocus(true, dialogRef, () => answer(false, request.id), cancelRef);
   return (
-    <div className="modal-backdrop" onClick={() => answer(false)}>
-      <div className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"
+    <div className="modal-backdrop" onClick={() => answer(false, request.id)}>
+      <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"
         aria-describedby={request.message ? 'confirm-message' : undefined} onClick={(e) => e.stopPropagation()}>
         <h3 id="confirm-title">{request.title}</h3>
         {request.message && <p id="confirm-message">{request.message}</p>}
         <div className="confirm-actions">
-          <button type="button" ref={cancelRef} className="button" onClick={() => answer(false)}>Cancel</button>
-          <button type="button" className="button button-danger" onClick={() => answer(true)}>{request.confirmLabel}</button>
+          <button type="button" ref={cancelRef} className="button" onClick={() => answer(false, request.id)}>Cancel</button>
+          <button type="button" className="button button-danger" onClick={() => answer(true, request.id)}>{request.confirmLabel}</button>
         </div>
       </div>
     </div>
   );
 };
 
+/** Keyed by request identity, so a replaced confirm dialog remounts and refocuses Cancel. */
+const ConfirmDialog: React.FC = () => {
+  const request = useFeedback(selectFeedback((s) => s.confirm, null));
+  // Validate finite id + render shape before render (snapshotted): a
+  // foreign/malformed entry (NaN id, non-string title/label) is never
+  // rendered — and is ANSWERED/EVICTED via the store helper below instead
+  // of squatting in `confirm` forever (an unrendered malformed entry would
+  // otherwise block every later confirm and the untrusted prompt).
+  const { snapshot, id: snapshotId } = snapshotConfirmEntry(request);
+  const evictedRef = useRef<unknown>(null);
+  useEffect(() => {
+    if (!request || snapshot || evictedRef.current === request) return;
+    // Retry-safe eviction: the authoritative id is the one from the render
+    // snapshot above (never a re-read that can mismatch), and the evicted
+    // mark is set only AFTER the entry is verified gone. A missing/throwing
+    // `answer` (or a foreign no-op) falls back to a local setState clear of
+    // this exact entry, so a malformed confirm can never squat forever.
+    let cleared = false;
+    try {
+      if (snapshotId !== null) {
+        const answer = safeFeedbackState()?.answer;
+        if (typeof answer === 'function') answer(false, snapshotId);
+      }
+    } catch { /* fall through to the setState fallback */ }
+    // Unknown state (throwing/null getState) is NOT cleared: `undefined
+    // !== request` used to skip the setState fallback below and mark the
+    // malformed entry evicted, squatting in the slot forever.
+    try { const state = safeFeedbackState(); cleared = state ? state.confirm !== request : false; } catch { cleared = false; }
+    if (!cleared) {
+      try {
+        useFeedback.setState((state) => {
+          try {
+            if (state.confirm !== request) return state;
+            return confirmPromotionFromQueue(state.confirmQueue) ?? { confirm: null };
+          }
+          catch { return confirmPromotionFromQueue(state.confirmQueue) ?? { confirm: null }; }
+        });
+      } catch { /* fallback guarded */ }
+      try { const state = safeFeedbackState(); cleared = state ? state.confirm !== request : false; } catch { cleared = false; }
+    }
+    if (cleared) evictedRef.current = request;
+  }, [request, snapshot, snapshotId]);
+  if (!snapshot) return null;
+  return <ConfirmDialogContent key={snapshot.id} request={snapshot} />;
+};
+
+/**
+ * Consent prompt for an Application wallpaper the store parked in
+ * `pendingUntrustedApplication` (a direct apply the backend refused until trusted).
+ * "Trust and run" records trust through the store and replays the apply; Cancel drops it.
+ */
+const trustIdentity = (p: PendingUntrustedApplication): string => {
+  // Safe reads: a foreign slot entry (null source, throwing getters) must
+  // never throw into the prompt's identity comparisons.
+  try {
+    const source = (p?.source ?? {}) as { kind?: unknown; wallpaperId?: unknown; playlistId?: unknown };
+    const extra = 'wallpaperId' in source ? source.wallpaperId : 'playlistId' in source ? source.playlistId : '';
+    return `${p?.wallpaperId ?? ''}|${p?.monitorId ?? ''}|${String(source.kind ?? '')}|${String(extra ?? '')}|${p?.fingerprint ?? p?.expectedFingerprint ?? ''}`;
+  } catch { return 'invalid'; }
+};
+
+/** Identity without ANY fingerprint segment: same wallpaper/monitor/source
+ *  re-parked after a fingerprint refresh. The backend fingerprint format is
+ *  `<canon path>|lib:<companions>|sha256:<hex>` (monitor.rs), so stripping
+ *  only `|lib:`/`|sha256:` still left the exe PATH in the core — a refreshed
+ *  fingerprint after the exe was renamed/moved (same wallpaper, same bytes)
+ *  read as a different item and the held prompt was never cleared, dead-
+ *  ending every retry against the stale fingerprint. The core is therefore
+ *  wallpaper+monitor+source only; the full identity (with fingerprint)
+ *  still distinguishes the refreshed prompt for a fresh review. */
+const trustCoreIdentity = (p: PendingUntrustedApplication): string => {
+  try {
+    const source = (p?.source ?? {}) as { kind?: unknown; wallpaperId?: unknown; playlistId?: unknown };
+    const extra = 'wallpaperId' in source ? source.wallpaperId : 'playlistId' in source ? source.playlistId : '';
+    return `${p?.wallpaperId ?? ''}|${p?.monitorId ?? ''}|${String(source.kind ?? '')}|${String(extra ?? '')}`;
+  } catch { return 'invalid'; }
+};
+
+const UntrustedApplicationPromptContent: React.FC<{
+  pending: PendingUntrustedApplication;
+  externalConfirming: boolean;
+  errorText: string | null;
+  /** Whether an attempt has SETTLED as failed for this prompt — tracked as a
+   *  boolean, not by error-text truthiness: `safeErrorText` can return ''
+   *  (an Error with an empty message), and `!errorText` read that settled
+   *  failure as still-busy, deadlocking a remounted prompt (external
+   *  confirming + no buttons) forever. */
+  errorSettled: boolean;
+  onConfirmingChange: (pending: PendingUntrustedApplication | null) => void;
+  onHeldClear: () => void;
+  onError: (identity: string, message: string) => void;
+}> = ({ pending, externalConfirming, errorText, errorSettled, onConfirmingChange, onHeldClear, onError }) => {
+  // Guarded selector: a throwing `wallpapers` slot getter degrades to no
+  // title instead of crashing render. Dispatches (confirm/apply/dismiss)
+  // are read fresh through guarded getState() at call time below.
+  const wallpapersRaw = useAppStore(selectApp((s) => s.wallpapers, undefined));
+  const title = safeWallpaperTitle(wallpapersRaw, pending.wallpaperId);
+  const [confirming, setConfirming] = useState(false);
+  // A failed attempt keeps this prompt (wrapper-held) with its inline error so it can be
+  // retried; that retained state is not "busy" — the error text is how a remount after a
+  // generic-confirm interruption knows the attempt already settled as failed.
+  const [failed, setFailed] = useState(false);
+  const busy = confirming || (externalConfirming && !failed && !errorSettled);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  // Initial focus must never target the disabled Cancel button (busy prompts have both
+  // buttons disabled, e.g. when a generic confirm interrupted and this prompt remounts):
+  // hand the shared hook a proxy that is empty while busy, so it skips straight to the
+  // first enabled control — or leaves focus with the opener when none is enabled.
+  const initialFocusProxy = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    initialFocusProxy.current = busy
+      ? (dialogRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? null)
+      : cancelRef.current;
+  }, [busy]);
+  // A busy prompt remounted after a generic-confirm interruption settles
+  // through the WRAPPER's externalConfirming flag, not through this (new)
+  // instance's run() finally — that finally belonged to the unmounted
+  // instance and its dialogRef is detached. So when busy clears here, if
+  // focus was stranded on <body>, land it on the dialog's primary button.
+  const prevBusyRef = useRef(busy);
+  useEffect(() => {
+    const wasBusy = prevBusyRef.current;
+    prevBusyRef.current = busy;
+    if (!wasBusy || busy) return;
+    // Rescue not only focus stranded on <body>: after a generic-confirm
+    // interruption the confirm's cleanup returns focus to ITS opener, which
+    // sits OUTSIDE this dialog — so any focus not inside the dialog counts
+    // as stranded here and lands on the primary button.
+    const activeEl = document.activeElement;
+    if (activeEl && dialogRef.current?.contains(activeEl)) return;
+    (dialogRef.current?.querySelector<HTMLButtonElement>('.button-primary:not(:disabled)')
+      ?? dialogRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)'))?.focus();
+  }, [busy]);
+  // Dismiss only this prompt: clear the wrapper-held copy, and clear the store slot only
+  // when it still holds this item (a newer park must not be dropped by an old cancel).
+  const handleDismiss = () => {
+    if (busy) return;
+    onHeldClear();
+    const slot = safePendingSlot();
+    if (slot && trustIdentity(slot) !== trustIdentity(pending)) return;
+    // Seeded-store guard: a non-function or throwing `dismiss` must never
+    // escape into click/Escape handlers — and must not strand an unclosable
+    // focus-trapped modal: verify the slot cleared, else fall back to a
+    // local setState dismissal of this prompt (identity-matched).
+    let dispatched = false;
+    try {
+      const fresh = safeAppState()?.dismissUntrustedApplication;
+      if (typeof fresh === 'function') { fresh(); dispatched = true; }
+    } catch { dispatched = false; }
+    if (dispatched) {
+      // Only a DIFFERENT occupant proves the dispatch landed (or a newer
+      // park took the slot): a legitimately null slot (this prompt is
+      // wrapper-held after its slot cleared) must still run the fallback
+      // below — a no-op dispatch there would otherwise skip the queue
+      // promotion and strand the next parked item behind an empty slot.
+      let landedElsewhere = false;
+      try {
+        const cur = safePendingSlot();
+        if (cur && trustIdentity(cur) !== trustIdentity(pending)) landedElsewhere = true;
+      } catch { /* unverified: treat as not landed and run the fallback */ }
+      if (landedElsewhere) return;
+    }
+    try {
+      useAppStore.setState((state) => {
+        try {
+          const cur = snapshotPending(state.pendingUntrustedApplication);
+          if (cur && trustIdentity(cur) !== trustIdentity(pending)) return state;
+          // Mirror the store's dismiss promotion: clearing the slot must
+          // surface the next QUEUED park, not strand it behind an empty
+          // slot until some unrelated landing promotes it. The queue is
+          // module-local to the store, so when it is exposed in state (the
+          // seeded-store shape) replicate the queue-head promotion here:
+          // first valid entry for a DIFFERENT identity becomes the slot,
+          // and the queue splices it out. When no queue is exposed there
+          // is nothing reachable to promote, so the slot simply clears.
+          const rawQueue = (state as unknown as { queuedUntrustedApplications?: unknown }).queuedUntrustedApplications;
+          if (Array.isArray(rawQueue)) {
+            for (let qi = 0; qi < rawQueue.length; qi += 1) {
+              const entry = rawQueue[qi] as { pending?: unknown } | null;
+              const head = snapshotPending(entry && typeof entry === 'object' && 'pending' in entry ? entry.pending : entry);
+              if (!head || trustIdentity(head) === trustIdentity(pending)) continue;
+              return {
+                pendingUntrustedApplication: head,
+                queuedUntrustedApplications: rawQueue.filter((_, i) => i !== qi),
+              } as unknown as typeof state;
+            }
+          }
+          return { pendingUntrustedApplication: null };
+        } catch { return { pendingUntrustedApplication: null }; }
+      });
+    } catch { /* fallback dismissal guarded */ }
+  };
+  // Modal focus stays armed while confirming: the prompt must not vanish or lose its
+  // place before the backend work it started has settled.
+  useModalFocus(true, dialogRef, handleDismiss, initialFocusProxy);
+  const name = title ?? 'Application wallpaper';
+  const run = () => {
+    if (busy) return;
+    // Don't direct-replay over a waiting park for a different item: that park is
+    // queued behind this held prompt, and a direct apply could re-park (fingerprint
+    // changed) and overwrite it. Keep this prompt held with an explanation; cancelling
+    // it surfaces the waiting park.
+    const slotBefore = safePendingSlot();
+    if (slotBefore && trustIdentity(slotBefore) !== trustIdentity(pending)) {
+      setFailed(true);
+      onError(trustIdentity(pending), 'Another wallpaper is waiting to be trusted first. Cancel this prompt to deal with it, then try this one again.');
+      return;
+    }
+    setConfirming(true);
+    setFailed(false);
+    // The whole attempt runs inside try/catch/finally: a non-function or
+    // synchronously throwing store call (foreign state) must land in the
+    // same failure path and ALWAYS clear the busy flag below — never strand
+    // the prompt on "Running…" with disabled buttons.
+    void (async () => {
+      try {
+        // The store clears the pending slot as soon as confirming starts;
+        // reporting the pending apply up lets the wrapper keep this prompt
+        // mounted until it settles.
+        onConfirmingChange(pending);
+        // Trust-record failures come back through the store (it restores
+        // its slot); an apply-phase failure after trust succeeded leaves
+        // the slot empty, so a retry replays the apply directly instead of
+        // asking the store to confirm a gone slot.
+        const slot = safePendingSlot();
+        if (slot && trustIdentity(slot) === trustIdentity(pending)) {
+          const confirmTrust = safeAppState()?.confirmApplicationTrust;
+          if (typeof confirmTrust !== 'function') throw new Error('Trust confirmation is unavailable');
+          await confirmTrust(pending.wallpaperId);
+        } else {
+          const applyMonitorSource = safeAppState()?.applyMonitorSource;
+          if (typeof applyMonitorSource !== 'function') throw new Error('Apply is unavailable');
+          await applyMonitorSource(pending.monitorId, pending.source);
+        }
+        safeToastSuccess(`Now showing ${name}`);
+        onConfirmingChange(null);
+      } catch (err) {
+        // A direct replay that re-parks (the store refused and parked again, e.g.
+        // the fingerprint is no longer trusted) throws CancelledError: never show
+        // that verbatim inline. Drop the held copy so the store slot's fresh
+        // prompt surfaces instead of dead-ending on this held one.
+        if (isCancelledError(err)) {
+          onHeldClear();
+          return;
+        }
+        // Fingerprint changed under this prompt: the store refreshes the parked
+        // fingerprint on a mismatch and re-parks the SAME item with the new one.
+        // The wrapper-held copy (old fingerprint) would win over that slot and
+        // dead-end every retry against the stale fingerprint, so clear the held
+        // copy and let the refreshed slot prompt (new identity, see
+        // trustIdentity) take over with a fresh review of the new bytes.
+        const slotNow = safePendingSlot();
+        if (slotNow && trustIdentity(slotNow) !== trustIdentity(pending)
+          && trustCoreIdentity(slotNow) === trustCoreIdentity(pending)) {
+          onHeldClear();
+          return;
+        }
+        // Keep the prompt with its inline error + retry (the wrapper keeps holding this
+        // item): clearing the held copy here would strand the user with no way to retry
+        // an apply-phase failure, which the store does not restore. Inline error too:
+        // the tray popover has no toast host, so a toast alone is invisible there.
+        setFailed(true);
+        onError(trustIdentity(pending), safeErrorText(err));
+        safeToastError(err, `Could not run ${name}`);
+      } finally {
+        setConfirming(false);
+        // Re-enabling the buttons drops focus to <body> if the pressed button held it:
+        // land on the first enabled button in the dialog instead.
+        requestAnimationFrame(() => {
+          if (document.activeElement === document.body) {
+            dialogRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+          }
+        });
+      }
+    })();
+  };
+  return (
+    <div className="modal-backdrop" onClick={handleDismiss}>
+      <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="trust-title"
+        aria-describedby="trust-message" onClick={(e) => e.stopPropagation()}>
+        <h3 id="trust-title">Run “{name}”?</h3>
+        <p id="trust-message">
+          This Application wallpaper is a program and runs with your account’s access to your files.
+          Only trust it if you got it from a source you trust. You’ll be asked again if the program changes.
+        </p>
+        {errorText && <p role="alert" style={{ color: 'var(--danger-text)', fontSize: 12 }}>{errorText}</p>}
+        <div className="confirm-actions">
+          <button type="button" ref={cancelRef} className="button" disabled={busy} onClick={handleDismiss}>Cancel</button>
+          <button type="button" className="button button-primary" disabled={busy} onClick={run}>
+            {busy ? 'Running…' : 'Trust and run'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const UntrustedApplicationPrompt: React.FC = () => {
+  const pendingRaw = useAppStore(selectApp((s) => s.pendingUntrustedApplication, null));
+  const pending = snapshotPending(pendingRaw);
+  const confirmOpen = useFeedback(selectFeedback((s) => !!s.confirm, false));
+  // Kept while a confirm is in flight (the store clears its slot immediately), and the
+  // inline error outlives the prompt's unmount/remount across that gap.
+  const [confirmingPending, setConfirmingPending] = useState<PendingUntrustedApplication | null>(null);
+  const [error, setError] = useState<{ identity: string; message: string } | null>(null);
+  // The wrapper-held item wins over a newly parked slot: while a confirm/retry is in
+  // flight (or held after a failure for retry), a new park must not retarget this prompt.
+  // The new park waits in the store slot and surfaces once the held item settles/cancels.
+  const displayed = snapshotPending(confirmingPending) ?? pending;
+  const displayedIdentity = displayed ? trustIdentity(displayed) : null;
+  // A stale inline error belongs to a settled prompt only: clear it when the prompt
+  // goes away (cancel/success) or a different park takes over, not just at run start.
+  useEffect(() => {
+    if (!displayedIdentity) setError(null);
+    else setError((prev) => (prev && prev.identity !== displayedIdentity ? null : prev));
+  }, [displayedIdentity]);
+  // Malformed occupant eviction: a non-null raw slot that snapshots to
+  // null renders NOTHING above (displayed is null) and would squat in the
+  // slot forever, blocking every queued park behind it — the confirm
+  // dialog evicts its malformed entries, and this prompt must do the
+  // same: identity-clear the exact raw entry and promote the queue head
+  // (the trust-dismiss fallback shape), guarded so a throwing/foreign
+  // store can never crash render or loop.
+  const malformedEvictedRef = useRef<unknown>(null);
+  useEffect(() => {
+    if (!pendingRaw || pending || malformedEvictedRef.current === pendingRaw) return;
+    let cleared = false;
+    try {
+      useAppStore.setState((state) => {
+        try {
+          if (state.pendingUntrustedApplication !== pendingRaw) return state;
+          const rawQueue = (state as unknown as { queuedUntrustedApplications?: unknown }).queuedUntrustedApplications;
+          if (Array.isArray(rawQueue)) {
+            for (let qi = 0; qi < rawQueue.length; qi += 1) {
+              const entry = rawQueue[qi] as { pending?: unknown } | null;
+              const head = snapshotPending(entry && typeof entry === 'object' && 'pending' in entry ? entry.pending : entry);
+              if (!head) continue;
+              return {
+                pendingUntrustedApplication: head,
+                queuedUntrustedApplications: rawQueue.filter((_, i) => i !== qi),
+              } as unknown as typeof state;
+            }
+          }
+          return { pendingUntrustedApplication: null };
+        } catch { return { pendingUntrustedApplication: null }; }
+      });
+    } catch { /* guarded below */ }
+    // Unknown state (null/throwing getState) is NOT cleared — mirror ConfirmDialog:
+    // `undefined !== pendingRaw` would mark the entry evicted while it still squats.
+    try { const state = safeAppState(); cleared = state ? state.pendingUntrustedApplication !== pendingRaw : false; } catch { cleared = false; }
+    if (cleared) malformedEvictedRef.current = pendingRaw;
+  }, [pendingRaw, pending]);
+  // One modal at a time: a generic confirm dialog takes priority and this prompt waits.
+  if (!displayed || confirmOpen) return null;
+  const identity = displayedIdentity;
+  return (
+    <UntrustedApplicationPromptContent
+      key={identity!}
+      pending={displayed}
+      externalConfirming={!!confirmingPending && trustIdentity(confirmingPending) === identity}
+      errorText={error?.identity === identity ? error.message : null}
+      errorSettled={error?.identity === identity}
+      onConfirmingChange={(next) => { setConfirmingPending(next); if (next) setError(null); }}
+      onHeldClear={() => { setConfirmingPending(null); setError(null); }}
+      onError={(id, message) => setError({ identity: id, message })}
+    />
+  );
+};
+
 export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingToasts = true }) => {
-  const toasts = useFeedback((s) => s.toasts);
+  // The store keeps only the newest few toasts, so a burst would lose the older ones before
+  // they are seen. The host therefore keeps its own queue: it subscribes to the store and
+  // remembers every toast it has seen, showing at most MAX_VISIBLE_TOASTS at a time. A toast
+  // leaves the queue (and the store) only when it is dismissed on screen.
+  const [initialToasts] = useState(() => {
+    try { return safeToasts(useFeedback.getState().toasts); } catch { return [] as Toast[]; }
+  });
+  const [queued, setQueued] = useState<Toast[]>(initialToasts);
+  const seenRef = useRef(new Set(initialToasts.map((t) => t.id)));
+  const queuedRef = useRef(queued);
+  queuedRef.current = queued;
+  // Id-based dismiss: every queued entry carries a finite id (safeToasts
+  // guarantees it), and splicing by a render-time INDEX removed the wrong
+  // toast when two dismissals landed before a re-render (same-expiry
+  // timers): the second splice hit whatever had shifted into its index,
+  // leaving the expired toast mounted with its timer consumed and the
+  // queue blocked. Filtering by id removes exactly the intended toast
+  // regardless of dismissal order within the batch.
+  const dismissAt = useCallback((id: number) => {
+    if (typeof id === 'number' && Number.isFinite(id)) {
+      try { useFeedback.getState().dismiss(id); } catch { /* store dismiss guarded */ }
+    }
+    setQueued((prev) => prev.filter((t) => safeToastId(t) !== id));
+  }, []);
+  useEffect(() => {
+    if (!floatingToasts) return;
+    const sync = (state: { toasts: Toast[] }) => {
+      let fresh: Toast[] = [];
+      try {
+        fresh = safeToasts(state?.toasts).filter((t) => {
+          const id = safeToastId(t);
+          return id !== null && !seenRef.current.has(id);
+        });
+      } catch { return; }
+      if (fresh.length === 0) return;
+      fresh.forEach((t) => { const id = safeToastId(t); if (id !== null) seenRef.current.add(id); });
+      setQueued((prev) => [...prev, ...fresh]);
+    };
+    // Subscribe FIRST, then sync: a reentrant push while the snapshot
+    // reads are in flight (a getter that pushes) would otherwise be
+    // missed by both the pre-subscribe sync and the later subscription.
+    // Events arriving during the sync are deduped by seenRef, and the
+    // second sync pass closes any remaining gap.
+    let unsubscribe: (() => void) | undefined;
+    try { unsubscribe = useFeedback.subscribe(sync); } catch { unsubscribe = undefined; }
+    try { sync(useFeedback.getState()); } catch { /* safe accessor above already guards */ }
+    try { sync(useFeedback.getState()); } catch { /* safe accessor above already guards */ }
+    return unsubscribe;
+  }, [floatingToasts]);
   return (
     <>
       {floatingToasts && (
         <div className="toast-stack" aria-live="polite">
-          {toasts.map((t) => <ToastItem key={t.id} toast={t} />)}
+          {queued.slice(0, MAX_VISIBLE_TOASTS).map((t) => (isValidToast(t)
+            ? <ToastItem key={t.id} toast={t} onDismiss={dismissAt} stackSignature={queued.slice(0, MAX_VISIBLE_TOASTS).map((q) => safeToastId(q)).join(',')} />
+            : null))}
         </div>
       )}
       <ConfirmDialog />
+      <UntrustedApplicationPrompt />
     </>
   );
 };
@@ -83,27 +897,310 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
  * shows; it fades on its own (errors stay a little longer).
  */
 export const StatusBanner: React.FC = () => {
-  const latest = useFeedback((s) => s.toasts[s.toasts.length - 1]);
-  const dismiss = useFeedback((s) => s.dismiss);
+  const toastsRaw = useFeedback(selectFeedback((s) => s.toasts, [] as Toast[]));
+  // Locally dismissed ids (identity fallback when the store dismiss is
+  // missing/throws/no-ops): filtered out of every derived list below so a
+  // banner the store refuses to drop still leaves, its timer re-arms
+  // against the successor instead of firing into the void forever.
+  const [locallyDismissedIds, setLocallyDismissedIds] = useState<ReadonlySet<number>>(new Set());
+  const toasts = useMemo(
+    () => safeToasts(toastsRaw).filter((t) => !locallyDismissedIds.has(t.id)),
+    [toastsRaw, locallyDismissedIds],
+  );
+  const latest = toasts[toasts.length - 1];
+  // Whether focus was inside the banner when it last had focus, shared across
+  // a supersession remount: the keyed inner div unmounts the focused
+  // Undo/Close (focus drops to <body>), so the successor banner must refocus
+  // its own Undo/Close. Tracked on focusin/pointerdown only — neither a
+  // remount's focus drop to <body> nor its blur clears it, while a real
+  // focus/pointer move elsewhere does. It IS cleared on user dismiss /
+  // successful undo (below, via dismiss) and expires when the slot empties,
+  // so a later unrelated toast never steals focus through a stale record.
+  const bannerFocusHeldRef = useRef(false);
+  // Which banner generation the held-focus record belongs to: a STALE
+  // successful Undo dismissing its old id must not clear the record when a
+  // successor banner has since taken focus during the flight (its focusin
+  // re-tags the record to the successor) — clearing it unconditionally left
+  // the NEXT supersession with no refocus and focus stranded on <body>.
+  const bannerFocusHeldForRef = useRef<number | null>(null);
+  const shownIdRef = useRef<number | null>(null);
+  // Safe-call wrapper: read `dismiss` fresh through guarded getState(); a
+  // foreign/non-function dismiss (or one that throws) must never escape
+  // into timer/click handlers.
+  // Returns whether the banner is actually GONE afterwards (store removed
+  // it, or the local identity fallback dismissed it): Undo success only
+  // clears its in-flight latch then, so a banner that somehow remains
+  // stays disabled against a double-run instead of re-enabling Undo.
+  const dismiss = useCallback((id: number): boolean => {
+    // Only clear the held-focus record if it is still held for THIS
+    // toast/banner generation.
+    if (bannerFocusHeldForRef.current === id) {
+      bannerFocusHeldRef.current = false;
+      bannerFocusHeldForRef.current = null;
+    }
+    try {
+      const fresh = safeFeedbackState()?.dismiss;
+      if (typeof fresh === 'function') fresh(id);
+    } catch { /* dismiss guarded: fall through to the local fallback */ }
+    let gone = false;
+    try {
+      // Unknown state (getState threw → null, a non-array list, a throwing
+      // iterator, or ANY unreadable/invalid entry) is NOT gone: the old
+      // `safeToasts(...)` verify read those as an empty list, reported
+      // gone=true, skipped the local-dismissal fallback below, and cleared
+      // the Undo latch while the banner might still be on screen. Only a
+      // fully readable list with no trace of this id proves it left.
+      const state = safeFeedbackState();
+      const raw = state ? state.toasts : undefined;
+      if (Array.isArray(raw)) {
+        gone = true;
+        for (const entry of raw) {
+          const entryId = safeToastId(entry);
+          if (entryId === id || entryId === null || !isValidToast(entry)) { gone = false; break; }
+        }
+      }
+    } catch { gone = false; }
+    if (!gone) {
+      // Local fallback dismissal (identity splice, mirroring ToastItem):
+      // record the id so the derived toast lists drop it even when the
+      // store dismiss never fires.
+      try {
+        setLocallyDismissedIds((prev) => {
+          if (prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.add(id);
+          return next;
+        });
+        gone = true;
+      } catch { gone = false; }
+    }
+    return gone;
+  }, []);
+  // Undoing is keyed by toast id: a single boolean reset on shownId change (or a
+  // stale catch from the previous toast) must not clear the new toast's state.
+  const [undoingId, setUndoingId] = useState<number | null>(null);
+  // Hover and focus pause independently: one shared flag let a mouse-leave
+  // unpause dismissal while keyboard focus was still inside (and vice versa).
+  const hoverPausedRef = useRef(false);
+  const focusPausedRef = useRef(false);
+  const bannerUndoRef = useRef<HTMLButtonElement>(null);
+  const bannerElRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!latest) return;
-    const timer = window.setTimeout(() => dismiss(latest.id),
-      latest.tone === 'error' ? TOAST_ERROR_MS : latest.undo ? TOAST_MS : STATUS_MS);
+    const slot = () => document.querySelector('.status-banner-slot');
+    const onFocusIn = (event: FocusEvent) => {
+      const inside = !!(event.target instanceof Node && slot()?.contains(event.target));
+      bannerFocusHeldRef.current = inside;
+      // Tag the record with the banner generation that now holds focus, so
+      // a stale dismiss for an older id cannot clear a successor's record.
+      bannerFocusHeldForRef.current = inside ? shownIdRef.current : null;
+    };
+    const onPointerDown = (event: Event) => {
+      if (!(event.target instanceof Node && slot()?.contains(event.target))) {
+        bannerFocusHeldRef.current = false;
+        bannerFocusHeldForRef.current = null;
+      }
+    };
+    // Wheel-away (ToastItem parity): scrolling away during an Undo flight
+    // (focus stranded on <body> by the disable, a wheel move fires no
+    // focusin/pointerdown outside) must cancel the failure refocus below.
+    const onWheel = (event: Event) => {
+      if (!(event.target instanceof Node && slot()?.contains(event.target))) {
+        bannerFocusHeldRef.current = false;
+        bannerFocusHeldForRef.current = null;
+      }
+    };
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('wheel', onWheel, true);
+    return () => {
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('wheel', onWheel, true);
+    };
+  }, []);
+  // Last known pointer position (window-level, so a cursor already resting
+  // over the banner slot when a replacement mounts is still known) plus
+  // whether pointer enter/leave last said it was inside the banner.
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const pointerInsideBannerRef = useRef(false);
+  useEffect(() => {
+    const track = (event: MouseEvent) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; };
+    window.addEventListener('mousemove', track, { passive: true });
+    return () => window.removeEventListener('mousemove', track);
+  }, []);
+  // Each plain toast is shown here at most once, tracked by a shown-id SET
+  // (not a high-water mark): an id already shown may not become the banner
+  // again, and a superseded plain predecessor must not resurrect with a
+  // fresh timer when its successor is dismissed. A retained Undo toast is
+  // the exception: its action is still available in the store, so when the
+  // successors above it are gone the newest retained Undo resurfaces — even
+  // if a superseded plain toast (invisible here, so nothing dismisses it)
+  // still sits above it in the store list.
+  const shownIdsRef = useRef<Set<number>>(new Set(toasts.filter((t) => !t.undo).map((t) => t.id)));
+  const [shownId, setShownId] = useState<number | null>(latest?.id ?? null);
+  useEffect(() => {
+    if (!latest) { setShownId(null); return; }
+    // Was this latest already shown BEFORE this list arrived? Captured
+    // BEFORE the batch marking below: a batch (or a pre-present list) of
+    // plain toasts must ALL be marked shown when first rendered — not
+    // only the latest — or a predecessor that was never the banner still
+    // resurrects with a fresh STATUS_MS timer when its successor is
+    // dismissed. A genuinely new latest (not previously marked) shows.
+    const wasShown = shownIdsRef.current.has(latest.id);
+    for (const t of toasts) if (!t.undo) shownIdsRef.current.add(t.id);
+    // Bounded: ids are monotonic in the real store, so this set otherwise
+    // grows forever. Prune oldest-first (insertion order) past the cap —
+    // the store only ever holds a handful of toasts, so ~200 retained
+    // predecessors is far more than any live list can resurrect.
+    // Prune only ids NOT in the live toasts first: evicting a still-live
+    // predecessor would let it resurrect with a fresh timer once its
+    // successors are removed. Capacity fallback must never evict a live id.
+    const liveShownIds = new Set(toasts.map((t) => t.id));
+    while (shownIdsRef.current.size > 200) {
+      let evicted = false;
+      for (const id of shownIdsRef.current) {
+        if (!liveShownIds.has(id)) { shownIdsRef.current.delete(id); evicted = true; break; }
+      }
+      if (!evicted) break;
+    }
+    if (!wasShown) {
+      setShownId(latest.id);
+    } else if (shownId === null || !toasts.some((t) => t.id === shownId)) {
+      const undo = [...toasts].reverse().find((t) => t.undo);
+      setShownId(undo ? undo.id : null);
+    }
+  }, [toasts, latest, shownId]);
+  const shown = shownId !== null ? (toasts.find((t) => t.id === shownId) ?? null) : null;
+  shownIdRef.current = shownId;
+  const undoing = shown !== null && undoingId === shown.id;
+  // Expire the shared focus-held record when the slot is empty (no toasts
+  // at all): the next toast is a fresh episode, not a supersession, and
+  // must not inherit focus through the stale record. A transient shown=null
+  // with toasts still present (successor selection in flight) keeps it.
+  useEffect(() => {
+    if (toasts.length === 0) {
+      bannerFocusHeldRef.current = false;
+      bannerFocusHeldForRef.current = null;
+      // Slot empty: no predecessor can resurrect, so the shown-id record
+      // resets instead of growing across every toast ever shown.
+      shownIdsRef.current.clear();
+    }
+  }, [toasts.length]);
+  // A new banner message gets fresh pause state — but recomputed, not
+  // blanket-reset: under a stationary cursor the replacement banner mounts
+  // beneath the pointer without any mouseenter, and clearing hover would
+  // let the timer dismiss a banner the pointer is still over. Recompute
+  // from the last pointer position (elementFromPoint / bounds) and the
+  // enter/leave record, and likewise for focus actually inside the new
+  // banner, instead of losing a still-valid pause.
+  useEffect(() => {
+    const el = bannerElRef.current;
+    let hover = pointerInsideBannerRef.current;
+    if (el && (lastPointerRef.current ?? lastKnownPointer)) {
+      // Validate the enter/leave record against the last pointer position
+      // instead of trusting it: a prior banner's mouseleave may never have
+      // fired, leaving a stale "inside" for a banner the pointer is not over.
+      // pointerInsideElement decides via elementFromPoint first, and only
+      // null/html/body/ancestor hits fall through to the all-edges bounds
+      // check (rounded corners included), so a corner/ancestor hit cannot
+      // leave a stale "inside" stuck true.
+      hover = pointerInsideElement(el, lastPointerRef.current ?? lastKnownPointer, hover);
+      pointerInsideBannerRef.current = hover;
+    }
+    hoverPausedRef.current = hover;
+    focusPausedRef.current = !!(el && document.activeElement && el.contains(document.activeElement));
+    // Supersession remount: if the predecessor held focus (shared ref above),
+    // its Undo/Close unmounted and focus fell to <body> — hand focus to the
+    // successor's Undo (or Close), only from that stranded <body> state.
+    if (bannerFocusHeldRef.current) {
+      if (el && document.activeElement === document.body) {
+        const successor = el.querySelector<HTMLButtonElement>('.status-banner-undo:not(:disabled)')
+          ?? el.querySelector<HTMLButtonElement>('.status-banner-close:not(:disabled)');
+        successor?.focus();
+        focusPausedRef.current = !!successor;
+      }
+      // No `!el` clear here: shown=null is often transient (predecessor
+      // dismissed, successor not yet selected by the effect above), and
+      // clearing the held-focus record there would strand the successor's
+      // refocus. The record ends on a real focus/pointer move outside
+      // (listeners above), on dismiss/undo (the dismiss wrapper), or when
+      // the slot empties entirely (effect below).
+    }
+  }, [shown?.id]);
+  useEffect(() => {
+    // Pause dismissal while an Undo is in flight (see ToastItem), while hovered,
+    // or while keyboard focus is inside the banner (focus sits on Undo/Dismiss).
+    if (!shown || undoing) return;
+    const shownIdNow = shown.id;
+    const duration = shown.tone === 'error' ? TOAST_ERROR_MS : shown.undo ? TOAST_MS : STATUS_MS;
+    let timer: number;
+    const arm = () => {
+      timer = window.setTimeout(() => {
+        if (hoverPausedRef.current || focusPausedRef.current) arm(); else dismiss(shownIdNow);
+      }, duration);
+    };
+    arm();
     return () => window.clearTimeout(timer);
-  }, [latest, dismiss]);
+  }, [shown, dismiss, undoing]);
   return (
     <div className="status-banner-slot" aria-live="polite">
-      {latest && (
-        <div key={latest.id} className={`status-banner status-${latest.tone}`} role={latest.tone === 'error' ? 'alert' : 'status'}
-          title={latest.message}>
-          <span className="status-banner-text">{latest.message}</span>
-          {latest.undo && (
-            <button type="button" className="status-banner-undo"
-              onClick={() => { const undo = latest.undo; dismiss(latest.id); void Promise.resolve(undo?.()).catch(() => {}); }}>
-              Undo
+      {shown && (
+        <div key={shown.id} ref={bannerElRef} className={`status-banner status-${shown.tone}`} role={shown.tone === 'error' ? 'alert' : 'status'}
+          title={shown.message}
+          onMouseMove={(event) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; }}
+          onMouseEnter={() => { hoverPausedRef.current = true; pointerInsideBannerRef.current = true; }}
+          onMouseLeave={() => { hoverPausedRef.current = false; pointerInsideBannerRef.current = false; }}
+          onFocusCapture={() => { focusPausedRef.current = true; }}
+          onBlurCapture={(event) => {
+            // relatedTarget can be a non-Node (Window) or null: guard before contains.
+            if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) focusPausedRef.current = false;
+          }}>
+          <span className="status-banner-text">{shown.message}</span>
+          {shown.undo && (
+            <button type="button" ref={bannerUndoRef} className="status-banner-undo" disabled={undoing} aria-busy={undoing}
+              onClick={async () => {
+                // Await first; dismiss only on success so a failed undo stays retryable.
+                // Keyed by this toast's id: a stale catch (shown changed meanwhile)
+                // must not clear the new toast's undoing state.
+                if (typeof shown.undo !== 'function' || undoing) return;
+                const myId = shown.id;
+                const hadFocus = document.activeElement === bannerUndoRef.current;
+                setUndoingId(myId);
+                try {
+                  await shown.undo();
+                  // Clear the undoing latch ONLY when the banner actually
+                  // dismissed: clearing it while the (still failing to
+                  // dismiss) banner remains would re-enable Undo for a
+                  // double-run of an already-applied undo.
+                  if (dismiss(myId)) setUndoingId((cur) => (cur === myId ? null : cur));
+                }
+                catch (err) {
+                  setUndoingId((cur) => (cur === myId ? null : cur));
+                  safeToastError(err, 'Undo failed');
+                  // Re-enabling Undo must hand its dropped focus back, so the
+                  // failure stays keyboard-retryable in place. The failure
+                  // toast supersedes this banner (newest toast wins), which
+                  // unmounts this Undo button — refocusing the stale ref
+                  // would no-op, so query the successor banner stably for
+                  // its Undo (or Close) and focus that instead.
+                  if (hadFocus) requestAnimationFrame(() => {
+                    // Shared-ref check: recapture only while the banner still
+                    // holds the focus record (a move away during the flight
+                    // clears it via the focusin/pointer listeners above).
+                    if (!bannerFocusHeldRef.current) return;
+                    if (document.activeElement !== document.body) return;
+                    const mine = bannerUndoRef.current?.isConnected ? bannerUndoRef.current : null;
+                    const slot = document.querySelector('.status-banner-slot');
+                    const successor = slot?.querySelector<HTMLButtonElement>('.status-banner-undo:not(:disabled)')
+                      ?? slot?.querySelector<HTMLButtonElement>('.status-banner-close:not(:disabled)');
+                    (mine ?? successor)?.focus();
+                  });
+                }
+              }}>
+              {undoing ? 'Undoing…' : 'Undo'}
             </button>
           )}
-          <button type="button" className="status-banner-close" aria-label="Dismiss message" onClick={() => dismiss(latest.id)}><X size={12} /></button>
+          <button type="button" className="status-banner-close" aria-label="Dismiss message" disabled={undoing} onClick={() => dismiss(shown.id)}><X size={12} /></button>
         </div>
       )}
     </div>

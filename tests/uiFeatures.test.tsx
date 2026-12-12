@@ -1,8 +1,18 @@
 // @vitest-environment jsdom
 // tests/uiFeatures.test.tsx — toasts and confirms, favorites, keyboard grid navigation, windowing,
 // the per-display "Shows" picker, playlists, backup & restore, offline retry and Workshop changes.
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/** theme.css read relative to THIS test file (never process.cwd()), so the
+ *  stylesheet pins below pass regardless of the directory vitest runs from.
+ *  (`import.meta.dirname` is the vite-node filesystem directory of this
+ *  module; `import.meta.url` under jsdom is an http URL and unusable.) */
+const readThemeCss = () => readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src/styles/theme.css'), 'utf8');
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { invoke } from '@tauri-apps/api/core';
 import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { App } from '../src/App';
 import { TrayApp } from '../src/tray/TrayApp';
@@ -11,17 +21,21 @@ import { VirtualGrid } from '../src/components/VirtualGrid';
 import { WallpaperCard } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
 import { confirmAction, toast, useFeedback } from '../src/store/feedback';
+import { setSettingsBusy } from '../src/components/settingsBusy';
 
 /** Wallpaper tiles (focusable, not clickable: the highlight marks the current wallpaper). */
 const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-grid-select]'));
 
 const initial = useAppStore.getState();
 
-beforeAll(() => {
+beforeAll(async () => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
     () => new Proxy({}, { get: (_t, prop) => (prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {}) }) as never
   );
   installBrowserPreviewMocksIfNeeded();
+  const login = invoke('steam_login_credentials', { username: 'ian', password: 'secret' });
+  await invoke('steam_submit_2fa_code', { code: '12345' });
+  await login;
 });
 
 afterEach(() => {
@@ -91,56 +105,85 @@ describe('Library cards', () => {
   it('applies from the full-width button and confirms with a toast', async () => {
     await openApp();
     const before = useAppStore.getState().monitors[0].activeSource;
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Set as wallpaper: Lo-fi Train Window' })); });
-    await waitFor(() => expect(useAppStore.getState().monitors[0].activeWallpaperId).toBe(LOFI));
-    expect(await screen.findByText('Now showing Lo-fi Train Window')).toBeTruthy();
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Set as wallpaper: Lo-fi Train Window' })); });
+      await waitFor(() => expect(useAppStore.getState().monitors[0].activeWallpaperId).toBe(LOFI));
+      expect(await screen.findByText('Now showing Lo-fi Train Window')).toBeTruthy();
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    }
   });
 
   it('no longer has a delete icon on tiles; removal is in the drawer behind a confirm', async () => {
     await openApp();
     expect(screen.queryByRole('button', { name: /^Delete / })).toBeNull();
     // Remove a throwaway import so the shared preview backend keeps its sample data.
-    await act(async () => { await useAppStore.getState().importLocalWallpaper('/Users/me/Videos/temp.mp4'); });
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Details for temp' })); });
-    const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ })); });
-    const dialog = screen.getByRole('alertdialog');
-    expect(within(dialog).getByText(/Remove “temp” from your library\?/)).toBeTruthy();
-    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' })); });
-    expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(true);
+    let tempId: string | undefined;
+    try {
+      await act(async () => { await useAppStore.getState().importLocalWallpaper('/Users/me/Videos/temp.mp4'); });
+      tempId = useAppStore.getState().selectedWallpaperId
+        ?? useAppStore.getState().wallpapers.find((w) => w.title === 'temp')?.wallpaperId;
+      await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Details for temp' })); });
+      const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
+      await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ })); });
+      const dialog = screen.getByRole('alertdialog');
+      expect(within(dialog).getByText(/Remove “temp” from your library\?/)).toBeTruthy();
+      await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' })); });
+      expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(true);
 
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove' })); });
-    await waitFor(() => expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(false));
-    expect(await screen.findByText('Removed temp')).toBeTruthy();
+      await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove' })); });
+      await waitFor(() => expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(false));
+      expect(await screen.findByText('Removed temp')).toBeTruthy();
+    } finally {
+      // Even when an assertion above failed before the UI removal ran, the
+      // throwaway import must not leak into the shared preview backend.
+      const leftover = tempId
+        ? useAppStore.getState().wallpapers.find((w) => w.wallpaperId === tempId)
+        : useAppStore.getState().wallpapers.find((w) => w.title === 'temp');
+      if (leftover) await act(async () => { await useAppStore.getState().deleteWallpaper(leftover.wallpaperId); });
+    }
   });
 
   it('stars a wallpaper from a tile and filters the Library to favorites', async () => {
     await openApp();
     expect(screen.getByText('Favorites')).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Add Neon Rain City to favorites' })); });
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(true);
-    expect(screen.getByRole('button', { name: 'Remove Neon Rain City from favorites' }).getAttribute('aria-pressed')).toBe('true');
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Add Neon Rain City to favorites' })); });
+      expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(true);
+      expect(screen.getByRole('button', { name: 'Remove Neon Rain City from favorites' }).getAttribute('aria-pressed')).toBe('true');
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Favorites/ })); });
-    const names = tileEls().map((b) => b.getAttribute('aria-label'));
-    expect(names).toEqual(['Neon Rain City']);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Favorites/ })); });
+      const names = tileEls().map((b) => b.getAttribute('aria-label'));
+      expect(names).toEqual(['Neon Rain City']);
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Neon Rain City from favorites' })); });
-    expect(screen.getByText(/No favorites yet/)).toBeTruthy();
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(false);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Neon Rain City from favorites' })); });
+      expect(screen.getByText(/No favorites yet/)).toBeTruthy();
+      expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(false);
+    } finally {
+      // Unstar in finally: a failed assertion above must not leak Neon as a
+      // favorite into the shared preview backend for later tests.
+      if (useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite) {
+        await act(async () => { await useAppStore.getState().setWallpaperFavorite(NEON, false); });
+      }
+    }
   });
 
   it('stars from the details drawer', async () => {
     await openApp();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })); });
-    const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Add to favorites/ })); });
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(true);
-    expect(drawer.getByRole('button', { name: /Favorited/ })).toBeTruthy();
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Favorited/ })); });
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(false);
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })); });
+      const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
+      await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Add to favorites/ })); });
+      expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(true);
+      expect(drawer.getByRole('button', { name: /Favorited/ })).toBeTruthy();
+      await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Favorited/ })); });
+      expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(false);
+    } finally {
+      if (useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite) {
+        await act(async () => { await useAppStore.getState().setWallpaperFavorite(LOFI, false); });
+      }
+    }
   });
 
   it('shows a helpful message and a way out when a search matches nothing', async () => {
@@ -156,11 +199,18 @@ describe('Library cards', () => {
     await openApp();
     fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'neon' } });
     expect(JSON.parse(localStorage.getItem('truongpaper.library')!)).not.toHaveProperty('query');
+    // Unmount and remount (a relaunch): the search box starts empty again.
+    cleanup();
+    await openApp();
+    expect((screen.getByRole('textbox', { name: 'Search library' }) as HTMLInputElement).value).toBe('');
   });
 
   it('guides an empty library to the Workshop', async () => {
     await openApp();
-    await act(async () => { useAppStore.setState({ wallpapers: [] }); });
+    // The empty state now requires the playlist list to be KNOWN and empty
+    // too (playlistsLoaded + no playlists): seeding only wallpapers: []
+    // would leave the sample playlists (or the unknown gate) suppressing it.
+    await act(async () => { useAppStore.setState({ wallpapers: [], playlists: [], playlistsLoaded: true }); });
     expect(screen.getByText(/Your library is empty/)).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Browse Workshop' })); });
     expect(await screen.findByRole('heading', { level: 2, name: 'Workshop' })).toBeTruthy();
@@ -185,11 +235,20 @@ describe('keyboard navigation in the grid', () => {
 
     const before = useAppStore.getState().monitors[0].activeSource;
     const target = tiles()[1];
+    // Identify WHICH playlist this tile is (its aria-label starts with the
+    // playlist name) so the applied source can be asserted by exact ID —
+    // kind-only would pass if Enter applied some other playlist entirely.
+    const targetLabel = target.getAttribute('aria-label') ?? '';
+    const expectedPlaylist = useAppStore.getState().playlists.find((p) => targetLabel.startsWith(p.name));
+    expect(expectedPlaylist, targetLabel).toBeTruthy();
     target.focus();
-    await act(async () => { fireEvent.keyDown(target, { key: 'Enter' }); });
-    // The tile after Photography is a playlist, set straight from the Library.
-    await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('playlist'));
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    try {
+      await act(async () => { fireEvent.keyDown(target, { key: 'Enter' }); });
+      // The tile after Photography is a playlist, set straight from the Library.
+      await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'playlist', playlistId: expectedPlaylist!.playlistId }));
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    }
 
     (document.activeElement as HTMLElement).blur();
     fireEvent.keyDown(document.body, { key: '/' });
@@ -199,25 +258,66 @@ describe('keyboard navigation in the grid', () => {
 
 describe('VirtualGrid windowing', () => {
   const sizes = { w: 1000, h: 600 };
+  // Per-element size/scroll stubs, keyed to the ACTUAL scroller and grid
+  // element identities (captured after render) — NOT prototype-wide
+  // constants every element would read. A prototype-wide stub would also
+  // pass if the grid measured some OTHER element (a tile, a card) and
+  // silently used these numbers; identity-keyed stubs keep every other
+  // element at jsdom's real values (asserted in the first test below).
   let scrollTop = 0;
   let realRect: () => DOMRect;
+  let scrollerEl: HTMLElement | null = null;
+  let gridEl: HTMLElement | null = null;
+  const rectFor = (top: number) => ({ top, bottom: top, left: 0, right: 0, width: 0, height: 0, x: 0, y: top, toJSON() {} }) as DOMRect;
   const defineSize = () => {
     scrollTop = 0;
-    // Without layout every rect is 0; make the grid move up as its scroller scrolls, like in a browser.
+    // Resolve the real harness elements by identity.
+    scrollerEl = screen.getByTestId('scroller');
+    gridEl = screen.getByRole('group', { name: 'Test grid' });
+    // Without layout every rect is 0; make the grid move up as ITS scroller
+    // scrolls, like in a browser. Only the grid and scroller elements get
+    // simulated rects; every other element keeps the real jsdom rect.
     realRect = HTMLElement.prototype.getBoundingClientRect;
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
-      const top = this.getAttribute('role') === 'group' ? -scrollTop : 0;
-      return { top, bottom: top, left: 0, right: 0, width: 0, height: 0, x: 0, y: top, toJSON() {} } as DOMRect;
+      if (this === gridEl) return rectFor(-scrollTop);
+      if (this === scrollerEl) return rectFor(0);
+      return realRect.call(this);
     };
-    Object.defineProperty(HTMLElement.prototype, 'scrollTop', { configurable: true, get: () => scrollTop, set: (v: number) => { scrollTop = v; } });
-    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => sizes.w });
-    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => sizes.h });
+    // Own-property stubs on the scroller element itself…
+    Object.defineProperty(scrollerEl, 'scrollTop', { configurable: true, get: () => scrollTop, set: (v: number) => { scrollTop = v; } });
+    Object.defineProperty(scrollerEl, 'clientHeight', { configurable: true, get: () => sizes.h });
+    // The scroller's content (200 rows) overflows its 600px viewport in a
+    // real browser; jsdom reports scrollHeight 0, which the grid's
+    // scroll-parent walk (correctly) reads as "cannot scroll". Stub the
+    // SCROLLER tall so it is the scroll parent, as laid out.
+    Object.defineProperty(scrollerEl, 'scrollHeight', { configurable: true, get: () => 100000 });
+    // …and the measured width on the grid element itself (measure() reads
+    // node.clientWidth on the grid node, scroller.clientHeight on the
+    // scroller — each stubbed only where the real layout would size it).
+    Object.defineProperty(gridEl, 'clientWidth', { configurable: true, get: () => sizes.w });
   };
   const restoreSize = () => {
     HTMLElement.prototype.getBoundingClientRect = realRect;
-    delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollTop;
-    delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth;
-    delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight;
+    if (scrollerEl) {
+      delete (scrollerEl as unknown as Record<string, unknown>).scrollTop;
+      delete (scrollerEl as unknown as Record<string, unknown>).clientHeight;
+      delete (scrollerEl as unknown as Record<string, unknown>).scrollHeight;
+    }
+    if (gridEl) delete (gridEl as unknown as Record<string, unknown>).clientWidth;
+    scrollerEl = null;
+    gridEl = null;
+  };
+  // After attaching the per-element stubs, re-run the grid's measure pass
+  // (its window-scroll listener drives the same scheduled measure a real
+  // scroll/resize would).
+  const remeasure = async () => {
+    await act(async () => { fireEvent.scroll(window); });
+    await act(async () => { fireEvent.scroll(screen.getByTestId('scroller')); });
+    // The scheduled measure runs on rAF: wait until the grid is actually
+    // windowed (its bottom padding only exists in the windowed layout),
+    // rather than asserting against the pre-measure first render.
+    const grid = screen.getByRole('group', { name: 'Test grid' });
+    await waitFor(() => expect(parseFloat(grid.style.paddingBottom)).toBeGreaterThan(1000));
   };
   const items = Array.from({ length: 200 }, (_, i) => ({ id: `item-${i}`, title: `Item ${i}` }));
   const Harness = () => (
@@ -231,28 +331,108 @@ describe('VirtualGrid windowing', () => {
   );
 
   it('renders only the rows near the viewport and follows the scroll position', async () => {
+    render(<Harness />);
     defineSize();
     try {
-      render(<Harness />);
+      await remeasure();
       await waitFor(() => expect(tileEls().length).toBeLessThan(40));
       const rendered = () => tileEls();
       expect(rendered().length).toBeGreaterThanOrEqual(8);
       expect(rendered()[0].getAttribute('aria-label')).toBe('Item 0');
       const grid = screen.getByRole('group', { name: 'Test grid' });
       expect(parseFloat(grid.style.paddingBottom)).toBeGreaterThan(1000);
+      // Measure-source pin: the STUBBED 1000x600 sizes (grid clientWidth /
+      // scroller clientHeight) are what measure() consumed — not the jsdom
+      // window fallback (1024x768). At width 1000 the narrow-viewport
+      // minimum (190) gives floor(1016/206)=4 columns, colWidth 238,
+      // rowHeight 238*0.625+112+20 = 280.75; height 600 windows rows
+      // 0..4 (ceil(600/280.75)+2 = 5 rows, 20 tiles) with bottom padding
+      // (50-5)*280.75. The window fallback (1024 wide, 768 high) would
+      // give 5 columns / a different rowHeight and padding.
+      expect(window.innerWidth).not.toBe(1000);
+      expect(window.innerHeight).not.toBe(600);
+      expect(grid.style.gridTemplateColumns).toBe('repeat(4, minmax(0, 1fr))');
+      expect(rendered()).toHaveLength(20);
+      expect(parseFloat(grid.style.paddingBottom)).toBeCloseTo(45 * 280.75);
+      // Per-element keying, pinned from the other side: a TILE (neither the
+      // scroller nor the grid) still reads jsdom's real zero sizes — a
+      // prototype-wide stub would report 1000/600/100000 here instead.
+      const aTile = rendered()[0];
+      expect(aTile.clientWidth).toBe(0);
+      expect(aTile.clientHeight).toBe(0);
+      expect(aTile.scrollHeight).toBe(0);
+      expect(aTile.scrollTop).toBe(0);
 
       const scroller = screen.getByTestId('scroller');
       scroller.scrollTop = 6000;
       fireEvent.scroll(scroller);
-      await waitFor(() => expect(rendered()[0].getAttribute('aria-label')).not.toBe('Item 0'));
-      expect(rendered().length).toBeLessThan(40);
+      // Exact first tile for scrollTop 6000 (not merely "not Item 0"):
+      // viewport.top steps to floor(6000/64)*64 = 5952; startRow =
+      // floor(5952/280.75)-2 = 19, so the first rendered item is index
+      // 19*4 = 76, and rows 19..25 render (28 tiles).
+      await waitFor(() => expect(rendered()[0].getAttribute('aria-label')).toBe('Item 76'));
+      expect(rendered()[0].getAttribute('aria-label')).toBe('Item 76');
+      expect(rendered().length).toBe(28);
+      // Height-source leg (600 stubbed vs 768 window): at scrollTop 128
+      // (viewport.top 128) the 600px height windows rows 0..4 (20 tiles,
+      // paddingBottom (50-5)*280.75) while a 768px window height would
+      // window one more row (paddingBottom (50-6)*280.75). Returning from
+      // the 6000px position makes the padding change observable.
+      scroller.scrollTop = 128;
+      fireEvent.scroll(scroller);
+      await waitFor(() => expect(parseFloat(grid.style.paddingBottom)).toBeCloseTo(45 * 280.75));
+      expect(rendered()[0].getAttribute('aria-label')).toBe('Item 0');
+      expect(rendered()).toHaveLength(20);
     } finally { restoreSize(); }
   });
 
-  it('keyboard End scrolls to and focuses a tile that was not rendered', async () => {
-    defineSize();
+  it('narrow viewport (matchMedia ≤1150) uses the 190px minimum: at grid width 1140 that is 5 columns, not the wide 220px minimum’s 4', async () => {
+    // The width-1000 test above cannot distinguish the two minimums —
+    // floor((w+16)/(190+16)) and floor((w+16)/(220+16)) both give 4 at
+    // w=1000. At w=1140 they differ: narrow floor(1156/206)=5 cols, wide
+    // floor(1156/236)=4 cols. The narrow branch is driven by the matchMedia
+    // stub (innerWidth is pushed WIDE, 1400, so only the media query can
+    // select it — the innerWidth fallback would keep the 220px minimum).
+    const realMatchMedia = window.matchMedia;
+    const realInnerWidth = window.innerWidth;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('1150'),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+    Object.defineProperty(window, 'innerWidth', { value: 1400, configurable: true });
+    const prevW = sizes.w;
+    sizes.w = 1140;
     try {
       render(<Harness />);
+      defineSize();
+      await remeasure();
+      const grid = screen.getByRole('group', { name: 'Test grid' });
+      // colWidth (1140-16*4)/5 = 215.2; rowHeight 215.2*0.625+112+20 = 266.5.
+      await waitFor(() => expect(grid.style.gridTemplateColumns).toBe('repeat(5, minmax(0, 1fr))'));
+      expect(tileEls()[0].getAttribute('aria-label')).toBe('Item 0');
+      // Rows 0..4 at height 600 (ceil(600/266.5)+2 = 5 rows × 5 cols = 25
+      // tiles); bottom padding (40 rows − 5) × 266.5.
+      expect(tileEls()).toHaveLength(25);
+      expect(parseFloat(grid.style.paddingBottom)).toBeCloseTo(35 * 266.5);
+    } finally {
+      restoreSize();
+      sizes.w = prevW;
+      window.matchMedia = realMatchMedia;
+      Object.defineProperty(window, 'innerWidth', { value: realInnerWidth, configurable: true });
+    }
+  });
+
+  it('keyboard End scrolls to and focuses a tile that was not rendered', async () => {
+    render(<Harness />);
+    defineSize();
+    try {
+      await remeasure();
       await waitFor(() => expect(tileEls().length).toBeLessThan(40));
       const first = tileEls().find((t) => t.getAttribute('aria-label') === 'Item 0')!;
       first.focus();
@@ -299,6 +479,280 @@ describe('Displays: Shows picker', () => {
   });
 });
 
+describe('Application trust declines (round-27 #18)', () => {
+  // These legs run BEFORE the clone test below confirms trust for APP in
+  // the shared mock backend: every leg DECLINES, which records no trust,
+  // so APP stays untrusted for each surface (and for the clone test's own
+  // decline-then-confirm legs afterwards).
+  const APP_ID = 'workshop:1100550912';
+  const declinePrompt = async () => {
+    const prompt = await screen.findByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ });
+    await act(async () => { fireEvent.click(within(prompt).getByRole('button', { name: 'Cancel' })); });
+  };
+  const expectDeclined = async (sourcesBefore: unknown) => {
+    // Info toast (not an error), no trust park, no apply at all.
+    expect(await screen.findByText(/was not run — it needs your trust first/)).toBeTruthy();
+    const toasts = useFeedback.getState().toasts;
+    expect(toasts.some((t) => t.tone === 'info' && t.message.includes('was not run — it needs your trust first'))).toBe(true);
+    expect(toasts.some((t) => t.tone === 'error')).toBe(false);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(useAppStore.getState().monitors.map((m) => m.activeSource)).toEqual(sourcesBefore);
+  };
+  const sourcesNow = () => useAppStore.getState().monitors.map((m) => m.activeSource);
+  const searchAquarium = async () => {
+    await act(async () => { fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'Aquarium' } }); });
+    await screen.findByRole('button', { name: 'Details for Desktop Aquarium (EXE)' });
+  };
+
+  it('DetailsDrawer: declining the trust prompt does not apply (info toast, no park)', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    await searchAquarium();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Desktop Aquarium (EXE)' })); });
+    const drawer = within(await screen.findByRole('complementary', { name: 'Wallpaper details' }));
+    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: 'Set as wallpaper' })); });
+    await declinePrompt();
+    await expectDeclined(before);
+    expect(useAppStore.getState().monitors[0].activeWallpaperId).not.toBe(APP_ID);
+  });
+
+  it('AllWallpapersView (Library card): declining does not apply (info toast, no park)', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    await searchAquarium();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Set as wallpaper: Desktop Aquarium (EXE)' })); });
+    await declinePrompt();
+    await expectDeclined(before);
+  });
+
+  it('SteamWorkshopView (Installed tab): declining does not apply (info toast, no park)', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    await goto('Workshop', /^Workshop$/);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Set as wallpaper: Desktop Aquarium (EXE)' }, { timeout: 5000 })); });
+    await declinePrompt();
+    await expectDeclined(before);
+  });
+
+  it('MonitorsView Shows picker: declining does not apply (info toast, no park)', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    await goto('Displays', /^Displays$/);
+    const picker = screen.getByRole('combobox', { name: /Shows on Monitor 1/ });
+    await act(async () => { fireEvent.click(picker); });
+    const option = await screen.findByRole('option', { name: /Desktop Aquarium \(EXE\) \(Application — not trusted\)/ });
+    await act(async () => { fireEvent.click(option); });
+    await declinePrompt();
+    await expectDeclined(before);
+  });
+});
+
+describe('Displays: clone to all displays and lock screen', () => {
+  const APP = 'workshop:1100550912';
+
+  it('clones the selected display source to every display, reports partial failure, and gates an untrusted Application behind the trust prompt', async () => {
+    await openApp();
+    await goto('Displays', /^Displays$/);
+    const before1 = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-1')!.activeSource;
+    const before2 = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource;
+    const realApply = useAppStore.getState().applyMonitorSource;
+    try {
+      // --- Routing/success: origin DISPLAY-1 on LOFI clones onto DISPLAY-2.
+      await act(async () => { await realApply('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-1'); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+      await waitFor(() => expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource)
+        .toEqual({ kind: 'workshop', wallpaperId: LOFI }));
+      expect(await screen.findByText(/Showing Lo-fi Train Window on all displays/)).toBeTruthy();
+
+      // --- Partial failure: the DISPLAY-2 apply rejects, the clone reports
+      // the failure instead of claiming all displays changed. First move
+      // DISPLAY-2 OFF the origin source: cloned onto LOFI, it would match
+      // the expected source at verification even though its apply threw.
+      await act(async () => { await realApply('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON }); });
+      const failingApply = vi.fn(async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
+        if (monitorId === 'DISPLAY-2') throw new Error('boom-display-2');
+        return realApply(monitorId, source);
+      });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply }); });
+      try {
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+        await waitFor(() => expect(failingApply.mock.calls.some(([id]) => id === 'DISPLAY-2')).toBe(true));
+        expect(await screen.findByText((content) => content.includes('Could not show it on every display') && content.includes('boom-display-2'))).toBeTruthy();
+        expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON });
+      } finally {
+        await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+      }
+
+      // --- Landed verification, resolve-without-landing: the DISPLAY-2
+      // apply RESOLVES but lands nothing (backend no-op). The clone must
+      // verify the landed source and report the display as not changed —
+      // never the all-displays success toast a bare resolve would claim.
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      const noopApply = vi.fn(async (_monitorId: string, _source: Parameters<typeof realApply>[1]) => {});
+      await act(async () => { useAppStore.setState({ applyMonitorSource: noopApply }); });
+      try {
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+        await waitFor(() => expect(noopApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: LOFI }));
+        await waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message).join(' | '))
+          .toContain('Could not show it on every display'));
+        expect(useFeedback.getState().toasts.map((t) => t.message).join(' | ')).toContain('did not change');
+        expect(useFeedback.getState().toasts.map((t) => t.message)).not.toContain(`Showing Lo-fi Train Window on all displays`);
+        expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON });
+      } finally {
+        await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+      }
+
+      // --- Landed verification, superseded-after-landing: DISPLAY-2's
+      // apply LANDS the cloned source (passing the at-apply check), but
+      // while the clone loop is applying DISPLAY-3 a newer change
+      // supersedes DISPLAY-2 back to NEON. The clone's FINAL re-verify
+      // must catch it: no success toast, and the tally reports the
+      // superseded display (2 of 3 shown) with its did-not-change error.
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      await act(async () => {
+        useAppStore.setState((state) => ({
+          monitors: [...state.monitors, {
+            monitorId: 'DISPLAY-3', name: 'Monitor 3', isPrimary: false, userPaused: false,
+            activeSource: { kind: 'workshop', wallpaperId: NEON }, activeWallpaperId: NEON,
+          } as never],
+        }));
+      });
+      const supersedingApply = vi.fn(async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
+        if (monitorId === 'DISPLAY-2') {
+          useAppStore.setState((state) => ({
+            monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-2' ? { ...m, activeSource: source, activeWallpaperId: LOFI } : m),
+          }));
+          return;
+        }
+        if (monitorId === 'DISPLAY-3') {
+          // Supersede DISPLAY-2 AFTER it landed and passed its at-apply
+          // check, then land DISPLAY-3 itself.
+          useAppStore.setState((state) => ({
+            monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-2'
+              ? { ...m, activeSource: { kind: 'workshop', wallpaperId: NEON }, activeWallpaperId: NEON }
+              : m.monitorId === 'DISPLAY-3' ? { ...m, activeSource: source, activeWallpaperId: LOFI } : m),
+          }));
+          return;
+        }
+        return realApply(monitorId, source);
+      });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: supersedingApply }); });
+      try {
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+        await waitFor(() => expect(supersedingApply).toHaveBeenCalledWith('DISPLAY-3', { kind: 'workshop', wallpaperId: LOFI }));
+        await waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message).join(' | '))
+          .toContain('Showed it on 2 of 3 displays'));
+        const messages = useFeedback.getState().toasts.map((t) => t.message).join(' | ');
+        expect(messages).toContain('did not change');
+        expect(useFeedback.getState().toasts.map((t) => t.message)).not.toContain('Showing Lo-fi Train Window on all displays');
+        expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON });
+        expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-3')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: LOFI });
+      } finally {
+        await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+        await act(async () => {
+          useAppStore.setState((state) => ({ monitors: state.monitors.filter((m) => m.monitorId !== 'DISPLAY-3') }));
+        });
+      }
+
+      // --- Trust prompt: origin on an untrusted Application (local source
+      // seeded; the backend has not trusted it). Clone must prompt first:
+      // Cancel leaves every display untouched and toasts why; confirming
+      // records trust bound to the fingerprint and completes the clone.
+      await act(async () => {
+        useAppStore.setState((state) => ({
+          monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-1'
+            ? { ...m, activeSource: { kind: 'workshop', wallpaperId: APP }, activeWallpaperId: APP }
+            : m),
+        }));
+      });
+      const display2BeforeTrust = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource;
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+      const prompt = await screen.findByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ });
+      await act(async () => { fireEvent.click(within(prompt).getByRole('button', { name: 'Cancel' })); });
+      expect(await screen.findByText(/was not run — it needs your trust first/)).toBeTruthy();
+      expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual(display2BeforeTrust);
+
+      // The mock backend seeds Desktop Aquarium as Windows-only, so its
+      // monitor_apply_wallpaper refuses it on this (mac-shaped) mock even
+      // once trusted. The trust prompt + fingerprint binding above are the
+      // real MonitorsView/store path; only the final DISPLAY-2 landing is
+      // simulated at the store seam (exactly what a landed apply writes).
+      const landingApply = vi.fn(async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
+        if (monitorId === 'DISPLAY-2' && source.kind === 'workshop' && source.wallpaperId === APP) {
+          useAppStore.setState((state) => ({
+            monitors: state.monitors.map((m) => m.monitorId === monitorId ? { ...m, activeSource: source, activeWallpaperId: APP } : m),
+          }));
+          return;
+        }
+        return realApply(monitorId, source);
+      });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: landingApply }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+      const prompt2 = await screen.findByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ });
+      await act(async () => { fireEvent.click(within(prompt2).getByRole('button', { name: 'Trust and run' })); });
+      await waitFor(() => expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource)
+        .toEqual({ kind: 'workshop', wallpaperId: APP }));
+      expect(await screen.findByText(/Showing Desktop Aquarium \(EXE\) on all displays/)).toBeTruthy();
+    } finally {
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+      await act(async () => { await realApply('DISPLAY-1', before1); });
+      await act(async () => { await realApply('DISPLAY-2', before2); });
+    }
+  });
+
+  it('sets the lock screen still for the SELECTED (non-primary) display with the branch-specific message, and disables it with no still available', async () => {
+    await openApp();
+    await goto('Displays', /^Displays$/);
+    const before1 = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-1')!.activeSource;
+    const before2 = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource;
+    // Observe the actual invoke: the branch must publish the SELECTED
+    // display's still — DISPLAY-2 here (non-primary), not monitors[0] /
+    // the primary. The mock IPC delegates through
+    // window.__TAURI_INTERNALS__.invoke, so wrap that seam.
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invokeSpy = vi.spyOn(internals, 'invoke');
+    try {
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
+      const lockBtn = screen.getByRole('button', { name: /Lock Screen Still/ });
+      expect((lockBtn as HTMLButtonElement).disabled).toBe(false);
+      await act(async () => { fireEvent.click(lockBtn); });
+      // Branch-specific status (role=status slot), NOT an alternation
+      // regex: jsdom's navigator.platform carries no "Mac", so the
+      // non-mac branch message is the exact expectation — the Mac/Finder
+      // wording must NOT appear in this environment.
+      expect(navigator.platform).not.toMatch(/Mac/);
+      const status = await screen.findByRole('status');
+      expect(status.textContent).toBe('Lock screen image set.');
+      expect(status.textContent).not.toContain('Finder');
+      const lockCalls = invokeSpy.mock.calls
+        .filter(([cmd]) => cmd === 'wallpaper_set_lock_screen')
+        .map(([cmd, args]) => [cmd, args]);
+      expect(lockCalls).toEqual([['wallpaper_set_lock_screen', { monitorId: 'DISPLAY-2' }]]);
+
+      // No picture on the selected display (system wallpaper): no still to
+      // publish, so the control must be disabled.
+      await act(async () => {
+        useAppStore.setState((state) => ({
+          monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-2'
+            ? { ...m, activeSource: { kind: 'none' }, activeWallpaperId: null }
+            : m),
+        }));
+      });
+      await waitFor(() => expect((screen.getByRole('button', { name: /Lock Screen Still/ }) as HTMLButtonElement).disabled).toBe(true));
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before1); });
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', before2); });
+    }
+  });
+});
+
 describe('No wallpaper', () => {
   it('hands the selected display back to the system wallpaper from the playback bar', async () => {
     await openApp();
@@ -318,6 +772,30 @@ describe('Playlists', () => {
   it('creates several playlists, shows which displays use them and deletes with undo', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
+    // Capture the ORIGINAL rotation before anything in this test can change
+    // it, so cleanup restores what was there — not a hardcoded assumption.
+    const rotationBefore = useAppStore.getState().settings!.rotationIntervalSeconds;
+    // Likewise capture Evening Mix and DISPLAY-2's source up front: the finally
+    // below must be able to re-save Evening Mix if the flow (or a failed
+    // assertion after its deletion) removed it, and put DISPLAY-2 back on
+    // whatever it showed before this test applied the playlist to it.
+    const eveningBefore = useAppStore.getState().playlists.find((p) => p.playlistId === 'demo-playlist-1');
+    const display2Before = useAppStore.getState().monitors[1].activeSource;
+    // Capture every playlist id this test's saves RETURN (the creation save,
+    // the rename save, any undo re-save): finally deletes by those returned
+    // ids, not by finding playlists named 'Calm'/'Calmer' afterwards — names
+    // are not unique, so a name find could delete a pre-existing playlist
+    // and leak the actually-created one into the shared backend.
+    const savedIds: string[] = [];
+    const realSavePlaylist = useAppStore.getState().savePlaylist;
+    useAppStore.setState({
+      savePlaylist: async (playlist) => {
+        const savedPlaylist = await realSavePlaylist(playlist);
+        savedIds.push(savedPlaylist.playlistId);
+        return savedPlaylist;
+      },
+    });
+    try {
     const evening = useAppStore.getState().playlists.find((p) => p.playlistId === 'demo-playlist-1')!;
     await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'playlist', playlistId: 'demo-playlist-1' }); });
     expect(await screen.findByText(/Playing on: Monitor 2/)).toBeTruthy();
@@ -352,7 +830,28 @@ describe('Playlists', () => {
       await useAppStore.getState().savePlaylist(evening);
       await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
     });
-  });
+    } finally {
+      // Shared-backend cleanup, whatever failed above. Every op gets its OWN
+      // try/catch: a throwing delete (Calmer, or Calm if the rename never
+      // landed) must not skip the other delete, the Evening Mix re-save,
+      // the DISPLAY-2 restore, or the rotation restore below.
+      const cleanupOp = async (op: () => Promise<void>) => {
+        try { await act(async () => { await op(); }); } catch { /* keep cleaning up the rest */ }
+      };
+      // Restore the real save action first, then delete by the RETURNED ids
+      // captured above (deduped; the Evening Mix re-save inside the try also
+      // flowed through the wrapper and must NOT be deleted).
+      useAppStore.setState({ savePlaylist: realSavePlaylist });
+      for (const id of [...new Set(savedIds)].filter((savedId) => savedId !== eveningBefore?.playlistId)) {
+        await cleanupOp(async () => { await useAppStore.getState().deletePlaylist(id); });
+      }
+      if (eveningBefore && !useAppStore.getState().playlists.some((p) => p.playlistId === eveningBefore.playlistId)) {
+        await cleanupOp(async () => { await useAppStore.getState().savePlaylist(eveningBefore); });
+      }
+      await cleanupOp(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', display2Before); });
+      await cleanupOp(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
+    }
+  }, 15000);
 
   it('invites you to create the first playlist', async () => {
     await openApp();
@@ -394,16 +893,156 @@ describe('Settings: backup & restore', () => {
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
     const summary = await screen.findByText(/Restored settings, \d+ playlists?/);
     expect(summary.textContent).toMatch(/\d+ wallpapers?/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download missing (2)' })); });
-    expect(downloads).toEqual(['3800000001', '3800000002']);
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download missing (2)' })); });
+      expect(downloads).toEqual(['3800000001', '3800000002']);
+    } finally {
+      // The downloads started above run on mock timers: await their cancels
+      // in finally so no progress events land after this test has ended,
+      // even when an assertion above failed — cancelling whatever starts.
+      await act(async () => {
+        // Per-op catch: one rejecting cancel must not abort the remaining
+        // cancels (Promise.all would reject and skip the deletes below).
+        await Promise.all(downloads.map((id) => useAppStore.getState().cancelWorkshopDownload(id).catch(() => false)));
+        // A download that COMPLETED before the cancel landed is now a
+        // library item in the shared backend: delete those completed ids
+        // (found in the BACKEND list, awaited) so the sample library keeps
+        // its original contents for later tests. Each delete is guarded so
+        // one failure cannot skip the others — and the list invoke itself
+        // is guarded too (per-op catch): if it rejects, fall back to the
+        // local store list instead of aborting the whole cleanup with the
+        // deletes unattempted.
+        let listed: Array<{ wallpaperId: string; workshopId?: string }>;
+        try {
+          listed = await invoke<Array<{ wallpaperId: string; workshopId?: string }>>('library_list_wallpapers');
+        } catch {
+          listed = useAppStore.getState().wallpapers as Array<{ wallpaperId: string; workshopId?: string }>;
+        }
+        for (const wallpaper of listed.filter((w) => w.workshopId && downloads.includes(w.workshopId))) {
+          try { await useAppStore.getState().deleteWallpaper(wallpaper.wallpaperId); } catch { /* keep deleting the rest */ }
+        }
+      });
+    }
   });
 
   it('does not restore when the confirmation is cancelled', async () => {
     await openApp();
     await goto('Settings', /^Settings$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
-    expect(screen.queryByText(/Restored/)).toBeNull();
+    // The restore summary lives in a module registry and survives tab
+    // switches (and, in this file, an earlier test's restore), so pin the
+    // cancel behaviour relatively: whatever summary was showing before the
+    // cancelled confirmation must be unchanged after it — a cancel that
+    // restored anyway would replace it, and on a fresh registry (this test
+    // alone) the summary must still be absent.
+    const summaryBefore = screen.queryByText(/Restored/)?.textContent ?? null;
+    // Distinguish a real (spurious) restore from the preceding test's summary
+    // surviving in the registry: count importBackup invocations through the
+    // store action the view calls, and snapshot the counts a restore would
+    // refresh (playlists/wallpapers) — cancelling must call neither.
+    const realImportBackup = useAppStore.getState().importBackup;
+    let importCalls = 0;
+    useAppStore.setState({
+      importBackup: async (path: string) => { importCalls += 1; return realImportBackup(path); },
+    });
+    const countsBefore = {
+      playlists: useAppStore.getState().playlists.length,
+      wallpapers: useAppStore.getState().wallpapers.length,
+    };
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
+      expect(importCalls).toBe(0);
+      expect(screen.queryByText(/Restored/)?.textContent ?? null).toBe(summaryBefore);
+      expect({
+        playlists: useAppStore.getState().playlists.length,
+        wallpapers: useAppStore.getState().wallpapers.length,
+      }).toEqual(countsBefore);
+    } finally {
+      useAppStore.setState({ importBackup: realImportBackup });
+    }
+  });
+
+  it('round-27 #17: a PARTIAL restore summary shows the skipped notes + Partial toast with exact counts', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const realImportBackup = useAppStore.getState().importBackup;
+    // Mock summary: settings NOT restored, both registration skips, one
+    // display refresh failure, exact small counts (asserted literally
+    // below — a /\d+/ pattern would pass a wrong-count summary).
+    const partialSummary = {
+      settings: false, hotkeysSkipped: true, autostartSkipped: true,
+      refreshFailures: ['DISPLAY-2'], playlists: 2, favorites: 1, wallpapers: 3,
+      missingWorkshopIds: [],
+    };
+    await act(async () => { useAppStore.setState({ importBackup: async () => partialSummary as never }); });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
+      expect(await screen.findByText('Restored 2 playlists, 1 favorite and 3 wallpapers.')).toBeTruthy();
+      expect(screen.getByText('Settings were not restored from this backup.')).toBeTruthy();
+      expect(screen.getByText('Keyboard shortcuts could not be registered and were skipped.')).toBeTruthy();
+      expect(screen.getByText('Launch at login could not be registered and was skipped.')).toBeTruthy();
+      expect(screen.getByText('1 display could not be refreshed (DISPLAY-2) and keeps showing the previous wallpaper.')).toBeTruthy();
+      // Partial toast: error tone naming every skipped piece.
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error'
+        && t.message.includes('Partial restore')
+        && t.message.includes('settings were not restored')
+        && t.message.includes('keyboard shortcuts were skipped')
+        && t.message.includes('launch at login was skipped')
+        && t.message.includes('1 display could not be refreshed (DISPLAY-2)'))).toBe(true));
+    } finally {
+      useAppStore.setState({ importBackup: realImportBackup });
+    }
+  });
+
+  it('round-27 #22: dialog CANCEL on export — no toast, no backup_export invoke', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'plugin:dialog|save') return null; // user cancels the save dialog
+      return realInvoke(cmd, args);
+    });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save backup/ })); });
+      // Busy cleared after the cancelled dialog settles.
+      await waitFor(() => expect((screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement).disabled).toBe(false));
+      expect(screen.queryByText('Backup saved')).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
+      expect(invokeSpy.mock.calls.some(([cmd]) => cmd === 'backup_export')).toBe(false);
+    } finally {
+      invokeSpy.mockRestore();
+    }
+  });
+
+  it('round-27 #22: dialog CANCEL on import — no confirmation shown, no importBackup call', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const realImportBackup = useAppStore.getState().importBackup;
+    let importCalls = 0;
+    await act(async () => { useAppStore.setState({ importBackup: async (path: string) => { importCalls += 1; return realImportBackup(path); } }); });
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'plugin:dialog|open') return null; // user cancels the open dialog
+      return realInvoke(cmd, args);
+    });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
+      await waitFor(() => expect((screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement).disabled).toBe(false));
+      // Cancelled BEFORE the confirmation step: no confirm dialog ever shows.
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(importCalls).toBe(0);
+      expect(useFeedback.getState().toasts).toEqual([]);
+    } finally {
+      invokeSpy.mockRestore();
+      useAppStore.setState({ importBackup: realImportBackup });
+    }
   });
 
   it('confirms before signing out of Steam and says when a setting was saved', async () => {
@@ -413,10 +1052,118 @@ describe('Settings: backup & restore', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })); });
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
     expect(useAppStore.getState().steamAccount).toBe('ian');
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Match display' })); });
-    expect(await screen.findByText('Saved')).toBeTruthy();
-    expect(useAppStore.getState().settings!.fpsCap).toBe('display_native');
-    await act(async () => { await useAppStore.getState().updateSettings({ fpsCap: 60 }); });
+    // Confirming actually signs out.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })); });
+    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Sign out' })); });
+    await waitFor(() => expect(useAppStore.getState().steamAccount).toBeNull());
+    expect(await screen.findByText('Signed out of Steam')).toBeTruthy();
+    useAppStore.setState({ steamAccount: 'ian' });
+    const fpsCapBefore = useAppStore.getState().settings!.fpsCap;
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Match display' })); });
+      expect(await screen.findByText('Saved')).toBeTruthy();
+      expect(useAppStore.getState().settings!.fpsCap).toBe('display_native');
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ fpsCap: fpsCapBefore }); });
+    }
+  });
+});
+
+describe('backup-import gate (round-27 #19)', () => {
+  const internalsOf = () => (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+  const settingsUpdateCalls = (spy: { mock: { calls: ReadonlyArray<readonly unknown[]> } }) =>
+    spy.mock.calls.filter(([cmd]) => cmd === 'settings_update').length;
+
+  it('SettingsView: a write attempted during a backup import is refused (disabled, no settings_update invoke)', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    const invokeSpy = vi.spyOn(internalsOf(), 'invoke');
+    const before = useAppStore.getState().settings!.pauseOnFullscreen;
+    const updatesBefore = settingsUpdateCalls(invokeSpy);
+    try {
+      await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+      const toggle = screen.getByRole('checkbox', { name: 'Pause when a fullscreen app or game is active' }) as HTMLInputElement;
+      // The whole Settings surface is gated while the restore replaces
+      // settings wholesale…
+      expect(toggle.disabled).toBe(true);
+      await act(async () => { fireEvent.click(toggle); });
+      // …and the attempt wrote nothing: no invoke, local value intact,
+      // backend value intact.
+      expect(settingsUpdateCalls(invokeSpy)).toBe(updatesBefore);
+      expect(useAppStore.getState().settings!.pauseOnFullscreen).toBe(before);
+      expect(toggle.checked).toBe(before);
+      const saved = await invoke<{ pauseOnFullscreen: boolean }>('settings_get');
+      expect(saved.pauseOnFullscreen).toBe(before);
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+    }
+  });
+
+  it('PhotosApiView: a settings write during a backup import is refused with the backup error (no invoke)', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    await goto('Photography', /^Ian Truong Photography$/);
+    const invokeSpy = vi.spyOn(internalsOf(), 'invoke');
+    const fitBefore = useAppStore.getState().settings!.defaultFitMode;
+    const [nextFit, nextLabel] = fitBefore === 'fit_black' ? ['fill', 'Fill screen (crop)'] as const : ['fit_black', 'Fit, black bars'] as const;
+    const updatesBefore = settingsUpdateCalls(invokeSpy);
+    try {
+      await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+      const fit = screen.getByRole('combobox', { name: 'Photo fit' });
+      await act(async () => { fireEvent.click(fit); });
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: nextLabel })); });
+      // The handler gate rejects through runPhotoAction's error toast…
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('A backup is being restored'))).toBe(true));
+      // …and no settings write reached the backend or the local store.
+      expect(settingsUpdateCalls(invokeSpy)).toBe(updatesBefore);
+      expect(useAppStore.getState().settings!.defaultFitMode).toBe(fitBefore);
+      const saved = await invoke<{ defaultFitMode: string }>('settings_get');
+      expect(saved.defaultFitMode).toBe(fitBefore);
+      expect(nextFit).not.toBe(fitBefore);
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+    }
+  });
+
+  it('MonitorsView: span and lock-sync writes during a backup import are refused (no invoke)', async () => {
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
+    try {
+      await openApp();
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      await goto('Displays', /^Displays$/);
+      const invokeSpy = vi.spyOn(internalsOf(), 'invoke');
+      const modeBefore = useAppStore.getState().settings!.multiMonitorMode;
+      const syncBefore = useAppStore.getState().settings!.syncLockScreen;
+      const updatesBefore = settingsUpdateCalls(invokeSpy);
+      try {
+        await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+        // Span write: saveSettings throws behind report()'s error toast.
+        const span = screen.getByRole('checkbox', { name: /Span one wallpaper/ }) as HTMLInputElement;
+        await act(async () => { fireEvent.click(span); });
+        await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+          t.tone === 'error' && t.message.includes('A backup is being restored'))).toBe(true));
+        expect(useAppStore.getState().settings!.multiMonitorMode).toBe(modeBefore);
+        // Lock-sync write (Windows): surfaces the refusal as the lock status.
+        const lockToggle = screen.getByRole('checkbox', { name: /Follow the primary display/ }) as HTMLInputElement;
+        await act(async () => { fireEvent.click(lockToggle); });
+        await waitFor(() => expect(screen.getByRole('status').textContent).toContain('A backup is being restored'));
+        expect(useAppStore.getState().settings!.syncLockScreen).toBe(syncBefore);
+        // Neither write reached the backend.
+        expect(settingsUpdateCalls(invokeSpy)).toBe(updatesBefore);
+        const saved = await invoke<{ multiMonitorMode: string; syncLockScreen: boolean }>('settings_get');
+        expect(saved.multiMonitorMode).toBe(modeBefore);
+        expect(saved.syncLockScreen).toBe(syncBefore);
+      } finally {
+        invokeSpy.mockRestore();
+        await act(async () => { setSettingsBusy({ backupAction: null }); });
+      }
+    } finally {
+      Object.defineProperty(navigator, 'platform', { value: originalPlatform, configurable: true });
+    }
   });
 });
 
@@ -428,6 +1175,14 @@ describe('offline mode', () => {
     await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Retry now' })); });
     expect(retry).toHaveBeenCalledTimes(1);
     await goto('Photography', /^Ian Truong Photography$/);
+    // Re-seed AFTER the view mount settles: a status landing from the
+    // shared backend (e.g. a refill scheduled by an earlier test) is
+    // legitimately fresher than the seed above and overwrites it, so the
+    // offline precondition is installed here, at the point of assertion
+    // (the same pattern the remove-album test below uses for its load).
+    await act(async () => {
+      useAppStore.setState({ photoStatus: { ...useAppStore.getState().photoStatus!, offline: true } });
+    });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
     expect(retry).toHaveBeenCalledTimes(2);
   });
@@ -441,39 +1196,100 @@ describe('Photography page', () => {
     expect(titles[0]).toBe('Current wallpaper');
     expect(screen.queryByRole('button', { name: 'Use photos here' })).toBeNull();
     const before = useAppStore.getState().monitors[0].activeSource;
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use photos here' })); });
-    await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('photo_api'));
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    try {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use photos here' })); });
+      await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('photo_api'));
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    }
   });
 
   it('confirms before clearing the cache and renames the history reset', async () => {
     await openApp();
     await goto('Photography', /^Ian Truong Photography$/);
-    expect(screen.getByRole('button', { name: /Show all photos again/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Clear watch history/ })).toBeTruthy();
     expect(screen.queryByText(/API requests/)).toBeNull();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
-    const bytes = useAppStore.getState().photoStatus!.cachedBytes;
-    expect(bytes).toBeGreaterThan(0);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear cache' })); });
-    expect(await screen.findByText('Cache cleared')).toBeTruthy();
+    const bytesBefore = useAppStore.getState().photoStatus!.cachedBytes;
+    const queueLengthBefore = useAppStore.getState().photoStatus!.unusedQueue.length;
+    expect(bytesBefore).toBeGreaterThan(0);
+    let clearedBytes = bytesBefore;
+    // Clear cache is disabled while a refill is in flight (isRefilling):
+    // clicking through that window is a silent no-op, so wait for the
+    // ENABLED button before each click (subset/shuffle runs race refills).
+    const clickClearCacheWhenEnabled = async () => {
+      await waitFor(() => expect((screen.getByRole('button', { name: /Clear cache/ }) as HTMLButtonElement).disabled).toBe(false), { timeout: 5000 });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
+    };
+    try {
+      await clickClearCacheWhenEnabled();
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
+      expect(useAppStore.getState().photoStatus!.cachedBytes).toBe(bytesBefore);
+      await clickClearCacheWhenEnabled();
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear cache' })); });
+      expect(await screen.findByText('Cache cleared')).toBeTruthy();
+      // Only favorites and the photos on screen stay cached.
+      clearedBytes = useAppStore.getState().photoStatus!.cachedBytes;
+      expect(clearedBytes).toBeLessThan(bytesBefore);
+    } finally {
+      // Restore the shared backend's cache for later tests: trigger a refill
+      // and wait until the queue contents have actually been restored
+      // (the refill lands on the mock's timer + status event).
+      try {
+        await act(async () => { await useAppStore.getState().triggerPhotoRefill(); });
+        // Wait for the queue CONTENTS to be restored, not merely for bytes
+        // to tick above the cleared level: a single downloaded photo would
+        // satisfy `> clearedBytes` while the queue is still far from its
+        // pre-clear contents. (bytesBefore itself included pooled history
+        // photos a queue refill cannot bring back, so queue-contents
+        // regain — length back to at least the pre-clear length, with
+        // bytes strictly above the cleared level — is the restoration
+        // signal later tests actually depend on.)
+        await waitFor(() => {
+          expect(useAppStore.getState().photoStatus!.unusedQueue.length).toBeGreaterThanOrEqual(queueLengthBefore);
+          expect(useAppStore.getState().photoStatus!.cachedBytes).toBeGreaterThan(clearedBytes);
+        }, { timeout: 5000 });
+      } catch { /* refill is best-effort cleanup; the asserts above already ran */ }
+    }
   });
 
   it('confirms before removing a saved album', async () => {
     await openApp();
-    useAppStore.setState({ savedAlbums: [{ albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: 'https://x', isEnabled: true, addedAt: 0 }] });
     await goto('Photography', /^Ian Truong Photography$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Cape Horn' })); });
-    expect(screen.getByRole('alertdialog')).toBeTruthy();
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
-    expect(useAppStore.getState().savedAlbums.length).toBe(1);
+    // The view loads saved albums on mount; wait for that load, then install
+    // the album under test so the load cannot overwrite it afterwards.
+    await screen.findByRole('button', { name: 'Remove Bald Mountain 11/1' });
+    // Register the album in the backend first (the mock refuses to remove an
+    // album it does not hold), then install it as the store's only album.
+    await act(async () => { await invoke('photo_add_album', { urlOrSlug: 'cape-horn-11-7', displayName: 'Cape Horn' }); });
+    try {
+      await act(async () => { useAppStore.setState({ savedAlbums: [{ albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: 'https://x', isEnabled: true, addedAt: 0 }] }); });
+      await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Remove Cape Horn' })); });
+      expect(screen.getByRole('alertdialog')).toBeTruthy();
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
+      expect(useAppStore.getState().savedAlbums.length).toBe(1);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Cape Horn' })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove album' })); });
+      await waitFor(() => expect(useAppStore.getState().savedAlbums).toEqual([]));
+      expect(await screen.findByText('Removed Cape Horn')).toBeTruthy();
+    } finally {
+      // Remove the registered album if the flow above failed before the UI
+      // removal ran, so it cannot leak into later tests.
+      if (useAppStore.getState().savedAlbums.some((a) => a.albumSlug === 'cape-horn-11-7')) {
+        await act(async () => { await useAppStore.getState().removeAlbum('cape-horn-11-7'); });
+      }
+    }
   });
 });
 
 describe('Workshop page', () => {
   it('has one Steam status line and no duplicate account buttons', async () => {
+    // Establish the signed-out state HERE: beforeAll signs in, and this
+    // leg previously only passed when the earlier sign-out test had run
+    // first (it failed standalone/shuffled). Sign out in the arrange and
+    // pin the backend precondition before rendering.
+    await act(async () => { await useAppStore.getState().steamLogout(); });
+    expect(await invoke('steam_account')).toBeNull();
     await openApp();
     await goto('Workshop', /^Workshop$/);
     expect(screen.getByText('Not signed in to Steam.')).toBeTruthy();
@@ -484,6 +1300,43 @@ describe('Workshop page', () => {
     expect(screen.getByRole('button', { name: /Refresh library/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'From Steam app' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Reacts to sound' })).toBeTruthy();
+
+    // Exercise the handlers, not just existence. Unfiltered Installed grid:
+    const detailsFor = (title: string) => screen.queryByRole('button', { name: `Details for ${title}` });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    expect(detailsFor('Lo-fi Train Window')).toBeTruthy();
+    expect(detailsFor('Audio Orb Visualizer')).toBeTruthy();
+
+    // "From Steam app" filter branch (local_steam): only the item whose
+    // installDir is under steamapps/workshop/content/431960 (Neon seeded so).
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'From Steam app' })); });
+    await waitFor(() => expect(detailsFor('Neon Rain City')).toBeTruthy());
+    expect(detailsFor('Lo-fi Train Window')).toBeNull();
+    expect(detailsFor('Audio Orb Visualizer')).toBeNull();
+    expect(detailsFor('Desktop Aquarium (EXE)')).toBeNull();
+
+    // "Reacts to sound" filter branch (audio): audioReactive items only —
+    // Neon and Audio Orb are seeded audio-reactive; Lo-fi is not.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Reacts to sound' })); });
+    await waitFor(() => expect(detailsFor('Audio Orb Visualizer')).toBeTruthy());
+    expect(detailsFor('Neon Rain City')).toBeTruthy();
+    expect(detailsFor('Lo-fi Train Window')).toBeNull();
+    expect(detailsFor('Desktop Aquarium (EXE)')).toBeNull();
+
+    // Back to All, then Refresh library must actually invoke the sync
+    // handler (spied through the store action the button calls) and toast.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'All' })); });
+    await waitFor(() => expect(detailsFor('Lo-fi Train Window')).toBeTruthy());
+    const syncSpy = vi.fn(async (): Promise<void> => {});
+    const originalSync = useAppStore.getState().syncLocalSteamFolders;
+    await act(async () => { useAppStore.setState({ syncLocalSteamFolders: syncSpy }); });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Refresh library/ })); });
+      await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1));
+      expect(await screen.findByText('Library refreshed from the Steam app')).toBeTruthy();
+    } finally {
+      await act(async () => { useAppStore.setState({ syncLocalSteamFolders: originalSync }); });
+    }
   });
 
   it('never pops the Steam sign-in on its own; it offers a Sign in button instead', async () => {
@@ -496,21 +1349,46 @@ describe('Workshop page', () => {
     await act(async () => { fireEvent.submit(input.closest('form')!); });
     expect(await screen.findByText('Steam login required')).toBeTruthy();
     expect(useAppStore.getState().authModalOpen).toBe(false);
-    useAppStore.setState({ inspectWorkshopUrl: original });
-    const signIn = screen.getAllByRole('button', { name: 'Sign in' });
-    await act(async () => { fireEvent.click(signIn[signIn.length - 1]); });
-    expect(useAppStore.getState().authModalOpen).toBe(true);
+    // The ERROR BOX itself must carry a Sign in button: scope to the
+    // .workshop-error alert rendering the failure, and click THAT button.
+    // (Picking the last 'Sign in' on the page would mask a missing
+    // error-box button behind the status-line Sign in button.)
+    const errorBox = screen.getByText('Steam login required').closest('.workshop-error')! as HTMLElement;
+    expect(errorBox).toBeTruthy();
+    const errorSignIn = within(errorBox).getByRole('button', { name: 'Sign in' });
+    try {
+      await act(async () => { fireEvent.click(errorSignIn); });
+      expect(useAppStore.getState().authModalOpen).toBe(true);
+    } finally {
+      useAppStore.setState({ inspectWorkshopUrl: original });
+      await act(async () => { useAppStore.getState().closeSteamAuthModal(); });
+    }
   });
 
   it('pages with Previous and Next only', async () => {
     await openApp();
     await goto('Workshop', /^Workshop$/);
     await screen.findAllByRole('button', { name: /^Preview / });
+    const previewTitles = () => screen.getAllByRole('button', { name: /^Preview / }).map((b) => b.getAttribute('aria-label'));
+    const page1Titles = previewTitles();
+    expect(page1Titles.length).toBeGreaterThan(0);
+    expect(screen.getByText(/wallpapers · Page 1/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Next Workshop page' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'First' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Last' })).toBeNull();
     expect(screen.queryByRole('spinbutton')).toBeNull();
     expect(screen.queryByText('Public catalog')).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next Workshop page' })); });
+    expect(await screen.findByText(/wallpapers · Page 2/)).toBeTruthy();
+    // Page 2 must actually show different results, not merely relabel page 1:
+    // its distinct title sequence differs from page 1's (first title differs).
+    await vi.waitFor(() => expect(previewTitles()).not.toEqual(page1Titles));
+    const page2Titles = previewTitles();
+    expect(page2Titles).not.toEqual(page1Titles);
+    expect(page2Titles[0]).not.toBe(page1Titles[0]);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Previous Workshop page' })); });
+    expect(await screen.findByText(/wallpapers · Page 1/)).toBeTruthy();
+    await vi.waitFor(() => expect(previewTitles()).toEqual(page1Titles));
   });
 
   it('shows an empty Installed tab with a way to browse', async () => {
@@ -524,15 +1402,83 @@ describe('Workshop page', () => {
   });
 
   it('retries or dismisses a failed download', async () => {
+    // The mock backend may have been signed out by an earlier test in this
+    // file; steam-source downloads now correctly refuse signed-out.
+    if (!(await invoke('steam_account'))) {
+      const login = invoke('steam_login_credentials', { username: 'ian', password: 'secret' });
+      await invoke('steam_submit_2fa_code', { code: '12345' });
+      await login;
+    }
     await openApp();
     await goto('Workshop', /^Workshop$/);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
-    await act(async () => { useAppStore.setState({ downloadsById: { '77': { workshopId: '77', title: 'Broken', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
+    const attempts: string[] = [];
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    useAppStore.setState({
+      downloadWorkshopItem: async (id) => { attempts.push(id); return realDownload(id); },
+    });
+    // A VALID 6-12 digit id: the retry must actually start a download in the
+    // mock backend (progress events on timers, then completion) — the old
+    // '77' was rejected by the workshop-id parser before any download began,
+    // so its progress/completion path was never exercised here.
+    const RETRY_ID = '3770000001';
+    await act(async () => { useAppStore.setState({ downloadsById: { [RETRY_ID]: { workshopId: RETRY_ID, title: 'Broken', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     expect(screen.getByText('Disk full')).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Dismiss' })); });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Retry download:/ })); });
+      expect(attempts).toEqual([RETRY_ID]);
+      // Retry keeps the failed card until the new attempt reports progress (the mock's
+      // progress steps arrive later, on timers), so a retry that fails before its first
+      // progress event does not lose the error.
+      expect(useAppStore.getState().downloadsById[RETRY_ID]).toMatchObject({ state: 'error', error: 'Disk full' });
+      // …and the rendered card (not just the store entry) is still there with Retry.
+      const retryCard = screen.getByText('Broken').closest('.download-card')! as HTMLElement;
+      expect(within(retryCard).getByRole('button', { name: /^Retry download:/ })).toBeTruthy();
+      expect(within(retryCard).getByText('Disk full')).toBeTruthy();
+      // The retry really runs: progress events move it out of the error state
+      // (downloading — asserted as started-or-completed so a fast final step
+      // cannot race past the observation), with percents advancing over time.
+      const seenPercents = new Set<number>();
+      await waitFor(() => {
+        const entry = useAppStore.getState().downloadsById[RETRY_ID];
+        if (entry) seenPercents.add(entry.progressPercent);
+        expect(['downloading', 'completed']).toContain(entry?.state);
+      }, { timeout: 5000 });
+      // …and the mock's steps (350ms apart) run to completion.
+      await waitFor(() => {
+        const entry = useAppStore.getState().downloadsById[RETRY_ID];
+        if (entry) seenPercents.add(entry.progressPercent);
+        expect(entry).toMatchObject({ state: 'completed', progressPercent: 100 });
+      }, { timeout: 10000 });
+      expect(seenPercents.size).toBeGreaterThan(1);
+      expect(useAppStore.getState().wallpapers.some((w) => w.workshopId === RETRY_ID)).toBe(true);
+    } finally {
+      // The retry above started a real (mock) download whose progress steps
+      // may still be pending on timers: cancel and AWAIT it settled so no
+      // progress events land after this test (or into a later test's store).
+      await act(async () => { await useAppStore.getState().cancelWorkshopDownload(RETRY_ID).catch(() => false); });
+      useAppStore.setState({ downloadWorkshopItem: realDownload });
+      // If it completed, remove the downloaded sample from the shared backend.
+      // Find it in the BACKEND list first (the local store may lag the
+      // completion landing or have been reset), falling back to the local
+      // store; the delete itself is guarded so cleanup cannot throw.
+      let addedId: string | undefined;
+      try {
+        const listed = await invoke<Array<{ wallpaperId: string; workshopId?: string }>>('library_list_wallpapers');
+        addedId = listed.find((w) => w.workshopId === RETRY_ID)?.wallpaperId;
+      } catch { /* fall through to the local store lookup */ }
+      addedId ??= useAppStore.getState().wallpapers.find((w) => w.workshopId === RETRY_ID)?.wallpaperId;
+      if (addedId) {
+        const idToDelete = addedId;
+        try { await act(async () => { await useAppStore.getState().deleteWallpaper(idToDelete); }); } catch { /* guarded cleanup */ }
+      }
+    }
+    await act(async () => { useAppStore.setState({ downloadsById: { '78': { workshopId: '78', title: 'Broken Again', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
+    const failed = (await screen.findByText('Broken Again')).closest('.download-card')! as HTMLElement;
+    await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: /^Dismiss download:/ })); });
     // Mock downloads started by earlier tests can still report progress, so check only this one.
-    expect(useAppStore.getState().downloadsById['77']).toBeUndefined();
-  });
+    expect(useAppStore.getState().downloadsById['78']).toBeUndefined();
+  }, 15000);
 });
 
 describe('shell', () => {
@@ -541,18 +1487,210 @@ describe('shell', () => {
     expect(document.querySelector('.breadcrumb')).toBeNull();
     expect(screen.getByText('Display:')).toBeTruthy();
     expect(screen.queryByText('Workspace')).toBeNull();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
-    expect(document.querySelector('.inspector-scrim')).toBeTruthy();
+    // jsdom has no layout engine, so the rect must be SIMULATED — but
+    // layout-derived, not a constant: a constant stub for any grid would
+    // also pass if opening the drawer re-laid-out (resized) the grid
+    // underneath it. The stub below derives the grid's rect from the real
+    // DOM structure around it: the .inspector-scrim is an OVERLAY only
+    // when it is a direct child of .workspace-body (sibling of <main>,
+    // position:absolute per theme.css — out of flow, so the grid keeps
+    // its rect). were the scrim instead rendered IN-FLOW (inside <main>/
+    // the view content), the simulated layout would squeeze the grid by
+    // the drawer width and the unchanged-rect assertion below would fail.
+    // The base width comes from jsdom's own viewport
+    // (window.innerWidth/innerHeight), measured BEFORE the drawer opens.
+    // The simulated squeeze is keyed on the REAL layout mechanisms, parsed
+    // from theme.css below: the drawer squeezes the grid ONLY if it is in
+    // flow — i.e. .inspector-slot is NOT position:absolute (out of flow),
+    // or .workspace-body.with-inspector redefines grid-template-columns
+    // to carve out a drawer column. As shipped the slot is absolute and
+    // with-inspector changes no columns, so the width stands.
+    const themeCssForStub = readThemeCss();
+    // FULL-cascade derivation (not first-regex-match): parse every rule in
+    // theme.css with its @media (max-width) context, keep the rules that
+    // apply at the CURRENT jsdom viewport width, and let the LAST
+    // applicable declaration win — exactly how the stylesheet would lay
+    // out. The base rules alone are wrong at 1024px: the ≤1150px media
+    // band overrides the viewport padding (28px → 24px) and the drawer
+    // width (296px → 270px), and the open-state slot rule
+    // (.with-inspector .inspector-slot) must be consulted for a position
+    // override before concluding the slot stays absolute.
+    type CssRule = { selector: string; body: string; maxWidth: number | null };
+    const cssRules: CssRule[] = [];
+    const collectRules = (text: string, maxWidth: number | null): void => {
+      let i = 0;
+      while (i < text.length) {
+        const open = text.indexOf('{', i);
+        if (open < 0) break;
+        const head = text.slice(i, open).trim();
+        let depth = 0;
+        let j = open;
+        for (; j < text.length; j += 1) {
+          if (text[j] === '{') depth += 1;
+          else if (text[j] === '}') { depth -= 1; if (depth === 0) break; }
+        }
+        const body = text.slice(open + 1, j);
+        if (head.startsWith('@media')) {
+          const m = /max-width:\s*([\d.]+)px/.exec(head);
+          collectRules(body, m ? Number(m[1]) : Number.POSITIVE_INFINITY);
+        } else if (head && !head.startsWith('@')) {
+          for (const sel of head.split(',').map((s) => s.trim()).filter(Boolean)) {
+            cssRules.push({ selector: sel, body, maxWidth });
+          }
+        }
+        i = j + 1;
+      }
+    };
+    collectRules(themeCssForStub.replace(/\/\*[\s\S]*?\*\//g, ''), null);
+    const viewportW = window.innerWidth;
+    const subjectOf = (sel: string) => sel.split(/\s+/).at(-1) ?? sel;
+    const appliesAtViewport = (r: CssRule) => r.maxWidth === null || viewportW <= r.maxWidth;
+    const lastDecl = (pred: (r: CssRule) => boolean, prop: string): string | undefined => {
+      let value: string | undefined;
+      for (const r of cssRules) {
+        if (!appliesAtViewport(r) || !pred(r)) continue;
+        const m = new RegExp(`(?:^|;)\\s*${prop.replace(/-/g, '\\-')}\\s*:\\s*([^;]+)`).exec(r.body);
+        if (m) value = m[1].trim();
+      }
+      return value;
+    };
+    // Effective slot position WITH the inspector open: the base
+    // .inspector-slot rule plus the .with-inspector .inspector-slot
+    // override (ancestors require the open state) — the override sets no
+    // position today, so the base absolute stands; a future override
+    // would win here because it is later in the cascade.
+    const slotPositionOpen = lastDecl(
+      (r) => subjectOf(r.selector).includes('.inspector-slot'),
+      'position',
+    );
+    const slotIsAbsolute = slotPositionOpen === 'absolute';
+    // A columns carve requires a rule whose SUBJECT is the workspace body
+    // carrying .with-inspector (`.workspace-body.with-inspector` or a bare
+    // `.with-inspector` on the body element) — the descendant slot rule's
+    // subject is the slot, so it cannot carve a body column.
+    const withInspectorChangesColumns = cssRules.some((r) => appliesAtViewport(r)
+      && subjectOf(r.selector).includes('.with-inspector')
+      && /(?:^|;)\s*grid-template-columns\s*:/.test(r.body));
+    // Behavior-level replacement for the old exact one-line pin: derived
+    // through the same cascade parse the stub uses (whitespace/reordering
+    // in the file cannot break it), the workspace body is a single-column
+    // grid and the drawer has a positive width at THIS viewport.
+    const workspaceBodyCols = lastDecl(
+      (r) => subjectOf(r.selector).includes('.workspace-body') && !subjectOf(r.selector).includes('.with-inspector'),
+      'grid-template-columns',
+    ) ?? '';
+    expect(workspaceBodyCols.replace(/\s+/g, ' ')).toBe('minmax(0, 1fr)');
+    // Workspace padding in the derivation: the grid lives inside
+    // main.content-viewport; its EFFECTIVE horizontal padding at this
+    // viewport width (media bands applied, shorthand expanded — a
+    // two-value padding puts the horizontal value second) reduces the
+    // available width. At jsdom's 1024px the ≤1150px band gives 24px.
+    const paddingDecl = lastDecl((r) => subjectOf(r.selector).includes('.content-viewport'), 'padding') ?? '';
+    const paddingTokens = paddingDecl.split(/\s+/).filter(Boolean);
+    const viewportPadding = Number((paddingTokens[1] ?? paddingTokens[0] ?? '').replace(/px$/, ''));
+    expect(viewportPadding, 'content-viewport padding parses from theme.css').toBeGreaterThan(0);
+    // Effective drawer width at this viewport (≤1150px band: 270px).
+    const drawerWidthDecl = lastDecl((r) => subjectOf(r.selector).includes('.workspace-body') && !subjectOf(r.selector).includes('.with-inspector'), '--drawer-width') ?? '';
+    const parsedDrawerWidth = Number(/([\d.]+)px/.exec(drawerWidthDecl)?.[1]);
+    expect(parsedDrawerWidth, '--drawer-width parses from theme.css').toBeGreaterThan(0);
+    const realRect = HTMLElement.prototype.getBoundingClientRect;
+    const baseWidth = window.innerWidth - 2 * viewportPadding;
+    const baseHeight = window.innerHeight;
+    const DRAWER_WIDTH = parsedDrawerWidth; // effective .workspace-body --drawer-width at this viewport
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (!this.classList?.contains('wallpaper-grid')) return realRect.call(this);
+      const slot = document.querySelector('.inspector-slot');
+      const body = slot?.parentElement;
+      // Keyed on the .inspector-slot ELEMENT's own position: it must be the
+      // direct workspace-body child sitting AFTER main.content-viewport in
+      // the same grid container (compareDocumentPosition following main)
+      // for drawer presence to be able to squeeze the grid at all.
+      const main = body?.querySelector('main.content-viewport') ?? null;
+      const slotAfterMain = !!slot && !!main
+        && !!(main.compareDocumentPosition(slot) & Node.DOCUMENT_POSITION_FOLLOWING);
+      const slotInFlow = !!slot && body?.classList.contains('workspace-body') && slotAfterMain
+        && (!slotIsAbsolute || (withInspectorChangesColumns && body.classList.contains('with-inspector')));
+      const width = slotInFlow ? Math.max(0, baseWidth - DRAWER_WIDTH) : baseWidth;
+      return {
+        x: 0, y: 0, left: 0, top: 0, right: width, bottom: baseHeight, width, height: baseHeight,
+        toJSON() { return {}; },
+      } as DOMRect;
+    };
+    try {
+      const gridBefore = document.querySelector<HTMLElement>('.wallpaper-grid')!;
+      expect(gridBefore).toBeTruthy();
+      // Initial measured value (real jsdom viewport dims, no scrim yet).
+      const rectBefore = gridBefore.getBoundingClientRect();
+      expect({ width: rectBefore.width, height: rectBefore.height }).toEqual({ width: baseWidth, height: baseHeight });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
+      const scrim = document.querySelector('.inspector-scrim')!;
+      expect(scrim).toBeTruthy();
+      // Structural half of the pin: the scrim really is the overlay
+      // sibling (direct child of .workspace-body, outside <main>), and
+      // its stylesheet rule really is position:absolute (out of flow).
+      expect(scrim.parentElement?.classList.contains('workspace-body')).toBe(true);
+      expect(scrim.closest('main')).toBeNull();
+      const themeCss = readThemeCss();
+      // Cascade-derived (not one-line text): the effective scrim position
+      // at this viewport is absolute, i.e. out of flow.
+      const scrimPosition = lastDecl((r) => subjectOf(r.selector).includes('.inspector-scrim'), 'position');
+      expect(scrimPosition).toBe('absolute');
+      // The slot legs the rect stub keys on, pinned structurally + from
+      // the stylesheet: .inspector-slot is the absolute overlay sibling
+      // (direct child of .workspace-body, outside <main>), the body
+      // carries .with-inspector while open, and NO .with-inspector rule
+      // redefines grid-template-columns (the single minmax(0,1fr) column
+      // stands) — together: out of flow, no carved column, no squeeze.
+      const slot = document.querySelector('.inspector-slot')!;
+      expect(slot).toBeTruthy();
+      expect(slot.parentElement).toBe(scrim.parentElement);
+      expect(slot.parentElement?.classList.contains('workspace-body')).toBe(true);
+      expect(slot.closest('main')).toBeNull();
+      expect(slot.parentElement?.classList.contains('with-inspector')).toBe(true);
+      // (The slot's effective position is asserted from the cascade just
+      // below — slotPositionOpen — not from source text.)
+      // Full-cascade computed legs (the derivation the rect stub actually
+      // keyed on): with the inspector OPEN the effective slot position is
+      // still absolute — the .with-inspector .inspector-slot override sets
+      // no position, so the base rule stands — and no rule subjects the
+      // .with-inspector body to a columns carve. At this viewport the
+      // ≤1150px band also sets padding 24px / drawer 270px.
+      expect(slotPositionOpen).toBe('absolute');
+      expect(slotIsAbsolute).toBe(true);
+      expect(withInspectorChangesColumns).toBe(false);
+      // Viewport-relative relationships instead of the old fixed 24px/270px
+      // pins (which only held at jsdom's default 1024px width): padding and
+      // drawer width parse positive from the cascade at whatever viewport
+      // is current, and the stub's base width is the viewport minus the
+      // parsed padding on both sides.
+      expect(viewportPadding).toBeGreaterThan(0);
+      expect(parsedDrawerWidth).toBeGreaterThan(0);
+      expect(baseWidth).toBe(window.innerWidth - 2 * viewportPadding);
+      void themeCss;
+      const gridAfter = document.querySelector<HTMLElement>('.wallpaper-grid')!;
+      // Same element, rect UNCHANGED from the initial measured value: the
+      // drawer overlays the grid rather than reflowing it.
+      expect(gridAfter).toBe(gridBefore);
+      const rectAfter = gridAfter.getBoundingClientRect();
+      expect({ x: rectAfter.x, y: rectAfter.y, width: rectAfter.width, height: rectAfter.height })
+        .toEqual({ x: rectBefore.x, y: rectBefore.y, width: rectBefore.width, height: rectBefore.height });
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = realRect;
+    }
   });
 
   it('explains why Next photo is unavailable', async () => {
     await openApp();
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
-    useAppStore.setState((s) => ({ photoStatus: { ...s.photoStatus!, currentPhotoByMonitor: { ...s.photoStatus!.currentPhotoByMonitor, 'DISPLAY-1': null } } }));
-    const next = await screen.findByRole('button', { name: 'Next photo' });
-    expect((next as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText('Next is for photos and playlists.')).toBeTruthy();
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'photo_api' }); });
+    const before = useAppStore.getState().monitors[0].activeSource;
+    try {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
+      useAppStore.setState((s) => ({ photoStatus: { ...s.photoStatus!, currentPhotoByMonitor: { ...s.photoStatus!.currentPhotoByMonitor, 'DISPLAY-1': null } } }));
+      const next = await screen.findByRole('button', { name: 'Next photo' });
+      expect((next as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.getByText('Next is for photos and playlists.')).toBeTruthy();
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    }
   });
 
   it('reports a failed debounced write as a toast', async () => {
@@ -569,10 +1707,104 @@ describe('Tray popover', () => {
     await screen.findByRole('button', { name: 'Next photo' });
     expect(screen.getByRole('combobox', { name: 'Display' })).toBeTruthy();
     expect(screen.queryByRole('combobox', { name: /Transition/ })).toBeNull();
+    // The bigger preview slot, actually: the slot element exists with the
+    // 160px-high thumbnail inside it, and the stylesheet gives the slot the
+    // card's flexible height (jsdom never loads theme.css, so the CSS rules
+    // that create the height/wrapping are pinned from the file itself).
+    const previewSlot = document.querySelector('.tray-wallpaper-preview')!;
+    expect(previewSlot).toBeTruthy();
+    expect(previewSlot.querySelector('img')).toBeTruthy();
+    expect((previewSlot.querySelector('.thumbnail') as HTMLElement).style.height).toBe('160px');
+    const themeCss = readThemeCss();
+    // Declaration-level (whitespace-tolerant) pins, not exact one-line text:
+    // reformatting or reordering declarations in a rule cannot break them.
+    // CASCADE-aware: `.tray-wallpaper-preview` is declared TWICE in
+    // theme.css (the second rule wins per-property, CSS cascade), so a
+    // first-match read would miss a later override entirely. Pin the
+    // WINNING (last) declaration of each property across all rules for
+    // the selector — a later `.tray-wallpaper-preview { flex: none }` or
+    // `{ min-height: 120px }` duplicate must fail here.
+    const ruleBodies = (selector: string) => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return [...themeCss.matchAll(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`, 'g'))].map((m) => m[1]);
+    };
+    const winningDecl = (selector: string, prop: string) => {
+      let value = '';
+      for (const body of ruleBodies(selector)) {
+        for (const m of body.matchAll(new RegExp(`${prop.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:\\s*([^;]+)`, 'g'))) {
+          value = m[1].trim();
+        }
+      }
+      return value;
+    };
+    expect(ruleBodies('.tray-wallpaper-preview').length).toBeGreaterThanOrEqual(1);
+    expect(winningDecl('.tray-wallpaper-preview', 'flex')).toBe('1');
+    expect(winningDecl('.tray-wallpaper-preview', 'min-height')).toBe('0');
+    expect(ruleBodies('.tray-wallpaper-preview .thumbnail').at(-1) ?? '').toMatch(/height:\s*100%\s*!important/);
+    expect(winningDecl('.tray-wallpaper-error', '-webkit-line-clamp')).toBe('3');
+    expect(winningDecl('.tray-wallpaper-error', 'overflow-wrap')).toBe('anywhere');
     const retry = vi.fn(async () => {});
     await act(async () => { useAppStore.setState({ retryPhotoNow: retry, photoStatus: { ...useAppStore.getState().photoStatus!, offline: true } }); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
     expect(retry).toHaveBeenCalled();
+    // A failing tray action renders its error in the wrapped alert slot
+    // (line-clamped by the CSS rule pinned above) instead of escaping.
+    // The mock world must stay consistent with the landed-check semantics:
+    // when the follow-up refreshLive re-read still reports offline, the
+    // retry genuinely did not land, so the error must surface.
+    const failingRetry = vi.fn(async () => { throw new Error('offline boom'); });
+    const originalRefreshLive = useAppStore.getState().refreshLive;
+    // Spy-shaped stub: merely observing the surfaced error cannot prove
+    // the landed check re-read live state (offline was already true, so
+    // the error surfaces either way) — the call itself is asserted below.
+    const refreshLiveStub = vi.fn(async () => {
+      useAppStore.setState((s) => ({ photoStatus: s.photoStatus ? { ...s.photoStatus, offline: true } : s.photoStatus }));
+    });
+    await act(async () => {
+      useAppStore.setState({
+        retryPhotoNow: failingRetry,
+        refreshLive: refreshLiveStub,
+      });
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
+    const trayError = document.querySelector('.tray-wallpaper-error')!;
+    expect(trayError.getAttribute('role')).toBe('alert');
+    expect(trayError.textContent).toContain('offline boom');
+    // The landed check RE-READ live state exactly once for this retry:
+    // deleting the refreshLive() call from the tray's catch would leave
+    // the error surfacing (offline was already true) but this call count
+    // at zero — the assertion that actually pins the re-read.
+    expect(failingRetry).toHaveBeenCalledTimes(1);
+    expect(refreshLiveStub).toHaveBeenCalledTimes(1);
+    // Landed leg: the SAME throwing retry, but this time the follow-up
+    // refreshLive lands a DISTINCT state (offline flips false — the retry
+    // actually recovered the connection before its invoke rejected). The
+    // tray's landed check must then SUPPRESS the error entirely: no alert
+    // slot at all. A stub that merely mirrors offline:true (above) cannot
+    // prove this leg; the flip is what the landed check reads.
+    const landedRefreshLive = vi.fn(async () => {
+      // Flip ASYNC (after a tick), not synchronously: a tray catch that
+      // fires refreshLive() WITHOUT awaiting it would read offline:true
+      // immediately after the call and surface the error — only an awaited
+      // re-read sees the flip and suppresses it. (A synchronous stub would
+      // pass even with the await deleted.)
+      await Promise.resolve();
+      useAppStore.setState((s) => ({ photoStatus: s.photoStatus ? { ...s.photoStatus, offline: false } : s.photoStatus }));
+    });
+    const landedRetry = vi.fn(async () => { throw new Error('transient boom'); });
+    await act(async () => {
+      useAppStore.setState({
+        retryPhotoNow: landedRetry,
+        refreshLive: landedRefreshLive,
+        photoStatus: { ...useAppStore.getState().photoStatus!, offline: true },
+      });
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
+    await vi.waitFor(() => expect(landedRefreshLive).toHaveBeenCalledTimes(1));
+    expect(landedRetry).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().photoStatus!.offline).toBe(false);
+    expect(document.querySelector('.tray-wallpaper-error')).toBeNull();
+    await act(async () => { useAppStore.setState({ refreshLive: originalRefreshLive }); });
   });
 });
 
@@ -590,10 +1822,22 @@ describe('status banner and photo timer', () => {
   it('sets how often photos change from Photography', async () => {
     await openApp();
     await goto('Photography', /^Ian Truong Photography$/);
-    const picker = screen.getByRole('combobox', { name: 'Change photo every' });
-    fireEvent.click(picker);
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: '5 min' })); });
-    expect(useAppStore.getState().settings!.rotationIntervalSeconds).toBe(300);
+    const rotationBefore = useAppStore.getState().settings!.rotationIntervalSeconds;
+    try {
+      await waitFor(() => expect((screen.getByRole('combobox', { name: 'Change photo every' }) as HTMLButtonElement).disabled).toBe(false), { timeout: 5000 });
+      const picker = screen.getByRole('combobox', { name: 'Change photo every' });
+      fireEvent.click(picker);
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: '5 min' })); });
+      expect(useAppStore.getState().settings!.rotationIntervalSeconds).toBe(300);
+      // Backend leg: local-only would pass if the save never reached the
+      // backend — read the persisted settings back.
+      await waitFor(async () => {
+        const saved = await invoke<{ rotationIntervalSeconds: number }>('settings_get');
+        expect(saved.rotationIntervalSeconds).toBe(300);
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
+    }
   });
 
   it('offers photo intervals of 5 minutes or more while playlists keep shorter ones', async () => {
@@ -610,19 +1854,83 @@ describe('status banner and photo timer', () => {
     expect(PHOTO_ROTATION_INTERVALS.every((r) => r.seconds === 0 || r.seconds >= 300)).toBe(true);
   });
 
+  it('offers the short rotation intervals in the playlist editor', async () => {
+    await openApp();
+    await goto('Playlists', /^Playlists$/);
+    let createdId: string | undefined;
+    // Capture the created id from the SAVE action's RETURNED playlist (the
+    // same returned-id discipline as the playlist-form test below), not by
+    // finding a playlist named 'New playlist' afterwards: names are not
+    // unique, so a name find could latch onto a pre-existing playlist (and
+    // leak/delete the wrong one) in the shared backend.
+    const realSavePlaylist = useAppStore.getState().savePlaylist;
+    useAppStore.setState({
+      savePlaylist: async (playlist) => {
+        const savedPlaylist = await realSavePlaylist(playlist);
+        createdId = savedPlaylist.playlistId;
+        return savedPlaylist;
+      },
+    });
+    try {
+      await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 10000 })); });
+      const interval = await screen.findByRole('combobox', { name: 'Change every' }, { timeout: 10000 });
+      fireEvent.click(interval);
+      const options = screen.getAllByRole('option').map((o) => o.textContent);
+      // Literal labels the editor must offer (including 1 min), unlike the
+      // Photography picker tested above — not the imported constant itself.
+      expect(options).toEqual(['1 min', '5 min', '15 min', '30 min', '1 hour', '4 hours', '12 hours', '24 hours', 'Never (manual only)']);
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: '1 min' })); });
+      expect(interval.textContent).toBe('1 min');
+      // Saving the playlist persists the chosen interval as seconds.
+      // createdId was captured from the returned save above (before any
+      // assertion below can throw) — otherwise finally has no id to delete.
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
+      expect(createdId).toBeTruthy();
+      await waitFor(() => expect(useAppStore.getState().playlists.some((p) => p.playlistId === createdId)).toBe(true));
+      const created = useAppStore.getState().playlists.find((p) => p.playlistId === createdId)!;
+      expect(created.intervalSeconds).toBe(60);
+    } finally {
+      useAppStore.setState({ savePlaylist: realSavePlaylist });
+      // The created playlist is removed from the shared backend even when an
+      // assertion above failed.
+      if (createdId) await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); });
+    }
+  }, 15000);
+
   it('downloads 48 new photos a day by default and keeps Unlimited as a choice', async () => {
     await openApp();
     await goto('Photography', /^Ian Truong Photography$/);
-    const picker = screen.getByRole('combobox', { name: 'New photos' });
-    expect(picker.textContent).toContain('48 a day');
-    expect(screen.getByText(/Full-resolution originals are on iantruongphotography\.com/)).toBeTruthy();
-    fireEvent.click(picker);
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Unlimited' })); });
-    expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(0);
-    expect(screen.getByText(/Unlimited uses more of the photographer’s bandwidth/)).toBeTruthy();
-    fireEvent.click(screen.getByRole('combobox', { name: 'New photos' }));
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: '48 a day' })); });
-    expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(48);
+    // Capture whatever the shared backend holds now (not a hardcoded 48):
+    // the finally below restores exactly that, even if an assertion fails
+    // while Unlimited (0) is the stored value.
+    const downloadsPerDayBefore = useAppStore.getState().settings!.photoDownloadsPerDay;
+    try {
+      // The New photos picker is disabled while a refill is in flight
+      // (isRefilling): wait for ENABLED before clicking, or the click is
+      // a silent no-op in subset/shuffle runs that race a refill.
+      await waitFor(() => expect((screen.getByRole('combobox', { name: 'New photos' }) as HTMLButtonElement).disabled).toBe(false), { timeout: 5000 });
+      const picker = screen.getByRole('combobox', { name: 'New photos' });
+      expect(picker.textContent).toContain('48 a day');
+      expect(screen.getByText(/Full-resolution originals are on iantruongphotography\.com/)).toBeTruthy();
+      fireEvent.click(picker);
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Unlimited' })); });
+      expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(0);
+      await waitFor(async () => {
+        const saved = await invoke<{ photoDownloadsPerDay: number }>('settings_get');
+        expect(saved.photoDownloadsPerDay).toBe(0);
+      });
+      expect(screen.getByText(/Unlimited uses more of the photographer’s bandwidth/)).toBeTruthy();
+      await waitFor(() => expect((screen.getByRole('combobox', { name: 'New photos' }) as HTMLButtonElement).disabled).toBe(false), { timeout: 5000 });
+      fireEvent.click(screen.getByRole('combobox', { name: 'New photos' }));
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: '48 a day' })); });
+      expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(48);
+      await waitFor(async () => {
+        const saved = await invoke<{ photoDownloadsPerDay: number }>('settings_get');
+        expect(saved.photoDownloadsPerDay).toBe(48);
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ photoDownloadsPerDay: downloadsPerDayBefore }); });
+    }
   });
 });
 
@@ -630,30 +1938,62 @@ describe('playlist form', () => {
   it('picks wallpapers from picture tiles and saves an own transition', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /New playlist|Create your first playlist/ })); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Wallpapers' })); });
-    const picks = within(screen.getByRole('group', { name: 'Wallpapers in this playlist' }));
-    const first = picks.getAllByRole('button')[0];
-    await act(async () => { fireEvent.click(first); });
-    expect(first.getAttribute('aria-pressed')).toBe('true');
-    fireEvent.click(screen.getByRole('combobox', { name: 'Playlist transition' }));
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Crossfade' })); });
-    expect(screen.getByRole('combobox', { name: 'Playlist effect length' })).toBeTruthy();
-    const before = useAppStore.getState().playlists.length;
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
-    const saved = useAppStore.getState().playlists;
-    expect(saved.length).toBe(before + 1);
-    const created = saved.find((p) => p.name === 'New playlist')!;
-    expect(created.transition?.type).toBe('crossfade');
-    expect(created.items.some((i) => i.kind === 'workshop')).toBe(true);
-    await act(async () => { await useAppStore.getState().deletePlaylist(created.playlistId); });
-  });
+    let createdId: string | undefined;
+    // Capture the created id from the SAVE INVOKE's returned playlist (the
+    // store action the form calls), not by finding a playlist named
+    // 'New playlist' in the list afterwards: names are not unique, so a
+    // name find could latch onto a pre-existing playlist and delete the
+    // wrong one (leaking the actually-created one into the shared backend).
+    const realSavePlaylist = useAppStore.getState().savePlaylist;
+    useAppStore.setState({
+      savePlaylist: async (playlist) => {
+        const savedPlaylist = await realSavePlaylist(playlist);
+        createdId = savedPlaylist.playlistId;
+        return savedPlaylist;
+      },
+    });
+    try {
+      await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 10000 })); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Wallpapers' })); });
+      const picks = within(screen.getByRole('group', { name: 'Wallpapers in this playlist' }));
+      const first = picks.getAllByRole('button')[0];
+      await act(async () => { fireEvent.click(first); });
+      expect(first.getAttribute('aria-pressed')).toBe('true');
+      fireEvent.click(screen.getByRole('combobox', { name: 'Playlist transition' }));
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Crossfade' })); });
+      expect(screen.getByRole('combobox', { name: 'Playlist effect length' })).toBeTruthy();
+      const before = useAppStore.getState().playlists.length;
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
+      // createdId was captured from the returned save invoke above (before
+      // any assertion below can throw) — otherwise finally has no id to
+      // delete and the created playlist leaks into the shared backend.
+      expect(createdId).toBeTruthy();
+      const saved = useAppStore.getState().playlists;
+      expect(saved.length).toBe(before + 1);
+      const created = saved.find((p) => p.playlistId === createdId)!;
+      expect(created).toBeTruthy();
+      expect(created.transition?.type).toBe('crossfade');
+      expect(created.items.some((i) => i.kind === 'workshop')).toBe(true);
+    } finally {
+      useAppStore.setState({ savePlaylist: realSavePlaylist });
+      if (createdId) await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); });
+    }
+  }, 15000);
 
   it('sets the photo transition from Photography', async () => {
     await openApp();
     await goto('Photography', /^Ian Truong Photography$/);
-    fireEvent.click(screen.getByRole('combobox', { name: 'Photo transition' }));
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Blur dissolve' })); });
-    expect(useAppStore.getState().settings!.transitionType).toBe('blur_dissolve');
+    const transitionBefore = useAppStore.getState().settings!.transitionType;
+    try {
+      fireEvent.click(screen.getByRole('combobox', { name: 'Photo transition' }));
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Blur dissolve' })); });
+      expect(useAppStore.getState().settings!.transitionType).toBe('blur_dissolve');
+      await waitFor(async () => {
+        const saved = await invoke<{ transitionType: string }>('settings_get');
+        expect(saved.transitionType).toBe('blur_dissolve');
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ transitionType: transitionBefore }); });
+    }
   });
 });

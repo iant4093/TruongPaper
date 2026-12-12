@@ -56,28 +56,200 @@ pub struct SceneDescriptor {
 }
 
 /// Detect changed/deleted/replaced assets without hashing large media files on the render
-/// thread. Called on a blocking worker when applying a scene. Symlinks are not followed.
+/// thread. Called on a blocking worker when applying a scene. Symlinks are followed for
+/// the revision inputs: a symlinked install root or linked asset contributes its
+/// resolved target's path/size/mtime, so edits behind the link change the revision;
+/// canonical directories already visited are not re-traversed, so a symlink cycle
+/// cannot loop the walk.
+///
+/// The walk is bounded and contained, because a directory symlink inside an install
+/// can point at an arbitrarily large external tree: a *directory* symlink is only
+/// traversed when its canonical target resolves inside one of the (canonical) roots
+/// (otherwise the link itself contributes as a plain file), directory depth is capped
+/// ([`REVISION_MAX_DEPTH`]), and total visited entries are capped
+/// ([`REVISION_MAX_ENTRIES`]). Past a cap the revision hashes the bounded sample
+/// plus each root's own link metadata, so root-level changes still bump it coarsely
+/// instead of the walk hanging or growing memory without bound. *File* symlinks
+/// still contribute their resolved target's size/mtime (one stat per link, no walk
+/// amplification), wherever they point.
 pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> {
     use std::hash::{Hash, Hasher};
+    const REVISION_MAX_DEPTH: u32 = 32;
+    const REVISION_MAX_ENTRIES: usize = 8192;
     let mut files = Vec::new();
-    let mut pending = roots.to_vec();
-    while let Some(path) = pending.pop() {
-        let metadata = match std::fs::symlink_metadata(&path) {
+    // Canonical forms of the roots themselves: containment for directory
+    // traversal is judged against these, so a symlinked install root still
+    // contains its own (resolved) subtree.
+    let root_canonicals: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+    let within_roots = |path: &Path| {
+        root_canonicals
+            .iter()
+            .any(|root| path == root || path.starts_with(root))
+    };
+    let mut pending: Vec<(PathBuf, u32)> = roots.iter().map(|root| (root.clone(), 0)).collect();
+    let mut visited_dirs = std::collections::HashSet::new();
+    let mut visited = 0usize;
+    let mut capped = false;
+    // Every hashed entry — regular files *and* error markers — counts
+    // against the same cap. The per-entry enumeration-error marker is the
+    // unbounded one: a directory whose `ReadDir` yields persistent errors
+    // would push a marker per yielded error (the `visited`/`pending`
+    // counters never move), growing `files` without bound on the
+    // `spawn_blocking` thread. Past the cap the walk stops and the
+    // `<revision-cap>` marker below hashes instead. Returns whether the
+    // entry was pushed.
+    macro_rules! push_revision_entry {
+        ($path:expr, $len:expr, $mtime:expr) => {{
+            if files.len() >= REVISION_MAX_ENTRIES {
+                capped = true;
+                false
+            } else {
+                files.push(($path, $len, $mtime));
+                true
+            }
+        }};
+    }
+    'walk: while let Some((path, depth)) = pending.pop() {
+        visited += 1;
+        if visited > REVISION_MAX_ENTRIES {
+            capped = true;
+            break;
+        }
+        let link_metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
+            Err(err) => {
+                // A root-level failure aborts the revision (the caller cannot
+                // apply against a root it cannot even stat). A non-root entry
+                // failing mid-walk (a transient permission/transient error on
+                // one subpath) must not abort the whole revision — like the
+                // tolerated vanishing/broken-link cases above, skip it and
+                // hash an error marker carrying its path so the failure is
+                // still revision-visible.
+                if depth == 0 {
+                    return Err(err);
+                }
+                push_revision_entry!(
+                    PathBuf::from(format!("<revision-error>:{}", path.display())),
+                    0,
+                    None
+                );
+                continue;
+            }
         };
-        if metadata.is_dir() {
-            for entry in std::fs::read_dir(&path)? {
-                let entry = entry?;
-                // Embedded MP4 extraction creates this runtime cache during the first load.
-                if entry.file_name() != ".cache" {
-                    pending.push(entry.path());
+        // Resolve symlinks (the path itself or through a symlinked parent) to the
+        // canonical target the OS would open: its identity is hashed below, and a
+        // directory target is traversed. An unresolvable link (broken or looping)
+        // contributes its own link metadata as a plain file instead of failing the
+        // revision (or looping the walk). A directory symlink resolving *outside*
+        // the roots is not traversed (the link itself contributes as a file): the
+        // external tree behind it is never stat-walked.
+        let (resolved, metadata) = if link_metadata.file_type().is_symlink() {
+            match std::fs::canonicalize(&path)
+                .and_then(|canon| std::fs::metadata(&canon).map(|metadata| (canon, metadata)))
+            {
+                Ok((canon, metadata)) => {
+                    if metadata.is_dir() && !within_roots(&canon) {
+                        push_revision_entry!(
+                            path,
+                            link_metadata.len(),
+                            link_metadata.modified().ok()
+                        );
+                        continue;
+                    }
+                    (canon, metadata)
+                }
+                Err(_) => {
+                    push_revision_entry!(path, link_metadata.len(), link_metadata.modified().ok());
+                    continue;
                 }
             }
         } else {
-            files.push((path, metadata.len(), metadata.modified().ok()));
+            match std::fs::canonicalize(&path) {
+                Ok(canon) => (canon, link_metadata),
+                Err(_) => (path.clone(), link_metadata),
+            }
+        };
+        if metadata.is_dir() {
+            // Depth rejection comes *before* the visited mark: a directory
+            // first reached at (or beyond) the depth cap must not be marked
+            // visited, or a later shallow path to it would be skipped and
+            // never contribute a revision through the shallow route.
+            if depth >= REVISION_MAX_DEPTH {
+                capped = true;
+                continue;
+            }
+            if !visited_dirs.insert(resolved) {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    // Root-level read failure aborts (see the metadata case
+                    // above); an unreadable subdir is skipped with an error
+                    // marker instead of aborting the whole revision.
+                    if depth == 0 {
+                        return Err(err);
+                    }
+                    push_revision_entry!(
+                        PathBuf::from(format!("<revision-error>:{}", path.display())),
+                        0,
+                        None
+                    );
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_) => {
+                        // Per-entry enumeration failure: skip the entry and
+                        // hash a marker (keyed by the parent being walked).
+                        // Past the entry cap the marker push refuses: stop
+                        // the whole walk (the capped marker hashes below)
+                        // instead of looping over persistent enumeration
+                        // errors without bound.
+                        if !push_revision_entry!(
+                            PathBuf::from(format!("<revision-error>:{}", path.display())),
+                            0,
+                            None
+                        ) {
+                            break 'walk;
+                        }
+                        continue;
+                    }
+                };
+                // Embedded MP4 extraction creates this runtime cache during the first load.
+                if entry.file_name() != ".cache" {
+                    // Bound the pending queue *during* enumeration: a flat
+                    // directory with more children than the cap must not push
+                    // every child onto `pending` before the pop-side cap check
+                    // ever runs (unbounded `Vec<PathBuf>`). Past the cap, stop
+                    // pushing; the capped marker below still hashes.
+                    if visited + pending.len() >= REVISION_MAX_ENTRIES {
+                        capped = true;
+                        break;
+                    }
+                    pending.push((entry.path(), depth + 1));
+                }
+            }
+        } else {
+            push_revision_entry!(resolved, metadata.len(), metadata.modified().ok());
         }
+    }
+    if capped {
+        // Bounded sample plus each root's own link metadata (size/mtime of
+        // the root path as linked): root-level edits still bump the
+        // revision coarsely, and the walk terminates.
+        for root in roots {
+            if let Ok(metadata) = std::fs::symlink_metadata(root) {
+                files.push((root.clone(), metadata.len(), metadata.modified().ok()));
+            }
+        }
+        files.push((PathBuf::from("<revision-cap>"), visited as u64, None));
     }
     files.sort();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -111,6 +283,12 @@ impl ActiveRuntime {
         matches!(self, ActiveRuntime::Scene(_))
     }
 
+    /// Photos and scenes render through the shared desktop renderer and can span displays;
+    /// Web / Video / Application wallpapers run in their own per-display window and stay put.
+    pub fn span_eligible(&self) -> bool {
+        matches!(self, ActiveRuntime::Photo { .. } | ActiveRuntime::Scene(_))
+    }
+
     /// Web pages and scenes consume the system-audio spectrum.
     pub fn consumes_audio(&self) -> bool {
         matches!(
@@ -138,7 +316,17 @@ pub enum RenderEvent {
 pub struct MonitorRuntime {
     pub source: WallpaperSource,
     /// Wallpaper whose adjustments feed `uniforms` (`None` for photo sources).
+    /// Written by `set_source` *before* its paired runtime lands, so it can
+    /// name a wallpaper the current `active` runtime does not belong to yet.
     pub wallpaper_id: Option<String>,
+    /// The `wallpaper_id` the current `active` runtime landed with (stamped
+    /// at the generation-bumping runtime install, where the paired source
+    /// fields are final). Verification that "the drawn entry holds this
+    /// wallpaper" must key on this, not on `wallpaper_id` alone: a pending
+    /// paired `set_source` overwrites `wallpaper_id` while the old runtime
+    /// is still installed, and a same-kind old runtime would otherwise pass
+    /// an id+kind check for the incoming wallpaper.
+    pub runtime_wallpaper_id: Option<String>,
     pub uniforms: CompositorUniforms,
     pub user_paused: bool,
     pub policy: MonitorPlaybackPolicy,
@@ -162,6 +350,7 @@ impl Default for MonitorRuntime {
         Self {
             source: WallpaperSource::PhotoApi,
             wallpaper_id: None,
+            runtime_wallpaper_id: None,
             uniforms: CompositorUniforms::default(),
             user_paused: false,
             policy: MonitorPlaybackPolicy::Playing,
@@ -188,6 +377,237 @@ impl MonitorRuntime {
     pub fn should_render(&self) -> bool {
         !self.user_paused && !self.policy.is_paused()
     }
+
+    /// Whether this entry's *live* (landed) runtime is `wallpaper_id` (the
+    /// `monitors_showing` semantics): keyed on the landed stamp
+    /// `runtime_wallpaper_id`, not the pending `wallpaper_id`, which a paired
+    /// `set_source` overwrites before its runtime lands. During that window the
+    /// monitor still shows the old runtime, so a live update for the old
+    /// wallpaper must land here and an update for the incoming wallpaper must
+    /// not be applied to it. The pending `wallpaper_id` is only consulted when
+    /// no runtime has landed at all (`active` still `None` and no stamp): a
+    /// first apply still in flight (or a `set_source`-only entry) has no landed
+    /// identity to key on. A landed runtime whose wallpaper has no id (a photo:
+    /// stamp `None`, `active` Photo) is not matched by any id.
+    fn shows_wallpaper_live(&self, wallpaper_id: &str) -> bool {
+        match &self.runtime_wallpaper_id {
+            Some(landed) => landed == wallpaper_id,
+            None => {
+                matches!(self.active, ActiveRuntime::None)
+                    && self.wallpaper_id.as_deref() == Some(wallpaper_id)
+            }
+        }
+    }
+}
+
+/// The span-source fields a routed write installs or finds: everything the restore guard
+/// compares, so a concurrent direct apply to the span source (new generation / runtime /
+/// uniforms) is never overwritten or deleted by a late restore.
+#[derive(Clone)]
+struct SpanSourceSnapshot {
+    source: WallpaperSource,
+    wallpaper_id: Option<String>,
+    /// The wallpaper the snapshot's `active` runtime landed with (see
+    /// `MonitorRuntime::runtime_wallpaper_id`): carried so restores that
+    /// move `wallpaper_id`/`active` together keep the landed pairing.
+    runtime_wallpaper_id: Option<String>,
+    uniforms: CompositorUniforms,
+    transition_secs: Option<f32>,
+    generation: u64,
+    active: ActiveRuntime,
+    /// Adjustments the entry carried: a routed write clobbers the source's uniforms but
+    /// not its adjustments, so restoring only uniforms left a restored source playing
+    /// the routed wallpaper's volume/speed/sensitivity. Carried like the other fields:
+    /// live mutators refresh `written` (see `refresh_clobbered_written`), so a deliberate
+    /// adjustment change on the source itself still recognises its written snapshot.
+    adjustments: UniversalAdjustments,
+}
+
+impl SpanSourceSnapshot {
+    fn of(rt: &MonitorRuntime) -> Self {
+        Self {
+            source: rt.source.clone(),
+            wallpaper_id: rt.wallpaper_id.clone(),
+            runtime_wallpaper_id: rt.runtime_wallpaper_id.clone(),
+            uniforms: rt.uniforms,
+            transition_secs: rt.transition_secs,
+            generation: rt.generation,
+            active: rt.active.clone(),
+            adjustments: rt.adjustments,
+        }
+    }
+
+    fn matches(&self, rt: &MonitorRuntime) -> bool {
+        self.matches_snapshot(&SpanSourceSnapshot::of(rt))
+    }
+
+    fn matches_snapshot(&self, other: &SpanSourceSnapshot) -> bool {
+        self.source == other.source
+            && self.wallpaper_id == other.wallpaper_id
+            && self.runtime_wallpaper_id == other.runtime_wallpaper_id
+            && uniforms_equal(&self.uniforms, &other.uniforms)
+            && self.transition_secs == other.transition_secs
+            && self.generation == other.generation
+            && self.active == other.active
+            && adjustments_equal(&self.adjustments, &other.adjustments)
+    }
+
+    /// Whether this snapshot describes a photo draw by its source fields: a Photo API
+    /// source, or a Playlist source whose pending item is a photo draw (identified by
+    /// the photo fields `set_source` installed for it: `wallpaper_id` is `None`, where
+    /// a workshop item's is `Some`). The snapshot's `active` is deliberately not read:
+    /// a pending snapshot captured during the `set_source` -> landing window still
+    /// carries the *previous* runtime there, so a pending scene write on a photo
+    /// source (active still Photo) must not classify as a photo draw.
+    fn is_photo_draw(&self) -> bool {
+        self.source == WallpaperSource::PhotoApi
+            || (matches!(self.source, WallpaperSource::Playlist { .. })
+                && self.wallpaper_id.is_none())
+    }
+
+    /// Whether this snapshot is a photo snapshot (live or pending): a photo draw by
+    /// its source fields (see [`Self::is_photo_draw`]), or a snapshot whose landed
+    /// runtime is a photo.
+    fn is_photo_snapshot(&self) -> bool {
+        self.is_photo_draw() || matches!(self.active, ActiveRuntime::Photo { .. })
+    }
+}
+
+/// Field-wise equality for `UniversalAdjustments` (floats by bits, like
+/// [`uniforms_equal`], so a NaN payload cannot make equal-looking adjustments
+/// compare unequal and strand a stash entry).
+fn adjustments_equal(a: &UniversalAdjustments, b: &UniversalAdjustments) -> bool {
+    let f = |x: f32, y: f32| x.to_bits() == y.to_bits();
+    f(a.volume, b.volume)
+        && a.muted == b.muted
+        && f(a.audio_sensitivity, b.audio_sensitivity)
+        && f(a.playback_speed, b.playback_speed)
+        && a.fit_mode == b.fit_mode
+        && f(a.zoom, b.zoom)
+        && f(a.offset_x, b.offset_x)
+        && f(a.offset_y, b.offset_y)
+        && f(a.brightness, b.brightness)
+        && f(a.contrast, b.contrast)
+        && f(a.saturation, b.saturation)
+        && f(a.hue_shift, b.hue_shift)
+}
+
+/// Field-wise equality for `CompositorUniforms` (it has no `PartialEq`); floats compare by
+/// bits so NaN payloads from a script cannot make equal-looking uniforms compare unequal.
+fn uniforms_equal(a: &CompositorUniforms, b: &CompositorUniforms) -> bool {
+    let f = |x: f32, y: f32| x.to_bits() == y.to_bits();
+    f(a.progress, b.progress)
+        && a.transition_mode == b.transition_mode
+        && a.from_fit_mode == b.from_fit_mode
+        && a.to_fit_mode == b.to_fit_mode
+        && f(a.monitor_aspect, b.monitor_aspect)
+        && f(a.from_image_aspect, b.from_image_aspect)
+        && f(a.to_image_aspect, b.to_image_aspect)
+        && f(a.zoom, b.zoom)
+        && f(a.offset_x, b.offset_x)
+        && f(a.offset_y, b.offset_y)
+        && f(a.brightness, b.brightness)
+        && f(a.contrast, b.contrast)
+        && f(a.saturation, b.saturation)
+        && f(a.hue_shift, b.hue_shift)
+        && f(a.time, b.time)
+        && f(a._pad, b._pad)
+        && f(a.span_offset_x, b.span_offset_x)
+        && f(a.span_offset_y, b.span_offset_y)
+        && f(a.span_scale_x, b.span_scale_x)
+        && f(a.span_scale_y, b.span_scale_y)
+}
+
+/// One routed write's clobber of the span source: what was there before (`None` when the
+/// span source had no entry yet) and what the routed writes installed.
+struct ClobberedSpanSource {
+    previous: Option<SpanSourceSnapshot>,
+    written: SpanSourceSnapshot,
+    /// The paired per-display runtime already landed (its restore was deferred
+    /// behind a later routed write). Only landed entries cascade-restore when a
+    /// later restore exposes them again; a still-pending entry stays standing.
+    landed: bool,
+    /// Insertion sequence (per-router counter, refreshed on a same-key rewrite):
+    /// the standing entry of a chain is the maximal one by this sequence, never
+    /// by `written`/`previous` equality — identical adjacent writes make an
+    /// entry's own `previous` match its `written` (self-match), and disconnected
+    /// stale entries can carry identical snapshots, so equality-based head tests
+    /// exclude the true head or pick a stale one.
+    seq: u64,
+}
+
+/// Restores one clobbered entry into `monitors`, but only while the span source still shows
+/// exactly what the routed writes installed. When it no longer matches (a direct apply to
+/// the span source landed meanwhile) the entry is left alone — in particular an entry with
+/// no `previous` is never deleted over a runtime that has since taken its place. Returns
+/// whether anything was restored.
+fn restore_clobbered_entry(
+    monitors: &mut HashMap<String, MonitorRuntime>,
+    source_id: &str,
+    entry: ClobberedSpanSource,
+) -> bool {
+    let still_written = monitors
+        .get(source_id)
+        .is_some_and(|rt| entry.written.matches(rt));
+    if !still_written {
+        return false;
+    }
+    let Some(rt) = monitors.get_mut(source_id) else {
+        return false;
+    };
+    match entry.previous {
+        Some(previous) => {
+            rt.source = previous.source;
+            rt.wallpaper_id = previous.wallpaper_id;
+            rt.runtime_wallpaper_id = previous.runtime_wallpaper_id;
+            rt.uniforms = previous.uniforms;
+            rt.transition_secs = previous.transition_secs;
+            rt.adjustments = previous.adjustments;
+            true
+        }
+        // No previous entry: the routed write created this entry, so falling back to
+        // the default source fields restores it — but deleting the whole entry would
+        // also wipe policy / pause / volume / adjustments set on it since (live
+        // mutators create or update the entry independently of the routed write).
+        // Only the fields a routed write installs revert; everything else stays.
+        None => {
+            let defaults = MonitorRuntime::default();
+            rt.source = defaults.source;
+            rt.wallpaper_id = defaults.wallpaper_id;
+            rt.runtime_wallpaper_id = defaults.runtime_wallpaper_id;
+            rt.uniforms = defaults.uniforms;
+            rt.transition_secs = defaults.transition_secs;
+            true
+        }
+    }
+}
+
+/// The chain-head key an unwind should restore next: among the stash
+/// entries `pred` selects whose `written` currently matches the span
+/// source's fields, the maximal insertion sequence (key breaks ties
+/// deterministically) — never HashMap iteration order. Identical
+/// adjacent writes can leave several matching entries, and picking an
+/// arbitrary one (first/`next()` in iteration order) restores out of
+/// chain order and strands the unwind; the seq-max entry is the standing
+/// write whose restore exposes its predecessor. Every restore/cascade
+/// pick goes through this one helper so the rule cannot drift between
+/// call sites. `pred` layers the site's own filter (own-target entries,
+/// landed cascade predecessors, one source, ...) on top of the match.
+fn restore_chain_head(
+    stash: &HashMap<(String, String), ClobberedSpanSource>,
+    monitors: &HashMap<String, MonitorRuntime>,
+    pred: impl Fn(&(String, String), &ClobberedSpanSource) -> bool,
+) -> Option<(String, String)> {
+    stash
+        .iter()
+        .filter(|(key, entry)| {
+            pred(key, entry)
+                && monitors
+                    .get(&key.0)
+                    .is_some_and(|rt| entry.written.matches(rt))
+        })
+        .max_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(b.0)))
+        .map(|(key, _)| key.clone())
 }
 
 #[derive(Default)]
@@ -197,6 +617,10 @@ pub struct WallpaperHost {
     /// streams from its own wallpaper folder on mixed multi-monitor setups.
     webview_vfs: RwLock<HashMap<String, (String, Arc<WeVirtualFileSystem>)>>,
     monitors: Mutex<HashMap<String, MonitorRuntime>>,
+    /// Ids of the displays connected at the last [`Self::retain_monitors`]: displays with
+    /// no runtime entry yet still draw the span source, so aggregate queries
+    /// ([`Self::audio_demand`]) need the connected set, not only the entries.
+    connected_monitors: Mutex<Vec<String>>,
     /// Pause requested for all monitors (`playback_set_paused` without `monitorId`).
     global_paused: Mutex<bool>,
     /// Set by `desktop_host` once at least one desktop surface renders.
@@ -217,8 +641,25 @@ pub struct WallpaperHost {
     wake_cv: Condvar,
     /// Span mode source monitor while the renderer spans (`None` otherwise); see [`span_route`].
     span_source: Mutex<Option<String>>,
+    /// Bumped whenever [`Self::set_span_source`] actually changes the source, whether or not a
+    /// stash entry restored: the primary's drawn entry can change with no stash involved (span
+    /// toggling on/off), and accent attribution must re-drive on exactly that change.
+    span_epoch: AtomicU64,
+    /// Source fields of a span source monitor overwritten by a routed [`Self::set_source`],
+    /// keyed by `(span source, target monitor)` so concurrent applies for different targets
+    /// landing on the same span source keep separate stash entries; a landing drains only
+    /// its own target's entry. Restored when the paired runtime lands on its own monitor
+    /// (Web / Video / Application / none); see [`Self::set_source`].
+    clobbered_span_source: Mutex<HashMap<(String, String), ClobberedSpanSource>>,
+    /// Insertion-sequence source for stash entries (see `ClobberedSpanSource::seq`).
+    next_clobber_seq: AtomicU64,
     /// Album name and camera settings of photos that were shown, by file.
     photo_captions: Mutex<HashMap<PathBuf, crate::photo_caption::PhotoCaption>>,
+    /// Least-recently-used order (front = oldest) of `photo_captions` keys:
+    /// reads (the drawn overlay) and writes move a key to the back, so the
+    /// bounded map evicts a single stale entry instead of clearing all.
+    /// Lock order: `photo_captions` -> `photo_caption_lru`.
+    photo_caption_lru: Mutex<std::collections::VecDeque<PathBuf>>,
     /// Which parts of the photo caption each display draws.
     overlay_prefs: Mutex<crate::photo_caption::CaptionSettings>,
     /// Largest display size a photo is shown at (set by the renderer); photos are decoded
@@ -279,24 +720,77 @@ impl WallpaperHost {
         self.epoch()
     }
 
+    /// Moves `path` to the most-recently-used end of the caption LRU order.
+    /// Callers hold `photo_captions` (lock order captions -> LRU).
+    fn touch_photo_caption_lru(&self, path: &Path) {
+        let mut lru = self.photo_caption_lru.lock();
+        if let Some(pos) = lru.iter().position(|p| p == path) {
+            lru.remove(pos);
+        }
+        lru.push_back(path.to_path_buf());
+    }
+
     /// Remembers the caption of a photo file (drawn while that photo is on screen).
     pub fn set_photo_caption(&self, path: PathBuf, caption: crate::photo_caption::PhotoCaption) {
         {
             let mut captions = self.photo_captions.lock();
             if captions.get(&path) == Some(&caption) {
+                self.touch_photo_caption_lru(&path);
                 return;
             }
-            // Only photos on screen matter; drop old entries instead of growing forever.
-            if captions.len() >= 64 {
-                captions.clear();
+            // Only photos on screen matter; drop a single old entry instead of
+            // growing forever (never the whole map: still-displayed photos on
+            // other monitors would lose their overlays until their next show).
+            if !captions.contains_key(&path) && captions.len() >= 64 {
+                // Photos currently installed (on any entry, incl. a span
+                // source) must not lose their caption to eviction: their
+                // overlays are drawn from this map every frame and would
+                // vanish until the photo is shown again. Snapshot the
+                // displayed set *inside* the captions lock, just before
+                // choosing the victim: releasing the monitors lock before
+                // taking captions let a photo installed on another entry in
+                // between be absent from the stale set and evicted. While
+                // captions is held, a concurrent install's own caption
+                // insert blocks here and lands right after this eviction,
+                // and an install that already landed is in the snapshot.
+                // Lock order captions -> monitors (no path nests the reverse).
+                let displayed: std::collections::HashSet<PathBuf> = self
+                    .monitors
+                    .lock()
+                    .values()
+                    .filter_map(|rt| match &rt.active {
+                        ActiveRuntime::Photo { path: Some(p) } => Some(p.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut lru = self.photo_caption_lru.lock();
+                lru.retain(|p| captions.contains_key(p));
+                let victim = lru
+                    .iter()
+                    .find(|p| **p != path && !displayed.contains(*p))
+                    .cloned()
+                    .or_else(|| lru.iter().find(|p| **p != path).cloned())
+                    .or_else(|| captions.keys().filter(|p| *p != &path).min().cloned());
+                if let Some(victim) = victim {
+                    captions.remove(&victim);
+                    lru.retain(|p| p != &victim);
+                }
             }
-            captions.insert(path, caption);
+            captions.insert(path.clone(), caption);
+            self.touch_photo_caption_lru(&path);
         }
         self.bump();
     }
 
     pub fn photo_caption(&self, path: &Path) -> Option<crate::photo_caption::PhotoCaption> {
-        self.photo_captions.lock().get(path).cloned()
+        let captions = self.photo_captions.lock();
+        let caption = captions.get(path).cloned();
+        if caption.is_some() {
+            // The drawn overlay reads through here: mark it recently used so
+            // eviction sheds genuinely stale entries first.
+            self.touch_photo_caption_lru(path);
+        }
+        caption
     }
 
     /// Replaces album names made from a slug once the real titles are known.
@@ -337,21 +831,821 @@ impl WallpaperHost {
     }
 
     /// Called by the renderer each loop: the span source monitor while span mode is active.
+    /// When the source actually changes (including span turning off), stashed routed writes
+    /// are drained: each clobbered span source gets its previous fields back while they still
+    /// match what the routed write installed, instead of leaving the stash to leak or to be
+    /// restored against a source that is no longer spanning. Still-pending writes (their
+    /// paired runtime has not landed yet) are carried forward onto the new source instead
+    /// of being dropped, so the paired set_runtime/set_photo that lands next finds its
+    /// written fields standing on the new source (see `drain_clobbered_stash_locked`).
     pub fn set_span_source(&self, source: Option<String>) {
-        *self.span_source.lock() = source;
+        // Publish + drain under one stash hold (lock order stash -> monitors
+        // -> span_source, as in `route_apply_locked`): publishing first and
+        // draining after releasing the stash let a routed write land on the
+        // *new* source between the two steps, and the drain then restored
+        // (undid) that fresh write; conversely a routed write decided on the
+        // old source could stash an entry the drain missed.
+        let mut stash_guard = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let new_source = source.clone();
+        let changed = {
+            let mut current = self.span_source.lock();
+            if *current == source {
+                false
+            } else {
+                *current = source;
+                true
+            }
+        };
+        if changed {
+            let global_paused = *self.global_paused.lock();
+            let connected = self.connected_monitors.lock().clone();
+            let restored = Self::drain_clobbered_stash_locked(
+                &mut stash_guard,
+                &mut monitors,
+                global_paused,
+                &connected,
+                new_source.as_deref(),
+            );
+            drop(monitors);
+            drop(stash_guard);
+            self.span_epoch.fetch_add(1, Ordering::AcqRel);
+            if restored {
+                self.bump();
+            }
+        }
+    }
+
+    /// Counter bumped on every actual span-source change (see the field).
+    pub fn span_epoch(&self) -> u64 {
+        self.span_epoch.load(Ordering::Acquire)
+    }
+
+    /// Drains every stashed routed write in `stash`, restoring each span source that
+    /// still matches. Entries for one source chain (a later target's `previous` is an
+    /// earlier target's `written`): restore in match order so the chain unwinds to the
+    /// original fields — whichever entry's `written` currently matches goes first, then
+    /// the next matches the fields just restored. Callers hold stash -> monitors.
+    ///
+    /// Still-pending entries (paired runtime not landed yet) are then carried forward
+    /// onto `new_source` when the span source moved to one: the old source is restored
+    /// and the target materialized as below, and the written fields are re-routed as a
+    /// fresh routed write against the new source (its pre-write snapshot as `previous`,
+    /// the post-write snapshot — new source's generation/active/adjustments, carried
+    /// fields — as `written`), so the paired runtime landing next finds its fields
+    /// standing on the source it now routes to instead of landing under that source's
+    /// previous wallpaper/uniforms/transition. Entries already landed, entries whose
+    /// target is the new source itself, and entries against an already-removed new
+    /// source are not carried (their materialization above is their handling).
+    /// Returns whether anything was restored or carried.
+    fn drain_clobbered_stash_locked(
+        stash: &mut HashMap<(String, String), ClobberedSpanSource>,
+        monitors: &mut HashMap<String, MonitorRuntime>,
+        global_paused: bool,
+        connected: &[String],
+        new_source: Option<&str>,
+    ) -> bool {
+        let mut pending: HashMap<(String, String), ClobberedSpanSource> = std::mem::take(stash);
+        if pending.is_empty() {
+            return false;
+        }
+        // Carry-forward seeds, captured before the drain mutates any entry: the
+        // written fields each pending paired write installed, in insertion order.
+        let mut carry: Vec<(String, String, u64, SpanSourceSnapshot)> = pending
+            .iter()
+            .filter(|(_, entry)| !entry.landed)
+            .map(|((source_id, target_id), entry)| {
+                (
+                    source_id.clone(),
+                    target_id.clone(),
+                    entry.seq,
+                    entry.written.clone(),
+                )
+            })
+            .collect();
+        carry.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.cmp(&b.1)));
+        let mut restored = false;
+        // Chain-head picks go through `restore_chain_head` (seq-max among
+        // matching): identical adjacent writes can leave several entries
+        // matching the source fields, and an arbitrary first match could
+        // restore a predecessor before the standing write, stranding the
+        // unwind at the predecessor's fields.
+        while let Some(key) = restore_chain_head(&pending, monitors, |_, _| true) {
+            let Some(entry) = pending.remove(&key) else {
+                break;
+            };
+            restored |=
+                Self::materialize_written(monitors, global_paused, connected, &key, &entry.written);
+            restored |= restore_clobbered_entry(monitors, &key.0, entry);
+        }
+        // Entries the chain unwind never matched (a direct apply landed on
+        // the source meanwhile) are discarded too: materialize them in seq
+        // order first so no target keeps pre-apply fields.
+        let mut pending: Vec<((String, String), ClobberedSpanSource)> =
+            pending.into_iter().collect();
+        pending.sort_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(&b.0)));
+        for (key, entry) in &pending {
+            restored |=
+                Self::materialize_written(monitors, global_paused, connected, key, &entry.written);
+        }
+        // Carry still-pending paired writes forward onto the new span source
+        // (see the doc comment): re-route each written snapshot as a fresh
+        // routed write against it, in insertion order so chained targets keep
+        // their chain (`previous` of a later carry is the earlier carry's
+        // written snapshot on the new source). The paired runtime has not
+        // landed yet, so without this the drain dropped the only record of
+        // its fields and it landed under the new source's previous ones.
+        if let Some(new_source) = new_source {
+            for (old_source, target_id, seq, written) in &carry {
+                if target_id == new_source || old_source == new_source {
+                    continue;
+                }
+                if monitors.get(new_source).is_none()
+                    && !connected.is_empty()
+                    && !connected.iter().any(|id| id == new_source)
+                {
+                    continue;
+                }
+                let previous = monitors.get(new_source).map(SpanSourceSnapshot::of);
+                {
+                    let rt =
+                        monitors
+                            .entry(new_source.to_string())
+                            .or_insert_with(|| MonitorRuntime {
+                                user_paused: global_paused,
+                                ..MonitorRuntime::default()
+                            });
+                    rt.source = written.source.clone();
+                    rt.wallpaper_id = written.wallpaper_id.clone();
+                    // The landed-runtime stamp never moves here: this carry
+                    // installs fields only — the new source keeps its own
+                    // generation/active, whose stamp is its own. (The
+                    // previous generation/active-equality guard still copied
+                    // the old source's stamp whenever both entries happened
+                    // to compare equal on generation+active — e.g. a
+                    // never-installed pair at generation 0, or value-equal
+                    // runtimes landed by different installs — pairing the
+                    // new source's runtime with a third id that is neither
+                    // its active runtime nor its `wallpaper_id`, failing
+                    // stamp verification until its next install. Equality
+                    // of the runtime *values* does not make the snapshot's
+                    // stamp this entry's landed pairing; only an install
+                    // that replaces generation/active may restamp.)
+                    rt.uniforms = written.uniforms;
+                    rt.transition_secs = written.transition_secs;
+                }
+                let new_written = SpanSourceSnapshot::of(&monitors[new_source]);
+                match stash.entry((new_source.to_string(), target_id.clone())) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(ClobberedSpanSource {
+                            previous,
+                            written: new_written,
+                            landed: false,
+                            seq: *seq,
+                        });
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        // Same target carried twice (two stale sources): keep
+                        // the first carry's `previous` (the new source's
+                        // original fields), refresh to the latest write.
+                        entry.get_mut().written = new_written;
+                        entry.get_mut().seq = *seq;
+                        entry.get_mut().landed = false;
+                    }
+                }
+                restored = true;
+            }
+        }
+        restored
+    }
+
+    /// Materializes a discarded stash entry's written fields onto its *target*
+    /// monitor: the routed write landed on the span source only, so the
+    /// target's own entry still carries its pre-apply fields. Once the target
+    /// draws its own runtime again (span toggle, per-display landing, or its
+    /// span source disconnecting) — without this its paired runtime lands
+    /// under stale source/wallpaper/uniforms/transition. Applied in seq order
+    /// (the latest routed write wins for a repeated target); only the fields
+    /// a routed `set_source` installs move, never generation/active.
+    fn materialize_written(
+        monitors: &mut HashMap<String, MonitorRuntime>,
+        global_paused: bool,
+        connected: &[String],
+        (source_id, target_id): &(String, String),
+        written: &SpanSourceSnapshot,
+    ) -> bool {
+        if source_id == target_id {
+            return false;
+        }
+        // Only materialize onto a target that exists or is connected: a
+        // disconnected target's entry was (or is about to be) pruned by
+        // `retain_monitors`, and re-creating a phantom entry for it here
+        // resurrected a monitor the prune just dropped (visible to
+        // snapshot readers until the next retain). An empty connected set
+        // means retain has never run (unit tests, pre-priming applies), so
+        // it is unknown, not disconnected — fall back to materializing like
+        // the routed paths (`routed_entry_id` / `route_apply_locked`) do,
+        // or a pre-priming apply loses its routed source/wallpaper/uniforms.
+        if !monitors.contains_key(target_id)
+            && !connected.is_empty()
+            && !connected.contains(target_id)
+        {
+            return false;
+        }
+        let rt = monitors
+            .entry(target_id.clone())
+            .or_insert_with(|| MonitorRuntime {
+                user_paused: global_paused,
+                ..MonitorRuntime::default()
+            });
+        rt.source = written.source.clone();
+        rt.wallpaper_id = written.wallpaper_id.clone();
+        // The landed-runtime stamp never moves here: materialization
+        // installs fields only — generation/active (and with them the
+        // stamp naming the target's own landed runtime) stay put. (The
+        // previous generation/active-equality guard still copied the
+        // span source's stamp whenever the target's runtime compared
+        // equal to the snapshot's — a landed-deferred target whose own
+        // landed runtime value-matches the snapshot but was landed by a
+        // different install — pairing its active with a third id that is
+        // neither the active nor `wallpaper_id`, and stamp verification
+        // (accent) would false-negative until the next install. Value
+        // equality is not landed identity; only an install that replaces
+        // generation/active restamps.)
+        rt.uniforms = written.uniforms;
+        rt.transition_secs = written.transition_secs;
+        true
     }
 
     /// The monitor an apply for `target` should be recorded on (see [`span_route`]).
+    ///
+    /// Eligibility comes from the *span source's* runtime, not the target's current kind:
+    /// a Photo/Scene apply must land on the source as long as the source itself can be
+    /// drawn spanned (Photo/Scene, still `None`, or no entry yet — the incoming runtime
+    /// creates it). Only a source pinned to its own per-display window
+    /// (Web/Video/Application) blocks routing, because the renderer would not draw its
+    /// runtime on `target`. The *target's* current pinned runtime does NOT block: routing
+    /// keys on the incoming runtime's eligibility alone (a Photo/Scene apply to a
+    /// Web-pinned target still lands on the span source it will be drawn from; the paired
+    /// per-display install restores the stash if the kind turns out per-display). Installed
+    /// attribution ([`Self::routed_entry_id`]) is unchanged: it still reads the target's
+    /// pinned runtime, because it describes what is drawn now, not what an incoming apply
+    /// should route to.
     pub fn route_apply(&self, target: &str, incoming_is_gpu: bool) -> String {
+        // Decided under the stash lock (stash -> monitors, then span_source
+        // inside `route_apply_locked`): reading the span source and then the
+        // source's eligibility as two separate snapshots let a span publish
+        // (or its drain) land between them, routing on a source/eligibility
+        // pair that never coexisted.
+        let _stash = self.clobbered_span_source.lock();
+        let monitors = self.monitors.lock();
+        self.route_apply_locked(target, incoming_is_gpu, &monitors)
+    }
+
+    /// The monitor whose *installed* runtime `monitor_id` draws, at call
+    /// time. Unlike [`Self::route_apply`] (an apply-time decision based on
+    /// the incoming runtime kind), this reads the runtimes actually
+    /// installed, so post-install callers (accent color, the scheduler's
+    /// per-display restore decisions) attribute an apply to the entry it
+    /// draws from rather than re-deriving a routing that may have moved
+    /// since. One stash -> monitors hold covers the span-source read and
+    /// both entries.
+    ///
+    /// Decision table (mirrors the renderer's `display_is_spanned` in
+    /// `desktop_host`: a display draws the span source only when span mode
+    /// is on, the source entry is span-eligible, and the display's own
+    /// runtime does not pin it per-display):
+    ///
+    /// | span source | `monitor_id`'s own entry | result |
+    /// |---|---|---|
+    /// | none, or `monitor_id` itself | anything | `monitor_id` |
+    /// | any | pinned own Web/Video/Application runtime | `monitor_id` (drawn per-display in its own window, never via span) |
+    /// | entry exists and is span-eligible (Photo/Scene) | absent, `None`-active, Photo or Scene | the span source (the display actually draws via span) |
+    /// | missing entry, or `None`/Web/Video/Application active | anything not pinned above | `monitor_id` (the renderer draws the display's own runtime: a missing/`None` source has nothing span-eligible to draw, so it must not fall through to `route_apply_locked`'s apply-time eligibility, which treats a missing/`None` source as eligible for an *incoming* runtime that would create the entry) |
+    pub fn routed_entry_id(&self, monitor_id: &str) -> String {
+        let _stash = self.clobbered_span_source.lock();
+        let monitors = self.monitors.lock();
         let source = self.span_source.lock().clone();
-        let native = self.monitors.lock().get(target).is_some_and(|rt| {
+        let connected = self.connected_monitors.lock().clone();
+        Self::installed_routed_entry_from(source.as_deref(), &connected, &monitors, monitor_id)
+    }
+
+    /// [`Self::routed_entry_id`]'s decision over an already-snapshotted
+    /// span source / connected set / monitors map (see
+    /// [`Self::routed_group_entries`]).
+    fn installed_routed_entry_from(
+        source: Option<&str>,
+        connected: &[String],
+        monitors: &HashMap<String, MonitorRuntime>,
+        monitor_id: &str,
+    ) -> String {
+        let Some(source) = source else {
+            return monitor_id.to_string();
+        };
+        if source == monitor_id {
+            return monitor_id.to_string();
+        }
+        // Pinned own runtime: this display draws its own Web/Video/
+        // Application window per-display regardless of the span source.
+        let target_pinned = monitors.get(monitor_id).is_some_and(|rt| {
             matches!(
                 rt.active,
                 ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
             )
         });
-        span_route(source.as_deref(), target, native, incoming_is_gpu)
-            .unwrap_or_else(|| target.to_string())
+        if target_pinned {
+            return monitor_id.to_string();
+        }
+        // Span-drawn only when the source entry exists and is span-eligible
+        // (the renderer's `display_is_spanned` gate) *and* the source is
+        // still connected: after the source monitor is removed (its entry
+        // pruned by `retain_monitors`) but before the renderer republishes
+        // the span source, attribution must not resurrect the gone display
+        // — the display draws its own runtime. An empty connected set
+        // means retain has never run (unit tests, pre-priming): fall back
+        // to the entry test alone.
+        let source_connected = connected.is_empty() || connected.iter().any(|id| id == source);
+        let source_draws = source_connected
+            && monitors
+                .get(source)
+                .is_some_and(|rt| rt.active.span_eligible());
+        if source_draws {
+            source.to_string()
+        } else {
+            monitor_id.to_string()
+        }
+    }
+
+    /// [`Self::route_apply`]'s group attribution for a batch of candidates
+    /// (the scheduler's drain-time grouping, see
+    /// `crate::scheduler`'s routed groups), computed from one atomic
+    /// snapshot: a single stash -> monitors hold copies the span source,
+    /// the connected set and the monitors map, and every candidate is
+    /// partitioned from that copy. Sampling each candidate with separate
+    /// `routed_entry_id` / `route_apply` calls let a span publish land
+    /// mid-batch and partition siblings inconsistently (an omitted
+    /// sibling's manual apply then overwritten by the rotation planned
+    /// for the group it was sampled out of).
+    pub fn routed_group_entries(&self, candidates: &[String]) -> HashMap<String, String> {
+        let _stash = self.clobbered_span_source.lock();
+        let monitors = self.monitors.lock();
+        let source = self.span_source.lock().clone();
+        let connected = self.connected_monitors.lock().clone();
+        candidates
+            .iter()
+            .map(|id| {
+                let installed =
+                    Self::installed_routed_entry_from(source.as_deref(), &connected, &monitors, id);
+                let routed = if installed != *id {
+                    installed
+                } else {
+                    Self::route_apply_from(source.as_deref(), &connected, &monitors, id, true)
+                };
+                (id.clone(), routed)
+            })
+            .collect()
+    }
+
+    /// [`Self::route_apply`] against an already-locked monitors map. Callers
+    /// hold stash -> monitors across the decision *and* the write it steers,
+    /// so no span publish/drain or routed write can interleave between the
+    /// two. Lock order inside is stash -> monitors -> span_source, matching
+    /// [`Self::set_span_source`].
+    fn route_apply_locked(
+        &self,
+        target: &str,
+        incoming_is_gpu: bool,
+        monitors: &HashMap<String, MonitorRuntime>,
+    ) -> String {
+        let source = self.span_source.lock().clone();
+        let connected = self.connected_monitors.lock().clone();
+        Self::route_apply_from(
+            source.as_deref(),
+            &connected,
+            monitors,
+            target,
+            incoming_is_gpu,
+        )
+    }
+
+    /// [`Self::route_apply_locked`]'s decision over an already-snapshotted
+    /// span source / connected set / monitors map.
+    fn route_apply_from(
+        source: Option<&str>,
+        connected: &[String],
+        monitors: &HashMap<String, MonitorRuntime>,
+        target: &str,
+        incoming_is_gpu: bool,
+    ) -> String {
+        if !incoming_is_gpu {
+            return target.to_string();
+        }
+        let Some(source) = source else {
+            return target.to_string();
+        };
+        if source == target {
+            return target.to_string();
+        }
+        // The target's *current* pinned runtime (Web/Video/Application)
+        // deliberately does not block routing here: this decision keys on
+        // the *incoming* runtime's eligibility (`incoming_is_gpu`, checked
+        // above), not on what the target shows right now. A Photo/Scene
+        // apply to a Web-pinned target routes to the span source (which is
+        // where it will be drawn from); if the paired runtime instead
+        // lands per-display, `replace_runtime` restores the stash. (The
+        // renderer/`routed_entry_id` pin checks are about installed
+        // attribution and are unchanged.)
+        // The source is eligible only while (still) connected, entry or not:
+        // once `retain_monitors` has pruned a removed display, routing an
+        // apply onto it would resurrect a phantom entry for a monitor that
+        // no longer exists (the renderer draws from the *geoms* span source,
+        // so the apply would land nowhere visible) — and a later mutator
+        // recreating an entry for the disconnected source must not make it
+        // eligible again. Same connected check `routed_entry_id` performs.
+        // The connected set is primed at renderer setup (see
+        // `desktop_host::run_renderer`); an empty set means retain has
+        // never run, in which case eligibility is kept (unit tests,
+        // pre-priming applies).
+        let source_connected = connected.is_empty() || connected.iter().any(|id| id == source);
+        let entry_eligible = match monitors.get(source) {
+            Some(rt) => !matches!(
+                rt.active,
+                ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
+            ),
+            None => true,
+        };
+        let source_eligible = source_connected && entry_eligible;
+        if source_eligible {
+            source.to_string()
+        } else {
+            target.to_string()
+        }
+    }
+
+    /// Refreshes the `written` snapshot of the *standing* stash entry (the latest
+    /// routed write on the source, i.e. the one whose `written` matched the source
+    /// before the mutator changed it) whose span source a live mutator just changed
+    /// (uniforms / scene properties), so the restore guard still recognises the
+    /// source's current fields instead of silently giving up. Earlier chain entries
+    /// keep their intermediate `written` snapshots: rewriting every entry to the
+    /// current fields broke the chain unwind (any entry then matched spuriously).
+    /// `affected` carries `(source, pre-mutation snapshot, post-mutation snapshot)`
+    /// captured by the mutators under the monitors lock at write time (no separate
+    /// `monitor()` snapshot after lock release, which could race a newer write).
+    ///
+    /// Lock order is stash -> monitors, like the routed writes: mutators acquire
+    /// the stash lock *before* the monitors lock and hold both across the
+    /// mutation and this refresh, so a routed write cannot interleave between
+    /// the snapshot and the refresh (releasing the monitors lock first let a
+    /// routed `set_source` land in between and strand the refreshed snapshot
+    /// against fields it no longer described).
+    fn refresh_clobbered_written_locked(
+        stash: &mut HashMap<(String, String), ClobberedSpanSource>,
+        affected: &[(String, SpanSourceSnapshot, SpanSourceSnapshot)],
+    ) {
+        if affected.is_empty() {
+            return;
+        }
+        for (source_id, pre, post) in affected {
+            // Only the *standing* (latest) entry is rewritten: with identical
+            // adjacent writes several entries can carry the same `written`
+            // snapshot, and rewriting every match also rewrote predecessors —
+            // their `written` then no longer matched the fields a later
+            // restore installs from the standing entry's `previous`, stranding
+            // the cascade. The standing entry is the chain head: the match no
+            // other same-source entry builds on (no entry's `previous` matches
+            // its `written`). Ties (disconnected chains with identical
+            // snapshots, or a cycle) break deterministically by key, never by
+            // HashMap iteration order.
+            // Standing = maximal insertion sequence among the matches (the
+            // latest routed write), NOT a written-equality head test: with
+            // identical adjacent writes an entry's own `previous` equals its
+            // `written`, so an equality test that scans every entry (itself
+            // included) self-excludes the true head, and disconnected stale
+            // entries with matching snapshots can be picked instead.
+            // Insertion order has neither failure; the key breaks a seq tie
+            // deterministically, never HashMap iteration order.
+            let matching: Vec<(String, String)> = stash
+                .iter()
+                .filter(|((src, _), entry)| src == source_id && entry.written.matches_snapshot(pre))
+                .map(|(key, _)| key.clone())
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            let standing = matching
+                .iter()
+                .max_by(|a, b| stash[*a].seq.cmp(&stash[*b].seq).then_with(|| a.cmp(b)))
+                .expect("matching is non-empty")
+                .clone();
+            if let Some(entry) = stash.get_mut(&standing) {
+                entry.written = post.clone();
+            }
+        }
+    }
+
+    /// Chain-wide follow-up to [`Self::refresh_clobbered_written_locked`] for the
+    /// live uniform/adjustment mutators ([`Self::update_adjustments_for_wallpaper`],
+    /// [`Self::update_uniforms_for_wallpaper`]): the standing-only refresh above
+    /// leaves every other snapshot in the routed chain — predecessors, successors'
+    /// `previous`, and landed-deferred entries whose restore was deferred behind a
+    /// later write — carrying the pre-update uniforms/adjustments. A later direct
+    /// apply on the span source (or a cascade restore) re-materializes that stale
+    /// `written` onto a target, landing the old fit/zoom/grading next to the
+    /// target's live-updated adjustments: a hybrid snapshot inconsistent with
+    /// either. Refresh the updated fields on every snapshot on any source
+    /// that references this wallpaper, `written` and `previous` alike, so guards
+    /// down the chain compare the updated fields and restores install them
+    /// instead of reverting the live update. Snapshots of a different wallpaper
+    /// keep their fields: the restored entry shows that wallpaper with its own
+    /// uniforms/adjustments, not this update's.
+    ///
+    /// The reference is keyed on the *landed* runtime id of the affected
+    /// monitor (see `MonitorRuntime::shows_wallpaper_live`, which the live
+    /// mutators matched on): during the routed `set_source` -> landing window
+    /// `pre.wallpaper_id` names the *incoming* wallpaper (or `None` for a
+    /// pending photo) while the old runtime is still the live one, so keying
+    /// on it missed the `previous` snapshot naming the live wallpaper (whose
+    /// later restore reverted the just-applied update) and matched unrelated
+    /// `None`-id pending-photo snapshots instead. A snapshot is matched by
+    /// the `wallpaper_id` it installs; an affected monitor with no landed id
+    /// (a `None`-id window) is skipped.
+    ///
+    /// `update_adjustments` selects which fields moved: the adjustments mutator
+    /// sets both `adjustments` and `uniforms`; the uniforms mutator sets only
+    /// `uniforms`. Callers hold the stash lock (see
+    /// [`Self::refresh_clobbered_written_locked`] for the lock order).
+    fn refresh_clobbered_uniforms_locked(
+        stash: &mut HashMap<(String, String), ClobberedSpanSource>,
+        affected: &[(String, SpanSourceSnapshot, SpanSourceSnapshot)],
+        update_adjustments: bool,
+    ) {
+        if affected.is_empty() {
+            return;
+        }
+        for (_source_id, pre, post) in affected {
+            // Landed id of the live runtime, like `shows_wallpaper_live`'s
+            // stamp check: `pre.wallpaper_id` may name the pending incoming
+            // wallpaper (or `None` for a pending photo) while the landed
+            // runtime is still the live one. No landed id (`None`-id
+            // window): skip — matching on `None` refreshed unrelated
+            // pending-photo snapshots.
+            let Some(landed_id) = pre.runtime_wallpaper_id.clone() else {
+                continue;
+            };
+            // Every snapshot referencing the updated wallpaper, on *any*
+            // source — not only entries keyed by an affected (still-showing)
+            // source. A landed-deferred entry under a source that has since
+            // diverged to another wallpaper re-materializes its `written`
+            // onto its target later; keying the refresh by the affected
+            // source left that snapshot carrying the pre-update fields.
+            // Each snapshot keeps its own `transition_mode`: chain snapshots
+            // taken at different routed writes carry divergent per-entry
+            // transition modes (e.g. a playlist transition installed on one
+            // routed write), and copying the live entry's whole uniforms
+            // clobbered them with the source's mode.
+            for entry in stash.values_mut() {
+                if entry.written.wallpaper_id.as_deref() == Some(landed_id.as_str()) {
+                    let own_mode = entry.written.uniforms.transition_mode;
+                    entry.written.uniforms = post.uniforms;
+                    entry.written.uniforms.transition_mode = own_mode;
+                    if update_adjustments {
+                        entry.written.adjustments = post.adjustments;
+                    }
+                }
+                if let Some(previous) = &mut entry.previous {
+                    if previous.wallpaper_id.as_deref() == Some(landed_id.as_str()) {
+                        let own_mode = previous.uniforms.transition_mode;
+                        previous.uniforms = post.uniforms;
+                        previous.uniforms.transition_mode = own_mode;
+                        if update_adjustments {
+                            previous.adjustments = post.adjustments;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Photo-defaults refresh follow-up (see [`Self::update_photo_defaults`]): the fit /
+    /// transition fields of a stash entry's `previous` snapshot are global settings, not
+    /// span-source state, so a restore must not revert them. Refresh them from the entry's
+    /// (just-refreshed) `written` uniforms — but only when the source entry is unchanged
+    /// since the stash was taken (`previous` generation/active still equal `written`'s,
+    /// refreshed above): when a direct apply landed meanwhile the `previous` snapshot
+    /// belongs to that apply, not to these settings. Callers hold the stash lock (see
+    /// [`Self::refresh_clobbered_written_locked`] for the lock order).
+    ///
+    /// Chain predecessors: when the standing entry restores, its `previous` becomes
+    /// the source state and the cascade next is the predecessor whose `written`
+    /// matched that `previous` before this refresh. Updating only the standing
+    /// entry's `previous` to the new fit left the predecessor's `written` at the
+    /// old fit, so its restore guard missed against the just-restored fields and
+    /// the unwind stranded there. Refresh the whole cascade chain (transitively:
+    /// every entry whose `written` matches a refreshed entry's pre-refresh
+    /// `previous`) to the new global fit as well.
+    fn refresh_clobbered_photo_defaults_locked(
+        stash: &mut HashMap<(String, String), ClobberedSpanSource>,
+        affected: &[String],
+        current_generations: &HashMap<String, u64>,
+        new_global_fit: (u32, u32, u32, crate::models::IpcFitMode),
+    ) {
+        if affected.is_empty() {
+            return;
+        }
+        // Pre-mutation snapshots, for the qualified-entry test and the chain walk.
+        let snaps: Vec<(
+            (String, String),
+            SpanSourceSnapshot,
+            Option<SpanSourceSnapshot>,
+            u64,
+        )> = stash
+            .iter()
+            .filter(|((source_id, _), _)| affected.contains(source_id))
+            .map(|(key, entry)| {
+                (
+                    key.clone(),
+                    entry.written.clone(),
+                    entry.previous.clone(),
+                    entry.seq,
+                )
+            })
+            .collect();
+        // New global fit per source, from the *standing* qualified entry's
+        // just-refreshed `written` — picked deterministically (maximal
+        // insertion sequence, then sorted key), never by HashMap order: predecessors
+        // can also qualify (same generation/active) while still carrying a
+        // pre-refresh fit, and `or_insert` over an arbitrary order could
+        // propagate that stale fit to the whole chain.
+        let mut new_fit: HashMap<String, (u32, u32, u32, crate::models::IpcFitMode)> =
+            HashMap::new();
+        let mut chain: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        // Qualified fit sources only: the entry's `previous` is same-generation
+        // (no direct apply landed since the stash) AND its `written` generation
+        // is the source's *current* generation. A generation-stale entry from a
+        // disconnected chain (a direct apply superseded it) can satisfy the
+        // first test for its own old generation while carrying a stale fit, so
+        // it must not source the new fit.
+        let qualified: Vec<&(String, String)> = snaps
+            .iter()
+            .filter(|(key, written, previous, _)| {
+                current_generations.get(&key.0) == Some(&written.generation)
+                    && previous.as_ref().is_some_and(|previous| {
+                        previous.generation == written.generation
+                            && previous.active == written.active
+                    })
+            })
+            .map(|(key, _, _, _)| key)
+            .collect();
+        let mut sources: Vec<&String> = qualified.iter().map(|key| &key.0).collect();
+        sources.sort();
+        sources.dedup();
+        for source_id in sources {
+            let candidates: Vec<&(String, String)> = qualified
+                .iter()
+                .copied()
+                .filter(|key| &key.0 == source_id)
+                .collect();
+            // Standing = maximal insertion sequence among the qualified
+            // candidates (see `refresh_clobbered_written_locked`): the latest
+            // routed write on this source. An equality head test self-excludes
+            // on identical adjacent writes and can pick a disconnected stale
+            // entry; the sorted key only breaks a (counter-impossible) tie.
+            let standing = candidates
+                .iter()
+                .max_by(|a, b| {
+                    let seq = |key: &&(String, String)| {
+                        snaps
+                            .iter()
+                            .find(|(k, _, _, _)| k.0 == key.0 && k.1 == key.1)
+                            .expect("qualified candidate is in snaps")
+                            .3
+                    };
+                    seq(a).cmp(&seq(b)).then_with(|| a.cmp(b))
+                })
+                .expect("source has a qualified candidate");
+            let written = &snaps
+                .iter()
+                .find(|(k, _, _, _)| k.0 == standing.0 && k.1 == standing.1)
+                .expect("standing candidate is in snaps")
+                .1;
+            new_fit.insert(
+                source_id.clone(),
+                (
+                    written.uniforms.from_fit_mode,
+                    written.uniforms.to_fit_mode,
+                    written.uniforms.transition_mode,
+                    written.adjustments.fit_mode,
+                ),
+            );
+            // Only the standing entry seeds the chain (its transitive cascade
+            // predecessors are added below): seeding every qualified candidate
+            // also refreshed disconnected stale entries that no restore will
+            // ever cascade through.
+            chain.insert((*standing).clone());
+        }
+        // Transitive cascade predecessors: an entry whose `written` matches a
+        // chain entry's pre-refresh `previous` is that entry's cascade next.
+        loop {
+            let mut grew = false;
+            for (key, written, _, _) in &snaps {
+                if chain.contains(key) {
+                    continue;
+                }
+                let is_predecessor = snaps.iter().any(|(other_key, _, other_previous, _)| {
+                    other_key.0 == key.0
+                        && chain.contains(other_key)
+                        && other_previous
+                            .as_ref()
+                            .is_some_and(|prev| written.matches_snapshot(prev))
+                });
+                if is_predecessor {
+                    chain.insert(key.clone());
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for (key, entry) in stash.iter_mut() {
+            if !chain.contains(key) {
+                continue;
+            }
+            let Some(&(from_fit, to_fit, transition, fit_mode)) = new_fit.get(&key.0) else {
+                continue;
+            };
+            // Generation/active equality alone does not make `previous` a photo
+            // snapshot: a pending photo routed onto a scene-showing span source
+            // has exactly that pairing (the routed `set_source` changed the
+            // source fields, not generation/active), and rewriting the scene
+            // `previous` would install the photo defaults on the live scene
+            // when the stash later restores. Only a photo-sourced `previous`
+            // (see `SpanSourceSnapshot::is_photo_snapshot`) takes the globals.
+            let previous_qualifies = entry.previous.as_ref().is_some_and(|previous| {
+                previous.generation == entry.written.generation
+                    && previous.active == entry.written.active
+                    && previous.is_photo_snapshot()
+            });
+            // The fit/transition globals on the `written` snapshot too: for a
+            // predecessor this is the refresh its restore guard needs (see above);
+            // for the standing entry it is already the new fit (idempotent).
+            // Only a photo-sourced `written` takes them: a cascade predecessor
+            // whose `written` is the scene snapshot a pending photo's `previous`
+            // points at must keep the scene's own fit, or its restore guard
+            // (compared against the restored scene fields) strands and the
+            // scene lands under the photo defaults.
+            if entry.written.is_photo_snapshot() {
+                entry.written.uniforms.from_fit_mode = from_fit;
+                entry.written.uniforms.to_fit_mode = to_fit;
+                entry.written.uniforms.transition_mode = transition;
+                entry.written.adjustments.fit_mode = fit_mode;
+            }
+            if let Some(previous) = &mut entry.previous {
+                if previous_qualifies {
+                    previous.uniforms.from_fit_mode = from_fit;
+                    previous.uniforms.to_fit_mode = to_fit;
+                    previous.uniforms.transition_mode = transition;
+                    // The fit mode also lives in `adjustments`, which a restore now
+                    // carries back: keep the global fit there too, or the restored
+                    // entry would undo the photo-defaults change it just refreshed.
+                    previous.adjustments.fit_mode = fit_mode;
+                }
+            }
+        }
+        // Entries *targeting* an affected monitor: their `written` is materialized
+        // onto that monitor when the entry is discarded/restored (see
+        // `materialize_written`), with no generation/kind guard on that path, so a
+        // stale fit there would undo this defaults change on materialization. Refresh
+        // `written` to the new global fit — but only when the entry's *source* was
+        // itself updated by this defaults change (the source is Photo and is in
+        // `affected`): `written` must keep describing what the source actually
+        // shows, or the restore guard (`written.matches(source)`) fails and the
+        // source strands unrestored. When the source is not a Photo it was not
+        // updated and its uniforms are stale by design (a scene's fit fields are
+        // not the photo globals); rewriting `written` to the new fit there would
+        // diverge it from the source — and `materialize_written` never copies
+        // `adjustments.fit_mode` anyway, so the rewritten fit_mode would be
+        // silently dropped on materialization while the uniforms half broke the
+        // guard. `previous` snapshots belong to the source and keep their fit.
+        let (from_fit, to_fit, transition, fit_mode) = new_global_fit;
+        for (key, entry) in stash.iter_mut() {
+            // Same `is_photo_snapshot` guard as the chain loop above: a
+            // superseded pending *scene* entry targeting a photo monitor
+            // must not take the photo globals into its `written`, or its
+            // later materialization onto the target installs the photo fit
+            // on the scene.
+            if affected.contains(&key.1)
+                && affected.contains(&key.0)
+                && entry.written.is_photo_snapshot()
+            {
+                entry.written.uniforms.from_fit_mode = from_fit;
+                entry.written.uniforms.to_fit_mode = to_fit;
+                entry.written.uniforms.transition_mode = transition;
+                entry.written.adjustments.fit_mode = fit_mode;
+            }
+        }
     }
 
     /// Records that `generation` of `monitor_id` reached the screen. `true` the first time it is
@@ -460,12 +1754,222 @@ impl WallpaperHost {
         audio_reactive: bool,
         decoded: Option<Arc<RgbaImageData>>,
     ) -> (ActiveRuntime, u64) {
-        let gpu = matches!(
+        let stash = self.clobbered_span_source.lock();
+        self.replace_runtime_locked(
+            stash,
+            monitor_id,
             active,
-            ActiveRuntime::Photo { .. } | ActiveRuntime::Scene(_)
-        );
-        let routed = self.route_apply(monitor_id, gpu);
+            adjustments,
+            audio_reactive,
+            decoded,
+        )
+    }
+
+    /// [`Self::replace_runtime`] against an already-held stash lock, for
+    /// callers that decided under that lock (see `ensure_photo_runtime`):
+    /// every runtime install acquires the stash lock first, so holding it
+    /// across the caller's check and this install leaves no window for an
+    /// intervening install to land between them.
+    #[allow(clippy::too_many_arguments)]
+    fn replace_runtime_locked(
+        &self,
+        mut stash: parking_lot::MutexGuard<'_, HashMap<(String, String), ClobberedSpanSource>>,
+        monitor_id: &str,
+        active: ActiveRuntime,
+        adjustments: UniversalAdjustments,
+        audio_reactive: bool,
+        decoded: Option<Arc<RgbaImageData>>,
+    ) -> (ActiveRuntime, u64) {
+        // Only span-eligible runtimes (photos / scenes) are routed to the span source; every
+        // other runtime lands on the monitor it was applied to. The stash lock is
+        // held *before* the routing decision and through the install
+        // below: deciding first and locking after let a span publish/drain or
+        // another routed write change the span source (or its eligibility)
+        // between the decision and the install, landing this runtime on a
+        // monitor its paired `set_source` fields never targeted.
+        #[cfg(target_os = "windows")]
+        let routed = {
+            let monitors = self.monitors.lock();
+            self.route_apply_locked(monitor_id, active.span_eligible(), &monitors)
+        };
+        // Paired source fields to (re)install on the routed runtime when another
+        // target's routed write interleaved between this apply's `set_source` and
+        // the runtime install below (see the routed branch).
+        let mut paired_fields: Option<SpanSourceSnapshot> = None;
+        #[cfg(target_os = "windows")]
+        {
+            // Stopped with only the stash held (monitors dropped above):
+            // `stop` waits (bounded) for the process to exit, and the stash
+            // hold is what keeps the routing decision above still valid
+            // afterwards.
+            let old = self.applications.lock().remove(routed.as_str());
+            if let Some(mut process) = old {
+                process.stop();
+            }
+        }
+        // The stash -> monitors locks are held across the capture *and* the
+        // install below: dropping them between the standing check and the
+        // install let an interleaved routed write change the source fields
+        // (and generation) the capture had just validated against.
+        let mut monitors = self.monitors.lock();
+        // Re-decided under the held locks (the stash hold above froze the
+        // span source and every routed write, so this matches the first
+        // decision except when a non-routed monitors-only mutator moved the
+        // source's eligibility in between).
+        let routed = self.route_apply_locked(monitor_id, active.span_eligible(), &monitors);
+        // Snapshot the global pause only now, under the held locks: reading it
+        // before them let a pause-all landing in between be missed by the
+        // runtime installed below (it would start unpaused against the flag).
+        let global = *self.global_paused.lock();
+        if routed == monitor_id {
+            // The paired `set_source` may have routed this apply's source fields to the span
+            // source before the runtime kind was known; undo that clobber (this target's
+            // own stash entries only, then landed cascade predecessors on the
+            // restored sources — the `restore_clobbered_span_source` drain,
+            // inlined here under the already-held locks).
+            let mut restored_sources: Vec<String> = Vec::new();
+            let connected = self.connected_monitors.lock().clone();
+            loop {
+                // Chain head via `restore_chain_head` (maximal insertion
+                // sequence among matching entries: the standing landed
+                // predecessor / this target's latest write), never HashMap
+                // iteration order.
+                let key = restore_chain_head(&stash, &monitors, |key, entry| {
+                    key.1 == monitor_id || (entry.landed && restored_sources.contains(&key.0))
+                });
+                let Some(key) = key else {
+                    if restored_sources.is_empty() {
+                        // This target landed but its guard is deferred behind a
+                        // later write: mark its entries landed so a later
+                        // cascade (that write's own restore) unwinds them.
+                        // Their paired fields land on this target with the
+                        // runtime installed below, so materialize them onto
+                        // this target's own entry first (seq order, latest
+                        // wins) — marking landed alone left the pre-apply
+                        // source/wallpaper/uniforms/transition under it.
+                        let mut own: Vec<((String, String), SpanSourceSnapshot)> = stash
+                            .iter()
+                            .filter(|((_, target), _)| target == monitor_id)
+                            .map(|(key, entry)| (key.clone(), entry.written.clone()))
+                            .collect();
+                        own.sort_by(|a, b| {
+                            stash[&a.0]
+                                .seq
+                                .cmp(&stash[&b.0].seq)
+                                .then_with(|| a.0.cmp(&b.0))
+                        });
+                        for (key, written) in &own {
+                            Self::materialize_written(
+                                &mut monitors,
+                                global,
+                                &connected,
+                                key,
+                                written,
+                            );
+                        }
+                        for ((_, target), entry) in stash.iter_mut() {
+                            if target == monitor_id {
+                                entry.landed = true;
+                            }
+                        }
+                    }
+                    break;
+                };
+                let Some(entry) = stash.remove(&key) else {
+                    break;
+                };
+                // This entry is discarded by the per-display landing:
+                // copy its written fields onto its target first (like the
+                // span-toggle drain), or the target's own entry keeps its
+                // pre-apply source/wallpaper/uniforms/transition under the
+                // runtime installed below.
+                Self::materialize_written(&mut monitors, global, &connected, &key, &entry.written);
+                if restore_clobbered_entry(&mut monitors, &key.0, entry)
+                    && !restored_sources.contains(&key.0)
+                {
+                    restored_sources.push(key.0.clone());
+                }
+            }
+            // A direct apply landing on a span source itself supersedes any routed writes
+            // stashed against it (for other targets): restore their previous
+            // fields (in chain order, while the guard matches) *before*
+            // dropping the entries, so the pre-apply fields are not lost
+            // under the runtime installed below. Entries whose guard no
+            // longer matches are superseded by this apply (its generation
+            // moves on below, so they could never match again) and drop.
+            loop {
+                // Same chain-head rule (`restore_chain_head`): seq-max
+                // matching, never an arbitrary iteration-order `.next()`.
+                let key = restore_chain_head(&stash, &monitors, |key, _| key.0 == monitor_id);
+                let Some(key) = key else { break };
+                let Some(entry) = stash.remove(&key) else {
+                    break;
+                };
+                Self::materialize_written(&mut monitors, global, &connected, &key, &entry.written);
+                restore_clobbered_entry(&mut monitors, &key.0, entry);
+            }
+            // Entries dropped by the retain below are discarded too:
+            // materialize their written fields onto their targets first, in
+            // seq order (latest wins), or those targets keep pre-apply fields.
+            let mut dropped: Vec<(String, String)> = stash
+                .iter()
+                .filter(|((source_id, _), _)| source_id == monitor_id)
+                .map(|(key, _)| key.clone())
+                .collect();
+            dropped.sort_by(|a, b| stash[a].seq.cmp(&stash[b].seq).then_with(|| a.cmp(b)));
+            for key in &dropped {
+                if let Some(entry) = stash.get(key) {
+                    Self::materialize_written(
+                        &mut monitors,
+                        global,
+                        &connected,
+                        key,
+                        &entry.written,
+                    );
+                }
+            }
+            stash.retain(|(source_id, _), _| source_id != monitor_id);
+        } else {
+            // The routed source fields stand; this target's stash entry is drained. Other
+            // targets' entries against the same source stay (their `written` no longer
+            // matches once this runtime installs, so their restore gives up cleanly).
+            // Revalidate the guard before removing: if another target's routed write
+            // interleaved, this entry is no longer the standing write and removing
+            // it blindly would strand the source fields the other write installed
+            // (wallpaper_id/uniforms of a different wallpaper) under this runtime.
+            // Capture this apply's paired source fields from the snapshot instead,
+            // and reinstall them on the routed runtime below, so the installed
+            // runtime and its source fields stay coherent (the other target's
+            // entry then gives up cleanly against the new generation).
+            // Lock order stash -> monitors, like the routed writes (held
+            // across the install below — see the lock acquisition above).
+            if let Some(entry) = stash.remove(&(routed.clone(), monitor_id.to_string())) {
+                let standing = monitors
+                    .get(&routed)
+                    .is_some_and(|rt| entry.written.matches(rt));
+                if !standing {
+                    paired_fields = Some(entry.written.clone());
+                }
+            } else if let Some(target_rt) = monitors.get(monitor_id) {
+                // No stash entry for this pairing: the span source changed between
+                // the paired `set_source` and this landing (None -> routed, where
+                // the direct write left its fields on the target itself, or a
+                // change whose drain materialized them onto the target), so the
+                // routed source has no record to reinstall from. The target's own
+                // entry holds exactly those paired fields: capture them and
+                // reinstall below, instead of landing this runtime under the new
+                // source's previous wallpaper_id/uniforms/transition.
+                paired_fields = Some(SpanSourceSnapshot::of(target_rt));
+            }
+        }
         let monitor_id = routed.as_str();
+        // Generation allocation, pending-photo install and the runtime install happen under
+        // the monitors lock held since the capture above: fetching the generation first
+        // and installing later let a concurrent apply for the same monitor take a higher
+        // generation and finish first, after which this older apply overwrote it with
+        // its stale generation.
+        // Lock order here is stash -> monitors -> pending_photos (no path nests them
+        // the other way).
         let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
         {
             // The image is stored before the new generation becomes visible to the render thread.
@@ -475,26 +1979,35 @@ impl WallpaperHost {
                 pending.insert(monitor_id.to_string(), (generation, img));
             }
         }
-        #[cfg(target_os = "windows")]
-        {
-            // Stopped outside the lock: `stop` waits (bounded) for the process to exit.
-            let old = self.applications.lock().remove(monitor_id);
-            if let Some(mut process) = old {
-                process.stop();
-            }
-        }
-        let global = *self.global_paused.lock();
-        let mut monitors = self.monitors.lock();
         let rt = monitors
             .entry(monitor_id.to_string())
             .or_insert_with(|| MonitorRuntime {
                 user_paused: global,
                 ..MonitorRuntime::default()
             });
+        if let Some(fields) = &paired_fields {
+            // Another target's write interleaved (see above): reinstall this
+            // apply's paired source fields so they match the runtime installed
+            // here, instead of leaving the interleaved write's fields under it.
+            rt.source = fields.source.clone();
+            rt.wallpaper_id = fields.wallpaper_id.clone();
+            // No stamp copy here: the install below restamps from the
+            // (reinstalled) `wallpaper_id`, and carrying the snapshot's
+            // stamp onto this entry would pair the new active runtime
+            // with the old snapshot's landed wallpaper until then.
+            rt.uniforms = fields.uniforms;
+            rt.transition_secs = fields.transition_secs;
+        }
         rt.generation = generation;
         rt.adjustments = adjustments;
         rt.audio_reactive = audio_reactive;
         let previous = std::mem::replace(&mut rt.active, active);
+        // Stamp the landed pairing: from here on, this generation's runtime
+        // belongs to the (final, paired-fields-reinstalled) `wallpaper_id`.
+        // A later paired `set_source` overwrites `wallpaper_id` alone; this
+        // stamp keeps naming the wallpaper actually installed until the
+        // next runtime lands.
+        rt.runtime_wallpaper_id = rt.wallpaper_id.clone();
         if let ActiveRuntime::Webview { label, .. } = &previous {
             let same_window =
                 matches!(&rt.active, ActiveRuntime::Webview { label: l, .. } if l == label);
@@ -503,23 +2016,66 @@ impl WallpaperHost {
             }
         }
         drop(monitors);
+        drop(stash);
         self.bump();
         (previous, generation)
     }
 
     /// Marks `monitor_id` as a Photo API monitor without dropping the photo it already shows.
     pub fn ensure_photo_runtime(&self, monitor_id: &str) {
-        let already = self
-            .monitors
-            .lock()
-            .get(monitor_id)
+        // Route, check and drain under one stash -> monitors hold: routing
+        // first and locking after let a span publish or a routed write land
+        // between the decision, the already-photo check and the drain
+        // (draining/removing an entry the new routing no longer owns).
+        let mut stash = self.clobbered_span_source.lock();
+        let monitors = self.monitors.lock();
+        // In span mode the drawn runtime is the span source's, not this entry's: check the
+        // routed monitor (a Photo already drawn there must not be reset by a fresh one).
+        let routed = self.route_apply_locked(monitor_id, true, &monitors);
+        let already = monitors
+            .get(&routed)
             .is_some_and(|rt| matches!(rt.active, ActiveRuntime::Photo { .. }));
-        if !already {
-            self.set_runtime(
+        if already {
+            // Keeping the photo already on the (routed) span source satisfies this ensure,
+            // so the routed source fields stand — drain this target's stash entry instead
+            // of leaving it to resurrect the pre-apply fields at the next span toggle.
+            // Only when this target's entry is the standing write (its guard still
+            // matches the routed source): an entry superseded by a later routed write
+            // must keep its link to the original fields for the chain unwind.
+            if routed != monitor_id {
+                let key = (routed.clone(), monitor_id.to_string());
+                let standing = stash.get(&key).is_some_and(|entry| {
+                    monitors
+                        .get(&routed)
+                        .is_some_and(|rt| entry.written.matches(rt))
+                });
+                if standing {
+                    stash.remove(&key);
+                } else if let Some(entry) = stash.get_mut(&key) {
+                    // Not standing (a later routed write stands), but the photo
+                    // already on the source *is* this target's landed runtime:
+                    // mark it landed so the later write's restore cascades
+                    // through it instead of stranding on its pending entry.
+                    entry.landed = true;
+                }
+            }
+            drop(monitors);
+            drop(stash);
+        } else {
+            // Install under the stash lock the check above was made under:
+            // dropping it before `set_runtime` let an intervening photo
+            // land on the routed span source, and this fresh Photo{None}
+            // then overwrote it. Every runtime install acquires the stash
+            // lock first, so holding it across the recheck (inside the
+            // locked install's own routing decision) closes that window.
+            drop(monitors);
+            self.replace_runtime_locked(
+                stash,
                 monitor_id,
                 ActiveRuntime::Photo { path: None },
                 UniversalAdjustments::default(),
                 false,
+                None,
             );
         }
     }
@@ -555,7 +2111,134 @@ impl WallpaperHost {
     /// Drops runtime state (and pending photos) of monitors not in `connected`, so an unplugged
     /// display no longer counts towards `audio_demand` or other aggregate queries.
     pub fn retain_monitors(&self, connected: &[String]) {
-        self.monitors.lock().retain(|id, _| connected.contains(id));
+        // `connected_monitors` is published only after the pruning below:
+        // aggregate queries read it together with the monitors map, so
+        // publishing the new set first let them pair it with not-yet-pruned
+        // entries of just-disconnected displays.
+        // A target that disconnects never lands its paired per-display runtime, so its
+        // routed clobber of a (still connected) span source would never be restored by
+        // `restore_clobbered_span_source`. Drain those entries here and restore the
+        // source where the guard matches (in chain order, like the span-toggle drain);
+        // entries whose guard does not match yet (a later target's write still stands)
+        // stay stashed for their own restore instead of pairing wrongly with it.
+        {
+            // Stash -> monitors held across the whole drain (the established
+            // lock order): dropping the stash lock mid-drain let a routed
+            // write for the same key interleave and be overwritten by the
+            // re-stash, and it blocked cascading into the stash itself.
+            let mut stash = self.clobbered_span_source.lock();
+            // Monitors is held in the same single scope as the stash across
+            // the drain AND the retained-monitor/stash pruning below:
+            // dropping both locks between the drain and the retains let a
+            // routed write for a just-disconnected target re-create entries
+            // the pruning then removed (or vice versa) mid-sequence.
+            let mut monitors = self.monitors.lock();
+            let global = *self.global_paused.lock();
+            let disconnected: Vec<(String, String)> = stash
+                .keys()
+                .filter(|(_, target)| !connected.contains(target))
+                .cloned()
+                .collect();
+            if !disconnected.is_empty() {
+                let mut drained: HashMap<(String, String), ClobberedSpanSource> = disconnected
+                    .into_iter()
+                    .filter_map(|key| stash.remove(&key).map(|entry| (key, entry)))
+                    .collect();
+                let mut restored_sources: Vec<String> = Vec::new();
+                // Restore in chain order. Restoring a drained entry can expose
+                // an already-stashed *landed* predecessor on the same source
+                // (its target landed earlier, its restore deferred behind
+                // this write): cascade into those stash entries too, or the
+                // source strands at the predecessor's fields on disconnect.
+                // Both picks go through `restore_chain_head` (seq-max
+                // matching), never iteration order over identical writes.
+                loop {
+                    if let Some(key) = restore_chain_head(&drained, &monitors, |_, _| true) {
+                        let Some(entry) = drained.remove(&key) else {
+                            break;
+                        };
+                        if restore_clobbered_entry(&mut monitors, &key.0, entry)
+                            && !restored_sources.contains(&key.0)
+                        {
+                            restored_sources.push(key.0.clone());
+                        }
+                        continue;
+                    }
+                    let predecessor = restore_chain_head(&stash, &monitors, |key, entry| {
+                        entry.landed && restored_sources.contains(&key.0)
+                    });
+                    let Some(key) = predecessor else {
+                        break;
+                    };
+                    let Some(entry) = stash.remove(&key) else {
+                        break;
+                    };
+                    Self::materialize_written(
+                        &mut monitors,
+                        global,
+                        connected,
+                        &key,
+                        &entry.written,
+                    );
+                    restore_clobbered_entry(&mut monitors, &key.0, entry);
+                }
+                for (key, mut entry) in drained {
+                    if stash.contains_key(&key) {
+                        continue;
+                    }
+                    let matches_now = monitors
+                        .get(&key.0)
+                        .is_some_and(|rt| entry.written.matches(rt));
+                    if matches_now {
+                        restore_clobbered_entry(&mut monitors, &key.0, entry);
+                    } else {
+                        // Guard never matched (a standing later write): keep the
+                        // entry so that write's own landing / the span-toggle
+                        // drain can still unwind the chain to the original
+                        // fields. Landed by disconnect: the target never lands
+                        // its paired runtime, so a later cascade must treat
+                        // this entry as landed (its restore was deferred, not
+                        // pending).
+                        entry.landed = true;
+                        stash.insert(key, entry);
+                    }
+                }
+            }
+            // Entries whose *source* disconnects are dropped by the retain
+            // below: materialize their written fields onto their (still
+            // connected) targets first, in seq order, or a target that was
+            // drawn from the disconnected source keeps pre-apply fields as
+            // its own runtime once the source is gone.
+            let mut orphaned: Vec<(String, String)> = stash
+                .iter()
+                .filter(|((source_id, target_id), _)| {
+                    !connected.contains(source_id) && connected.contains(target_id)
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            orphaned.sort_by(|a, b| stash[a].seq.cmp(&stash[b].seq).then_with(|| a.cmp(b)));
+            for key in &orphaned {
+                if let Some(entry) = stash.get(key) {
+                    Self::materialize_written(
+                        &mut monitors,
+                        global,
+                        connected,
+                        key,
+                        &entry.written,
+                    );
+                }
+            }
+            monitors.retain(|id, _| connected.contains(id));
+            stash.retain(|(source_id, _), _| connected.contains(source_id));
+            // Publish the connected set while still holding the monitors
+            // lock: `audio_demand` reads the monitors map and the connected
+            // set in one monitors-held snapshot, so releasing the lock
+            // first let an install landing in between pair the old
+            // connected set with a just-pruned (or just-created) entry.
+            // Lock order stash -> monitors -> connected matches the
+            // monitors-held read in `audio_demand`.
+            *self.connected_monitors.lock() = connected.to_vec();
+        }
         #[cfg(target_os = "windows")]
         {
             // An unplugged display's Application wallpaper would keep running unseen (or sit
@@ -587,9 +2270,14 @@ impl WallpaperHost {
 
     /// Monitors currently showing `wallpaper_id`.
     pub fn monitors_showing(&self, wallpaper_id: &str) -> Vec<(String, MonitorRuntime)> {
+        // Key on the landed stamp, not the pending `wallpaper_id`: a paired
+        // `set_source` overwrites `wallpaper_id` before its runtime lands, so
+        // during that window the monitor still shows the old runtime (and
+        // must be enumerated for it — forwarding / delete-switch otherwise
+        // skip the live old scene and misreport the incoming one as shown).
         self.monitors_snapshot()
             .into_iter()
-            .filter(|(_, rt)| rt.wallpaper_id.as_deref() == Some(wallpaper_id))
+            .filter(|(_, rt)| rt.runtime_wallpaper_id.as_deref() == Some(wallpaper_id))
             .collect()
     }
 
@@ -600,22 +2288,141 @@ impl WallpaperHost {
         adjustments: UniversalAdjustments,
         uniforms: CompositorUniforms,
     ) {
-        for rt in self.monitors.lock().values_mut() {
-            if rt.wallpaper_id.as_deref() == Some(wallpaper_id) {
+        // Stash -> monitors (see `refresh_clobbered_written_locked`): held across
+        // the mutation and the refresh so no routed write interleaves between.
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let mut affected = Vec::new();
+        for (id, rt) in monitors.iter_mut() {
+            // Landed stamp, as in `monitors_showing` (see
+            // `MonitorRuntime::shows_wallpaper_live`): during the
+            // `set_source` -> landing window the pending `wallpaper_id`
+            // names the incoming wallpaper while the old runtime is still
+            // the live one, so keying on it missed the live entry's update
+            // and applied the incoming wallpaper's update to it.
+            if rt.shows_wallpaper_live(wallpaper_id) {
+                let pre = SpanSourceSnapshot::of(rt);
                 rt.adjustments = adjustments;
                 rt.uniforms = uniforms;
+                let post = SpanSourceSnapshot::of(rt);
+                affected.push((id.clone(), pre, post));
             }
         }
+        Self::refresh_clobbered_written_locked(&mut stash, &affected);
+        // Chain-wide: predecessors / landed-deferred entries keep the
+        // pre-update fields otherwise and re-materialize them stale (see
+        // `refresh_clobbered_uniforms_locked`).
+        Self::refresh_clobbered_uniforms_locked(&mut stash, &affected, true);
+        drop(monitors);
+        drop(stash);
         self.bump();
     }
 
     /// Whether any playing monitor shows an audio-reactive scene or Web wallpaper, and the
-    /// audio sensitivity of the first such monitor.
+    /// audio sensitivity of the first such monitor. Span-aware: while span mode is active,
+    /// photo/scene entries on displays other than the span source are shadowed (the renderer
+    /// draws the source's runtime there), so they must not start the loopback worker;
+    /// per-display Web wallpapers still play on their own display and do count. Pause is
+    /// per-display in the renderer (a spanned display plays the source's runtime unless
+    /// *that display* is paused), so the span source's runtime counts when any display
+    /// drawing it — its own or a spanned secondary — is unpaused, even if the source
+    /// display itself is paused.
     pub fn audio_demand(&self) -> Option<f32> {
-        self.monitors_snapshot()
-            .into_iter()
-            .find(|(_, rt)| rt.should_render() && rt.audio_reactive && rt.active.consumes_audio())
-            .map(|(_, rt)| rt.adjustments.audio_sensitivity)
+        // Single snapshot: span source, monitors, connected set and the
+        // global pause are read under one monitors -> span_source ->
+        // connected -> global lock scope (the established nesting order).
+        // Separate snapshots let a span publish / connect / pause-all land
+        // between the reads and pair a span source with another moment's
+        // monitors (or re-read pause state per entry below).
+        let (span_source, snapshot, connected, global_paused) = {
+            let monitors = self.monitors.lock();
+            let span_source = self.span_source.lock().clone();
+            let connected = self.connected_monitors.lock().clone();
+            let global_paused = *self.global_paused.lock();
+            let mut snapshot: Vec<(String, MonitorRuntime)> = monitors
+                .iter()
+                .map(|(id, rt)| (id.clone(), rt.clone()))
+                .collect();
+            snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+            (span_source, snapshot, connected, global_paused)
+        };
+        // Span-drawn only when the renderer actually draws the span source: the source
+        // entry exists and is span-eligible *and* the source is still connected
+        // (same connected check `routed_entry_id` performs). A recreated entry for
+        // a disconnected source must not shadow the entries that do draw: with no
+        // (or an ineligible, or a disconnected) source entry the eligible entries
+        // draw on their own displays and must count. An empty connected set means
+        // retain has never run, so it is unknown, not disconnected.
+        let source_id = span_source.as_deref().filter(|source| {
+            (connected.is_empty() || connected.iter().any(|id| id == source))
+                && snapshot
+                    .iter()
+                    .any(|(id, rt)| id == source && rt.active.span_eligible())
+        });
+        // Is entry `(id, rt)` drawn on any unpaused display? The span source's runtime is
+        // drawn on its own display and on every spanned display (eligible or not-yet-set
+        // entries; Web/Video/Application entries are pinned to their own window and draw
+        // the source nowhere). Every other entry draws only on its own display — except a
+        // shadowed span-eligible entry, which is drawn nowhere.
+        // Displays with no runtime entry yet still draw the span source (the renderer
+        // falls back to the global pause for them — see `monitor_should_render`), so the
+        // source counts as drawn-unpaused when any *connected* display drawing it is
+        // unpaused, entry-less ones included. Without the connected set (never reported)
+        // only the entries themselves are known displays. (Both sets come from
+        // the single snapshot above.)
+        let drawn_unpaused = |id: &str, rt: &MonitorRuntime| -> bool {
+            match source_id {
+                Some(source) if id == source => {
+                    let drawn_ids: Vec<&str> = if connected.is_empty() {
+                        snapshot
+                            .iter()
+                            .map(|(drawn_id, _)| drawn_id.as_str())
+                            .collect()
+                    } else {
+                        connected.iter().map(String::as_str).collect()
+                    };
+                    drawn_ids.iter().any(|drawn_id| {
+                        if *drawn_id == source {
+                            // The source draws on its own display even when that entry
+                            // is paused per-display values are per-display: use the
+                            // entry's own should_render via the snapshot below.
+                            snapshot
+                                .iter()
+                                .find(|(entry_id, _)| entry_id == source)
+                                .is_some_and(|(_, drawn_rt)| drawn_rt.should_render())
+                        } else {
+                            match snapshot.iter().find(|(entry_id, _)| entry_id == drawn_id) {
+                                Some((_, drawn_rt)) => {
+                                    drawn_rt.should_render()
+                                        && !matches!(
+                                            drawn_rt.active,
+                                            ActiveRuntime::Webview { .. }
+                                                | ActiveRuntime::Application { .. }
+                                        )
+                                }
+                                // Entry-less secondary: drawn spanned, follows the
+                                // global pause flag (from the single snapshot
+                                // above, not a re-read under a fresh lock).
+                                None => !global_paused,
+                            }
+                        }
+                    })
+                }
+                Some(_) if rt.active.span_eligible() => false,
+                _ => rt.should_render(),
+            }
+        };
+        snapshot.iter().find_map(|(id, rt)| {
+            // An entry for a disconnected display (pruned by `retain_monitors`,
+            // then recreated by a later mutator) is drawn nowhere: it must not
+            // itself demand audio once the connected check above stops it
+            // shadowing the connected entries as a phantom span source.
+            ((connected.is_empty() || connected.contains(id))
+                && drawn_unpaused(id, rt)
+                && rt.audio_reactive
+                && rt.active.consumes_audio())
+            .then_some(rt.adjustments.audio_sensitivity)
+        })
     }
 
     /// Queues an event for the render thread (dropped when no renderer is attached).
@@ -644,10 +2451,19 @@ impl WallpaperHost {
         wallpaper_id: &str,
         changed: &serde_json::Map<String, serde_json::Value>,
     ) {
-        for rt in self.monitors.lock().values_mut() {
-            if rt.wallpaper_id.as_deref() != Some(wallpaper_id) {
+        // Stash -> monitors across mutation + refresh (see
+        // `refresh_clobbered_written_locked`).
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let mut affected = Vec::new();
+        for (id, rt) in monitors.iter_mut() {
+            // Landed stamp, as in `monitors_showing`: a pending paired
+            // `set_source` must not route this wallpaper's properties into
+            // the still-live previous runtime's descriptor.
+            if rt.runtime_wallpaper_id.as_deref() != Some(wallpaper_id) {
                 continue;
             }
+            let pre = SpanSourceSnapshot::of(rt);
             if let ActiveRuntime::Scene(desc) = &mut rt.active {
                 let mut props: serde_json::Map<String, serde_json::Value> =
                     serde_json::from_str(&desc.user_properties_json).unwrap_or_default();
@@ -655,6 +2471,65 @@ impl WallpaperHost {
                     props.insert(k.clone(), v.clone());
                 }
                 desc.user_properties_json = serde_json::Value::Object(props).to_string();
+                let post = SpanSourceSnapshot::of(rt);
+                affected.push((id.clone(), pre, post));
+            }
+        }
+        Self::refresh_clobbered_written_locked(&mut stash, &affected);
+        // The standing-only refresh above is not enough for a property merge:
+        // every other snapshot in the routed chain referencing this same
+        // (pre-merge) live descriptor — a predecessor's `written`, a
+        // successor's `previous` — still carries the old descriptor. When
+        // the standing entry later restores, the live descriptor is the
+        // merged one but the landed-deferred predecessor's guard compares
+        // against its stale `written.active` and fails on the active alone,
+        // stranding the source at the predecessor's id/uniforms. Refresh
+        // the *active descriptor only* (other snapshot fields keep their
+        // chain values — the guard compares them against the fields the
+        // standing restore just installed from the successor's `previous`,
+        // which are the predecessor's) on every snapshot of this source
+        // that referenced the pre-merge descriptor, predecessor `written`
+        // included, so guards use the merged descriptor down the chain.
+        //
+        // "Referenced" is scene identity (install dir + scene file), not
+        // whole-descriptor equality: chain snapshots were taken at
+        // different routed writes, so a predecessor's `written.active` can
+        // carry an older `content_revision`/`user_properties_json` than
+        // the live pre-merge descriptor even though it is the same scene
+        // the merge just mutated (e.g. a snapshot carried in from a
+        // span-source move, or taken before an earlier descriptor refresh
+        // that only reached the then-standing entry). Exact equality
+        // missed those, and the cascade guard (`matches_snapshot`, which
+        // compares `active` wholesale) then stranded on the active alone.
+        // Every snapshot on the affected source whose active is this
+        // scene was taken from this source's live descriptor (routed
+        // writes never replace `active`), so replacing it with the merged
+        // descriptor aligns its guard with the live entry.
+        fn same_scene(a: &SceneDescriptor, b: &SceneDescriptor) -> bool {
+            a.install_dir == b.install_dir && a.scene_file == b.scene_file
+        }
+        for (source_id, pre, post) in &affected {
+            let (ActiveRuntime::Scene(pre_desc), ActiveRuntime::Scene(post_desc)) =
+                (&pre.active, &post.active)
+            else {
+                continue;
+            };
+            for (key, entry) in stash.iter_mut() {
+                if key.0 != *source_id {
+                    continue;
+                }
+                if let ActiveRuntime::Scene(desc) = &mut entry.written.active {
+                    if same_scene(desc, pre_desc) {
+                        *desc = post_desc.clone();
+                    }
+                }
+                if let Some(previous) = &mut entry.previous {
+                    if let ActiveRuntime::Scene(desc) = &mut previous.active {
+                        if same_scene(desc, pre_desc) {
+                            *desc = post_desc.clone();
+                        }
+                    }
+                }
             }
         }
     }
@@ -667,11 +2542,45 @@ impl WallpaperHost {
         monitor_id: &str,
         process: truongpaper_platform::application::ApplicationWallpaperProcess,
     ) {
-        let old = self
-            .applications
-            .lock()
-            .insert(monitor_id.to_string(), process);
-        if let Some(mut old) = old {
+        // The stash lock is held across the Application check and the
+        // registration (the same lock every runtime install holds through
+        // its `applications` removal in `replace_runtime_locked`): a
+        // different runtime landing between the caller's `set_runtime(
+        // Application)` and this registration must not leave a live
+        // process registered for a monitor that no longer shows an
+        // Application wallpaper. The replaced/stale process is stopped
+        // after the locks drop (`stop` waits, bounded — the install path
+        // above stops under the stash lock for the same reason).
+        let mut process = Some(process);
+        let mut replaced: Option<truongpaper_platform::application::ApplicationWallpaperProcess> =
+            None;
+        let registered = {
+            let _stash = self.clobbered_span_source.lock();
+            let monitors = self.monitors.lock();
+            let still_application = monitors
+                .get(monitor_id)
+                .is_some_and(|rt| matches!(rt.active, ActiveRuntime::Application { .. }));
+            if still_application {
+                replaced = self.applications.lock().insert(
+                    monitor_id.to_string(),
+                    process.take().expect("process is registered exactly once"),
+                );
+                true
+            } else {
+                false
+            }
+        };
+        if !registered {
+            tracing::warn!(
+                "monitor {monitor_id} is no longer showing an Application wallpaper; \
+                 stopping the process instead of registering it"
+            );
+            if let Some(mut stale) = process.take() {
+                stale.stop();
+            }
+            return;
+        }
+        if let Some(mut old) = replaced {
             old.stop();
         }
         // The webview bridge applies the current pause state to the new process.
@@ -774,11 +2683,142 @@ impl WallpaperHost {
         wallpaper_id: Option<String>,
         uniforms: CompositorUniforms,
     ) {
-        let routed = self.route_apply(monitor_id, true);
-        let monitor_id = routed.as_str();
+        // The incoming runtime kind is not known here (callers pair this with the `set_runtime`
+        // that installs it), so routing assumes a span-eligible apply. When the paired runtime
+        // lands per-display instead, `replace_runtime` restores the span source's previous
+        // fields from the stash taken here.
+        //
+        // The routing decision, the global-pause snapshot and the write all
+        // happen under one stash -> monitors hold: deciding/snapshotting
+        // before the locks let a span publish or a pause-all land in between
+        // (a new entry created below then missed the pause, or routed to a
+        // source that had just stopped being the span source).
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let routed = self.route_apply_locked(monitor_id, true, &monitors);
         let global = *self.global_paused.lock();
-        {
-            let mut monitors = self.monitors.lock();
+        if routed != monitor_id {
+            // Capture, write and snapshot under the held stash -> monitors
+            // pair: the stash keeps the fields from before the first routed
+            // write, while the written snapshot is refreshed on every routed
+            // write (a second routed `set_source` must not leave the restore
+            // guard comparing against the first write's fields).
+            let previous = monitors.get(&routed).map(SpanSourceSnapshot::of);
+            {
+                let rt = monitors
+                    .entry(routed.clone())
+                    .or_insert_with(|| MonitorRuntime {
+                        user_paused: global,
+                        ..MonitorRuntime::default()
+                    });
+                rt.source = source;
+                rt.wallpaper_id = wallpaper_id;
+                rt.uniforms = uniforms;
+            }
+            let written = SpanSourceSnapshot::of(&monitors[&routed]);
+            // Keyed by (source, target): a second target routing to the same source gets
+            // its own entry instead of merging into (and clobbering the restore of) the
+            // first target's pending write.
+            let own_key = (routed.clone(), monitor_id.to_string());
+            // Divergence explained by a still-pending successor's write (its
+            // `written` is what the source shows now): the original
+            // `previous` must survive — it is the chain's restore target.
+            // A landed successor's fields, by contrast, are the new ground
+            // truth this write clobbers. Computed before taking the entry.
+            let pending_successor = previous.as_ref().is_some_and(|current| {
+                stash.iter().any(|(key, succ)| {
+                    key != &own_key
+                        && key.0 == routed
+                        && !succ.landed
+                        && succ.written.matches_snapshot(current)
+                })
+            });
+            match stash.entry(own_key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(ClobberedSpanSource {
+                        previous,
+                        written,
+                        landed: false,
+                        seq: self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1,
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    // The source's fields may have diverged from this entry's
+                    // written snapshot since the stash was taken (a direct
+                    // apply landed, or a field-only write moved source /
+                    // wallpaper / uniforms with generation+active unchanged):
+                    // the original `previous` is stale then — refresh it to
+                    // the fields this write is about to clobber instead of
+                    // restoring pre-divergence values. A refreshed previous
+                    // supersedes any earlier landing, so `landed` clears.
+                    // Not when a still-pending successor's write explains the
+                    // divergence (above): refreshing then would overwrite the
+                    // ORIGINAL previous with the successor's fields and strand
+                    // the chain restore.
+                    if let Some(current) = &previous {
+                        let stash_entry = entry.get();
+                        if !stash_entry.written.matches_snapshot(current) && !pending_successor {
+                            entry.get_mut().previous = previous.clone();
+                            entry.get_mut().landed = false;
+                        }
+                    }
+                    // Identical rewrite (same fields the source already
+                    // shows): a pending entry keeps its insertion seq (it
+                    // must not jump the head over a successor just by being
+                    // re-applied identically), and a landed entry's landing
+                    // is superseded by this new pending write, so `landed`
+                    // clears when its seq/written do refresh.
+                    let identical = entry.get().written.matches_snapshot(&written)
+                        && previous
+                            .as_ref()
+                            .is_some_and(|cur| entry.get().written.matches_snapshot(cur));
+                    if identical && !entry.get().landed {
+                        // written is identical; keep seq/landed as they were.
+                        entry.get_mut().written = written;
+                    } else {
+                        // ANY field rewrite (identical or not) is a new
+                        // pending routed write: an earlier landing no
+                        // longer describes it, so `landed` clears here —
+                        // keeping it for a non-identical rewrite let a
+                        // cascade treat this fresh write as its landed
+                        // predecessor.
+                        entry.get_mut().landed = false;
+                        entry.get_mut().written = written;
+                        entry.get_mut().seq =
+                            self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    }
+                }
+            }
+        } else {
+            // Direct write to this monitor: stash entries recorded against it as a span
+            // source (from earlier routed writes) are superseded — drop them so the next
+            // routed write captures these fields as its `previous`. The held
+            // stash -> monitors pair spans the drop and the write: releasing
+            // them between let a routed write land in between and capture a
+            // `previous` the direct write was about to overwrite (or lose its
+            // entry to the drop).
+            // Materialize each dropped entry's written fields onto its
+            // target first (in seq order, like the span-toggle drain and
+            // `retain_monitors`): the target still carries its pre-apply
+            // fields, and once this direct write supersedes the routed
+            // ones there is no stash left to restore/materialize from when
+            // the target draws its own runtime again.
+            let mut superseded: Vec<((String, String), SpanSourceSnapshot)> = stash
+                .iter()
+                .filter(|((source_id, _), _)| source_id == monitor_id)
+                .map(|(key, entry)| (key.clone(), entry.written.clone()))
+                .collect();
+            superseded.sort_by(|(a_key, _), (b_key, _)| {
+                stash[a_key]
+                    .seq
+                    .cmp(&stash[b_key].seq)
+                    .then_with(|| a_key.cmp(b_key))
+            });
+            let connected = self.connected_monitors.lock().clone();
+            for (key, written) in &superseded {
+                Self::materialize_written(&mut monitors, global, &connected, key, written);
+            }
+            stash.retain(|(source_id, _), _| source_id != monitor_id);
             let rt = monitors
                 .entry(monitor_id.to_string())
                 .or_insert_with(|| MonitorRuntime {
@@ -798,22 +2838,213 @@ impl WallpaperHost {
         fit: crate::models::IpcFitMode,
         transition: crate::models::IpcTransitionType,
     ) {
-        for rt in self.monitors.lock().values_mut() {
-            if matches!(rt.active, ActiveRuntime::Photo { .. }) {
+        // Stash -> monitors across mutation + both refreshes (see
+        // `refresh_clobbered_written_locked`).
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        // Pending-photo dependencies: span sources of still-pending stash
+        // entries whose written snapshot is a pending photo — a Photo API
+        // source, or a Playlist source whose pending item is a photo draw
+        // (identified by the photo fields `set_source` installed for it:
+        // `wallpaper_id` is `None`, where a workshop item's is `Some`).
+        // Their paired photo landing has not happened yet, so their
+        // `active` is still `None` (first photo) or the previous runtime
+        // (scene -> photo), while `set_source` already installed the photo
+        // fields on them.
+        //
+        // The entry's `written` must still match the live source entry
+        // (source + fields): a superseded pending photo whose write no
+        // longer stands on the source (a direct scene apply landed
+        // meanwhile) must not classify the live scene entry as a pending
+        // photo and overwrite its fit/uniforms.
+        let pending_photo_sources: std::collections::HashSet<String> = stash
+            .iter()
+            .filter(|(key, entry)| {
+                !entry.landed
+                    && (entry.written.source == WallpaperSource::PhotoApi
+                        || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
+                            && entry.written.wallpaper_id.is_none()))
+                    && monitors
+                        .get(&key.0)
+                        .is_some_and(|rt| entry.written.matches(rt))
+            })
+            .map(|(key, _)| key.0.clone())
+            .collect();
+        // Span sources whose *standing* pending routed write (the maximal
+        // insertion sequence among still-pending entries whose `written`
+        // still matches the live source entry, see
+        // `refresh_clobbered_written_locked`) is *not* a photo draw: a live
+        // photo on such a source is about to be replaced by that pending
+        // scene write, whose fields `set_source` already installed on the
+        // entry (only `active` still shows the photo). The live-photo branch
+        // below must not overwrite the entry's uniforms wholesale there —
+        // the standing refresh would propagate the photo defaults into the
+        // scene's stash `written`, and the scene would land at the photo
+        // fit. A standing pending *photo* write (or no pending routed write
+        // at all) keeps the live-photo update.
+        let standing_nonphoto_sources: std::collections::HashSet<String> = {
+            let mut standing: HashMap<String, (&(String, String), &ClobberedSpanSource)> =
+                HashMap::new();
+            for (key, entry) in stash.iter() {
+                if entry.landed
+                    || !monitors
+                        .get(&key.0)
+                        .is_some_and(|rt| entry.written.matches(rt))
+                {
+                    continue;
+                }
+                let replace = match standing.get(&key.0) {
+                    Some((cur_key, cur_entry)) => {
+                        entry.seq > cur_entry.seq || (entry.seq == cur_entry.seq && key > *cur_key)
+                    }
+                    None => true,
+                };
+                if replace {
+                    standing.insert(key.0.clone(), (key, entry));
+                }
+            }
+            standing
+                .into_iter()
+                .filter(|(_, (_, entry))| !entry.written.is_photo_draw())
+                .map(|(source_id, _)| source_id)
+                .collect()
+        };
+        let mut affected = Vec::new();
+        for (id, rt) in monitors.iter_mut() {
+            let is_photo = matches!(rt.active, ActiveRuntime::Photo { .. });
+            // A pending photo whose landing has not happened yet: a pending
+            // first photo (`active` still `None`), a pending span-source
+            // photo (a pending stash entry above, `active` still the previous
+            // runtime), a direct (non-span) PhotoApi apply in flight
+            // (`set_source` installed the photo fields — `wallpaper_id`
+            // cleared to `None` — while `active` is still the previous
+            // scene/web runtime, whose landed stamp `runtime_wallpaper_id`
+            // still names it), or a playlist photo draw in flight (Playlist
+            // source with the same cleared `wallpaper_id` photo fields; a
+            // workshop item installs `Some`). The stamp/shape pairing keeps
+            // a stable bare scene entry (never paired, stamp `None`) out.
+            // Without these the defaults change landing between
+            // `set_source` and the photo landing was missed and the photo
+            // landed at the previous fit/transition until the next change.
+            let pending_photo = pending_photo_sources.contains(id)
+                || (rt.source == WallpaperSource::PhotoApi
+                    && (matches!(rt.active, ActiveRuntime::None)
+                        || (rt.wallpaper_id.is_none() && rt.runtime_wallpaper_id.is_some())))
+                || (matches!(rt.source, WallpaperSource::Playlist { .. })
+                    && rt.wallpaper_id.is_none()
+                    && (matches!(rt.active, ActiveRuntime::None)
+                        || rt.runtime_wallpaper_id.is_some()));
+            if is_photo && !standing_nonphoto_sources.contains(id) {
+                let pre = SpanSourceSnapshot::of(rt);
                 rt.adjustments.fit_mode = fit;
                 rt.uniforms = rt.adjustments.compositor_uniforms(transition);
+                let post = SpanSourceSnapshot::of(rt);
+                affected.push((id.clone(), pre, post));
+            } else if pending_photo && !standing_nonphoto_sources.contains(id) {
+                // Only the fit/transition globals move: the rest of the
+                // uniforms are the pending apply's (`set_source` installed
+                // them), not a live photo's to recompute from adjustments.
+                let pre = SpanSourceSnapshot::of(rt);
+                rt.adjustments.fit_mode = fit;
+                rt.uniforms.from_fit_mode = fit.to_renderer() as u32;
+                rt.uniforms.to_fit_mode = fit.to_renderer() as u32;
+                rt.uniforms.transition_mode = transition.to_renderer() as u32;
+                let post = SpanSourceSnapshot::of(rt);
+                affected.push((id.clone(), pre, post));
             }
         }
+        Self::refresh_clobbered_written_locked(&mut stash, &affected);
+        // Restore must not revert the fit/transition globals just refreshed.
+        let affected_ids: Vec<String> = affected.iter().map(|(id, _, _)| id.clone()).collect();
+        let current_generations: HashMap<String, u64> = affected
+            .iter()
+            .map(|(id, _, post)| (id.clone(), post.generation))
+            .collect();
+        Self::refresh_clobbered_photo_defaults_locked(
+            &mut stash,
+            &affected_ids,
+            &current_generations,
+            (
+                fit.to_renderer() as u32,
+                fit.to_renderer() as u32,
+                transition.to_renderer() as u32,
+                fit,
+            ),
+        );
+        // Pending entries whose written snapshot is a pending photo (Photo
+        // API, or a playlist photo draw) but whose span source was not itself
+        // updated above (no live entry at all — the `written` is still
+        // materialized onto the target with no guard, so the globals must
+        // refresh there): their `written` is materialized onto the target (or
+        // installed by the pending photo's landing) with no guard, so the
+        // fit/transition globals must refresh there too, or the pending photo
+        // lands at the previous defaults. A superseded entry whose `written`
+        // no longer matches a live source entry is not treated as a pending
+        // photo here either (as above): the live entry's own fields stand.
+        // `previous` snapshots that are themselves photo snapshots (Photo API
+        // source, playlist photo draw, or a live Photo runtime) carry the
+        // same globals; a restore must not revert them.
+        let (from_fit, to_fit, transition_mode) = (
+            fit.to_renderer() as u32,
+            fit.to_renderer() as u32,
+            transition.to_renderer() as u32,
+        );
+        for (key, entry) in stash.iter_mut() {
+            let written_is_pending_photo = entry.written.source == WallpaperSource::PhotoApi
+                || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
+                    && entry.written.wallpaper_id.is_none());
+            if entry.landed || !written_is_pending_photo {
+                continue;
+            }
+            if monitors
+                .get(&key.0)
+                .is_some_and(|rt| !entry.written.matches(rt))
+            {
+                continue;
+            }
+            entry.written.uniforms.from_fit_mode = from_fit;
+            entry.written.uniforms.to_fit_mode = to_fit;
+            entry.written.uniforms.transition_mode = transition_mode;
+            entry.written.adjustments.fit_mode = fit;
+            if let Some(previous) = &mut entry.previous {
+                let previous_is_photo = previous.source == WallpaperSource::PhotoApi
+                    || (matches!(previous.source, WallpaperSource::Playlist { .. })
+                        && previous.wallpaper_id.is_none())
+                    || matches!(previous.active, ActiveRuntime::Photo { .. });
+                if previous_is_photo {
+                    previous.uniforms.from_fit_mode = from_fit;
+                    previous.uniforms.to_fit_mode = to_fit;
+                    previous.uniforms.transition_mode = transition_mode;
+                    previous.adjustments.fit_mode = fit;
+                }
+            }
+        }
+        drop(monitors);
+        drop(stash);
         self.bump();
     }
 
     /// Updates compositor uniforms on every monitor currently showing `wallpaper_id`.
     pub fn update_uniforms_for_wallpaper(&self, wallpaper_id: &str, uniforms: CompositorUniforms) {
-        for rt in self.monitors.lock().values_mut() {
-            if rt.wallpaper_id.as_deref() == Some(wallpaper_id) {
+        // Stash -> monitors across mutation + refresh (see
+        // `refresh_clobbered_written_locked`).
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let mut affected = Vec::new();
+        for (id, rt) in monitors.iter_mut() {
+            // Landed stamp, as in `update_adjustments_for_wallpaper`.
+            if rt.shows_wallpaper_live(wallpaper_id) {
+                let pre = SpanSourceSnapshot::of(rt);
                 rt.uniforms = uniforms;
+                let post = SpanSourceSnapshot::of(rt);
+                affected.push((id.clone(), pre, post));
             }
         }
+        Self::refresh_clobbered_written_locked(&mut stash, &affected);
+        // Chain-wide, as in `update_adjustments_for_wallpaper` (uniforms only here).
+        Self::refresh_clobbered_uniforms_locked(&mut stash, &affected, false);
+        drop(monitors);
+        drop(stash);
         self.bump();
     }
 
@@ -838,22 +3069,210 @@ impl WallpaperHost {
 
     /// Sets the per-display volume (`0..=1`, callers validate).
     pub fn set_monitor_volume(&self, monitor_id: &str, volume: f32) {
+        // Global snapshot inside the monitors lock (monitors -> global, as
+        // in `set_user_paused`): reading it before locking let a pause-all
+        // land in between, and a first-seen display created below then
+        // started unpaused against the flag.
+        let mut monitors = self.monitors.lock();
         let global = *self.global_paused.lock();
-        self.monitors
-            .lock()
+        monitors
             .entry(monitor_id.to_string())
             .or_insert_with(|| MonitorRuntime {
                 user_paused: global,
                 ..MonitorRuntime::default()
             })
             .monitor_volume = volume;
+        drop(monitors);
         self.bump();
     }
 
     /// The playlist on `monitor_id` sets its own transition length (`None`: global setting).
+    /// Routed like [`Self::set_source`]: in span mode the transition belongs to the span
+    /// source's runtime that actually draws, and a later per-display restore undoes it via
+    /// the stash (the written snapshot is refreshed here too).
     pub fn set_transition_secs(&self, monitor_id: &str, secs: Option<f32>) {
-        if let Some(rt) = self.monitors.lock().get_mut(monitor_id) {
+        // Routing decision + global-pause snapshot under the same
+        // stash -> monitors hold as the write (see `set_source`).
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let routed = self.route_apply_locked(monitor_id, true, &monitors);
+        if routed != monitor_id {
+            let global = *self.global_paused.lock();
+            let previous = monitors.get(&routed).map(SpanSourceSnapshot::of);
+            // Entry-less span source: create the entry (like a routed `set_source`)
+            // so the transition is stored and carried by a stash entry, instead of
+            // returning and losing it until the source's next apply.
+            let rt = monitors
+                .entry(routed.clone())
+                .or_insert_with(|| MonitorRuntime {
+                    user_paused: global,
+                    ..MonitorRuntime::default()
+                });
             rt.transition_secs = secs;
+            let written = SpanSourceSnapshot::of(&monitors[&routed]);
+            let written_snapshot = written.clone();
+            let previous_snapshot = previous.clone();
+            // Standing (chain head) test by seq, like
+            // `refresh_clobbered_written_locked`: this target's entry is the
+            // latest routed write on the source iff its seq is maximal among
+            // the source's entries.
+            let key = (routed.clone(), monitor_id.to_string());
+            let standing = stash.get(&key).is_some_and(|own| {
+                stash
+                    .iter()
+                    .filter(|((src, _), _)| src == &routed)
+                    .all(|(_, other)| other.seq <= own.seq)
+            });
+            // Divergence from a still-pending successor's write must not
+            // overwrite this entry's ORIGINAL previous (see `set_source`).
+            let pending_successor = previous.as_ref().is_some_and(|current| {
+                stash.iter().any(|(k, succ)| {
+                    k != &key
+                        && k.0 == routed
+                        && !succ.landed
+                        && succ.written.matches_snapshot(current)
+                })
+            });
+            let mut refresh_standing = false;
+            // This entry's `written` before the change: a successor entry (the next
+            // routed write on this source, built on this entry) carries it as its
+            // `previous`, and must pick up the new transition there too or its
+            // restore would reinstall the stale one.
+            let own_written_before = stash.get(&key).map(|entry| entry.written.clone());
+            let own_key = key.clone();
+            match stash.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(ClobberedSpanSource {
+                        previous,
+                        written,
+                        landed: false,
+                        seq: self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1,
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    // Any field divergence (not only generation/active) makes
+                    // the stashed previous stale; refreshing it supersedes an
+                    // earlier landing (see `set_source`'s occupied branch).
+                    // A still-pending successor's write is not staleness.
+                    if let Some(current) = &previous {
+                        let stash_entry = entry.get();
+                        if !stash_entry.written.matches_snapshot(current) && !pending_successor {
+                            entry.get_mut().previous = previous.clone();
+                            entry.get_mut().landed = false;
+                        }
+                    }
+                    if standing {
+                        // Any rewrite is a new pending write (its seq is
+                        // refreshed below): an earlier landing no longer
+                        // describes it, so `landed` clears unconditionally
+                        // (mirrors `set_source`'s occupied branch).
+                        entry.get_mut().landed = false;
+                        entry.get_mut().written = written;
+                        entry.get_mut().seq =
+                            self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    } else {
+                        // Not standing: this target's entry must not become
+                        // the chain head just because its transition changed
+                        // (refreshing its `written`/`seq` unconditionally did
+                        // exactly that, stranding the real head's restore).
+                        // Refresh the *standing* entry's `written` instead so
+                        // its guard recognises the new transition, and update
+                        // this entry's own `written` transition (seq/landed/
+                        // previous untouched, so it stays off the head): when
+                        // this entry is later materialized onto its target,
+                        // the target must carry the transition this call set,
+                        // not the stale one from its routed write.
+                        entry.get_mut().written.transition_secs = secs;
+                        refresh_standing = true;
+                    }
+                }
+            }
+            if let Some(before) = &own_written_before {
+                for (other_key, other) in stash.iter_mut() {
+                    if other_key == &own_key || other_key.0 != routed {
+                        continue;
+                    }
+                    let is_successor = other
+                        .previous
+                        .as_ref()
+                        .is_some_and(|previous| previous.matches_snapshot(before));
+                    if is_successor {
+                        if let Some(previous) = &mut other.previous {
+                            previous.transition_secs = secs;
+                        }
+                    }
+                }
+            }
+            if refresh_standing {
+                if let Some(pre) = &previous_snapshot {
+                    Self::refresh_clobbered_written_locked(
+                        &mut stash,
+                        &[(routed.clone(), pre.clone(), written_snapshot)],
+                    );
+                }
+            }
+        } else {
+            // The held stash -> monitors pair spans mutation + refresh (see
+            // `refresh_clobbered_written_locked`).
+            // Mirror the routed branch: an absent entry is created (with the
+            // global pause snapshot) so the transition is stored instead of
+            // dropped until the monitor's next apply.
+            let global = *self.global_paused.lock();
+            let rt = monitors
+                .entry(monitor_id.to_string())
+                .or_insert_with(|| MonitorRuntime {
+                    user_paused: global,
+                    ..MonitorRuntime::default()
+                });
+            let pre = SpanSourceSnapshot::of(rt);
+            rt.transition_secs = secs;
+            let post = SpanSourceSnapshot::of(rt);
+            let affected = vec![(monitor_id.to_string(), pre, post)];
+            // A stash entry recorded against this monitor as a span source (from another
+            // target's routed write) must recognise the new transition as its `written`
+            // snapshot, like the other live mutators — otherwise the restore guard
+            // compares stale and gives up, dangling the entry.
+            Self::refresh_clobbered_written_locked(&mut stash, &affected);
+            // Entries this monitor originated as a routed target (recorded
+            // against an earlier span source) likewise carry the transition
+            // in their `written` snapshot: update their own transition too
+            // (only the standing entry above is refreshed by the helper), so
+            // a later materialization onto this monitor does not restore
+            // the pre-change transition.
+            for ((_, target), entry) in stash.iter_mut() {
+                if target == monitor_id {
+                    entry.written.transition_secs = secs;
+                }
+            }
+            // Source-chain `previous` snapshots of this monitor likewise:
+            // a pending routed write against this source later restores its
+            // `previous` onto this monitor, so leaving the pre-change
+            // transition there reverted this direct change on landing.
+            // Propagating to a `previous` also propagates to the same-source
+            // `written` it was linked to (a predecessor's `written` equals
+            // its successor's `previous`): the cascade guard compares the
+            // whole snapshot including `transition_secs`, so updating only
+            // the `previous` half would strand the unwind at the
+            // predecessor. Snapshots are collected before mutating either.
+            let source_previous_before: Vec<SpanSourceSnapshot> = stash
+                .iter()
+                .filter(|((source, _), _)| source == monitor_id)
+                .filter_map(|(_, entry)| entry.previous.clone())
+                .collect();
+            for ((source, _), entry) in stash.iter_mut() {
+                if source != monitor_id {
+                    continue;
+                }
+                if let Some(previous) = &mut entry.previous {
+                    previous.transition_secs = secs;
+                }
+                if source_previous_before
+                    .iter()
+                    .any(|previous| entry.written.matches_snapshot(previous))
+                {
+                    entry.written.transition_secs = secs;
+                }
+            }
         }
         self.bump();
     }
@@ -883,7 +3302,12 @@ impl WallpaperHost {
                 let ActiveRuntime::Webview { kind, .. } = &rt.active else {
                     return None;
                 };
-                let key = match &rt.wallpaper_id {
+                // Group by the landed stamp, not the pending `wallpaper_id`:
+                // a paired `set_source` overwrites the pending id before its
+                // runtime lands, so grouping by it split identical landed
+                // copies (each heard as its own owner) and collided different
+                // landed wallpapers under the incoming id (wrongly muted).
+                let key = match &rt.runtime_wallpaper_id {
                     Some(wallpaper) => format!("{kind:?}|{wallpaper}"),
                     None => format!("{kind:?}#{id}"),
                 };
@@ -903,16 +3327,19 @@ impl WallpaperHost {
     }
 
     pub fn set_policy(&self, monitor_id: &str, policy: MonitorPlaybackPolicy) {
-        // A display seen for the first time here must still honor "pause all".
+        // A display seen for the first time here must still honor "pause all":
+        // snapshot the global flag inside the monitors lock (see
+        // `set_monitor_volume`).
+        let mut monitors = self.monitors.lock();
         let global = *self.global_paused.lock();
-        self.monitors
-            .lock()
+        monitors
             .entry(monitor_id.to_string())
             .or_insert_with(|| MonitorRuntime {
                 user_paused: global,
                 ..MonitorRuntime::default()
             })
             .policy = policy;
+        drop(monitors);
         self.bump();
     }
 
@@ -944,6 +3371,7 @@ impl WallpaperHost {
         *self.active_vfs.write() = None;
         self.webview_vfs.write().clear();
         self.monitors.lock().clear();
+        self.clobbered_span_source.lock().clear();
         self.pending_photos.lock().clear();
         self.render_events.lock().clear();
         #[cfg(target_os = "windows")]
@@ -988,6 +3416,311 @@ mod tests {
     }
 
     #[test]
+    fn materialize_written_treats_an_empty_connected_set_as_unknown() {
+        let mut source_rt = MonitorRuntime::default();
+        source_rt.wallpaper_id = Some("w".to_string());
+        let written = SpanSourceSnapshot::of(&source_rt);
+        let key = ("S".to_string(), "T".to_string());
+        // Retain has never run: empty connected set is unknown, so a
+        // pre-priming routed write still materializes onto the absent target.
+        let mut monitors = HashMap::new();
+        assert!(WallpaperHost::materialize_written(
+            &mut monitors,
+            false,
+            &[],
+            &key,
+            &written
+        ));
+        assert_eq!(monitors["T"].wallpaper_id.as_deref(), Some("w"));
+        // A known connected set without the target is a disconnected target:
+        // refuse rather than resurrect a phantom entry.
+        let mut monitors = HashMap::new();
+        assert!(!WallpaperHost::materialize_written(
+            &mut monitors,
+            false,
+            &["S".to_string()],
+            &key,
+            &written
+        ));
+        assert!(monitors.is_empty());
+    }
+
+    #[test]
+    fn materialize_written_preserves_the_targets_landed_stamp() {
+        // The span source's written snapshot carries its own landed stamp;
+        // the target already landed a different runtime (different
+        // generation/active), so materializing fields must not overwrite the
+        // target's stamp with the source's.
+        let mut source_rt = MonitorRuntime::default();
+        source_rt.wallpaper_id = Some("incoming".to_string());
+        source_rt.runtime_wallpaper_id = Some("src-old".to_string());
+        source_rt.generation = 3;
+        source_rt.active = ActiveRuntime::Photo {
+            path: Some(PathBuf::from("/src.jpg")),
+        };
+        let written = SpanSourceSnapshot::of(&source_rt);
+        let mut target_rt = MonitorRuntime::default();
+        target_rt.wallpaper_id = Some("own".to_string());
+        target_rt.runtime_wallpaper_id = Some("own".to_string());
+        target_rt.generation = 7;
+        target_rt.active = scene();
+        let key = ("S".to_string(), "T".to_string());
+        let mut monitors: HashMap<String, MonitorRuntime> =
+            [("T".to_string(), target_rt)].into_iter().collect();
+        assert!(WallpaperHost::materialize_written(
+            &mut monitors,
+            false,
+            &[],
+            &key,
+            &written,
+        ));
+        let target = &monitors["T"];
+        assert_eq!(target.wallpaper_id.as_deref(), Some("incoming"));
+        assert_eq!(
+            target.runtime_wallpaper_id.as_deref(),
+            Some("own"),
+            "the landed stamp names the target's own active runtime"
+        );
+        assert_eq!(target.generation, 7);
+        assert!(target.active.is_scene());
+    }
+
+    #[test]
+    fn materialize_written_preserves_stamp_even_when_generation_and_active_match() {
+        // The landed-deferred shape the generation/active-equality guard
+        // missed: the target's own landed runtime value-matches the
+        // snapshot (same generation, same active), but it was landed by a
+        // different install, so its stamp is its own. Materializing fields
+        // must not overwrite it with the span source's stamp.
+        let mut source_rt = MonitorRuntime::default();
+        source_rt.wallpaper_id = Some("incoming".to_string());
+        source_rt.runtime_wallpaper_id = Some("src-old".to_string());
+        source_rt.generation = 3;
+        source_rt.active = ActiveRuntime::Photo {
+            path: Some(PathBuf::from("/src.jpg")),
+        };
+        let written = SpanSourceSnapshot::of(&source_rt);
+        let mut target_rt = MonitorRuntime::default();
+        target_rt.wallpaper_id = Some("own".to_string());
+        target_rt.runtime_wallpaper_id = Some("own".to_string());
+        target_rt.generation = 3;
+        target_rt.active = ActiveRuntime::Photo {
+            path: Some(PathBuf::from("/src.jpg")),
+        };
+        let key = ("S".to_string(), "T".to_string());
+        let mut monitors: HashMap<String, MonitorRuntime> =
+            [("T".to_string(), target_rt)].into_iter().collect();
+        assert!(WallpaperHost::materialize_written(
+            &mut monitors,
+            false,
+            &[],
+            &key,
+            &written,
+        ));
+        let target = &monitors["T"];
+        assert_eq!(target.wallpaper_id.as_deref(), Some("incoming"));
+        assert_eq!(
+            target.runtime_wallpaper_id.as_deref(),
+            Some("own"),
+            "value-equal runtimes landed by different installs keep their own stamps"
+        );
+        assert_eq!(target.generation, 3);
+    }
+
+    #[test]
+    fn merge_scene_properties_refreshes_chain_descriptors() {
+        let host = WallpaperHost::new();
+        host.set_source(
+            "S",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene".into(),
+            },
+            Some("scene".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("S", scene(), UniversalAdjustments::default(), false);
+        let live_pre = SpanSourceSnapshot::of(&host.monitor("S").unwrap());
+        // A two-entry routed chain over S: predecessor (landed) and successor
+        // whose `previous` is the predecessor's written state. Both snapshots
+        // reference the same live descriptor as `live_pre`.
+        let mut pred_written = live_pre.clone();
+        pred_written.wallpaper_id = Some("b-wall".into());
+        let mut succ_previous = live_pre.clone();
+        succ_previous.wallpaper_id = Some("b-wall".into());
+        let mut succ_written = live_pre.clone();
+        succ_written.wallpaper_id = Some("c-wall".into());
+        {
+            let mut stash = host.clobbered_span_source.lock();
+            stash.insert(
+                ("S".to_string(), "B".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(live_pre.clone()),
+                    written: pred_written,
+                    landed: true,
+                    seq: 1,
+                },
+            );
+            stash.insert(
+                ("S".to_string(), "C".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(succ_previous),
+                    written: succ_written,
+                    landed: true,
+                    seq: 2,
+                },
+            );
+        }
+        let mut changed = serde_json::Map::new();
+        changed.insert("k".to_string(), serde_json::json!(1));
+        host.merge_scene_properties("scene", &changed);
+        let props = |active: &ActiveRuntime| match active {
+            ActiveRuntime::Scene(desc) => desc.user_properties_json.clone(),
+            other => panic!("expected a scene active, got {other:?}"),
+        };
+        assert!(props(&host.monitor("S").unwrap().active).contains("\"k\":1"));
+        let stash = host.clobbered_span_source.lock();
+        let pred = &stash[&("S".to_string(), "B".to_string())];
+        assert!(
+            props(&pred.written.active).contains("\"k\":1"),
+            "predecessor written must carry the merged descriptor"
+        );
+        assert_eq!(
+            pred.written.wallpaper_id.as_deref(),
+            Some("b-wall"),
+            "only the descriptor refreshes; chain fields stay put"
+        );
+        let succ = &stash[&("S".to_string(), "C".to_string())];
+        assert!(props(&succ.written.active).contains("\"k\":1"));
+        let succ_previous = succ.previous.as_ref().expect("previous snapshot");
+        assert!(
+            props(&succ_previous.active).contains("\"k\":1"),
+            "successor previous must carry the merged descriptor"
+        );
+    }
+
+    #[test]
+    fn merge_scene_properties_refreshes_a_diverged_predecessor_descriptor() {
+        // The landed-deferred predecessor whose `written.active` diverged
+        // from the live pre-merge descriptor (older content revision and
+        // properties, same scene): whole-descriptor equality missed it,
+        // so the cascade guard failed on the active alone. Scene-identity
+        // refresh must still carry the merged descriptor into it.
+        let host = WallpaperHost::new();
+        host.set_source(
+            "S",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene".into(),
+            },
+            Some("scene".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("S", scene(), UniversalAdjustments::default(), false);
+        let live_pre = SpanSourceSnapshot::of(&host.monitor("S").unwrap());
+        let mut pred_written = live_pre.clone();
+        pred_written.wallpaper_id = Some("b-wall".into());
+        if let ActiveRuntime::Scene(desc) = &mut pred_written.active {
+            desc.content_revision = 41;
+            desc.user_properties_json = "{\"stale\":true}".into();
+        }
+        let mut succ_previous = live_pre.clone();
+        succ_previous.wallpaper_id = Some("b-wall".into());
+        let mut succ_written = live_pre.clone();
+        succ_written.wallpaper_id = Some("c-wall".into());
+        {
+            let mut stash = host.clobbered_span_source.lock();
+            stash.insert(
+                ("S".to_string(), "B".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(live_pre.clone()),
+                    written: pred_written,
+                    landed: true,
+                    seq: 1,
+                },
+            );
+            stash.insert(
+                ("S".to_string(), "C".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(succ_previous),
+                    written: succ_written,
+                    landed: false,
+                    seq: 2,
+                },
+            );
+        }
+        let mut changed = serde_json::Map::new();
+        changed.insert("k".to_string(), serde_json::json!(1));
+        host.merge_scene_properties("scene", &changed);
+        let live_desc = match &host.monitor("S").unwrap().active {
+            ActiveRuntime::Scene(desc) => desc.clone(),
+            other => panic!("expected a scene active, got {other:?}"),
+        };
+        let stash = host.clobbered_span_source.lock();
+        let pred = &stash[&("S".to_string(), "B".to_string())];
+        match &pred.written.active {
+            ActiveRuntime::Scene(desc) => assert_eq!(
+                desc, &live_desc,
+                "diverged predecessor written must carry the whole merged descriptor"
+            ),
+            other => panic!("expected a scene active, got {other:?}"),
+        }
+        assert_eq!(
+            pred.written.wallpaper_id.as_deref(),
+            Some("b-wall"),
+            "only the descriptor refreshes; chain fields stay put"
+        );
+    }
+
+    #[test]
+    fn photo_defaults_do_not_rewrite_written_of_a_scene_sourced_entry() {
+        use crate::models::{IpcFitMode, IpcTransitionType};
+        let host = WallpaperHost::new();
+        // Span source is a scene (not updated by photo defaults); target is a photo.
+        host.set_runtime("S", scene(), UniversalAdjustments::default(), false);
+        // A real routed scene write installs the Workshop source on the span
+        // source (the entry's `written.source` below is that snapshot), unlike
+        // the PhotoApi default a bare `set_runtime` leaves behind.
+        host.set_source(
+            "S",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-id".to_string(),
+            },
+            Some("scene-id".to_string()),
+            CompositorUniforms::default(),
+        );
+        host.set_photo("T", PathBuf::from("/photo.jpg"), None);
+        let source_before = host.monitor("S").unwrap();
+        let written = SpanSourceSnapshot::of(&source_before);
+        host.clobbered_span_source.lock().insert(
+            ("S".to_string(), "T".to_string()),
+            ClobberedSpanSource {
+                previous: Some(written.clone()),
+                written,
+                landed: false,
+                seq: 1,
+            },
+        );
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        // The photo target took the new defaults...
+        assert_eq!(
+            host.monitor("T").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32
+        );
+        // ...the scene source did not...
+        let source_after = host.monitor("S").unwrap();
+        assert_eq!(
+            source_after.uniforms.to_fit_mode,
+            source_before.uniforms.to_fit_mode
+        );
+        // ...and the stash `written` still matches the source, so the restore
+        // guard can still recognise (and restore) it instead of stranding it.
+        let stash = host.clobbered_span_source.lock();
+        let entry = &stash[&("S".to_string(), "T".to_string())];
+        assert!(entry
+            .written
+            .matches_snapshot(&SpanSourceSnapshot::of(&source_after)));
+    }
+
+    #[test]
     fn scene_revision_detects_asset_updates_and_ignores_extraction_cache() {
         let dir = std::env::temp_dir().join(format!("truongpaper-revision-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1006,6 +3739,101 @@ mod tests {
         std::fs::remove_file(dir.join("texture.tex")).unwrap();
         assert_eq!(updated, revision());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scene_revision_follows_symlinked_roots_and_assets() {
+        use std::os::unix::fs::symlink;
+        let base =
+            std::env::temp_dir().join(format!("truongpaper-revision-link-{}", std::process::id()));
+        let real = base.join("real");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(real.join("scene.json"), b"{}").unwrap();
+        std::fs::write(outside.join("tex.png"), b"one").unwrap();
+        symlink(outside.join("tex.png"), real.join("linked.png")).unwrap();
+        let root_link = base.join("root-link");
+        symlink(&real, &root_link).unwrap();
+        let via_link = || scene_content_revision(std::slice::from_ref(&root_link)).unwrap();
+        let initial = via_link();
+        assert_eq!(
+            initial,
+            via_link(),
+            "stable while nothing behind the links changes"
+        );
+        // An edit to the target behind the linked asset changes the revision.
+        std::fs::write(outside.join("tex.png"), b"one-edited-longer").unwrap();
+        let edited = via_link();
+        assert_ne!(
+            initial, edited,
+            "linked-asset edits are seen through the symlink"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scene_revision_does_not_traverse_external_dir_links() {
+        use std::os::unix::fs::symlink;
+        let base =
+            std::env::temp_dir().join(format!("truongpaper-revision-ext-{}", std::process::id()));
+        let real = base.join("real");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(real.join("scene.json"), b"{}").unwrap();
+        std::fs::write(outside.join("tex.png"), b"one").unwrap();
+        // A directory link into an external tree: edits behind it must NOT
+        // be walked into the revision (the link itself is the entry).
+        symlink(&outside, real.join("ext-link")).unwrap();
+        let revision = || scene_content_revision(std::slice::from_ref(&real)).unwrap();
+        let initial = revision();
+        assert_eq!(initial, revision());
+        std::fs::write(outside.join("tex.png"), b"one-edited-longer").unwrap();
+        assert_eq!(
+            initial,
+            revision(),
+            "external dir link is not traversed into the revision"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scene_revision_depth_bound_terminates() {
+        let base =
+            std::env::temp_dir().join(format!("truongpaper-revision-deep-{}", std::process::id()));
+        let mut deep = base.clone();
+        for i in 0..40 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.txt"), b"x").unwrap();
+        std::fs::write(base.join("scene.json"), b"{}").unwrap();
+        let revision = || scene_content_revision(std::slice::from_ref(&base)).unwrap();
+        let initial = revision();
+        assert_eq!(initial, revision(), "bounded walk is stable");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scene_revision_flat_dir_beyond_the_entry_cap_terminates() {
+        // A flat directory with more children than the entry cap: enumeration
+        // must stop pushing past the cap (bounded pending queue) and still
+        // produce a stable, bounded revision instead of buffering every
+        // child first.
+        let base =
+            std::env::temp_dir().join(format!("truongpaper-revision-flat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for i in 0..8300 {
+            std::fs::write(base.join(format!("f{i:05}.txt")), b"x").unwrap();
+        }
+        let revision = || scene_content_revision(std::slice::from_ref(&base)).unwrap();
+        let initial = revision();
+        assert_eq!(initial, revision(), "capped flat walk is stable");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -1109,6 +3937,480 @@ mod tests {
         host.set_span_source(None);
         host.set_photo("B", PathBuf::from("/tmp/p.jpg"), None);
         assert!(host.monitor("B").is_some());
+    }
+
+    #[test]
+    fn web_and_none_applies_restore_the_span_source_they_clobbered() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        // The span source shows a scene applied to itself.
+        let scene_source = WallpaperSource::Workshop {
+            wallpaper_id: "scene".into(),
+        };
+        host.set_source(
+            "A",
+            scene_source.clone(),
+            Some("scene".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // A Web wallpaper applied to B: `set_source` cannot know the kind and routes first...
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "web".into(),
+            },
+            Some("web".into()),
+            CompositorUniforms {
+                zoom: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("web"),
+            "routed write (kind not yet known)"
+        );
+        // ...but the paired runtime lands on B, so A's scene fields are restored.
+        host.set_runtime(
+            "B",
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Web,
+                label: "wallpaper-B".into(),
+                preview_path: None,
+            },
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.source, scene_source);
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+        assert_eq!(a.uniforms.zoom, 1.25);
+        assert!(a.active.is_scene());
+        assert!(matches!(
+            host.monitor("B").unwrap().active,
+            ActiveRuntime::Webview { .. }
+        ));
+        // Clearing C ("no wallpaper") must not clear the span source either.
+        host.set_source(
+            "C",
+            WallpaperSource::None,
+            None,
+            CompositorUniforms::default(),
+        );
+        host.set_runtime(
+            "C",
+            ActiveRuntime::None,
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.source, scene_source, "still the scene");
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+    }
+
+    #[test]
+    fn photo_and_scene_applies_keep_the_routed_span_source_fields() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene".into(),
+            },
+            Some("scene".into()),
+            CompositorUniforms {
+                zoom: 1.5,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("B", scene(), UniversalAdjustments::default(), false);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(
+            a.source,
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene".into()
+            }
+        );
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+        assert_eq!(a.uniforms.zoom, 1.5);
+        assert!(a.active.is_scene());
+        assert!(
+            host.monitor("B").is_none(),
+            "the scene landed on the span source only"
+        );
+    }
+
+    #[test]
+    fn second_routed_write_refreshes_the_stash_written_fields() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        let scene_source = WallpaperSource::Workshop {
+            wallpaper_id: "scene".into(),
+        };
+        host.set_source(
+            "A",
+            scene_source.clone(),
+            Some("scene".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // Two routed writes for B (the second must refresh the stash's written fields).
+        for id in ["web1", "web2"] {
+            host.set_source(
+                "B",
+                WallpaperSource::Workshop {
+                    wallpaper_id: id.into(),
+                },
+                Some(id.into()),
+                CompositorUniforms {
+                    zoom: 2.0,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("web2")
+        );
+        // The paired runtime lands per-display on B: A's scene fields are restored (the old
+        // `or_insert` stash compared against web1 and gave up).
+        host.set_runtime(
+            "B",
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Web,
+                label: "wallpaper-B".into(),
+                preview_path: None,
+            },
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.source, scene_source);
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+        assert_eq!(a.uniforms.zoom, 1.25);
+    }
+
+    #[test]
+    fn span_toggle_drains_and_restores_the_stash() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        let scene_source = WallpaperSource::Workshop {
+            wallpaper_id: "scene".into(),
+        };
+        host.set_source(
+            "A",
+            scene_source.clone(),
+            Some("scene".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "web".into(),
+            },
+            Some("web".into()),
+            CompositorUniforms::default(),
+        );
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("web")
+        );
+        // Span turns off before the paired runtime lands: the stash is drained and restored.
+        host.set_span_source(None);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+        assert_eq!(a.uniforms.zoom, 1.25);
+    }
+
+    #[test]
+    fn span_source_change_between_paired_writes_carries_the_fields_forward() {
+        let incoming = WallpaperSource::Workshop {
+            wallpaper_id: "incoming".into(),
+        };
+        let incoming_uniforms = CompositorUniforms {
+            zoom: 2.5,
+            ..Default::default()
+        };
+        // None -> A: the paired set_source wrote directly to B (no stash);
+        // span appears before the paired runtime lands on A.
+        let host = WallpaperHost::new();
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "a-old".into(),
+            },
+            Some("a-old".into()),
+            CompositorUniforms {
+                zoom: 1.0,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "B",
+            incoming.clone(),
+            Some("incoming".into()),
+            incoming_uniforms,
+        );
+        host.set_transition_secs("B", Some(3.5));
+        host.set_span_source(Some("A".into()));
+        host.set_runtime("B", scene(), UniversalAdjustments::default(), false);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.source, incoming);
+        assert_eq!(a.wallpaper_id.as_deref(), Some("incoming"));
+        assert_eq!(a.uniforms.zoom, 2.5);
+        assert_eq!(a.transition_secs, Some(3.5));
+        assert!(a.active.is_scene());
+        // A -> C: the paired set_source routed to A (stashed); the source
+        // moves to C before the paired runtime lands there.
+        let host = WallpaperHost::new();
+        for id in ["A", "C"] {
+            host.set_source(
+                id,
+                WallpaperSource::Workshop {
+                    wallpaper_id: format!("{id}-old"),
+                },
+                Some(format!("{id}-old")),
+                CompositorUniforms {
+                    zoom: 1.0,
+                    ..Default::default()
+                },
+            );
+            host.set_runtime(id, scene(), UniversalAdjustments::default(), false);
+        }
+        host.set_span_source(Some("A".into()));
+        host.set_source(
+            "B",
+            incoming.clone(),
+            Some("incoming".into()),
+            incoming_uniforms,
+        );
+        host.set_transition_secs("B", Some(3.5));
+        host.set_span_source(Some("C".into()));
+        host.set_runtime("B", scene(), UniversalAdjustments::default(), false);
+        let c = host.monitor("C").unwrap();
+        assert_eq!(c.source, incoming);
+        assert_eq!(c.wallpaper_id.as_deref(), Some("incoming"));
+        assert_eq!(c.uniforms.zoom, 2.5);
+        assert_eq!(c.transition_secs, Some(3.5));
+        assert!(c.active.is_scene());
+        // The old source was restored to its own fields by the drain.
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("A-old"));
+        assert_eq!(a.uniforms.zoom, 1.0);
+    }
+
+    #[test]
+    fn photo_caption_cap_evicts_one_stale_entry_not_every_caption() {
+        let host = WallpaperHost::new();
+        let caption = |tag: &str| crate::photo_caption::PhotoCaption {
+            album_slug: tag.into(),
+            album: None,
+            exif: Some(tag.into()),
+        };
+        // One photo is on screen on A; its caption must survive the cap.
+        host.set_photo("A", PathBuf::from("/shown.jpg"), None);
+        for i in 0..64 {
+            host.set_photo_caption(PathBuf::from(format!("/p{i}.jpg")), caption(&i.to_string()));
+        }
+        host.set_photo_caption(PathBuf::from("/shown.jpg"), caption("shown"));
+        // Inserting past the cap evicts a single non-displayed entry.
+        host.set_photo_caption(PathBuf::from("/extra.jpg"), caption("extra"));
+        assert_eq!(host.photo_captions.lock().len(), 64);
+        assert!(
+            host.photo_caption(Path::new("/shown.jpg")).is_some(),
+            "the displayed photo keeps its caption"
+        );
+        assert!(host.photo_caption(Path::new("/extra.jpg")).is_some());
+        // The overwhelming majority of pre-cap captions survive too (no clear-all).
+        let survivors = (0..64)
+            .filter(|i| {
+                host.photo_caption(Path::new(&format!("/p{i}.jpg")))
+                    .is_some()
+            })
+            .count();
+        assert_eq!(
+            survivors, 62,
+            "one stale entry per over-cap insert (the shown insert and the extra insert)"
+        );
+    }
+
+    #[test]
+    fn transition_secs_route_to_the_span_source() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene".into(),
+            },
+            Some("scene".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_transition_secs("B", Some(2.5));
+        assert_eq!(host.monitor("A").unwrap().transition_secs, Some(2.5));
+        assert!(host.monitor("B").is_none());
+        host.set_runtime("B", scene(), UniversalAdjustments::default(), false);
+        assert_eq!(
+            host.monitor("A").unwrap().transition_secs,
+            Some(2.5),
+            "routed runtime keeps the routed transition"
+        );
+    }
+
+    #[test]
+    fn transition_secs_to_entryless_span_source_is_stored() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        assert!(host.monitor("A").is_none());
+        host.set_transition_secs("B", Some(1.75));
+        assert_eq!(
+            host.monitor("A").unwrap().transition_secs,
+            Some(1.75),
+            "entry-less span source gets an entry carrying the transition"
+        );
+    }
+
+    #[test]
+    fn routed_entry_id_follows_what_the_display_actually_draws() {
+        let host = WallpaperHost::new();
+        // No span source: the display's own entry.
+        assert_eq!(host.routed_entry_id("B"), "B");
+        // Span source with no entry yet (nothing span-eligible to draw):
+        // the display draws its own runtime, not the missing source.
+        host.set_span_source(Some("A".into()));
+        assert_eq!(host.routed_entry_id("B"), "B");
+        assert_eq!(host.routed_entry_id("A"), "A");
+        // An entry-less secondary spans once the source is eligible.
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        assert_eq!(host.routed_entry_id("B"), "A");
+        // A pinned own Web runtime draws per-display even though the span
+        // source is eligible: its own entry wins.
+        host.set_runtime(
+            "B",
+            webview(WebviewKind::Web, "B"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(host.routed_entry_id("B"), "B");
+        // Span source switched to a pinned runtime: secondaries draw their
+        // own runtime (the source has nothing span-eligible to serve) —
+        // the missing/`None`-source fallthrough must not resurrect it.
+        host.set_span_source(Some("C".into()));
+        host.set_runtime(
+            "C",
+            webview(WebviewKind::Web, "C"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(host.routed_entry_id("B"), "B");
+    }
+
+    #[test]
+    fn removed_span_source_is_not_resurrected_by_routing() {
+        let host = WallpaperHost::new();
+        // Connected set primed (as the renderer does at setup) with A + B,
+        // A the span source serving an eligible scene B draws through.
+        host.retain_monitors(&["A".to_string(), "B".to_string()]);
+        host.set_span_source(Some("A".into()));
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        assert_eq!(host.routed_entry_id("B"), "A");
+        assert_eq!(host.route_apply("B", true), "A");
+        // A is unplugged: its entry is pruned, but the renderer has not
+        // republished the span source yet. Routing/attribution must fall
+        // back to B itself instead of resurrecting A (a missing entry for
+        // a *removed* source is not entry-less eligibility).
+        host.retain_monitors(&["B".to_string()]);
+        assert!(host.monitor("A").is_none());
+        assert_eq!(
+            host.routed_entry_id("B"),
+            "B",
+            "removed span source must not be attributed"
+        );
+        assert_eq!(
+            host.route_apply("B", true),
+            "B",
+            "an apply must not land on the removed span source"
+        );
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "w".into(),
+            },
+            Some("w".into()),
+            CompositorUniforms::default(),
+        );
+        assert!(
+            host.monitor("A").is_none(),
+            "routing a write must not recreate the removed monitor"
+        );
+        assert_eq!(
+            host.monitor("B").and_then(|rt| rt.wallpaper_id),
+            Some("w".to_string())
+        );
+    }
+
+    #[test]
+    fn direct_transition_secs_creates_a_missing_entry() {
+        let host = WallpaperHost::new();
+        host.set_transition_secs("B", Some(3.25));
+        assert_eq!(
+            host.monitor("B").unwrap().transition_secs,
+            Some(3.25),
+            "absent direct entry is created so the transition is not lost"
+        );
+    }
+
+    #[test]
+    fn audio_demand_ignores_span_shadowed_entries() {
+        let host = WallpaperHost::new();
+        let mut quiet = UniversalAdjustments::default();
+        quiet.audio_sensitivity = 0.5;
+        host.set_runtime("A", scene(), quiet, true);
+        host.set_span_source(Some("B".into()));
+        let mut loud = UniversalAdjustments::default();
+        loud.audio_sensitivity = 2.0;
+        host.set_runtime("B", scene(), loud, true);
+        // A is shadowed by the span source B: only B's sensitivity counts.
+        assert_eq!(host.audio_demand(), Some(2.0));
+        host.set_user_paused(Some("B"), true);
+        // Pause is per-display in the renderer: A (unpaused) still draws B's runtime
+        // unpaused, so demand counts B's sensitivity even though B itself is paused.
+        assert_eq!(
+            host.audio_demand(),
+            Some(2.0),
+            "span source drawn unpaused on a secondary display counts"
+        );
+        host.set_user_paused(Some("A"), true);
+        assert_eq!(
+            host.audio_demand(),
+            None,
+            "every display drawing the span source is paused: no demand"
+        );
+    }
+
+    #[test]
+    fn span_eligibility_is_photo_and_scene_only() {
+        assert!(ActiveRuntime::Photo { path: None }.span_eligible());
+        assert!(scene().span_eligible());
+        assert!(!ActiveRuntime::None.span_eligible());
+        assert!(!webview(WebviewKind::Web, "A").span_eligible());
+        assert!(!webview(WebviewKind::Video, "A").span_eligible());
+        assert!(!ActiveRuntime::Application {
+            exe_path: PathBuf::from("a.exe")
+        }
+        .span_eligible());
     }
 
     #[test]
@@ -1347,6 +4649,395 @@ mod tests {
     }
 
     #[test]
+    fn uniform_updates_refresh_the_whole_stash_chain_for_the_wallpaper() {
+        let host = WallpaperHost::new();
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "w".into(),
+            },
+            Some("w".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        let pre = SpanSourceSnapshot::of(&host.monitor("A").unwrap());
+        // Standing entry, a landed-deferred predecessor, and an entry for a
+        // different wallpaper on the same source.
+        let mut other_written = pre.clone();
+        other_written.wallpaper_id = Some("other".to_string());
+        other_written.uniforms.zoom = 9.0;
+        {
+            let mut stash = host.clobbered_span_source.lock();
+            stash.insert(
+                ("A".to_string(), "T1".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(pre.clone()),
+                    written: pre.clone(),
+                    landed: false,
+                    seq: 2,
+                },
+            );
+            stash.insert(
+                ("A".to_string(), "T2".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(pre.clone()),
+                    written: pre.clone(),
+                    landed: true,
+                    seq: 1,
+                },
+            );
+            stash.insert(
+                ("A".to_string(), "T3".to_string()),
+                ClobberedSpanSource {
+                    previous: None,
+                    written: other_written,
+                    landed: false,
+                    seq: 3,
+                },
+            );
+            // A landed-deferred entry under a *different* (diverged) source
+            // referencing the same wallpaper, with divergent per-entry
+            // transition modes: the chain refresh must still reach its
+            // written/previous and preserve each snapshot's own mode.
+            let mut t4_written = pre.clone();
+            t4_written.uniforms.zoom = 9.0;
+            t4_written.uniforms.transition_mode = 7;
+            let mut t4_previous = pre.clone();
+            t4_previous.uniforms.zoom = 8.0;
+            t4_previous.uniforms.transition_mode = 3;
+            stash.insert(
+                ("B".to_string(), "T4".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(t4_previous),
+                    written: t4_written,
+                    landed: true,
+                    seq: 1,
+                },
+            );
+        }
+        let u = CompositorUniforms {
+            zoom: 2.0,
+            ..Default::default()
+        };
+        host.update_uniforms_for_wallpaper("w", u);
+        let stash = host.clobbered_span_source.lock();
+        for target in ["T1", "T2"] {
+            let entry = &stash[&("A".to_string(), target.to_string())];
+            assert_eq!(
+                entry.written.uniforms.zoom, 2.0,
+                "chain entry {target} written must take the live uniform update"
+            );
+            assert_eq!(
+                entry.previous.as_ref().unwrap().uniforms.zoom,
+                2.0,
+                "chain entry {target} previous must take the live uniform update"
+            );
+        }
+        assert_eq!(
+            stash[&("A".to_string(), "T3".to_string())]
+                .written
+                .uniforms
+                .zoom,
+            9.0,
+            "a different wallpaper's snapshot keeps its own fields"
+        );
+        let t4 = &stash[&("B".to_string(), "T4".to_string())];
+        assert_eq!(
+            t4.written.uniforms.zoom, 2.0,
+            "landed-deferred entry under a diverged source still refreshes"
+        );
+        assert_eq!(
+            t4.written.uniforms.transition_mode, 7,
+            "per-snapshot transition_mode survives the chain copy"
+        );
+        let t4_previous = t4.previous.as_ref().unwrap();
+        assert_eq!(t4_previous.uniforms.zoom, 2.0);
+        assert_eq!(
+            t4_previous.uniforms.transition_mode, 3,
+            "previous snapshot keeps its own transition_mode"
+        );
+    }
+
+    #[test]
+    fn uniform_update_in_pending_photo_window_refreshes_live_previous_snapshot() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".to_string()));
+        let scene_source = WallpaperSource::Workshop {
+            wallpaper_id: "w".into(),
+        };
+        host.set_source(
+            "A",
+            scene_source.clone(),
+            Some("w".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // Pending photo for T routed onto A: A's source fields now name the
+        // photo (`wallpaper_id` None) while its landed runtime is still "w".
+        host.set_source(
+            "T",
+            WallpaperSource::PhotoApi,
+            None,
+            CompositorUniforms::default(),
+        );
+        host.update_uniforms_for_wallpaper(
+            "w",
+            CompositorUniforms {
+                zoom: 2.0,
+                ..Default::default()
+            },
+        );
+        {
+            let stash = host.clobbered_span_source.lock();
+            let entry = &stash[&("A".to_string(), "T".to_string())];
+            assert_eq!(
+                entry.previous.as_ref().unwrap().uniforms.zoom,
+                2.0,
+                "the previous snapshot naming the live wallpaper takes the update"
+            );
+        }
+        // T lands per-display: restoring A's previous must not revert the
+        // just-applied update.
+        host.set_runtime(
+            "T",
+            webview(WebviewKind::Web, "T"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("w"));
+        assert_eq!(a.uniforms.zoom, 2.0);
+    }
+
+    #[test]
+    fn direct_transition_secs_survives_a_pending_routed_restore() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".to_string()));
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "w".into(),
+            },
+            Some("w".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // Pending routed write for B against span source A.
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-b".into(),
+            },
+            Some("scene-b".into()),
+            CompositorUniforms::default(),
+        );
+        // Direct transition change on the span source itself.
+        host.set_transition_secs("A", Some(4.0));
+        assert_eq!(host.monitor("A").unwrap().transition_secs, Some(4.0));
+        // B lands per-display: restoring A's previous must not revert it.
+        host.set_runtime(
+            "B",
+            webview(WebviewKind::Web, "B"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("w"));
+        assert_eq!(a.transition_secs, Some(4.0));
+    }
+
+    #[test]
+    fn photo_defaults_do_not_inject_photo_fit_into_a_superseded_scene_targeting_entry() {
+        use crate::models::{IpcFitMode, IpcTransitionType};
+        let host = WallpaperHost::new();
+        host.set_photo("S", PathBuf::from("/s.jpg"), None);
+        host.set_photo("T", PathBuf::from("/t.jpg"), None);
+        host.set_source(
+            "X",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-id".into(),
+            },
+            Some("scene-id".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("X", scene(), UniversalAdjustments::default(), false);
+        let written = SpanSourceSnapshot::of(&host.monitor("X").unwrap());
+        let scene_fit = written.uniforms.to_fit_mode;
+        host.clobbered_span_source.lock().insert(
+            ("S".to_string(), "T".to_string()),
+            ClobberedSpanSource {
+                previous: Some(written.clone()),
+                written,
+                landed: false,
+                seq: 1,
+            },
+        );
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        assert_eq!(
+            host.monitor("T").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "the photo target itself takes the new defaults"
+        );
+        let stash = host.clobbered_span_source.lock();
+        assert_eq!(
+            stash[&("S".to_string(), "T".to_string())]
+                .written
+                .uniforms
+                .to_fit_mode,
+            scene_fit,
+            "a superseded pending scene entry targeting an affected photo monitor keeps its own fit"
+        );
+    }
+
+    #[test]
+    fn photo_defaults_reach_a_pending_first_photo_and_span_source_photo() {
+        use crate::models::{IpcFitMode, IpcTransitionType};
+        // Direct pending first photo: `set_source` installed the PhotoApi
+        // fields, `set_photo` has not landed yet (`active` still `None`).
+        let host = WallpaperHost::new();
+        host.set_source(
+            "A",
+            WallpaperSource::PhotoApi,
+            None,
+            CompositorUniforms::default(),
+        );
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        assert_eq!(
+            host.monitor("A").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32
+        );
+        host.set_photo("A", PathBuf::from("/photo.jpg"), None);
+        assert_eq!(
+            host.monitor("A").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "the pending photo lands at the new defaults, not the previous ones"
+        );
+
+        // Scene -> photo on the span source: `active` is still the scene
+        // while the routed `set_source` has installed the photo fields and
+        // a pending stash entry names the target.
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("S".to_string()));
+        host.set_runtime("S", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "T",
+            WallpaperSource::PhotoApi,
+            None,
+            CompositorUniforms::default(),
+        );
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        assert_eq!(
+            host.monitor("S").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32
+        );
+        {
+            let stash = host.clobbered_span_source.lock();
+            let entry = &stash[&("S".to_string(), "T".to_string())];
+            assert_eq!(
+                entry.written.uniforms.to_fit_mode,
+                truongpaper_renderer::FitMode::Fill as u32,
+                "the pending entry's written takes the new defaults"
+            );
+        }
+        host.set_photo("T", PathBuf::from("/photo.jpg"), None);
+        assert_eq!(
+            host.monitor("S").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "the span-source photo lands at the new defaults"
+        );
+    }
+
+    #[test]
+    fn photo_defaults_reach_pending_playlist_and_direct_photo_applies() {
+        use crate::models::{IpcFitMode, IpcTransitionType};
+        // Direct scene -> photo in flight (no span, no stash entry):
+        // `set_source` installed the PhotoApi fields over a landed scene.
+        let host = WallpaperHost::new();
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-id".to_string(),
+            },
+            Some("scene-id".to_string()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "A",
+            WallpaperSource::PhotoApi,
+            None,
+            CompositorUniforms::default(),
+        );
+        // Playlist first photo draw in flight: Playlist source with the
+        // photo fields installed (`wallpaper_id` None), active still None.
+        host.set_source(
+            "B",
+            WallpaperSource::Playlist {
+                playlist_id: "p1".to_string(),
+            },
+            None,
+            CompositorUniforms::default(),
+        );
+        // A pending playlist *workshop* item: same Playlist source and None
+        // active, but its `wallpaper_id` is Some — not a photo draw.
+        host.set_source(
+            "C",
+            WallpaperSource::Playlist {
+                playlist_id: "p1".to_string(),
+            },
+            Some("ws-id".to_string()),
+            CompositorUniforms::default(),
+        );
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        assert_eq!(
+            host.monitor("A").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "direct in-flight photo takes the new defaults over the old scene"
+        );
+        assert_eq!(
+            host.monitor("B").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "pending playlist photo draw takes the new defaults"
+        );
+        assert_eq!(
+            host.monitor("C").unwrap().uniforms.to_fit_mode,
+            CompositorUniforms::default().to_fit_mode,
+            "a pending workshop item is not a photo draw"
+        );
+
+        // Playlist photo draw routed onto a span source: the pending stash
+        // entry's written (Playlist + photo fields) and the source entry
+        // take the new defaults while the source still shows its scene.
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("S".to_string()));
+        host.set_runtime("S", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "T",
+            WallpaperSource::Playlist {
+                playlist_id: "p1".to_string(),
+            },
+            None,
+            CompositorUniforms::default(),
+        );
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        assert_eq!(
+            host.monitor("S").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "span-source playlist photo takes the new defaults"
+        );
+        let stash = host.clobbered_span_source.lock();
+        let entry = &stash[&("S".to_string(), "T".to_string())];
+        assert_eq!(
+            entry.written.uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "the pending playlist-photo written takes the new defaults"
+        );
+    }
+
+    #[test]
     fn retain_monitors_prunes_unplugged_displays_from_audio_demand() {
         let host = WallpaperHost::new();
         let adj = UniversalAdjustments::default();
@@ -1362,6 +5053,139 @@ mod tests {
             None,
             "unplugged B no longer demands audio"
         );
+    }
+
+    #[test]
+    fn audio_demand_counts_an_entryless_span_secondary() {
+        let host = WallpaperHost::new();
+        let mut adj = UniversalAdjustments::default();
+        adj.audio_sensitivity = 2.0;
+        host.set_runtime("B", scene(), adj, true);
+        host.set_span_source(Some("B".into()));
+        // A is connected but has no runtime entry: it still draws B's span runtime and
+        // follows the global pause (no entry of its own).
+        host.retain_monitors(&["A".to_string(), "B".to_string()]);
+        host.set_user_paused(Some("B"), true);
+        assert_eq!(
+            host.audio_demand(),
+            Some(2.0),
+            "entry-less A draws the span source unpaused"
+        );
+        host.set_user_paused(None, true);
+        assert_eq!(
+            host.audio_demand(),
+            None,
+            "global pause pauses the entry-less draw too"
+        );
+    }
+
+    #[test]
+    fn restore_of_a_created_span_entry_keeps_its_fresh_policy_and_volume() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        // No entry for A yet: the routed write for B creates it.
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "web".into(),
+            },
+            Some("web".into()),
+            CompositorUniforms {
+                zoom: 2.0,
+                ..Default::default()
+            },
+        );
+        host.set_policy("A", MonitorPlaybackPolicy::PausedFullscreen);
+        host.set_monitor_volume("A", 0.25);
+        // B's runtime lands per-display: A's clobbered fields revert to the defaults a
+        // fresh entry had, but the entry (and its fresh policy/volume) stays.
+        host.set_runtime(
+            "B",
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Web,
+                label: "wallpaper-B".into(),
+                preview_path: None,
+            },
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").expect("entry is kept, not deleted");
+        assert_eq!(a.wallpaper_id, None);
+        assert_eq!(a.policy, MonitorPlaybackPolicy::PausedFullscreen);
+        assert_eq!(a.monitor_volume, 0.25);
+    }
+
+    #[test]
+    fn per_target_drain_keeps_entries_behind_a_later_routed_write() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        let scene_source = WallpaperSource::Workshop {
+            wallpaper_id: "scene".into(),
+        };
+        host.set_source(
+            "A",
+            scene_source.clone(),
+            Some("scene".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // B then C route writes onto A (C's previous is B's written fields).
+        for (target, id) in [("B", "web1"), ("C", "web2")] {
+            host.set_source(
+                target,
+                WallpaperSource::Workshop {
+                    wallpaper_id: id.into(),
+                },
+                Some(id.into()),
+                CompositorUniforms::default(),
+            );
+        }
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("web2")
+        );
+        // B lands per-display first: its guard fails behind C's write, so its stash
+        // entry must survive instead of being drained over C's fields.
+        host.set_runtime(
+            "B",
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Web,
+                label: "wallpaper-B".into(),
+                preview_path: None,
+            },
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("web2"),
+            "B's failed drain leaves the standing write alone"
+        );
+        // C lands per-display: it restores its own previous (B's fields)…
+        host.set_runtime(
+            "C",
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Web,
+                label: "wallpaper-C".into(),
+                preview_path: None,
+            },
+            UniversalAdjustments::default(),
+            false,
+        );
+        // …and B's entry (already landed, its restore deferred behind C) cascades
+        // in the same restore: A's fields unwind to the original scene instead
+        // of stranding at B's written fields until the span toggle.
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("scene")
+        );
+        host.set_span_source(None);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+        assert_eq!(a.uniforms.zoom, 1.25);
     }
 
     fn webview(kind: WebviewKind, monitor: &str) -> ActiveRuntime {

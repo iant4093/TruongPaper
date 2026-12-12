@@ -2,7 +2,17 @@
 // tests/photoSchemeColor.test.tsx — Windows accent color while photos are on the main display.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { PhotoSchemeColorControls } from '../src/components/views/PhotosApiView';
+
+const invokeMock = vi.fn(async (cmd: string, _args?: unknown) => (cmd === 'photo_list_albums' ? [] : null));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
+  convertFileSrc: (p: string) => p,
+}));
+
+import { PhotoSchemeColorControls, PhotosApiView } from '../src/components/views/PhotosApiView';
+import { normalizeHex } from '../src/components/ColorPicker';
+import { isWindowsPlatform } from '../src/components/WindowControls';
+import { useAppStore } from '../src/store/useAppStore';
 import type { AppSettings } from '../src/types/ipc';
 
 afterEach(cleanup);
@@ -14,13 +24,123 @@ const pick = async (name: string) => {
 };
 
 describe('PhotoSchemeColorControls', () => {
+  it('the isWindowsPlatform gate in PhotosApiView hides the controls off-Windows', async () => {
+    // The controls component itself is platform-blind; the GATE is its
+    // call site (`isWindowsPlatform() && <PhotoSchemeColorControls/>` in
+    // PhotosApiView). Pin the full view on both platform stubs: Windows
+    // shows the combobox, non-Windows (macOS/Linux) shows nothing — no
+    // combobox, no "Windows color" caption at all.
+    const originalPlatform = navigator.platform;
+    const stubPlatform = (value: string) => {
+      Object.defineProperty(navigator, 'platform', { value, configurable: true });
+    };
+    const initial = useAppStore.getState();
+    useAppStore.setState({ settings: settings(), monitors: [], photoStatus: null, savedAlbums: [] });
+    try {
+      stubPlatform('Win32');
+      expect(isWindowsPlatform()).toBe(true);
+      const first = render(<PhotosApiView />);
+      expect(screen.getByRole('combobox', { name: 'Windows color for photos' })).toBeTruthy();
+      first.unmount();
+      cleanup();
+      for (const platform of ['MacIntel', 'Linux x86_64']) {
+        stubPlatform(platform);
+        expect(isWindowsPlatform(), platform).toBe(false);
+        const view = render(<PhotosApiView />);
+        expect(screen.queryByRole('combobox', { name: 'Windows color for photos' })).toBeNull();
+        expect(screen.queryByText('Windows color')).toBeNull();
+        // POSITIVE CONTROL: the surrounding PhotosApiView section DID
+        // render on non-Windows (the Photo fit picker in the same section
+        // as the gated controls is present) — so the missing combobox is
+        // the platform gate removing ONE control, not the whole view
+        // failing to render under this seed.
+        expect(screen.getByRole('combobox', { name: 'Photo fit' }), platform).toBeTruthy();
+        view.unmount();
+        cleanup();
+      }
+    } finally {
+      stubPlatform(originalPlatform);
+      useAppStore.setState(initial, true);
+    }
+  });
+
   it('leaves the color alone by default and can match each photo', async () => {
     const onChange = vi.fn();
     render(<PhotoSchemeColorControls settings={settings()} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
-    expect(screen.queryByRole('button', { name: 'Color' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
     await pick('Match each photo');
     expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: 'auto' });
+  });
+
+  it('shows the stored auto and malformed values as their modes', async () => {
+    const onChange = vi.fn();
+    const { rerender } = render(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: 'auto' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Match each photo');
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#not-a-color' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+    // Picking Custom from a malformed stored value starts at the Windows blue.
+    await pick('Custom color');
+    expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: '#0078D4' });
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
+  });
+
+  it("stored ' AUTO ' (padded/upper) is the auto mode, and '#abc' follows the backend parse", async () => {
+    // Backend PhotoSchemeColor::parse trims and case-folds 'auto', and only
+    // accepts 6-digit hex: ' AUTO ' is Auto; '#abc' (3-digit) is NOT a stored
+    // fixed color (Unchanged). The controls must mirror that parse — a
+    // frontend-only 3-digit expansion or exact-match 'auto' check diverges.
+    const onChange = vi.fn();
+    const { rerender } = render(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: ' AUTO ' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Match each photo');
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: 'Auto' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Match each photo');
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#abc' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+    // Guard pin: picking Custom FROM the 3-digit stored value starts at
+    // the Windows blue — '#abc' is not a stored custom color to expand
+    // ('#AABBCC') or to seed the picker with.
+    onChange.mockClear();
+    await pick('Custom color');
+    expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: '#0078D4' });
+    expect(onChange).not.toHaveBeenCalledWith({ photoSchemeColor: '#AABBCC' });
+    // Stored 5/7/8-digit hex (round-20 #96): only EXACTLY 6 digits is a
+    // stored custom color ('#12345678' is NOT an stored RGBA shorthand
+    // here) — every other length reads Unchanged, with or without '#'.
+    for (const stored of ['#12345', '12345', '#1234567', '1234567', '#12345678', '12345678']) {
+      rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: stored })} onChange={onChange} />);
+      expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent, stored).toContain('Don’t change');
+      expect(screen.queryByRole('button', { name: /^Color(:|$)/ }), stored).toBeNull();
+    }
+    // A padded 6-digit hex is a custom color (trimmed), shown normalized.
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: ' #1e90ff ' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
+    // A BARE 6-digit hex (no '#') is also a stored custom color: the backend
+    // parse strips an optional '#', and the controls mirror it — shown
+    // normalized with the '#', swatch showing the same RGB.
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '1e90ff' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
+    expect((screen.getByRole('button', { name: /^Color(:|$)/ }).querySelector('.color-picker-swatch') as HTMLElement).style.backgroundColor).toBe('rgb(30, 144, 255)');
+    // UPPERCASE bare hex: the backend parse accepts 6-digit hex in any case
+    // (with optional '#'), so '1E90FF' is the same stored custom color,
+    // shown normalized '#1E90FF' with the same swatch RGB.
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '1E90FF' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
+    expect((screen.getByRole('button', { name: /^Color(:|$)/ }).querySelector('.color-picker-swatch') as HTMLElement).style.backgroundColor).toBe('rgb(30, 144, 255)');
+    // UPPERCASE stored '#'-hex likewise (the picker-trigger normalization
+    // uppercases, so '#FF00AA' displays as itself, same custom mode).
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#FF00AA' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#FF00AA');
+    expect((screen.getByRole('button', { name: /^Color(:|$)/ }).querySelector('.color-picker-swatch') as HTMLElement).style.backgroundColor).toBe('rgb(255, 0, 170)');
   });
 
   it('starts a custom color from the Windows blue and shows the picker', async () => {
@@ -30,13 +150,101 @@ describe('PhotoSchemeColorControls', () => {
     expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: '#0078D4' });
     rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#1e90ff' })} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
-    expect(screen.getByRole('button', { name: 'Color' })).toBeTruthy();
+    // The stored custom color is the picker's initial value (normalized).
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
+    // The trigger swatch shows the stored #1e90ff before anything overwrites it.
+    expect((screen.getByRole('button', { name: /^Color(:|$)/ }).querySelector('.color-picker-swatch') as HTMLElement).style.backgroundColor).toBe('rgb(30, 144, 255)');
+    // Applying a color in the picker sends that hex (normalized) as the custom color.
+    onChange.mockClear();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Color(:|$)/ })); });
+    expect((screen.getByRole('textbox', { name: 'Hex' }) as HTMLInputElement).value).toBe('#1E90FF');
+    fireEvent.change(screen.getByRole('textbox', { name: 'Hex' }), { target: { value: '#12ab34' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply' })); });
+    expect(onChange.mock.calls).toEqual([[{ photoSchemeColor: '#12AB34' }]]);
     await pick('Don’t change');
     expect(onChange).toHaveBeenLastCalledWith({ photoSchemeColor: '' });
   });
 
-  it('says when Settings turned the Windows color off', () => {
-    render(<PhotoSchemeColorControls settings={settings({ adjustWindowsColor: false })} onChange={vi.fn()} />);
+  it('rust-trim scheme parsing: NEL-padded hex is the stored custom color; FEFF-padded "auto" is Don\'t-change (normalizeHex unit + UI)', () => {
+    // Desired behavior (round-22 production fix): normalizeHex must
+    // trim with the RUST trim set (str::trim via rustTrim), not JS
+    // trim(). The sets differ on U+0085 (NEL: Rust yes, JS no) and
+    // U+FEFF (JS yes, Rust no) — the backend parse uses Rust trim, so
+    // a JS-trimmed normalizeHex diverges on exactly these paddings.
+    // Unit legs pin normalizeHex itself:
+    expect(normalizeHex('\u0085#1e90ff')).toBe('#1E90FF'); // NEL padding trimmed (Rust)
+    expect(normalizeHex('#1e90ff\u0085')).toBe('#1E90FF');
+    expect(normalizeHex('\uFEFF#1e90ff')).toBeNull(); // FEFF NOT trimmed (Rust) → not hex
+    expect(normalizeHex('#1e90ff\uFEFF')).toBeNull();
+    // UI legs through the controls:
+    const onChange = vi.fn();
+    const { rerender } = render(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '\u0085#1e90ff' })} onChange={onChange} />);
+    // \u0085#hex picks the CUSTOM stored color — and the picker value is
+    // THE stored color (#1E90FF), not the #0078D4 fallback a null
+    // normalizeHex would seed.
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
+    expect((screen.getByRole('button', { name: /^Color(:|$)/ }).querySelector('.color-picker-swatch') as HTMLElement).style.backgroundColor).toBe('rgb(30, 144, 255)');
+    // \uFEFFauto: FEFF is not Rust trim, so this is NOT 'auto' — it
+    // reads as Don't-change, with no color picker.
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '\uFEFFauto' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+  });
+
+  it('settings=null renders a disabled Loading placeholder (never poses as "Don’t change")', () => {
+    const onChange = vi.fn();
+    render(<PhotoSchemeColorControls settings={null} onChange={onChange} />);
+    const combo = screen.getByRole('combobox', { name: 'Windows color for photos' }) as HTMLButtonElement;
+    expect(combo.textContent).toContain('Loading settings…');
+    expect(combo.textContent).not.toContain('Don’t change');
+    expect(combo.disabled).toBe(true);
+    expect(document.querySelector('.view-subtitle')?.textContent).toBe('Loading settings…');
+    // Inert pre-load: activation emits nothing.
+    fireEvent.click(combo);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('option')).toBeNull();
+  });
+
+  it('says when Settings turned the Windows color off — and the stored auto/custom mode + picker still show ENABLED', () => {
+    // Round-23 #96: the turned-off note changes only the subtitle. A
+    // stored 'auto' still reads as Match-each-photo and a stored custom
+    // hex still reads Custom with its Color picker present — and
+    // neither the combobox nor the picker is disabled by the turned-off
+    // state (the stored choice must not be masked as Don't-change).
+    const onChange = vi.fn();
+    const { rerender } = render(<PhotoSchemeColorControls settings={settings({ adjustWindowsColor: false, photoSchemeColor: 'auto' })} onChange={onChange} />);
     expect(screen.getByText('Turned off in Settings › Windows color.')).toBeTruthy();
+    const autoCombo = screen.getByRole('combobox', { name: 'Windows color for photos' }) as HTMLButtonElement;
+    expect(autoCombo.textContent).toContain('Match each photo');
+    expect(autoCombo.disabled).toBe(false);
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+    rerender(<PhotoSchemeColorControls settings={settings({ adjustWindowsColor: false, photoSchemeColor: '#1e90ff' })} onChange={onChange} />);
+    expect(screen.getByText('Turned off in Settings › Windows color.')).toBeTruthy();
+    const customCombo = screen.getByRole('combobox', { name: 'Windows color for photos' }) as HTMLButtonElement;
+    expect(customCombo.textContent).toContain('Custom color');
+    expect(customCombo.disabled).toBe(false);
+    const picker = screen.getByRole('button', { name: /^Color(:|$)/ }) as HTMLButtonElement;
+    expect(picker.textContent).toContain('#1E90FF');
+    expect(picker.disabled).toBe(false);
+  });
+
+  it('turned-off PICK change: an option pick while adjustWindowsColor is off still emits onChange (mode retained, flag untouched)', async () => {
+    // Round-24 #96: the turned-off state must not eat the change. Picking
+    // a new mode while off emits ONLY the photoSchemeColor patch — the
+    // adjustWindowsColor flag itself is NOT flipped on by the pick (the
+    // stored mode is retained/recorded for when the user re-enables).
+    const onChange = vi.fn();
+    const { rerender } = render(<PhotoSchemeColorControls settings={settings({ adjustWindowsColor: false, photoSchemeColor: '#1e90ff' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    await pick('Match each photo');
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: 'auto' });
+    // And the reverse direction while still off: Don't-change from 'auto'.
+    onChange.mockClear();
+    rerender(<PhotoSchemeColorControls settings={settings({ adjustWindowsColor: false, photoSchemeColor: 'auto' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Match each photo');
+    await pick('Don’t change');
+    expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: '' });
   });
 });

@@ -3,7 +3,192 @@
 // key press never closes two of them, whatever order their document listeners were added in.
 const layers: symbol[] = [];
 
-/** Registers a layer and returns its token. */
-export const pushEscapeLayer = (): symbol => { const token = Symbol('escape-layer'); layers.push(token); return token; };
-export const popEscapeLayer = (token: symbol) => { const i = layers.indexOf(token); if (i >= 0) layers.splice(i, 1); };
+// Queued modal layers (useModalFocus batches same-commit pushes and flushes
+// them tree-ordered on a microtask) must land BEFORE any direct passive
+// push: a passive-effect layer (menu/dropdown) pushed in the same commit
+// would otherwise sit UNDER the modal tokens the later flush assigns, so
+// Escape closed the modal instead of the newer passive layer. The hook is
+// registered by useModalFocus; the flushing guard keeps the flush's own
+// pushes from re-entering it.
+//
+// Tree-order insertion (R23): the flush hook receives the direct pusher's
+// token + anchor element. A direct pusher that is an ANCESTOR of a queued
+// descendant layer (e.g. the details drawer, whose layout effect pushes
+// directly while a descendant modal queued earlier in the same commit —
+// layout effects run descendant-first) must land BELOW that descendant,
+// not on top merely because it flushed the queue first. The hook inserts
+// the direct token before the first flushed layer whose element follows
+// the anchor in tree order; with no anchor (legacy callers) the direct
+// token keeps the old on-top behaviour.
+let prePushFlush: ((directToken: symbol, anchor: Element | null) => void) | null = null;
+let flushingPrePush = false;
+
+// Push-sequence tracking (R25): every layer placed in the stack gets a
+// monotonic push seq. A synchronous batch (one commit / one event turn,
+// ended by a microtask checkpoint) remembers the seq in force when it
+// began: direct layers pushed during the batch — including a descendant
+// direct layer pushed BEFORE its ancestor modal queued in the same commit
+// (layout effects run descendant-first) — carry seqs ABOVE that start.
+// A queued modal flushed at batch end must slot BELOW those same-batch
+// direct layers (the descendant owns Escape first), not append above
+// everything merely because the flush ran last.
+const layerSeqByToken = new Map<symbol, number>();
+/** Anchor element per token (the pusher's own element, when known): a
+ *  queued modal flushed at batch end slots against same-batch DIRECT
+ *  layers by TREE POSITION relative to these anchors, not blindly below
+ *  every one of them. */
+const layerAnchorByToken = new Map<symbol, Element | null>();
+const composedParentOf = (node: Element): Element | null => {
+  try {
+    const slot = (node as HTMLElement).assignedSlot as Element | null | undefined;
+    if (slot) return slot;
+  } catch { /* fall through */ }
+  try { if (node.parentElement) return node.parentElement; } catch { /* fall through to host */ }
+  try {
+    const rootNode = node.getRootNode() as ShadowRoot | null;
+    return rootNode && 'host' in rootNode ? rootNode.host : null;
+  } catch { return null; }
+};
+const composedContainsEl = (ancestor: Element, el: Element): boolean => {
+  let node: Element | null = el;
+  const seen = new Set<Element>();
+  while (node && !seen.has(node)) {
+    if (node === ancestor) return true;
+    seen.add(node);
+    node = composedParentOf(node);
+  }
+  return false;
+};
+/** Tree-order comparison (negative = `a` before/below `b`); disconnected
+ *  pairs fall back to composed-tree ancestry (shadow-host chain), and truly
+ *  incomparable pairs report 0 ("no opinion" — callers decide by seq). */
+const compareTreeOrder = (a: Element, b: Element): number => {
+  if (a === b) return 0;
+  try {
+    const pos = a.compareDocumentPosition(b);
+    const disconnected = typeof Node !== 'undefined' ? Node.DOCUMENT_POSITION_DISCONNECTED : 1;
+    if (pos & disconnected) {
+      if (composedContainsEl(a, b)) return -1;
+      if (composedContainsEl(b, a)) return 1;
+      return 0;
+    }
+    if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+  } catch { /* not comparable */ }
+  return 0;
+};
+let layerPushSeq = 0;
+let layerBatchActive = false;
+let layerBatchStartSeq = 0;
+let layerBatchFlushed = false;
+let layerBatchGeneration = 0;
+const beginEscapeLayerBatch = (): void => {
+  // A batch already SERVED by a flush is over: the next queue/push starts a
+  // fresh batch anchored at the current seq. Without this, two modals
+  // opened in separate commits within one synchronous turn (no microtask
+  // checkpoint between) shared one batch start and the second modal
+  // slotted below the first instead of on top.
+  if (layerBatchActive && !layerBatchFlushed) return;
+  layerBatchActive = true;
+  layerBatchFlushed = false;
+  layerBatchStartSeq = layerPushSeq;
+  const generation = ++layerBatchGeneration;
+  const endBatch = (): void => {
+    if (generation !== layerBatchGeneration) return;
+    layerBatchActive = false;
+    layerBatchFlushed = false;
+  };
+  if (typeof queueMicrotask === 'function') queueMicrotask(endBatch);
+  else void Promise.resolve().then(endBatch);
+};
+
+/** The push seq in force when the current synchronous batch began (starting
+ *  a batch if none is active). Queued layers capture this at queue time so
+ *  their flush can slot below same-batch direct pushes. */
+export const captureEscapeLayerBatchStart = (): number => {
+  beginEscapeLayerBatch();
+  return layerBatchStartSeq;
+};
+
+/** Places a token created by a queued-layer flush (useModalFocus): below the
+ *  first pre-existing layer pushed after `batchStartSeq` (same-batch direct
+ *  layers), above everything older; `alreadyPlaced` (tokens this same flush
+ *  already placed) never counts as the boundary, so the batch's tokens keep
+ *  their sorted relative order while all landing below the boundary. */
+export const pushEscapeLayerBelowNewerThan = (batchStartSeq: number, alreadyPlaced: ReadonlySet<symbol>, anchor?: Element | null): symbol => {
+  const token = Symbol('escape-layer');
+  layerSeqByToken.set(token, ++layerPushSeq);
+  layerAnchorByToken.set(token, anchor ?? null);
+  layerBatchFlushed = true;
+  // Slot by TREE POSITION against same-batch direct layers: below the
+  // first such layer that follows this queued layer in tree order, above
+  // those that precede it. Without an anchor (or against an anchorless
+  // direct layer) the queued token keeps the old below-every-same-batch
+  // behaviour; tokens this same flush already placed never count as the
+  // boundary.
+  let at = -1;
+  for (let i = 0; i < layers.length; i += 1) {
+    const t = layers[i];
+    if (alreadyPlaced.has(t) || (layerSeqByToken.get(t) ?? 0) <= batchStartSeq) continue;
+    if (!anchor) { at = i; break; }
+    const directAnchor = layerAnchorByToken.get(t) ?? null;
+    if (!directAnchor) { at = i; break; }
+    const cmp = compareTreeOrder(anchor, directAnchor);
+    if (cmp < 0) { at = i; break; }
+    if (cmp === 0) {
+      // Incomparable (disconnected) pair: seq order (earlier push below the
+      // later) instead of the old constant below-every-direct behaviour.
+      const queuedSeq = layerSeqByToken.get(token) ?? Number.POSITIVE_INFINITY;
+      const directSeq = layerSeqByToken.get(t) ?? 0;
+      if (queuedSeq < directSeq) { at = i; break; }
+    }
+  }
+  if (at >= 0) layers.splice(at, 0, token);
+  else layers.push(token);
+  return token;
+};
+
+/** Registers the queued-layer flush run before every direct push. */
+export const setEscapeLayerPrePushFlush = (flush: ((directToken: symbol, anchor: Element | null) => void) | null): void => { prePushFlush = flush; };
+
+/** A snapshot of the layer stack in bottom-to-top order (for restore-target
+ *  resolution in useModalFocus: which still-open scope is on top). */
+export const escapeLayerOrder = (): symbol[] => [...layers];
+
+/** Inserts `token` directly below `before` in the stack (no-op if `before`
+ *  is gone or `token` is already placed). Used by the flush hook to slot an
+ *  ancestor direct pusher under the descendant layers it flushed. */
+export const insertEscapeLayerBefore = (token: symbol, before: symbol): boolean => {
+  if (layers.includes(token)) return false;
+  const at = layers.indexOf(before);
+  if (at < 0) return false;
+  layers.splice(at, 0, token);
+  return true;
+};
+
+/** Registers a layer and returns its token. `anchor` (the pusher's own
+ *  element, when known) lets a queued-layer flush slot this token at its
+ *  tree-order position relative to the layers it flushes. */
+export const pushEscapeLayer = (anchor?: Element | null): symbol => {
+  beginEscapeLayerBatch();
+  const token = Symbol('escape-layer');
+  layerSeqByToken.set(token, ++layerPushSeq);
+  layerAnchorByToken.set(token, anchor ?? null);
+  if (prePushFlush && !flushingPrePush) {
+    flushingPrePush = true;
+    try { prePushFlush(token, anchor ?? null); } catch { /* a flush failure must not lose this layer */ } finally { flushingPrePush = false; }
+    // The flush hook may have inserted the token at its tree position;
+    // otherwise it lands on top, above everything it flushed.
+    if (!layers.includes(token)) layers.push(token);
+    return token;
+  }
+  layers.push(token);
+  return token;
+};
+export const popEscapeLayer = (token: symbol) => { const i = layers.indexOf(token); if (i >= 0) layers.splice(i, 1); layerSeqByToken.delete(token); layerAnchorByToken.delete(token); };
 export const isTopEscapeLayer = (token: symbol) => layers[layers.length - 1] === token;
+/** True when a layer registered after `token` is still open (a newer dialog). */
+export const hasNewerEscapeLayer = (token: symbol): boolean => {
+  const at = layers.indexOf(token);
+  return at >= 0 && at < layers.length - 1;
+};

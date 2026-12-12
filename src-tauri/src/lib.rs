@@ -83,29 +83,263 @@ fn data_dir(
 /// Argument the login item starts TruongPaper with: wallpapers start, Studio stays hidden.
 const AUTOSTART_ARG: &str = "--autostart";
 
+/// Stored hotkey strings that could not be registered at startup (invalid,
+/// taken, or duplicate). Startup registration failure used to be log-only:
+/// no orphan was tracked, so Settings kept showing the shortcut as
+/// configured while it was silently dead, and re-saving the same value
+/// never retried (`hotkeys_changed == false` and no orphans pending skipped
+/// registration entirely). Recording the failures here lets
+/// `settings_update` route a same-value save through `apply_hotkeys` again
+/// (surfacing the error if it still cannot register, clearing the record
+/// once it does) — the same retry contract as the orphan tracking in
+/// `controls.rs`, for the startup path controls cannot see.
+static STARTUP_HOTKEY_FAILURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn startup_hotkey_failures() -> Vec<String> {
+    STARTUP_HOTKEY_FAILURES
+        .lock()
+        .map(|failures| failures.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn has_startup_hotkey_failures() -> bool {
+    STARTUP_HOTKEY_FAILURES
+        .lock()
+        .map(|failures| !failures.is_empty())
+        .unwrap_or(false)
+}
+
+pub(crate) fn record_startup_hotkey_failure(raw: &str) {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return;
+    }
+    if let Ok(mut failures) = STARTUP_HOTKEY_FAILURES.lock() {
+        if !failures.iter().any(|failure| failure == raw) {
+            failures.push(raw.to_string());
+        }
+    }
+}
+
+pub(crate) fn clear_startup_hotkey_failures() {
+    if let Ok(mut failures) = STARTUP_HOTKEY_FAILURES.lock() {
+        failures.clear();
+    }
+}
+
+/// Whether a `settings_update` must (re)register the stored hotkey pair.
+///
+/// Registration is attempted only when the pair changed or the patch itself
+/// carries hotkey fields (a same-value hotkey save): that is the retry a
+/// recorded startup failure / orphan needs. Routing *every* update through
+/// the stored pair instead let one unregistrable stored shortcut reject
+/// unrelated saves (and every backup-import settings attempt) forever; with
+/// this gate an unrelated update skips registration and the recorded
+/// failures persist for surface only, until a hotkey-field save retries.
+pub(crate) fn should_attempt_hotkey_registration(
+    hotkeys_changed: bool,
+    patch_has_hotkey_fields: bool,
+) -> bool {
+    hotkeys_changed || patch_has_hotkey_fields
+}
+
+/// Startup registration with failure tracking: the combined attempt first,
+/// then the same single-shortcut fallback as
+/// `controls::register_startup_hotkeys`, but every stored shortcut that
+/// ends up not registered is recorded in [`STARTUP_HOTKEY_FAILURES`] so a
+/// later same-value Settings save retries (and surfaces) it instead of the
+/// shortcut staying silently dead forever.
+fn register_startup_hotkeys_tracked(app: &tauri::AppHandle, next: &str, pause: &str) {
+    let Err(err) = controls::apply_hotkeys(app, next, pause) else {
+        return;
+    };
+    tracing::warn!("global hotkeys not registered: {err}");
+    if !next.trim().is_empty() {
+        if controls::apply_hotkeys(app, next, "").is_ok() {
+            tracing::warn!("only the Next wallpaper hotkey is registered");
+            // Next is live; Pause (when configured) is the dead one.
+            record_startup_hotkey_failure(pause);
+            return;
+        }
+        record_startup_hotkey_failure(next);
+    }
+    if !pause.trim().is_empty() {
+        if controls::apply_hotkeys(app, "", pause).is_ok() {
+            tracing::warn!("only the Pause / Resume hotkey is registered");
+            return;
+        }
+        record_startup_hotkey_failure(pause);
+    }
+}
+
+/// Desktops that ship a StatusNotifierWatcher host for libappindicator tray icons
+/// by default (token = lower-cased `XDG_CURRENT_DESKTOP`/`DESKTOP_SESSION` entry).
+/// Only desktops verified to run a watcher out of the box belong here: a false
+/// positive enables close-to-hide behind an invisible tray and strands a
+/// windowless process, while a false negative merely loses close-to-hide, so
+/// anything unsure is excluded. Notably excluded: `pantheon` (elementary OS
+/// dropped the Ayatana wingpanel indicator in 0.4/Juno; stock installs have no
+/// watcher — a manual wingpanel plugin is required), `lxde` (lxpanel's tray is
+/// XEmbed-only; its indicator plugin is optional and not default), `mate`
+/// (SNI support exists but `org.mate.panel enable-sni-support` defaults to
+/// false), and `budgie`/`cinnamon`/`deepin` (watcher presence depends on
+/// optional applets/daemons per distro). Plain `gnome` ships no watcher by
+/// default either.
+const LINUX_STATUS_NOTIFIER_DESKTOPS: &[&str] = &[
+    // KDE Plasma runs its StatusNotifierWatcher service by default.
+    "kde", "plasma",
+    // Xfce's default panel includes the systray plugin, which registers the
+    // StatusNotifierWatcher (integrated into xfce4-panel since 4.15).
+    "xfce", // LXQt's default panel config includes the statusnotifier plugin.
+    "lxqt",
+    // Ubuntu's session enables GNOME's AppIndicators extension (bundled); plain
+    // `GNOME` does not, so `ubuntu` is listed instead of `gnome`.
+    "ubuntu", // Unity's panel is a StatusNotifier host by default.
+    "unity",
+];
+
+/// Verified compound session tokens, matched exactly. An open
+/// `<known>-<anything>` suffix rule re-admitted deliberately pruned desktops
+/// (`ubuntu-budgie` / `ubuntu-mate` / `ubuntu-cinnamon` / flavours of plain
+/// GNOME via the `ubuntu` prefix, any other `<listed>-…` compound), so only
+/// compounds verified to ship a StatusNotifierWatcher by default belong here;
+/// anything unsure is excluded (fail safe: no close-to-hide). Shipped
+/// compounds: `kde-plasma` (the Plasma session name some distros/DMs report),
+/// `plasmawayland`/`plasmax11` (Plasma's session files, both setting
+/// `XDG_CURRENT_DESKTOP=KDE` and running Plasma's SNI host), and
+/// `ubuntu-wayland` (Ubuntu's Wayland session, which enables the bundled
+/// AppIndicators extension like the X11 `ubuntu` session). Other hyphenated
+/// forms — `ubuntu-gnome`, `kde-wayland` as a session-file name, XFCE
+/// variants — are not verified watcher-shipping session names and stay out.
+const LINUX_STATUS_NOTIFIER_COMPOUNDS: &[&str] =
+    &["kde-plasma", "plasmawayland", "plasmax11", "ubuntu-wayland"];
+
+/// Whether a `:`-separated desktop-session value names a desktop with a
+/// StatusNotifierWatcher host. Pure core of [`linux_status_notifier_likely_present`].
+fn status_notifier_likely_present(desktop: &str) -> bool {
+    desktop.split(':').any(|token| {
+        let token = token.trim().to_ascii_lowercase();
+        LINUX_STATUS_NOTIFIER_DESKTOPS.contains(&token.as_str())
+            || LINUX_STATUS_NOTIFIER_COMPOUNDS.contains(&token.as_str())
+    })
+}
+
+/// Best available Linux tray-visibility signal.
+///
+/// Tauri/tray-icon has no query for whether an icon actually became visible, and on
+/// Linux `TrayIconBuilder::build` returns `Ok` even when no StatusNotifier host is
+/// running (libappindicator registers the item and nobody displays it). Trusting
+/// that `Ok` would enable close-to-hide behind an invisible tray and strand a
+/// windowless process. There is no D-Bus client dependency to ask the
+/// StatusNotifierWatcher directly, so the desktop-session environment is the
+/// signal: known watcher-shipping desktops enable close-to-hide, everything else
+/// fails safe (closing Studio quits the app instead of hiding it).
+///
+/// Residual risk: the heuristic can false-positive (a listed desktop whose watcher
+/// is not running, e.g. Ubuntu's AppIndicators extension disabled) — then the tray
+/// is still invisible while close hides — and false-negative (an unlisted setup
+/// with a watcher installed loses close-to-hide only). A real fix needs a D-Bus
+/// `StatusNotifierWatcher` presence check behind a platform API.
+fn linux_status_notifier_likely_present() -> bool {
+    [
+        "XDG_CURRENT_DESKTOP",
+        "DESKTOP_SESSION",
+        "XDG_SESSION_DESKTOP",
+    ]
+    .iter()
+    .any(|var| {
+        std::env::var(var)
+            .map(|value| status_notifier_likely_present(&value))
+            .unwrap_or(false)
+    })
+}
+
+/// Whether hiding the Studio window is safe, i.e. a visible tray exists to reopen it
+/// from. Set once during setup from the same computation that gates the native
+/// close-to-hide interception below (`tray_created` plus, on Linux, the
+/// StatusNotifier desktop-session signal above); `false` until setup runs.
+///
+/// Tauri's tray API has no visibility query (`TrayIcon` offers `set_visible` but no
+/// getter, and `AppHandle::tray_by_id` only proves the icon was built — on Linux that
+/// succeeds even with no StatusNotifier host displaying it), so this computed flag is
+/// the authoritative signal.
+///
+/// Frontend contract (the in-app close buttons in `WindowControls` call
+/// `window.hide()` directly and bypass the native `CloseRequested` gate entirely):
+/// when this is `false` the close button must NOT hide — it must close the window
+/// (`window.close()`, which the un-installed gate lets quit the app) or minimize
+/// instead. The frontend transport is the `tray_is_reopenable` command
+/// (`commands/runtime.rs`, registered in `generate_handler!`/`build.rs`/capabilities);
+/// `WindowControls` hides on `true` and closes for real on an explicit `false`
+/// (a failed command falls back to close — hide is only sound when reopenability
+/// is confirmed; the mock answers `true`, preserving dev/preview behaviour).
+static TRAY_REOPENABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`TRAY_REOPENABLE`]: `true` only when closing/hiding Studio can be undone from
+/// a tray icon that is actually expected to be visible.
+pub fn tray_reopenable() -> bool {
+    TRAY_REOPENABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A critical startup step failed: log it, show it to the user (release GUI builds have no
+/// console to print to), then exit the process directly. Never return an `Err` for the
+/// setup hook to propagate: Tauri 2.12.5 panics on a setup-hook `Err` in its Ready
+/// handler, so the `Builder::build` exit(1) path in [`run`] never sees these failures
+/// and the user gets a panic after the dialog instead of a clean nonzero exit.
+fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) -> ! {
+    tracing::error!("startup failed while {what}: {err}");
+    eprintln!("TruongPaper could not start ({what}): {err}");
+    // Show the dialog off the setup/main thread: this runs inside the setup
+    // hook, and the macOS sheet behind `blocking_show` needs the main thread's
+    // runloop to service it — parking that thread in the blocking show waits
+    // for a dialog its own runloop can never present, so a critical startup
+    // failure would hang forever instead of informing the user. A dedicated
+    // thread owns the dialog and exits the process once it is dismissed; this
+    // thread only joins it (which returns only if the dialog thread panics or
+    // cannot be spawned) and then exits, preserving show-then-exit semantics.
+    let handle = app.handle().clone();
+    let what = what.to_string();
+    let err = err.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("truongpaper-startup-fail".into())
+        .spawn(move || {
+            {
+                use tauri_plugin_dialog::DialogExt;
+                let _ = handle
+                    .dialog()
+                    .message(format!(
+                        "TruongPaper could not start because it could not {what}:\n\n{err}\n\nPlease free up space / check permissions for its data folder, then try again."
+                    ))
+                    .title("TruongPaper")
+                    .blocking_show();
+            }
+            std::process::exit(1);
+        });
+    if let Ok(dialog_thread) = spawned {
+        let _ = dialog_thread.join();
+    }
+    std::process::exit(1);
+}
+
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let clock = StartupClock(std::time::Instant::now());
     // Studio is created hidden (tauri.conf.json), so a login start never flashes it.
-    if !std::env::args().any(|a| a == AUTOSTART_ARG) {
+    if !std::env::args_os().any(|a| a.as_os_str() == std::ffi::OsStr::new(AUTOSTART_ARG)) {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
             let _ = window.set_focus();
         }
     }
-    // Closing Studio hides it. The tray keeps running and uses it for Pause and Next.
-    if let Some(window) = app.get_webview_window("main") {
-        let studio = window.clone();
-        window.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = studio.hide();
-            }
-        });
-    }
+    // Closing Studio hides it — but only once the tray exists to reopen it from (see
+    // the tray setup below). Installing this before tray creation would strand a
+    // tray-less process with no visible window when tray creation fails.
     register_bundled_core_assets(app);
-    let (app_data_dir, moved_from) = data_dir(app)?;
-    std::fs::create_dir_all(&app_data_dir)?;
-    let conn = truongpaper_core::open_and_initialize_db(&app_data_dir.join(DB_FILE_NAME))?;
+    let (app_data_dir, moved_from) =
+        data_dir(app).unwrap_or_else(|e| startup_fail(app, "find its data folder", e));
+    std::fs::create_dir_all(&app_data_dir)
+        .unwrap_or_else(|e| startup_fail(app, "create its data folder", e));
+    let conn = truongpaper_core::open_and_initialize_db(&app_data_dir.join(DB_FILE_NAME))
+        .unwrap_or_else(|e| startup_fail(app, "open its database", e));
     if let Some(old) = &moved_from {
         match data_dir::rewrite_moved_paths(&conn, old, &app_data_dir) {
             Ok(n) => tracing::info!(
@@ -116,6 +350,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => tracing::warn!("could not update library paths after the move: {err}"),
         }
     }
+    commands::library::sweep_pending_deletes(&conn, &app_data_dir);
     clock.mark("database ready");
     let http = reqwest::Client::builder()
         .user_agent(concat!("TruongPaper/", env!("CARGO_PKG_VERSION")))
@@ -126,7 +361,31 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         // few hundred KB of JSON per refresh, a fraction of that compressed).
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(30))
-        .build()?;
+        // Redirects stay on HTTPS and on known hosts (the origin host, the photography
+        // domain, or Steam CDN suffixes): no https→http downgrade, no third-party bounce.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let host_ok = |url: &reqwest::Url| {
+                url.host_str().is_some_and(|h| {
+                    let h = h.to_ascii_lowercase();
+                    let initial = attempt.previous().first().and_then(|u| u.host_str());
+                    Some(h.as_str()) == initial.map(str::to_ascii_lowercase).as_deref()
+                        || h == "iantruongphotography.com"
+                        || h.ends_with(".iantruongphotography.com")
+                        || h.ends_with(".steamusercontent.com")
+                        || h.ends_with(".steamstatic.com")
+                        || h.ends_with(".akamaihd.net")
+                })
+            };
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if attempt.url().scheme() == "https" && host_ok(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+        .unwrap_or_else(|e| startup_fail(app, "build its HTTP client", e));
     clock.mark("http client ready");
 
     let state = AppState::new(conn, app_data_dir.clone(), http.clone());
@@ -163,12 +422,31 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .flatten()
             .unwrap_or(false);
         if !done {
-            match controls::migrate_monitor_ids(&conn, &controls::legacy_monitor_id_renames()) {
+            let renames = controls::legacy_monitor_id_renames();
+            // Guard for the retry-after-flag-failure case: if a previous launch moved
+            // everything but could not save the flag, no legacy rows are left to move
+            // and `migrate_monitor_ids` must not run again (it could otherwise move a
+            // disconnected monitor's old row onto a different monitor that inherited
+            // its GDI number). Pending means a legacy row/entry still exists.
+            let migrated = if controls::monitor_id_migration_pending(&conn, &renames) {
+                controls::migrate_monitor_ids(&conn, &renames)
+            } else {
+                Ok(0)
+            };
+            match migrated {
                 Ok(n) => {
                     if n > 0 {
                         tracing::info!("moved {n} per-display records to stable monitor ids");
                     }
-                    let _ = truongpaper_core::set_setting(&conn, "monitor_ids_migrated", &true);
+                    if let Err(err) =
+                        truongpaper_core::set_setting(&conn, "monitor_ids_migrated", &true)
+                    {
+                        // Not marked migrated: the pending check above makes the
+                        // retry on the next launch a no-op if the move itself landed.
+                        tracing::warn!(
+                            "monitor id migration flag could not be saved, will retry next launch: {err}"
+                        );
+                    }
                 }
                 Err(err) => {
                     tracing::warn!("could not move per-display records to stable ids: {err}")
@@ -189,12 +467,43 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(state);
     app.manage(photo);
     controls::listen_selected_monitor(app.handle());
-    // Rewrite an existing login item so it carries `--autostart` (older builds registered it
-    // without, which opened Studio at every sign-in).
-    if settings.lock().launch_at_login {
+    // Accent follows the primary display: a topology change can redesignate
+    // the primary with span off (no span-source change fires then), so listen
+    // for the monitors-changed broadcast and let the accent module re-drive
+    // only when the primary identity actually moved.
+    {
+        use tauri::Listener as _;
+        let accent_handle = app.handle().clone();
+        let listener_handle = accent_handle.clone();
+        accent_handle.listen(crate::desktop_host::EVENT_MONITORS_CHANGED, move |_| {
+            crate::accent::topology_changed(&listener_handle)
+        });
+    }
+    // Sync the login item to the stored setting, both ways: enabling
+    // rewrites an existing item so it carries `--autostart` (older builds
+    // registered it without, which opened Studio at every sign-in), and
+    // disabling removes a stale item left behind by a crash between the
+    // settings update's OS apply and its persist (the stored `false` must
+    // win — startup previously only ever enabled, leaving such an item
+    // enabled invisibly forever).
+    {
         use tauri_plugin_autostart::ManagerExt;
-        if let Err(err) = app.autolaunch().enable() {
-            tracing::debug!("could not refresh the login item: {err}");
+        let autolaunch = app.autolaunch();
+        // Warn, not debug: the default filter is `info`, so a debug line here
+        // would silently leave the stored `launch_at_login` diverged from the
+        // OS login item with no trace in a release log.
+        if settings.lock().launch_at_login {
+            if let Err(err) = autolaunch.enable() {
+                tracing::warn!(
+                    "could not refresh the login item (stored launch_at_login is on but \
+                     the OS entry may be stale): {err}"
+                );
+            }
+        } else if let Err(err) = autolaunch.disable() {
+            tracing::warn!(
+                "could not remove the stale login item (stored launch_at_login is off \
+                 but the OS entry may remain): {err}"
+            );
         }
     }
     clock.mark("state restored");
@@ -210,8 +519,54 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // is already setting up wgpu and decoding the first photo. Library scans, Steam sync,
     // catalog fetches and cache eviction are not started here at all: they only run when the
     // UI asks for them.
-    tray::setup_system_tray(app.handle())?;
-    controls::register_startup_hotkeys(app.handle(), &hotkeys.0, &hotkeys.1);
+    // Non-critical: a tray that cannot be created (e.g. no StatusNotifier on some Linux/macOS
+    // setups) must not abort the whole app after the render threads have already started.
+    let tray_created = match tray::setup_system_tray(app.handle()) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(
+                "system tray unavailable, continuing without it: {err}; \
+                 close-to-hide is disabled so the Studio window can still close the app"
+            );
+            false
+        }
+    };
+    // On Linux `Ok` alone does not prove a visible tray (no StatusNotifier host),
+    // so close-to-hide additionally needs the desktop-session signal above.
+    let tray_reopenable =
+        tray_created && (!cfg!(target_os = "linux") || linux_status_notifier_likely_present());
+    TRAY_REOPENABLE.store(tray_reopenable, std::sync::atomic::Ordering::Relaxed);
+    if tray_created && !tray_reopenable {
+        tracing::warn!(
+            "system tray created but no StatusNotifier host detected (Linux); \
+             close-to-hide is disabled so the Studio window can still close the app"
+        );
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        if tray_reopenable {
+            // Closing Studio hides it. The tray keeps running and uses it for Pause and Next.
+            let studio = window.clone();
+            window.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = studio.hide();
+                }
+            });
+        } else {
+            // No visible tray to reopen Studio from: destroying only the Studio
+            // window would strand a windowless process while the Web/Video
+            // wallpaper windows stay alive (Tauri exits only once every window
+            // is destroyed). Exit the app instead so all windows are torn down.
+            let studio = window.clone();
+            window.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    studio.app_handle().exit(0);
+                }
+            });
+        }
+    }
+    register_startup_hotkeys_tracked(app.handle(), &hotkeys.0, &hotkeys.1);
     power::start(app.handle());
     smart_pause::spawn(app.handle().clone(), settings, host);
     #[cfg(target_os = "windows")]
@@ -366,6 +721,9 @@ pub fn run() {
             commands::monitor::playback_set_paused,
             controls::playback_next,
             commands::monitor::monitor_set_volume,
+            commands::monitor::application_is_trusted,
+            commands::monitor::application_fingerprint,
+            commands::monitor::application_set_trusted,
             // --- Playlists, Auto-Updater & Global Settings ---
             commands::playlist::playlist_list,
             commands::playlist::playlist_save,
@@ -377,19 +735,30 @@ pub fn run() {
             commands::updater::runtime_shutdown_for_update,
             commands::updater::restart_app_after_update,
             commands::runtime::runtime_get_memory_usage,
+            commands::runtime::tray_is_reopenable,
             commands::backup::backup_export,
             commands::backup::backup_import,
             commands::backup::playlist_export,
         ])
         .build(context)
-        .expect("error while building TruongPaper Tauri application");
+        .unwrap_or_else(|err| {
+            tracing::error!("error while building TruongPaper Tauri application: {err}");
+            eprintln!("TruongPaper could not build its application ({err})");
+            std::process::exit(1);
+        });
 
     app.run(|handle, event| match event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => tray::show_studio(handle),
         tauri::RunEvent::Exit => {
             if let Some(state) = handle.try_state::<AppState>() {
-                state.shutdown_now();
+                // Await the sidecar teardown: `shutdown_now` only aborts the
+                // DepotDownloader tasks, and a child killed via `kill_on_drop` at task
+                // teardown could outlive this process and collide with the next launch.
+                // This callback runs on the event-loop thread (not a runtime worker),
+                // so `block_on` is safe here; the wait itself is bounded per sidecar
+                // in `abort_all_and_wait`.
+                tauri::async_runtime::block_on(state.shutdown_all_wallpaper_hosts());
             }
         }
         _ => {}
@@ -437,6 +806,84 @@ mod tests {
     }
 
     #[test]
+    fn startup_hotkey_failures_are_tracked_until_cleared() {
+        super::clear_startup_hotkey_failures();
+        assert!(!super::has_startup_hotkey_failures());
+        // Empty shortcuts are not failures.
+        super::record_startup_hotkey_failure("  ");
+        assert!(!super::has_startup_hotkey_failures());
+        super::record_startup_hotkey_failure("Ctrl+Alt+P");
+        super::record_startup_hotkey_failure("Ctrl+Alt+P");
+        super::record_startup_hotkey_failure("Ctrl+Alt+N");
+        assert!(super::has_startup_hotkey_failures());
+        assert_eq!(
+            super::startup_hotkey_failures(),
+            vec!["Ctrl+Alt+P".to_string(), "Ctrl+Alt+N".to_string()],
+            "failures are deduplicated, in recording order"
+        );
+        super::clear_startup_hotkey_failures();
+        assert!(!super::has_startup_hotkey_failures());
+    }
+
+    #[test]
+    fn hotkey_registration_retries_only_for_hotkey_field_updates() {
+        // Changed pair: register. Same-value save carrying hotkey fields:
+        // retry (the recorded startup-failure path). Unrelated patch: skip,
+        // so an unregistrable stored shortcut cannot block unrelated saves.
+        assert!(super::should_attempt_hotkey_registration(true, false));
+        assert!(super::should_attempt_hotkey_registration(false, true));
+        assert!(super::should_attempt_hotkey_registration(true, true));
+        assert!(!super::should_attempt_hotkey_registration(false, false));
+    }
+
+    #[test]
+    fn linux_close_to_hide_needs_a_status_notifier_desktop() {
+        for yes in [
+            "KDE",
+            "KDE-Plasma",
+            "plasmawayland",
+            "plasmax11",
+            "ubuntu-wayland",
+            "XFCE",
+            "ubuntu:GNOME",
+            "LXQt",
+            "Unity",
+        ] {
+            assert!(super::status_notifier_likely_present(yes), "{yes}");
+        }
+        // Plain GNOME has no watcher by default; Pantheon (elementary OS needs
+        // a manual wingpanel plugin) and LXDE (lxpanel is XEmbed-only, its
+        // indicator plugin optional) ship none stock; MATE's SNI defaults off
+        // and Budgie/Cinnamon/Deepin watcher presence is distro-applet
+        // dependent — all excluded (fail safe: no close-to-hide). Empty and
+        // unknown values fail safe (off) too.
+        for no in [
+            "GNOME",
+            "Pantheon",
+            "LXDE",
+            "MATE",
+            "Budgie",
+            "X-Cinnamon",
+            "Deepin",
+            // No open suffix rule: a listed prefix plus any hyphenated tail
+            // must NOT re-admit pruned flavours (`ubuntu-budgie` & friends)
+            // or unverified compounds.
+            "Ubuntu-Budgie",
+            "Ubuntu-MATE",
+            "Ubuntu-Cinnamon",
+            "Ubuntu-GNOME",
+            "KDE-Wayland",
+            "XFCE-Wayland",
+            "Unity-Greeter",
+            "",
+            "unknownde",
+            "kdenlive",
+        ] {
+            assert!(!super::status_notifier_likely_present(no), "{no}");
+        }
+    }
+
+    #[test]
     fn registered_commands_match_the_frontend_registry() {
         let listed = ipc_ts_list("IPC_COMMANDS");
         assert!(listed.len() > 50, "IPC_COMMANDS parse: {listed:?}");
@@ -445,8 +892,10 @@ mod tests {
 
     #[test]
     fn event_names_match_the_frontend_registry() {
+        // Exact set equality in both directions: every Rust EVENT_* constant (models +
+        // desktop_host + controls) and nothing else.
         let listed = ipc_ts_list("IPC_EVENTS");
-        for name in [
+        let expected: BTreeSet<String> = [
             crate::models::EVENT_WALLPAPER_CHANGED,
             crate::models::EVENT_PHOTO_QUEUE_UPDATED,
             crate::models::EVENT_SETTINGS_CHANGED,
@@ -456,9 +905,17 @@ mod tests {
             crate::models::EVENT_POLICY_STATE_CHANGED,
             crate::models::EVENT_PLAYBACK_PAUSE_CHANGED,
             crate::models::EVENT_SYSTEM_POWER,
-        ] {
-            assert!(listed.contains(name), "{name} not in IPC_EVENTS");
-        }
+            crate::desktop_host::EVENT_WALLPAPER_ERROR,
+            crate::desktop_host::EVENT_WALLPAPER_DIAGNOSTICS,
+            crate::desktop_host::EVENT_WALLPAPER_LOADED,
+            crate::desktop_host::EVENT_SPAN_UNSUPPORTED,
+            crate::desktop_host::EVENT_MONITORS_CHANGED,
+            crate::controls::EVENT_SELECTED_MONITOR,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(listed, expected);
     }
 
     #[test]
@@ -471,7 +928,10 @@ mod tests {
             .map(str::trim)
             .find(|d| d.starts_with("img-src"))
             .unwrap();
-        assert!(img_src.contains("https://*.cloudfront.net"));
+        assert!(
+            !img_src.contains("cloudfront"),
+            "no wildcard CDN tenant in img-src"
+        );
         assert!(img_src.contains("https://*.steamusercontent.com"));
         let labels: Vec<&str> = conf["app"]["windows"]
             .as_array()
@@ -551,15 +1011,15 @@ mod tests {
             "photo_retry_now",
             "photo_set_favorite",
             "photo_blacklist_and_skip",
-            "steam_account",
             "library_list_wallpapers",
             "monitors_list",
             "monitor_apply_wallpaper",
             "playback_set_paused",
             "playback_next",
-            "playlist_list",
+            "application_is_trusted",
+            "application_fingerprint",
+            "application_set_trusted",
             "settings_get",
-            "settings_update",
         ]
         .iter()
         .map(|c| format!("allow-{}", c.replace('_', "-")))

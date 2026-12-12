@@ -5,19 +5,99 @@ import type { FilterMode, MonitorInfo, PhotoItem, PhotoStatus, WallpaperItem, Wa
 export const MB = 1024 * 1024;
 export const GB = 1024 * MB;
 
+/** Rust `str::trim` set (Unicode Pattern_White_Space), as the backend trims
+ *  ids/names/keys. NOT JS `trim()`: Rust trims NEL (U+0085) but not FEFF
+ *  (U+FEFF), and JS does the opposite — a JS-trimmed comparison lets a
+ *  crafted `"\u0085<id>\u0085"` evade dedupe/overwrite checks the backend
+ *  then applies. Use for every backend-bound validation/normalization. */
+export const rustTrim = (s: string): string =>
+  s.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
+    .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '');
+
+const RUST_TRIM_CHAR = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]$/;
+
+/** Cap a name being typed by its TRIMMED (Rust) length without mutating the
+ *  raw text per keystroke: leading/internal/trailing whitespace is preserved
+ *  verbatim (trimming happens only for validation/save), and the trimmed
+ *  core is sliced to `max` code points only when it exceeds the cap — so
+ *  typing "Calm Waters" keeps the space after "Calm" instead of the
+ *  controlled value jumping to "CalmWaters". */
+export const capTrimmedLength = (raw: string, max: number): string => {
+  const cps = [...raw];
+  let lead = 0;
+  while (lead < cps.length && RUST_TRIM_CHAR.test(cps[lead])) lead += 1;
+  let trail = 0;
+  while (trail < cps.length - lead && RUST_TRIM_CHAR.test(cps[cps.length - 1 - trail])) trail += 1;
+  if (cps.length - lead - trail <= max) return raw;
+  return [
+    ...cps.slice(0, lead),
+    ...cps.slice(lead, lead + max),
+    ...(trail > 0 ? cps.slice(cps.length - trail) : []),
+  ].join('');
+};
+
 /** Album name for a photo: the real title when known, else the slug made readable. */
 export const photoAlbumTitle = (photo: { albumSlug: string }, titles?: Record<string, string>) =>
-  titles?.[photo.albumSlug] ?? photo.albumSlug.replace(/-/g, ' ');
+  // hasOwn: an absent slug like "toString" must not resolve through Object.prototype.
+  (titles && Object.hasOwn(titles, photo.albumSlug) ? titles[photo.albumSlug] : undefined)
+    ?? photo.albumSlug.replace(/-/g, ' ');
 
 const SITE = 'iantruongphotography.com';
 
-/** The album page to open: the API's link only when it points at the photography site. */
+/** Replace unpaired surrogates with U+FFFD so `encodeURIComponent` cannot throw
+ *  a URIError on a crafted slug (a lone `'\uD800'` previously escaped the
+ *  try/catch in `safeAlbumUrl` and crashed the caller). */
+function sanitizeLoneSurrogates(slug: string): string {
+  let out = '';
+  for (let i = 0; i < slug.length; i += 1) {
+    const code = slug.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = slug.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { out += slug[i] + slug[i + 1]; i += 1; }
+      else out += '\uFFFD';
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += '\uFFFD';
+    } else {
+      out += slug[i];
+    }
+  }
+  return out;
+}
+
+/** Encode an album slug for a URL path segment: never throws (lone surrogates
+ *  are replaced first), and a pure dot slug ('.'/'..') has its dots encoded so
+ *  URL normalization cannot resolve the link away from the intended album. */
+function encodeAlbumSlug(slug: string): string {
+  let encoded: string;
+  try {
+    encoded = encodeURIComponent(slug);
+  } catch {
+    encoded = encodeURIComponent(sanitizeLoneSurrogates(slug));
+  }
+  if (slug === '.' || slug === '..') encoded = encoded.replace(/\./g, '%2E');
+  return encoded;
+}
+
+/**
+ * The album page to open: only the canonical bare-host link the backend builds
+ * (`https://iantruongphotography.com/album/<slug>`, no credentials/port/query/
+ * fragment, path naming this very album) is used as-is; anything broader falls
+ * back to the canonical link built from the photo's own slug.
+ */
 export const safeAlbumUrl = (photo: { albumSlug: string; albumUrl: string }): string => {
   try {
     const url = new URL(photo.albumUrl);
-    if (url.protocol === 'https:' && (url.hostname === SITE || url.hostname.endsWith(`.${SITE}`))) return url.href;
+    if (url.protocol === 'https:' && url.hostname === SITE && url.port === ''
+      && url.username === '' && url.password === ''
+      // Lone trailing `?`/`#` serialize in href but fail the shell-open regex;
+      // treat them as absent and rebuild the canonical bare form below.
+      && (url.search === '' || url.search === '?') && (url.hash === '' || url.hash === '#')
+      && encodeAlbumSlug(photo.albumSlug) === photo.albumSlug
+      && url.pathname === `/album/${photo.albumSlug}`) {
+      return `https://${SITE}${url.pathname}`;
+    }
   } catch { /* fall through */ }
-  return `https://${SITE}/album/${encodeURIComponent(photo.albumSlug)}`;
+  return `https://${SITE}/album/${encodeAlbumSlug(photo.albumSlug)}`;
 };
 
 export function formatBytes(bytes: number): string {
@@ -46,7 +126,15 @@ export function photoPreviewSrc(photo: PhotoItem | null | undefined): string | u
   if (!photo) return undefined;
   // The browser demo supplies inline previews and has no local photo cache.
   if (photo.filePath.startsWith('data:')) return photo.filePath;
-  return `${convertFileSrc(photo.id, 'photo-preview')}?v=${photo.downloadedAt}`;
+  // Guarded like `wallpaperPreviewSrc`/`toAssetUrl`: without the Tauri bridge,
+  // convertFileSrc throws instead of returning a usable URL.
+  try {
+    const internals = (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } }).__TAURI_INTERNALS__;
+    if (!internals || typeof internals.convertFileSrc !== 'function') return photo.filePath;
+    return `${convertFileSrc(photo.id, 'photo-preview')}?v=${photo.downloadedAt}`;
+  } catch {
+    return photo.filePath;
+  }
 }
 
 /**
@@ -57,9 +145,15 @@ export function wallpaperPreviewSrc(item: Pick<WallpaperItem, 'wallpaperId' | 'p
   if (!item?.previewPath) return undefined;
   // The browser demo and remote previews pass through unchanged.
   if (/^(https?:|data:|blob:)/i.test(item.previewPath)) return item.previewPath;
-  const internals = (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } }).__TAURI_INTERNALS__;
-  if (!internals || typeof internals.convertFileSrc !== 'function') return item.previewPath;
-  return `${convertFileSrc(item.wallpaperId, 'wallpaper-preview')}?v=${item.bytes}`;
+  // Guarded like `photoPreviewSrc`/`toAssetUrl`: without the Tauri bridge,
+  // convertFileSrc throws instead of returning a usable URL.
+  try {
+    const internals = (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } }).__TAURI_INTERNALS__;
+    if (!internals || typeof internals.convertFileSrc !== 'function') return item.previewPath;
+    return `${convertFileSrc(item.wallpaperId, 'wallpaper-preview')}?v=${item.bytes}`;
+  } catch {
+    return item.previewPath;
+  }
 }
 
 /**
@@ -148,7 +242,14 @@ export const PLAYLIST_MODE_LABEL = {
   mixed: 'Photos + wallpapers',
 } as const;
 
-export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+/** Default plural: consonant+y -> ies (entry -> entries), sibilant endings
+ *  -> es (class -> classes), everything else -> +s. An explicit `many`
+ *  always wins. */
+export const plural = (n: number, one: string, many?: string) => {
+  const form = many ?? (/[^aeiou\s]y$/i.test(one) ? `${one.slice(0, -1)}ies`
+    : /(?:s|x|z|ch|sh)$/i.test(one) ? `${one}es` : `${one}s`);
+  return `${n} ${n === 1 ? one : form}`;
+};
 
 /** Shown in Photography and the tray while the photo service is unreachable. */
 export const OFFLINE_NOTICE = 'Offline - showing cached photos';

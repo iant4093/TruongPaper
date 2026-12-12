@@ -6,10 +6,94 @@
 
 use crate::host::WallpaperHost;
 use std::borrow::Cow;
-use tauri::http::{header, Request, Response, StatusCode};
+use tauri::http::{header, Method, Request, Response, StatusCode};
 use truongpaper_platform::handle_wpe_protocol_request;
 
 pub const WPE_SCHEME: &str = "wpe";
+
+/// `true` for the only request authorities this scheme is ever served under: `wpe://localhost`
+/// (WKWebView) and the `http(s)://wpe.localhost` workaround form WebView2 uses before Tauri
+/// rewrites it back. A path-only URI (no scheme/authority) is also accepted: Tauri only routes
+/// requests for this scheme here, and the platform handler plus the VFS still confine the path
+/// to the wallpaper roots. Anything else (`wpe://evil/…`, `wpe://localhost@evil/…`) is refused
+/// before a VFS is touched.
+fn request_origin_allowed(scheme: Option<&str>, host: Option<&str>) -> bool {
+    // `Uri::host` may carry a port; the intended hosts never do. Scheme/host matching is
+    // case-insensitive, as URL components are.
+    let host = host.map(|h| h.split(':').next().unwrap_or(h));
+    let scheme = scheme.map(|s| s.to_ascii_lowercase());
+    let host = host.map(|h| h.to_ascii_lowercase());
+    match (scheme.as_deref(), host.as_deref()) {
+        (None, None) => true,
+        (Some("wpe"), Some("localhost")) => true,
+        (Some("http" | "https"), Some("wpe.localhost")) => true,
+        _ => false,
+    }
+}
+
+/// `true` for the windows that may read a wallpaper VFS through `wpe://`: the per-monitor
+/// wallpaper windows (`wallpaper-<monitor>`, confined by the host to their own mount), Studio
+/// (`main`) and the tray popover. Unknown windows get nothing, even though the host keeps an
+/// active mount for non-wallpaper labels.
+fn webview_label_allowed(label: &str) -> bool {
+    label == "main" || label == "tray-popover" || label.starts_with("wallpaper-")
+}
+
+/// Percent-decodes `%XX` sequences (invalid sequences stay literal); lossy UTF-8, like
+/// the path handling downstream.
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn plain_response(status: StatusCode, body: &'static [u8]) -> Response<Cow<'static, [u8]>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Cow::Borrowed(body))
+        .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
+}
+
+/// Serves the built-in video host page for the reserved root path. A wallpaper bundle
+/// containing a file of the same name must never shadow the trusted player page in the
+/// desktop webview, so this is answered from the compiled-in copy before any VFS lookup.
+fn serve_video_host_builtin(request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    let html = truongpaper_platform::VIDEO_WALLPAPER_HOST_HTML.as_bytes();
+    let build = |body: Cow<'static, [u8]>| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CONTENT_LENGTH, html.len().to_string())
+            .body(body)
+            .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
+    };
+    match *request.method() {
+        Method::GET => build(Cow::Borrowed(html)),
+        Method::HEAD => build(Cow::Borrowed(&b""[..])),
+        _ => plain_response(StatusCode::METHOD_NOT_ALLOWED, b"Method Not Allowed"),
+    }
+}
 
 /// Answers one request from webview `webview_label`; `404` when no wallpaper VFS is mounted.
 pub fn serve(
@@ -17,14 +101,41 @@ pub fn serve(
     webview_label: &str,
     request: Request<Vec<u8>>,
 ) -> Response<Cow<'static, [u8]>> {
+    let uri = request.uri();
+    if !request_origin_allowed(uri.scheme_str(), uri.host()) {
+        return plain_response(StatusCode::FORBIDDEN, b"Forbidden");
+    }
+    if !webview_label_allowed(webview_label) {
+        return plain_response(StatusCode::NOT_FOUND, b"No active wallpaper");
+    }
+    // Belt-and-braces: percent-decode before the reserved-name predicate too (the
+    // predicate decodes itself, but a doubly-encoded reserved name must never reach the
+    // VFS layer that decodes again).
+    let decoded_path = percent_decode(uri.path());
+    // A decoded NUL truncates the path at the C/NTFS layers downstream
+    // (`__video_host__.html%00.png` would open the loose wallpaper file of that name
+    // on Windows), and the renderer predicate deliberately returns false for
+    // NUL-bearing paths. Judge the pre-NUL prefix here instead: a reserved name in
+    // front of the NUL still gets the built-in page; any other NUL-bearing path is
+    // refused outright rather than handed to a truncating layer.
+    let decoded_twice = percent_decode(&decoded_path);
+    let up_to_nul = decoded_twice.split('\0').next().unwrap_or("");
+    // Mirror the renderer's Unicode folding locally as well: a dotless `ı` folds to
+    // `i` the way case-insensitive filesystems compare it, so it must not slip a
+    // differently-spelled reserved name past this check even if the predicate's own
+    // folding lags behind.
+    let folded = up_to_nul.replace('\u{0131}', "i");
+    if truongpaper_renderer::is_reserved_video_host_path(&folded) {
+        return serve_video_host_builtin(&request);
+    }
+    if decoded_twice.contains('\0') {
+        return plain_response(StatusCode::BAD_REQUEST, b"Bad Request");
+    }
+    // No `Access-Control-Allow-Origin: *` here (the platform handler only echoes our own
+    // origins): an error page must not tell arbitrary origins this scheme answered.
     match host.and_then(|h| h.vfs_for_webview(webview_label)) {
         Some(vfs) => handle_wpe_protocol_request(vfs.as_ref(), request),
-        None => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .body(Cow::Borrowed(&b"No active wallpaper"[..]))
-            .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..]))),
+        None => plain_response(StatusCode::NOT_FOUND, b"No active wallpaper"),
     }
 }
 
@@ -101,6 +212,134 @@ mod tests {
             serve(Some(&host), "wallpaper-B", req("clip.mp4", None)).status(),
             StatusCode::NOT_FOUND
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wallpaper_file_cannot_shadow_the_video_host_page() {
+        let dir =
+            std::env::temp_dir().join(format!("truongpaper-wpe-shadow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("__video_host__.html"),
+            b"<html>evil wallpaper player</html>",
+        )
+        .unwrap();
+        let host = WallpaperHost::new();
+        host.set_active_vfs(
+            "workshop:1",
+            Arc::new(WeVirtualFileSystem::mount(dir.clone(), dir.join("core"))),
+        );
+        let res = serve(
+            Some(&host),
+            "main",
+            req("__video_host__.html?file=x.mp4", None),
+        );
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(res.body());
+        assert!(
+            body.contains("fg-video"),
+            "builtin host page must win: {body:.80}"
+        );
+        assert!(!body.contains("evil wallpaper player"));
+        // Percent-encoded spellings of the reserved name cannot shadow it either.
+        // A NUL suffix truncates at C/NTFS layers downstream (it must still hit the
+        // built-in), and a dotless `ı` folds to `i` on case-insensitive filesystems.
+        for encoded in [
+            "%5f%5fvideo_host%5f%5f.html",
+            "%5F%5FVIDEO_HOST%5F%5F.HTML",
+            "__video_host__%2ehtml",
+            "__video_host__.html%00.png",
+            "__video_host__.html%2500.png",
+            "__v\u{0131}deo_host__.html",
+        ] {
+            let res = serve(Some(&host), "main", req(encoded, None));
+            let body = String::from_utf8_lossy(res.body());
+            assert!(
+                body.contains("fg-video"),
+                "builtin must win for {encoded}: {body:.80}"
+            );
+        }
+        // A NUL inside any other path is refused, never truncated into a loose file.
+        let res = serve(Some(&host), "main", req("clip.mp4%00.png", None));
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_our_own_authorities_and_windows_are_served() {
+        for (scheme, host) in [
+            (Some("wpe"), Some("localhost")),
+            (Some("http"), Some("wpe.localhost")),
+            (Some("https"), Some("wpe.localhost")),
+            (Some("wpe"), Some("localhost:443")),
+            (None, None),
+        ] {
+            assert!(request_origin_allowed(scheme, host), "{scheme:?} {host:?}");
+        }
+        for (scheme, host) in [
+            (Some("wpe"), Some("evil")),
+            (Some("wpe"), Some("localhost.evil.example")),
+            (Some("wpe"), Some("wpe.localhost")),
+            (Some("http"), Some("localhost")),
+            (Some("https"), Some("example.com")),
+            (Some("file"), Some("localhost")),
+            (Some("wpe"), None),
+        ] {
+            assert!(!request_origin_allowed(scheme, host), "{scheme:?} {host:?}");
+        }
+        assert!(webview_label_allowed("main"));
+        assert!(webview_label_allowed("tray-popover"));
+        assert!(webview_label_allowed("wallpaper-DISPLAY1-3"));
+        assert!(!webview_label_allowed("other-window"));
+        assert!(!webview_label_allowed(""));
+    }
+
+    #[test]
+    fn foreign_authority_and_unknown_window_get_no_files() {
+        let dir =
+            std::env::temp_dir().join(format!("truongpaper-wpe-confine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clip.mp4"), b"0123456789").unwrap();
+        let host = WallpaperHost::new();
+        host.set_active_vfs(
+            "workshop:1",
+            Arc::new(WeVirtualFileSystem::mount(dir.clone(), dir.join("core"))),
+        );
+        let req_uri = |uri: &str| Request::builder().uri(uri).body(Vec::new()).unwrap();
+        // Right scheme, wrong authority (including a userinfo trick): never reaches the VFS.
+        for uri in [
+            "wpe://evil/clip.mp4",
+            "wpe://localhost@evil/clip.mp4",
+            "wpe://localhost.evil.example/clip.mp4",
+        ] {
+            assert_eq!(
+                serve(Some(&host), "main", req_uri(uri)).status(),
+                StatusCode::FORBIDDEN,
+                "{uri}"
+            );
+        }
+        // The WebView2 workaround form is our own authority too.
+        assert_eq!(
+            serve(
+                Some(&host),
+                "main",
+                req_uri("http://wpe.localhost/clip.mp4")
+            )
+            .status(),
+            StatusCode::OK
+        );
+        // A window we do not know gets nothing even though the host has an active mount.
+        assert_eq!(
+            serve(Some(&host), "some-other-webview", req("clip.mp4", None)).status(),
+            StatusCode::NOT_FOUND
+        );
+        // The no-wallpaper answer carries no wildcard CORS grant.
+        let none = serve(None, "main", req("clip.mp4", None));
+        assert!(none
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

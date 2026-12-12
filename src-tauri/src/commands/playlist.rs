@@ -3,8 +3,9 @@
 use crate::commands::monitor::{apply_source, lock_monitor_apply};
 use crate::commands::photo::PhotoServiceState;
 use crate::db;
-use crate::models::{Playlist, WallpaperSource};
+use crate::models::{Playlist, PlaylistItem, WallpaperSource};
 use crate::state::AppState;
+use std::collections::BTreeSet;
 use tauri::{AppHandle, State};
 
 #[tauri::command]
@@ -35,27 +36,365 @@ pub async fn playlist_delete(
     photo: State<'_, PhotoServiceState>,
     playlist_id: String,
 ) -> Result<(), String> {
+    // Entry gate: the delete rewrites persisted sources and then applies the Photo API
+    // fallback to affected displays — neither may happen in the updater install window.
+    crate::commands::updater::ensure_not_updater_shutdown()?;
+    // Capture the playlist's Workshop items before the row goes: the second
+    // pass below visits monitors with an apply for one of those wallpapers
+    // still in flight (`pending_apply_monitors_for_wallpapers`), which the
+    // DB snapshot inside `delete_playlist` cannot see (a first-time apply
+    // that read the playlist before the delete, is still building its
+    // runtime, and has persisted/installed nothing yet).
+    let pending_item_ids: Vec<String> = {
+        let conn = state.db.lock();
+        db::get_playlist(&conn, &playlist_id)
+            .ok()
+            .flatten()
+            .map(|playlist| {
+                playlist
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        PlaylistItem::Workshop { wallpaper_id } => Some(wallpaper_id.clone()),
+                        PlaylistItem::PhotoApiDraw => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let affected = {
         let conn = state.db.lock();
         db::delete_playlist(&conn, &playlist_id)?
     };
     crate::scheduler::invalidate_playlist_cache();
-    for monitor_id in affected {
-        let res = {
-            let _apply = lock_monitor_apply(&monitor_id).await;
-            apply_source(
-                &app,
-                &state,
-                &photo,
-                &monitor_id,
-                &WallpaperSource::PhotoApi,
-            )
-            .await
-        };
-        if let Err(err) = res {
-            tracing::warn!("playlist_delete: cannot refresh {monitor_id}: {err}");
+    let deleted_source = WallpaperSource::Playlist {
+        playlist_id: playlist_id.clone(),
+    };
+    let mut first_error: Option<String> = None;
+    // Two passes over the same per-monitor fallback below: the first visits
+    // the DB snapshot `delete_playlist` returned; the second re-derives
+    // candidates at delete completion (persisted sources, host runtimes,
+    // in-flight pending applies) so a concurrent first-time apply that
+    // landed after the snapshot — persisting + installing
+    // `Playlist{deleted}` while this delete worked through the first
+    // list — is visited too instead of resurrecting after `Ok`.
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut pass_monitors: Vec<String> = affected;
+    for pass in 0..2 {
+        if pass == 1 {
+            let mut candidates: BTreeSet<String> = BTreeSet::new();
+            // A sources-read failure must fail closed like the per-monitor
+            // reads below: swallowing it here would miss a resurrected
+            // deleted source, visit nothing, and return `Ok` while the
+            // dangling playlist source stays persisted.
+            match db::monitor_sources(&state.db.lock()) {
+                Ok(sources) => {
+                    for (monitor_id, source) in sources {
+                        if source == deleted_source {
+                            candidates.insert(monitor_id);
+                        }
+                    }
+                }
+                Err(err) => {
+                    first_error.get_or_insert_with(|| {
+                        format!("could not read the display sources: {err}")
+                    });
+                }
+            }
+            for (monitor_id, _) in state.host.monitors_snapshot() {
+                // Only the *drawn* entry counts (installed attribution):
+                // a span-shadowed own entry carrying a stale deleted
+                // source is not what this display shows, and visiting it
+                // for a resurrect check would clobber the newer routed
+                // apply it actually draws.
+                let drawn = state.host.routed_entry_id(&monitor_id);
+                if state
+                    .host
+                    .monitor(&drawn)
+                    .is_some_and(|rt| rt.source == deleted_source)
+                {
+                    candidates.insert(monitor_id);
+                }
+            }
+            candidates.extend(
+                crate::commands::monitor::pending_apply_monitors_for_wallpapers(&pending_item_ids),
+            );
+            // First-time playlist applies register at apply start (before
+            // the first-playable scan and for PhotoApiDraw items too, which
+            // never register a workshop pending guard): those monitors are
+            // visited here so locking them waits the apply out instead of
+            // the delete returning Ok while it persists a dangling source.
+            candidates.extend(
+                crate::commands::monitor::pending_apply_monitors_for_playlist(&playlist_id),
+            );
+            pass_monitors = candidates
+                .into_iter()
+                .filter(|monitor_id| !visited.contains(monitor_id))
+                .collect();
+            if pass_monitors.is_empty() {
+                break;
+            }
         }
-        crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+        for monitor_id in &pass_monitors {
+            visited.insert(monitor_id.clone());
+            // Per-iteration gate (the entry gate above is not enough): the updater window
+            // can open while this delete works through the affected displays, and the
+            // PhotoApi fallback below must not spawn a photo/runtime into it. The photo
+            // spawn points are gated too; this stops the loop promptly instead.
+            if let Err(err) = crate::commands::updater::ensure_not_updater_shutdown() {
+                first_error.get_or_insert(err);
+                break;
+            }
+            let res = {
+                let _apply = lock_monitor_apply(monitor_id).await;
+                // In-lock updater recheck: the window can open while this delete waits on
+                // the apply lock (the per-iteration gate above ran before the wait), and
+                // the PhotoApi fallback below must not spawn into it. Recorded and
+                // continued: the next iteration's gate then breaks the loop.
+                if let Err(err) = crate::commands::updater::ensure_not_updater_shutdown() {
+                    first_error.get_or_insert(err);
+                    continue;
+                }
+                // Re-check under the lock: a user apply that landed after the DB rewrite (while
+                // this delete waited on the lock) must not be clobbered with the Photo API.
+                let current = {
+                    let conn = state.db.lock();
+                    db::monitor_sources(&conn).and_then(|mut s| {
+                        Ok((
+                            s.remove(monitor_id),
+                            db::get_playlist(&conn, &playlist_id)?.is_some(),
+                        ))
+                    })
+                };
+                // A DB read failure must surface like any other refresh failure, not be
+                // swallowed as "not the fallback" and silently skipped.
+                if let Err(err) = &current {
+                    first_error.get_or_insert_with(|| {
+                        format!("could not read the display sources: {err}")
+                    });
+                    continue;
+                }
+                let still_fallback = match &current {
+                    Ok((cur, _playlist_exists)) => crate::scheduler::planned_source_is_current(
+                        cur.as_ref(),
+                        &WallpaperSource::PhotoApi,
+                    ),
+                    Err(_) => false,
+                };
+                // An in-flight apply of the playlist being deleted can land after
+                // the DB rewrite above (it read the playlist before the delete and
+                // persisted/installed `Playlist{deleted}` while this delete waited
+                // on the apply lock), resurrecting a dangling source. That is not a
+                // newer user choice: the playlist row is gone (a recreated playlist
+                // reusing the id is the only legitimate `Playlist{deleted}` source,
+                // hence the existence check), so fall back to photos for it exactly
+                // as for the still-fallback case. The host runtime is checked too
+                // (own and routed entries) in case the resurrecting apply installed
+                // its runtime without the DB source surviving the rewrite. The
+                // routed entry is the *installed* attribution
+                // (`routed_entry_id`: the entry this display actually draws
+                // from), not the apply-time `route_apply` decision, which
+                // ignores a pinned per-display Web/Video/Application runtime —
+                // a spanned secondary that gained such a pinned runtime after
+                // the delete would otherwise falsely resurrect via the span
+                // source's stale deleted-playlist entry and be overwritten
+                // with the Photo API.
+                // Only the *drawn* entry's source counts toward the runtime
+                // half of this check (installed attribution, as in the
+                // second-pass candidate scan above): the monitor's own entry
+                // can be a span-shadowed stale `Playlist{deleted}` that this
+                // display does not draw — firing on it would clobber the
+                // newer routed persisted apply with PhotoApi. When the own
+                // entry IS the drawn entry (no span, or pinned per-display),
+                // `routed_entry_id` returns it and this checks it exactly as
+                // before.
+                let drawn_deleted = match &current {
+                    Ok((_, playlist_exists)) if !playlist_exists => {
+                        let drawn = state.host.routed_entry_id(monitor_id);
+                        state
+                            .host
+                            .monitor(&drawn)
+                            .is_some_and(|rt| rt.source == deleted_source)
+                    }
+                    _ => false,
+                };
+                let resurrects_deleted = match &current {
+                    Ok((cur, playlist_exists)) if !playlist_exists => {
+                        let candidate = cur.as_ref() == Some(&deleted_source) || drawn_deleted;
+                        if !candidate {
+                            false
+                        } else {
+                            // Require the persisted source to *still* be the
+                            // deleted playlist, rechecked under a fresh DB
+                            // lock (exactly like the disconnected branch
+                            // below): the drawn-runtime disjunct alone must
+                            // not fire when the persisted source is a newer
+                            // non-PhotoApi choice — a backup import writes
+                            // the DB only and queues a refresh, so the
+                            // display still draws the deleted playlist while
+                            // the newer choice already persists; resurrecting
+                            // on the stale drawn runtime would apply/persist
+                            // PhotoApi over that newer choice in the live
+                            // branch below. A DB error here surfaces like
+                            // any other refresh failure instead of silently
+                            // skipping (or clobbering).
+                            let conn = state.db.lock();
+                            let still_deleted = db::monitor_sources(&conn)
+                                .and_then(|sources| {
+                                    Ok(sources.get(monitor_id) == Some(&deleted_source))
+                                })
+                                .and_then(|is_deleted| {
+                                    db::get_playlist(&conn, &playlist_id)
+                                        .map(|playlist| (is_deleted, playlist.is_none()))
+                                });
+                            match still_deleted {
+                                Ok((true, true)) => true,
+                                Ok(_) => false,
+                                Err(err) => {
+                                    let msg = format!(
+                                        "could not verify the persisted source still names \
+                                         the deleted playlist: {err}"
+                                    );
+                                    first_error.get_or_insert_with(|| msg.clone());
+                                    tracing::warn!("playlist_delete: {msg}");
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+                if !still_fallback && !resurrects_deleted {
+                    continue;
+                }
+                // Disconnected displays need no host draw: the DB rewrite
+                // above already persists the PhotoApi fallback for them,
+                // and a real photo draw would only spend download budget
+                // and history, create a phantom host entry, and reset the
+                // rotation timer for a display that is not there (it
+                // restores on reconnect). A racing apply that repersisted
+                // the deleted playlist is still rewritten to PhotoApi in
+                // the DB, without touching the host.
+                let is_live = crate::commands::monitor::live_monitors(&app)
+                    .iter()
+                    .any(|m| &m.id == monitor_id);
+                // Span-shadowed secondaries are DB-only too: this monitor's
+                // own persisted source was rewritten to PhotoApi by the
+                // delete, but what it *draws* is the span source's entry —
+                // a live PhotoApi apply here would route onto that entry
+                // and overwrite the spanned wallpaper. The rewrite (for the
+                // resurrect case) happens in the DB branch below; the span
+                // source's own visit owns the drawn entry.
+                let span_shadowed = state.host.routed_entry_id(monitor_id) != *monitor_id;
+                if !is_live || span_shadowed {
+                    if resurrects_deleted {
+                        let conn = state.db.lock();
+                        // Only rewrite the persisted source when it is
+                        // *still* the deleted playlist (rechecked under
+                        // this lock): a newer persisted choice (e.g. a
+                        // routed apply that landed after the snapshot
+                        // above) must never be overwritten with PhotoApi
+                        // on a disconnected display. A DB error on either
+                        // read fails closed: surface it instead of
+                        // treating "unknown" as "not still deleted" and
+                        // returning Ok with the dangling playlist source
+                        // persisted (a later restore would fail on it).
+                        let still_deleted = db::monitor_sources(&conn)
+                            .and_then(
+                                |sources| Ok(sources.get(monitor_id) == Some(&deleted_source)),
+                            )
+                            .and_then(|is_deleted| {
+                                db::get_playlist(&conn, &playlist_id)
+                                    .map(|playlist| (is_deleted, playlist.is_none()))
+                            });
+                        match still_deleted {
+                            Ok((true, true)) => {
+                                if let Err(err) = db::set_monitor_source(
+                                    &conn,
+                                    monitor_id,
+                                    &WallpaperSource::PhotoApi,
+                                ) {
+                                    first_error.get_or_insert_with(|| {
+                                        format!(
+                                            "could not persist the photo fallback for a disconnected display: {err}"
+                                        )
+                                    });
+                                }
+                                Ok(())
+                            }
+                            Ok(_) => Ok(()),
+                            Err(err) => {
+                                let msg = format!(
+                                    "could not verify the persisted source for a disconnected display: {err}"
+                                );
+                                first_error.get_or_insert_with(|| msg.clone());
+                                Err(msg)
+                            }
+                        }
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    let res =
+                        apply_source(&app, &state, &photo, monitor_id, &WallpaperSource::PhotoApi)
+                            .await;
+                    if res.is_err() {
+                        // The failed fallback must not leave the deleted
+                        // playlist persisted: `show_photo`'s rollback can
+                        // re-persist the previous `Playlist{deleted}`
+                        // source over the delete's PhotoApi rewrite,
+                        // resurrecting a dangling source (stuck: every
+                        // later apply fails "not found"). Persist the
+                        // safe PhotoApi fallback instead; the failure
+                        // itself is still surfaced below, so a
+                        // scheduler/UI retry stays possible.
+                        let conn = state.db.lock();
+                        let persisted_deleted = db::monitor_sources(&conn)
+                            .map(|s| s.get(monitor_id) == Some(&deleted_source))
+                            .unwrap_or(false)
+                            && db::get_playlist(&conn, &playlist_id)
+                                .map(|p| p.is_none())
+                                .unwrap_or(false);
+                        if persisted_deleted {
+                            if let Err(err) = db::set_monitor_source(
+                                &conn,
+                                monitor_id,
+                                &WallpaperSource::PhotoApi,
+                            ) {
+                                tracing::warn!(
+                                    "playlist_delete: could not persist the photo fallback \
+                                     for {monitor_id} after a failed refresh: {err}"
+                                );
+                            }
+                        }
+                    }
+                    // Only a successful refresh restarts the monitor's rotation timer/playlist
+                    // position; noting a failed one would hide the failure behind a reset.
+                    // Noted here, inside the `_apply` guard's scope: the scheduler
+                    // contract requires the generation bump to land before the apply
+                    // lock is released, or a waiting scheduled draw could recheck the
+                    // pre-bump generation and overwrite this refresh.
+                    if res.is_ok() {
+                        crate::scheduler::note_manual_rotation(Some(monitor_id), true);
+                    }
+                    res
+                }
+            };
+            match res {
+                Ok(()) => {}
+                Err(err) => {
+                    tracing::warn!("playlist_delete: cannot refresh {monitor_id}: {err}");
+                    first_error.get_or_insert_with(|| {
+                        format!("a display could not switch to photos: {err}")
+                    });
+                }
+            }
+        }
     }
-    Ok(())
+    match first_error {
+        // The playlist row is already deleted and persisted sources already fall back to
+        // photos; surface the refresh failure instead of claiming full success.
+        Some(err) => Err(format!("Playlist deleted, but {err}")),
+        None => Ok(()),
+    }
 }

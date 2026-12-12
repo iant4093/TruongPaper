@@ -1,6 +1,6 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Images, Search, X } from 'lucide-react';
-import { isCancelMessage, useAppStore, type SteamDownloadProgress } from '../../store/useAppStore';
+import { compareWallpapers, isCancelMessage, useAppStore, type SteamDownloadProgress } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
 import { WALLPAPER_TYPE_LABEL, OFFLINE_NOTICE, offlinePhotosForDisplay, photoPreviewSrc, plural, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
@@ -9,7 +9,8 @@ import { Dropdown } from '../Dropdown';
 import { LocalImport } from '../LocalImport';
 import { ViewHeader, SegmentedControl } from '../ui';
 import { VirtualGrid } from '../VirtualGrid';
-import { DownloadCard, WallpaperCard } from '../WallpaperCard';
+import { DownloadCard, WallpaperCard, clearDownloadCancelling, clearDownloadRetrying, getCancellingDownloadsSnapshot, isDownloadCancelling, isDownloadRetrying, markDownloadCancelling, markDownloadRetrying, useCancellingDownloads, useRetryingDownloads } from '../WallpaperCard';
+import { ensureApplicationTrusted } from '../applicationTrust';
 
 type LibraryFilter = 'all' | 'favorites' | 'playlists' | WallpaperType;
 
@@ -21,9 +22,9 @@ const TYPE_FILTERS = [
   ['application', 'Applications'],
 ] as const satisfies ReadonlyArray<readonly [WallpaperType, string]>;
 
-export type LibrarySort = 'recent' | 'name' | 'size' | 'type';
+export type LibrarySort = 'title_desc' | 'name' | 'size' | 'type';
 const SORT_OPTIONS = [
-  ['recent', 'Recently added'],
+  ['title_desc', 'Title Z–A'],
   ['name', 'Name'],
   ['size', 'Size'],
   ['type', 'Type'],
@@ -37,34 +38,50 @@ interface LibraryPrefs { filter: LibraryFilter; sort: LibrarySort }
 
 // The search text is deliberately not remembered: a leftover query makes the library look empty.
 function loadPrefs(): LibraryPrefs {
-  const defaults: LibraryPrefs = { filter: 'all', sort: 'recent' };
+  const defaults: LibraryPrefs = { filter: 'all', sort: 'title_desc' };
   try {
-    const raw = JSON.parse(localStorage.getItem(LIBRARY_PREFS_KEY) ?? 'null') as Partial<LibraryPrefs> | null;
+    const raw = JSON.parse(localStorage.getItem(LIBRARY_PREFS_KEY) ?? 'null') as Partial<LibraryPrefs> & { sort?: string } | null;
     if (!raw) return defaults;
+    const FILTERS: LibraryFilter[] = ['all', 'favorites', 'playlists', 'photo', 'scene', 'video', 'web', 'application'];
+    const rawSort: string | undefined = raw.sort;
     return {
-      filter: typeof raw.filter === 'string' ? (raw.filter as LibraryFilter) : defaults.filter,
-      sort: SORT_OPTIONS.some(([key]) => key === raw.sort) ? (raw.sort as LibrarySort) : defaults.sort,
+      filter: FILTERS.includes(raw.filter as LibraryFilter) ? (raw.filter as LibraryFilter) : defaults.filter,
+      // 'recent' was the old name for this same title-reverse order.
+      sort: rawSort === 'recent' ? 'title_desc'
+        : SORT_OPTIONS.some(([key]) => key === rawSort) ? (rawSort as LibrarySort) : defaults.sort,
     };
   } catch {
     return defaults;
   }
 }
 
-/** Match against title, type (id and label) and Workshop id. */
+/** Match against title, type (id and label, singular and plural) and Workshop id. */
 export function matchesLibrarySearch(w: WallpaperItem, search: string): boolean {
   if (!search) return true;
-  return [w.title, w.type, WALLPAPER_TYPE_LABEL[w.type], w.workshopId ?? '']
+  const label = WALLPAPER_TYPE_LABEL[w.type];
+  return [w.title, w.type, `${w.type}s`, label, `${label}s`, w.workshopId ?? '', w.wallpaperId]
     .some((field) => field.toLowerCase().includes(search));
 }
 
-/** The backend lists wallpapers oldest first, so "recent" reverses that order. */
+/** No timestamp exists on library items, so the default order is honestly title Z–A:
+ *  the backend lists titles A–Z and this reverses that order. */
 export function sortLibrary(items: WallpaperItem[], sort: LibrarySort): WallpaperItem[] {
-  const byName = (a: WallpaperItem, b: WallpaperItem) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' });
+  // Backend title order (ASCII NOCASE, wallpaperId code-unit tie-break) —
+  // NOT localeCompare, whose Unicode collation reorders titles the backend
+  // fold puts elsewhere and breaks the A–Z/Z–A exact-reverse guarantee.
+  const byName = compareWallpapers;
+  const byTypeLabel = (a: WallpaperItem, b: WallpaperItem): number => {
+    const aa = WALLPAPER_TYPE_LABEL[a.type].replace(/[A-Z]/g, (c) => c.toLowerCase());
+    const bb = WALLPAPER_TYPE_LABEL[b.type].replace(/[A-Z]/g, (c) => c.toLowerCase());
+    return aa < bb ? -1 : aa > bb ? 1 : 0;
+  };
   switch (sort) {
     case 'name': return [...items].sort(byName);
     case 'size': return [...items].sort((a, b) => b.bytes - a.bytes || byName(a, b));
-    case 'type': return [...items].sort((a, b) => WALLPAPER_TYPE_LABEL[a.type].localeCompare(WALLPAPER_TYPE_LABEL[b.type]) || byName(a, b));
-    default: return [...items].reverse();
+    case 'type': return [...items].sort((a, b) => byTypeLabel(a, b) || byName(a, b));
+    // Exact reverse of the A–Z order (negated total comparator), whatever
+    // order the caller handed the items in.
+    default: return [...items].sort((a, b) => -byName(a, b));
   }
 }
 
@@ -94,7 +111,11 @@ export const AllWallpapersView: React.FC<{
   const downloadWorkshopItem = useAppStore((s) => s.downloadWorkshopItem);
   const cancelWorkshopDownload = useAppStore((s) => s.cancelWorkshopDownload);
   const dismissDownload = useAppStore((s) => s.dismissDownload);
-  const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
+  const refreshAll = useAppStore((s) => s.refreshAll);
+  // Cancelling marks live in the shared registry (WallpaperCard), like the
+  // retrying downloads below: a remount mid-cancel still shows "Cancelling…"
+  // and disables the duplicate cancel instead of resetting to a local set.
+  const cancelling = useCancellingDownloads();
   const [prefs] = useState(loadPrefs);
   const [selectedFilter, setFilter] = useState<LibraryFilter>(prefs.filter);
   const [query, setQuery] = useState('');
@@ -117,62 +138,432 @@ export const AllWallpapersView: React.FC<{
     [currentPhoto, photoStatus, activeMonitor, matchOrientation],
   );
   /** A playlist tile shows its first wallpaper, or the current photo for photo-only lists. */
-  const playlistPreview = (playlist: Playlist) => {
-    const first = playlist.items.find((i) => i.kind === 'workshop');
-    const item = first && first.kind === 'workshop' ? wallpapers.find((w) => w.wallpaperId === first.wallpaperId) : undefined;
-    return wallpaperPreviewSrc(item) ?? photoPreview;
-  };
+  const playlistPreviews = useMemo(() => {
+    const map = new Map<string, string | undefined>();
+    // One id→item index for the whole memo (was a `wallpapers.find` per
+    // playlist item: O(playlists × items × wallpapers) on every change).
+    const byId = new Map(wallpapers.map((w) => [w.wallpaperId, w] as const));
+    for (const playlist of playlists) {
+      // First usable workshop item: skip missing wallpapers and ones with no preview.
+      let preview: string | null | undefined;
+      for (const i of playlist.items) {
+        if (i.kind !== 'workshop') continue;
+        const item = byId.get(i.wallpaperId);
+        preview = wallpaperPreviewSrc(item);
+        if (preview) break;
+      }
+      // The photo fallback is only for photo-only playlists: a workshop or
+      // mixed playlist whose items are missing shows the placeholder.
+      map.set(playlist.playlistId, preview ?? (playlist.mode === 'photos_only' ? photoPreview : undefined));
+    }
+    return map;
+  }, [playlists, wallpapers, photoPreview]);
   const installedTypes = useMemo(() => new Set(wallpapers.map((w) => w.type)), [wallpapers]);
-  const filters = TYPE_FILTERS.filter(([type]) => installedTypes.has(type));
+  // Segmented options include the STORED filter value even when no entry
+  // matches it right now (a type not installed yet, playlists not loaded):
+  // a missing option would leave NO button pressed while the stored
+  // selection says otherwise. The stored type joins in canonical order.
+  const filters = useMemo(() => TYPE_FILTERS.filter(([type]) => installedTypes.has(type) || type === selectedFilter), [installedTypes, selectedFilter]);
   const filter = selectedFilter === 'all' || selectedFilter === 'favorites' || (selectedFilter === 'playlists' && playlists.length > 0) || installedTypes.has(selectedFilter as WallpaperType) ? selectedFilter : 'all';
+  // Mirror for async settles: a favorite write settling after a filter
+  // switch must judge the CURRENT filter, not the click-time one.
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
+  // Per-wallpaper away tracking for favorite settles below (mirrors the
+  // cards' own star away flags): a pointer/wheel/keyboard-scroll/focus move
+  // outside THAT wallpaper's card during its write cancels its parent search
+  // recovery — keyed by wallpaper id, so one wallpaper's flight/away record
+  // never pairs with another's settle. The card element is captured at
+  // initiation (null when initiation had no card focus: then any card counts
+  // as inside). Away entries are reset at the next initiation for that id.
+  const favoriteAwayRef = useRef<Map<string, boolean>>(new Map());
+  const favoriteInFlightRef = useRef<Set<string>>(new Set());
+  const favoriteCardElRef = useRef<Map<string, Element | null>>(new Map());
+  // Latest pointerdown-inside-card per wallpaper id (root pointer capture
+  // below): a WKWebView star click never focuses, so at favorite initiation
+  // activeElement may be <body> (or an unrelated earlier focus) and only
+  // this record proves the press landed in that wallpaper's card. Recorded
+  // on every root pointerdown, not only for flights already in progress.
+  const favoritePointerCardRef = useRef(new Map<string, Element>());
+  useEffect(() => {
+    // Live-card resolution: the card element captured at initiation goes
+    // stale when the virtualized grid remounts the tile (a new DOM node
+    // for the same wallpaper) — events inside the REMOUNTED card must
+    // read as inside, not away. Resolve the event's own card root from
+    // the target and refresh the captured element when its identity
+    // (data-wallpaper-id / data-workshop-id) matches this flight.
+    const insideCardFor = (id: string, target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      const card = target.closest?.('.wallpaper-card');
+      if (card) {
+        const cid = card.getAttribute('data-wallpaper-id') ?? card.getAttribute('data-workshop-id');
+        if (cid === id) { favoriteCardElRef.current.set(id, card); return true; }
+        // A different card: inside only under the null-initiation
+        // fallback (no card was captured for this flight).
+        return favoriteCardElRef.current.get(id) == null;
+      }
+      // Stale captured element (virtualized remount replaced the node):
+      // refresh it from the live card for this id before deciding.
+      let cardEl = favoriteCardElRef.current.get(id);
+      if (cardEl && !cardEl.isConnected) {
+        const escaped = id.replace(/["\\]/g, '\\$&');
+        const live = document.querySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
+        if (live) { favoriteCardElRef.current.set(id, live); cardEl = live; }
+      }
+      return !!cardEl?.isConnected && cardEl.contains(target);
+    };
+    const onAway = (event: Event) => {
+      for (const id of favoriteInFlightRef.current) {
+        favoriteAwayRef.current.set(id, !insideCardFor(id, event.target));
+      }
+    };
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      onAway(event);
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      for (const id of favoriteInFlightRef.current) {
+        favoriteAwayRef.current.set(id, !insideCardFor(id, event.target));
+      }
+    };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onAway, true);
+    // Touch-scroll / page-scroll away, like wheel-away (WallpaperCard treats
+    // scroll as away too): a scroll outside the card during the write cancels
+    // the settle's search recovery.
+    document.addEventListener('touchmove', onAway, true);
+    document.addEventListener('scroll', onAway, true);
+    document.addEventListener('keydown', onScrollKey, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('touchmove', onAway, true);
+      document.removeEventListener('scroll', onAway, true);
+      document.removeEventListener('keydown', onScrollKey, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
+  }, []);
   const search = deferredQuery.trim().toLowerCase();
   const favoriteCount = useMemo(() => wallpapers.filter((w) => w.isFavorite).length, [wallpapers]);
 
-  const entries = useMemo<Entry[]>(() => {
+  // The sorted wallpaper/playlist/photos entries do not depend on download progress, so
+  // they are memoized separately from the downloads overlay (which changes every percent).
+  const baseEntries = useMemo<Entry[]>(() => {
     const matching = filter === 'playlists' ? [] : wallpapers.filter((w) =>
       (filter === 'all' || (filter === 'favorites' ? w.isFavorite : w.type === filter)) && matchesLibrarySearch(w, search));
     const list: Entry[] = sortLibrary(matching, sort).map((item) => ({ id: item.wallpaperId, kind: 'wallpaper', item }));
-    // Downloads still running (or failed) come first among the wallpapers, grayed out.
-    if (filter === 'all') {
-      const downloads = Object.values(downloadsById)
-        .filter((d) => d.state !== 'completed' && (!search || d.title.toLowerCase().includes(search) || d.workshopId.includes(search)))
-        .map((download): Entry => ({ id: DOWNLOAD_PREFIX + download.workshopId, kind: 'download', download }));
-      list.unshift(...downloads);
-    }
     // Playlists sit right after Photography, so they are easy to set like any wallpaper.
     if (filter === 'all' || filter === 'playlists') {
       const lists = playlists
-        .filter((p) => !search || p.name.toLowerCase().includes(search) || 'playlist'.includes(search))
+        .filter((p) => !search || p.name.toLowerCase().includes(search) || 'playlist'.includes(search) || 'playlists'.includes(search))
         .map((playlist): Entry => ({ id: PLAYLIST_PREFIX + playlist.playlistId, kind: 'playlist', playlist }));
       list.unshift(...lists);
     }
     if (filter === 'all' && 'ian truong photography photos'.includes(search)) list.unshift({ id: PHOTOS_ID, kind: 'photos' });
     return list;
-  }, [wallpapers, playlists, downloadsById, filter, search, sort]);
+  }, [wallpapers, playlists, filter, search, sort]);
 
-  // A finished or cancelled download forgets its "Cancelling…" mark.
+  const entries = useMemo<Entry[]>(() => {
+    if (filter !== 'all') return baseEntries;
+    // Downloads still running (or failed) come first among the wallpapers, grayed out.
+    const downloads = Object.values(downloadsById)
+      .filter((d) => d.state !== 'completed' && (!search || d.title.toLowerCase().includes(search) || d.workshopId.includes(search)))
+      .map((download): Entry => ({ id: DOWNLOAD_PREFIX + download.workshopId, kind: 'download', download }));
+    if (downloads.length === 0) return baseEntries;
+    const prefixEnd = baseEntries.findIndex((e) => e.kind === 'wallpaper');
+    const at = prefixEnd === -1 ? baseEntries.length : prefixEnd;
+    return [...baseEntries.slice(0, at), ...downloads, ...baseEntries.slice(at)];
+  }, [baseEntries, downloadsById, filter, search]);
+
+  // A download card's focused Cancel/Retry button is replaced when its state
+  // flips (downloading→failed swaps in Retry/Dismiss; retry→downloading swaps
+  // back to Cancel): that unmount drops focus to <body>. Recover to search,
+  // like Dismiss does, when a tracked download transitions or disappears.
+  const prevDownloadsRef = useRef<Record<string, SteamDownloadProgress>>({});
+  // Whether focus was last inside a DownloadCard (tracked on root focus
+  // capture below): the transition recovery may only reclaim focus lost
+  // from a download card, never steal it back from wherever the user went.
+  const downloadCardHadFocusRef = useRef(false);
+  // The download card that last held focus (by workshop id): the
+  // prev-downloads settle recovery below consults the SETTLING download's
+  // per-id away record and this focus identity, not the global had-focus
+  // alone — a settle for card A while card B's cancel/retry is mid-flight
+  // must not yank focus to search out from under B.
+  const focusedDownloadIdRef = useRef<string | null>(null);
+  // Recovery rights end on any move away from the download cards: a
+  // pointerdown/wheel on a non-focusable element outside fires no focusin,
+  // and a focusin outside the root never reaches the capture below — both
+  // would otherwise leave a stale had-focus that a later settle steals back.
+  // Pointer/wheel away during a cancel/retry flight (separate from the
+  // had-focus record's focusin clearing): cancels that settle's recovery.
+  // PER-FLIGHT records keyed by workshop id (mirroring favoriteAwayRef
+  // above): a single shared flag reset by every initiation erased another
+  // flight's recorded away, letting its settle steal focus back. The card
+  // element is captured at initiation (null when initiation had no card
+  // focus: then any download card counts as inside); away entries survive
+  // until the next initiation for that id resets them, because the
+  // deferred rAF recovery reads them after the flight cleanup.
+  const downloadAwayByIdRef = useRef(new Map<string, boolean>());
+  const downloadInFlightRef = useRef(new Set<string>());
+  const downloadCardElRef = useRef(new Map<string, Element | null>());
   useEffect(() => {
-    setCancelling((set) => {
-      const kept = [...set].filter((id) => downloadsById[id]?.state === 'downloading');
-      return kept.length === set.size ? set : new Set(kept);
+    const insideDownloadCard = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
+    const clearIfOutside = (event: Event) => {
+      if (!insideDownloadCard(event.target)) { downloadCardHadFocusRef.current = false; focusedDownloadIdRef.current = null; return; }
+      // Returning to the card via a POINTERDOWN inside it (a mouse press
+      // on a non-focusable part, or a WKWebView button click that never
+      // focuses) fires no focusin: re-establish the had-focus/focused-id
+      // records and clear the stale away entry here, keyed by the LIVE
+      // card the event landed in (refreshing the captured element) —
+      // like the Steam twin. Wheel/touchmove must NOT mint these records:
+      // merely scrolling with the cursor over a card while focus sits on
+      // <body> would let a later completion steal focus to search.
+      // (Wheel/touch OUTSIDE still clear above, and awayIfOutside still
+      // reads an in-card wheel/touch as a return for flights already
+      // tracking that card.)
+      if (event.type === 'pointerdown' && event.target instanceof Element) {
+        const card = event.target.closest('.wallpaper-card.is-downloading');
+        const id = card?.getAttribute('data-workshop-id');
+        if (card && id) {
+          downloadCardHadFocusRef.current = true;
+          focusedDownloadIdRef.current = id;
+          downloadCardElRef.current.set(id, card);
+          downloadAwayByIdRef.current.delete(id);
+        }
+      }
+    };
+    // Live-card resolution (see the favorite tracker above): resolve the
+    // event's own card root and refresh the captured element on identity
+    // match, so a remounted (virtualized) card's in-card events read as
+    // inside rather than away.
+    const insideCardFor = (id: string, target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      const card = target.closest?.('.wallpaper-card');
+      if (card) {
+        const cid = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-wallpaper-id');
+        if (cid === id) { downloadCardElRef.current.set(id, card); return true; }
+        return downloadCardElRef.current.get(id) == null;
+      }
+      // Stale captured element (virtualized remount): refresh from the
+      // live card for this id before deciding.
+      let cardEl = downloadCardElRef.current.get(id);
+      if (cardEl && !cardEl.isConnected) {
+        const escaped = id.replace(/["\\]/g, '\\$&');
+        const live = document.querySelector(`.wallpaper-card[data-workshop-id="${escaped}"], .wallpaper-card[data-wallpaper-id="${escaped}"]`);
+        if (live) { downloadCardElRef.current.set(id, live); cardEl = live; }
+      }
+      return !!cardEl?.isConnected && cardEl.contains(target);
+    };
+    const awayIfOutside = (event: Event) => {
+      for (const id of downloadInFlightRef.current) {
+        // An event INSIDE this flight's live card is a return, not an
+        // away: clear any stale away record from a prior flight instead
+        // of only ever setting it.
+        if (insideCardFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
+        else downloadAwayByIdRef.current.set(id, true);
+      }
+    };
+    // NOTE: focusin deliberately does NOT mark away (only clears the
+    // had-focus record): a focusin+blur is how a disable-drop is simulated
+    // / experienced, and marking it away would cancel the very recovery
+    // the settle exists to perform. Pointer/wheel/touch/scroll/keyboard
+    // moves are the away signals here.
+    // Keyboard scroll away (focus lost to <body>) ends the download cards'
+    // recovery rights too, like pointer/wheel-away above.
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      clearIfOutside(event);
+      awayIfOutside(event);
+    };
+    document.addEventListener('pointerdown', clearIfOutside, true);
+    document.addEventListener('pointerdown', awayIfOutside, true);
+    document.addEventListener('wheel', clearIfOutside, true);
+    document.addEventListener('wheel', awayIfOutside, true);
+    // Touch-scroll / page-scroll away ends the download cards' recovery
+    // rights and cancels a cancel/retry flight's recovery, like wheel.
+    document.addEventListener('touchmove', clearIfOutside, true);
+    document.addEventListener('touchmove', awayIfOutside, true);
+    document.addEventListener('scroll', clearIfOutside, true);
+    document.addEventListener('scroll', awayIfOutside, true);
+    document.addEventListener('keydown', onScrollKey, true);
+    // A focus return to a download card clears THAT card's stale away
+    // record from a prior flight: without it, a later natural completion
+    // reads the retained away flag and strands focus on <body>.
+    const onDownloadFocusIn = (event: Event) => {
+      clearIfOutside(event);
+      const cardEl = event.target instanceof Element ? event.target.closest('.wallpaper-card.is-downloading') : null;
+      const id = cardEl?.getAttribute?.('data-workshop-id');
+      if (id) {
+        downloadAwayByIdRef.current.delete(id);
+        if (cardEl) downloadCardElRef.current.set(id, cardEl);
+      }
+    };
+    document.addEventListener('focusin', onDownloadFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', clearIfOutside, true);
+      document.removeEventListener('pointerdown', awayIfOutside, true);
+      document.removeEventListener('wheel', clearIfOutside, true);
+      document.removeEventListener('wheel', awayIfOutside, true);
+      document.removeEventListener('touchmove', clearIfOutside, true);
+      document.removeEventListener('touchmove', awayIfOutside, true);
+      document.removeEventListener('scroll', clearIfOutside, true);
+      document.removeEventListener('scroll', awayIfOutside, true);
+      document.removeEventListener('keydown', onScrollKey, true);
+      document.removeEventListener('focusin', onDownloadFocusIn, true);
+    };
+  }, []);
+  useEffect(() => {
+    const prev = prevDownloadsRef.current;
+    const settlingIds = Object.keys(prev).filter((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
+    prevDownloadsRef.current = downloadsById;
+    // Per-id settle recovery: only the settling download's own away record
+    // and focus identity count — another card's in-flight cancel/retry the
+    // user is still with blocks this settle's reclaim (its own settle owns
+    // the recovery), mirroring SteamWorkshopView's DownloadsList.
+    const eligible = settlingIds.some((id) => {
+      if (downloadAwayByIdRef.current.get(id)) return false;
+      let focusedId = focusedDownloadIdRef.current;
+      // Validate the focused id is still a mounted card: completed (or
+      // gone) downloads have no card (the DownloadCard unmount clear below
+      // normally handles this, but a settle in the same commit as the
+      // unmount must not let the stale id block another card's recovery).
+      if (focusedId && focusedId !== id && (!downloadsById[focusedId] || downloadsById[focusedId].state === 'completed'
+        || !document.querySelector(`.wallpaper-card[data-workshop-id="${focusedId.replace(/["\\]/g, '\\$&')}"]`))) {
+        focusedDownloadIdRef.current = null;
+        focusedId = null;
+      }
+      if (focusedId && focusedId !== id) return false;
+      for (const other of downloadInFlightRef.current) {
+        if (!settlingIds.includes(other) && !downloadAwayByIdRef.current.get(other)) return false;
+      }
+      return true;
     });
+    if (eligible && downloadCardHadFocusRef.current && document.activeElement === document.body) {
+      downloadCardHadFocusRef.current = false;
+      focusedDownloadIdRef.current = null;
+      searchRef.current?.focus();
+    }
   }, [downloadsById]);
+  // A finished or cancelled download forgets its "Cancelling…" mark (in the
+  // shared registry, so a remounted view converges on the same marks).
+  useEffect(() => {
+    for (const id of getCancellingDownloadsSnapshot()) {
+      if (downloadsById[id]?.state !== 'downloading') clearDownloadCancelling(id);
+    }
+  }, [downloadsById]);
+  // Disabling a focused Cancel/Retry button (cancelling/retrying marks) drops
+  // focus to <body>; when the settle re-enables it (not-found / rejected /
+  // pre-progress failures never touch downloadsById, so the effect above does
+  // not fire) recovery must land on search instead of staying lost.
+  const recoverDownloadFocus = useCallback((hadFocusAtInitiation: boolean, workshopId?: string) => {
+    // Initiation guard: only recover when focus was actually in a download
+    // card at the moment the action STARTED (captured by the caller); the
+    // settle-time ref reading would miss the disable-drop itself, which
+    // clears the record. A pointer/wheel away during THIS flight (per-id
+    // record) cancels; another flight's away/initiation must not pair here.
+    if (!hadFocusAtInitiation) return;
+    requestAnimationFrame(() => {
+      if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) return;
+      // Same focused-id / other-in-flight guard as the transition effect
+      // above: this flight's settle for card A must not steal focus while
+      // the user is mid-flight on card B (B's own settle owns that
+      // recovery). A focused id whose card is no longer mounted is stale
+      // and does not block; a merely-focused (not in-flight) other card
+      // whose focus was blurred away does not block either — the
+      // initiation capture for THIS flight already accounted for it, and
+      // focus is back on <body> for this settle to reclaim.
+      if (workshopId !== undefined) {
+        let focusedId = focusedDownloadIdRef.current;
+        if (focusedId && focusedId !== workshopId) {
+          const downloadsNow = useAppStore.getState().downloadsById;
+          const escaped = focusedId.replace(/["\\]/g, '\\$&');
+          if (!downloadsNow[focusedId] || downloadsNow[focusedId].state === 'completed'
+            || !document.querySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
+            focusedDownloadIdRef.current = null;
+            focusedId = null;
+          }
+        }
+        if (focusedId && focusedId !== workshopId
+          && downloadInFlightRef.current.has(focusedId)
+          && !downloadAwayByIdRef.current.get(focusedId)) return;
+        for (const other of downloadInFlightRef.current) {
+          if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) return;
+        }
+      }
+      if (document.activeElement === document.body) searchRef.current?.focus();
+    });
+  }, []);
+  // Begin tracking one flight: reset ONLY this id's away record and capture
+  // its card element (the focused element's download card, if initiation
+  // had card focus).
+  const beginDownloadFlight = useCallback((workshopId: string) => {
+    const activeAtStart = document.activeElement;
+    const derived = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card.is-downloading') : null;
+    // Prefer the card the pointerdown tracker already captured for this id:
+    // in WKWebView the initiating click never focuses, so the
+    // activeElement-derived card is null and overwriting with it would
+    // lose the pointerdown card (the null fallback then reads EVERY card
+    // as inside this flight). A stale detached capture still enables the
+    // live-resolution refresh in insideCardFor.
+    const existing = downloadCardElRef.current.get(workshopId) ?? null;
+    downloadCardElRef.current.set(workshopId,
+      existing?.isConnected ? existing : (derived ?? existing));
+    downloadAwayByIdRef.current.delete(workshopId);
+    downloadInFlightRef.current.add(workshopId);
+  }, []);
+  const endDownloadFlight = useCallback((workshopId: string) => {
+    downloadInFlightRef.current.delete(workshopId);
+    downloadCardElRef.current.delete(workshopId);
+    // The away entry intentionally survives until the next initiation for
+    // this id resets it: the deferred rAF recovery reads it after cleanup.
+  }, []);
   const cancelDownload = useCallback((workshopId: string) => {
-    setCancelling((set) => new Set(set).add(workshopId));
+    // Shared registry: a cancel already in flight (from either surface, or
+    // before a remount) disables the duplicate instead of re-cancelling.
+    if (isDownloadCancelling(workshopId)) return;
+    const hadFocusAtInitiation = downloadCardHadFocusRef.current;
+    beginDownloadFlight(workshopId);
+    markDownloadCancelling(workshopId);
     cancelWorkshopDownload(workshopId)
       .then((found) => {
-        if (found) return;
-        setCancelling((set) => { const next = new Set(set); next.delete(workshopId); return next; });
+        if (found) { endDownloadFlight(workshopId); return; }
+        clearDownloadCancelling(workshopId);
         toast.info('That download is not running yet. Try again in a moment.');
+        recoverDownloadFocus(hadFocusAtInitiation, workshopId);
+        endDownloadFlight(workshopId);
       })
       .catch((e) => {
-        setCancelling((set) => { const next = new Set(set); next.delete(workshopId); return next; });
+        clearDownloadCancelling(workshopId);
         toast.error(e, 'Could not cancel the download');
+        recoverDownloadFocus(hadFocusAtInitiation, workshopId);
+        endDownloadFlight(workshopId);
       });
-  }, [cancelWorkshopDownload]);
+  }, [cancelWorkshopDownload, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight]);
+  // Shared with the Workshop view's Downloads list (one registry keyed by
+  // workshop id): a retry started on either surface disables both, and a
+  // remount mid-retry still sees (and later clears) the mark.
+  const retryingDownloads = useRetryingDownloads();
   const retryDownload = useCallback((workshopId: string) => {
-    downloadWorkshopItem(workshopId).catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); });
-  }, [downloadWorkshopItem]);
+    if (isDownloadRetrying(workshopId)) return;
+    const hadFocusAtInitiation = downloadCardHadFocusRef.current;
+    beginDownloadFlight(workshopId);
+    markDownloadRetrying(workshopId);
+    downloadWorkshopItem(workshopId)
+      .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
+      .finally(() => {
+        clearDownloadRetrying(workshopId);
+        recoverDownloadFocus(hadFocusAtInitiation, workshopId);
+        endDownloadFlight(workshopId);
+      });
+  }, [downloadWorkshopItem, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight]);
 
   const applySeq = useRef(0);
   const apply = useCallback(async (id: string) => {
@@ -188,6 +579,15 @@ export const AllWallpapersView: React.FC<{
     const source: WallpaperSource = id === PHOTOS_ID ? { kind: 'photo_api' }
       : playlistId ? { kind: 'playlist', playlistId } : { kind: 'workshop', wallpaperId: id };
     try {
+      const wallpaper = st.wallpapers.find((w) => w.wallpaperId === id);
+      if (wallpaper?.type === 'application' && !await ensureApplicationTrusted(wallpaper)) {
+        if (seq === applySeq.current) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
+        return;
+      }
+      // A newer click may have won while the trust check was in flight:
+      // re-read the sequence immediately before invoking the apply (the
+      // backend call inside the store), so only the newest click applies.
+      if (seq !== applySeq.current) return;
       await applyMonitorSource(activeMonitorId, source);
       if (seq === applySeq.current) toast.success(`Now showing ${title}`);
     } catch (err) { if (seq === applySeq.current) toast.error(err, `Could not set ${title}`); }
@@ -200,26 +600,404 @@ export const AllWallpapersView: React.FC<{
   }, [selectPhotoSource, selectPlaylist, selectWallpaper]);
   const details = useCallback((id: string) => { select(id); onOpenDetails(); }, [select, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
-    setWallpaperFavorite(id, next).then(
-      () => toast.success(next ? 'Added to favorites' : 'Removed from favorites'),
-      (err) => toast.error(err, 'Could not update favorites'),
+    // Had-focus initiation guard (mirrors the download recovery): only a
+    // settle whose initiation actually had focus inside a card may reclaim
+    // lost focus — a programmatic/unfocused initiation must not steal it.
+    const activeAtStart = document.activeElement;
+    const activeCardEl = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card') : null;
+    // WKWebView star clicks never focus: fall back to the card this
+    // wallpaper's latest root pointerdown landed in (recorded by
+    // refreshLiveCardEls whether or not a flight existed yet).
+    const pointerCardEl = favoritePointerCardRef.current.get(id) ?? null;
+    const cardEl = pointerCardEl ?? activeCardEl;
+    const hadFocusAtInitiation = !!cardEl;
+    // New write cycle for THIS wallpaper: a stale away record from before it
+    // must not block this settle's recovery (away moves DURING the flight
+    // set it again, keyed by id in the tracker above).
+    favoriteAwayRef.current.delete(id);
+    favoriteInFlightRef.current.add(id);
+    favoriteCardElRef.current.set(id, cardEl);
+    const settleCleanup = () => {
+      favoriteInFlightRef.current.delete(id);
+      favoriteCardElRef.current.delete(id);
+      // The away entry intentionally survives until the next initiation for
+      // this id resets it: the deferred rAF recovery below reads it after
+      // this cleanup has run.
+    };
+    return setWallpaperFavorite(id, next).then(
+      () => {
+        settleCleanup();
+        toast.success(next ? 'Added to favorites' : 'Removed from favorites');
+        // Un-starring under the Favorites filter unmounts the focused card: move
+        // focus to the search box instead of dropping it on <body> — but only
+        // reclaim focus actually lost to <body>, never steal it from wherever
+        // the user has since put it (same body-only guard as the failure path),
+        // and only when the CURRENT filter (at settle time) is Favorites.
+        // Deferred one frame so the CARD's pending clears first and its star
+        // refocus wins when the card survives; away-aware (per-wallpaper
+        // tracking above) so a click/scroll away during the flight is respected.
+        if (hadFocusAtInitiation && !next && filterRef.current === 'favorites') {
+          requestAnimationFrame(() => {
+            if (document.activeElement === document.body && !favoriteAwayRef.current.get(id)) searchRef.current?.focus();
+          });
+        }
+      },
+      (err) => {
+        settleCleanup();
+        toast.error(err, 'Could not update favorites');
+        // If the failed update cost the card its focus, land on search, not
+        // <body> — deferred for the same card-first/away reasons as above,
+        // and only when focus was in a card at initiation.
+        if (hadFocusAtInitiation) {
+          requestAnimationFrame(() => {
+            if (document.activeElement === document.body && !favoriteAwayRef.current.get(id)) searchRef.current?.focus();
+          });
+        }
+      },
     );
   }, [setWallpaperFavorite]);
+  // Dismissing a download card unmounts its focused button: land on the
+  // search box only when focus was inside the card being dismissed (and
+  // was actually lost to <body>) — never steal it from elsewhere.
+  const dismissDownloadCard = useCallback((workshopId: string) => {
+    const active = document.activeElement;
+    const insideCard = (active instanceof HTMLElement
+      && !!active.closest?.('.wallpaper-card.is-downloading, .wallpaper-card.is-failed'))
+      // WKWebView mouse clicks never focus the button, so activeElement
+      // proves nothing: consult the pointerdown/focus had-focus records
+      // for THIS card instead (set by the tracker above on the press).
+      || (downloadCardHadFocusRef.current && focusedDownloadIdRef.current === workshopId);
+    if (insideCard) {
+      // Establish the had-focus record at click time (activeElement inside
+      // the card is ground truth even when a stray wheel-away had cleared
+      // the record): the away trackers clear it again on any move away
+      // between this click and the recovery frame below, which is what
+      // lets the rAF recheck distinguish a normal unmount-drop (record
+      // survives — the unmount handler only clears the focused id) from
+      // a deliberate away move after the click.
+      downloadCardHadFocusRef.current = true;
+      focusedDownloadIdRef.current = workshopId;
+    }
+    dismissDownload(workshopId);
+    if (insideCard) requestAnimationFrame(() => {
+      if (document.activeElement !== document.body) return;
+      // Recheck the away/had-focus records AT FRAME TIME, like the sibling
+      // recoveries (recoverDownloadFocus above): an away move between the
+      // click and this frame (pointer/wheel/touch/scroll/keyboard/focusin
+      // outside the cards) cleared the had-focus record and/or set this
+      // download's away entry — focusing search now would steal focus
+      // back from wherever the user went.
+      if (!downloadCardHadFocusRef.current) return;
+      if (downloadAwayByIdRef.current.get(workshopId)) return;
+      // Same focused-id / other-in-flight guard as recoverDownloadFocus:
+      // a settle for the dismissed card must not steal focus while the
+      // user is mid-flight on another card. A focused id whose card is no
+      // longer mounted is stale (the unmount handler normally clears it)
+      // and does not block.
+      let focusedId = focusedDownloadIdRef.current;
+      if (focusedId && focusedId !== workshopId) {
+        const downloadsNow = useAppStore.getState().downloadsById;
+        const escaped = focusedId.replace(/["\\]/g, '\\$&');
+        if (!downloadsNow[focusedId] || downloadsNow[focusedId].state === 'completed'
+          || !document.querySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
+          focusedDownloadIdRef.current = null;
+          focusedId = null;
+        }
+      }
+      if (focusedId && focusedId !== workshopId
+        && downloadInFlightRef.current.has(focusedId)
+        && !downloadAwayByIdRef.current.get(focusedId)) return;
+      for (const other of downloadInFlightRef.current) {
+        if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) return;
+      }
+      searchRef.current?.focus();
+    });
+  }, [dismissDownload]);
+  // Live card-element refresh from the event target: a virtualized remount
+  // replaces the tile DOM node mid-flight, so a captured card element goes
+  // stale (detached). Root focus/pointer capture resolves the event's own
+  // card root (data-workshop-id / data-wallpaper-id) and refreshes any
+  // in-flight favorite/download record captured for that id.
+  const refreshLiveCardEls = useCallback((event: { target: EventTarget | null; type?: string }) => {
+    // Element, not HTMLElement: an SVGElement target (the star icon's
+    // <path> inside its button) has closest() too, and requiring
+    // HTMLElement misread in-card star presses as outside — clearing the
+    // pointerdown record the WKWebView favorite recovery depends on.
+    const card = event.target instanceof Element ? event.target.closest?.('.wallpaper-card') : null;
+    if (!card) {
+      // A pointer press outside every card supersedes any earlier
+      // pointerdown-inside record for the favorite initiation check.
+      if (event.type === 'pointerdown') favoritePointerCardRef.current.clear();
+      return;
+    }
+    const id = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-wallpaper-id');
+    if (!id) return;
+    // Record the press for the favorite path even when no flight exists
+    // yet (initiation reads it — see `favorite`); existing flights refresh
+    // as before.
+    if (event.type === 'pointerdown') favoritePointerCardRef.current.set(id, card);
+    if (favoriteCardElRef.current.has(id)) favoriteCardElRef.current.set(id, card);
+    if (downloadCardElRef.current.has(id)) downloadCardElRef.current.set(id, card);
+  }, []);
+  const handleRootFocusCapture = useCallback((event: React.FocusEvent) => {
+    const card = (event.target as HTMLElement).closest?.('.wallpaper-card.is-downloading');
+    downloadCardHadFocusRef.current = !!card;
+    focusedDownloadIdRef.current = card?.getAttribute?.('data-workshop-id') ?? null;
+    // Focus returning to this card clears its retained away record, and
+    // the captured element refreshes to the live (possibly remounted) card.
+    if (focusedDownloadIdRef.current) {
+      downloadAwayByIdRef.current.delete(focusedDownloadIdRef.current);
+      if (card) downloadCardElRef.current.set(focusedDownloadIdRef.current, card);
+    }
+    refreshLiveCardEls(event);
+  }, [refreshLiveCardEls]);
+
+  // Offline-retry away tracking: a pointer/wheel/focus move outside the
+  // offline notice DURING the retry flight cancels its search recovery
+  // (focus on <body> after a click-away must not be stolen back at settle).
+  const offlineRetryInFlightRef = useRef(false);
+  const offlineRetryFlightRef = useRef(0);
+  const [offlineRetrying, setOfflineRetrying] = useState(false);
+  const offlineRetryAwayRef = useRef(false);
+  // Had-focus record for the offline Retry: a WKWebView mouse click on it
+  // never focuses it (activeElement stays <body> or an earlier focus), so
+  // the click handler cannot rely on activeElement alone. A pointerdown
+  // (or focusin) inside the notice sets this; outside moves clear it.
+  const offlineRetryHadFocusRef = useRef(false);
+  useEffect(() => {
+    const insideNotice = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest?.('.offline-notice');
+    const onAway = (event: Event) => {
+      if (event.type === 'pointerdown' || event.type === 'focusin') {
+        offlineRetryHadFocusRef.current = insideNotice(event.target);
+      } else if (!insideNotice(event.target)
+        && (event.type === 'wheel' || event.type === 'touchmove' || event.type === 'scroll')) {
+        offlineRetryHadFocusRef.current = false;
+      }
+      if (!offlineRetryInFlightRef.current) return;
+      // Returning INSIDE the notice clears a stale away record (the sticky
+      // flag otherwise kept the retry's settle recovery cancelled forever).
+      if (!insideNotice(event.target)) offlineRetryAwayRef.current = true;
+      else offlineRetryAwayRef.current = false;
+    };
+    // Keyboard scroll away (focus sits on <body>) during the retry flight
+    // cancels its search recovery too, like the sibling trackers above.
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      offlineRetryHadFocusRef.current = false;
+      onAway(event);
+    };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onAway, true);
+    // Touch-scroll / page-scroll away cancels the retry's search recovery.
+    document.addEventListener('touchmove', onAway, true);
+    document.addEventListener('scroll', onAway, true);
+    document.addEventListener('keydown', onScrollKey, true);
+    document.addEventListener('focusin', onAway, true);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('touchmove', onAway, true);
+      document.removeEventListener('scroll', onAway, true);
+      document.removeEventListener('keydown', onScrollKey, true);
+      document.removeEventListener('focusin', onAway, true);
+    };
+  }, []);
 
   const canApply = !!activeMonitorId;
   const loaded = useAppStore((s) => s.loaded);
   const loadFailed = useAppStore((s) => s.loadFailed);
-  const emptyLibrary = loaded && wallpapers.length === 0
+  const playlistsLoaded = useAppStore((s) => s.playlistsLoaded);
+  // Not "empty besides Photography" when playlists exist, and not when the
+  // playlist list is still unknown (playlistsLoaded false — soft failure
+  // or not yet landed): both would assert an emptiness we cannot know.
+  const emptyLibrary = loaded && !loadFailed && playlistsLoaded && wallpapers.length === 0 && playlists.length === 0
     && !Object.values(downloadsById).some((d) => d.state !== 'completed');
+  // When the empty state unmounts (e.g. after an import from it), focus would fall to
+  // <body>; move it to the search box instead.
+  const wasEmptyLibrary = useRef(false);
+  // Per-block had-focus records for the reclaim effects below: each block
+  // (empty state / load-error / soft playlist failure) may reclaim focus
+  // on unmount ONLY when its own control actually held focus — a body
+  // focus left by a click-away elsewhere must not be stolen to search.
+  const emptyHadFocusRef = useRef(false);
+  const loadFailedHadFocusRef = useRef(false);
+  const softFailedHadFocusRef = useRef(false);
+  useEffect(() => {
+    const blockOf = (target: EventTarget | null): string | null =>
+      target instanceof Element ? (target.closest?.('[data-focus-block]')?.getAttribute('data-focus-block') ?? null) : null;
+    const clearExcept = (event: Event) => {
+      const block = blockOf(event.target);
+      // A pointer PRESS inside a block counts as that block holding focus
+      // (WKWebView clicks never focus, so onFocusCapture alone would miss
+      // it and the block's later unmount would strand focus on <body>).
+      if (event.type === 'pointerdown') {
+        if (block === 'empty') emptyHadFocusRef.current = true;
+        else if (block === 'load-failed') loadFailedHadFocusRef.current = true;
+        else if (block === 'soft-failed') softFailedHadFocusRef.current = true;
+      }
+      if (block !== 'empty') emptyHadFocusRef.current = false;
+      if (block !== 'load-failed') loadFailedHadFocusRef.current = false;
+      if (block !== 'soft-failed') softFailedHadFocusRef.current = false;
+    };
+    // Keyboard scroll away (focus left on <body>) fires neither pointerdown
+    // nor focusin, so without this the had-focus records stay set and the
+    // reclaim effects below steal focus back to search on a background settle.
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      emptyHadFocusRef.current = false;
+      loadFailedHadFocusRef.current = false;
+      softFailedHadFocusRef.current = false;
+    };
+    document.addEventListener('pointerdown', clearExcept, true);
+    document.addEventListener('wheel', clearExcept, true);
+    // Touch-scroll / page-scroll away clears the had-focus records too, so a
+    // background settle does not steal focus back to search.
+    document.addEventListener('touchmove', clearExcept, true);
+    document.addEventListener('scroll', clearExcept, true);
+    document.addEventListener('keydown', onScrollKey, true);
+    document.addEventListener('focusin', clearExcept, true);
+    return () => {
+      document.removeEventListener('pointerdown', clearExcept, true);
+      document.removeEventListener('wheel', clearExcept, true);
+      document.removeEventListener('touchmove', clearExcept, true);
+      document.removeEventListener('scroll', clearExcept, true);
+      document.removeEventListener('keydown', onScrollKey, true);
+      document.removeEventListener('focusin', clearExcept, true);
+    };
+  }, []);
+  useEffect(() => {
+    // Only reclaim focus actually lost to <body> FROM the empty state (its
+    // control held focus) — never steal it from wherever the user moved since.
+    if (wasEmptyLibrary.current && !emptyLibrary) {
+      if (emptyHadFocusRef.current && document.activeElement === document.body) searchRef.current?.focus();
+      emptyHadFocusRef.current = false;
+    }
+    wasEmptyLibrary.current = emptyLibrary;
+  }, [emptyLibrary]);
+  // The load-error block's Retry button unmounts when the retry succeeds:
+  // move focus to the search box instead of dropping it on <body>.
+  const wasLoadFailed = useRef(false);
+  useEffect(() => {
+    if (wasLoadFailed.current && !loadFailed) {
+      if (loadFailedHadFocusRef.current && document.activeElement === document.body) searchRef.current?.focus();
+      loadFailedHadFocusRef.current = false;
+    }
+    wasLoadFailed.current = loadFailed;
+  }, [loadFailed]);
+  // Soft playlist failure: the library loaded but playlist_list failed
+  // (playlistsLoaded stays false, loadFailed false) — the playlists slice
+  // gets its own Retry instead of silently showing a stale/empty list.
+  const softPlaylistsFailed = loaded && !loadFailed && !playlistsLoaded;
+  // The soft-failure alert belongs to the All/Playlists surfaces only:
+  // under Favorites or a type filter the empty-state "no matches" shows.
+  const showSoftPlaylistsFailed = softPlaylistsFailed && (filter === 'all' || filter === 'playlists');
+  const wasSoftPlaylistsFailed = useRef(false);
+  useEffect(() => {
+    if (wasSoftPlaylistsFailed.current && !softPlaylistsFailed) {
+      if (softFailedHadFocusRef.current && document.activeElement === document.body) searchRef.current?.focus();
+      softFailedHadFocusRef.current = false;
+    }
+    wasSoftPlaylistsFailed.current = softPlaylistsFailed;
+  }, [softPlaylistsFailed]);
+  // `loaded && !loadFailed` is not proof the playlist list actually arrived:
+  // the store loads playlist_list soft (a failure lands as null → the prior,
+  // possibly empty, list), so a stored 'playlists' filter could be normalized
+  // away over a failed playlist load. Gate on the store's playlistsLoaded
+  // flag instead of a local probe. Subscribing to the flag doubles as the
+  // Retry re-probe: the load-error Retry calls refreshAll, and when its
+  // playlist fetch lands the flag flips true and the normalization effect
+  // below re-runs against the fresh flag.
+  // A stored type/playlist filter whose entries no longer exist displays as
+  // "all" (see `filter` above) without updating state: normalize the stored
+  // selection (persisting 'all') once the library has actually loaded, so a
+  // later install cannot silently resurrect a filter the user no longer sees.
+  useEffect(() => {
+    // Only the playlists-filter normalization is gated on playlistsLoaded
+    // (a soft playlist failure must not erase a stored playlists filter);
+    // type-filter normalization proceeds regardless of the playlist slice.
+    const gateOk = selectedFilter !== 'playlists' || playlistsLoaded;
+    if (loaded && !loadFailed && gateOk && filter !== selectedFilter) setFilter(filter);
+  }, [loaded, loadFailed, playlistsLoaded, filter, selectedFilter]);
+
+  // A download card unmounting (completed, filtered out, windowed away)
+  // clears the focused-id record for THAT card: a stale id would block a
+  // different card's settle recovery (focusedId !== settling id).
+  const handleDownloadCardUnmount = useCallback((workshopId: string) => {
+    if (focusedDownloadIdRef.current === workshopId) focusedDownloadIdRef.current = null;
+    // Keep the captured card element while this download's flight is
+    // active: deleting it mid-flight defeats insideCardFor's
+    // live-resolution (a remounted card's events would then read as
+    // "inside" via the null fallback, on ANY card). The flight's own
+    // endDownloadFlight cleanup deletes it once the flight settles.
+    if (!downloadInFlightRef.current.has(workshopId)) downloadCardElRef.current.delete(workshopId);
+  }, []);
+
+  // Stable across renders that don't change what a tile shows, so memoized cards can skip.
+  const renderEntry = useCallback((entry: Entry, cell: { index: number; tabIndex: 0 | -1 }) => entry.kind === 'download' ? (
+    <DownloadCard workshopId={entry.download.workshopId} title={entry.download.title || `Workshop item ${entry.download.workshopId}`}
+      preview={entry.download.previewUrl} percent={entry.download.progressPercent}
+      failed={entry.download.state === 'error'} error={entry.download.error}
+      cancelling={cancelling.has(entry.download.workshopId)} retrying={retryingDownloads.has(entry.download.workshopId)} tabIndex={cell.tabIndex}
+      onCancel={cancelDownload} onRetry={retryDownload} onDismiss={dismissDownloadCard} onCardUnmount={handleDownloadCardUnmount} />
+  ) : entry.kind === 'playlist' ? (
+    <WallpaperCard id={entry.id} title={entry.playlist.name} preview={playlistPreviews.get(entry.playlist.playlistId)}
+      kind={`Playlist · ${plural(entry.playlist.items.length, 'item')}`}
+      active={activeSource?.kind === 'playlist' && activeSource.playlistId === entry.playlist.playlistId}
+      canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
+  ) : entry.kind === 'photos' ? (
+    <WallpaperCard id={PHOTOS_ID} title="Ian Truong Photography" preview={photoPreview}
+      kind="Photography · rotating photos"
+      active={activeSource?.kind === 'photo_api'} canApply={canApply} applying={applying === PHOTOS_ID}
+      tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
+  ) : (
+    <WallpaperCard id={entry.id} title={entry.item.title} preview={wallpaperPreviewSrc(entry.item)}
+      kind={WALLPAPER_TYPE_LABEL[entry.item.type]} badge={entry.item.windowsOnly ? 'Windows only' : undefined}
+      audioReactive={entry.item.audioReactive} favorite={!!entry.item.isFavorite}
+      active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === entry.id}
+      canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex}
+      onApply={apply} onDetails={details} onFavorite={favorite} />
+  ), [activeSource, applying, canApply, cancelling, cancelDownload, details, dismissDownloadCard, favorite, apply, photoPreview, playlistPreviews, retryDownload, retryingDownloads, handleDownloadCardUnmount]);
 
   return (
-    <div>
+    <div onFocusCapture={handleRootFocusCapture} onPointerDownCapture={refreshLiveCardEls}>
       <ViewHeader title="Library" subtitle="Your wallpapers, all in one place."
-        actions={<LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} />} />
+        actions={<LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} onError={(m) => toast.error(m)} onImported={() => { setQuery(''); setFilter('all'); }} />} />
       {photoStatus?.offline && (
         <div role="status" className="offline-notice">
           <span>{OFFLINE_NOTICE}</span>
-          <button type="button" className="button" onClick={() => void retryPhotoNow().catch((e) => toast.error(e, 'Could not reconnect'))}>Retry now</button>
+          <button type="button" className="button" disabled={offlineRetrying || photoStatus?.isRefilling} onClick={(event) => {
+              // Busy guard: one retry flight at a time (disabled + in-flight
+              // ref), and only the flight that owns the guard clears it — a
+              // superseded flight's finally must not clear a newer flight's.
+              // A photo refill in flight counts too (the mount-local flag
+              // alone would re-enable Retry during a store-level refill).
+              if (offlineRetryInFlightRef.current || useAppStore.getState().photoStatus?.isRefilling) return;
+              const flight = ++offlineRetryFlightRef.current;
+              const hadFocus = document.activeElement === event.currentTarget || offlineRetryHadFocusRef.current;
+              offlineRetryInFlightRef.current = true;
+              setOfflineRetrying(true);
+              offlineRetryAwayRef.current = false;
+              void retryPhotoNow()
+                .catch((e) => toast.error(e, 'Could not reconnect'))
+                .finally(() => {
+                  if (offlineRetryFlightRef.current !== flight) return;
+                  offlineRetryInFlightRef.current = false;
+                  setOfflineRetrying(false);
+                  // Success takes the offline notice (and this focused button) down:
+                  // don't leave focus stranded on <body> — unless the user
+                  // deliberately moved away during the flight (away tracking).
+                  if (hadFocus) requestAnimationFrame(() => {
+                    if (document.activeElement === document.body && !offlineRetryAwayRef.current) searchRef.current?.focus();
+                  });
+                });
+            }}>Retry now</button>
         </div>
       )}
       <div className="library-toolbar">
@@ -227,62 +1005,50 @@ export const AllWallpapersView: React.FC<{
           <Search size={14} aria-hidden="true" />
           <input ref={searchRef} aria-label="Search library" placeholder="Search title or type  (press /)" value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Escape' && query) { e.stopPropagation(); setQuery(''); } }} />
+            onKeyDown={(e) => { if (e.key === 'Escape' && query && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) { e.stopPropagation(); setQuery(''); } }} />
           {query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); searchRef.current?.focus(); }}><X size={13} /></button>}
         </label>
         <div className="library-sort"><Dropdown<LibrarySort> label="Sort library" value={sort} options={SORT_OPTIONS} onChange={setSort} /></div>
       </div>
       <div className="library-filters">
-        <SegmentedControl<LibraryFilter> value={filter}
+        <SegmentedControl<LibraryFilter> label="Library filter" value={selectedFilter}
           options={[['all', 'All'], ['favorites', favoriteCount ? `Favorites (${favoriteCount})` : 'Favorites'],
-            ...(playlists.length ? [['playlists', `Playlists (${playlists.length})`] as const] : []), ...filters]} onChange={setFilter} />
+            ...(playlists.length || selectedFilter === 'playlists' ? [['playlists', playlists.length ? `Playlists (${playlists.length})` : 'Playlists'] as const] : []), ...filters]} onChange={setFilter} />
       </div>
       {emptyLibrary && (
-        <div className="empty-state" role="status">
+        <div className="empty-state" role="status" data-focus-block="empty" onFocusCapture={() => { emptyHadFocusRef.current = true; }}>
           <Images size={24} />
           <div>Your library is empty besides Photography.</div>
           <div className="empty-actions">
             <button type="button" className="button button-primary" onClick={() => onNavigate('workshop')}>Browse Workshop</button>
-            <LocalImport label="Import a video or folder" onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} />
+            <LocalImport label="Import a video or folder" onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} onError={(m) => toast.error(m)} onImported={() => { setQuery(''); setFilter('all'); }} />
           </div>
         </div>
       )}
-      {!loaded && (loadFailed
-        ? <div className="view-loading" role="status">Could not load your library. Use Retry above.</div>
-        : <div className="view-loading" role="status">Loading…</div>)}
-      <VirtualGrid items={entries} getKey={(e) => e.id} label="Wallpapers"
-        renderItem={(entry, cell) => entry.kind === 'download' ? (
-          <DownloadCard workshopId={entry.download.workshopId} title={entry.download.title || `Workshop item ${entry.download.workshopId}`}
-            preview={entry.download.previewUrl} percent={entry.download.progressPercent}
-            failed={entry.download.state === 'error'} error={entry.download.error}
-            cancelling={cancelling.has(entry.download.workshopId)} tabIndex={cell.tabIndex}
-            onCancel={cancelDownload} onRetry={retryDownload} onDismiss={dismissDownload} />
-        ) : entry.kind === 'playlist' ? (
-          <WallpaperCard id={entry.id} title={entry.playlist.name} preview={playlistPreview(entry.playlist)}
-            kind={`Playlist · ${plural(entry.playlist.items.length, 'item')}`}
-            active={activeSource?.kind === 'playlist' && activeSource.playlistId === entry.playlist.playlistId}
-            canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
-        ) : entry.kind === 'photos' ? (
-          <WallpaperCard id={PHOTOS_ID} title="Ian Truong Photography" preview={photoPreview}
-            kind="Photography · rotating photos"
-            active={activeSource?.kind === 'photo_api'} canApply={canApply} applying={applying === PHOTOS_ID}
-            tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
-        ) : (
-          <WallpaperCard id={entry.id} title={entry.item.title} preview={wallpaperPreviewSrc(entry.item)}
-            kind={WALLPAPER_TYPE_LABEL[entry.item.type]} badge={entry.item.windowsOnly ? 'Windows only' : undefined}
-            audioReactive={entry.item.audioReactive} favorite={!!entry.item.isFavorite}
-            active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === entry.id}
-            canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex}
-            onApply={apply} onDetails={details} onFavorite={favorite} />
-        )} />
-      {!emptyLibrary && !entries.some((e) => e.kind === 'wallpaper') && entries.length <= 1 && (search || filter !== 'all') && (
+      {loadFailed && (
+        <div className="view-loading" role="alert" data-focus-block="load-failed" onFocusCapture={() => { loadFailedHadFocusRef.current = true; }}>
+          {loaded ? 'Could not refresh your library.' : 'Could not load your library.'}
+          <button type="button" className="button" style={{ marginLeft: 10 }}
+            onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+        </div>
+      )}
+      {showSoftPlaylistsFailed && (
+        <div className="view-loading" role="alert" data-focus-block="soft-failed" onFocusCapture={() => { softFailedHadFocusRef.current = true; }}>
+          Could not load your playlists.
+          <button type="button" className="button" style={{ marginLeft: 10 }}
+            onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+        </div>
+      )}
+      {!loaded && !loadFailed && <div className="view-loading" role="status">Loading…</div>}
+      <VirtualGrid items={entries} getKey={(e) => e.id} label="Wallpapers" renderItem={renderEntry} />
+      {loaded && !loadFailed && !showSoftPlaylistsFailed && !emptyLibrary && entries.length === 0 && (search || filter !== 'all') && (
         <div className="empty-state" role="status">
           {filter === 'favorites' && !search
             ? <>No favorites yet. Press the star on a wallpaper to keep it here.</>
-            : <>No matches{search ? <> for “{query.trim()}”</> : null}.</>}
+            : <>No matches{search ? <> for “{deferredQuery.trim()}”</> : null}.</>}
           <div className="empty-actions">
-            {search && <button type="button" className="button" onClick={() => setQuery('')}>Clear search</button>}
-            {filter !== 'all' && <button type="button" className="button" onClick={() => setFilter('all')}>Show all</button>}
+            {search && <button type="button" className="button" onClick={() => { setQuery(''); searchRef.current?.focus(); }}>Clear search</button>}
+            {filter !== 'all' && <button type="button" className="button" onClick={() => { setFilter('all'); searchRef.current?.focus(); }}>Show all</button>}
           </div>
         </div>
       )}

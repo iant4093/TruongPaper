@@ -1,14 +1,17 @@
 // src/components/views/PlaylistsView.tsx
 // View 3: "Unified Playlists & Rotation" View
-import React, { useRef, useState } from 'react';
+import React, { useRef, useState, useSyncExternalStore } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { adjustmentWriteKey, wallpaperWrites } from '../../lib/writeQueue';
+import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from '../playlistsBusy';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { Download, Pencil, Plus, Save, Trash2, Upload } from 'lucide-react';
-import { useAppStore } from '../../store/useAppStore';
-import { PLAYLIST_MODE_LABEL, ROTATION_INTERVALS, plural } from '../../lib/format';
-import { confirmAction, toast } from '../../store/feedback';
+import { parseCanonicalAlbumSlug, useAppStore } from '../../store/useAppStore';
+import { PLAYLIST_MODE_LABEL, ROTATION_INTERVALS, plural, rustTrim } from '../../lib/format';
+import { CancelledError, confirmAction, toast } from '../../store/feedback';
 import type { Playlist, WallpaperPreset } from '../../types/ipc';
 import { SectionTitle, ViewHeader } from '../ui';
-import { PlaylistEditor, playlistIsValid } from '../PlaylistEditor';
+import { PlaylistEditor, playlistIsValid, type PlaylistModeStash } from '../PlaylistEditor';
 
 export interface PlaylistExportFile {
   format: 'truongpaper-playlists';
@@ -17,6 +20,21 @@ export interface PlaylistExportFile {
   playlists: Playlist[];
   presets: WallpaperPreset[];
   albumSlugs: string[];
+  /** Entries dropped by validation, so the import can tell the user instead of staying silent. */
+  droppedPlaylists?: number;
+  droppedPresets?: number;
+  /** Separate drop causes (the totals above remain for compatibility):
+   *  invalid entries, duplicate playlist ids, and valid presets skipped
+   *  over the aggregate property budget are NOT invalid entries. */
+  invalidPlaylists?: number;
+  duplicatePlaylists?: number;
+  invalidPresets?: number;
+  overBudgetPresets?: number;
+  /** Album sections dropped by the parser: a present-but-non-array
+   *  `albumSlugs` section counts as one invalid/dropped entry instead of
+   *  vanishing silently (its dropped count used to read 0). */
+  droppedAlbumSlugs?: number;
+  invalidAlbumSlugs?: number;
 }
 
 const newPlaylistId = () =>
@@ -24,33 +42,234 @@ const newPlaylistId = () =>
     ? crypto.randomUUID()
     : `pl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** Import caps: a playlist export is small; anything past these is not one of ours. */
+export const MAX_PLAYLIST_IMPORT_BYTES = 5 * 1024 * 1024;
+const MAX_IMPORT_PLAYLISTS = 1000;
+const MAX_IMPORT_PRESETS = 1000;
+const MAX_IMPORT_ALBUMS = 1000;
+const MAX_PLAYLIST_ITEMS = 1000;
+/** Per-preset property cap, mirroring the other import caps in this file:
+ *  `db::save_preset` imposes no count bound itself, but the frontend restore
+ *  writes every property through its own IPC call, so an unbounded preset
+ *  from a crafted file must not turn an import into unbounded live writes. */
+const MAX_PRESET_PROPERTIES = 1000;
+/** Aggregate property budget across one whole import: the per-preset cap
+ *  alone would allow 1000 presets × 1000 properties of live writes. */
+const MAX_IMPORT_PRESET_PROPERTIES_TOTAL = 100_000;
+const MAX_NAME_CHARS = 128;
+const MAX_ID_CHARS = 512;
+const charCount = (s: string) => [...s].length;
+
+/** Adjustment ranges as documented on `UniversalAdjustments` (backend-clamped there). */
+const ADJUSTMENT_RANGES: Record<string, readonly [number, number]> = {
+  volume: [0, 1], audioSensitivity: [0, 5], playbackSpeed: [0.1, 2], zoom: [0.5, 2],
+  offsetX: [-1, 1], offsetY: [-1, 1], brightness: [-0.5, 0.5], contrast: [0.5, 2],
+  saturation: [0, 2], hueShift: [-3.1415927410125732, 3.1415927410125732],
+};
+const FIT_MODES = ['fill', 'fit_blur', 'fit_black', 'stretch'];
+
+/** Fully validate adjustments before any live write: known keys only, finite in-range numbers. */
+const isValidAdjustments = (a: unknown): boolean => {
+  if (!isPlainRecord(a)) return false;
+  const allowed = new Set([...Object.keys(ADJUSTMENT_RANGES), 'muted', 'fitMode']);
+  if (!Object.keys(a).every((k) => allowed.has(k))) return false;
+  if ('muted' in a && typeof a.muted !== 'boolean') return false;
+  if ('fitMode' in a && !FIT_MODES.includes(a.fitMode as string)) return false;
+  return Object.entries(ADJUSTMENT_RANGES).every(([key, [lo, hi]]) =>
+    !(key in a) || (typeof a[key] === 'number' && Number.isFinite(a[key]) && (a[key] as number) >= lo && (a[key] as number) <= hi));
+};
+
+/** Mirror the backend's scalar property rules (`validate_property_update`) so a bad entry
+ *  is dropped up front instead of failing after earlier live writes have landed. */
+const isValidPropertyValue = (key: string, v: unknown): boolean => {
+  const trimmed = rustTrim(key);
+  if (trimmed === '' || charCount(trimmed) > MAX_NAME_CHARS) return false;
+  if (typeof v === 'string') return charCount(v) <= 4096;
+  if (typeof v === 'boolean') return true;
+  return typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 3.4028234663852886e38;
+};
+
+/** Mirror the backend `u64` interval: an integer in u64 range (serde rejects
+ *  fractions, negatives and out-of-range values at deserialize). The bound
+ *  must reject >= 2^64 exactly: the nearest double below 2^64 rounds to
+ *  2^64 itself, so a float comparison against 2^64-1 would let 2^64 through
+ *  — compare in BigInt instead. */
+const isValidIntervalSeconds = (v: unknown): boolean =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 0 && BigInt(v) < (1n << 64n);
+
+const isValidPlaylist = (p: unknown): p is Playlist =>
+  isPlainRecord(p) &&
+  typeof p.playlistId === 'string' && rustTrim(p.playlistId) !== '' && charCount(rustTrim(p.playlistId)) <= MAX_ID_CHARS &&
+  typeof p.name === 'string' && rustTrim(p.name) !== '' && charCount(rustTrim(p.name)) <= MAX_NAME_CHARS &&
+  ['photos_only', 'workshop_only', 'mixed'].includes(p.mode as string) &&
+  isValidIntervalSeconds(p.intervalSeconds) &&
+  Array.isArray(p.items) && p.items.length > 0 && p.items.length <= MAX_PLAYLIST_ITEMS &&
+  p.items.every((i) =>
+    isPlainRecord(i) &&
+    (i.kind === 'photo_api_draw' || (i.kind === 'workshop' && typeof i.wallpaperId === 'string' && rustTrim(i.wallpaperId as string) !== '' && charCount(rustTrim(i.wallpaperId as string)) <= MAX_ID_CHARS)),
+  ) &&
+  // Mirror `save_playlist`: at least one item the mode actually allows
+  // (photos_only needs a photo draw; workshop_only needs a workshop item).
+  p.items.some((i) =>
+    p.mode === 'mixed'
+      ? isPlainRecord(i)
+      : p.mode === 'photos_only'
+        ? isPlainRecord(i) && i.kind === 'photo_api_draw'
+        : isPlainRecord(i) && i.kind === 'workshop',
+  ) &&
+  (p.transition === undefined || (isPlainRecord(p.transition) &&
+    ['crossfade', 'blur_dissolve', 'liquid_glass'].includes(p.transition.type as string) &&
+    typeof p.transition.durationSeconds === 'number' && Number.isFinite(p.transition.durationSeconds)));
+
+const isValidPreset = (p: unknown): p is WallpaperPreset =>
+  isPlainRecord(p) &&
+  typeof p.presetId === 'string' && rustTrim(p.presetId) !== '' &&
+  typeof p.wallpaperId === 'string' && rustTrim(p.wallpaperId) !== '' &&
+  typeof p.name === 'string' && rustTrim(p.name) !== '' && charCount(rustTrim(p.name)) <= MAX_NAME_CHARS &&
+  isPlainRecord(p.properties) &&
+  Object.keys(p.properties).length <= MAX_PRESET_PROPERTIES &&
+  Object.entries(p.properties).every(([k, v]) => isValidPropertyValue(k, v)) &&
+  isValidAdjustments(p.adjustments);
+
+/** Slug form used everywhere albums are compared: the backend
+ *  `parse_album_slug` canonicalization (the literal frontend port in the
+ *  store): query/fragment cut, trailing-slash strip, segment after the
+ *  last `/album/` (else after the last `/`), Rust-trim + lowercase. The
+ *  old trim+lowercase-only form missed the duplicate check against a
+ *  stored canonical slug when the file carried a URL (or vice versa),
+ *  burning a redundant `addAlbum` (and its rate limiter) and
+ *  double-counting the import. Non-canonicalizable inputs keep the old
+ *  trimmed/lowercased form so comparisons stay total. */
+export const normalizeAlbumSlug = (slug: string): string =>
+  parseCanonicalAlbumSlug(slug) ?? rustTrim(slug).toLowerCase();
+
 export function parsePlaylistExport(raw: string): PlaylistExportFile {
-  const data = JSON.parse(raw) as Partial<PlaylistExportFile>;
-  if (data.format !== 'truongpaper-playlists' || !Array.isArray(data.playlists)) {
+  const data = JSON.parse(raw.replace(/^\uFEFF/, '')) as Partial<PlaylistExportFile> | null;
+  // Null / non-object roots (a bare `null`, number, string, or array file)
+  // get the intended validation error, not a TypeError reading `.format`.
+  if (!data || typeof data !== 'object' || Array.isArray(data)
+    || data.format !== 'truongpaper-playlists' || !Array.isArray(data.playlists)) {
     throw new Error('Not a TruongPaper playlist export file');
   }
-  const playlists = data.playlists.filter(
-    (p): p is Playlist =>
-      !!p &&
-      typeof p.playlistId === 'string' &&
-      typeof p.name === 'string' &&
-      ['photos_only', 'workshop_only', 'mixed'].includes(p.mode) &&
-      typeof p.intervalSeconds === 'number' &&
-      Array.isArray(p.items)
-  );
+  if (data.playlists.length > MAX_IMPORT_PLAYLISTS) throw new Error(`Too many playlists in the file (limit ${MAX_IMPORT_PLAYLISTS})`);
+  if (Array.isArray(data.presets) && data.presets.length > MAX_IMPORT_PRESETS) throw new Error(`Too many presets in the file (limit ${MAX_IMPORT_PRESETS})`);
+  if (Array.isArray(data.albumSlugs) && data.albumSlugs.length > MAX_IMPORT_ALBUMS) throw new Error(`Too many albums in the file (limit ${MAX_IMPORT_ALBUMS})`);
+  // Normalize ids/names the way the backend trims them, and dedupe by trimmed playlist id.
+  const validPlaylistsRaw = data.playlists.filter(isValidPlaylist);
+  const seenIds = new Set<string>();
+  const playlists: Playlist[] = [];
+  for (const p of validPlaylistsRaw) {
+    const playlistId = rustTrim(p.playlistId);
+    if (seenIds.has(playlistId)) continue;
+    seenIds.add(playlistId);
+    playlists.push({
+      ...p,
+      playlistId,
+      name: rustTrim(p.name),
+      items: p.items.map((i) => (i.kind === 'workshop' ? { kind: 'workshop' as const, wallpaperId: rustTrim(i.wallpaperId) } : i)),
+    });
+  }
+  // A present-but-non-array section is CORRUPT, not empty: coercing it to
+  // [] made its dropped count read 0 and the section vanish silently.
+  // Count it as one invalid/dropped entry so the import can disclose it.
+  const invalidPresetsSection = (data.presets !== undefined && !Array.isArray(data.presets)) ? 1 : 0;
+  const invalidAlbumsSection = (data.albumSlugs !== undefined && !Array.isArray(data.albumSlugs)) ? 1 : 0;
+  const rawPresets = Array.isArray(data.presets) ? data.presets : [];
+  // Trim ids/names like playlists above: padded values would miss their wallpaper
+  // lookup (and the duplicate-name check) downstream.
+  const validPresets = rawPresets.filter(isValidPreset).map((p) => ({ ...p, presetId: rustTrim(p.presetId), wallpaperId: rustTrim(p.wallpaperId), name: rustTrim(p.name) }));
+  // Aggregate budget: stop admitting presets once the total property count
+  // would exceed the cap (the rest count as dropped, like invalid ones).
+  let totalPresetProperties = 0;
+  const presets = validPresets.filter((p) => {
+    const count = Object.keys(p.properties).length;
+    if (totalPresetProperties + count > MAX_IMPORT_PRESET_PROPERTIES_TOTAL) return false;
+    totalPresetProperties += count;
+    return true;
+  });
+  const seenSlugs = new Set<string>();
+  const albumSlugs = (Array.isArray(data.albumSlugs) ? data.albumSlugs : [])
+    .filter((s): s is string => typeof s === 'string')
+    .map(normalizeAlbumSlug)
+    .filter((s) => s !== '' && !seenSlugs.has(s) && (seenSlugs.add(s), true));
   return {
     format: 'truongpaper-playlists',
     version: 1,
     exportedAt: Number(data.exportedAt ?? Date.now()),
     playlists,
-    presets: Array.isArray(data.presets) ? data.presets : [],
-    albumSlugs: Array.isArray(data.albumSlugs) ? data.albumSlugs.filter((s) => typeof s === 'string') : [],
+    presets,
+    albumSlugs,
+    droppedPlaylists: data.playlists.length - playlists.length,
+    droppedPresets: invalidPresetsSection + (rawPresets.length - presets.length),
+    invalidPlaylists: data.playlists.length - validPlaylistsRaw.length,
+    duplicatePlaylists: validPlaylistsRaw.length - playlists.length,
+    invalidPresets: invalidPresetsSection + (rawPresets.length - validPresets.length),
+    overBudgetPresets: validPresets.length - presets.length,
+    droppedAlbumSlugs: invalidAlbumsSection + ((Array.isArray(data.albumSlugs) ? data.albumSlugs.length : 0) - albumSlugs.length),
+    invalidAlbumSlugs: invalidAlbumsSection,
   };
 }
 
-export const PlaylistsView: React.FC = () => {
+export interface PlaylistsDraftState { draft: Playlist | null; original: Playlist | null; stash?: PlaylistModeStash | null; existed?: boolean }
+
+/**
+ * The live draft object, module-level so an async completion belonging to a
+ * since-unmounted instance (tab switch remounts this view) re-reads the
+ * CURRENT draft identity instead of its own frozen per-instance ref: a
+ * completion must never close a newer draft opened by the remounted instance
+ * just because the dead instance's frozen ref still matched its start object.
+ * Every instance writes it on render; only one PlaylistsView is ever mounted.
+ */
+const livePlaylistsDraftRef: { current: Playlist | null } = { current: null };
+
+/**
+ * Export in-flight flag, module-level like the busy registry above: the
+ * export used to only CHECK the busy registry without reserving anything,
+ * so the Export button stayed enabled while the save dialog / file write
+ * was in flight and a second click started a concurrent export. The flag
+ * is reserved synchronously at export start (before any await) and only
+ * released in `finally`; the component subscribes so the button disables
+ * (and a remount mid-export stays disabled instead of re-enabling).
+ */
+let exportingPlaylistsSnapshot = false;
+const exportingPlaylistsListeners = new Set<() => void>();
+const setExportingPlaylists = (value: boolean): void => {
+  if (exportingPlaylistsSnapshot === value) return;
+  exportingPlaylistsSnapshot = value;
+  exportingPlaylistsListeners.forEach((listener) => listener());
+};
+const subscribeExportingPlaylists = (listener: () => void): (() => void) => {
+  exportingPlaylistsListeners.add(listener);
+  return () => { exportingPlaylistsListeners.delete(listener); };
+};
+const getExportingPlaylistsSnapshot = (): boolean => exportingPlaylistsSnapshot;
+const useExportingPlaylists = (): boolean =>
+  useSyncExternalStore(subscribeExportingPlaylists, getExportingPlaylistsSnapshot, getExportingPlaylistsSnapshot);
+
+/**
+ * Saving/importing flags live in the shared module registry
+ * (../playlistsBusy): this view unmounts on a tab switch, and per-instance
+ * useState would reset both flags on remount — re-enabling Save/Import (and
+ * allowing a duplicate save/import) while the still-running async work from
+ * the dead instance is mid-flight. The details drawer's playlist panel
+ * (SourceDetails) consults the same registry, so its delete cannot race a
+ * save/import started here (nor vice versa).
+ */
+
+export const PlaylistsView: React.FC<{
+  /** Draft lifted into App, so leaving this tab does not discard a dirty draft. */
+  draftState?: PlaylistsDraftState | null;
+  onDraftStateChange?: (state: PlaylistsDraftState | null) => void;
+}> = ({ draftState = null, onDraftStateChange }) => {
   const loaded = useAppStore((s) => s.loaded);
   const loadFailed = useAppStore((s) => s.loadFailed);
+  // The playlist slice's own load flag: a SOFT playlist failure (loaded, not
+  // loadFailed, playlistsLoaded false) must not present the stale/empty
+  // list as authoritative — gate the failure/empty UI on it (below).
+  const playlistsLoaded = useAppStore((s) => s.playlistsLoaded);
   const monitors = useAppStore((s) => s.monitors);
   const playlists = useAppStore((s) => s.playlists);
   const settings = useAppStore((s) => s.settings);
@@ -60,47 +279,342 @@ export const PlaylistsView: React.FC = () => {
   const exportPlaylistsFile = useAppStore((s) => s.exportPlaylists);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
   const addAlbum = useAppStore((s) => s.addAlbum);
+  const savePreset = useAppStore((s) => s.savePreset);
+  const refreshAll = useAppStore((s) => s.refreshAll);
 
   /** Which displays currently play each playlist. */
   const usedBy = (playlistId: string) =>
     monitors.filter((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === playlistId).map((m) => m.name);
 
-  const [draft, setDraft] = useState<Playlist | null>(null);
+  // Leaving the Playlists tab unmounts this view; the draft is lifted into App (which
+  // stays mounted), so returning does not discard the user's edits.
+  const [draft, setDraft] = useState<Playlist | null>(() => draftState?.draft ?? null);
+  const [draftOriginal, setDraftOriginal] = useState<Playlist | null>(() => draftState?.original ?? null);
+  const [draftStash, setDraftStash] = useState<PlaylistModeStash | null>(() => draftState?.stash ?? null);
+  // Whether the draft's playlist already existed in the store when the draft was
+  // opened (vs brand-new): a missing store copy at save means "deleted elsewhere"
+  // only for the former — a new playlist legitimately has no store copy yet.
+  const [draftExisted, setDraftExisted] = useState<boolean>(() => draftState?.existed ?? (draftState?.original ? useAppStore.getState().playlists.some((p) => p.playlistId === draftState.original?.playlistId) : false));
+  // Saving/importing flags live in the module registry above, surviving a
+  // tab-switch remount mid-flight instead of resetting to false on return.
+  const playlistsBusy = usePlaylistsBusy();
+  const savingDraft = playlistsBusy.savingDraft;
+  const setSavingDraft = (value: boolean) => setPlaylistsBusy({ savingDraft: value });
+  // An import in flight: the trigger stays disabled and re-entry is refused,
+  // so a second file picked mid-import cannot interleave its writes.
+  const importingPlaylists = playlistsBusy.importingPlaylists;
+  const setImportingPlaylists = (value: boolean) => setPlaylistsBusy({ importingPlaylists: value });
+  const deletingPlaylist = playlistsBusy.deletingPlaylist;
+  const setDeletingPlaylist = (value: boolean) => setPlaylistsBusy({ deletingPlaylist: value });
+  const exportingPlaylists = useExportingPlaylists();
+  const anyPlaylistsBusy = (): boolean => isAnyPlaylistsBusy();
+  // Editor/Save settle refocus (mirror SourceDetails): saving/importing/
+  // deleting disables the editor and Save, dropping a focused control's
+  // focus to <body>; on settle hand it back to the control that had it, or
+  // to the editor's name field.
+  const draftCardRef = useRef<HTMLDivElement>(null);
+  const draftSaveBtnRef = useRef<HTMLButtonElement>(null);
+  const draftSaveHadFocusRef = useRef(false);
+  const draftPanelHadFocusRef = useRef(false);
+  const draftBusyRenderRef = useRef(false);
+  draftBusyRenderRef.current = savingDraft || importingPlaylists || deletingPlaylist;
+  // Export settle refocus (like saving/importing above): disabling Export
+  // while the dialog/write is in flight drops a focused button's focus to
+  // <body>; on settle hand it back to Export (or the heading when Export
+  // itself is still disabled, e.g. playlists unloaded meanwhile).
+  const exportBtnRef = useRef<HTMLButtonElement>(null);
+  const exportHadFocusRef = useRef(false);
+  const exportingRenderRef = useRef(false);
+  exportingRenderRef.current = exportingPlaylists;
+  const prevExportingRef = useRef(exportingPlaylists);
+  React.useEffect(() => {
+    const was = prevExportingRef.current;
+    prevExportingRef.current = exportingPlaylists;
+    if (!was || exportingPlaylists) return;
+    const hadFocus = exportHadFocusRef.current;
+    exportHadFocusRef.current = false;
+    if (!hadFocus || document.activeElement !== document.body) return;
+    const btn = exportBtnRef.current;
+    if (btn && !btn.disabled) { btn.focus(); return; }
+    document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+  }, [exportingPlaylists]);
+  // Cancel / deleted-elsewhere close refocus: closing the draft unmounts
+  // the focused Cancel/Save button with no busy-settle to recover it.
+  // Armed only by those close paths (cancelDraft, the deleted-elsewhere
+  // sync close in saveDraft); the draft→null effect below then lands the
+  // dropped-to-<body> focus on the playlist's Edit button in the list, or
+  // the view heading when there is none (new playlist / deleted row).
+  const draftCloseRefocusRef = useRef(false);
+  const draftCloseNameRef = useRef<string | null>(null);
+  const draftCloseIdRef = useRef<string | null>(null);
+  const armDraftCloseRefocus = () => {
+    // Search by the STABLE playlist id (rows carry it as data-playlist-id),
+    // never the live draft name: the rows are labelled with the STORED
+    // name, so a rename (even a trailing space kept in the draft) missed
+    // the match entirely, and two playlists sharing a stored name focused
+    // the wrong row. The stored name is only a fallback for a row missing
+    // its id (a new playlist has no row at all → heading fallback below).
+    const closingId = livePlaylistsDraftRef.current?.playlistId ?? null;
+    draftCloseIdRef.current = closingId;
+    draftCloseNameRef.current = closingId
+      ? (useAppStore.getState().playlists.find((p) => p.playlistId === closingId)?.name ?? null)
+      : null;
+    draftCloseRefocusRef.current = true;
+  };
+  React.useEffect(() => {
+    if (draft || !draftCloseRefocusRef.current) return;
+    draftCloseRefocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    const name = draftCloseNameRef.current;
+    const closingId = draftCloseIdRef.current;
+    draftCloseNameRef.current = null;
+    draftCloseIdRef.current = null;
+    let btn: HTMLButtonElement | null | undefined;
+    if (closingId) {
+      // Attribute-value-safe matching (never interpolate the id into a
+      // selector): an id carrying a newline/control char makes
+      // querySelector throw SyntaxError, which would abort the whole
+      // fallback chain below. Compare getAttribute values instead.
+      btn = [...document.querySelectorAll<HTMLButtonElement>('button[data-playlist-id]')]
+        .find((b) => b.getAttribute('data-playlist-id') === closingId && !b.disabled);
+    }
+    if (!btn && name) {
+      btn = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.getAttribute('aria-label') === `Edit ${name}` && !b.disabled);
+    }
+    if (btn) { btn.focus(); return; }
+    document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+  }, [draft]);
+  const prevEditorBusyRef = useRef(savingDraft || importingPlaylists || deletingPlaylist);
+  React.useEffect(() => {
+    const busy = savingDraft || importingPlaylists || deletingPlaylist;
+    const was = prevEditorBusyRef.current;
+    prevEditorBusyRef.current = busy;
+    if (!was || busy) return;
+    const hadSave = draftSaveHadFocusRef.current;
+    const hadPanel = draftPanelHadFocusRef.current;
+    draftSaveHadFocusRef.current = false;
+    draftPanelHadFocusRef.current = false;
+    // Heading fallback for ALL busy-settle restores: invokers outside the
+    // draft card (Import in the header, a row's Delete) have no Save/panel
+    // record, and their disabling drops focus to <body> too — landing on
+    // the view heading beats stranding focus there. (Only when focus was
+    // actually lost to <body>; a real focus placement always wins.)
+    if (document.activeElement !== document.body) return;
+    if (hadSave) {
+      const btn = draftSaveBtnRef.current;
+      if (btn && !btn.disabled) { btn.focus(); return; }
+    }
+    if (hadPanel) {
+      const nameInput = draftCardRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)');
+      if (nameInput) { nameInput.focus(); return; }
+    }
+    // Heading fallback (draft card unmounted with the settle, or the invoker
+    // was outside the draft card entirely): land on the view heading instead
+    // of stranding focus on <body>.
+    document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+  }, [savingDraft, importingPlaylists, deletingPlaylist]);
+  // Latest-value mirrors for async completions (save/import/remove) that must not
+  // act on the draft captured when they started.
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  livePlaylistsDraftRef.current = draft;
+  const draftExistedRef = useRef(draftExisted);
+  draftExistedRef.current = draftExisted;
+  React.useEffect(() => {
+    onDraftStateChange?.(draft ? { draft, original: draftOriginal, stash: draftStash, existed: draftExisted } : null);
+  }, [draft, draftOriginal, draftStash, draftExisted, onDraftStateChange]);
+  // The initializers above only consume draftState once: sync when App's lifted
+  // draft changes externally (cleared to null, or replaced by a new draft).
+  const prevDraftStateRef = useRef(draftState);
+  React.useEffect(() => {
+    if (draftState === prevDraftStateRef.current) return;
+    prevDraftStateRef.current = draftState;
+    if (!draftState?.draft) {
+      // Cleared externally (e.g. a prior instance's save/cancel completion called
+      // onDraftStateChange(null)): clear unconditionally so no lingering
+      // original/stash/existed from the dead draft can resurrect it.
+      setDraft(null); setDraftOriginal(null); setDraftStash(null); setDraftExisted(false);
+      return;
+    }
+    if (draftState.draft !== draftRef.current) {
+      setDraft(draftState.draft);
+      setDraftOriginal(draftState.original);
+      setDraftStash(draftState.stash ?? null);
+      setDraftExisted(draftState.existed ?? false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftState]);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
-  const startNewPlaylist = () =>
-    setDraft({
+  const draftDirty = !!draft && !!draftOriginal && JSON.stringify(draft) !== JSON.stringify(draftOriginal);
+  const confirmDiscardDraft = () =>
+    confirmAction('Discard unsaved changes?', 'Discard changes', 'Your edits to this playlist will be lost.');
+  const openDraft = (playlist: Playlist) => {
+    setDraft(playlist);
+    setDraftOriginal(JSON.parse(JSON.stringify(playlist)) as Playlist);
+    setDraftStash(null);
+    setDraftExisted(useAppStore.getState().playlists.some((p) => p.playlistId === playlist.playlistId));
+  };
+  // Clear through the App-level setter directly as well as local state: an async caller
+  // finishing after this view unmounted (tab switch) would otherwise no-op its local
+  // setState and the App-lifted draft would resurrect on return.
+  const closeDraft = () => {
+    setDraft(null);
+    setDraftOriginal(null);
+    setDraftStash(null);
+    setDraftExisted(false);
+    onDraftStateChange?.(null);
+  };
+
+  // Creating a playlist unmounts the focused New/Create button and opens
+  // the editor below: land focus in the editor's name field (only for a
+  // NEW draft, only from the stranded-<body> state the unmount leaves)
+  // instead of dropping focus to <body> with the editor off-screen.
+  const focusNewDraftRef = useRef(false);
+  React.useEffect(() => {
+    if (!draft || !focusNewDraftRef.current) return;
+    focusNewDraftRef.current = false;
+    if (document.activeElement !== document.body) return;
+    const nameInput = draftCardRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)');
+    if (nameInput) { nameInput.focus(); return; }
+    // The name field is disabled/unavailable (a save/import/delete started
+    // with the draft): the draft CARD div has no tabindex, so focusing it
+    // silently no-ops and strands focus on <body> — fall back to the view
+    // heading instead.
+    document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+  }, [draft]);
+
+  const startNewPlaylist = () => {
+    if (anyPlaylistsBusy()) return;
+    focusNewDraftRef.current = true;
+    openDraft({
       playlistId: newPlaylistId(),
       name: 'New playlist',
       mode: 'mixed',
-      intervalSeconds: settings?.rotationIntervalSeconds || 1800,
+      intervalSeconds: settings?.rotationIntervalSeconds ?? 1800,
       items: [{ kind: 'photo_api_draw' }],
     });
+  };
+
+  const editPlaylist = async (playlist: Playlist) => {
+    if (anyPlaylistsBusy()) return;
+    if (draftDirty && !(await confirmDiscardDraft())) return;
+    if (anyPlaylistsBusy()) return;
+    openDraft(JSON.parse(JSON.stringify(playlist)) as Playlist);
+  };
+
+  const cancelDraft = async () => {
+    if (draftDirty && !(await confirmDiscardDraft())) return;
+    armDraftCloseRefocus();
+    closeDraft();
+  };
 
   const saveDraft = async () => {
-    if (!draft) return;
+    // Mutual exclusion with an import/delete: neither may write while another runs.
+    if (!draft || anyPlaylistsBusy()) return;
+    // Reconcile with the store first: the same playlist may have been edited in the
+    // details drawer (or elsewhere) since this draft was opened. If the store copy no
+    // longer matches the draft's base, refresh the draft from the store and abort —
+    // saving the stale draft would silently overwrite those newer edits.
+    const storePlaylist = useAppStore.getState().playlists.find((p) => p.playlistId === draft.playlistId);
+    if (storePlaylist && draftOriginal && JSON.stringify(storePlaylist) !== JSON.stringify(draftOriginal)) {
+      setDraft(JSON.parse(JSON.stringify(storePlaylist)) as Playlist);
+      setDraftOriginal(JSON.parse(JSON.stringify(storePlaylist)) as Playlist);
+      setDraftStash(null);
+      toast.error(new Error('It was changed elsewhere, so this draft was refreshed to the saved version. Your unsaved edits were not saved — edit again and save to apply them.'), 'Playlist changed elsewhere');
+      return;
+    }
+    // Deleted elsewhere since this draft was opened: saving would resurrect it.
+    // (A brand-new draft legitimately has no store copy — draftExisted is false.)
+    if (!storePlaylist && draftExisted && draftOriginal) {
+      armDraftCloseRefocus();
+      closeDraft();
+      toast.error(new Error('This playlist was deleted elsewhere, so this draft was closed instead of being saved again. Your unsaved edits were not saved.'), 'Playlist deleted elsewhere');
+      return;
+    }
+    const draftAtStart = draft;
+    setSavingDraft(true);
     try {
-      const saved = await savePlaylist(draft);
-      setDraft(null);
+      // Trimmed only at SAVE time: the draft keeps raw typed text while
+      // editing (trailing spaces included); the saved name is trimmed.
+      const saved = await savePlaylist({ ...draft, name: rustTrim(draft.name) });
+      // Only close the draft this save started from: a newer draft opened (or
+      // adopted) during the flight must not be discarded by this completion.
+      // Read the live (App-lifted, module-level) identity, not this instance's
+      // ref: after a tab-switch remount this instance may be the dead one
+      // whose frozen ref still matches, while the live draft is a newer one.
+      if (livePlaylistsDraftRef.current === draftAtStart) closeDraft();
       toast.success(`Saved playlist “${saved.name}”. Set it from Library.`);
     } catch (err) {
       toast.error(err);
+    } finally {
+      setSavingDraft(false);
     }
   };
 
   const removePlaylist = async (p: Playlist) => {
+    // Registry check (synchronous, survives remounts): deleting during an
+    // import/save would race its writes — a later import save (or this
+    // delete's own Undo below) would resurrect the playlist over them.
+    if (anyPlaylistsBusy()) return;
+    const draftAtDelete = livePlaylistsDraftRef.current;
     const users = usedBy(p.playlistId);
     const ok = await confirmAction(`Delete the playlist “${p.name}”?`, 'Delete playlist',
       users.length ? `${users.join(', ')} ${users.length === 1 ? 'is' : 'are'} playing it right now.` : undefined);
     if (!ok) return;
+    if (anyPlaylistsBusy()) return;
+    // Undo holds the busy registry for the whole savePlaylist (a bare
+    // start-of-click busy check would let a save/import/delete started
+    // DURING the undo write race / resurrect over it) and refuses to
+    // overwrite a playlist recreated under the same id since the delete.
+    const undoDelete = async () => {
+      // Fail visibly while busy (throwing keeps the toast for a retry)
+      // instead of silently returning and losing the Undo.
+      if (anyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
+      setDeletingPlaylist(true);
+      try {
+        if (useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(p.playlistId))) {
+          throw new Error(`“${p.name}” already exists again, so undo did not overwrite it.`);
+        }
+        await savePlaylist(p);
+      } finally { setDeletingPlaylist(false); }
+    };
+    setDeletingPlaylist(true);
     try {
       await deletePlaylist(p.playlistId);
-      if (draft?.playlistId === p.playlistId) setDraft(null);
-      toast.info(`Deleted “${p.name}”`, async () => { await savePlaylist(p); });
-    } catch (err) { toast.error(err, 'Could not delete'); }
+      // Close only the exact draft object captured at delete start: a newer
+      // draft object for the same playlist opened during the flight must
+      // not be discarded by this completion.
+      if (draftAtDelete?.playlistId === p.playlistId && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
+      toast.info(`Deleted “${p.name}”`, undoDelete);
+    } catch (err) {
+      // Post-row backend failure ("Playlist deleted, but …" — the row is
+      // gone and the store already repaired local state before rethrowing):
+      // the playlist WAS deleted, so close its draft and offer Undo like
+      // the success path instead of a plain "Could not delete" error.
+      const message = err instanceof Error ? err.message : String(err);
+      const rowGone = !useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(p.playlistId));
+      if (message.startsWith('Playlist deleted, but') && rowGone) {
+        if (draftAtDelete?.playlistId === p.playlistId && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
+        toast.info(message, undoDelete);
+      } else {
+        toast.error(err, 'Could not delete');
+      }
+    }
+    finally { setDeletingPlaylist(false); }
   };
 
   const exportPlaylists = async () => {
+    // No export snapshot mid save/import/delete: the file would capture a
+    // half-written library (the button is disabled in those states too).
+    if (anyPlaylistsBusy() || exportingPlaylistsSnapshot) return;
+    // Load gate: during the initial load (or after a soft playlist-list
+    // failure) the in-memory list is stale/empty — writing it to a file
+    // with a success toast would clobber a good backup with an empty one.
+    if (!playlistsLoaded || !useAppStore.getState().playlistsLoaded) {
+      toast.error(new Error('Your playlists have not loaded yet — try exporting again in a moment.'));
+      return;
+    }
     const referenced = new Set(
       playlists.flatMap((p) => p.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])))
     );
@@ -114,6 +628,9 @@ export const PlaylistsView: React.FC = () => {
         .flatMap(([, list]) => list),
       albumSlugs: savedAlbums.map((a) => a.albumSlug),
     };
+    // Reserve the in-flight flag BEFORE the dialog await: the Export
+    // button disables from it and a concurrent click re-enters nothing.
+    setExportingPlaylists(true);
     try {
       const path = await saveDialog({
         defaultPath: 'truongpaper-playlists.json',
@@ -124,21 +641,541 @@ export const PlaylistsView: React.FC = () => {
       await exportPlaylistsFile(path, JSON.stringify(file, null, 2));
       toast.success('Playlists saved to a file');
     } catch (err) { toast.error(err, 'Could not save the playlists'); }
+    finally { setExportingPlaylists(false); }
+  };
+
+  /** Restore one preset: temporarily apply its values, save it, then put the wallpaper back.
+   *  The rollback snapshot covers only the imported keys: previously-set keys get their old
+   *  value back and newly-introduced keys get their project default (the backend has no
+   *  property-delete, so a default is the precise behavioural restore available).
+   *  Frontend-only limit: `savePreset` snapshots the wallpaper's whole live property row
+   *  on the backend — there is no subset-create IPC — so unrelated overrides already live
+   *  on the wallpaper at import time are unavoidably included in the saved preset. The
+   *  next-best ordering (already used) is: flush pending writes, apply imported
+   *  values, save, then roll back only the imported keys.
+   *  Returns 'restored', 'restored-except' (saved and rolled back except keys with
+   *  neither a prior value nor a project default — those stay live; there is no
+   *  property-delete IPC), 'skipped' (not installed / already saved), or
+   *  'rollback-failed' (the preset WAS saved, but the live wallpaper could not be
+   *  put back). `missingKeys` counts the excepted keys. */
+  const restorePresetInner = async (preset: WallpaperPreset): Promise<{ outcome: 'restored' | 'restored-except' | 'skipped' | 'rollback-failed'; missingKeys: number; duplicateKeys: number }> => {
+    const state = useAppStore.getState();
+    let wallpaper = state.wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
+    if (!wallpaper) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
+    if ((state.presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
+    // Flush pending debounced writes BEFORE applying the imported values:
+    // savePreset flushes pending writes itself before snapshotting, so a
+    // pre-restore slider write still debouncing would otherwise land AFTER
+    // the imported writes (overwriting them) and be captured into the preset
+    // instead of the file's values. Landing them first lets the imported
+    // writes below win; the rollback snapshot then reads the landed state.
+    // The drain loops until BOTH queues are quiescent in the same pass: each
+    // prefix drain resolves the moment its own prefix is quiet, so a write
+    // scheduled for the earlier prefix while the other was still draining
+    // (e.g. during the adjustment drain) would slip past sequential drains.
+    const drainWritesQuiescent = async (): Promise<void> => {
+      // Bounded (like the rollback loops below): a writer that keeps
+      // rescheduling during every pass must fail honestly instead of
+      // hanging the restore — and with it importingPlaylists — forever.
+      for (let attempt = 0; attempt < 25; attempt += 1) {
+        wallpaperWrites.flush(`prop:${preset.wallpaperId}:`);
+        wallpaperWrites.flush(adjustmentWriteKey(preset.wallpaperId));
+        // A drain rejection propagates (like savePreset's own drain): a
+        // pending write that never landed must abort the restore instead
+        // of snapshotting over it.
+        await Promise.all([
+          wallpaperWrites.drain(`prop:${preset.wallpaperId}:`),
+          wallpaperWrites.drain(adjustmentWriteKey(preset.wallpaperId)),
+        ]);
+        if (!wallpaperWrites.hasPending(`prop:${preset.wallpaperId}:`)
+          && !wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId))) return;
+      }
+      throw new Error(`Writes for “${preset.name}” kept changing, so its restore stopped instead of hanging — try again when nothing is adjusting this wallpaper`);
+    };
+    await drainWritesQuiescent();
+    const refreshedWallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
+    // Gone during the drain: skip as not installed rather than writing
+    // from the stale snapshot taken before it.
+    if (!refreshedWallpaper) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
+    wallpaper = refreshedWallpaper;
+    // Duplicate-name recheck after the awaits: a preset with this name may
+    // have been saved while the drain above was in flight.
+    if ((useAppStore.getState().presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
+    // Trim keys everywhere: lookups, writes and rollback all use the trimmed form the
+    // backend stores, so a padded key can't miss its prior value or default.
+    // Null-prototype objects: a "__proto__" key must assign as an own
+    // property, not mutate the prototype (and vanish from Object.entries).
+    const importedProps: Record<string, string | number | boolean> = Object.create(null);
+    // Keys differing only by padding collapse onto one trimmed key
+    // (last-wins). Count every collapse so the import can disclose the
+    // duplicates instead of silently discarding the earlier values.
+    let duplicatePresetKeys = 0;
+    for (const [rawKey, value] of Object.entries(preset.properties)) {
+      const trimmedKey = rustTrim(rawKey);
+      if (Object.hasOwn(importedProps, trimmedKey)) duplicatePresetKeys += 1;
+      importedProps[trimmedKey] = value;
+    }
+    const rollbackProps: Record<string, string | number | boolean> = Object.create(null);
+    let missingKeys = 0;
+    for (const key of Object.keys(importedProps)) {
+      // Own-property only: an inherited member (toString, constructor, …)
+      // is not a prior value and must not pose as the rollback target.
+      const prior = Object.hasOwn(wallpaper.userProperties, key) ? wallpaper.userProperties[key] : undefined;
+      if (prior !== undefined) rollbackProps[key] = prior;
+      else {
+        const fallback = wallpaper.projectJson.general?.properties?.[key]?.value;
+        if (fallback !== undefined && ['string', 'number', 'boolean'].includes(typeof fallback)) rollbackProps[key] = fallback;
+        else missingKeys += 1;
+      }
+    }
+    const snapshotAdjustments = { ...wallpaper.adjustments };
+    // Partial file adjustments: unspecified keys keep the wallpaper's current
+    // values instead of resetting to backend defaults when the (whole-object)
+    // adjustments write lands — the saved preset must capture the file's
+    // values for its keys and the live values for everything else.
+    const filledAdjustments = { ...snapshotAdjustments, ...preset.adjustments };
+    let rollbackMissingKeys = missingKeys;
+    const writeProps = async (props: Record<string, string | number | boolean>, continueOnError = false) => {
+      let firstError: unknown = null;
+      let failed = false;
+      for (const [propKey, propValue] of Object.entries(props)) {
+        try {
+          await invoke('monitor_update_property', { wallpaperId: preset.wallpaperId, propKey, propValue });
+        } catch (err) {
+          // Rollback attempts every key even when one fails, instead of
+          // stranding the remaining keys at their imported values.
+          if (!continueOnError) throw err;
+          if (!failed) { failed = true; firstError = err; }
+        }
+      }
+      if (failed) throw firstError;
+    };
+    // Re-snapshot at rollback time (after the savePreset flush): a value
+    // changed DURING this restore — neither the imported value nor the
+    // pre-restore snapshot — is a during-restore edit and must be preserved
+    // instead of being clobbered by the stale snapshot. A fresh value equal
+    // to the imported value (or still showing the pre-restore snapshot,
+    // when the store has not applied the imported writes) rolls back to
+    // the original target exactly as before.
+    // Backend values round-trip through f32: a read-back of an imported or
+    // snapshot double may differ in the last bits. Compare numbers by their
+    // f32 rounding so a round-tripped imported value is not misread as a
+    // during-restore edit (and preserved instead of rolled back).
+    const sameValue = (a: unknown, b: unknown): boolean =>
+      typeof a === 'number' && typeof b === 'number' ? Math.fround(a) === Math.fround(b) : a === b;
+    const rollback = async (): Promise<boolean> => {
+      try {
+        const fresh = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
+        const effectiveRollback: Record<string, string | number | boolean> = Object.create(null);
+        for (const [k, v] of Object.entries(rollbackProps)) effectiveRollback[k] = v;
+        let effectiveMissing = 0;
+        if (fresh) {
+          for (const key of Object.keys(importedProps)) {
+            const freshValue = Object.hasOwn(fresh.userProperties, key) ? fresh.userProperties[key] : undefined;
+            if (freshValue !== undefined && !sameValue(freshValue, importedProps[key]) && !sameValue(freshValue, rollbackProps[key])) {
+              effectiveRollback[key] = freshValue;
+            } else if (!Object.hasOwn(effectiveRollback, key)) {
+              effectiveMissing += 1;
+            }
+          }
+        } else {
+          effectiveMissing = missingKeys;
+        }
+        rollbackMissingKeys = effectiveMissing;
+        // Adjustments roll back PER KEY (not whole-object): a key edited
+        // during the restore (fresh value differs from both the imported and
+        // the snapshot value, f32-tolerantly) keeps its fresh value; every
+        // other key returns to the snapshot. The merge is computed from a
+        // FRESH adjustments read taken AFTER the property writes below —
+        // an edit landing during those writes must be seen by the merge,
+        // not clobbered by a whole-object invoke built from the stale read.
+        const snapshotRecord = snapshotAdjustments as unknown as Record<string, unknown>;
+        const importedRecord = preset.adjustments as unknown as Record<string, unknown>;
+        const mergeAdjustments = (freshAdjustments: Record<string, unknown> | undefined): Record<string, unknown> => {
+          const merged: Record<string, unknown> = { ...snapshotRecord };
+          if (freshAdjustments) {
+            const keys = new Set([...Object.keys(snapshotRecord), ...Object.keys(importedRecord), ...Object.keys(freshAdjustments)]);
+            for (const key of keys) {
+              const freshValue = freshAdjustments[key];
+              if (freshValue !== undefined && !sameValue(freshValue, importedRecord[key]) && !sameValue(freshValue, snapshotRecord[key])) {
+                merged[key] = freshValue;
+              } else if (!(key in snapshotRecord)) {
+                delete merged[key];
+              }
+            }
+          }
+          return merged;
+        };
+        const readFreshAdjustments = (): Record<string, unknown> | undefined =>
+          useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId)?.adjustments as unknown as Record<string, unknown> | undefined;
+        // Property rollback, PER KEY with drain + generation recheck each
+        // round: a debounced prop write scheduled during the rollback must
+        // be drained and its fresh value re-read (a during-rollback edit is
+        // preserved, exactly as the snapshot above preserves during-RESTORE
+        // edits) before the next invoke for that key — a single whole-object
+        // pass would let a write landing mid-pass resurrect the imported
+        // value for its key after that key was already rolled back. Loops
+        // until a round sees nothing scheduled during its invoke; if a key
+        // never quiesces (bounded), the rollback honestly fails.
+        const writePropRollbackPerKey = async (): Promise<void> => {
+          let firstError: unknown = null;
+          let failed = false;
+          const noteError = (err: unknown): void => { if (!failed) { failed = true; firstError = err; } };
+          for (const propKey of Object.keys(effectiveRollback)) {
+            const fullKey = `prop:${preset.wallpaperId}:${propKey}`;
+            let target = effectiveRollback[propKey];
+            let keyFailed = false;
+            let quiescent = false;
+            for (let attempt = 0; attempt < 25 && !quiescent; attempt += 1) {
+              try { await wallpaperWrites.drain(`prop:${preset.wallpaperId}:`); }
+              catch (err) { noteError(err); keyFailed = true; }
+              const freshNow = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
+              if (freshNow && Object.hasOwn(freshNow.userProperties, propKey)) {
+                const freshValue = freshNow.userProperties[propKey];
+                if (freshValue !== undefined && !sameValue(freshValue, importedProps[propKey]) && !sameValue(freshValue, rollbackProps[propKey])) {
+                  target = freshValue;
+                }
+              }
+              const generationBeforeInvoke = wallpaperWrites.scheduleGeneration();
+              try {
+                await invoke('monitor_update_property', { wallpaperId: preset.wallpaperId, propKey, propValue: target });
+              } catch (err) { noteError(err); keyFailed = true; break; }
+              // EXACT-key checks only: the prefix APIs on `fullKey` (no
+              // trailing separator) would count a sibling property key
+              // (`rain` vs `rainIntensity`) as scheduled for THIS key.
+              const scheduledDuringInvoke = wallpaperWrites.scheduledSince(fullKey, generationBeforeInvoke)
+                || wallpaperWrites.pendingKeys(fullKey).includes(fullKey);
+              if (!scheduledDuringInvoke) quiescent = true;
+            }
+            if (!quiescent && !keyFailed) noteError(new Error(`Property “${propKey}” kept changing during rollback`));
+          }
+          if (failed) throw firstError;
+        };
+        // Adjustments roll back independently: a property-rollback failure
+        // must not strand the (now imported) adjustments live as well.
+        let rolledBack = true;
+        try { await writePropRollbackPerKey(); } catch { rolledBack = false; }
+        // Drain debounced adjustment writes (bounded passes), then re-read
+        // adjustments AFTER the prop writes; invoke the merged whole object
+        // only when no adjustment write was scheduled during the invoke's
+        // own flight (generation recheck) — a write scheduled meanwhile
+        // carries a pre-rollback whole-object snapshot that would land
+        // after ours and resurrect the imported adjustments, so drain it
+        // and re-invoke the recomputed merge (its edit stays preserved).
+        try {
+          // Loop until quiescent (generation rechecked every round), with a
+          // generous bound: if adjustments never quiesce the rollback FAILS
+          // honestly instead of reporting success over a still-scheduled
+          // write that would resurrect the imported adjustments.
+          let adjustmentsQuiescent = false;
+          for (let pass = 0; pass < 100 && !adjustmentsQuiescent; pass += 1) {
+            try { await wallpaperWrites.drain(adjustmentWriteKey(preset.wallpaperId)); } catch { /* best effort: the re-read below still sees local state */ }
+            const generationBeforeInvoke = wallpaperWrites.scheduleGeneration();
+            await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: fresh ? mergeAdjustments(readFreshAdjustments()) : snapshotAdjustments });
+            const scheduledDuringInvoke = wallpaperWrites.keysScheduledSince(adjustmentWriteKey(preset.wallpaperId), generationBeforeInvoke).length > 0
+              || wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId));
+            if (!scheduledDuringInvoke) adjustmentsQuiescent = true;
+          }
+          if (!adjustmentsQuiescent) rolledBack = false;
+        } catch { rolledBack = false; }
+        return rolledBack;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      await writeProps(importedProps);
+      await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: filledAdjustments });
+      // Drawer edits made DURING the restore are debounced writes that
+      // savePreset's own flush would land (and snapshot) after the imported
+      // writes. Drain them first, then re-write the file's values so the
+      // preset snapshots the file, not a during-restore edit; the rollback
+      // below still preserves those edits live via its re-snapshot. Loop
+      // until a rewrite completes with nothing pending: a write scheduled
+      // during the rewrite itself must be drained and overwritten too, so
+      // that when savePreset flushes at its entry nothing is left to land
+      // between the imported values and the snapshot invoke. The check,
+      // the duplicate recheck below and the savePreset call then run in
+      // one synchronous stretch (no await between them).
+      // Bounded (like the rollback loops): a perpetual rescheduling writer
+      // fails honestly through the catch below instead of hanging the
+      // restore (and the whole import's busy flag) forever.
+      let rewriteQuiescent = false;
+      for (let attempt = 0; attempt < 25 && !rewriteQuiescent; attempt += 1) {
+        await drainWritesQuiescent();
+        // Quiescence includes debounce timers: a write scheduled during the
+        // rewrite may debounce, land AND settle before the hasPending check
+        // below (its entry leaving the pending maps while it overwrote the
+        // imported value), so pending-only checks break too early. Snapshot
+        // the write-generation counter before the rewrite and exit only when
+        // a full drain+rewrite cycle saw zero pending AND no write was
+        // scheduled for this wallpaper during the rewrite.
+        const generationBeforeRewrite = wallpaperWrites.scheduleGeneration();
+        await writeProps(importedProps);
+        await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: filledAdjustments });
+        const scheduledDuringRewrite = wallpaperWrites.keysScheduledSince(`prop:${preset.wallpaperId}:`, generationBeforeRewrite).length > 0
+          || wallpaperWrites.keysScheduledSince(adjustmentWriteKey(preset.wallpaperId), generationBeforeRewrite).length > 0;
+        if (!scheduledDuringRewrite
+          && !wallpaperWrites.hasPending(`prop:${preset.wallpaperId}:`)
+          && !wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId))) rewriteQuiescent = true;
+      }
+      if (!rewriteQuiescent) throw new Error(`“${preset.name}” kept changing while it was being restored, so it was not saved`);
+      // Duplicate-name recheck immediately before savePreset, after all the
+      // awaits above: a same-name preset saved meanwhile must skip this one
+      // (tagged so the catch rolls back and reports 'skipped', not a failure).
+      if ((useAppStore.getState().presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) {
+        const duplicate = new Error('duplicate preset name') as Error & { presetRestoreSkipped?: boolean };
+        duplicate.presetRestoreSkipped = true;
+        throw duplicate;
+      }
+      await savePreset(preset.wallpaperId, preset.name);
+    } catch (err) {
+      if ((err as { presetRestoreSkipped?: unknown } | null)?.presetRestoreSkipped) {
+        if (!(await rollback())) {
+          const failed = new Error(`A preset named “${preset.name}” was saved while this one was being restored, so this preset was skipped — and the wallpaper could not be put back to how it was`);
+          (failed as Error & { missingKeys?: number }).missingKeys = rollbackMissingKeys;
+          (failed as Error & { duplicateKeys?: number }).duplicateKeys = duplicatePresetKeys;
+          throw failed;
+        }
+        // The rollback landed except keys with no prior value/default: those
+        // imported values remain live, so report them (not a bare 0) — the
+        // caller counts them and refreshes the store to match.
+        return { outcome: 'skipped', missingKeys: rollbackMissingKeys, duplicateKeys: duplicatePresetKeys };
+      }
+      // Surface a failed pre-save rollback distinctly instead of discarding it:
+      // the wallpaper may now be showing the imported values.
+      const baseMessage = err instanceof Error ? err.message : String(err);
+      // A CancelledError (the user declined savePreset's trust prompt) must
+      // survive as CancelledError through BOTH wrapped paths below: wrapping
+      // it in a plain Error defeated the toast layer's cancellation
+      // suppression and toasted the cancellation as a failure. Tag the
+      // counts onto the original error and rethrow it instead.
+      let isCancelled = false;
+      try { isCancelled = err instanceof CancelledError; } catch { isCancelled = false; }
+      const tagCounts = (e: Error, withMissing: boolean): Error => {
+        try {
+          if (withMissing) (e as Error & { missingKeys?: number }).missingKeys = rollbackMissingKeys;
+          (e as Error & { duplicateKeys?: number }).duplicateKeys = duplicatePresetKeys;
+        } catch { /* tagging is best-effort disclosure */ }
+        return e;
+      };
+      if (!(await rollback())) {
+        if (isCancelled) throw tagCounts(err as Error, true);
+        throw tagCounts(new Error(rollbackMissingKeys > 0
+          ? `${baseMessage} — and the wallpaper could not be put back to how it was; ${plural(rollbackMissingKeys, 'imported key')} had no prior value or default to restore`
+          : `${baseMessage} — and the wallpaper could not be put back to how it was`), false);
+      }
+      // Rollback landed except for keys with neither a prior value nor a
+      // project default: those imported values stay live. Disclose them on
+      // the throw path too (tagged so the caller can count them), instead of
+      // reporting a bare pre-save failure that hides the leftover keys.
+      if (rollbackMissingKeys > 0) {
+        if (isCancelled) throw tagCounts(err as Error, true);
+        const disclosed = new Error(`${baseMessage} — and ${plural(rollbackMissingKeys, 'imported key')} with no prior value or default remain live on the wallpaper`);
+        (disclosed as Error & { missingKeys?: number }).missingKeys = rollbackMissingKeys;
+        (disclosed as Error & { duplicateKeys?: number }).duplicateKeys = duplicatePresetKeys;
+        throw disclosed;
+      }
+      throw tagCounts(err as Error, true);
+    }
+    // A failed rollback leaves the wallpaper showing the imported values: the preset
+    // exists, but it was not cleanly restored — reported distinctly by the caller.
+    if (!(await rollback())) return { outcome: 'rollback-failed', missingKeys: rollbackMissingKeys, duplicateKeys: duplicatePresetKeys };
+    return { outcome: rollbackMissingKeys > 0 ? 'restored-except' : 'restored', missingKeys: rollbackMissingKeys, duplicateKeys: duplicatePresetKeys };
+  };
+
+  // Hold the shared busy registry for the whole restore+preset save (when
+  // the import's own importing flag is not already holding it): a drawer
+  // save started mid-restore checks the registry and waits instead of
+  // writing between the imported rewrite and the savePreset snapshot.
+  const restorePreset = async (preset: WallpaperPreset): Promise<{ outcome: 'restored' | 'restored-except' | 'skipped' | 'rollback-failed'; missingKeys: number; duplicateKeys: number }> => {
+    const alreadyBusy = isAnyPlaylistsBusy();
+    if (!alreadyBusy) setPlaylistsBusy({ importingPlaylists: true });
+    try {
+      return await restorePresetInner(preset);
+    } finally {
+      if (!alreadyBusy) setPlaylistsBusy({ importingPlaylists: false });
+    }
   };
 
   const importPlaylists = async (fileList: FileList | null) => {
     const file = fileList?.[0];
-    if (!file) return;
+    // Mutual exclusion with a save/delete: neither may write while another runs.
+    if (!file || anyPlaylistsBusy()) return;
+    // Load gate: with the playlist list not (successfully) loaded, the
+    // overwrite prompt below judges against a stale/empty snapshot — an
+    // imported playlist could silently overwrite a backend playlist that
+    // is absent from the snapshot, with no prompt at all.
+    if (!playlistsLoaded || !useAppStore.getState().playlistsLoaded) {
+      toast.error(new Error('Your playlists have not loaded yet — try loading the file again in a moment.'));
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
+    setImportingPlaylists(true);
     try {
-      const parsed = parsePlaylistExport(await file.text());
-      for (const p of parsed.playlists) await savePlaylist(p);
-      for (const slug of parsed.albumSlugs) {
-        if (!savedAlbums.some((a) => a.albumSlug === slug)) await addAlbum(slug);
-      }
-      toast.success(`Loaded ${plural(parsed.playlists.length, 'playlist')} and ${plural(parsed.albumSlugs.length, 'album')}`);
+    if (file.size > MAX_PLAYLIST_IMPORT_BYTES) {
+      toast.error(new Error(`That file is too large (limit ${Math.round(MAX_PLAYLIST_IMPORT_BYTES / (1024 * 1024))} MB).`), 'Could not load the playlist file');
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
+    const draftIdAtImport = (draft ? rustTrim(draft.playlistId) : undefined);
+    const draftAtImport = draft;
+    const draftDirtyAtImport = draftDirty;
+    let parsed: PlaylistExportFile;
+    try {
+      parsed = parsePlaylistExport(await file.text());
     } catch (err) {
-      toast.error(err);
+      toast.error(err, 'Could not load the playlist file');
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
+    try {
+      // Snapshot the live copy of every imported playlist as the overwrite
+      // prompt is shown: the per-playlist recheck below compares against this
+      // to tell a playlist deleted/overwritten since the prompt (skip it)
+      // from one still exactly as the user approved overwriting.
+      const promptPlaylists = new Map<string, string>();
+      for (const p of parsed.playlists) {
+        const existing = useAppStore.getState().playlists.find((x) => rustTrim(x.playlistId) === rustTrim(p.playlistId));
+        if (existing) promptPlaylists.set(rustTrim(p.playlistId), JSON.stringify(existing));
+      }
+      const overwrites = parsed.playlists.filter((p) => promptPlaylists.has(rustTrim(p.playlistId)));
+      if (overwrites.length > 0) {
+        // Truncate the name list: up to 1000 overwrites would push the
+        // dialog actions below the fold behind an unbounded message.
+        const shownNames = overwrites.slice(0, 5).map((p) => `“${p.name}”`).join(', ');
+        const hiddenCount = overwrites.length - Math.min(overwrites.length, 5);
+        const names = hiddenCount > 0 ? `${shownNames} +${hiddenCount} more` : shownNames;
+        if (!await confirmAction(
+          `Overwrite ${plural(overwrites.length, 'existing playlist')}?`,
+          'Overwrite playlists',
+          `${names} ${overwrites.length === 1 ? 'is' : 'are'} already in your library and will be replaced by the file’s version.`,
+        )) return;
+      }
+      let savedCount = 0;
+      let restoredPresets = 0;
+      let partialPresets = 0;
+      let partialMissingKeys = 0;
+      let skippedPresets = 0;
+      let skippedMissingKeys = 0;
+      let duplicatePresetKeysTotal = 0;
+      let rollbackFailedPresets = 0;
+      let presetThrew = false;
+      let skippedPlaylistsImport = 0;
+      let threwExceptKeys = 0;
+      const savedPlaylistIds = new Set<string>();
+      const failures: unknown[] = [];
+      for (const p of parsed.playlists) {
+        // Live-store recheck before each save: a playlist deleted, created or
+        // overwritten since the prompt snapshot must not be clobbered (or
+        // resurrected) by this import's stale file copy.
+        const importId = rustTrim(p.playlistId);
+        const liveNow = useAppStore.getState().playlists.find((x) => rustTrim(x.playlistId) === importId);
+        const promptJson = promptPlaylists.get(importId);
+        if (promptJson !== undefined ? (!liveNow || JSON.stringify(liveNow) !== promptJson) : !!liveNow) {
+          skippedPlaylistsImport += 1;
+          continue;
+        }
+        try { await savePlaylist(p); savedCount += 1; savedPlaylistIds.add(rustTrim(p.playlistId)); }
+        catch (err) { failures.push(err); }
+      }
+      for (const preset of parsed.presets) {
+        try {
+          const result = await restorePreset(preset);
+          duplicatePresetKeysTotal += result.duplicateKeys;
+          if (result.outcome === 'restored') restoredPresets += 1;
+          else if (result.outcome === 'restored-except') { partialPresets += 1; partialMissingKeys += result.missingKeys; }
+          else if (result.outcome === 'rollback-failed') rollbackFailedPresets += 1;
+          else { skippedPresets += 1; skippedMissingKeys += result.missingKeys; }
+        } catch (err) {
+          presetThrew = true;
+          failures.push(err);
+          const missing = (err as { missingKeys?: unknown } | null)?.missingKeys;
+          if (typeof missing === 'number' && missing > 0) threwExceptKeys += missing;
+          const dupKeys = (err as { duplicateKeys?: unknown } | null)?.duplicateKeys;
+          if (typeof dupKeys === 'number' && dupKeys > 0) duplicatePresetKeysTotal += dupKeys;
+        }
+      }
+      let savedAlbumsCount = 0;
+      let skippedExistingAlbumsCount = 0;
+      for (const slug of parsed.albumSlugs) {
+        const normalized = normalizeAlbumSlug(slug);
+        // Judge against the live store (addAlbum updates it), not the list captured at click.
+        if (useAppStore.getState().savedAlbums.some((a) => normalizeAlbumSlug(a.albumSlug) === normalized)) { skippedExistingAlbumsCount += 1; continue; }
+        try { await addAlbum(normalized); savedAlbumsCount += 1; }
+        catch (err) { failures.push(err); }
+      }
+      // An imported playlist that overwrites the one open as a draft invalidates that
+      // draft — but only when that playlist's save actually succeeded; a failed save
+      // leaves the store copy untouched, so the draft must stay open. And only when
+      // the current draft is still the one open at import start: a newer draft
+      // opened during the import must not be discarded by this completion.
+      // Live identity (module-level, App-lifted), not this possibly-dead
+      // instance's frozen ref — see livePlaylistsDraftRef.
+      if (draftIdAtImport && savedPlaylistIds.has(draftIdAtImport) && livePlaylistsDraftRef.current === draftAtImport) {
+        closeDraft();
+        // Closing silently would discard the draft's unsaved edits without a
+        // trace: warn when the closed draft was dirty at import start.
+        if (draftDirtyAtImport) {
+          toast.error(new Error('The import replaced the playlist you were editing, so this draft was closed and its unsaved edits were discarded.'), 'Playlist replaced by import');
+        }
+      }
+      // A preset whose (pre-save) rollback threw may leave imported values
+      // live even though no preset counted as restored/rollback-failed:
+      // refresh in that case too so the store re-reads the live wallpaper.
+      // A failed refresh must surface, not be swallowed: the disclosed
+      // leftovers above may not be what the store now shows.
+      let refreshError: unknown = null;
+      if (restoredPresets > 0 || partialPresets > 0 || rollbackFailedPresets > 0 || presetThrew || skippedMissingKeys > 0) {
+        try { await refreshAll(); } catch (err) { refreshError = err; }
+      }
+      const problems: string[] = [];
+      // Label by cause: duplicates and budget-skipped presets are skipped
+      // entries, not invalid ones.
+      if (parsed.invalidPlaylists) problems.push(`${plural(parsed.invalidPlaylists, 'invalid playlist')} skipped`);
+      if (parsed.duplicatePlaylists) problems.push(`${plural(parsed.duplicatePlaylists, 'duplicate playlist')} skipped`);
+      if (!parsed.invalidPlaylists && !parsed.duplicatePlaylists && parsed.droppedPlaylists) problems.push(`${plural(parsed.droppedPlaylists, 'playlist')} skipped`);
+      if (parsed.invalidPresets) problems.push(`${plural(parsed.invalidPresets, 'invalid preset')} skipped`);
+      if (parsed.overBudgetPresets) problems.push(`${plural(parsed.overBudgetPresets, 'preset')} skipped over the file's property budget`);
+      if (duplicatePresetKeysTotal > 0) problems.push(`${plural(duplicatePresetKeysTotal, 'duplicate preset key')} differing only by padding collapsed to the last value`);
+      if (!parsed.invalidPresets && !parsed.overBudgetPresets && parsed.droppedPresets) problems.push(`${plural(parsed.droppedPresets, 'preset')} skipped`);
+      if (parsed.invalidAlbumSlugs) problems.push(`${plural(parsed.invalidAlbumSlugs, 'invalid album')} skipped`);
+      // Per-entry drops (non-string / empty / duplicate slugs) are counted
+      // in droppedAlbumSlugs but NOT in invalidAlbumSlugs (which only counts
+      // a present-but-non-array section): disclose the remainder too.
+      const droppedAlbumEntries = (parsed.droppedAlbumSlugs ?? 0) - (parsed.invalidAlbumSlugs ?? 0);
+      if (droppedAlbumEntries > 0) problems.push(`${plural(droppedAlbumEntries, 'album')} skipped (empty, duplicate or not text)`);
+      if (skippedExistingAlbumsCount > 0) problems.push(`${plural(skippedExistingAlbumsCount, 'album')} skipped because already saved`);
+      if (partialPresets > 0) problems.push(`${plural(partialPresets, 'preset')} restored except ${plural(partialMissingKeys, 'key')} with no default remain live on the wallpaper`);
+      if (skippedPresets > 0) problems.push(`${plural(skippedPresets, 'preset')} skipped (wallpaper not installed, or already saved)`);
+      if (rollbackFailedPresets > 0) problems.push(`${plural(rollbackFailedPresets, 'preset')} saved, but the live wallpaper still shows the imported values (it could not be put back)`);
+      if (skippedPlaylistsImport > 0) problems.push(`${plural(skippedPlaylistsImport, 'playlist')} skipped because it changed or was deleted while the import was waiting`);
+      if (threwExceptKeys > 0) problems.push(`${plural(threwExceptKeys, 'imported key')} with no prior value or default remain live on the wallpaper (its preset was not saved)`);
+      if (skippedMissingKeys > 0) problems.push(`${plural(skippedMissingKeys, 'imported key')} with no prior value or default remain live on the wallpaper (its preset was skipped)`);
+      if (refreshError !== null) problems.push(`the library could not be refreshed after the restore (${refreshError instanceof Error ? refreshError.message : String(refreshError)})`);
+      if (problems.length > 0) toast.error(new Error(problems.join('; ')), 'Some entries were skipped');
+      if (failures.length > 0) {
+        // A preserved CancelledError first in the list is suppressed by
+        // toast.error and would hide later REAL failures: surface the
+        // first non-cancelled failure instead (an all-cancelled import
+        // stays silent, as before).
+        const firstRealFailure = failures.find((f) => !(f instanceof CancelledError));
+        if (firstRealFailure !== undefined) {
+          toast.error(firstRealFailure, `Could not load ${plural(failures.length, 'entry')} from the file`);
+        }
+      }
+      const savedPresets = restoredPresets + partialPresets + rollbackFailedPresets;
+      if (savedCount > 0 || savedAlbumsCount > 0 || savedPresets > 0) {
+        const presetPart = savedPresets > 0 ? ` and restored ${plural(savedPresets, 'preset')}` : '';
+        toast.success(`Loaded ${plural(savedCount, 'playlist')} and ${plural(savedAlbumsCount, 'album')}${presetPart}`);
+      } else if (failures.length === 0 && problems.length === 0) {
+        toast.info('Nothing to load — the file has no playlists or albums.');
+      }
     } finally {
+      if (fileRef.current) fileRef.current.value = '';
+    }
+    } finally {
+      setImportingPlaylists(false);
       if (fileRef.current) fileRef.current.value = '';
     }
   };
@@ -153,17 +1190,24 @@ export const PlaylistsView: React.FC = () => {
         subtitle="Mix photos and wallpapers. Pick a playlist for each display in Displays."
         actions={
           <>
-            <button type="button" className="button" onClick={() => void exportPlaylists()}>
+            <button type="button" ref={exportBtnRef} className="button" disabled={!playlistsLoaded || savingDraft || importingPlaylists || deletingPlaylist || exportingPlaylists} aria-busy={exportingPlaylists}
+              onFocus={() => { exportHadFocusRef.current = true; }}
+              onBlur={(event) => {
+                if (exportingRenderRef.current) return;
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) exportHadFocusRef.current = false;
+              }}
+              onClick={() => void exportPlaylists()}>
               <Download size={14} /> Save playlists to a file
             </button>
-            <button type="button" className="button" onClick={() => fileRef.current?.click()}>
-              <Upload size={14} /> Load playlists from a file
+            <button type="button" className="button" disabled={!playlistsLoaded || importingPlaylists || savingDraft || deletingPlaylist} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>
+              <Upload size={14} /> {importingPlaylists ? 'Loading…' : 'Load playlists from a file'}
             </button>
             <input
               ref={fileRef}
               type="file"
               accept="application/json,.json"
               aria-label="Import playlist file"
+              disabled={!playlistsLoaded || importingPlaylists || savingDraft || deletingPlaylist}
               style={{ display: 'none' }}
               onChange={(e) => void importPlaylists(e.target.files)}
             />
@@ -186,46 +1230,78 @@ export const PlaylistsView: React.FC = () => {
                   {users.length ? `Playing on: ${users.join(', ')}` : 'Not used by any display'}
                 </div>
               </div>
-              <button type="button" className="button" aria-label={`Edit ${p.name}`} onClick={() => setDraft(JSON.parse(JSON.stringify(p)) as Playlist)}>
+              <button type="button" className="button" data-playlist-id={p.playlistId} aria-label={`Edit ${p.name}`} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void editPlaylist(p)}>
                 <Pencil size={13} /> Edit
               </button>
-              <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} onClick={() => void removePlaylist(p)}>
+              <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void removePlaylist(p)}>
                 <Trash2 size={13} /> Delete
               </button>
             </div>
           );
         })}
-        {playlists.length === 0 && !draft && !loaded && (
-          <div className="view-loading" role="status">{loadFailed ? 'Could not load your playlists. Use Retry above.' : 'Loading…'}</div>
+        {/* Hard load failure is ALWAYS visible: after a post-load hard
+            failure `loaded` stays true, so gating this on !loaded made it
+            vanish (and the empty state below claimed "No playlists yet"
+            over a failed load). */}
+        {loadFailed && (
+          <div className="view-loading" role="alert">
+            Could not load your playlists.
+            <button type="button" className="button" style={{ marginLeft: 10 }}
+              onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+          </div>
         )}
-        {playlists.length === 0 && !draft && loaded && (
+        {playlists.length === 0 && !draft && !loaded && !loadFailed && (
+          <div className="view-loading" role="status">
+            Loading…
+          </div>
+        )}
+        {loaded && !loadFailed && !playlistsLoaded && !draft && (
+          <div className="view-loading" role="alert">
+            Could not load your playlists.
+            <button type="button" className="button" style={{ marginLeft: 10 }}
+              onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+          </div>
+        )}
+        {playlists.length === 0 && !draft && loaded && !loadFailed && playlistsLoaded && (
           <div className="empty-state" role="status">
             No playlists yet.
             <div className="empty-actions">
-              <button type="button" className="button button-primary" onClick={startNewPlaylist}>Create your first playlist</button>
+              <button type="button" className="button button-primary" disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={startNewPlaylist}>Create your first playlist</button>
             </div>
           </div>
         )}
         {!draft && playlists.length > 0 && (
-          <button type="button" className="button" style={{ alignSelf: 'flex-start' }} onClick={startNewPlaylist}>
+          <button type="button" className="button" style={{ alignSelf: 'flex-start' }} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={startNewPlaylist}>
             <Plus size={14} /> New playlist
           </button>
         )}
       </div>
 
       {draft && (
-        <div className="card" style={{ padding: 16, marginTop: 12 }}>
-          <PlaylistEditor value={draft} onChange={setDraft} />
+        <div ref={draftCardRef} className="card" style={{ padding: 16, marginTop: 12 }}
+          onFocusCapture={() => { draftPanelHadFocusRef.current = true; }}
+          onBlurCapture={(event) => {
+            if (draftBusyRenderRef.current) return;
+            const next = event.relatedTarget as Node | null;
+            if (!(next instanceof Node && draftCardRef.current?.contains(next))) draftPanelHadFocusRef.current = false;
+          }}>
+          <PlaylistEditor value={draft} onChange={setDraft} disabled={savingDraft || importingPlaylists || deletingPlaylist} stash={draftStash} onStashChange={setDraftStash} />
           <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
             <button
               type="button"
+              ref={draftSaveBtnRef}
               className="button button-primary"
-              disabled={!playlistIsValid(draft)}
+              disabled={!playlistIsValid(draft) || savingDraft || importingPlaylists || deletingPlaylist}
+              onFocus={() => { draftSaveHadFocusRef.current = true; }}
+              onBlur={(event) => {
+                if (draftBusyRenderRef.current) return;
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) draftSaveHadFocusRef.current = false;
+              }}
               onClick={() => void saveDraft()}
             >
-              <Save size={14} /> Save playlist
+              <Save size={14} /> {savingDraft ? 'Saving…' : 'Save playlist'}
             </button>
-            <button type="button" className="button" onClick={() => setDraft(null)}>
+            <button type="button" className="button" disabled={savingDraft} onClick={() => void cancelDraft()}>
               Cancel
             </button>
           </div>

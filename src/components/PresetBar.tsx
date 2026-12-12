@@ -2,54 +2,293 @@ import { Dropdown } from './Dropdown';
 // src/components/PresetBar.tsx
 // "[Choose a preset v]" selector above the Live Inspector, backed by
 // `wallpaper_save_preset` / `wallpaper_apply_preset`.
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Save } from 'lucide-react';
 import { errorMessage, useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
+import { capTrimmedLength, rustTrim } from '../lib/format';
+import { getPlaylistsBusyState, isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
+
+/** Save/apply REGISTER in the shared playlists-busy registry (not only
+ *  consult it), so a playlist save/import/delete started from the view
+ *  waits for a preset write in flight here instead of racing it. Claims are
+ *  module-level (like the registry) so they stay correct across a drawer
+ *  remount mid-flight, and only the last release clears the flag. Each bar
+ *  INSTANCE claims under a unique mount token: "busy by others" checks THIS
+ *  token (a second bar's own claim must disable this bar, not pose as its
+ *  own claim), so own-claim checks are per-token, never a shared counter. */
+let presetBusyClaimSeq = 0;
+const presetBusyClaimsByToken = new Map<string, number>();
+const presetBusyClaimCount = (): number => {
+  let total = 0;
+  for (const count of presetBusyClaimsByToken.values()) total += count;
+  return total;
+};
+const claimPresetBusy = (token: string): void => {
+  presetBusyClaimsByToken.set(token, (presetBusyClaimsByToken.get(token) ?? 0) + 1);
+  setPlaylistsBusy({ savingDraft: true });
+};
+const releasePresetBusy = (token: string): void => {
+  const current = presetBusyClaimsByToken.get(token) ?? 0;
+  if (current <= 1) presetBusyClaimsByToken.delete(token);
+  else presetBusyClaimsByToken.set(token, current - 1);
+  if (presetBusyClaimCount() === 0) setPlaylistsBusy({ savingDraft: false });
+};
 
 export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) => {
+  // Unique mount token for this instance's busy claims (see registry above).
+  const [busyToken] = useState(() => `preset-bar-${++presetBusyClaimSeq}`);
+  const ownPresetClaims = (): number => presetBusyClaimsByToken.get(busyToken) ?? 0;
+  // Busy by OTHERS for the post-claim rechecks: after claimPresetBusy the
+  // "own === 0" shape is dead (our own claim makes the count never 0), so
+  // the recheck must count claims by OTHER tokens plus the import/delete
+  // registry flags (never set by preset claims). `savingDraft` alone
+  // cannot count here — our own claim holds it.
+  const busyByOthers = (): boolean => {
+    if (presetBusyClaimCount() - ownPresetClaims() > 0) return true;
+    const state = getPlaylistsBusyState();
+    return state.importingPlaylists || state.deletingPlaylist;
+  };
   const presets = useAppStore((s) => s.presetsByWallpaper[wallpaperId]) ?? [];
   const savePreset = useAppStore((s) => s.savePreset);
   const applyPreset = useAppStore((s) => s.applyPreset);
-  const [name, setName] = useState('');
-  const [selected, setSelected] = useState('');
+  const [name, setNameState] = useState('');
+  const [selected, setSelectedState] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
   const [msgError, setMsgError] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const nameRef = useRef('');
+  const selectedRef = useRef('');
+  const applySeq = useRef(0);
+  // The last preset that actually applied (not merely the last one selected):
+  // in an A→B→C queue B may be seq-skipped, so C's failure must roll back to A.
+  const appliedIdRef = useRef('');
+  const [applyPending, setApplyPending] = useState(0);
+  const setName = (value: string) => { nameRef.current = value; setNameState(value); };
+  const setSelected = (value: string) => { selectedRef.current = value; setSelectedState(value); };
+  // Reconcile the selection (and the applied rollback target) against the
+  // CURRENT preset list: a wholesale replacement (e.g. a backup restore
+  // into an inert drawer) can delete the selected/applied id, and keeping
+  // it leaves a phantom Dropdown value whose apply always fails and rolls
+  // back to the same dead id.
+  const prevPresetIdsRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sig = presets.map((p) => p.presetId).join('\u0000');
+    if (prevPresetIdsRef.current === sig) return;
+    prevPresetIdsRef.current = sig;
+    const ids = new Set(presets.map((p) => p.presetId));
+    if (selectedRef.current && !ids.has(selectedRef.current)) setSelected('');
+    if (appliedIdRef.current && !ids.has(appliedIdRef.current)) appliedIdRef.current = '';
+  }, [presets]);
+  // Applies are serialized through this chain (see onApply below).
+  const applyChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  // Focus recovery: saving/applying disables the name input + save button,
+  // dropping a focused one's focus to <body>. Remember which held focus and
+  // hand it back on settle (falling back to the other when the first stays
+  // disabled, e.g. the name cleared after a successful save).
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const saveBtnRef = useRef<HTMLButtonElement>(null);
+  const focusedControlRef = useRef<'name' | 'save' | 'preset' | null>(null);
+  const presetWrapRef = useRef<HTMLDivElement>(null);
+  // A playlist import restore holds the shared busy registry while it writes
+  // presets between the imported rewrite and its snapshot: a drawer save/
+  // apply started meanwhile would land between them, so consult the registry.
+  const playlistsBusy = usePlaylistsBusy();
+  // Busy by OTHERS: our own preset claims hold the registry flag too, and
+  // must not disable this bar's own dropdown (queued applies are chosen
+  // while an earlier apply is still in flight).
+  const sharedBusy = ownPresetClaims() === 0
+    && (playlistsBusy.savingDraft || playlistsBusy.importingPlaylists || playlistsBusy.deletingPlaylist);
+  const controlsDisabled = saving || applyPending > 0 || sharedBusy;
+  const disablingRenderRef = useRef(false);
+  disablingRenderRef.current = controlsDisabled;
+  const wasControlsDisabledRef = useRef(false);
+  const barRef = useRef<HTMLDivElement>(null);
+  // Away tracking for the settle refocus: a pointer/wheel/keyboard-scroll
+  // or focus move outside the bar during the disabled window cancels the
+  // reclaim (focus sitting on <body> after a click on a non-focusable
+  // element must not be stolen back at settle).
+  const presetAwayRef = useRef(false);
+  useEffect(() => {
+    const outside = (event: Event) => {
+      const target = event.target;
+      return !(target instanceof Node && barRef.current?.contains(target));
+    };
+    const onAway = (event: Event) => {
+      if (!disablingRenderRef.current) return;
+      if (outside(event)) presetAwayRef.current = true;
+    };
+    const onKeyDown = (event: Event) => {
+      if (!disablingRenderRef.current) return;
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (outside(event)) presetAwayRef.current = true;
+    };
+    const onFocusIn = (event: Event) => {
+      if (!disablingRenderRef.current) return;
+      if (outside(event)) focusedControlRef.current = null;
+    };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onAway, true);
+    document.addEventListener('touchmove', onAway, true);
+    document.addEventListener('scroll', onAway, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('touchmove', onAway, true);
+      document.removeEventListener('scroll', onAway, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
+  }, []);
+  useEffect(() => {
+    const wasDisabled = wasControlsDisabledRef.current;
+    wasControlsDisabledRef.current = controlsDisabled;
+    // A new disabled cycle starts: a stale away record from before it must
+    // not block this cycle's recovery.
+    if (!wasDisabled && controlsDisabled) presetAwayRef.current = false;
+    if (!wasDisabled || controlsDisabled) return;
+    const wanted = focusedControlRef.current;
+    focusedControlRef.current = null;
+    if (presetAwayRef.current) { presetAwayRef.current = false; return; }
+    if (!wanted || document.activeElement !== document.body) return;
+    const primary = wanted === 'name' ? nameInputRef.current
+      : wanted === 'preset' ? presetWrapRef.current?.querySelector<HTMLButtonElement>('.dropdown-trigger') ?? null
+        : saveBtnRef.current;
+    const fallback = wanted === 'name' ? saveBtnRef.current : nameInputRef.current;
+    const isDisabledEl = (el: HTMLInputElement | HTMLButtonElement | null) =>
+      !el || (el as HTMLButtonElement).disabled;
+    (isDisabledEl(primary) ? fallback : primary)?.focus();
+  }, [controlsDisabled]);
+  const controlBlur = (event: React.FocusEvent) => {
+    if (disablingRenderRef.current) return;
+    if (!(event.relatedTarget instanceof Node && nameInputRef.current?.parentElement?.contains(event.relatedTarget))) {
+      focusedControlRef.current = null;
+    }
+  };
 
   const onSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    const submittedName = rustTrim(nameRef.current);
+    // Busy by OTHERS only: our own preset claims holding the registry must
+    // not block a further preset write queuing behind them in the chain.
+    if (!submittedName || saving || (ownPresetClaims() === 0 && isAnyPlaylistsBusy())) return;
+    const selectedAtStart = selectedRef.current;
+    setSaving(true);
+    // Register in the shared busy registry BEFORE the first await (the
+    // guard above saw it free synchronously, so no external holder can
+    // interleave): view saves/imports/deletes now wait this save out.
+    claimPresetBusy(busyToken);
     try {
-      const preset = await savePreset(wallpaperId, name.trim());
-      setSelected(preset.presetId);
-      setName('');
+      // A save snapshots the live wallpaper: chain it behind any pending apply
+      // so it captures the applied state, not a mid-apply race.
+      await applyChainRef.current;
+      // Busy by OTHERS only (excluding our own claim, which holds the
+      // registry flag now): another bar's claim or an import/delete that
+      // started while this save queued in the chain.
+      if (busyByOthers()) { setMsg('Saving, importing or deleting is in progress — try again in a moment.'); setMsgError(true); return; }
+      const preset = await savePreset(wallpaperId, submittedName);
+      // Apply the completion only to fields the user has not touched during the flight.
+      if (rustTrim(nameRef.current) === submittedName) setName('');
+      appliedIdRef.current = preset.presetId;
+      if (selectedRef.current === selectedAtStart) setSelected(preset.presetId);
       setMsg(`Saved "${preset.name}"`);
       setMsgError(false);
     } catch (err) {
       setMsg(errorMessage(err));
       setMsgError(true);
+    } finally {
+      releasePresetBusy(busyToken);
+      setSaving(false);
     }
   };
 
+  // Applies are serialized through this chain: a new apply waits for the previous one
+  // to settle instead of firing concurrently (the store drains its own queue, but the
+  // component must not race its own selection/rollback bookkeeping either).
+  const onApply = (presetId: string) => {
+    // Busy by OTHERS only (see onSave): queued applies behind an in-flight
+    // preset apply must still queue/seq-skip, not be refused outright.
+    if (ownPresetClaims() === 0 && isAnyPlaylistsBusy()) return;
+    setSelected(presetId);
+    // Bump on every choice — including "Choose a preset" (clear) — so a late failure
+    // from the previous apply cannot roll the selection back over the newer choice.
+    const seq = ++applySeq.current;
+    if (!presetId) return;
+    // Register synchronously at choice time (the guard above saw the
+    // registry free): a view write started while this apply queues in the
+    // chain must wait it out, not land between queue and execution.
+    claimPresetBusy(busyToken);
+    setApplyPending((n) => n + 1);
+    const task = applyChainRef.current
+      .then(async () => {
+        if (seq !== applySeq.current) return;
+        // A restore may have started while this apply queued behind another:
+        // bail and roll the selection back so the same preset can be picked
+        // again once the registry frees.
+        // Busy by OTHERS only (excluding this apply's own claim, which
+        // holds the flag): a mid-queue restore/other claim must bail here.
+        if (busyByOthers()) {
+          if (selectedRef.current === presetId) setSelected(appliedIdRef.current);
+          return;
+        }
+        await applyPreset(wallpaperId, presetId);
+        appliedIdRef.current = presetId;
+      })
+      .catch((err) => {
+        // Roll back only if this apply is still the current choice and the selection
+        // hasn't changed since it started.
+        if (seq !== applySeq.current || selectedRef.current !== presetId) return;
+        // Roll back to the last preset that actually applied (not the previous
+        // selection, which may have been seq-skipped in an A→B→C queue), so
+        // picking the same preset again retries the apply (the Dropdown
+        // suppresses same-value changes).
+        setSelected(appliedIdRef.current);
+        toast.error(err, 'Could not apply the preset');
+      })
+      .finally(() => { releasePresetBusy(busyToken); setApplyPending((n) => Math.max(0, n - 1)); });
+    applyChainRef.current = task;
+  };
+
   return (
-    <div className="preset-bar">
-      <Dropdown label="Preset" value={selected}
-        options={[['', 'Choose a preset'], ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const)]}
-        onChange={(presetId) => {
-          setSelected(presetId);
-          if (presetId) applyPreset(wallpaperId, presetId).catch((err) => toast.error(err, 'Could not apply the preset'));
+    <div className="preset-bar" ref={barRef}>
+      <div ref={presetWrapRef}
+        onFocusCapture={(event) => {
+          if ((event.target as HTMLElement).closest?.('.dropdown-trigger')) focusedControlRef.current = 'preset';
         }}
-      />
+        onBlurCapture={(event) => {
+          if (disablingRenderRef.current) return;
+          const next = event.relatedTarget as Node | null;
+          if (!(next instanceof Node && presetWrapRef.current?.contains(next)) && focusedControlRef.current === 'preset') {
+            focusedControlRef.current = null;
+          }
+        }}>
+        <Dropdown label="Preset" value={selected} disabled={saving || sharedBusy}
+          options={[['', 'Choose a preset'], ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const)]}
+          onChange={onApply}
+        />
+      </div>
       <form onSubmit={onSave} className="preset-save">
         <input
           type="text"
+          ref={nameInputRef}
           value={name}
-          onChange={(e) => setName(e.target.value)}
+          disabled={controlsDisabled}
+          onFocus={() => { focusedControlRef.current = 'name'; }}
+          onBlur={controlBlur}
+          // Raw typed text preserved (spaces included); trimming happens
+          // only for validation/save, the cap applies to trimmed length.
+          onChange={(e) => setName(capTrimmedLength(e.target.value, 128))}
           placeholder="Save current as preset…"
           aria-label="Preset name"
           className="button"
         />
-        <button type="submit" className="button" aria-label="Save preset" disabled={!name.trim()}>
+        <button type="submit" ref={saveBtnRef} className="button" aria-label="Save preset" disabled={!rustTrim(name) || controlsDisabled}
+          onFocus={() => { focusedControlRef.current = 'save'; }}
+          onBlur={controlBlur}>
           <Save size={12} />
         </button>
       </form>

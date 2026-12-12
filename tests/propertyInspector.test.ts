@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import {
   evaluatePropertyCondition,
   hexToWeColor,
+  markdownPlainText,
+  propertyBoolValue,
   resolveLocalizedText,
   weColorToHex,
 } from '../src/components/PropertyInspector';
@@ -42,10 +44,76 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
     expect(evaluatePropertyCondition('   ', values)).toBe(true);
   });
 
+  it('fails open (true, no throw) for non-string conditions from malformed project.json', () => {
+    for (const condition of [42, 0, true, false, null, undefined, {}, [], ['enable_rain.value']]) {
+      expect(() => evaluatePropertyCondition(condition as unknown as string, values)).not.toThrow();
+      expect(evaluatePropertyCondition(condition as unknown as string, values)).toBe(true);
+    }
+  });
+
   it('evaluates boolean truthiness and negation (!)', () => {
     expect(evaluatePropertyCondition('enable_rain.value', values)).toBe(true);
     expect(evaluatePropertyCondition('!disable_particles.value', values)).toBe(true);
     expect(evaluatePropertyCondition('!enable_rain.value', values)).toBe(false);
+  });
+
+  it('treats the mixed WE bool encodings consistently (evaluator and checkbox)', () => {
+    const enc = { s0: '0', sf: 'false', s1: '1', st: 'true', n0: 0, n1: 1, bt: true, bf: false, sp: ' True ', sf2: 'FALSE', s1p: ' 1 ', s0p: ' 0 ', s100: '1.00', s01: '01', szero: '0.0', sempty: '' };
+    // Bare truthiness: string '0'/'false' are OFF despite being non-empty strings.
+    expect(evaluatePropertyCondition('s0.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition('!s0.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('sf.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition('s1.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('st.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('n0.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition('n1.value', enc)).toBe(true);
+    // Cross-encoding equality: 1 == true == '1' == 'true', and their falses match.
+    expect(evaluatePropertyCondition('n1.value == true', enc)).toBe(true);
+    expect(evaluatePropertyCondition('bt.value == 1', enc)).toBe(true);
+    expect(evaluatePropertyCondition("n1.value == '1'", enc)).toBe(true);
+    expect(evaluatePropertyCondition("s0.value == false", enc)).toBe(true);
+    expect(evaluatePropertyCondition("bf.value == '0'", enc)).toBe(true);
+    expect(evaluatePropertyCondition('n1.value == false', enc)).toBe(false);
+    // Trimmed/case-folded string bools (' True ', 'FALSE') normalize the same
+    // way in truthiness, equality, and the checkbox helper.
+    expect(evaluatePropertyCondition('sp.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('sf2.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition('s1p.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('s0p.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition("sp.value == true", enc)).toBe(true);
+    expect(evaluatePropertyCondition("sf2.value == false", enc)).toBe(true);
+    expect(evaluatePropertyCondition("sp.value == 'true'", enc)).toBe(true);
+    // The checkbox encoding helper agrees on every form.
+    expect(propertyBoolValue('0')).toBe(false);
+    expect(propertyBoolValue('false')).toBe(false);
+    expect(propertyBoolValue(0)).toBe(false);
+    expect(propertyBoolValue(false)).toBe(false);
+    expect(propertyBoolValue('1')).toBe(true);
+    expect(propertyBoolValue('true')).toBe(true);
+    expect(propertyBoolValue(1)).toBe(true);
+    expect(propertyBoolValue(true)).toBe(true);
+    expect(propertyBoolValue(' True ')).toBe(true);
+    expect(propertyBoolValue('FALSE')).toBe(false);
+    expect(propertyBoolValue(' 1 ')).toBe(true);
+    expect(propertyBoolValue(' 0 ')).toBe(false);
+    expect(propertyBoolValue(undefined)).toBe(false);
+    // Numeric spellings of 0/1: the evaluator's asBool takes the numeric path
+    // ('1.00'/'01' are 1 — true; '0.0' is 0 — false; '' is Number('')===0 —
+    // false). The checkbox helper must agree on every one of them; a helper
+    // that only matches the exact strings 'true'/'1' diverges on '1.00'/'01'.
+    expect(evaluatePropertyCondition('s100.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('s01.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('szero.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition('sempty.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition("s100.value == true", enc)).toBe(true);
+    expect(evaluatePropertyCondition("s01.value == 1", enc)).toBe(true);
+    expect(evaluatePropertyCondition("szero.value == false", enc)).toBe(true);
+    expect(propertyBoolValue('1.00')).toBe(true);
+    expect(propertyBoolValue('01')).toBe(true);
+    expect(propertyBoolValue('0.0')).toBe(false);
+    expect(propertyBoolValue('')).toBe(false);
+    expect(propertyBoolValue(' 1.00 ')).toBe(true);
+    expect(propertyBoolValue('00.0')).toBe(false);
   });
 
   it('evaluates compound && and || numeric and string comparisons', () => {
@@ -67,6 +135,123 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
         values
       )
     ).toBe(false);
+  });
+
+  it('split-result indexing follows JS semantics, with false twins pinned (swapped indices are FALSE)', () => {
+    const vals = { preset_name: 'cyberpunk', tags: 'a,b,c', single: 'one' };
+    // True legs: [0] is the first part, [1] the second, .length counts parts.
+    expect(evaluatePropertyCondition("preset_name.value.split('b')[0] == 'cy'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("preset_name.value.split('b')[1] == 'erpunk'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("tags.value.split(',')[2] == 'c'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("tags.value.split(',').length == 3", vals)).toBe(true);
+    expect(evaluatePropertyCondition("single.value.split(',').length == 1", vals)).toBe(true);
+    // FALSE twins: the swapped indices must NOT match (an index-ignoring
+    // or always-first-part implementation would wrongly pass these).
+    expect(evaluatePropertyCondition("preset_name.value.split('b')[0] == 'erpunk'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("preset_name.value.split('b')[1] == 'cy'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("tags.value.split(',')[0] == 'c'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("tags.value.split(',').length == 2", vals)).toBe(false);
+    // Out-of-range index is undefined: never equal to a present part.
+    expect(evaluatePropertyCondition("tags.value.split(',')[9] == 'a'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("tags.value.split(',')[9]", vals)).toBe(false);
+  });
+
+  it('array (split-result) equality/relational use ToPrimitive: join for strings, numeric for bool/number, reference for array==array', () => {
+    const vals = { pair: '1,2', one: '1', zero: '0', word: 'a,b', num: '2' };
+    // array == array is REFERENCE equality: two distinct split results
+    // with identical text are NOT equal (a String()-compare would equate).
+    expect(evaluatePropertyCondition("pair.value.split(',') == pair.value.split(',')", vals)).toBe(false);
+    expect(evaluatePropertyCondition("pair.value.split(',') != pair.value.split(',')", vals)).toBe(true);
+    // array vs string: the join(',') text.
+    expect(evaluatePropertyCondition("word.value.split(',') == 'a,b'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("word.value.split(',') == 'a'", vals)).toBe(false);
+    // array vs bool/number: NUMERIC conversion of the join.
+    expect(evaluatePropertyCondition("one.value.split(',') == true", vals)).toBe(true);
+    expect(evaluatePropertyCondition("zero.value.split(',') == false", vals)).toBe(true);
+    // Bool-encoded joins normalize through asBool on BOTH sides before the
+    // numeric fallback (PropertyInspector.tsx:142-158): ['true'] == true
+    // AND == 1, ['false'] == false AND == 0 — the same bool encoding the
+    // scalar path and the relational operators apply, so equality cannot
+    // disagree with '>=' on the same operands.
+    const boolText = { tru: 'true', fals: 'false' };
+    expect(evaluatePropertyCondition("tru.value.split(',') == true", boolText)).toBe(true);
+    expect(evaluatePropertyCondition("tru.value.split(',') == 1", boolText)).toBe(true);
+    expect(evaluatePropertyCondition("tru.value.split(',') == 'true'", boolText)).toBe(true);
+    expect(evaluatePropertyCondition("fals.value.split(',') == false", boolText)).toBe(true);
+    expect(evaluatePropertyCondition("fals.value.split(',') == 0", boolText)).toBe(true);
+    expect(evaluatePropertyCondition("fals.value.split(',') == 'false'", boolText)).toBe(true);
+    // Cross twins stay false: the bool-normalized values do not leak across.
+    expect(evaluatePropertyCondition("tru.value.split(',') == false", boolText)).toBe(false);
+    expect(evaluatePropertyCondition("fals.value.split(',') == true", boolText)).toBe(false);
+    expect(evaluatePropertyCondition("tru.value.split(',') == 0", boolText)).toBe(false);
+    expect(evaluatePropertyCondition("fals.value.split(',') == 1", boolText)).toBe(false);
+    expect(evaluatePropertyCondition("pair.value.split(',') == true", vals)).toBe(false); // Number('1,2') is NaN
+    expect(evaluatePropertyCondition("num.value.split(',') == 2", vals)).toBe(true);
+    expect(evaluatePropertyCondition("pair.value.split(',') == 12", vals)).toBe(false); // not a digit-concat
+    // Relational: array vs string is lexicographic on the join; array vs
+    // number is numeric on Number(join).
+    expect(evaluatePropertyCondition("word.value.split(',') > 'a'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("one.value.split(',') > 0", vals)).toBe(true);
+    expect(evaluatePropertyCondition("pair.value.split(',') > 0", vals)).toBe(false); // NaN > 0
+  });
+
+  it('legacy-octal fractions/exponents are a deferred lexerror: LIVE path fails open, dead (short-circuited) branch does not', () => {
+    // JS: `010.5`, `010e2`, `010.` are SyntaxErrors (legacy-octal int part
+    // with fraction/exponent). On a LIVE path the evaluator fails OPEN
+    // (true, no throw) rather than reading them as decimals 10.5/1000.
+    for (const cond of ['weather_mode.value == 010.5', 'weather_mode.value == 010e2', 'weather_mode.value == 010.']) {
+      expect(() => evaluatePropertyCondition(cond, values), cond).not.toThrow();
+      expect(evaluatePropertyCondition(cond, values), cond).toBe(true);
+    }
+    // Fail-open is NOT a decimal reading: with weather_mode == 2 the
+    // decimal reading (2 == 10.5) would be FALSE — the trues above are
+    // the fail-open, which is what distinguishes them.
+    // A lazily SKIPPED dead branch never reaches the lexerror: && with a
+    // false LHS, and || with a true LHS, keep their plain JS results.
+    expect(evaluatePropertyCondition('disable_particles.value && weather_mode.value == 010.5', values)).toBe(false);
+    expect(evaluatePropertyCondition('enable_rain.value || weather_mode.value == 010.5', values)).toBe(true);
+    // Non-octal leading-zero decimals stay VALID decimals (not lexerrors):
+    // 019.5 == 19.5, 08e2 == 800 — true only for the matching values, so
+    // these evaluations demonstrably ran instead of failing open.
+    expect(evaluatePropertyCondition('rain_intensity.value == 019.5', { rain_intensity: 19.5 })).toBe(true);
+    expect(evaluatePropertyCondition('rain_intensity.value == 019.5', { rain_intensity: 2 })).toBe(false);
+    expect(evaluatePropertyCondition('rain_intensity.value == 08e2', { rain_intensity: 800 })).toBe(true);
+    // Plain legacy octal (no fraction/exponent) is a NUMBER: 010 === 8.
+    expect(evaluatePropertyCondition('weather_mode.value == 010', { weather_mode: 8 })).toBe(true);
+    expect(evaluatePropertyCondition('weather_mode.value == 010', { weather_mode: 10 })).toBe(false);
+  });
+
+  it('numeric-named properties resolve via .value (a bare number is still a literal)', () => {
+    const vals = { '42': 'hello', '7': true, '1_0': 'ten' };
+    // `42.value` is the property NAMED "42", not the number 42 followed by
+    // a member access: equality against its string value proves resolution.
+    expect(evaluatePropertyCondition("42.value == 'hello'", vals)).toBe(true);
+    expect(evaluatePropertyCondition('42.value == 42', vals)).toBe(false);
+    expect(evaluatePropertyCondition('7.value', vals)).toBe(true);
+    expect(evaluatePropertyCondition('7.value == true', vals)).toBe(true);
+    // A MISSING numeric-named property is undefined (falsy), never the
+    // literal's truthiness: `99.value` alone is false.
+    expect(evaluatePropertyCondition('99.value', vals)).toBe(false);
+    expect(evaluatePropertyCondition("99.value == 'hello'", vals)).toBe(false);
+    // Without the .value suffix the same digits remain a number literal.
+    expect(evaluatePropertyCondition('42 == 42', vals)).toBe(true);
+    expect(evaluatePropertyCondition('42.value == 42', {})).toBe(false);
+    // SPACED-DOT forms: whitespace after the dot must not break resolution
+    // (`42. value` is still prop "42".value, `1_0. value` is prop "1_0" —
+    // the underscore is part of the NAME here, not a numeric separator).
+    expect(evaluatePropertyCondition("42. value == 'hello'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("42. value == 42", vals)).toBe(false);
+    expect(evaluatePropertyCondition("1_0. value == 'ten'", vals)).toBe(true);
+    expect(evaluatePropertyCondition('1_0. value == 10', vals)).toBe(false);
+    // `42. length` does NOT resolve the property the way `.value` does:
+    // verified behavior is the number literal 42. with a `.length` member
+    // (String(42).length === 2) — spaced and unspaced agree (both 2, never
+    // the string 'hello'.length === 5). Only `.value` is special-cased to
+    // numeric-name resolution.
+    expect(evaluatePropertyCondition('42. length == 2', vals)).toBe(true);
+    expect(evaluatePropertyCondition('42. length == 5', vals)).toBe(false);
+    expect(evaluatePropertyCondition('42.length == 2', vals)).toBe(true);
+    expect(evaluatePropertyCondition('42.length == 5', vals)).toBe(false);
   });
 });
 
@@ -92,6 +277,77 @@ describe('project.json Localization Lookup (resolveLocalizedText)', () => {
       'Rain Speed'
     );
   });
+
+  it('does not resolve prototype keys (constructor/toString) through Object.prototype', () => {
+    expect(resolveLocalizedText('constructor', sampleProject)).toBe('constructor');
+    expect(resolveLocalizedText('toString', sampleProject)).toBe('toString');
+    expect(resolveLocalizedText('hasOwnProperty', sampleProject)).toBe('hasOwnProperty');
+    expect(resolveLocalizedText('__proto__', sampleProject)).toBe('__proto__');
+  });
+});
+
+describe('markdown plain-text + oversized-label bounds (round-23 #97)', () => {
+  const sampleProject: ProjectJsonSchema = {
+    title: 'Neon Rain', type: 'scene', file: 'scene.json',
+    general: { localization: { 'en-us': {} } },
+  };
+
+  it('oversized "<" flood: resolveLocalizedText completes <1s; no ">" means no tag exists, so the literal returns whole', () => {
+    // The naive /<[^>]+>/g rescans the suffix at every '<' (~4s+
+    // measured at 100k). The bounded single-pass strip returns the
+    // tagless flood literally and fast.
+    const raw = '<'.repeat(100000);
+    const t0 = performance.now();
+    const out = resolveLocalizedText(raw, sampleProject);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(out).toBe(raw);
+    // Normal tag stripping still works after the flood leg.
+    expect(resolveLocalizedText('<b>Rain</b>', sampleProject)).toBe('Rain');
+  });
+
+  it('oversized "[" flood: markdownPlainText completes <1s; unmatched brackets stay literal', () => {
+    // Rescanning to end-of-text per '[' is quadratic (measured ~10s
+    // at 100k). The linear scan ends the link search at the first
+    // unmatched '[' and emits the rest literally.
+    const raw = '['.repeat(100000);
+    const t0 = performance.now();
+    const out = markdownPlainText(raw);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(out).toBe(raw);
+  });
+
+  it('escaped single star inside emphasis: *em \\* literal* → "em * literal" (unit)', () => {
+    expect(markdownPlainText('*em \\* literal*')).toBe('em * literal');
+    expect(markdownPlainText('\\*not emphasis\\*')).toBe('*not emphasis*');
+  });
+
+  it('plain-text literal */~ are PRESERVED (only paired emphasis markers strip)', () => {
+    // DESIRED (views production fix): markdownPlainText currently
+    // deletes EVERY */~ run, mangling plain labels ('2*3'→'23',
+    // 'a * b'→'a b', '~5'→'5') that reach aria-labels/combo options.
+    // Unpaired markers are literal text; paired emphasis still strips.
+    expect(markdownPlainText('2*3')).toBe('2*3');
+    expect(markdownPlainText('a * b')).toBe('a * b');
+    expect(markdownPlainText('~5')).toBe('~5');
+    expect(markdownPlainText('*em*')).toBe('em');
+    expect(markdownPlainText('**bold**')).toBe('bold');
+    expect(markdownPlainText('~~gone~~')).toBe('gone');
+    expect(markdownPlainText('a *b* c')).toBe('a b c');
+  });
+
+  it('oversized "[a](" flood (80k): markdownPlainText completes bounded (<1s, like the "[" flood) and stays literal', () => {
+    // Round-24 #97: the '[a](' pattern is the link-end scan's worst case —
+    // every '[' finds its ']' quickly, then scans for the balanced ')'
+    // to end-of-text (none exists). A per-'[' rescan is quadratic
+    // (~1.9s measured at 80k); the bounded scan must complete like the
+    // plain-bracket flood above and return the text literally.
+    const raw = '[a]('.repeat(20000);
+    expect(raw.length).toBe(80000);
+    const t0 = performance.now();
+    const out = markdownPlainText(raw);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(out).toBe(raw);
+  });
 });
 
 describe('Import URL and slug parser', () => {
@@ -116,5 +372,70 @@ describe('Import URL and slug parser', () => {
       kind: 'photo_album',
       albumSlug: 'cape-horn-11-7',
     });
+    // An uppercase slug is normalized to its lowercase canonical form.
+    expect(parseImportLink('https://iantruongphotography.com/album/Cape-Horn-11-7')).toEqual({
+      kind: 'photo_album',
+      albumSlug: 'cape-horn-11-7',
+    });
+  });
+
+  it('rejects lookalike hosts, wrong paths, short/trailing ids and extra segments', () => {
+    // Expectations follow the backend `parse_album_slug` algorithm literally
+    // (truongpaper-core models.rs): last `/album/` segment (else last `/`
+    // segment), `?#` cut, ASCII-alnum/`-` charset. The backend accepts
+    // lookalike-host album URLs and bare segments as album slugs — the
+    // frontend must match, since both feed the same album-add path.
+    const negatives = [
+      // Steam lookalike host: workshop parse rejects the host, and the album
+      // fallback segment is `?id=…` which cuts to empty.
+      'https://steamcommunity.com.evil.example/sharedfiles/filedetails/?id=2841928371',
+      // Extra path segment after the album slug stays in the slug segment and
+      // fails the charset (`/` is not allowed).
+      'https://iantruongphotography.com/album/bald-mountain-11-1/extra',
+      // Short, trailing-junk and overlong Steam ids in `?id=` form: workshop
+      // rejects, album fallback segment cuts to empty at `?`.
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=12345',
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=28419283712x',
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371234',
+      // Duplicate id params: only the FIRST counts, so a malformed first
+      // value is not rescued by a valid second one.
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=abc&id=2841928371',
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=12345&id=2841928371',
+    ];
+    for (const input of negatives) {
+      expect(parseImportLink(input), input).toBeNull();
+    }
+    // Backend-accepted album forms (lookalike hosts, /albums/ path, bare
+    // host-root slug, trailing-junk bare ids, extra-segment Steam URLs).
+    const albumPositives: Array<[string, string]> = [
+      ['https://iantruongphotography.com.evil.example/album/bald-mountain-11-1', 'bald-mountain-11-1'],
+      ['https://notiantruongphotography.com/album/bald-mountain-11-1', 'bald-mountain-11-1'],
+      ['https://iantruongphotography.com/albums/bald-mountain-11-1', 'bald-mountain-11-1'],
+      ['https://iantruongphotography.com/bald-mountain-11-1', 'bald-mountain-11-1'],
+      ['28419283712x', '28419283712x'],
+      ['12345', '12345'],
+      ['steam://url/CommunityFilePage/2841928371/extra', 'extra'],
+    ];
+    for (const [input, slug] of albumPositives) {
+      expect(parseImportLink(input), input).toEqual({ kind: 'photo_album', albumSlug: slug });
+    }
+  });
+
+  it('accepts a valid steam://openurl wrapper around a Workshop link', () => {
+    expect(
+      parseImportLink('steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371')
+    ).toEqual({ kind: 'steam_workshop', workshopId: '2841928371' });
+  });
+
+  it('canonicalizes zero-padded Steam ids like the backend parser', () => {
+    expect(parseImportLink('0002841928371')).toEqual({ kind: 'steam_workshop', workshopId: '2841928371' });
+    expect(parseImportLink('https://steamcommunity.com/sharedfiles/filedetails/?id=0002841928371')).toEqual({
+      kind: 'steam_workshop',
+      workshopId: '2841928371',
+    });
+    // All-zero ids are not valid Workshop ids (value 0), so the backend
+    // album fallback accepts them as bare slugs.
+    expect(parseImportLink('000000')).toEqual({ kind: 'photo_album', albumSlug: '000000' });
+    expect(parseImportLink('0000000000')).toEqual({ kind: 'photo_album', albumSlug: '0000000000' });
   });
 });

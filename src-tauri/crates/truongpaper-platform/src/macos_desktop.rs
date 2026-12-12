@@ -22,9 +22,32 @@ use objc2_foundation::{NSArray, NSNumber, NSRect, NSString, NSURL};
 
 /// Reveals a still for the user to choose in Wallpaper settings. Applying it through NSWorkspace
 /// would change only the current Space and could turn off "Show on all Spaces".
-pub fn reveal_system_wallpaper(_mtm: MainThreadMarker, path: &std::path::Path) {
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+///
+/// Returns `false` (and logs an error) when the path cannot be revealed because it is
+/// not valid UTF-8. The original `()`-returning [`reveal_system_wallpaper`] is kept for
+/// source compatibility with the app crate's lock-screen caller; new callers should use
+/// this checked form so they can surface the failure to the user.
+pub fn reveal_system_wallpaper_checked(_mtm: MainThreadMarker, path: &std::path::Path) -> bool {
+    // Never lossy-convert: a non-UTF-8 path would reveal a substituted, nonexistent path.
+    let Some(path_str) = path.to_str() else {
+        tracing::error!(
+            "cannot reveal non-UTF-8 wallpaper path {}: lock-screen still not applied",
+            path.display()
+        );
+        return false;
+    };
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_slice(&[&*url]));
+    true
+}
+
+/// Reveals a still for the user to choose in Wallpaper settings (see
+/// [`reveal_system_wallpaper_checked`]). Kept with its original signature so the app
+/// crate's existing caller compiles unchanged; a non-UTF-8 path is now logged at
+/// `error!` level instead of silently abandoned. The lock-screen caller should switch
+/// to the checked form and report the failure to the user.
+pub fn reveal_system_wallpaper(mtm: MainThreadMarker, path: &std::path::Path) {
+    let _ = reveal_system_wallpaper_checked(mtm, path);
 }
 
 define_class!(
@@ -57,13 +80,15 @@ define_class!(
 );
 
 /// Extracts the persistent CoreGraphics `CGDirectDisplayID` (`u32`) for an `NSScreen`.
-pub fn screen_display_id(screen: &NSScreen) -> u32 {
+/// `None` when the screen has no usable number (missing/not an `NSNumber`/0 = null display):
+/// callers key windows by this id, so an invalid 0 must never alias real displays.
+pub fn screen_display_id(screen: &NSScreen) -> Option<u32> {
     let desc = screen.deviceDescription();
     let key = NSString::from_str("NSScreenNumber");
     desc.objectForKey(&key)
         .and_then(|obj| obj.downcast::<NSNumber>().ok())
         .map(|num| num.unsignedIntValue())
-        .unwrap_or(0)
+        .filter(|id| *id != 0)
 }
 
 /// Creates the desktop-level wallpaper window covering `screen`.
@@ -141,11 +166,9 @@ pub fn create_desktop_windows_for_all_screens(
 ) -> Vec<(u32, Retained<NSWindow>)> {
     NSScreen::screens(mtm)
         .iter()
-        .map(|screen| {
-            (
-                screen_display_id(&screen),
-                create_desktop_window_for_screen(mtm, &screen),
-            )
+        .filter_map(|screen| {
+            let id = screen_display_id(&screen)?;
+            Some((id, create_desktop_window_for_screen(mtm, &screen)))
         })
         .collect()
 }
@@ -166,45 +189,54 @@ pub fn start_screen_and_space_observer(
     _mtm: MainThreadMarker,
     on_event: impl Fn(MacScreenEvent) + Send + Sync + 'static,
 ) {
-    let on_event = std::sync::Arc::new(on_event);
+    // Idempotent: registration happens inside the Once, so the FIRST call registers
+    // exactly once and every later call is a no-op (the previous `call_once_force`
+    // flag was inverted: it made the first call a no-op and re-registered on later
+    // calls). The first call's handler wins for the process.
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(move || {
+        let on_event = std::sync::Arc::new(on_event);
 
-    // SAFETY: plain Foundation/AppKit class messages with correctly typed arguments; the
-    // notification centers copy the blocks.
-    unsafe {
-        let queue: *mut AnyObject = msg_send![class!(NSOperationQueue), mainQueue];
-        let nil: *mut AnyObject = std::ptr::null_mut();
+        // SAFETY: plain Foundation/AppKit class messages with correctly typed arguments; the
+        // notification centers copy the blocks.
+        unsafe {
+            let queue: *mut AnyObject = msg_send![class!(NSOperationQueue), mainQueue];
+            let nil: *mut AnyObject = std::ptr::null_mut();
 
-        // 1. Display hotplug / resolution / arrangement change on NSNotificationCenter.defaultCenter
-        let default_center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
-        let screen_name = NSString::from_str("NSApplicationDidChangeScreenParametersNotification");
-        let cb_screen = std::sync::Arc::clone(&on_event);
-        let screen_block = RcBlock::new(move |_note: *mut AnyObject| {
-            cb_screen(MacScreenEvent::ScreenParametersChanged);
-        });
-        let token1: *mut AnyObject = msg_send![
-            default_center,
-            addObserverForName: &*screen_name,
-            object: nil,
-            queue: queue,
-            usingBlock: &*screen_block
-        ];
-        let _: *mut AnyObject = msg_send![token1, retain];
+            // 1. Display hotplug / resolution / arrangement change on NSNotificationCenter.defaultCenter
+            let default_center: *mut AnyObject =
+                msg_send![class!(NSNotificationCenter), defaultCenter];
+            let screen_name =
+                NSString::from_str("NSApplicationDidChangeScreenParametersNotification");
+            let cb_screen = std::sync::Arc::clone(&on_event);
+            let screen_block = RcBlock::new(move |_note: *mut AnyObject| {
+                cb_screen(MacScreenEvent::ScreenParametersChanged);
+            });
+            let token1: *mut AnyObject = msg_send![
+                default_center,
+                addObserverForName: &*screen_name,
+                object: nil,
+                queue: queue,
+                usingBlock: &*screen_block
+            ];
+            let _: *mut AnyObject = msg_send![token1, retain];
 
-        // 2. Active Space change on NSWorkspace.sharedWorkspace.notificationCenter
-        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-        let ws_center: *mut AnyObject = msg_send![workspace, notificationCenter];
-        let space_name = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
-        let cb_space = std::sync::Arc::clone(&on_event);
-        let space_block = RcBlock::new(move |_note: *mut AnyObject| {
-            cb_space(MacScreenEvent::ActiveSpaceChanged);
-        });
-        let token2: *mut AnyObject = msg_send![
-            ws_center,
-            addObserverForName: &*space_name,
-            object: nil,
-            queue: queue,
-            usingBlock: &*space_block
-        ];
-        let _: *mut AnyObject = msg_send![token2, retain];
-    }
+            // 2. Active Space change on NSWorkspace.sharedWorkspace.notificationCenter
+            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let ws_center: *mut AnyObject = msg_send![workspace, notificationCenter];
+            let space_name = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
+            let cb_space = std::sync::Arc::clone(&on_event);
+            let space_block = RcBlock::new(move |_note: *mut AnyObject| {
+                cb_space(MacScreenEvent::ActiveSpaceChanged);
+            });
+            let token2: *mut AnyObject = msg_send![
+                ws_center,
+                addObserverForName: &*space_name,
+                object: nil,
+                queue: queue,
+                usingBlock: &*space_block
+            ];
+            let _: *mut AnyObject = msg_send![token2, retain];
+        }
+    });
 }

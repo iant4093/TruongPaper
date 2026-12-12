@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Import link classification and Workshop preview dispatch.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 const invokeMock = vi.fn();
 vi.mock('@tauri-apps/api/core', () => ({
@@ -11,6 +11,8 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 
 import { WorkshopImport } from '../src/components/WorkshopImport';
+import { WorkshopBrowser } from '../src/components/WorkshopBrowser';
+import { PhotosApiView } from '../src/components/views/PhotosApiView';
 import { parseImportLink } from '../src/lib/importLinks';
 import { useAppStore } from '../src/store/useAppStore';
 
@@ -20,6 +22,12 @@ describe('parseImportLink classification', () => {
     ['https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371&searchtext=rain', '2841928371'],
     ['https://steamcommunity.com/workshop/filedetails/?id=1100550912', '1100550912'],
     ['steamcommunity.com/sharedfiles/filedetails?l=english&id=1966389027', '1966389027'],
+    // Scheme-less host with a `://` later in the QUERY (searchtext=https://):
+    // scheme detection must look only at the scheme position — an
+    // includes('://') anywhere sent this to `new URL()` as a relative
+    // reference, which always threw (round-25 importLinks fix).
+    ['steamcommunity.com/sharedfiles/filedetails?id=2841928371&searchtext=https://example.com', '2841928371'],
+    ['steamcommunity.com/sharedfiles/filedetails?searchtext=https://example.com&id=1100550912', '1100550912'],
     ['steam://url/CommunityFilePage/2841928371', '2841928371'],
     ['  2841928371  ', '2841928371'],
     ['1234567', '1234567'],
@@ -37,14 +45,117 @@ describe('parseImportLink classification', () => {
     expect(parseImportLink(input)).toEqual({ kind: 'photo_album', albumSlug });
   });
 
-  // Includes a non-iantruongphotography host, which must never be treated as an album URL.
-  it.each(['', '   ', 'hello world', '12345', 'singleword', 'https://example.com/album/foo-bar?x', 'steam://open/games'])(
+  // Backend `parse_album_slug` parity: bare slugs and any last-`/album/`
+  // segment are accepted as album slugs regardless of host/scheme form.
+  it.each([
+    ['12345', '12345'],
+    ['singleword', 'singleword'],
+    ['https://example.com/album/foo-bar?x', 'foo-bar'],
+    ['steam://open/games', 'games'],
+  ])('Photo album (backend slug parity): %s', (input, albumSlug) => {
+    expect(parseImportLink(input)).toEqual({ kind: 'photo_album', albumSlug });
+  });
+
+  it.each(['', '   ', 'hello world'])(
     'rejects %j',
     (input) => {
       expect(parseImportLink(input)).toBeNull();
     }
   );
 });
+
+/** A realistic DataTransfer shape, as a browser delivers one: getData
+ *  PLUS types/files and an items list exposing BOTH index access and the
+ *  DataTransferItemList.item() API (a handler using either must see the
+ *  same event). One helper so every stub in this file is shaped alike. */
+function realisticClipboardData(text: string) {
+  const item = {
+    kind: 'string', type: 'text/plain',
+    getAsString: (cb: (s: string) => void) => cb(text),
+    // A text item carries no file: getAsFile() is null (a file paste would
+    // carry a real File here instead).
+    getAsFile: () => null,
+  };
+  const items = [item] as typeof item[] & { item: (index: number) => typeof item | null };
+  items.item = (index: number) => items[index] ?? null;
+  // FileList shape: index access PLUS .item(i) (null out of range), like
+  // DataTransferItemList.item() above — handlers using either API must
+  // see the same (empty, for a text paste) file list.
+  const files = [] as unknown as unknown[] & { item: (index: number) => unknown };
+  files.item = (index: number) => files[index] ?? null;
+  return {
+    // Browser getData(format) semantics: only AVAILABLE formats return the
+    // text ('text/plain', plus the legacy 'text' alias — format matching is
+    // ASCII case-insensitive); any unavailable format returns ''.
+    getData: (format?: string) => {
+      const normalized = (format ?? '').toLowerCase();
+      return normalized === 'text/plain' || normalized === 'text' ? text : '';
+    },
+    setData: () => {},
+    types: ['text/plain'],
+    files,
+    items,
+  };
+}
+
+describe('realisticClipboardData shape', () => {
+  it('exposes FileList.item() and DataTransferItem.getAsFile()/item() like a browser DataTransfer', () => {
+    const data = realisticClipboardData('hello');
+    expect(data.getData('text/plain')).toBe('hello');
+    // Unavailable formats return '' (a browser never invents HTML/JSON data
+    // for a plain-text paste); the 'text' alias and case variants resolve.
+    expect(data.getData('text/html')).toBe('');
+    expect(data.getData('application/json')).toBe('');
+    expect(data.getData('')).toBe('');
+    expect(data.getData('text')).toBe('hello');
+    expect(data.getData('TEXT/PLAIN')).toBe('hello');
+    expect(data.types).toEqual(['text/plain']);
+    // FileList: empty for a text paste, via BOTH access forms.
+    expect(data.files).toHaveLength(0);
+    expect(data.files.item(0)).toBeNull();
+    expect((data.files as unknown[])[0]).toBeUndefined();
+    // ItemList: index access and .item() agree; a string item has no file.
+    expect(data.items[0].getAsFile()).toBeNull();
+    expect(data.items.item(0)?.getAsFile()).toBeNull();
+    expect(data.items.item(1)).toBeNull();
+    let viaItem = '';
+    data.items.item(0)!.getAsString((s) => { viaItem = s; });
+    expect(viaItem).toBe('hello');
+  });
+});
+
+/** A real paste event, plus the insertion jsdom cannot perform itself:
+ *  the browser inserts the pasted text AT THE CARET (replacing any
+ *  selection, truncated to the field's maxLength so the RESULT fits),
+ *  moves the caret past the inserted text, sets the value via the native
+ *  setter (so React's value tracking sees it) and fires `input`, which
+ *  is what the controlled inputs' onChange listens to. Returns after
+ *  the value lands. (Replacing the whole value wholesale — the old
+ *  helper shape — modeled no real paste into a non-empty field.) */
+async function pasteInto(input: HTMLInputElement, text: string) {
+  const notPrevented = fireEvent.paste(input, { clipboardData: realisticClipboardData(text) });
+  // A paste handler that prevented the default (or a disabled/readOnly
+  // field, which a real user paste could not insert into) means no
+  // insertion happens.
+  if (!notPrevented || input.disabled || input.readOnly) return;
+  let start = input.value.length;
+  let end = input.value.length;
+  try {
+    if (input.selectionStart !== null) start = input.selectionStart;
+    if (input.selectionEnd !== null) end = input.selectionEnd;
+  } catch { /* no selection API: append at the end */ }
+  let inserted = text;
+  if (input.maxLength > 0) {
+    const room = input.maxLength - (input.value.length - (end - start));
+    inserted = text.slice(0, Math.max(0, room));
+  }
+  const merged = input.value.slice(0, start) + inserted + input.value.slice(end);
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  setter.call(input, merged);
+  try { input.setSelectionRange(start + inserted.length, start + inserted.length); } catch { /* best effort */ }
+  fireEvent.input(input);
+  await vi.waitFor(() => expect(input.value).toBe(merged));
+}
 
 describe('<WorkshopImport />', () => {
   const initial = useAppStore.getState();
@@ -59,16 +170,338 @@ describe('<WorkshopImport />', () => {
   it('is only the import menu: no link field, no second search box', () => {
     render(<WorkshopImport />);
     expect(screen.getByRole('button', { name: /Import from computer/ })).toBeTruthy();
+    // BOTH text-entry roles counted: a search-type field has role
+    // searchbox (not textbox), so querying only 'textbox' would miss a
+    // second search box declared as type="search".
+    expect(screen.queryAllByRole('textbox')).toHaveLength(0);
+    expect(screen.queryAllByRole('searchbox')).toHaveLength(0);
     expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('searchbox')).toBeNull();
+    // With the menu OPEN, recount with hidden fields INCLUDED — a field
+    // hidden inside the closed popover (or an aria-hidden slot) must not
+    // slip past the first count: hidden:true queries plus a raw DOM sweep
+    // for input/textarea/contenteditable (password fields have no textbox
+    // role at all, so only the DOM sweep can see them).
+    fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+    expect(screen.getAllByRole('menuitem').length).toBeGreaterThan(0);
+    expect(screen.queryAllByRole('textbox', { hidden: true })).toHaveLength(0);
+    expect(screen.queryAllByRole('searchbox', { hidden: true })).toHaveLength(0);
+    expect(document.querySelectorAll('input, textarea, [contenteditable]:not([contenteditable="false"])')).toHaveLength(0);
   });
 
   it('ignores pasted Workshop links and never opens the sign-in sheet on its own', async () => {
     render(<WorkshopImport />);
     const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
-    evt.clipboardData = { getData: () => 'steam://url/CommunityFilePage/2841928371' };
+    // A realistic DataTransfer shape: types/files/items alongside getData
+    // (a handler reading .types/.items must see the same event a browser
+    // would deliver, not a getData-only stub).
+    evt.clipboardData = realisticClipboardData('steam://url/CommunityFilePage/2841928371');
     await act(async () => { window.dispatchEvent(evt); });
     expect(evt.defaultPrevented).toBe(false);
     expect(invokeMock).not.toHaveBeenCalled();
     expect(useAppStore.getState().authModalOpen).toBe(false);
+  });
+
+  it('a paste dispatched on document.body traverses document listeners yet triggers no inspect (document-listener pin)', async () => {
+    // The window-dispatched paste above cannot reach a DOCUMENT-level
+    // listener (its path never descends through document), so it cannot
+    // prove the absence of a global paste handler. Dispatching on
+    // document.body with bubbles:true traverses body → … → document →
+    // window — exactly the path a document paste listener would see.
+    render(<WorkshopImport />);
+    const seen: string[] = [];
+    const spy = () => { seen.push('document-saw-paste'); };
+    document.addEventListener('paste', spy);
+    try {
+      const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
+      evt.clipboardData = realisticClipboardData('steam://url/CommunityFilePage/2841928371');
+      await act(async () => { document.body.dispatchEvent(evt); });
+      // Non-vacuous traversal: our own document listener DID see the event…
+      expect(seen).toEqual(['document-saw-paste']);
+      // …yet no app handler intercepted it: not prevented, no inspect
+      // invoke, no sign-in sheet (there is no global paste handler).
+      expect(evt.defaultPrevented).toBe(false);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(useAppStore.getState().authModalOpen).toBe(false);
+    } finally {
+      document.removeEventListener('paste', spy);
+    }
+  });
+
+  it('a paste dispatched on the WorkshopImport trigger subtree itself triggers no inspect', async () => {
+    // The button/descendant twin of the window/body dispatches above: a
+    // real paste targeted at the import trigger (or its icon/label
+    // descendant) bubbles button → … → document → window. WorkshopImport
+    // must not intercept it (no global/subtree paste handler), exactly as
+    // with the other targets.
+    render(<WorkshopImport />);
+    const trigger = screen.getByRole('button', { name: /Import from computer/ });
+    const descendant = trigger.querySelector('svg') ?? trigger.firstElementChild;
+    expect(descendant, 'trigger should render a descendant element').toBeTruthy();
+    // Realistic clipboardData: getData PLUS types/files/items, so a handler
+    // branching on DataTransferItem/File presence sees a browser-shaped
+    // event (a getData-only stub could hide such a branch).
+    const makePaste = () => {
+      const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
+      evt.clipboardData = realisticClipboardData('steam://url/CommunityFilePage/2841928371');
+      return evt;
+    };
+    const seen: string[] = [];
+    const spy = () => { seen.push('document-saw-paste'); };
+    document.addEventListener('paste', spy);
+    try {
+      const evt = makePaste();
+      await act(async () => { descendant!.dispatchEvent(evt); });
+      // Non-vacuous: the event really traversed the subtree to document…
+      expect(seen).toEqual(['document-saw-paste']);
+      // …yet nothing intercepted it on the way.
+      expect(evt.defaultPrevented).toBe(false);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(useAppStore.getState().authModalOpen).toBe(false);
+      expect(screen.queryByRole('menu')).toBeNull();
+      // Paste ON THE TRIGGER ITSELF, focused: a choosing-gated or
+      // subtree-scoped handler would be most likely to fire exactly here.
+      trigger.focus();
+      expect(document.activeElement).toBe(trigger);
+      const focusedEvt = makePaste();
+      await act(async () => { trigger.dispatchEvent(focusedEvt); });
+      expect(seen).toHaveLength(2);
+      expect(focusedEvt.defaultPrevented).toBe(false);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(useAppStore.getState().authModalOpen).toBe(false);
+      expect(document.activeElement).toBe(trigger);
+      // Paste with the menu OPEN: LocalImport's document listeners are
+      // choosing-gated, so an open-menu paste is the remaining shape a
+      // global handler could hide behind — still no interception, and the
+      // open menu is undisturbed (paste is not one of its dismiss acts).
+      await act(async () => { fireEvent.click(trigger); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      const openEvt = makePaste();
+      await act(async () => { descendant!.dispatchEvent(openEvt); });
+      expect(seen).toHaveLength(3);
+      expect(openEvt.defaultPrevented).toBe(false);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(useAppStore.getState().authModalOpen).toBe(false);
+      expect(screen.getByRole('menu')).toBeTruthy();
+      // Paste with the menu OPEN on the FOCUSED popover/menuitem itself:
+      // the choosing effect auto-focuses the first menuitem, making it
+      // the focused target — a choosing-gated handler scoped to the
+      // popover would fire exactly here. Still no interception, and the
+      // open menu is undisturbed.
+      const popover = screen.getByRole('menu');
+      const firstItem = screen.getAllByRole('menuitem')[0];
+      firstItem.focus();
+      expect(document.activeElement).toBe(firstItem);
+      for (const target of [firstItem, popover]) {
+        const focusedEvt = makePaste();
+        await act(async () => { target.dispatchEvent(focusedEvt); });
+        expect(focusedEvt.defaultPrevented).toBe(false);
+        expect(invokeMock).not.toHaveBeenCalled();
+        expect(useAppStore.getState().authModalOpen).toBe(false);
+        expect(screen.getByRole('menu')).toBeTruthy();
+        expect(document.activeElement).toBe(firstItem);
+      }
+      expect(seen).toHaveLength(5);
+    } finally {
+      document.removeEventListener('paste', spy);
+    }
+  });
+
+  // Round-23 #98: try/finally cleanup — a failed assertion must not
+  // leak the stray input into later tests' document queries.
+  it('pasteInto does not insert into a disabled input', async () => {
+    const input = document.createElement('input');
+    input.disabled = true;
+    document.body.appendChild(input);
+    try {
+      await pasteInto(input, 'hello');
+      expect(input.value).toBe('');
+    } finally {
+      input.remove();
+    }
+  });
+
+  it('pasteInto does not insert into a readOnly input', async () => {
+    const input = document.createElement('input');
+    input.readOnly = true;
+    document.body.appendChild(input);
+    try {
+      await pasteInto(input, 'hello');
+      expect(input.value).toBe('');
+    } finally {
+      input.remove();
+    }
+  });
+
+  it('pasteInto does not insert when a paste handler prevents the default', async () => {
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    try {
+      input.addEventListener('paste', (event) => event.preventDefault());
+      await pasteInto(input, 'hello');
+      expect(input.value).toBe('');
+    } finally {
+      input.remove();
+    }
+  });
+
+  it('pasteInto caret-append: pasting into a NON-EMPTY field inserts at the caret (append at end, mid-string splice, selection replace)', async () => {
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    try {
+      input.value = 'mount';
+      input.focus();
+      input.setSelectionRange(5, 5); // caret at end
+      await pasteInto(input, 'ain');
+      expect(input.value).toBe('mountain');
+      expect(input.selectionStart).toBe(8);
+      // Mid-string caret: insertion splices, existing text survives.
+      input.setSelectionRange(2, 2);
+      await pasteInto(input, 'XX');
+      expect(input.value).toBe('moXXuntain');
+      expect(input.selectionStart).toBe(4);
+      // A selection is REPLACED by the paste, like a real browser.
+      input.setSelectionRange(0, 2);
+      await pasteInto(input, 'MO');
+      expect(input.value).toBe('MOXXuntain');
+    } finally {
+      input.remove();
+    }
+  });
+
+  it('pasteInto truncates to maxLength200 like a browser (Discover search box): only the fitting prefix lands', async () => {
+    // The WorkshopBrowser search input carries maxLength={200}: a real
+    // paste longer than the room left is truncated by the browser to
+    // fit — the helper must land exactly that, not the full text and
+    // not a wholesale replace.
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'steam_browse_workshop'
+        ? { items: [], page: 1, totalPages: 1, totalItems: 0, tagGroups: [] }
+        : null);
+    render(<WorkshopBrowser />);
+    const input = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' }) as HTMLInputElement;
+    expect(input.maxLength).toBe(200);
+    const long = 'q'.repeat(250);
+    await pasteInto(input, long);
+    expect(input.value).toBe('q'.repeat(200));
+    expect(input.value).toHaveLength(200);
+    // With existing content, only the remaining room is filled:
+    // 'ab' + 198 pasted chars = 200 total, tail still starts the paste.
+    fireEvent.change(input, { target: { value: 'ab' } });
+    input.focus();
+    input.setSelectionRange(2, 2);
+    await pasteInto(input, long);
+    expect(input.value).toBe(`ab${'q'.repeat(198)}`);
+    expect(input.value).toHaveLength(200);
+  });
+
+  it('dispatches one paste to the focused element; WorkshopImport beside it triggers no inspect', async () => {
+    const item = { workshopId: '2841928371', title: 'Neon Rain City' };
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'steam_browse_workshop'
+        ? { items: [], page: 1, totalPages: 1, totalItems: 0, tagGroups: [] }
+        : cmd === 'steam_inspect_url'
+          ? item
+          : cmd === 'steam_guest_availability'
+            ? {}
+            : null);
+    render(<><WorkshopImport /><WorkshopBrowser /></>);
+    const input = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' });
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    const pasted = 'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371';
+    await pasteInto(input as HTMLInputElement, pasted);
+    // Handled once, by the focused input: the value landed exactly once and
+    // no sibling/document handler inspected or opened sign-in from the paste.
+    expect((input as HTMLInputElement).value).toBe(pasted);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toHaveLength(0);
+    expect(useAppStore.getState().authModalOpen).toBe(false);
+    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url'))
+      .toEqual([['steam_inspect_url', { urlOrId: '2841928371' }]]);
+  });
+
+  it('dispatches a pasted Workshop link submitted in Discover to the preview', async () => {
+    const item = { workshopId: '2841928371', title: 'Neon Rain City' };
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'steam_browse_workshop'
+        ? { items: [], page: 1, totalPages: 1, totalItems: 0, tagGroups: [] }
+        : cmd === 'steam_inspect_url'
+          ? item
+          : cmd === 'steam_guest_availability'
+            ? {}
+            : null);
+    render(<WorkshopBrowser />);
+    const input = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' });
+    const pasted = 'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371';
+    await pasteInto(input as HTMLInputElement, pasted);
+    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    expect(invokeMock).toHaveBeenCalledWith('steam_inspect_url', { urlOrId: '2841928371' });
+    expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: '2841928371' });
+    expect(useAppStore.getState().authModalOpen).toBe(false);
+  });
+
+  it('dispatches a pasted album link submitted in Photography to addAlbum', async () => {
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'photo_add_album'
+        ? { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: 'https://iantruongphotography.com/album/cape-horn-11-7', isEnabled: true, addedAt: 1 }
+        : cmd === 'photo_list_albums'
+          ? []
+          : null);
+    render(<PhotosApiView />);
+    const input = screen.getByRole('textbox', { name: 'Ian Truong Photography album link or slug' });
+    const pasted = 'https://iantruongphotography.com/album/cape-horn-11-7';
+    await pasteInto(input as HTMLInputElement, pasted);
+    // INTERMEDIATE pin: the paste itself must NOT have submitted anything —
+    // photo_add_album fires only on the explicit submit below (a
+    // paste-triggered submit/add would pass the final assertions while
+    // double-adding on a real paste+submit).
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'photo_add_album')).toHaveLength(0);
+    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    expect(invokeMock).toHaveBeenCalledWith('photo_add_album', { urlOrSlug: 'cape-horn-11-7', displayName: undefined });
+    expect(useAppStore.getState().savedAlbums.map((a) => a.albumSlug)).toEqual(['cape-horn-11-7']);
+    expect((input as HTMLInputElement).value).toBe('');
+  });
+
+  it('kind-gate NEGATIVE (Photography): a Workshop link in the album field is rejected — NO photo_add_album, guidance shown', async () => {
+    // submitAlbum gates on parsed.kind === 'photo_album': a steam_workshop
+    // parse must refuse BEFORE any addAlbum invoke (a kind-blind submit
+    // would call photo_add_album with the workshop URL/slug).
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'photo_list_albums' ? [] : cmd === 'photo_add_album'
+        ? { albumSlug: 'should-not-happen', displayName: 'Nope', albumUrl: '', isEnabled: true, addedAt: 1 }
+        : null);
+    render(<PhotosApiView />);
+    const input = screen.getByRole('textbox', { name: 'Ian Truong Photography album link or slug' });
+    const pasted = 'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371';
+    await pasteInto(input as HTMLInputElement, pasted);
+    invokeMock.mockClear();
+    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'photo_add_album')).toHaveLength(0);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toHaveLength(0);
+    expect(screen.getByText('Enter an iantruongphotography.com album URL or slug')).toBeTruthy();
+    expect(useAppStore.getState().savedAlbums).toEqual([]);
+  });
+
+  it('kind-gate NEGATIVE (Discover): an album link in the Workshop search is a SEARCH, not a preview (no steam_inspect_url)', async () => {
+    // WorkshopBrowser's submit previews ONLY steam_workshop parses; a
+    // photo_album link falls through to a normal browse search carrying
+    // the pasted text verbatim.
+    const albumUrl = 'https://iantruongphotography.com/album/cape-horn-11-7';
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'steam_browse_workshop'
+        ? { items: [], page: 1, totalPages: 1, totalItems: 0, tagGroups: [] }
+        : null);
+    render(<WorkshopBrowser />);
+    const input = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' });
+    const pasted = albumUrl;
+    await pasteInto(input as HTMLInputElement, pasted);
+    invokeMock.mockClear();
+    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toHaveLength(0);
+    expect(invokeMock).toHaveBeenCalledWith('steam_browse_workshop', {
+      query: { search: albumUrl, sort: 'trending', page: 1, days: 7, tags: [] },
+    });
+    expect(useAppStore.getState().inspectedWorkshop).toBeNull();
   });
 });

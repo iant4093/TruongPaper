@@ -23,22 +23,26 @@
 
 use std::collections::{HashMap, HashSet};
 
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use truongpaper_we_formats::{
     parse_scene_json, parse_tex, parse_user_properties, parse_vec2_or, parse_vec3_or,
-    parse_vec_components, resolve_bound_bool, resolve_bound_value, resolve_json_binding,
-    FlexibleVecString, SceneEffectRef, SceneFile, SceneObject, UserBoundValue, UserConditionSpec,
-    UserPropertyMap, WeVirtualFileSystem,
+    resolve_bound_bool, resolve_bound_value, resolve_json_binding, FlexibleVecString,
+    SceneEffectRef, SceneFile, SceneObject, UserBoundValue, UserConditionSpec, UserPropertyMap,
+    WeVirtualFileSystem,
 };
 
 use crate::diagnostics::DiagnosticsLog;
 use crate::json::Value;
 use crate::particles::{ParticleFile, ParticleOverrides, ParticleSystemInstance};
-use crate::scene_assets::{material_texture_path, MaterialFile, ModelJsonFile};
-use crate::scene_camera::{active_camera, collect_camera_objects, CameraObjectRef};
+use crate::scene_assets::{material_texture_path, EffectFile, MaterialFile, ModelJsonFile};
+use crate::scene_camera::{
+    active_camera_with_attachments_and_current, collect_camera_objects, resolve_bound_number,
+    resolve_bound_string, resolve_bound_with, CameraObjectRef,
+};
 use crate::scene_math::{
-    build_pass_matrices, layer_model_matrix, layer_pivot_matrix, parallax_eye_offset,
-    scene_orthographic_projection, LayerTransform, PassMatrices, DEFAULT_SCENE_SIZE,
+    alignment_offset, build_pass_matrices, layer_model_matrix, layer_pivot_matrix, mat4_mul_sane,
+    parallax_eye_offset, scene_orthographic_projection, LayerTransform, PassMatrices,
+    DEFAULT_SCENE_SIZE,
 };
 use crate::text::{HAlign, TextStyle, VAlign, DEFAULT_POINT_SIZE};
 use crate::timeline::Timeline;
@@ -92,7 +96,491 @@ pub enum SceneProjection {
         eye: Vec3,
         center: Vec3,
         up: Vec3,
+        /// Inverse-world view matrix for a mirrored camera ancestor
+        /// chain (`det < 0`), where eye/center/up cannot represent the
+        /// reflection; `None` uses the look-at basis above.
+        view_matrix: Option<Mat4>,
     },
+}
+
+/// Camera zoom clamped to a sane range: an unbounded scripted/property zoom (1e38)
+/// scaled the view matrix to infinity downstream.
+fn sane_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() && zoom > 0.0 {
+        zoom.clamp(1e-3, 1e3)
+    } else {
+        1.0
+    }
+}
+
+fn sane_ortho_size(width: f32, height: f32) -> (f32, f32) {
+    // Subnormal/tiny positive sizes floor to a readable minimum: `2.0 / width` in the
+    // projection overflows to infinity for them.
+    const MIN_ORTHO: f32 = 1e-3;
+    let sane = |v: f32, default: f32| {
+        if v.is_finite() && v > 0.0 {
+            v.max(MIN_ORTHO)
+        } else {
+            default
+        }
+    };
+    (
+        sane(width, DEFAULT_SCENE_SIZE.x),
+        sane(height, DEFAULT_SCENE_SIZE.y),
+    )
+}
+
+/// `v` normalised via f64 (f32 `length_squared` overflows to infinity for huge
+/// components and underflows for tiny ones). `None` for a zero/non-finite vector.
+fn normalized_f64(v: Vec3) -> Option<Vec3> {
+    let (x, y, z) = (v.x as f64, v.y as f64, v.z as f64);
+    let len = (x * x + y * y + z * z).sqrt();
+    if len > 0.0 && len.is_finite() {
+        Some(Vec3::new(
+            (x / len) as f32,
+            (y / len) as f32,
+            (z / len) as f32,
+        ))
+    } else {
+        None
+    }
+}
+
+/// `a - b` normalised, with the subtraction itself in f64: subtracting in f32 first
+/// overflows to infinity for opposite-huge endpoints (and collapses to zero for
+/// endpoints whose difference is below the f32 spacing at their magnitude).
+fn normalized_diff_f64(a: Vec3, b: Vec3) -> Option<Vec3> {
+    let (x, y, z) = (
+        a.x as f64 - b.x as f64,
+        a.y as f64 - b.y as f64,
+        a.z as f64 - b.z as f64,
+    );
+    let len = (x * x + y * y + z * z).sqrt();
+    if len > 0.0 && len.is_finite() {
+        Some(Vec3::new(
+            (x / len) as f32,
+            (y / len) as f32,
+            (z / len) as f32,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Squared length of `a - b` in f64 (subtraction in f64, see above).
+fn diff_length_squared_f64(a: Vec3, b: Vec3) -> f64 {
+    let (x, y, z) = (
+        a.x as f64 - b.x as f64,
+        a.y as f64 - b.y as f64,
+        a.z as f64 - b.z as f64,
+    );
+    x * x + y * y + z * z
+}
+
+/// Squared length in f64, so huge eye/center coordinates do not overflow to infinity
+/// (which reads as "not degenerate" for the wrong reason) the way f32 did.
+fn length_squared_f64(v: Vec3) -> f64 {
+    let (x, y, z) = (v.x as f64, v.y as f64, v.z as f64);
+    x * x + y * y + z * z
+}
+
+/// An up vector `look_at_rh` can orthonormalise for the eye->center direction:
+/// finite, non-zero and not parallel to the view direction.
+fn sane_up(eye: Vec3, center: Vec3, up: Vec3) -> Vec3 {
+    let up = finite_or_vec3(up, Vec3::Y);
+    let Some(dir_n) = normalized_diff_f64(center, eye) else {
+        return Vec3::Y;
+    };
+    // A tiny/zero up must not simply become Y: when the view itself is (near-)vertical
+    // that is parallel to the direction and `look_at_rh` produces NaN.
+    let Some(up_n) = normalized_f64(up) else {
+        return if dir_n.y.abs() > 0.999 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+    };
+    if up_n.dot(dir_n).abs() > 0.999 {
+        // View direction is (near-)vertical: use a horizontal up instead.
+        if dir_n.y.abs() > 0.999 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        }
+    } else {
+        // Return the normalised up in f64 precision: the caller's original vector
+        // can carry a huge/tiny magnitude that reintroduces the overflow/precision
+        // problems the normalisation just avoided downstream.
+        up_n
+    }
+}
+
+/// A far plane past `nearz` even when `nearz * 2` would overflow f32.
+fn farz_fallback(nearz: f32) -> f32 {
+    let doubled = (nearz as f64 * 2.0).min(f32::MAX as f64) as f32;
+    let v = DEFAULT_PERSPECTIVE_FARZ.max(doubled);
+    if v > nearz {
+        v
+    } else {
+        // Only reachable at nearz == f32::MAX, where no f32 exceeds nearz; return a
+        // finite half-max instead of a far plane equal to the near plane (which
+        // makes the projection singular). Callers keep the pair valid by pulling
+        // the near plane below it (see `sane_perspective_params`).
+        f32::MAX / 2.0
+    }
+}
+
+/// `origin + dir * dist` computed in f64, for a distance large enough that the offset
+/// survives f32 rounding at `origin`'s magnitude (a unit offset at 1e8 vanishes).
+fn point_along(origin: Vec3, dir: Vec3, mut dist: f64) -> Vec3 {
+    for _ in 0..8 {
+        let p = Vec3::new(
+            (origin.x as f64 + dir.x as f64 * dist) as f32,
+            (origin.y as f64 + dir.y as f64 * dist) as f32,
+            (origin.z as f64 + dir.z as f64 * dist) as f32,
+        );
+        if !origin.is_finite() {
+            return p;
+        }
+        if p.is_finite() && p != origin {
+            return p;
+        }
+        // Non-finite: shrink towards the origin. Rounded back onto the origin
+        // (offset below the f32 spacing at this magnitude): escalate instead, so
+        // the returned point never silently equals the origin it must differ from.
+        if p.is_finite() {
+            dist *= 10.0;
+        } else {
+            // The old fixed `1e-3` shrink steps over the finite-and-distinct
+            // window when the origin sits within a few ulps of f32::MAX (the
+            // window between the f32 spacing at that magnitude and the
+            // overflow threshold can be narrower than the 1000x step).
+            // Binary-search the largest distance whose point is still finite
+            // (the finite predicate is monotone: the feasible set is an
+            // interval containing 0), which lands inside that window whenever
+            // one exists.
+            let at = |d: f64| {
+                Vec3::new(
+                    (origin.x as f64 + dir.x as f64 * d) as f32,
+                    (origin.y as f64 + dir.y as f64 * d) as f32,
+                    (origin.z as f64 + dir.z as f64 * d) as f32,
+                )
+            };
+            let (mut lo, mut hi) = (0.0f64, dist);
+            for _ in 0..80 {
+                let mid = (lo + hi) / 2.0;
+                if mid <= lo || mid >= hi {
+                    break;
+                }
+                if at(mid).is_finite() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let candidate = at(lo);
+            if candidate.is_finite() && candidate != origin {
+                return candidate;
+            }
+            // No finite-and-distinct point exists along `dir` (or `dir` is
+            // unusable): fall through to the explicit axis-step fallback.
+            break;
+        }
+    }
+    // Escalation exhausted (pathological magnitudes): fall back to an explicit axis
+    // step that is finite and differs from the origin — the dominant axis halved
+    // towards zero, or a unit step along ±X/±Y/±Z — instead of returning the origin
+    // itself (callers need a point that differs from it).
+    let step = surviving_distance(origin) as f32;
+    // Bias the axis steps by `dir`: try the dominant components first, in the
+    // direction `dir` points along each axis (then the opposite). The old fixed
+    // ±X/±Y/±Z order ignored `dir` entirely, so a -Z view could return a +X
+    // fallback point and silently rotate the camera 90 degrees.
+    let dir = Vec3::new(
+        if dir.x.is_finite() { dir.x } else { 0.0 },
+        if dir.y.is_finite() { dir.y } else { 0.0 },
+        if dir.z.is_finite() { dir.z } else { 0.0 },
+    );
+    let mut order = [Vec3::X, Vec3::Y, Vec3::Z];
+    // Descending |component| along each axis (X, Y, Z in `to_array` order).
+    order.sort_by(|a, b| {
+        let comp = |v: Vec3| {
+            let idx = if v == Vec3::X {
+                0
+            } else if v == Vec3::Y {
+                1
+            } else {
+                2
+            };
+            dir.to_array()[idx].abs()
+        };
+        comp(*b)
+            .partial_cmp(&comp(*a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for axis in order {
+        let biased = if dir.dot(axis) < 0.0 { -axis } else { axis };
+        for step_vec in [biased * step, -biased * step] {
+            let p = origin + step_vec;
+            if p.is_finite() && p != origin {
+                return p;
+            }
+        }
+    }
+    // Last resort: halve the dominant component (towards zero stays finite and, for a
+    // non-zero origin, distinct). A zero origin takes a unit -Z step.
+    if origin == Vec3::ZERO {
+        return Vec3::NEG_Z;
+    }
+    let mut p = origin;
+    let idx = origin
+        .to_array()
+        .iter()
+        .enumerate()
+        .max_by(|a, b| {
+            a.1.abs()
+                .partial_cmp(&b.1.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    p[idx] *= 0.5;
+    if p.is_finite() && p != origin {
+        p
+    } else {
+        origin
+    }
+}
+
+fn surviving_distance(origin: Vec3) -> f64 {
+    let m = origin
+        .to_array()
+        .iter()
+        .map(|v| v.abs() as f64)
+        .fold(0.0f64, f64::max);
+    (m * 1e-3).max(1.0)
+}
+
+fn sane_perspective_params(
+    fov_degrees: f32,
+    aspect: f32,
+    nearz: f32,
+    farz: f32,
+    eye: Vec3,
+    center: Vec3,
+    up: Vec3,
+    forward_dir: Option<Vec3>,
+) -> (f32, f32, f32, f32, Vec3, Vec3, Vec3) {
+    // Tiny positive values are floored: a subnormal fov makes the cotangent in the
+    // projection overflow to infinity (and a subnormal aspect divides by ~0).
+    let fov_degrees = if fov_degrees.is_finite() && fov_degrees > 0.0 && fov_degrees < 180.0 {
+        fov_degrees.clamp(0.5, 179.0)
+    } else {
+        DEFAULT_PERSPECTIVE_FOV_DEGREES
+    };
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect.clamp(1e-3, 1e3)
+    } else {
+        1.0
+    };
+    let nearz = if nearz.is_finite() && nearz > 0.0 {
+        nearz
+    } else {
+        DEFAULT_PERSPECTIVE_NEARZ
+    };
+    let farz = if farz.is_finite() && farz > nearz {
+        farz
+    } else {
+        farz_fallback(nearz)
+    };
+    // At nearz == f32::MAX the fallback far plane sits below the near plane; pull
+    // the near plane under it so the pair stays a valid perspective range.
+    let nearz = if farz > nearz { nearz } else { farz * 0.5 };
+    // The projection multiplies near*far (in f32): two large finite planes overflow it
+    // to infinity and the matrix goes NaN. Fall back to the default pair in that case.
+    let (nearz, farz) = if (nearz as f64 * farz as f64) > f32::MAX as f64 {
+        (
+            DEFAULT_PERSPECTIVE_NEARZ,
+            farz_fallback(DEFAULT_PERSPECTIVE_NEARZ),
+        )
+    } else {
+        (nearz, farz)
+    };
+    let eye = finite_or_vec3(eye, Vec3::new(0.0, 0.0, 1.0));
+    let center = finite_or_vec3(center, Vec3::ZERO);
+    // A caller-supplied f64 direction (from `shifted_eye_center_f64`) wins
+    // over the eye/center pair: at huge eye magnitudes the pair cast back
+    // through f32 collapses the delta to zero, so the direction must travel
+    // alongside the eye instead of being re-derived from the cast pair.
+    let valid_dir = forward_dir.filter(|d| d.is_finite() && d.length_squared() > 0.0);
+    let center = if let Some(dir) = valid_dir {
+        point_along(eye, dir, surviving_distance(eye))
+    } else if diff_length_squared_f64(center, eye) <= f32::EPSILON as f64 {
+        point_along(eye, Vec3::NEG_Z, surviving_distance(eye))
+    } else {
+        center
+    };
+    // `look_at_rh` subtracts eye/center in f32: huge opposite endpoints overflow that
+    // difference to infinity even though the f64 direction above is fine. Re-anchor
+    // the center a surviving distance from the eye along the f64-normalised direction
+    // (same direction, representable baseline); the new fallback guarantees the
+    // point is finite and differs from the eye.
+    let center = if valid_dir.is_some() {
+        center
+    } else {
+        match normalized_diff_f64(center, eye) {
+            Some(dir) => point_along(eye, dir, surviving_distance(eye)),
+            None => center,
+        }
+    };
+    let up = sane_up(eye, center, up);
+    (fov_degrees, aspect, nearz, farz, eye, center, up)
+}
+
+/// `a + b` per component in f64, clamped to the finite f32 range: an eye at
+/// 3e38 plus a same-sign parallax offset overflowed f32 to infinity *before*
+/// sanitisation could see the (perfectly finite) f64 sum.
+fn add_vec3_clamped(a: Vec3, b: Vec3) -> Vec3 {
+    let comp = |x: f32, y: f32| -> f32 {
+        let v = x as f64 + y as f64;
+        if v.is_nan() {
+            if x.is_finite() {
+                x
+            } else if y.is_finite() {
+                y
+            } else {
+                0.0
+            }
+        } else {
+            v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        }
+    };
+    Vec3::new(comp(a.x, b.x), comp(a.y, b.y), comp(a.z, b.z))
+}
+
+/// Shifts an eye/center pair by `off` while preserving the eye→center delta,
+/// entirely in f64: the delta is clamped first (uniformly scaled into the
+/// finite f32 component range so its direction survives), then the shifted
+/// eye is clamped into range by moving *both* points by the same
+/// per-component overflow, so the delta is unchanged. Returns the shifted
+/// eye and the delta as f64 arrays: casting the pair back through f32 (the
+/// old behaviour) collapsed the delta whenever it was smaller than the f32
+/// spacing at the eye's magnitude, even though the f64 delta was intact.
+/// Clamping eye and center independently also collapsed the delta component
+/// whenever either point saturated, rotating the view direction.
+fn shifted_eye_center_f64(eye: Vec3, center: Vec3, off: Vec3) -> ([f64; 3], [f64; 3]) {
+    if !eye.is_finite() || !center.is_finite() || !off.is_finite() {
+        let e = add_vec3_clamped(eye, off);
+        let c = add_vec3_clamped(center, off);
+        return (
+            e.to_array().map(|v| v as f64),
+            [
+                c.x as f64 - e.x as f64,
+                c.y as f64 - e.y as f64,
+                c.z as f64 - e.z as f64,
+            ],
+        );
+    }
+    let mut delta = [
+        center.x as f64 - eye.x as f64,
+        center.y as f64 - eye.y as f64,
+        center.z as f64 - eye.z as f64,
+    ];
+    let max_abs = delta.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if max_abs > f32::MAX as f64 && max_abs.is_finite() {
+        let scale = f32::MAX as f64 / max_abs;
+        for d in &mut delta {
+            *d *= scale;
+        }
+    }
+    let eye = eye.to_array();
+    let off = off.to_array();
+    let mut new_eye = [0f64; 3];
+    for i in 0..3 {
+        let mut e = eye[i] as f64 + off[i] as f64;
+        let c = e + delta[i];
+        // Move both points by the same overflow so `c - e == delta[i]` exactly
+        // (only `e` is returned; the delta itself is returned untouched).
+        let hi = f32::MAX as f64;
+        let lo = f32::MIN as f64;
+        if c > hi || e > hi {
+            e -= e.max(c) - hi;
+        } else if c < lo || e < lo {
+            e += lo - e.min(c);
+        }
+        new_eye[i] = e.clamp(f32::MIN as f64, f32::MAX as f64);
+        // `c` differs from `e` by exactly `delta[i]` (the shift moved both);
+        // the delta is returned untouched rather than re-derived from a
+        // pair cast through f32, which is where it used to collapse.
+    }
+    (new_eye, delta)
+}
+
+/// Unit direction of an f64 delta (components are f32-range at most, so the
+/// squared length cannot overflow f64 for the deltas produced here).
+fn normalized_delta_f64(delta: [f64; 3]) -> Option<Vec3> {
+    let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    if len > 0.0 && len.is_finite() {
+        Some(Vec3::new(
+            (delta[0] / len) as f32,
+            (delta[1] / len) as f32,
+            (delta[2] / len) as f32,
+        ))
+    } else {
+        None
+    }
+}
+
+/// `Mat4::look_at_rh` built manually from an f64-normalised basis: glam's
+/// `look_at_rh` normalises `center - eye` in f32, whose squared length
+/// overflows to infinity for the (already re-anchored, huge) eye/center pairs
+/// `sane_perspective_params` produces, collapsing the basis to zero/NaN. Here
+/// the basis vectors are unit by construction (f64 normalisation, cast to f32)
+/// and the translation dot products are f64 eye dots clamped to finite f32.
+fn look_at_rh_sane(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    look_at_rh_sane_dir(eye, center, up, None)
+}
+
+/// As [`look_at_rh_sane`], but the forward basis comes from a caller-supplied
+/// f64-normalised direction when present: at huge eye magnitudes the
+/// eye/center pair cast through f32 has already collapsed the delta, so the
+/// basis must be built from the f64 delta's direction directly.
+fn look_at_rh_sane_dir(eye: Vec3, center: Vec3, up: Vec3, forward_dir: Option<Vec3>) -> Mat4 {
+    let forward = forward_dir
+        .filter(|d| d.is_finite() && d.length_squared() > 0.0)
+        .map(|d| normalized_f64(d).unwrap_or(d))
+        .or_else(|| normalized_diff_f64(center, eye))
+        .unwrap_or(Vec3::NEG_Z);
+    let cross = |a: Vec3, b: Vec3| {
+        Vec3::new(
+            a.y * b.z - a.z * b.y,
+            a.z * b.x - a.x * b.z,
+            a.x * b.y - a.y * b.x,
+        )
+    };
+    let right = normalized_f64(cross(forward, up)).unwrap_or_else(|| {
+        let alt = if forward.y.abs() > 0.999 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        normalized_f64(cross(forward, alt)).unwrap_or(Vec3::X)
+    });
+    let true_up = cross(right, forward);
+    let dot_eye = |v: Vec3| -> f32 {
+        let d = v.x as f64 * eye.x as f64 + v.y as f64 * eye.y as f64 + v.z as f64 * eye.z as f64;
+        if d.is_nan() {
+            0.0
+        } else {
+            d.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        }
+    };
+    Mat4::from_cols(
+        Vec4::new(right.x, right.y, right.z, 0.0),
+        Vec4::new(true_up.x, true_up.y, true_up.z, 0.0),
+        Vec4::new(-forward.x, -forward.y, -forward.z, 0.0),
+        Vec4::new(-dot_eye(right), -dot_eye(true_up), dot_eye(forward), 1.0),
+    )
 }
 
 impl SceneProjection {
@@ -104,6 +592,7 @@ impl SceneProjection {
     pub fn matrix(&self) -> Mat4 {
         match *self {
             SceneProjection::Orthographic { width, height } => {
+                let (width, height) = sane_ortho_size(width, height);
                 scene_orthographic_projection(width, height)
             }
             SceneProjection::Perspective {
@@ -114,9 +603,26 @@ impl SceneProjection {
                 eye,
                 center,
                 up,
+                view_matrix,
             } => {
-                Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz)
-                    * Mat4::look_at_rh(eye, center, up)
+                let (fov_degrees, aspect, nearz, farz, eye, center, up) = sane_perspective_params(
+                    fov_degrees,
+                    aspect,
+                    nearz,
+                    farz,
+                    eye,
+                    center,
+                    up,
+                    None,
+                );
+                let view = match view_matrix {
+                    Some(vm) if vm.is_finite() => vm,
+                    _ => look_at_rh_sane(eye, center, up),
+                };
+                mat4_mul_sane(
+                    Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz),
+                    view,
+                )
             }
         }
     }
@@ -196,40 +702,59 @@ impl CameraState {
     /// exponentially with time constant `cameraparallaxdelay` (`<= 0` jumps immediately).
     pub fn step(&mut self, dt: f32, pointer: Vec2, runtime: &CameraRuntime) {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        self.time += dt;
+        if !self.time.is_finite() {
+            self.time = 0.0;
+        }
+        // Saturating accumulation in f64: a near-MAX `time` plus a large
+        // finite `dt` overflowed f32 to infinity, poisoning the shake phase
+        // (and resetting the clock to 0 on the next step).
+        self.time = (self.time as f64 + dt as f64).clamp(0.0, f32::MAX as f64) as f32;
         if pointer.is_finite() {
             self.pointer = pointer;
         }
-        self.parallax_target = if runtime.parallax_enabled {
-            parallax_eye_offset(
-                self.pointer,
-                runtime.parallax_amount,
-                runtime.parallax_mouse_influence,
-            )
-        } else {
-            Vec2::ZERO
-        };
+        self.pointer = finite_or_vec2(self.pointer, Vec2::splat(0.5));
+        self.parallax_target = finite_or_vec2(
+            if runtime.parallax_enabled {
+                parallax_eye_offset(
+                    self.pointer,
+                    runtime.parallax_amount,
+                    runtime.parallax_mouse_influence,
+                )
+            } else {
+                Vec2::ZERO
+            },
+            Vec2::ZERO,
+        );
         if runtime.parallax_delay <= 0.0 || !runtime.parallax_delay.is_finite() {
             self.parallax_offset = self.parallax_target;
         } else {
             let k = 1.0 - (-dt / runtime.parallax_delay).exp();
-            self.parallax_offset += (self.parallax_target - self.parallax_offset) * k;
+            self.parallax_offset = finite_or_vec2(
+                self.parallax_offset + (self.parallax_target - self.parallax_offset) * k,
+                self.parallax_target,
+            );
         }
-        self.shake_offset = if runtime.shake_enabled {
-            camera_shake_offset(
-                self.time,
-                runtime.shake_amplitude,
-                runtime.shake_roughness,
-                runtime.shake_speed,
-            )
-        } else {
-            Vec2::ZERO
-        };
+        self.shake_offset = finite_or_vec2(
+            if runtime.shake_enabled {
+                camera_shake_offset(
+                    self.time,
+                    runtime.shake_amplitude,
+                    runtime.shake_roughness,
+                    runtime.shake_speed,
+                )
+            } else {
+                Vec2::ZERO
+            },
+            Vec2::ZERO,
+        );
     }
 
     /// Eye offset in scene units for a layer with `parallax_depth`.
     pub fn eye_offset(&self, parallax_depth: Vec2, scene_size: Vec2) -> Vec2 {
-        self.parallax_offset * parallax_depth * scene_size + self.shake_offset
+        finite_or_vec2(
+            self.parallax_offset * parallax_depth * scene_size + self.shake_offset,
+            Vec2::ZERO,
+        )
     }
 }
 
@@ -237,11 +762,17 @@ impl CameraState {
 /// `amplitude * mix((sin(t*s*1.0), cos(t*s*1.3)), (sin(t*s*3.7), cos(t*s*4.3)), roughness)`.
 /// `roughness` is clamped to `[0,1]` and blends in the higher-frequency term.
 pub fn camera_shake_offset(time: f32, amplitude: f32, roughness: f32, speed: f32) -> Vec2 {
+    let time = finite_or(time, 0.0);
+    let amplitude = finite_or(amplitude, 0.0);
+    let speed = finite_or(speed, 0.0);
     let ts = time * speed;
+    if !ts.is_finite() {
+        return Vec2::ZERO;
+    }
     let base = Vec2::new((ts * 1.0).sin(), (ts * 1.3).cos());
     let high = Vec2::new((ts * 3.7).sin(), (ts * 4.3).cos());
-    let r = roughness.clamp(0.0, 1.0);
-    (base * (1.0 - r) + high * r) * amplitude
+    let r = finite_or(roughness, 0.0).clamp(0.0, 1.0);
+    finite_or_vec2((base * (1.0 - r) + high * r) * amplitude, Vec2::ZERO)
 }
 
 /// What a layer draws or plays.
@@ -342,6 +873,28 @@ pub struct SceneLayer {
     pub dup_key: Option<String>,
 }
 
+/// Whether `text` is the canonical decimal spelling of `value`,
+/// compared digit-by-digit without allocating (the per-frame script
+/// lookup path scans layers with this on every call).
+fn decimal_eq(text: &str, value: i128) -> bool {
+    let mut buf = [0u8; 40];
+    let mut pos = buf.len();
+    let mut mag = value.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..] == text.as_bytes()
+}
+
 impl SceneLayer {
     /// `"<name>"`, or the id when the name is empty, or `"#<object index>"`.
     pub fn key(&self) -> String {
@@ -353,6 +906,24 @@ impl SceneLayer {
             id.to_string()
         } else {
             format!("#{}", self.object_index)
+        }
+    }
+
+    /// Whether `key()` would equal `query`, compared in place: the
+    /// name/dup-key arms are `&str` compares and the id/object-index
+    /// arms compare canonical decimal digits without allocating a
+    /// fresh `key()` string per layer scanned.
+    pub fn key_matches(&self, query: &str) -> bool {
+        if let Some(k) = &self.dup_key {
+            k == query
+        } else if !self.name.is_empty() {
+            self.name == query
+        } else if let Some(id) = self.id {
+            decimal_eq(query, id as i128)
+        } else {
+            query
+                .strip_prefix('#')
+                .is_some_and(|rest| decimal_eq(rest, self.object_index as i128))
         }
     }
 }
@@ -424,9 +995,22 @@ struct SceneNode {
     parent: Option<usize>,
     world: Mat4,
     layer: Option<usize>,
+    /// Script-driven visibility for a pseudo-layer (transform-only group
+    /// with no `SceneLayer`): `effective_visible` consults this instead of
+    /// falling back to the authored object visibility.
+    script_visible: Option<bool>,
+    /// Whether `apply_layer_state` wrote this pseudo-layer node's
+    /// transform: `apply_user_properties` must preserve that script state
+    /// instead of clobbering it with the authored/user-bound transform.
+    script_driven: bool,
     fallback_size: Vec2,
     /// Parent puppet attachment point this node's origin is measured from (parent-local).
     attachment: Vec3,
+    /// Whether `attachment` was actually set from a named attachment point
+    /// (a point legitimately at the origin is indistinguishable from unset
+    /// in the vector alone, and the parent alignment offset must only be
+    /// added for genuinely attached nodes).
+    has_attachment: bool,
 }
 
 /// Loaded scene graph.
@@ -461,6 +1045,20 @@ pub struct SceneGraph {
     effect_overrides: HashMap<(usize, usize, usize), HashMap<String, Value>>,
     /// Camera assets (perspective scenes); the bottom-most visible one sets the view.
     camera_objects: Vec<CameraObjectRef>,
+    /// Objects carrying a keyframe animation, so a payload-free one is promoted to a
+    /// group layer and its animation reaches its children.
+    animated_objects: HashSet<usize>,
+    /// Raw bound forms of `parallaxDepth` / `colorBlendMode` per object
+    /// index (the schema strips bindings to their `value` defaults):
+    /// stored *unresolved* and rebuilt through `raw_bound` at every
+    /// resolve (load and every `apply_user_properties`), so a nested
+    /// inner binding's later live value applies instead of the
+    /// load-time resolution baked in here.
+    raw_object_bounds: HashMap<usize, (Option<Value>, Option<Value>)>,
+    /// Whether any scene object carries a script (precomputed once at
+    /// load): `layer_tint_may_change` reads this instead of rescanning
+    /// every object (including every effect/pass) on each call.
+    any_object_has_script: bool,
 }
 
 impl std::fmt::Debug for SceneGraph {
@@ -475,59 +1073,233 @@ impl std::fmt::Debug for SceneGraph {
     }
 }
 
-fn raw_number(v: &Value, key: &str) -> Option<f32> {
-    match v.get(key)? {
-        Value::Number(n) => Some(*n as f32),
-        Value::String(s) => s.trim().parse().ok(),
-        Value::Object(_) => raw_number(v.get(key)?, "value"),
-        _ => None,
+fn finite_or(v: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        default
     }
+}
+
+fn finite_or_vec2(v: Vec2, default: Vec2) -> Vec2 {
+    Vec2::new(finite_or(v.x, default.x), finite_or(v.y, default.y))
+}
+
+fn finite_or_vec3(v: Vec3, default: Vec3) -> Vec3 {
+    Vec3::new(
+        finite_or(v.x, default.x),
+        finite_or(v.y, default.y),
+        finite_or(v.z, default.z),
+    )
+}
+
+/// `m.inverse()` when finite, else identity (a singular layer matrix would otherwise
+/// upload inf/NaN inverse uniforms forever).
+fn finite_inverse(m: &Mat4) -> Mat4 {
+    let inv = m.inverse();
+    if inv.is_finite() {
+        inv
+    } else {
+        Mat4::IDENTITY
+    }
+}
+
+/// Numeric general/camera field (`fov`/`nearz`/`farz`) resolved against
+/// the live user properties: a bound value (`{"user": …, "value": …}`)
+/// takes the property's current value (re-resolved on every
+/// `resolve_general`, so property changes move the projection), falling
+/// back to the binding's `value` default — the old object arm unwrapped
+/// `value` only, freezing bound fovs at their editor defaults.
+fn raw_number(v: &Value, key: &str, props: &UserPropertyMap) -> Option<f32> {
+    let raw: serde_json::Value = serde_json::from_str(&v.get(key)?.to_json_string()).ok()?;
+    // Mirror `scene_camera::fov_value`/`resolve_bound_value`: user
+    // bindings resolve first every round (a nested binding's live
+    // property beats its stale `value` shrink-wrap), plain wrapper
+    // objects unwrap `value`, and every non-numeric/overflow/
+    // wrong-typed resolution carries the innermost authored default
+    // through instead of losing it to the caller's hard-coded
+    // 50 / 0.01 / farz fallbacks.
+    resolve_bound_number(&raw, props)
 }
 
 fn value_to_bool(v: &Value) -> Option<bool> {
     match v {
         Value::Bool(b) => Some(*b),
-        Value::Number(n) => Some(*n != 0.0),
+        Value::Number(n) | Value::BigNumber(n, _) => Some(*n != 0.0),
+        // Mirror `coerce_bool` for bound/live values (`"true"`/`"1"`).
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
         _ => None,
     }
 }
 
 fn value_to_f32(v: &Value) -> Option<f32> {
     match v {
-        Value::Number(n) => Some(*n as f32),
-        Value::String(s) => s.trim().parse().ok(),
+        Value::Number(n) | Value::BigNumber(n, _) => Some(*n as f32).filter(|n| n.is_finite()),
+        Value::String(s) => s.trim().parse::<f32>().ok().filter(|n| n.is_finite()),
         _ => None,
     }
 }
 
-/// Builds a we-formats `UserBoundValue` from raw JSON (Form A/B/C) for fields the schema lacks.
-fn raw_bound<T>(v: Option<&Value>, conv: fn(&Value) -> Option<T>) -> Option<UserBoundValue<T>> {
-    let v = v?;
-    if let Some(plain) = conv(v) {
-        return Some(UserBoundValue::Plain(plain));
-    }
-    let value = conv(v.get("value")?)?;
-    let user = match v.get("user") {
-        Some(Value::String(name)) => Some(UserConditionSpec::PropertyName(name.clone())),
-        Some(obj @ Value::Object(_)) => {
-            obj.get("name")
-                .and_then(Value::as_str)
-                .map(|name| UserConditionSpec::Conditional {
-                    name: name.to_string(),
-                    condition: obj.get("condition").map(|c| match c {
-                        Value::String(s) => s.clone(),
-                        other => other.to_json_string(),
-                    }),
-                })
-        }
+fn value_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
         _ => None,
-    };
-    Some(UserBoundValue::Bound {
-        user,
-        script: None,
-        scriptproperties: None,
-        value,
-    })
+    }
+}
+
+fn value_to_i32(v: &Value) -> Option<i32> {
+    match v {
+        // Fractional numbers are rejected (the schema default applies),
+        // not truncated: `1.9` must not silently become blend mode 1.
+        Value::Number(n) | Value::BigNumber(n, _) => {
+            (n.is_finite() && n.fract() == 0.0 && *n >= i32::MIN as f64 && *n <= i32::MAX as f64)
+                .then_some(*n as i32)
+        }
+        Value::String(s) => s.trim().parse::<i32>().ok(),
+        _ => None,
+    }
+}
+
+/// Live `parallaxDepth`: a raw bound form (when the scene object carried
+/// one) resolves against user properties; otherwise the schema value.
+fn resolve_parallax_depth(
+    obj: &SceneObject,
+    bound: Option<&UserBoundValue<String>>,
+    props: &UserPropertyMap,
+) -> Vec2 {
+    match bound {
+        Some(bound) => parse_vec2_or(&resolve_bound_value(bound, props), Vec2::ZERO),
+        None => obj
+            .parallax_depth
+            .as_deref()
+            .map(|d| parse_vec2_or(d, Vec2::ZERO))
+            .unwrap_or(Vec2::ZERO),
+    }
+}
+
+/// Live `colorBlendMode`: a raw bound form resolves against user
+/// properties; otherwise the schema value (0 = normal).
+fn resolve_color_blend_mode(
+    obj: &SceneObject,
+    bound: Option<&UserBoundValue<i32>>,
+    props: &UserPropertyMap,
+) -> i32 {
+    match bound {
+        Some(bound) => resolve_bound_value(bound, props),
+        None => obj.color_blend_mode.unwrap_or(0),
+    }
+}
+
+/// Rebuilds one object's raw parallax/blend bounds against the
+/// *current* user properties (see `raw_object_bounds`).
+fn build_object_bounds(
+    raw: &HashMap<usize, (Option<Value>, Option<Value>)>,
+    i: usize,
+    props: &UserPropertyMap,
+) -> (Option<UserBoundValue<String>>, Option<UserBoundValue<i32>>) {
+    match raw.get(&i) {
+        Some((p, c)) => (
+            raw_bound::<String>(p.as_ref(), value_to_string, props),
+            raw_bound::<i32>(c.as_ref(), value_to_i32, props),
+        ),
+        None => (None, None),
+    }
+}
+
+/// Builds a we-formats `UserBoundValue` from raw JSON (Form A/B/C) for fields the schema lacks.
+/// A binding whose `value` is itself a binding object re-resolves
+/// recursively (bounded depth, like `resolve_bound_with`): the inner
+/// authored default is carried as the outer binding's default instead
+/// of dropping the whole field to the caller's hard-coded default,
+/// and a user-less wrapper passes the inner binding through intact.
+fn raw_bound<T>(
+    v: Option<&Value>,
+    conv: fn(&Value) -> Option<T>,
+    props: &UserPropertyMap,
+) -> Option<UserBoundValue<T>>
+where
+    T: Clone,
+{
+    fn raw_bound_depth<T>(
+        v: &Value,
+        conv: fn(&Value) -> Option<T>,
+        depth: usize,
+        props: &UserPropertyMap,
+    ) -> Option<UserBoundValue<T>>
+    where
+        T: Clone,
+    {
+        if depth > 32 {
+            return None;
+        }
+        if let Some(plain) = conv(v) {
+            return Some(UserBoundValue::Plain(plain));
+        }
+        let inner = v.get("value")?;
+        let inner_bound = raw_bound_depth(inner, conv, depth + 1, props);
+        let user = match v.get("user") {
+            Some(Value::String(name)) => Some(UserConditionSpec::PropertyName(name.clone())),
+            Some(obj @ Value::Object(_)) => {
+                obj.get("name")
+                    .and_then(Value::as_str)
+                    .map(|name| UserConditionSpec::Conditional {
+                        name: name.to_string(),
+                        condition: obj.get("condition").map(|c| match c {
+                            Value::String(s) => s.clone(),
+                            other => other.to_json_string(),
+                        }),
+                    })
+            }
+            _ => None,
+        };
+        if user.is_none() {
+            if let Some(inner) = inner_bound {
+                return Some(inner);
+            }
+            return None;
+        }
+        // The outer binding's default is the inner binding *resolved
+        // against user properties* (like the camera fov path's
+        // `resolve_bound_with`): a live inner property wins over the
+        // inner authored default when the outer property is absent at
+        // resolve time, instead of collapsing to the plain default and
+        // losing the inner user property entirely. A wrong-typed live
+        // inner value falls back to the inner default.
+        // Inner live resolution goes through the same typed resolver
+        // as every other nested binding (`resolve_bound_with` over
+        // `resolve_json_binding`): full project-object values unwrap
+        // (`user_prop_value`), conditional inner bindings evaluate
+        // their condition, and bool targets coerce `"true"`/numbers —
+        // the old raw `props.get` + plain converter ignored all three
+        // and collapsed to the inner default. Any non-convertible
+        // resolution carries the inner authored default.
+        let inner_default = match &inner_bound {
+            Some(b) => b.default_value().clone(),
+            None => return None,
+        };
+        let inner_serde: Option<serde_json::Value> =
+            serde_json::from_str(&inner.to_json_string()).ok();
+        let value = inner_serde
+            .and_then(|raw| {
+                resolve_bound_with(&raw, props, |sv| {
+                    let local = Value::parse(&sv.to_string()).ok()?;
+                    conv(&local)
+                })
+            })
+            .unwrap_or(inner_default);
+        Some(UserBoundValue::Bound {
+            user,
+            script: None,
+            scriptproperties: None,
+            value,
+        })
+    }
+    let v = v?;
+    raw_bound_depth(v, conv, 0, props)
 }
 
 fn opt_bool(b: &Option<UserBoundValue<bool>>, props: &UserPropertyMap, default: bool) -> bool {
@@ -538,7 +1310,7 @@ fn opt_bool(b: &Option<UserBoundValue<bool>>, props: &UserPropertyMap, default: 
 
 fn opt_f32(b: &Option<UserBoundValue<f32>>, props: &UserPropertyMap, default: f32) -> f32 {
     b.as_ref()
-        .map(|b| resolve_bound_value(b, props))
+        .map(|b| finite_or(resolve_bound_value(b, props), default))
         .unwrap_or(default)
 }
 
@@ -552,7 +1324,7 @@ fn opt_vec2_x(
     b.as_ref()
         .map(|b| {
             let raw: FlexibleVecString = resolve_bound_value(b, props);
-            parse_vec2_or(&raw.0, Vec2::splat(default)).x
+            finite_or(parse_vec2_or(&raw.0, Vec2::splat(default)).x, default)
         })
         .unwrap_or(default)
 }
@@ -569,7 +1341,14 @@ fn text_style(obj: &SceneObject, props: &UserPropertyMap) -> TextStyle {
         font: obj.font.clone().filter(|f| !f.trim().is_empty()),
         halign: HAlign::parse(obj.horizontalalign.as_deref()),
         valign: VAlign::parse(obj.verticalalign.as_deref()),
-        padding: opt_vec2_x(&obj.padding, props, 0.0).max(0.0),
+        padding: {
+            let p = opt_vec2_x(&obj.padding, props, 0.0);
+            if p.is_finite() && p > 0.0 {
+                p
+            } else {
+                0.0
+            }
+        },
         // A box hung from its origin by the text alignment (`anchor` none) keeps the text edge
         // on the origin (2134765860's bottom-right date sits just under its clock); only a box
         // anchored explicitly (`anchor: center`, its clock) insets its text by the padding.
@@ -610,10 +1389,20 @@ fn script_value_to_json(value: &str) -> Option<Value> {
     let parsed = Value::parse(t).unwrap_or_else(|_| Value::String(t.to_string()));
     match parsed {
         Value::Object(_) => {
-            let comps: Vec<Value> = [["x", "r"], ["y", "g"], ["z", "b"], ["w", "a"]]
+            // Missing components stay as null placeholders (trailing ones trimmed) so a
+            // later component does not shift into an earlier slot.
+            let mut comps: Vec<Value> = [["x", "r"], ["y", "g"], ["z", "b"], ["w", "a"]]
                 .iter()
-                .map_while(|keys| keys.iter().find_map(|k| parsed.get(k)).cloned())
+                .map(|keys| {
+                    keys.iter()
+                        .find_map(|k| parsed.get(k))
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                })
                 .collect();
+            while comps.last().is_some_and(Value::is_null) {
+                comps.pop();
+            }
             (!comps.is_empty()).then_some(Value::Array(comps))
         }
         Value::Null => None,
@@ -622,33 +1411,56 @@ fn script_value_to_json(value: &str) -> Option<Value> {
 }
 
 fn parse_script_components(raw: &str) -> Vec<f32> {
+    // Every token/element advances exactly one slot: a bad or non-finite component
+    // becomes NaN (which `apply_components2/3` keeps the current value for) instead of
+    // being dropped and shifting later components into the wrong slots.
+    let slot = |n: f64| {
+        let f = n as f32;
+        if f.is_finite() {
+            f
+        } else {
+            f32::NAN
+        }
+    };
     let t = raw.trim();
     if t.starts_with('{') || t.starts_with('[') {
         if let Ok(v) = Value::parse(t) {
             if let Some(arr) = v.as_array() {
                 return arr
                     .iter()
-                    .filter_map(Value::as_f64)
-                    .map(|n| n as f32)
+                    .map(|e| e.as_f64().map_or(f32::NAN, slot))
                     .collect();
             }
-            let mut out = Vec::new();
-            for key in ["x", "y", "z", "w"] {
-                match v.get(key).and_then(Value::as_f64) {
-                    Some(n) => out.push(n as f32),
-                    None => break,
-                }
+            let mut out: Vec<f32> = ["x", "y", "z", "w"]
+                .iter()
+                .map(|key| v.get(key).and_then(Value::as_f64).map_or(f32::NAN, slot))
+                .collect();
+            while out.last().is_some_and(|v| v.is_nan()) {
+                out.pop();
             }
             return out;
         }
     }
-    parse_vec_components(t.trim_matches('"'))
+    t.trim_matches('"')
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or(f32::NAN)
+        })
+        .collect()
 }
 
 fn apply_components3(current: Vec3, comps: &[f32]) -> Vec3 {
     let mut out = current.to_array();
     for (slot, c) in out.iter_mut().zip(comps) {
-        *slot = *c;
+        // A script returning inf/NaN (e.g. a 1e300 JSON number cast to f32) keeps the
+        // current component instead of poisoning the transform permanently.
+        if c.is_finite() {
+            *slot = *c;
+        }
     }
     Vec3::from_array(out)
 }
@@ -656,9 +1468,34 @@ fn apply_components3(current: Vec3, comps: &[f32]) -> Vec3 {
 fn apply_components2(current: Vec2, comps: &[f32]) -> Vec2 {
     let mut out = current.to_array();
     for (slot, c) in out.iter_mut().zip(comps) {
-        *slot = *c;
+        if c.is_finite() {
+            *slot = *c;
+        }
     }
     Vec2::from_array(out)
+}
+
+/// Whether any property of `obj` carries a SceneScript, including effect-level scripts
+/// (`effects[].visible` and scripted pass `constantshadervalues`) whose output only
+/// reaches the scene through a layer for this object.
+fn object_has_script(obj: &SceneObject) -> bool {
+    obj.origin.script().is_some()
+        || obj.scale.script().is_some()
+        || obj.angles.script().is_some()
+        || obj.visible.script().is_some()
+        || obj.alpha.script().is_some()
+        || obj.color.script().is_some()
+        || obj.brightness.script().is_some()
+        || obj.size.as_ref().is_some_and(|s| s.script().is_some())
+        || obj.text.as_ref().is_some_and(|t| t.script().is_some())
+        || obj.effects.iter().any(|e| {
+            e.visible.script().is_some()
+                || e.passes.iter().any(|p| {
+                    p.constantshadervalues
+                        .values()
+                        .any(|v| v.script().is_some())
+                })
+        })
 }
 
 fn resolve_transform(
@@ -666,15 +1503,27 @@ fn resolve_transform(
     props: &UserPropertyMap,
     fallback_size: Vec2,
 ) -> LayerTransform {
+    let fallback_size = finite_or_vec2(fallback_size, Vec2::ZERO);
     LayerTransform {
-        origin: parse_vec3_or(&resolve_bound_value(&obj.origin, props), Vec3::ZERO),
-        scale: parse_vec3_or(&resolve_bound_value(&obj.scale, props), Vec3::ONE),
-        angles: parse_vec3_or(&resolve_bound_value(&obj.angles, props), Vec3::ZERO),
-        size: obj
-            .size
-            .as_ref()
-            .map(|s| parse_vec2_or(&resolve_bound_value(s, props), fallback_size))
-            .unwrap_or(fallback_size),
+        origin: finite_or_vec3(
+            parse_vec3_or(&resolve_bound_value(&obj.origin, props), Vec3::ZERO),
+            Vec3::ZERO,
+        ),
+        scale: finite_or_vec3(
+            parse_vec3_or(&resolve_bound_value(&obj.scale, props), Vec3::ONE),
+            Vec3::ONE,
+        ),
+        angles: finite_or_vec3(
+            parse_vec3_or(&resolve_bound_value(&obj.angles, props), Vec3::ZERO),
+            Vec3::ZERO,
+        ),
+        size: finite_or_vec2(
+            obj.size
+                .as_ref()
+                .map(|s| parse_vec2_or(&resolve_bound_value(s, props), fallback_size))
+                .unwrap_or(fallback_size),
+            fallback_size,
+        ),
         alignment: obj
             .alignment
             .clone()
@@ -769,7 +1618,7 @@ impl SceneGraph {
         };
 
         let mut warnings = Vec::new();
-        let raw = match Value::parse(&text) {
+        let raw = match Value::parse_scene_lenient(&text) {
             Ok(v) => Some(v),
             Err(e) => {
                 let msg = format!("{scene_path}: raw JSON re-parse failed ({e}); using defaults");
@@ -783,7 +1632,51 @@ impl SceneGraph {
             .and_then(|r| r.get("general"))
             .cloned()
             .unwrap_or_default();
+        let animated_objects: HashSet<usize> = raw
+            .as_ref()
+            .and_then(|r| r.get("objects"))
+            .and_then(Value::as_array)
+            .map(|objects| {
+                objects
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| {
+                        ScriptProperty::ALL.iter().any(|p| {
+                            // `visible` keyframes apply through
+                            // `apply_property_value` like scripts do;
+                            // excluding them kept a payload-free object
+                            // with only a visible track from promoting to
+                            // a group layer (its track then never ran).
+                            !matches!(p, ScriptProperty::Text)
+                                && o.get(p.as_str()).and_then(|v| v.get("animation")).is_some()
+                        })
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Raw bound `parallaxDepth`/`colorBlendMode` forms per object
+        // (schema values strip the binding to its default): stored
+        // unresolved so both fields re-resolve live (including nested
+        // inner bindings) against current user properties.
+        let raw_object_bounds: HashMap<usize, (Option<Value>, Option<Value>)> = raw
+            .as_ref()
+            .and_then(|r| r.get("objects"))
+            .and_then(Value::as_array)
+            .map(|objects| {
+                objects
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, o)| {
+                        let parallax = o.get("parallaxDepth").cloned();
+                        let blend = o.get("colorBlendMode").cloned();
+                        (parallax.is_some() || blend.is_some()).then_some((i, (parallax, blend)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
+        let any_object_has_script = scene.objects.iter().any(object_has_script);
         let mut graph = SceneGraph {
             scene_path: scene_path.to_string(),
             scene,
@@ -805,6 +1698,9 @@ impl SceneGraph {
             zoom_timeline: None,
             effect_overrides: HashMap::new(),
             camera_objects: raw.as_ref().map(collect_camera_objects).unwrap_or_default(),
+            animated_objects,
+            raw_object_bounds,
+            any_object_has_script,
         };
         let perspective = raw.is_some()
             && graph
@@ -816,10 +1712,15 @@ impl SceneGraph {
         if let Some(raw) = &raw {
             graph.apply_attachments(vfs, raw);
         }
+        // Re-resolve AFTER build/attach: the first pass ran with no nodes,
+        // so a perspective camera hung off a puppet attachment point (or
+        // ruled by a parent alignment) resolved against zero attachments.
+        graph.resolve_general(perspective);
         if gif_scene && !perspective && graph.scene.general.orthogonalprojection.auto {
             graph.fit_gif_scene();
         }
-        graph.render_bound_keys = collect_render_bound_keys(&graph.scene);
+        graph.render_bound_keys =
+            collect_render_bound_keys(&graph.scene, vfs, &graph.raw_object_bounds);
         graph.resolve_particle_overrides();
         if let Some(raw) = &raw {
             graph.collect_animations(raw);
@@ -850,7 +1751,10 @@ impl SceneGraph {
         let props = &self.user_props;
         let general = &self.scene.general;
         let raw = &self.general_raw;
-        let monitor_ok = self.monitor_size.x > 0.0 && self.monitor_size.y > 0.0;
+        let monitor_ok = self.monitor_size.x.is_finite()
+            && self.monitor_size.y.is_finite()
+            && self.monitor_size.x > 0.0
+            && self.monitor_size.y > 0.0;
 
         self.scene_size = if perspective {
             if monitor_ok {
@@ -862,7 +1766,7 @@ impl SceneGraph {
             self.monitor_size
         } else {
             let p = &general.orthogonalprojection;
-            if p.width > 0.0 && p.height > 0.0 {
+            if p.width.is_finite() && p.height.is_finite() && p.width > 0.0 && p.height > 0.0 {
                 Vec2::new(p.width, p.height)
             } else {
                 DEFAULT_SCENE_SIZE
@@ -871,21 +1775,67 @@ impl SceneGraph {
 
         let projection = if perspective {
             let cam = &self.scene.camera;
-            let asset = active_camera(&self.camera_objects, &self.scene.objects, props);
+            // Per-node puppet attachment offsets (`T(attachment) * pivot`
+            // in the graph's world matrices), parent alignment included —
+            // the same effective translations `recompute_world` applies.
+            // No camera objects: skip the per-node attachment/state
+            // vectors entirely (they were built on every refresh).
+            let asset = if self.camera_objects.is_empty() {
+                None
+            } else {
+                let cam_attachments: Vec<Vec3> = self
+                    .nodes
+                    .iter()
+                    .map(|node| {
+                        if !node.has_attachment {
+                            return Vec3::ZERO;
+                        }
+                        let parent_align = node
+                            .parent
+                            .and_then(|p| self.nodes.get(p))
+                            .map(|pn| alignment_offset(&pn.transform.alignment, pn.transform.size))
+                            .unwrap_or(Vec2::ZERO);
+                        node.attachment + parent_align.extend(0.0)
+                    })
+                    .collect();
+                active_camera_with_attachments_and_current(
+                    &self.camera_objects,
+                    &self.scene.objects,
+                    props,
+                    &cam_attachments,
+                    &self.camera_node_states(),
+                )
+            };
+            let nearz = raw_number(raw, "nearz", props)
+                .filter(|v| *v > 0.0)
+                .unwrap_or(DEFAULT_PERSPECTIVE_NEARZ);
             SceneProjection::Perspective {
                 fov_degrees: asset
                     .and_then(|a| a.fov_degrees)
-                    .or_else(|| raw_number(raw, "fov"))
+                    .filter(|v| *v > 0.0 && *v < 180.0)
+                    .or_else(|| raw_number(raw, "fov", props).filter(|v| *v > 0.0 && *v < 180.0))
                     .unwrap_or(DEFAULT_PERSPECTIVE_FOV_DEGREES),
                 aspect: self.scene_size.x / self.scene_size.y.max(1.0),
-                nearz: raw_number(raw, "nearz").unwrap_or(DEFAULT_PERSPECTIVE_NEARZ),
-                farz: raw_number(raw, "farz").unwrap_or(DEFAULT_PERSPECTIVE_FARZ),
-                eye: asset.map_or_else(
-                    || parse_vec3_or(&cam.eye, Vec3::new(0.0, 0.0, 1.0)),
-                    |a| a.eye,
+                nearz,
+                farz: raw_number(raw, "farz", props)
+                    .filter(|v| *v > nearz)
+                    .unwrap_or_else(|| farz_fallback(nearz)),
+                view_matrix: asset.and_then(|a| a.view_matrix),
+                eye: finite_or_vec3(
+                    asset.map_or_else(
+                        || parse_vec3_or(&cam.eye, Vec3::new(0.0, 0.0, 1.0)),
+                        |a| a.eye,
+                    ),
+                    Vec3::new(0.0, 0.0, 1.0),
                 ),
-                center: asset.map_or_else(|| parse_vec3_or(&cam.center, Vec3::ZERO), |a| a.center),
-                up: asset.map_or_else(|| parse_vec3_or(&cam.up, Vec3::Y), |a| a.up),
+                center: finite_or_vec3(
+                    asset.map_or_else(|| parse_vec3_or(&cam.center, Vec3::ZERO), |a| a.center),
+                    Vec3::ZERO,
+                ),
+                up: finite_or_vec3(
+                    asset.map_or_else(|| parse_vec3_or(&cam.up, Vec3::Y), |a| a.up),
+                    Vec3::Y,
+                ),
             }
         } else {
             SceneProjection::Orthographic {
@@ -894,15 +1844,16 @@ impl SceneGraph {
             }
         };
 
-        let shake = raw_bound(raw.get("camerashake"), value_to_bool);
-        let shake_amp = raw_bound(raw.get("camerashakeamplitude"), value_to_f32);
-        let shake_rough = raw_bound(raw.get("camerashakeroughness"), value_to_f32);
-        let shake_speed = raw_bound(raw.get("camerashakespeed"), value_to_f32);
-        let zoom = raw_bound(raw.get("zoom"), value_to_f32);
+        let shake = raw_bound(raw.get("camerashake"), value_to_bool, props);
+        let shake_amp = raw_bound(raw.get("camerashakeamplitude"), value_to_f32, props);
+        let shake_rough = raw_bound(raw.get("camerashakeroughness"), value_to_f32, props);
+        let shake_speed = raw_bound(raw.get("camerashakespeed"), value_to_f32, props);
+        let zoom = raw_bound(raw.get("zoom"), value_to_f32, props);
 
+        let zoom = opt_f32(&zoom, props, 1.0);
         self.camera = CameraRuntime {
             projection,
-            zoom: opt_f32(&zoom, props, 1.0),
+            zoom: sane_zoom(zoom),
             parallax_enabled: opt_bool(&general.cameraparallax, props, false),
             parallax_amount: opt_f32(
                 &general.cameraparallaxamount,
@@ -920,9 +1871,39 @@ impl SceneGraph {
             shake_roughness: opt_f32(&shake_rough, props, DEFAULT_SHAKE_ROUGHNESS),
             shake_speed: opt_f32(&shake_speed, props, DEFAULT_SHAKE_SPEED),
         };
-        self.clear_color =
-            parse_vec3_or(&resolve_bound_value(&general.clearcolor, props), Vec3::ZERO);
-        self.clear_enabled = general.clearenabled.unwrap_or(true);
+        self.clear_color = finite_or_vec3(
+            parse_vec3_or(&resolve_bound_value(&general.clearcolor, props), Vec3::ZERO),
+            Vec3::ZERO,
+        );
+        // `clearEnabled` may be user-bound in the raw general object
+        // (the schema strips it to its default): resolve live like the
+        // camera shake/parallax bindings above.
+        self.clear_enabled = match raw_bound::<bool>(
+            raw.get("clearenabled").or_else(|| raw.get("clearEnabled")),
+            value_to_bool,
+            props,
+        ) {
+            Some(bound) => resolve_bound_bool(&bound, props),
+            None => general.clearenabled.unwrap_or(true),
+        };
+    }
+
+    /// Re-resolves the camera (and the rest of `general`) from the
+    /// current node states: animation tracks and script write-backs move
+    /// or show/hide camera ancestors exactly like authored transforms,
+    /// so a camera composed before those writes goes stale. The
+    /// projection kind is preserved across the re-resolve.
+    fn refresh_camera(&mut self) {
+        let perspective = self.camera.projection.is_perspective();
+        // Preserve zoom: `step_animations` may have just written the
+        // animated zoom timeline value into `camera.zoom`, and
+        // `resolve_general` would recompute it from the static
+        // `general.zoom` binding, clobbering the animation. (The
+        // user-property path calls `resolve_general` directly, so a
+        // property-bound zoom still re-resolves there.)
+        let zoom = self.camera.zoom;
+        self.resolve_general(perspective);
+        self.camera.zoom = zoom;
     }
 
     fn warn(&mut self, msg: String) {
@@ -961,25 +1942,107 @@ impl SceneGraph {
             };
             parents.push(parent);
         }
-        // Break cycles.
-        for i in 0..parents.len() {
-            let mut seen = HashSet::from([i]);
-            let mut cur = parents[i];
-            while let Some(p) = cur {
-                if !seen.insert(p) {
+        // Break cycles in O(n), replicating the sequential per-node walks
+        // exactly: nodes are processed in index order, and rooting node
+        // `i` (parent cleared) is visible to later walks — so in a cycle
+        // A->B->A only A (processed first) is rooted and B keeps A as its
+        // parent. Memoisation: state 1 = walk terminates (acyclic under
+        // every later rooting, which only removes edges), state 2 =
+        // cyclic (rooted at its own turn; a state-2 node before the
+        // current node is already rooted and terminates a walk). A walk
+        // that revisits its own stack roots only its start node; stack
+        // nodes beyond a cycle-entry at the start stay unresolved (they
+        // may become acyclic once the start is rooted), while a walk
+        // entering a downstream cycle marks its whole stack cyclic.
+        {
+            let n = parents.len();
+            let mut state = vec![0u8; n]; // 0 unresolved, 1 acyclic, 2 cyclic
+            let mut walk_mark = vec![0u32; n];
+            let mut walk_pos = vec![0usize; n];
+            let mut walk_id: u32 = 0;
+            for i in 0..n {
+                if state[i] == 1 {
+                    continue;
+                }
+                if state[i] == 2 {
                     let name = objects[i].name.clone();
                     self.warn(format!(
                         "object {i} ({name}) is part of a parent cycle; treated as root"
                     ));
                     parents[i] = None;
-                    break;
+                    continue;
                 }
-                cur = parents[p];
+                walk_id += 1;
+                let mut stack: Vec<usize> = Vec::new();
+                walk_mark[i] = walk_id;
+                walk_pos[i] = 0;
+                stack.push(i);
+                let mut cur = parents[i].filter(|&p| p < n);
+                let mut cycle_at: Option<usize> = None;
+                while let Some(c) = cur {
+                    if state[c] == 1 || (state[c] == 2 && c < i) {
+                        break;
+                    }
+                    if walk_mark[c] == walk_id {
+                        cycle_at = Some(walk_pos[c]);
+                        break;
+                    }
+                    walk_mark[c] = walk_id;
+                    walk_pos[c] = stack.len();
+                    stack.push(c);
+                    cur = parents[c].filter(|&p| p < n);
+                }
+                match cycle_at {
+                    None => {
+                        for &node in &stack {
+                            state[node] = 1;
+                        }
+                    }
+                    Some(0) => {
+                        let name = objects[i].name.clone();
+                        self.warn(format!(
+                            "object {i} ({name}) is part of a parent cycle; treated as root"
+                        ));
+                        parents[i] = None;
+                        state[i] = 2;
+                        for &node in &stack[1..] {
+                            state[node] = 0;
+                        }
+                    }
+                    Some(k) => {
+                        // Downstream cycle: root ONLY the first-processed
+                        // cycle member (the entry `stack[k]`, where this
+                        // walk entered the cycle). Cutting its parent edge
+                        // breaks the loop; the other members keep their
+                        // edges and now chain into the rooted entry, and
+                        // the stack below the entry (whose chains lead
+                        // into the cycle) stays parented to it. Warn only
+                        // about the rooted member (state 1 from here so
+                        // its own turn does not warn again) — the walk
+                        // start `i` is not a cycle member.
+                        let root = stack[k];
+                        let name = objects[root].name.clone();
+                        self.warn(format!(
+                            "object {root} ({name}) is part of a parent cycle; treated as root"
+                        ));
+                        parents[root] = None;
+                        for &node in &stack {
+                            state[node] = 1;
+                        }
+                    }
+                }
             }
         }
 
         for (i, obj) in objects.iter().enumerate() {
-            let loaded = self.load_layer_kind(vfs, obj);
+            let loaded = self.load_layer_kind(vfs, obj).or_else(|| {
+                // A payload-free (or failed-to-load) object with keyframes or scripts
+                // still has to be a layer, or neither reaches it / its children. The
+                // scripted check must happen here too: `load_layer_kind` returns `None`
+                // for a broken image/particle before reaching its own scripted check.
+                (self.animated_objects.contains(&i) || object_has_script(obj))
+                    .then_some((SceneLayerKind::Group, Vec2::ZERO))
+            });
             let fallback_size = loaded.as_ref().map(|l| l.1).unwrap_or(Vec2::ZERO);
             let transform = resolve_transform(obj, &self.user_props, fallback_size);
             let mut node = SceneNode {
@@ -987,8 +2050,11 @@ impl SceneGraph {
                 parent: parents[i],
                 world: Mat4::IDENTITY,
                 layer: None,
+                script_visible: None,
+                script_driven: false,
                 fallback_size,
                 attachment: Vec3::ZERO,
+                has_attachment: false,
             };
             if let Some((kind, _)) = loaded {
                 let layer_index = self.layers.len();
@@ -1009,12 +2075,16 @@ impl SceneGraph {
                     transform,
                     world_matrix: Mat4::IDENTITY,
                     parent_object: parents[i],
-                    parallax_depth: obj
-                        .parallax_depth
-                        .as_deref()
-                        .map(|d| parse_vec2_or(d, Vec2::ZERO))
-                        .unwrap_or(Vec2::ZERO),
-                    color_blend_mode: obj.color_blend_mode.unwrap_or(0),
+                    parallax_depth: {
+                        let (pb, _) =
+                            build_object_bounds(&self.raw_object_bounds, i, &self.user_props);
+                        resolve_parallax_depth(obj, pb.as_ref(), &self.user_props)
+                    },
+                    color_blend_mode: {
+                        let (_, cb) =
+                            build_object_bounds(&self.raw_object_bounds, i, &self.user_props);
+                        resolve_color_blend_mode(obj, cb.as_ref(), &self.user_props)
+                    },
                     effects: obj.effects.clone(),
                     fallback_size,
                     dup_key: None,
@@ -1022,11 +2092,35 @@ impl SceneGraph {
             }
             self.nodes.push(node);
         }
-        let mut seen = HashSet::new();
+        // Dup keys are scoped like `find_layer` — by key alone, across
+        // classes: a text layer and an image layer sharing a name collide
+        // in `find_layer`'s by-name match and in script slot keys
+        // (`<key>/<prop>`), so the later one needs a unique key regardless
+        // of class (class-aware *text* lookup is `find_text_layer`'s job).
+        // Generated keys are collision-checked against every existing
+        // name/key/id and every previously generated dup key (a layer
+        // actually named `x#dup2` must not alias a generated dup key).
+        let mut taken: HashSet<String> = HashSet::new();
+        for l in &self.layers {
+            taken.insert(l.key());
+            if !l.name.is_empty() {
+                taken.insert(l.name.clone());
+            }
+            if let Some(id) = l.id {
+                taken.insert(id.to_string());
+            }
+        }
+        let mut seen: HashSet<String> = HashSet::new();
         for l in &mut self.layers {
-            let is_text = matches!(l.kind, SceneLayerKind::Text { .. });
-            if !seen.insert((l.key(), is_text)) {
-                l.dup_key = Some(format!("{}#dup{}", l.key(), l.object_index));
+            let base = l.key();
+            if !seen.insert(base.clone()) {
+                let mut candidate = format!("{}#dup{}", base, l.object_index);
+                while taken.contains(&candidate) {
+                    candidate.push('#');
+                }
+                taken.insert(candidate.clone());
+                seen.insert(candidate.clone());
+                l.dup_key = Some(candidate);
             }
         }
         for li in 0..self.layers.len() {
@@ -1077,6 +2171,7 @@ impl SceneGraph {
             });
             if let Some(point) = point {
                 self.nodes[i].attachment = point;
+                self.nodes[i].has_attachment = true;
                 changed = true;
             }
         }
@@ -1156,8 +2251,8 @@ impl SceneGraph {
                     paths: paths.clone(),
                     playbackmode: obj.playbackmode.clone().unwrap_or_else(|| "loop".into()),
                     volume: opt_f32(&obj.volume, &self.user_props, 1.0),
-                    mintime: obj.mintime.unwrap_or(0.0),
-                    maxtime: obj.maxtime.unwrap_or(0.0),
+                    mintime: obj.mintime.filter(|v| v.is_finite()).unwrap_or(0.0),
+                    maxtime: obj.maxtime.filter(|v| v.is_finite()).unwrap_or(0.0),
                 },
                 Vec2::ZERO,
             ));
@@ -1171,12 +2266,7 @@ impl SceneGraph {
                 Vec2::ZERO,
             ));
         }
-        let scripted = obj.origin.script().is_some()
-            || obj.scale.script().is_some()
-            || obj.angles.script().is_some()
-            || obj.visible.script().is_some()
-            || obj.alpha.script().is_some();
-        if scripted {
+        if object_has_script(obj) {
             return Some((SceneLayerKind::Group, Vec2::ZERO));
         }
         tracing::debug!("object '{label}' has no drawable payload; kept as a transform node");
@@ -1262,11 +2352,26 @@ impl SceneGraph {
             .flatten()
             .filter(|p| !p.starts_with("_rt_"));
         let mut size = model_size;
-        if let Some(tex_path) = &base_tex {
-            let bytes = vfs
-                .read_bytes(tex_path)
-                .map_err(|e| format!("cannot read texture {tex_path}: {e}"))?;
-            if size.is_none() {
+        // The base texture bytes are only consulted for the fallback
+        // size: when the model declares width/height the whole-file
+        // read (repeated for every layer using this model) is skipped.
+        // The declared-size path still probes existence (open-only, no
+        // payload copy): a missing/unreadable base texture errors the
+        // layer (skipped with warning upstream) instead of falling
+        // through to a white placeholder phantom quad, matching the
+        // size-less branch below.
+        if size.is_some() {
+            if let Some(tex_path) = &base_tex {
+                if !vfs.exists(tex_path) {
+                    return Err(format!("cannot read texture {tex_path}: file not found"));
+                }
+            }
+        }
+        if size.is_none() {
+            if let Some(tex_path) = &base_tex {
+                let bytes = vfs
+                    .read_bytes(tex_path)
+                    .map_err(|e| format!("cannot read texture {tex_path}: {e}"))?;
                 match parse_tex(&bytes) {
                     Ok(tex) if tex.header.image_width > 0 && tex.header.image_height > 0 => {
                         size = Some(Vec2::new(
@@ -1296,12 +2401,28 @@ impl SceneGraph {
     /// Re-resolves visible/alpha/brightness/color (and kind-specific bound values) for a layer.
     fn resolve_layer_values(&mut self, li: usize) {
         let props = &self.user_props;
+        // Bound parallax/blend modes resolve before the mutable layer
+        // borrow (they read the object + raw bounds, both immutable).
+        let object_index = self.layers[li].object_index;
+        let (parallax_depth, color_blend_mode) = {
+            let obj = &self.scene.objects[object_index];
+            let (pb, cb) = build_object_bounds(&self.raw_object_bounds, object_index, props);
+            (
+                resolve_parallax_depth(obj, pb.as_ref(), props),
+                resolve_color_blend_mode(obj, cb.as_ref(), props),
+            )
+        };
         let layer = &mut self.layers[li];
         let obj = &self.scene.objects[layer.object_index];
+        layer.parallax_depth = parallax_depth;
+        layer.color_blend_mode = color_blend_mode;
         layer.visible = resolve_bound_bool(&obj.visible, props);
-        layer.alpha = resolve_bound_value(&obj.alpha, props);
-        layer.brightness = resolve_bound_value(&obj.brightness, props);
-        layer.color = parse_vec3_or(&resolve_bound_value(&obj.color, props), Vec3::ONE);
+        layer.alpha = finite_or(resolve_bound_value(&obj.alpha, props), 1.0);
+        layer.brightness = finite_or(resolve_bound_value(&obj.brightness, props), 1.0);
+        layer.color = finite_or_vec3(
+            parse_vec3_or(&resolve_bound_value(&obj.color, props), Vec3::ONE),
+            Vec3::ONE,
+        );
         match &mut layer.kind {
             SceneLayerKind::Solid { color } => *color = layer.color,
             SceneLayerKind::Sound { volume, .. } => *volume = opt_f32(&obj.volume, props, 1.0),
@@ -1330,7 +2451,10 @@ impl SceneGraph {
                 continue;
             };
             for prop in ScriptProperty::ALL {
-                if matches!(prop, ScriptProperty::Text | ScriptProperty::Visible) {
+                // `visible` keyframes are collected too (applied as
+                // 0/1 by `apply_property_value`); only `text` has no
+                // numeric timeline form.
+                if matches!(prop, ScriptProperty::Text) {
                     continue;
                 }
                 if let Some(tl) = obj
@@ -1349,20 +2473,76 @@ impl SceneGraph {
         !self.animations.is_empty() || self.zoom_timeline.is_some()
     }
 
+    /// The bound base value a relative timeline's keys are offsets from, resolved from the
+    /// scene object (not the layer, whose fields the previous frame's animation overwrote).
+    fn animation_base(&self, li: usize, prop: ScriptProperty) -> Vec<f32> {
+        let Some(layer) = self.layers.get(li) else {
+            return Vec::new();
+        };
+        let Some(obj) = self.scene.objects.get(layer.object_index) else {
+            return Vec::new();
+        };
+        let props = &self.user_props;
+        match prop {
+            ScriptProperty::Origin => resolve_transform(obj, props, layer.fallback_size)
+                .origin
+                .to_array()
+                .to_vec(),
+            ScriptProperty::Scale => resolve_transform(obj, props, layer.fallback_size)
+                .scale
+                .to_array()
+                .to_vec(),
+            ScriptProperty::Angles => resolve_transform(obj, props, layer.fallback_size)
+                .angles
+                .to_array()
+                .to_vec(),
+            ScriptProperty::Size => resolve_transform(obj, props, layer.fallback_size)
+                .size
+                .to_array()
+                .to_vec(),
+            ScriptProperty::Color => {
+                parse_vec3_or(&resolve_bound_value(&obj.color, props), Vec3::ONE)
+                    .to_array()
+                    .to_vec()
+            }
+            ScriptProperty::Alpha => {
+                vec![finite_or(resolve_bound_value(&obj.alpha, props), 1.0)]
+            }
+            ScriptProperty::Brightness => {
+                vec![finite_or(resolve_bound_value(&obj.brightness, props), 1.0)]
+            }
+            ScriptProperty::Visible | ScriptProperty::Text => Vec::new(),
+        }
+    }
+
     /// Applies every keyframe animation at `seconds` after the scene started.
     pub fn step_animations(&mut self, seconds: f32) {
         if let Some(tl) = &self.zoom_timeline {
-            if let Some(z) = tl.sample(seconds).first().copied().filter(|z| *z > 0.0) {
-                self.camera.zoom = z;
+            // Zoom is a scalar holder: `relative` does not apply (WE only offsets
+            // vector/string holders), so no base is passed.
+            if let Some(z) = tl
+                .sample(seconds)
+                .first()
+                .copied()
+                .filter(|z| *z > 0.0 && z.is_finite())
+            {
+                self.camera.zoom = sane_zoom(z);
             }
         }
         if self.animations.is_empty() {
             return;
         }
         let mut transform_changed = false;
+        let mut visibility_changed = false;
         let anims = std::mem::take(&mut self.animations);
         for (li, prop, tl) in &anims {
-            let comps = tl.sample(seconds);
+            // Scalar holders (alpha/brightness) ignore `relative` bases; only
+            // vector holders (origin/scale/angles/size/color) offset from base.
+            let base = match prop {
+                ScriptProperty::Alpha | ScriptProperty::Brightness => Vec::new(),
+                _ => self.animation_base(*li, *prop),
+            };
+            let comps = tl.sample_with_base(seconds, &base);
             let value = comps
                 .iter()
                 .map(|c| c.to_string())
@@ -1370,10 +2550,17 @@ impl SceneGraph {
                 .join(" ");
             let (ok, moved) = self.apply_property_value(*li, *prop, &value);
             transform_changed |= ok && moved;
+            visibility_changed |= ok && *prop == ScriptProperty::Visible;
         }
         self.animations = anims;
         if transform_changed {
             self.recompute_world();
+        }
+        // Animated transforms/visibility on a camera ancestor move the
+        // composed camera exactly like authored ones: re-resolve it
+        // from the post-animation node states.
+        if transform_changed || visibility_changed {
+            self.refresh_camera();
         }
     }
 
@@ -1394,26 +2581,78 @@ impl SceneGraph {
             .iter()
             .map(|n| layer_pivot_matrix(&n.transform))
             .collect();
-        for i in 0..self.nodes.len() {
-            let mut chain = vec![i];
-            let mut cur = self.nodes[i].parent;
-            while let Some(p) = cur {
-                if chain.len() > self.nodes.len() {
+        // O(n) prefix products instead of an ancestor walk (and a Vec) per node:
+        // `prefix[n]` is the chain root..=n with every node contributing its pivot
+        // (ancestors contribute their pivot, without the alignment anchor), and node
+        // `i`'s world is its parent's prefix times its own anchored local matrix.
+        let n = self.nodes.len();
+        let mut prefix = vec![Mat4::IDENTITY; n];
+        let mut done = vec![false; n];
+        // 0 = unseen, 1 = on the current walk's stack, 2 = done (cycle guard in O(1)).
+        let mut state = vec![0u8; n];
+        let contrib = |nodes: &[SceneNode], idx: usize, own: Mat4| {
+            if !nodes[idx].has_attachment {
+                own
+            } else {
+                // The attachment point lives in the parent puppet's mesh
+                // (layer-local) space, whose origin sits at the parent's
+                // alignment offset in pivot space: the effective
+                // translation is `attachment + parent alignment`, computed
+                // from the parent's *current* transform each recompute (a
+                // script-driven size/alignment change moves it too).
+                let parent_align = nodes[idx]
+                    .parent
+                    .and_then(|p| nodes.get(p))
+                    .map(|pn| alignment_offset(&pn.transform.alignment, pn.transform.size))
+                    .unwrap_or(Vec2::ZERO);
+                let att = nodes[idx].attachment + parent_align.extend(0.0);
+                mat4_mul_sane(Mat4::from_translation(att), own)
+            }
+        };
+        for i in 0..n {
+            if done[i] {
+                continue;
+            }
+            // Walk up to a finished ancestor (or a root/cycle), then unwind.
+            let mut stack: Vec<usize> = Vec::new();
+            let mut cur = i;
+            let mut acc = Mat4::IDENTITY;
+            loop {
+                if done[cur] {
+                    acc = prefix[cur];
                     break;
                 }
-                chain.push(p);
-                cur = self.nodes[p].parent;
-            }
-            // Ancestors contribute their pivot (no alignment anchor); the node itself is anchored.
-            let world = chain.iter().rev().fold(Mat4::IDENTITY, |acc, &n| {
-                let own = if n == i { locals[n] } else { pivots[n] };
-                if self.nodes[n].attachment == Vec3::ZERO {
-                    acc * own
-                } else {
-                    acc * Mat4::from_translation(self.nodes[n].attachment) * own
+                if state[cur] == 1 {
+                    break;
                 }
-            });
-            self.nodes[i].world = world;
+                state[cur] = 1;
+                stack.push(cur);
+                match self.nodes[cur].parent {
+                    Some(p) if p < n => cur = p,
+                    _ => break,
+                }
+            }
+            while let Some(node) = stack.pop() {
+                acc = mat4_mul_sane(acc, contrib(&self.nodes, node, pivots[node]));
+                prefix[node] = acc;
+                done[node] = true;
+                state[node] = 2;
+            }
+        }
+        let worlds: Vec<Mat4> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| {
+                let parent_prefix = match node.parent {
+                    Some(p) if p < n && done[p] => prefix[p],
+                    _ => Mat4::IDENTITY,
+                };
+                mat4_mul_sane(parent_prefix, contrib(&self.nodes, i, locals[i]))
+            })
+            .collect();
+        for (node, world) in self.nodes.iter_mut().zip(worlds) {
+            node.world = world;
         }
         for node in &self.nodes {
             if let Some(li) = node.layer {
@@ -1450,11 +2689,14 @@ impl SceneGraph {
             };
             let visible = match node.layer {
                 Some(pl) => self.layers[pl].visible,
-                None => self
-                    .scene
-                    .objects
-                    .get(obj)
-                    .is_none_or(|o| resolve_bound_bool(&o.visible, &self.user_props)),
+                // Pseudo-layer (no SceneLayer): a script-written visibility
+                // (`apply_layer_state`) propagates to descendants here.
+                None => node.script_visible.unwrap_or_else(|| {
+                    self.scene
+                        .objects
+                        .get(obj)
+                        .is_none_or(|o| resolve_bound_bool(&o.visible, &self.user_props))
+                }),
             };
             if !visible {
                 return false;
@@ -1462,6 +2704,57 @@ impl SceneGraph {
             cur = node.parent;
         }
         true
+    }
+
+    /// Whether this layer's tint (alpha/color/brightness) can be rewritten
+    /// after load by an animation track or by any script in the scene:
+    /// keyframe animations and script layer-state write-backs change the
+    /// resolved layer values per frame without carrying a script/user
+    /// binding on the tint property itself, so the renderer's direct-draw
+    /// eligibility must treat those layers as tint-driven (FBO path).
+    /// Scripts read/write *other* layers by name (`getLayer(...)`
+    /// cross-writes), so a script on any object — not only this layer's
+    /// own — conservatively counts.
+    pub fn layer_tint_may_change(&self, layer_index: usize) -> bool {
+        if self.animations.iter().any(|(li, prop, _)| {
+            *li == layer_index
+                && matches!(
+                    prop,
+                    ScriptProperty::Alpha | ScriptProperty::Color | ScriptProperty::Brightness
+                )
+        }) {
+            return true;
+        }
+        self.any_object_has_script
+    }
+
+    /// Current per-object local TRS + own visibility from the live nodes
+    /// (script- and animation-written transforms included), aligned with
+    /// `scene.objects` by index. The camera composition reads these so a
+    /// scripted/animated ancestor moves the camera exactly as it moves
+    /// every other descendant.
+    pub fn camera_node_states(&self) -> Vec<Option<(Vec3, Vec3, Vec3, bool)>> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(|(obj_idx, node)| {
+                let visible = match node.layer {
+                    Some(pl) => self.layers.get(pl).is_some_and(|l| l.visible),
+                    None => node.script_visible.unwrap_or_else(|| {
+                        self.scene
+                            .objects
+                            .get(obj_idx)
+                            .is_none_or(|o| resolve_bound_bool(&o.visible, &self.user_props))
+                    }),
+                };
+                Some((
+                    node.transform.origin,
+                    node.transform.angles,
+                    node.transform.scale,
+                    visible,
+                ))
+            })
+            .collect()
     }
 
     /// Resolved parent (`scene.objects` index) of any `scene.objects` entry.
@@ -1476,16 +2769,20 @@ impl SceneGraph {
         Some((obj.name.as_str(), &node.transform))
     }
 
-    /// Index of the first layer whose name (or id string) equals `key`.
+    /// Index of the layer `key` addresses: the exact `key()` owner wins
+    /// per slot, then a name match, then an id-string match. Script slots
+    /// are generated from `key()`, so a name-first scan handed a dup-key
+    /// query (or a key that collides with another layer's name, e.g. an
+    /// unnamed layer whose key is its id string) to the wrong layer.
     pub fn find_layer(&self, key: &str) -> Option<usize> {
         self.layers
             .iter()
-            .position(|l| l.name == key)
-            .or_else(|| self.layers.iter().position(|l| l.key() == key))
+            .position(|l| l.key_matches(key))
+            .or_else(|| self.layers.iter().position(|l| l.name == key))
             .or_else(|| {
                 self.layers
                     .iter()
-                    .position(|l| l.id.map(|i| i.to_string()).as_deref() == Some(key))
+                    .position(|l| l.id.is_some_and(|i| decimal_eq(key, i as i128)))
             })
     }
 
@@ -1495,25 +2792,42 @@ impl SceneGraph {
     pub fn find_text_layer(&self, key: &str) -> Option<usize> {
         self.layers
             .iter()
-            .position(|l| matches!(l.kind, SceneLayerKind::Text { .. }) && l.key() == key)
+            .position(|l| matches!(l.kind, SceneLayerKind::Text { .. }) && l.key_matches(key))
+            // Class-aware by name too: a text layer sharing its name with an
+            // earlier non-text layer carries a cross-class dup key, so the
+            // plain name no longer equals its `key()` — a plain
+            // `find_layer(name)` would hand the text to the picture.
+            .or_else(|| {
+                self.layers
+                    .iter()
+                    .position(|l| matches!(l.kind, SceneLayerKind::Text { .. }) && l.name == key)
+            })
             .or_else(|| self.find_layer(key))
     }
 
     /// View-projection for an eye offset in scene units.
     pub fn view_projection(&self, eye_offset: Vec2) -> Mat4 {
+        let eye_offset = finite_or_vec2(eye_offset, Vec2::ZERO);
         match self.camera.projection {
             SceneProjection::Orthographic { width, height } => {
+                let (width, height) = sane_ortho_size(width, height);
                 let center = Vec3::new(width * 0.5, height * 0.5, 0.0);
-                let zoom = if self.camera.zoom > 0.0 && self.camera.zoom.is_finite() {
-                    self.camera.zoom
-                } else {
-                    1.0
-                };
-                scene_orthographic_projection(width, height)
-                    * Mat4::from_translation(center)
-                    * Mat4::from_scale(Vec3::new(zoom, zoom, 1.0))
-                    * Mat4::from_translation(-center)
-                    * Mat4::from_translation(Vec3::new(-eye_offset.x, -eye_offset.y, 0.0))
+                let zoom = sane_zoom(self.camera.zoom);
+                // Sanitised products: a huge scene size times the clamped zoom
+                // overflowed this chain in f32 before.
+                mat4_mul_sane(
+                    mat4_mul_sane(
+                        mat4_mul_sane(
+                            mat4_mul_sane(
+                                scene_orthographic_projection(width, height),
+                                Mat4::from_translation(center),
+                            ),
+                            Mat4::from_scale(Vec3::new(zoom, zoom, 1.0)),
+                        ),
+                        Mat4::from_translation(-center),
+                    ),
+                    Mat4::from_translation(Vec3::new(-eye_offset.x, -eye_offset.y, 0.0)),
+                )
             }
             SceneProjection::Perspective {
                 fov_degrees,
@@ -1523,10 +2837,109 @@ impl SceneGraph {
                 eye,
                 center,
                 up,
+                view_matrix,
             } => {
                 let off = Vec3::new(eye_offset.x, eye_offset.y, 0.0);
-                Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz)
-                    * Mat4::look_at_rh(eye + off, center + off, up)
+                // Mirrored camera: the stored inverse world matrix is the
+                // view; the parallax eye offset shifts the world eye, so
+                // it composes on the world side (`vm * T(-off)`).
+                if let Some(vm) = view_matrix.filter(|m| m.is_finite()) {
+                    let (fov_degrees, aspect, nearz, farz, ..) = sane_perspective_params(
+                        fov_degrees,
+                        aspect,
+                        nearz,
+                        farz,
+                        eye,
+                        center,
+                        up,
+                        None,
+                    );
+                    return mat4_mul_sane(
+                        Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz),
+                        mat4_mul_sane(vm, Mat4::from_translation(-off)),
+                    );
+                }
+                // Eye/center + offset in f64 (clamped), *then* sanitised: adding
+                // in f32 first overflowed a huge eye to infinity before the
+                // sanitiser ever saw it. The shifted eye goes back through
+                // f32 (its own magnitude is representable), but the view
+                // direction travels as the f64 delta's normalised direction:
+                // a shifted center cast through f32 at a huge eye magnitude
+                // collapses `center - eye` to zero and loses the direction.
+                let (eye64, delta64) = shifted_eye_center_f64(eye, center, off);
+                let forward_dir = normalized_delta_f64(delta64);
+                let shifted_eye = Vec3::new(eye64[0] as f32, eye64[1] as f32, eye64[2] as f32);
+                let (fov_degrees, aspect, nearz, farz, eye, center, up) = sane_perspective_params(
+                    fov_degrees,
+                    aspect,
+                    nearz,
+                    farz,
+                    shifted_eye,
+                    shifted_eye,
+                    up,
+                    forward_dir,
+                );
+                mat4_mul_sane(
+                    Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz),
+                    look_at_rh_sane_dir(eye, center, up, forward_dir),
+                )
+            }
+        }
+    }
+
+    /// Capture/view matrix alone for an eye offset: the projection-free part
+    /// of [`Self::view_projection`] (same sanitisation and shifted-eye maths,
+    /// minus the projection multiply). Model cull flipping keys to
+    /// model × capture determinants, which must exclude the projection —
+    /// its upper-3×3 determinant sign (the RH z-flip) says nothing about
+    /// framebuffer winding.
+    pub fn view_matrix(&self, eye_offset: Vec2) -> Mat4 {
+        let eye_offset = finite_or_vec2(eye_offset, Vec2::ZERO);
+        match self.camera.projection {
+            SceneProjection::Orthographic { width, height } => {
+                let (width, height) = sane_ortho_size(width, height);
+                let center = Vec3::new(width * 0.5, height * 0.5, 0.0);
+                let zoom = sane_zoom(self.camera.zoom);
+                mat4_mul_sane(
+                    mat4_mul_sane(
+                        mat4_mul_sane(
+                            Mat4::from_translation(center),
+                            Mat4::from_scale(Vec3::new(zoom, zoom, 1.0)),
+                        ),
+                        Mat4::from_translation(-center),
+                    ),
+                    Mat4::from_translation(Vec3::new(-eye_offset.x, -eye_offset.y, 0.0)),
+                )
+            }
+            SceneProjection::Perspective {
+                fov_degrees,
+                aspect,
+                nearz,
+                farz,
+                eye,
+                center,
+                up,
+                view_matrix,
+            } => {
+                let off = Vec3::new(eye_offset.x, eye_offset.y, 0.0);
+                if let Some(vm) = view_matrix.filter(|m| m.is_finite()) {
+                    return mat4_mul_sane(vm, Mat4::from_translation(-off));
+                }
+                let (eye64, delta64) = shifted_eye_center_f64(eye, center, off);
+                let forward_dir = normalized_delta_f64(delta64);
+                let shifted_eye = Vec3::new(eye64[0] as f32, eye64[1] as f32, eye64[2] as f32);
+                let (_fov_degrees, _aspect, _nearz, _farz, eye, center, up) =
+                    sane_perspective_params(
+                        fov_degrees,
+                        aspect,
+                        nearz,
+                        farz,
+                        shifted_eye,
+                        shifted_eye,
+                        up,
+                        forward_dir,
+                    );
+                look_at_rh_sane_dir(eye, center, up, forward_dir)
             }
         }
     }
@@ -1534,30 +2947,48 @@ impl SceneGraph {
     /// Per-pass matrices for layer `index` (`g_ModelViewProjectionMatrix` etc.), including the
     /// parent chain, parallax (scaled by the layer's `parallaxDepth`) and camera shake.
     pub fn layer_pass_matrices(&self, index: usize, camera: &CameraState) -> PassMatrices {
+        // Sanitise the scene size up front: the invalid-index and simple-ortho
+        // paths below bypassed `sane_ortho_size`, so a subnormal scene size made
+        // the base projection overflow (`2.0 / w` -> inf).
+        let (sw, sh) = sane_ortho_size(self.scene_size.x, self.scene_size.y);
+        let scene_size = Vec2::new(sw, sh);
         let Some(layer) = self.layers.get(index) else {
-            return build_pass_matrices(self.scene_size, &LayerTransform::default(), Vec2::ZERO);
+            return build_pass_matrices(scene_size, &LayerTransform::default(), Vec2::ZERO);
         };
-        let eye = camera.eye_offset(layer.parallax_depth, self.scene_size);
-        let base = build_pass_matrices(self.scene_size, &layer.transform, eye);
+        let eye = camera.eye_offset(layer.parallax_depth, scene_size);
+        let mut base = build_pass_matrices(scene_size, &layer.transform, eye);
+        if !base.model_inverse.is_finite() {
+            base.model_inverse = finite_inverse(&base.model);
+        }
+        if !base.model_view_projection_inverse.is_finite() {
+            base.model_view_projection_inverse = finite_inverse(&base.model_view_projection);
+        }
         let simple_ortho = matches!(self.camera.projection, SceneProjection::Orthographic { width, height }
-            if Vec2::new(width, height) == self.scene_size)
+            if Vec2::new(width, height) == scene_size)
             && self.camera.zoom == 1.0;
         let view_projection = if simple_ortho {
             base.view_projection
         } else {
             self.view_projection(eye)
         };
+        let view = if simple_ortho {
+            base.view
+        } else {
+            self.view_matrix(eye)
+        };
         let model = layer.world_matrix;
         if view_projection == base.view_projection && model == base.model {
             return base;
         }
-        let mvp = view_projection * model;
+        let mvp = mat4_mul_sane(view_projection, model);
         PassMatrices {
             model_view_projection: mvp,
-            model_view_projection_inverse: mvp.inverse(),
+            model_view_projection_inverse: finite_inverse(&mvp),
             model,
-            model_inverse: model.inverse(),
+            model_inverse: finite_inverse(&model),
             view_projection,
+            view,
+            capture: base.capture,
         }
     }
 
@@ -1725,6 +3156,9 @@ impl SceneGraph {
         if transform_changed {
             self.recompute_world();
         }
+        if ok && (transform_changed || prop == ScriptProperty::Visible) {
+            self.refresh_camera();
+        }
         ok
     }
 
@@ -1755,10 +3189,23 @@ impl SceneGraph {
         else {
             return false;
         };
+        // Match the collision-free encoding first, then a raw constant
+        // name, then the legacy `/`→`_` spelling (staged, so a legacy
+        // slot can never steal a constant the encoded/raw forms name).
         let Some(constant) = pass
             .constantshadervalues
             .keys()
-            .find(|k| k.replace('/', "_") == name)
+            .find(|k| encode_effect_constant_name(k) == name)
+            .or_else(|| {
+                pass.constantshadervalues
+                    .keys()
+                    .find(|k| k.as_str() == name)
+            })
+            .or_else(|| {
+                pass.constantshadervalues
+                    .keys()
+                    .find(|k| k.replace('/', "_") == name)
+            })
             .cloned()
         else {
             return false;
@@ -1806,7 +3253,9 @@ impl SceneGraph {
         match prop {
             ScriptProperty::Origin | ScriptProperty::Scale | ScriptProperty::Angles => {
                 let mut comps = parse_script_components(value);
-                if comps.is_empty() {
+                // Slot-preserving parse yields NaN placeholders for bad tokens; a value
+                // with no finite component at all applied nothing and reports failure.
+                if comps.is_empty() || comps.iter().all(|c| !c.is_finite()) {
                     return (false, false);
                 }
                 // A script returning a bare number for `scale` scales uniformly.
@@ -1823,7 +3272,7 @@ impl SceneGraph {
             }
             ScriptProperty::Size => {
                 let comps = parse_script_components(value);
-                if comps.is_empty() {
+                if comps.is_empty() || comps.iter().all(|c| !c.is_finite()) {
                     return (false, false);
                 }
                 layer.transform.size = apply_components2(layer.transform.size, &comps);
@@ -1831,7 +3280,7 @@ impl SceneGraph {
             }
             ScriptProperty::Color => {
                 let comps = parse_script_components(value);
-                if comps.is_empty() {
+                if comps.is_empty() || comps.iter().all(|c| !c.is_finite()) {
                     return (false, false);
                 }
                 layer.color = apply_components3(layer.color, &comps);
@@ -1857,9 +3306,11 @@ impl SceneGraph {
                 layer.visible = match raw {
                     "true" => true,
                     "false" => false,
-                    other => match other.parse::<f32>() {
-                        Ok(n) => n != 0.0,
-                        Err(_) => return (false, false),
+                    // NaN != 0.0 is true, so a non-finite script result would read as
+                    // visible; reject it like a parse failure instead.
+                    other => match other.parse::<f32>().ok().filter(|n| n.is_finite()) {
+                        Some(n) => n != 0.0,
+                        None => return (false, false),
                     },
                 };
             }
@@ -1880,21 +3331,72 @@ impl SceneGraph {
         alpha: f32,
         visible: bool,
     ) -> bool {
-        let Some(li) = self.find_layer(name) else {
-            return false;
+        // Pseudo-layer resolution (only when `find_layer` misses): a
+        // transform-only group parent has a node but no layer, so scripted
+        // `thisLayer` state for the group was dropped. Resolve it the same
+        // way `find_layer` resolves layers (by name, then id string, then
+        // `#<object index>`) over *all* scene objects. The `#<index>` form
+        // can also address a LAYERED object `find_layer` missed (a named
+        // layer's key is its name, not `#index`): those write through the
+        // layer path below — writing the node directly was clobbered by
+        // `recompute_world`'s node<-layer transform sync.
+        let mut pseudo_ni: Option<usize> = None;
+        let li = match self.find_layer(name) {
+            Some(li) => Some(li),
+            None => {
+                pseudo_ni = (0..self.scene.objects.len())
+                    .find(|&i| self.scene.objects[i].name == name)
+                    .or_else(|| {
+                        (0..self.scene.objects.len()).find(|&i| {
+                            self.scene.objects[i]
+                                .id
+                                .is_some_and(|id| decimal_eq(name, id as i128))
+                        })
+                    })
+                    .or_else(|| {
+                        (0..self.scene.objects.len()).find(|&i| {
+                            name.strip_prefix('#')
+                                .is_some_and(|rest| decimal_eq(rest, i as i128))
+                        })
+                    });
+                pseudo_ni.and_then(|ni| self.nodes.get(ni).and_then(|n| n.layer))
+            }
+        };
+        let Some(li) = li else {
+            // True pseudo-layer (no SceneLayer): write the transform onto
+            // its node — children follow through the pivot prefix in
+            // `recompute_world` — and record script visibility so
+            // `effective_visible` propagates it to descendants. (Colour/
+            // alpha have no node storage for a transform-only group.)
+            let Some(ni) = pseudo_ni else {
+                return false;
+            };
+            let Some(node) = self.nodes.get_mut(ni) else {
+                return false;
+            };
+            node.transform.origin = finite_or_vec3(origin, node.transform.origin);
+            node.transform.scale = finite_or_vec3(scale, node.transform.scale);
+            node.transform.angles = finite_or_vec3(angles, node.transform.angles);
+            node.transform.size = finite_or_vec2(size, node.transform.size);
+            node.script_visible = Some(visible);
+            node.script_driven = true;
+            self.recompute_world();
+            self.refresh_camera();
+            return true;
         };
         let layer = &mut self.layers[li];
-        layer.transform.origin = origin;
-        layer.transform.scale = scale;
-        layer.transform.angles = angles;
-        layer.transform.size = size;
-        layer.color = color;
-        layer.alpha = alpha;
+        layer.transform.origin = finite_or_vec3(origin, layer.transform.origin);
+        layer.transform.scale = finite_or_vec3(scale, layer.transform.scale);
+        layer.transform.angles = finite_or_vec3(angles, layer.transform.angles);
+        layer.transform.size = finite_or_vec2(size, layer.transform.size);
+        layer.color = finite_or_vec3(color, layer.color);
+        layer.alpha = finite_or(alpha, layer.alpha);
         layer.visible = visible;
         if let SceneLayerKind::Solid { color: c } = &mut layer.kind {
-            *c = color;
+            *c = layer.color;
         }
         self.recompute_world();
+        self.refresh_camera();
         true
     }
 
@@ -1926,19 +3428,40 @@ impl SceneGraph {
         }
         self.user_props.extend(changed);
         self.resolve_particle_overrides();
-        let perspective = self.camera.projection.is_perspective();
-        self.resolve_general(perspective);
+        // Refresh node transforms FIRST (including alignments, which the
+        // perspective camera resolution reads for attachment offsets):
+        // resolving `general` against stale alignments misplaced attached
+        // cameras after a property change. Pseudo-layer nodes written by
+        // scripts (`apply_layer_state`, no SceneLayer) keep their script
+        // transform instead of being clobbered by the authored one.
         for i in 0..self.nodes.len() {
             let fallback = self.nodes[i].fallback_size;
             let t = resolve_transform(&self.scene.objects[i], &self.user_props, fallback);
+            let preserve_script = self.nodes[i].script_driven && self.nodes[i].layer.is_none();
+            let script_origin = self.nodes[i].transform.origin;
+            let script_scale = self.nodes[i].transform.scale;
+            let script_angles = self.nodes[i].transform.angles;
+            let script_size = self.nodes[i].transform.size;
             self.nodes[i].transform = t.clone();
+            if preserve_script {
+                self.nodes[i].transform.origin = script_origin;
+                self.nodes[i].transform.scale = script_scale;
+                self.nodes[i].transform.angles = script_angles;
+                self.nodes[i].transform.size = script_size;
+            }
             if let Some(li) = self.nodes[i].layer {
                 self.layers[li].transform = t;
             }
         }
+        // Layer values BEFORE the camera: `resolve_general`'s camera
+        // composition reads each camera ancestor's current visibility
+        // from its layer, so resolving `general` first composed the
+        // camera against stale visibility after a property change.
         for li in 0..self.layers.len() {
             self.resolve_layer_values(li);
         }
+        let perspective = self.camera.projection.is_perspective();
+        self.resolve_general(perspective);
         self.recompute_world();
         Ok(())
     }
@@ -1956,24 +3479,23 @@ impl SceneGraph {
             let obj = &self.scene.objects[self.layers[*li].object_index];
             let mut ov = ParticleOverrides::default();
             for (key, raw) in obj.instanceoverride.iter().flatten() {
-                let v = resolve_json_binding(raw, &self.user_props);
-                let num = |v: &serde_json::Value| {
-                    v.as_f64()
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-                        .map(|n| n as f32)
-                        .filter(|n| n.is_finite())
-                };
+                // `resolve_bound_*` semantics (like `raw_number`/
+                // `fov_value`): nested bindings re-resolve as a whole
+                // and wrong-typed/overflow resolutions carry the
+                // innermost authored `value` default through, instead
+                // of one resolve pass discarding it for 1.0/ONE.
+                let num = resolve_bound_number(raw, &self.user_props);
                 match key.as_str() {
-                    "count" => ov.count = num(&v).unwrap_or(1.0),
-                    "rate" => ov.rate = num(&v).unwrap_or(1.0),
-                    "size" => ov.size = num(&v).unwrap_or(1.0),
-                    "alpha" => ov.alpha = num(&v).unwrap_or(1.0),
-                    "lifetime" => ov.lifetime = num(&v).unwrap_or(1.0),
-                    "speed" => ov.speed = num(&v).unwrap_or(1.0),
-                    "brightness" => ov.brightness = num(&v).unwrap_or(1.0),
+                    "count" => ov.count = num.unwrap_or(1.0),
+                    "rate" => ov.rate = num.unwrap_or(1.0),
+                    "size" => ov.size = num.unwrap_or(1.0),
+                    "alpha" => ov.alpha = num.unwrap_or(1.0),
+                    "lifetime" => ov.lifetime = num.unwrap_or(1.0),
+                    "speed" => ov.speed = num.unwrap_or(1.0),
+                    "brightness" => ov.brightness = num.unwrap_or(1.0),
                     "colorn" => {
-                        if let serde_json::Value::String(s) = &v {
-                            ov.color = parse_vec3_or(s, Vec3::ONE);
+                        if let Some(s) = resolve_bound_string(raw, &self.user_props) {
+                            ov.color = parse_vec3_or(&s, Vec3::ONE);
                         }
                     }
                     _ => {}
@@ -1986,13 +3508,20 @@ impl SceneGraph {
     /// Steps every particle system of a visible layer. `cursor_world` is in scene units and is
     /// converted into each layer's local space for cursor-bound control points.
     pub fn step_particles(&mut self, dt: f32, cursor_world: Vec2) {
-        for (li, inst) in &mut self.particles {
+        let cursor_world = finite_or_vec2(cursor_world, Vec2::ZERO);
+        // Effective visibility (ancestors included), computed before the mutable borrow.
+        let visible: Vec<bool> = self
+            .particles
+            .iter()
+            .map(|(li, _)| self.effective_visible(*li))
+            .collect();
+        for ((li, inst), shown) in self.particles.iter_mut().zip(visible) {
+            if !shown {
+                continue;
+            }
             let Some(layer) = self.layers.get(*li) else {
                 continue;
             };
-            if !layer.visible {
-                continue;
-            }
             let inv = layer.world_matrix.inverse();
             let local = if inv.is_finite() {
                 inv.transform_point3(cursor_world.extend(0.0))
@@ -2017,25 +3546,134 @@ impl SceneGraph {
     }
 }
 
+/// Collision-free slot encoding of an effect-constant name: `_` escapes
+/// to `__`, `/` (the slot-key separator) to `_s` and `.` (the property
+/// field separator) to `_d`, so `a/b` and `a_b` encode distinctly
+/// (`a_sb` / `a__b`) instead of sharing one slot key.
+fn encode_effect_constant_name(constant: &str) -> String {
+    let mut out = String::with_capacity(constant.len());
+    for c in constant.chars() {
+        match c {
+            '_' => out.push_str("__"),
+            '/' => out.push_str("_s"),
+            '.' => out.push_str("_d"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Slot property name of a scripted effect constant: `effect.<effect>.<pass>.<constant>`.
 pub fn effect_constant_property(effect: usize, pass: usize, constant: &str) -> String {
-    format!("effect.{effect}.{pass}.{}", constant.replace('/', "_"))
+    format!(
+        "effect.{effect}.{pass}.{}",
+        encode_effect_constant_name(constant)
+    )
+}
+
+/// Collects every user-property name bound anywhere in a raw bound
+/// form (`{"user": "x", "value": {"user": "y", …}}`, conditional
+/// `{"user": {"name": …, "condition": …}}` included), depth-capped like
+/// `raw_bound`'s binding-chain walk.
+fn collect_raw_bound_user_names(v: &Value, keys: &mut HashSet<String>, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    match v {
+        Value::Object(entries) => {
+            for (key, val) in entries {
+                if key == "user" {
+                    match val {
+                        Value::String(name) => {
+                            keys.insert(name.clone());
+                        }
+                        Value::Object(user_entries) => {
+                            for (uk, uv) in user_entries {
+                                if uk == "name" {
+                                    if let Value::String(name) = uv {
+                                        keys.insert(name.clone());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                collect_raw_bound_user_names(val, keys, depth + 1);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_raw_bound_user_names(item, keys, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// User property names used by bindings the renderer bakes into its GPU plans.
-fn collect_render_bound_keys(scene: &SceneFile) -> HashSet<String> {
+fn collect_render_bound_keys(
+    scene: &SceneFile,
+    vfs: &WeVirtualFileSystem,
+    raw_object_bounds: &HashMap<usize, (Option<Value>, Option<Value>)>,
+) -> HashSet<String> {
     let mut keys = HashSet::new();
+    // User-bound `colorBlendMode` (live-resolved per object, but baked
+    // into the GPU plan's blend state): the schema strips the binding
+    // to its default, so collect its names (outer and nested inner
+    // bindings) from the raw forms — without them a live blend toggle
+    // never bumped `render_epoch` and no-opped. (Collected before the
+    // `add` closure captures `keys`.)
+    for (_, (_, blend)) in raw_object_bounds {
+        if let Some(raw_blend) = blend {
+            collect_raw_bound_user_names(raw_blend, &mut keys, 0);
+        }
+    }
     let mut add = |name: Option<&str>| {
         if let Some(n) = name {
             keys.insert(n.to_string());
         }
     };
+    // Effect files already read for condition names (many layers can
+    // share one effect).
+    let mut seen_effect_files: HashSet<String> = HashSet::new();
     for obj in &scene.objects {
         for effect in &obj.effects {
             add(effect.visible.user_property_name());
             for pass in &effect.passes {
                 for bound in pass.constantshadervalues.values() {
                     add(bound.user_property_name());
+                }
+            }
+            // Condition names from the effect.json itself (pass/FBO/
+            // bind conditions): a property used only there gates a
+            // pass/FBO the plan bakes in, so changing it must bump
+            // `render_epoch` (replan) instead of staying stale until
+            // reload. Condition names resolve against combos first,
+            // then user properties — collecting the name either way
+            // is the safe over-approximation.
+            let file = effect.file.trim();
+            if !file.is_empty() && seen_effect_files.insert(file.to_string()) {
+                if let Some(parsed) = vfs
+                    .read_string(file)
+                    .ok()
+                    .and_then(|s| EffectFile::from_json_str(&s).ok())
+                {
+                    for fbo in &parsed.fbos {
+                        for c in &fbo.conditions {
+                            add(Some(c.name.as_str()));
+                        }
+                    }
+                    for pass in &parsed.passes {
+                        for c in &pass.conditions {
+                            add(Some(c.name.as_str()));
+                        }
+                        for bind in &pass.bind {
+                            for c in &bind.conditions {
+                                add(Some(c.name.as_str()));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2051,4 +3689,181 @@ fn collect_render_bound_keys(scene: &SceneFile) -> HashSet<String> {
         .as_ref()
         .and_then(|b| b.user_property_name()));
     keys
+}
+
+#[cfg(test)]
+mod round2_tests {
+    use super::*;
+
+    #[test]
+    fn tiny_up_with_vertical_view_picks_a_horizontal_axis() {
+        // View straight down -Y with a zero up vector: Y would be parallel to the view.
+        let up = sane_up(Vec3::ZERO, Vec3::new(0.0, -10.0, 0.0), Vec3::ZERO);
+        assert_eq!(up, Vec3::X);
+        // Ordinary view keeps the given up.
+        let up = sane_up(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+        assert_eq!(up, Vec3::Y);
+    }
+
+    #[test]
+    fn round18_raw_number_carries_authored_default_through_nesting() {
+        // Nested binding whose outer live property is wrong-typed
+        // (Bool): the inner binding's default (33) must survive,
+        // not the hard-coded caller fallbacks.
+        let v = Value::parse(r#"{"nearz":{"user":"flag","value":{"user":"missing","value":33}}}"#)
+            .unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("flag".into(), serde_json::json!(true));
+        assert_eq!(raw_number(&v, "nearz", &props), Some(33.0));
+        // Wrong-typed (array) live property takes the binding default.
+        let v = Value::parse(r#"{"farz":{"user":"arr","value":1234}}"#).unwrap();
+        props.insert("arr".into(), serde_json::json!([1, 2]));
+        assert_eq!(raw_number(&v, "farz", &props), Some(1234.0));
+        // Nested binding's live property beats its stale default.
+        let v = Value::parse(r#"{"fov":{"user":"missing","value":{"user":"cam","value":50}}}"#)
+            .unwrap();
+        props.insert("cam".into(), serde_json::json!(70));
+        assert_eq!(raw_number(&v, "fov", &props), Some(70.0));
+    }
+
+    #[test]
+    fn round21_raw_bound_carries_nested_inner_default() {
+        // Binding whose `value` is itself a binding: the inner
+        // authored default (2.5) is carried as the outer default
+        // instead of dropping the field to the hard-coded 1.0.
+        let v = Value::parse(r#"{"user":"zprop","value":{"user":"inner","value":2.5}}"#).unwrap();
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
+        assert!(bound.is_some(), "nested bound must not drop to None");
+        let props = UserPropertyMap::new();
+        assert_eq!(opt_f32(&bound, &props, 1.0), 2.5);
+        // The outer live property still wins when present.
+        let mut props = UserPropertyMap::new();
+        props.insert("zprop".into(), serde_json::json!(3.0));
+        assert_eq!(opt_f32(&bound, &props, 1.0), 3.0);
+        // User-less wrapper passes the inner binding through intact.
+        let v = Value::parse(r#"{"value":{"user":"inner","value":4.5}}"#).unwrap();
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
+        let props = UserPropertyMap::new();
+        assert_eq!(opt_f32(&bound, &props, 1.0), 4.5);
+        // Nested bool (shake/clearEnabled shape) carries its default.
+        let v = Value::parse(r#"{"user":"sprop","value":{"user":"inner","value":true}}"#).unwrap();
+        let bound = raw_bound(Some(&v), value_to_bool, &UserPropertyMap::new());
+        assert!(opt_bool(&bound, &UserPropertyMap::new(), false));
+        // (37) The inner binding resolves against user values at build
+        // time: a live inner property becomes the outer default when
+        // the outer property is absent; a wrong-typed inner value
+        // falls back to the inner authored default.
+        let v = Value::parse(r#"{"user":"zprop","value":{"user":"inner","value":2.5}}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("inner".into(), serde_json::json!(7.0));
+        let bound = raw_bound(Some(&v), value_to_f32, &props);
+        assert_eq!(opt_f32(&bound, &props, 1.0), 7.0);
+        let mut props = UserPropertyMap::new();
+        props.insert("inner".into(), serde_json::json!("junk"));
+        let bound = raw_bound(Some(&v), value_to_f32, &props);
+        assert_eq!(opt_f32(&bound, &props, 1.0), 2.5);
+        // Plain and single-level shapes are unchanged.
+        let v = Value::parse(r#"{"user":"z","value":9.0}"#).unwrap();
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
+        assert_eq!(opt_f32(&bound, &UserPropertyMap::new(), 1.0), 9.0);
+        let v = Value::parse("7.0").unwrap();
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
+        assert_eq!(opt_f32(&bound, &UserPropertyMap::new(), 1.0), 7.0);
+    }
+
+    #[test]
+    fn round23_raw_bound_nested_live_and_fractional_i32() {
+        // (44/48) Inner live value is a full project object: unwrapped
+        // through `user_prop_value` semantics, not read raw.
+        let v = Value::parse(r#"{"user":"outer","value":{"user":"inner","value":2.5}}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert(
+            "inner".into(),
+            serde_json::json!({"value": 8.0, "type": "slider"}),
+        );
+        let bound = raw_bound(Some(&v), value_to_f32, &props);
+        assert_eq!(opt_f32(&bound, &props, 1.0), 8.0);
+        // Nested bool with a live `"true"` string coerces (typed resolver).
+        let v = Value::parse(r#"{"user":"sprop","value":{"user":"inner","value":false}}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("inner".into(), serde_json::json!("true"));
+        let bound = raw_bound(Some(&v), value_to_bool, &props);
+        assert!(opt_bool(&bound, &props, false));
+        // Conditional inner binding evaluates its condition.
+        let v = Value::parse(
+            r#"{"user":"sprop","value":{"user":{"name":"mode","condition":"2"},"value":false}}"#,
+        )
+        .unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("mode".into(), serde_json::json!(2));
+        let bound = raw_bound(Some(&v), value_to_bool, &props);
+        assert!(opt_bool(&bound, &props, false));
+        // (46) Fractional i32 rejects instead of truncating.
+        assert_eq!(value_to_i32(&Value::parse("1.9").unwrap()), None);
+        assert_eq!(value_to_i32(&Value::parse("2").unwrap()), Some(2));
+        assert_eq!(value_to_i32(&Value::parse("2.0").unwrap()), Some(2));
+    }
+
+    #[test]
+    fn farz_fallback_never_overflows() {
+        assert!(farz_fallback(0.01) > 0.01);
+        let v = farz_fallback(1e38);
+        assert!(v.is_finite() && v >= 1e38, "{v}");
+        assert!(farz_fallback(f32::MAX).is_finite());
+    }
+
+    #[test]
+    fn script_components_preserve_slots() {
+        let comps = parse_script_components("960 bogus 0");
+        assert_eq!(comps.len(), 3);
+        assert_eq!(comps[0], 960.0);
+        assert!(comps[1].is_nan());
+        assert_eq!(comps[2], 0.0);
+        let applied = apply_components3(Vec3::new(1.0, 2.0, 3.0), &comps);
+        assert_eq!(applied, Vec3::new(960.0, 2.0, 0.0));
+        let comps = parse_script_components("1 inf 3");
+        assert!(comps[1].is_nan());
+    }
+
+    #[test]
+    fn round19_key_matches_without_allocating() {
+        fn layer(name: &str, id: Option<i32>, object_index: usize) -> SceneLayer {
+            SceneLayer {
+                object_index,
+                id,
+                name: name.to_string(),
+                kind: SceneLayerKind::Group,
+                visible: true,
+                alpha: 1.0,
+                brightness: 1.0,
+                color: Vec3::ONE,
+                transform: LayerTransform::default(),
+                world_matrix: Mat4::IDENTITY,
+                parent_object: None,
+                parallax_depth: Vec2::ZERO,
+                color_blend_mode: 0,
+                effects: Vec::new(),
+                fallback_size: Vec2::ZERO,
+                dup_key: None,
+            }
+        }
+        let named = layer("Clock", Some(7), 3);
+        assert!(named.key_matches("Clock"));
+        assert!(!named.key_matches("7"));
+        assert_eq!(named.key(), "Clock");
+        let by_id = layer("", Some(-42), 3);
+        assert!(by_id.key_matches("-42"));
+        assert!(!by_id.key_matches("42"));
+        assert!(!by_id.key_matches("#3"));
+        assert_eq!(by_id.key(), "-42");
+        let by_index = layer("", None, 12);
+        assert!(by_index.key_matches("#12"));
+        assert!(!by_index.key_matches("#012"));
+        assert!(!by_index.key_matches("12"));
+        assert_eq!(by_index.key(), "#12");
+        let mut dup = layer("Clock", Some(7), 3);
+        dup.dup_key = Some("Clock #2".into());
+        assert!(dup.key_matches("Clock #2"));
+        assert!(!dup.key_matches("Clock"));
+    }
 }

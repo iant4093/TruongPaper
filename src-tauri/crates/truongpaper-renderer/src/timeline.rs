@@ -11,18 +11,78 @@
 //! `c0`, `c1`, `c2` are the x/y/z channels (scalars use `c0` only). While an animation exists the
 //! property's live value is the animation sample, not `value` (Wallpaper Engine shows `value` only
 //! in the editor). Semantics implemented here:
-//! - `mode`: `"loop"` wraps, `"mirror"` ping-pongs, `"single"` plays once and holds the last key.
-//! - `startpaused`: the animation waits for a script `play()`, so it holds frame 0.
-//! - Between keys the value follows a cubic Bezier through each key's `front` / `back` handle
-//!   (`y` offsets in value units); disabled handles are flat.
+//! - `mode`: `"loop"` wraps, `"mirror"` ping-pongs, `"single"` plays once and holds the last key,
+//!   `"timeofday"` maps the local time of day onto the timeline length.
+//! - `startpaused`: the animation waits for a script `play()`, so it holds frame 0
+//!   (see [`Timeline::play`] / [`Timeline::pause`] / [`Timeline::set_frame`]).
+//! - Between keys the value follows a cubic Bezier through each key's `front` / `back` handle.
+//!   In WE's stored form a handle's `x` spans half a segment (front control at
+//!   `0.5 * front_x`, back control at `1 + 0.5 * back_x`) and its `y` is a value offset
+//!   from its key. A disabled handle is stored as `(0, 0)` at its key, so the control
+//!   point is the key point itself. The curve parameter is solved numerically for the
+//!   segment's time fraction. A key flagged `step` holds the previous key's value until
+//!   its own frame, then jumps.
+//! - `wraploop`: a looping segment blends the last key back into the first across the wrap.
+//! - `relative` (timeline option or per-key): key values are offsets from the property's bound
+//!   base value, applied by [`Timeline::sample_with_base`].
 use crate::json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Key {
     frame: f32,
     value: f32,
-    front: f32,
-    back: f32,
+    front_x: f32,
+    front_y: f32,
+    front_enabled: bool,
+    back_x: f32,
+    back_y: f32,
+    back_enabled: bool,
+    relative: bool,
+    /// `step` key: the segment ending here holds the previous value until this frame.
+    step: bool,
+}
+
+/// Play/pause clock state (interior mutability so the `&self` sampling API can
+/// support script `play()`/`pause()`/`setFrame()` after a `startpaused` load).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlayState {
+    playing: bool,
+    /// Once play/pause/set_frame has been called, sampling is stateful-clock based
+    /// instead of a pure function of the seconds argument.
+    stateful: bool,
+    /// Effective seconds currently shown while paused (frozen). `None`
+    /// until a sample (or a pause/set with a value) establishes one: a
+    /// finite `0.0` default made `pause()` before the first TimeOfDay
+    /// sample freeze at midnight instead of falling back to the sampled
+    /// wall-clock frame.
+    frozen: Option<f32>,
+    /// Accumulated effective seconds while playing.
+    offset: f32,
+    /// Last `seconds` argument seen (NaN before the first sample).
+    last: f32,
+    /// Last frame actually shown by a playing TimeOfDay sample (NaN before
+    /// the first): `pause()` freezes there instead of recomputing from the
+    /// system clock, which need not be the host wall clock the sample used.
+    last_wall_frame: f32,
+}
+
+impl Key {
+    /// A channel with no keys: samples as NaN so consumers keep that slot's current value
+    /// instead of shifting a later channel into it.
+    fn missing() -> Self {
+        Self {
+            frame: 0.0,
+            value: f32::NAN,
+            front_x: 0.0,
+            front_y: 0.0,
+            front_enabled: false,
+            back_x: 0.0,
+            back_y: 0.0,
+            back_enabled: false,
+            relative: false,
+            step: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +90,7 @@ pub enum TimelineMode {
     Loop,
     Mirror,
     Single,
+    TimeOfDay,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,46 +101,97 @@ pub struct Timeline {
     pub length: f32,
     pub mode: TimelineMode,
     pub start_paused: bool,
+    /// Key values are offsets from the bound base value (see [`Timeline::sample_with_base`]).
+    pub relative: bool,
+    /// Loop mode blends the last key back into the first instead of jumping.
+    pub wrap_loop: bool,
+    play_state: std::cell::Cell<PlayState>,
 }
 
-fn handle_y(v: Option<&Value>) -> f32 {
+fn handle_parts(v: Option<&Value>) -> (bool, f32, f32) {
     match v {
-        Some(h) if h.get("enabled").and_then(Value::as_bool) != Some(false) => {
-            h.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32
+        // A present handle without an `enabled` flag counts as enabled (older files).
+        Some(h) => {
+            let enabled = h.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            if !enabled {
+                // Disabled handle coordinates are never read by the
+                // sampler, so an overflowing x/y (finite f64, infinite
+                // f32) must not invalidate the whole key: sanitise them
+                // to 0 independently of key validity. (Enabled handles
+                // keep the overflow, and the key filter below drops
+                // those keys as before.)
+                (false, 0.0, 0.0)
+            } else {
+                (
+                    true,
+                    h.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                    h.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                )
+            }
         }
-        _ => 0.0,
+        None => (false, 0.0, 0.0),
     }
+}
+
+fn bool_option(v: Option<&Value>, key: &str) -> bool {
+    v.and_then(|o| o.get(key))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 impl Timeline {
     /// Parses the `animation` object of a bound property; `None` when it has no usable keys.
     pub fn parse(anim: &Value) -> Option<Self> {
-        let mut channels = Vec::new();
+        let mut parsed: Vec<Option<Vec<Key>>> = Vec::new();
         for c in ["c0", "c1", "c2", "c3"] {
-            let Some(keys) = anim.get(c).and_then(Value::as_array) else {
-                break;
-            };
-            let mut keys: Vec<Key> = keys
-                .iter()
-                .filter_map(|k| {
-                    Some(Key {
-                        frame: k.get("frame")?.as_f64()? as f32,
-                        value: k.get("value")?.as_f64()? as f32,
-                        front: handle_y(k.get("front")),
-                        back: handle_y(k.get("back")),
+            let keys: Option<Vec<Key>> = anim.get(c).and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(|k| {
+                        let (front_enabled, front_x, front_y) = handle_parts(k.get("front"));
+                        let (back_enabled, back_x, back_y) = handle_parts(k.get("back"));
+                        Some(Key {
+                            frame: k.get("frame")?.as_f64()? as f32,
+                            value: k.get("value")?.as_f64()? as f32,
+                            front_x,
+                            front_y,
+                            front_enabled,
+                            back_x,
+                            back_y,
+                            back_enabled,
+                            relative: k.get("relative").and_then(Value::as_bool).unwrap_or(false),
+                            step: k.get("step").and_then(Value::as_bool).unwrap_or(false),
+                        })
                     })
-                })
-                .filter(|k| k.frame.is_finite() && k.value.is_finite())
-                .collect();
-            if keys.is_empty() {
-                break;
+                    .filter(|k| {
+                        k.frame.is_finite()
+                            && k.value.is_finite()
+                            && k.front_x.is_finite()
+                            && k.front_y.is_finite()
+                            && k.back_x.is_finite()
+                            && k.back_y.is_finite()
+                    })
+                    .collect()
+            });
+            match keys {
+                Some(mut keys) if !keys.is_empty() => {
+                    keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+                    parsed.push(Some(keys));
+                }
+                // A missing/empty channel does not end the parse: later channels keep
+                // their slots (padded with a NaN channel below).
+                _ => parsed.push(None),
             }
-            keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
-            channels.push(keys);
         }
-        if channels.is_empty() {
+        while parsed.last().is_some_and(Option::is_none) {
+            parsed.pop();
+        }
+        if parsed.is_empty() {
             return None;
         }
+        let channels: Vec<Vec<Key>> = parsed
+            .into_iter()
+            .map(|c| c.unwrap_or_else(|| vec![Key::missing()]))
+            .collect();
         let opts = anim.get("options");
         let num = |k: &str| {
             opts.and_then(|o| o.get(k))
@@ -92,73 +204,576 @@ impl Timeline {
             .filter_map(|c| c.last())
             .map(|k| k.frame)
             .fold(0.0f32, f32::max);
-        let mode = match opts.and_then(|o| o.get("mode")).and_then(Value::as_str) {
-            Some("single") => TimelineMode::Single,
-            Some("mirror") => TimelineMode::Mirror,
+        let mode_raw = opts
+            .and_then(|o| o.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mode_norm: String = mode_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let mode = match mode_norm.as_str() {
+            "single" => TimelineMode::Single,
+            "mirror" => TimelineMode::Mirror,
+            _ if mode_norm.contains("time") && mode_norm.contains("day") => TimelineMode::TimeOfDay,
+            _ if mode_norm == "timeofday" || mode_norm == "daytime" => TimelineMode::TimeOfDay,
             _ => TimelineMode::Loop,
         };
+        let relative = bool_option(opts, "relative") || bool_option(Some(anim), "relative");
+        let wrap_loop = bool_option(opts, "wraploop") || bool_option(Some(anim), "wraploop");
+        let explicit_length = num("length");
+        let length = explicit_length.unwrap_or_else(|| last_key.max(1.0));
+        let start_paused = opts
+            .and_then(|o| o.get("startpaused"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut channels = channels;
+        // WE wraploop load fix-up (only with an explicit length, which defines the
+        // wrap point): drop keys past the length, make the key at the length carry
+        // the first key's value, and give that synthetic/overwritten end key a back
+        // handle of `-first.front` so the wrap segment is continuous.
+        // The wraploop fix-up rewrites keys around the wrap point, which only exists
+        // in Loop mode; Single/Mirror/TimeOfDay timelines keep their keys untouched.
+        if wrap_loop && mode == TimelineMode::Loop {
+            if let Some(len) = explicit_length {
+                for keys in &mut channels {
+                    if keys.first().is_none_or(|k| k.value.is_nan()) {
+                        continue;
+                    }
+                    let original = keys.clone();
+                    keys.retain(|k| k.frame <= len);
+                    if keys.is_empty() {
+                        *keys = original;
+                        continue;
+                    }
+                    let first = keys[0];
+                    // The length key is a full clone of the first key (front handles,
+                    // step flag and all), adjusted in place — copying only value/back
+                    // left the overwritten key's own front handle/step/frame data.
+                    let mut end_key = first;
+                    end_key.frame = len;
+                    end_key.value = first.value;
+                    end_key.back_x = -first.front_x;
+                    end_key.back_y = -first.front_y;
+                    end_key.back_enabled = first.front_enabled;
+                    match keys.last_mut() {
+                        Some(last) if last.frame == len => {
+                            *last = end_key;
+                        }
+                        _ => {
+                            keys.push(end_key);
+                        }
+                    }
+                }
+            }
+        }
         Some(Self {
             channels,
             fps: num("fps").unwrap_or(30.0),
-            length: num("length").unwrap_or(last_key.max(1.0)),
+            length,
             mode,
-            start_paused: opts
-                .and_then(|o| o.get("startpaused"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            start_paused,
+            relative,
+            wrap_loop,
+            play_state: std::cell::Cell::new(PlayState {
+                playing: !start_paused,
+                stateful: false,
+                frozen: None,
+                offset: 0.0,
+                last: f32::NAN,
+                last_wall_frame: f32::NAN,
+            }),
         })
     }
 
     /// Timeline frame shown `seconds` after the scene started.
     pub fn frame_at(&self, seconds: f32) -> f32 {
-        if self.start_paused || !seconds.is_finite() {
-            return 0.0;
+        self.frame_at_wall(seconds, None)
+    }
+
+    /// Starts (or resumes) playback — the script `play()` counterpart for a
+    /// `startpaused` timeline. Resuming continues from the frozen frame; callers
+    /// are expected to sample regularly (as `step_animations` does each frame).
+    pub fn play(&self) {
+        let mut s = self.play_state.get();
+        s.stateful = true;
+        s.playing = true;
+        self.play_state.set(s);
+    }
+
+    /// Freezes playback at the currently shown frame (script `pause()`).
+    pub fn pause(&self) {
+        let mut s = self.play_state.get();
+        s.stateful = true;
+        // Already paused (an earlier `pause()`, a `set_frame()`, or a
+        // start-paused timeline): the shown frame is the recorded frozen one.
+        // Recomputing it from the wall clock (the TimeOfDay branch below) would
+        // jump the held frame to *now* instead of holding what is on screen.
+        if !s.playing {
+            // Invalidate the sample baseline: the next playing sample
+            // re-baselines at the frozen frame (a paused sample in between
+            // re-records `last`, so regular paused sampling still resumes
+            // by delta, but a long unsampled pause adds no jump).
+            s.last = f32::NAN;
+            self.play_state.set(s);
+            return;
         }
-        let f = seconds.max(0.0) * self.fps;
+        s.playing = false;
+        s.last = f32::NAN;
+        if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0 {
+            // TimeOfDay frames derive from the wall clock, not the elapsed offset:
+            // freezing the offset would hold frame 0 (or a stale value). Freeze
+            // at the last frame actually shown (cached by `frame_at_wall` from
+            // the host wall clock it was sampled with); only when nothing was
+            // ever shown fall back to the current system wall clock.
+            let len = self.length.max(f32::EPSILON);
+            // frame/fps in f64, then clamped: in f32 a huge length over a
+            // tiny fps overflowed the bound to infinity (or the quotient
+            // to inf) before the clamp could apply.
+            let (len64, fps64) = (len as f64, self.fps as f64);
+            s.frozen = Some(if s.last_wall_frame.is_finite() {
+                ((s.last_wall_frame as f64).clamp(0.0, len64) / fps64)
+                    .clamp(0.0, len64 / fps64)
+                    .clamp(0.0, f32::MAX as f64) as f32
+            } else if let Some(frozen) = s.frozen {
+                // No wall frame was ever shown (or `set_frame(non-finite)`
+                // invalidated it): freeze at the recorded frozen frame
+                // instead of jumping to the current system wall clock.
+                (frozen as f64)
+                    .clamp(0.0, len64 / fps64)
+                    .clamp(0.0, f32::MAX as f64) as f32
+            } else {
+                // Never sampled and never frozen at a value: fall back to
+                // the current system wall-clock frame (the finite `0.0`
+                // this used to hit froze the timeline at midnight).
+                let secs = system_time_of_day_seconds() as f64;
+                let frame64 = (secs / 86_400.0 * len64).clamp(0.0, len64);
+                (frame64 / fps64)
+                    .clamp(0.0, len64 / fps64)
+                    .clamp(0.0, f32::MAX as f64) as f32
+            });
+            s.offset = s.frozen.unwrap_or(0.0);
+        } else {
+            s.frozen = Some(s.offset);
+        }
+        self.play_state.set(s);
+    }
+
+    /// Whether the timeline clock is currently advancing.
+    pub fn is_playing(&self) -> bool {
+        self.play_state.get().playing
+    }
+
+    /// Jumps to `frame` and holds it there (script `setFrame()`), until [`Self::play`].
+    pub fn set_frame(&self, frame: f32) {
+        let mut s = self.play_state.get();
+        s.stateful = true;
+        s.playing = false;
+        // A jump invalidates the sample baseline (like `pause()`): the
+        // first playing sample after `play()` baselines at the set frame
+        // instead of adding the delta since a pre-jump sample.
+        s.last = f32::NAN;
+        s.frozen = if self.fps.is_finite() && self.fps > 0.0 && frame.is_finite() {
+            // No one-year cap: frame/fps in f64, saturated to the f32 range.
+            Some(((frame as f64).max(0.0) / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32)
+        } else if frame.is_finite() {
+            Some(0.0)
+        } else if s.frozen.is_some() {
+            // Non-finite frame: freeze at the currently shown/frozen frame
+            // (consistent with `pause()`'s fallback), not a reset to 0.
+            s.frozen
+        } else {
+            None
+        };
+        s.offset = s.frozen.unwrap_or(0.0);
+        // Invalidate any stale wall-clock frame from an earlier TimeOfDay
+        // sample: a `pause()` after `set_frame` + `play()` with no sample in
+        // between must freeze at the set frame, not jump back to the frame
+        // the wall clock last showed before the jump. For a non-finite
+        // frame the shown frame is the frozen one kept above, recorded
+        // back into `last_wall_frame` so a later pause freezes there too.
+        s.last_wall_frame = if frame.is_finite() {
+            frame.max(0.0)
+        } else if self.fps.is_finite() && self.fps > 0.0 && s.frozen.is_some() {
+            ((s.frozen.unwrap_or(0.0) as f64 * self.fps as f64)
+                .clamp(0.0, self.length.max(f32::EPSILON) as f64)
+                .clamp(0.0, f32::MAX as f64)) as f32
+        } else {
+            f32::NAN
+        };
+        self.play_state.set(s);
+    }
+
+    /// Effective elapsed seconds for sampling, honouring the play-state clock.
+    /// Before any play/pause/set_frame call this is the legacy stateless mapping
+    /// (`seconds` itself, or 0 for a start-paused timeline) while still tracking
+    /// the last-seen seconds so a later `play()` resumes smoothly.
+    fn effective_seconds(&self, seconds: f32) -> f32 {
+        let mut s = self.play_state.get();
+        if !s.stateful {
+            if seconds.is_finite() {
+                s.last = seconds;
+                if s.playing {
+                    s.offset = seconds.max(0.0);
+                    s.frozen = Some(s.offset);
+                }
+            }
+            // A non-finite sample holds the frozen frame (the last finite
+            // sample's time, tracked in `frozen` above), never frame 0 via
+            // the non-finite mapping in `frame_at_wall`.
+            let effective = if s.playing && seconds.is_finite() {
+                seconds
+            } else {
+                s.frozen.unwrap_or(0.0)
+            };
+            self.play_state.set(s);
+            return effective;
+        }
+        if !seconds.is_finite() {
+            return s.frozen.unwrap_or(0.0);
+        }
+        if s.last.is_finite() {
+            if s.playing {
+                // Clamp the accumulated clock to the f32 range: a huge `seconds`
+                // delta must not overflow the f32 offset to infinity.
+                s.offset = (s.offset as f64 + (seconds - s.last).max(0.0) as f64)
+                    .clamp(0.0, f32::MAX as f64) as f32;
+                s.frozen = Some(s.offset);
+            }
+        }
+        // First sample after play/pause/set_frame with no prior sample
+        // (`last` still NaN): baseline at the frozen frame — the absolute
+        // `seconds` only becomes the `last` reference below, it is not
+        // added to the offset (that jumped the timeline by the whole
+        // scene-elapsed time on the first frame after `play()`).
+        s.last = seconds;
+        self.play_state.set(s);
+        s.frozen.unwrap_or(0.0)
+    }
+
+    /// Like [`Self::frame_at`], with an explicit wall-clock seconds-of-day for
+    /// `TimeOfDay` timelines (the scene host passes its local clock when it has
+    /// one; otherwise the local system clock is used).
+    pub fn frame_at_wall(&self, seconds: f32, wall_seconds_of_day: Option<f32>) -> f32 {
         let len = self.length.max(f32::EPSILON);
         match self.mode {
-            TimelineMode::Single => f.min(len),
-            TimelineMode::Loop => f.rem_euclid(len),
-            TimelineMode::Mirror => {
-                let p = f.rem_euclid(2.0 * len);
-                if p > len {
-                    2.0 * len - p
-                } else {
-                    p
+            TimelineMode::TimeOfDay => {
+                let s = self.play_state.get();
+                if !s.playing {
+                    // Start-paused (never played) or explicitly paused/set: hold.
+                    return if s.stateful {
+                        // frozen (seconds) × fps in f64, then clamped: the
+                        // f32 product overflowed to infinity for a huge
+                        // frozen/fps pair before the clamp bound applied.
+                        (s.frozen.unwrap_or(0.0) as f64 * self.fps as f64)
+                            .clamp(0.0, len as f64)
+                            .clamp(0.0, f32::MAX as f64) as f32
+                    } else {
+                        0.0
+                    };
                 }
+                let secs = wall_seconds_of_day
+                    .filter(|s| s.is_finite())
+                    .map(|s| s.rem_euclid(86_400.0))
+                    .unwrap_or_else(system_time_of_day_seconds);
+                // f64 → f32 saturating: the frame and the stored frozen
+                // seconds are computed in f64 and clamped into the finite
+                // f32 range instead of overflowing to infinity for a huge
+                // length.
+                let frame64 = (secs as f64 / 86_400.0 * len as f64).clamp(0.0, len as f64);
+                let frame = frame64.clamp(0.0, f32::MAX as f64) as f32;
+                // Cache the shown frame so a later `pause()` freezes exactly
+                // what is on screen (the host wall clock may differ from the
+                // system clock `pause()` would otherwise recompute from).
+                // `frozen` tracks it too (in seconds), so every pause path —
+                // including after `last_wall_frame` is invalidated — freezes
+                // at the shown frame.
+                let mut s = s;
+                s.last_wall_frame = frame;
+                if self.fps.is_finite() && self.fps > 0.0 {
+                    s.frozen = Some((frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32);
+                }
+                self.play_state.set(s);
+                frame
+            }
+            _ => {
+                let mut effective = self.effective_seconds(seconds);
+                if !effective.is_finite() {
+                    // Hold the frozen frame rather than frame 0.
+                    let frozen = self.play_state.get().frozen;
+                    effective = frozen.filter(|f| f.is_finite()).unwrap_or(0.0);
+                }
+                // f64 frame math: `effective * fps` in f32 overflowed to
+                // infinity for huge (finite) elapsed times, and
+                // `rem_euclid` of infinity is NaN (frame 0).
+                let f = if self.fps.is_finite() && self.fps > 0.0 {
+                    effective.max(0.0) as f64 * self.fps as f64
+                } else {
+                    0.0
+                };
+                let len64 = len as f64;
+                let result = match self.mode {
+                    TimelineMode::Single => f.min(len64),
+                    TimelineMode::Loop => {
+                        if len64.is_finite() && len64 > 0.0 {
+                            f.rem_euclid(len64)
+                        } else {
+                            0.0
+                        }
+                    }
+                    TimelineMode::Mirror => {
+                        if len64.is_finite() && len64 > 0.0 {
+                            let p = f.rem_euclid(2.0 * len64);
+                            if p > len64 {
+                                2.0 * len64 - p
+                            } else {
+                                p
+                            }
+                        } else {
+                            0.0
+                        }
+                    }
+                    TimelineMode::TimeOfDay => unreachable!(),
+                };
+                result.clamp(0.0, f32::MAX as f64) as f32
             }
         }
     }
 
     /// Channel values (`[x]`, `[x, y]` or `[x, y, z]`) `seconds` after the scene started.
+    /// Relative timelines add their offsets to a zero base here; use
+    /// [`Self::sample_with_base`] when the bound base value is known.
     pub fn sample(&self, seconds: f32) -> Vec<f32> {
-        let frame = self.frame_at(seconds);
+        self.sample_at(seconds, None, None)
+    }
+
+    /// Like [`Self::sample`], adding `base[i]` to channel `i` for relative timelines/keys.
+    pub fn sample_with_base(&self, seconds: f32, base: &[f32]) -> Vec<f32> {
+        self.sample_at(seconds, Some(base), None)
+    }
+
+    /// [`Self::sample_with_base`] with an explicit wall-clock seconds-of-day.
+    pub fn sample_at(
+        &self,
+        seconds: f32,
+        base: Option<&[f32]>,
+        wall_seconds_of_day: Option<f32>,
+    ) -> Vec<f32> {
+        let frame = self.frame_at_wall(seconds, wall_seconds_of_day);
+        let wrap = self.wrap_loop && self.mode == TimelineMode::Loop;
         self.channels
             .iter()
-            .map(|keys| sample_channel(keys, frame))
+            .enumerate()
+            .map(|(i, keys)| {
+                let b = base
+                    .and_then(|b| b.get(i).copied())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                sample_channel(keys, frame, wrap, self.length, b, self.relative)
+            })
             .collect()
     }
 }
 
-fn sample_channel(keys: &[Key], frame: f32) -> f32 {
-    let first = keys[0];
-    if frame <= first.frame {
-        return first.value;
+/// Local seconds of day via the system timezone (chrono `Local`), used when a
+/// `TimeOfDay` timeline is sampled without an explicit wall clock. Hosts with
+/// their own clock can still pass it via [`Timeline::frame_at_wall`].
+fn system_time_of_day_seconds() -> f32 {
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    (now.hour() * 3600 + now.minute() * 60 + now.second()) as f32 + now.nanosecond() as f32 / 1e9
+}
+
+fn effective_value(k: &Key, base: f64, timeline_relative: bool) -> f64 {
+    if timeline_relative || k.relative {
+        k.value as f64 + base
+    } else {
+        k.value as f64
     }
-    for pair in keys.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if frame <= b.frame {
-            let span = b.frame - a.frame;
-            if span <= f32::EPSILON {
-                return b.value;
+}
+
+fn clamp_f32(v: f64) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+    }
+}
+
+fn cubic(p0: f64, p1: f64, p2: f64, p3: f64, s: f64) -> f64 {
+    let u = 1.0 - s;
+    u * u * u * p0 + 3.0 * u * u * s * p1 + 3.0 * u * s * s * p2 + s * s * s * p3
+}
+
+fn cubic_deriv(p0: f64, p1: f64, p2: f64, p3: f64, s: f64) -> f64 {
+    let u = 1.0 - s;
+    3.0 * u * u * (p1 - p0) + 6.0 * u * s * (p2 - p1) + 3.0 * s * s * (p3 - p2)
+}
+
+/// Solves `x(s) = t` for the cubic Bezier parameter `s` in `[0, 1]` (Newton, with a
+/// scan+bisect fallback for non-monotonic control points).
+fn solve_bezier_param(x0: f64, x1: f64, x2: f64, x3: f64, t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let mut s = t;
+    for _ in 0..16 {
+        let err = cubic(x0, x1, x2, x3, s) - t;
+        if err.abs() < 1e-6 {
+            return s;
+        }
+        let d = cubic_deriv(x0, x1, x2, x3, s);
+        if !d.is_finite() || d.abs() < 1e-9 {
+            break;
+        }
+        s = (s - err / d).clamp(0.0, 1.0);
+    }
+    if (cubic(x0, x1, x2, x3, s) - t).abs() < 1e-4 {
+        return s;
+    }
+    let steps = 32;
+    let mut prev = (0.0f64, cubic(x0, x1, x2, x3, 0.0) - t);
+    let mut best = (f64::INFINITY, s);
+    for i in 1..=steps {
+        let si = i as f64 / steps as f64;
+        let fi = cubic(x0, x1, x2, x3, si) - t;
+        if fi.abs() < best.0 {
+            best = (fi.abs(), si);
+        }
+        if prev.1 == 0.0 {
+            return prev.0;
+        }
+        if fi != 0.0 && prev.1.signum() != fi.signum() {
+            let (mut lo, mut hi) = (prev.0, si);
+            let mut flo = prev.1;
+            for _ in 0..32 {
+                let mid = (lo + hi) * 0.5;
+                let fm = cubic(x0, x1, x2, x3, mid) - t;
+                if flo.signum() == fm.signum() {
+                    lo = mid;
+                    flo = fm;
+                } else {
+                    hi = mid;
+                }
             }
-            let t = (frame - a.frame) / span;
-            let u = 1.0 - t;
-            let (p0, p1, p2, p3) = (a.value, a.value + a.front, b.value + b.back, b.value);
-            return u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3;
+            return (lo + hi) * 0.5;
+        }
+        prev = (si, fi);
+    }
+    best.1
+}
+
+/// Value on the segment `a -> b` at `frame`, through both keys' Bezier handles.
+fn sample_segment(a: &Key, b: &Key, frame: f64, base: f64, timeline_relative: bool) -> f32 {
+    let (a_frame, b_frame) = (a.frame as f64, b.frame as f64);
+    let span = b_frame - a_frame;
+    let (v0, v3) = (
+        effective_value(a, base, timeline_relative),
+        effective_value(b, base, timeline_relative),
+    );
+    if span <= 0.0 || !span.is_finite() {
+        return clamp_f32(v3);
+    }
+    // A `step` end key holds the previous value until its frame, then jumps.
+    if b.step && frame < b_frame {
+        return clamp_f32(v0);
+    }
+    let t = ((frame - a_frame) / span).clamp(0.0, 1.0);
+    // Control points in (time-fraction, value) space. All arithmetic is f64 so
+    // `value + handle` cannot overflow f32 the way the old f32 sum could; a non-finite
+    // result falls back to the linear interpolation between the keys.
+    // WE stores handle x over a half segment: front control at `0.5 * front_x`,
+    // back control at `1 + 0.5 * back_x`. A disabled handle is stored `(0, 0)` at
+    // its key, so its control point is the key point (time 0/1, key value).
+    let (x1, y1) = if a.front_enabled {
+        (
+            (a.front_x as f64 * 0.5).clamp(-2.0, 3.0),
+            v0 + a.front_y as f64,
+        )
+    } else {
+        (0.0, v0)
+    };
+    let (x2, y2) = if b.back_enabled {
+        (
+            (1.0 + b.back_x as f64 * 0.5).clamp(-2.0, 3.0),
+            v3 + b.back_y as f64,
+        )
+    } else {
+        (1.0, v3)
+    };
+    let s = solve_bezier_param(0.0, x1, x2, 1.0, t);
+    let y = cubic(v0, y1, y2, v3, s);
+    if y.is_finite() {
+        clamp_f32(y)
+    } else {
+        clamp_f32(v0 + (v3 - v0) * t)
+    }
+}
+
+fn sample_channel(
+    keys: &[Key],
+    frame: f32,
+    wrap_loop: bool,
+    length: f32,
+    base: f32,
+    timeline_relative: bool,
+) -> f32 {
+    let first = keys[0];
+    if first.value.is_nan() {
+        // Missing-channel placeholder (see `Key::missing`).
+        return f32::NAN;
+    }
+    let frame = frame as f64;
+    let len = length as f64;
+    // Exact duplicate frame: the LAST key at this frame wins (just past it
+    // interpolation already starts from the last duplicate, so returning
+    // the first duplicate here made the last key's value unreachable at
+    // its own frame).
+    if frame == first.frame as f64 {
+        if let Some(last_dup) = keys.iter().rev().find(|k| k.frame as f64 == frame) {
+            if !std::ptr::eq(last_dup, &keys[0]) {
+                return clamp_f32(effective_value(last_dup, base as f64, timeline_relative));
+            }
         }
     }
-    keys[keys.len() - 1].value
+    if frame < first.frame as f64 {
+        if wrap_loop && first.frame > 0.0 && len > 0.0 {
+            let mut a = *keys.last().unwrap();
+            // Saturate the f64→f32 cast explicitly: a plain `as f32` of an
+            // out-of-range f64 yields ±∞ (float→float casts do not saturate),
+            // which then poisoned the wrap segment's span.
+            a.frame = (a.frame as f64 - len).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+            if (a.frame as f64) < first.frame as f64 {
+                return sample_segment(&a, &first, frame, base as f64, timeline_relative);
+            }
+        }
+        return clamp_f32(effective_value(&first, base as f64, timeline_relative));
+    }
+    for (idx, pair) in keys.windows(2).enumerate() {
+        let (a, b) = (&pair[0], &pair[1]);
+        if frame < b.frame as f64 {
+            return sample_segment(a, b, frame, base as f64, timeline_relative);
+        }
+        if frame == b.frame as f64 {
+            // Exact frame: when a later key duplicates this frame, keep
+            // walking — the last duplicate wins at its own frame (the
+            // zero-span segment into it, or the segment starting at it,
+            // yields its value). Otherwise this segment ends the walk.
+            let later_dup = keys.get(idx + 2).is_some_and(|k| k.frame as f64 == frame);
+            if later_dup {
+                continue;
+            }
+            return sample_segment(a, b, frame, base as f64, timeline_relative);
+        }
+    }
+    let last = keys[keys.len() - 1];
+    if wrap_loop && len > last.frame as f64 {
+        let mut b = first;
+        b.frame = (b.frame as f64 + len).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+        if (b.frame as f64) > last.frame as f64 {
+            return sample_segment(&last, &b, frame, base as f64, timeline_relative);
+        }
+    }
+    clamp_f32(effective_value(&last, base as f64, timeline_relative))
 }
 
 #[cfg(test)]
@@ -205,8 +820,11 @@ mod tests {
             r#"{{ {keys}, "options": {{ "fps": 10, "length": 10, "mode": "mirror" }} }}"#
         ));
         assert!((mi.sample(1.5)[0] - 5.0).abs() < 1e-3);
-        // Frame 18 mirrors to frame 2; flat handles ease: 3*0.8*0.2^2*10 + 0.2^3*10 = 1.04.
-        assert!((mi.sample(1.8)[0] - 1.04).abs() < 1e-3);
+        // No handles: WE stores disabled handles as (0, 0) at their keys, so both
+        // control points sit on the keys; x and y then share the same easing in the
+        // curve parameter, which cancels — the segment is still linear in time
+        // (frame 2 of 0->10 over frames 0..10 is 2.0).
+        assert!((mi.sample(1.8)[0] - 2.0).abs() < 1e-3);
     }
 
     #[test]
@@ -221,6 +839,194 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert!((v[0] - 0.5).abs() < 1e-3);
         assert!(v[1] > 5.0, "front handle lifts the curve: {}", v[1]);
+    }
+
+    #[test]
+    fn enabled_handle_x_is_a_time_fraction() {
+        // Front handle at x=0.25 (a quarter of the segment in time) with a big y lift:
+        // early in the segment the lifted control point already dominates.
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0, "front": { "enabled": true, "x": 0.25, "y": 10 } },
+                         { "frame": 10, "value": 0 } ],
+            "options": { "fps": 10, "length": 10, "mode": "single" } }"#,
+        );
+        let early = t.sample(0.25)[0];
+        assert!(early > 3.0, "early handle lifts early: {early}");
+        assert_eq!(t.sample(0.0)[0], 0.0);
+        assert_eq!(t.sample(1.0)[0], 0.0);
+    }
+
+    #[test]
+    fn wraploop_blends_last_into_first() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 10 } ],
+            "options": { "fps": 10, "length": 20, "mode": "loop", "wraploop": true } }"#,
+        );
+        // Frame 15 is halfway from the last key (10 at frame 10) back to the first (0 at 20).
+        assert!(
+            (t.sample(1.5)[0] - 5.0).abs() < 1e-3,
+            "{}",
+            t.sample(1.5)[0]
+        );
+        let plain = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 10 } ],
+            "options": { "fps": 10, "length": 20, "mode": "loop" } }"#,
+        );
+        assert_eq!(plain.sample(1.5)[0], 10.0);
+    }
+
+    #[test]
+    fn relative_keys_add_the_base_value() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 1 }, { "frame": 10, "value": 3 } ],
+            "options": { "fps": 10, "length": 10, "mode": "single", "relative": true } }"#,
+        );
+        assert!((t.sample_with_base(0.5, &[100.0])[0] - 102.0).abs() < 1e-3);
+        assert!((t.sample(0.5)[0] - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn time_of_day_uses_the_wall_clock_not_elapsed() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 100, "value": 100 } ],
+            "options": { "fps": 10, "length": 100, "mode": "timeofday" } }"#,
+        );
+        assert_eq!(t.mode, TimelineMode::TimeOfDay);
+        // Noon is halfway through the day: frame 50 regardless of elapsed seconds.
+        let v = t.sample_at(9999.0, None, Some(43_200.0));
+        assert!((v[0] - 50.0).abs() < 1e-3, "{v:?}");
+    }
+
+    #[test]
+    fn pause_holds_the_last_shown_wall_frame() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 100, "value": 100 } ],
+            "options": { "fps": 10, "length": 100, "mode": "timeofday" } }"#,
+        );
+        // Shown at host noon (frame 50), then paused: the held frame is the
+        // cached shown frame, not whatever the system clock says now.
+        assert_eq!(t.frame_at_wall(0.0, Some(43_200.0)), 50.0);
+        t.pause();
+        assert_eq!(t.frame_at_wall(0.0, Some(0.0)), 50.0);
+        assert_eq!(t.frame_at_wall(5.0, Some(0.0)), 50.0);
+    }
+
+    #[test]
+    fn pause_fallback_and_nonfinite_set_frame_hold_the_shown_frame() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 100, "value": 100 } ],
+            "options": { "fps": 10, "length": 100, "mode": "timeofday" } }"#,
+        );
+        assert_eq!(t.frame_at_wall(0.0, Some(43_200.0)), 50.0);
+        // No wall frame cached (invalidated): pause freezes at `frozen`
+        // (the shown frame), not the current system wall clock.
+        let mut s = t.play_state.get();
+        s.last_wall_frame = f32::NAN;
+        t.play_state.set(s);
+        t.pause();
+        assert_eq!(t.frame_at_wall(0.0, Some(0.0)), 50.0);
+        // `set_frame(NaN)` likewise holds the shown frame, through a
+        // play/pause cycle with no sample in between.
+        t.set_frame(f32::NAN);
+        assert_eq!(t.frame_at_wall(0.0, Some(0.0)), 50.0);
+        t.play();
+        t.pause();
+        assert_eq!(t.frame_at_wall(0.0, Some(0.0)), 50.0);
+    }
+
+    #[test]
+    fn missing_middle_channel_keeps_its_slot() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 1 }, { "frame": 10, "value": 1 } ],
+                "c2": [ { "frame": 0, "value": 7 }, { "frame": 10, "value": 7 } ],
+            "options": { "fps": 10, "length": 10, "mode": "single" } }"#,
+        );
+        let v = t.sample(0.5);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], 1.0);
+        assert!(
+            v[1].is_nan(),
+            "missing channel must not shift c2 into y: {v:?}"
+        );
+        assert_eq!(v[2], 7.0);
+    }
+
+    #[test]
+    fn overflowing_bezier_handle_drops_the_key() {
+        // 1e39 is a finite f64 but overflows f32 in the handle cast: the key must be
+        // dropped instead of poisoning every later sample with infinity.
+        let t = Timeline::parse(
+            &Value::parse(
+                r#"{ "c0": [ { "frame": 0, "value": 0, "front": { "enabled": true, "y": 1e39 } },
+                            { "frame": 10, "value": 1 } ],
+                     "options": { "fps": 10, "length": 10, "mode": "single" } }"#,
+            )
+            .unwrap(),
+        )
+        .expect("second key remains");
+        assert!(t.sample(0.5).iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn value_plus_handle_overflow_falls_back_finite() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 3e38, "front": { "enabled": true, "x": 0.5, "y": 3e38 } },
+                        { "frame": 10, "value": 0 } ],
+            "options": { "fps": 10, "length": 10, "mode": "single" } }"#,
+        );
+        assert!(
+            t.sample(0.5).iter().all(|v| v.is_finite()),
+            "{:?}",
+            t.sample(0.5)
+        );
+    }
+
+    #[test]
+    fn step_key_holds_the_previous_value_until_its_frame() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 3 }, { "frame": 10, "value": 7, "step": true },
+                         { "frame": 20, "value": 7 } ],
+            "options": { "fps": 10, "length": 20, "mode": "single" } }"#,
+        );
+        assert_eq!(t.sample(0.5), vec![3.0]);
+        assert_eq!(t.sample(0.99), vec![3.0]);
+        assert_eq!(t.sample(1.0), vec![7.0]);
+    }
+
+    #[test]
+    fn play_resumes_a_start_paused_timeline_from_frame_zero() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 30, "value": 1 } ],
+            "options": { "fps": 30, "length": 150, "mode": "single", "startpaused": true } }"#,
+        );
+        assert_eq!(t.sample(10.0), vec![0.0]);
+        assert!(!t.is_playing());
+        t.play();
+        assert!(t.is_playing());
+        // Half a second of playback from the frozen frame 0.
+        let v = t.sample(10.5)[0];
+        assert!((v - 0.5).abs() < 1e-3, "{v}");
+        t.pause();
+        assert_eq!(t.sample(20.0), vec![0.5]);
+        t.set_frame(0.0);
+        assert_eq!(t.sample(25.0), vec![0.0]);
+    }
+
+    #[test]
+    fn wraploop_load_fixup_synthesises_the_length_key() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 10 },
+                         { "frame": 99, "value": 99 } ],
+            "options": { "fps": 10, "length": 20, "mode": "loop", "wraploop": true } }"#,
+        );
+        // Frame 19 is 90% from the last real key (10 at frame 10) back to the
+        // synthetic length key (first value 0 at frame 20); the frame-99 key was
+        // dropped at load.
+        assert!(
+            (t.sample(1.9)[0] - 1.0).abs() < 1e-3,
+            "{}",
+            t.sample(1.9)[0]
+        );
     }
 
     #[test]

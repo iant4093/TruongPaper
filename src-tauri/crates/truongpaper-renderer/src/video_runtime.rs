@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use truongpaper_we_formats::ParsedTex;
@@ -114,17 +114,64 @@ impl VideoLoopClock {
             return 0;
         }
         if self.paused || !dt_secs.is_finite() || dt_secs <= 0.0 {
+            // Sanitise even on the early return: a poisoned (non-finite or
+            // negative) preset position must not survive paused/invalid-dt
+            // calls forever just because the clock never advances past here.
+            // A finite position at/past the duration wraps into range too,
+            // so a preset `position >= duration` cannot sit unplayed past
+            // the loop boundary on every paused call.
+            if !self.position_secs.is_finite() || self.position_secs < 0.0 {
+                self.position_secs = 0.0;
+            } else if self.position_secs >= self.duration_secs {
+                let wrapped = self.position_secs.rem_euclid(self.duration_secs);
+                self.position_secs = if wrapped.is_finite() { wrapped } else { 0.0 };
+            }
             return 0;
         }
-        let advanced =
-            self.position_secs.max(0.0) + dt_secs * f64::from(clamp_playback_speed(speed));
+        // Guarded arithmetic: a non-finite/subnormal preset position, a huge
+        // `dt` product overflowing to infinity, or a subnormal duration
+        // dividing to infinity all used to leave `position` as NaN
+        // (inf - inf*duration), poisoning the clock. The base is sanitised,
+        // an overflowing advance restarts at 0 with saturated wraps, and
+        // the final position is re-checked finite with NaN collapsing to 0.
+        let base = if self.position_secs.is_finite() {
+            self.position_secs.max(0.0)
+        } else {
+            0.0
+        };
+        // Normalise a preset position at/past the duration *before*
+        // advancing: the preset excess is discarded silently (like the
+        // paused branch above), so the wrap count below only counts wraps
+        // this advance actually causes.
+        let base = if base >= self.duration_secs {
+            let wrapped = base.rem_euclid(self.duration_secs);
+            if wrapped.is_finite() {
+                wrapped
+            } else {
+                0.0
+            }
+        } else {
+            base
+        };
+        let advanced = base + dt_secs * f64::from(clamp_playback_speed(speed));
+        if !advanced.is_finite() {
+            self.position_secs = 0.0;
+            return u32::MAX;
+        }
         let wraps = (advanced / self.duration_secs).floor();
+        if !wraps.is_finite() {
+            // Finite advance over a (subnormal) duration whose wrap count
+            // overflowed f64: the remainder is still well-defined.
+            let position = advanced.rem_euclid(self.duration_secs);
+            self.position_secs = if position.is_finite() { position } else { 0.0 };
+            return u32::MAX;
+        }
         let mut position = advanced - wraps * self.duration_secs;
         // Guard against `advanced` landing a hair below a multiple of the duration.
         if position >= self.duration_secs || position < 0.0 {
             position = position.rem_euclid(self.duration_secs);
         }
-        self.position_secs = position;
+        self.position_secs = if position.is_finite() { position } else { 0.0 };
         if wraps >= f64::from(u32::MAX) {
             u32::MAX
         } else {
@@ -138,7 +185,25 @@ impl VideoLoopClock {
         if !self.has_valid_duration() || !fps.is_finite() || fps <= 0.0 {
             return 0;
         }
-        (self.position_secs.max(0.0) * fps).floor() as u64
+        let pos = if self.position_secs.is_finite() {
+            self.position_secs.max(0.0)
+        } else {
+            0.0
+        };
+        // Wrap a preset position at/past the duration into the loop, so
+        // the frame index stays within the video instead of reporting a
+        // frame beyond its end.
+        let pos = if pos >= self.duration_secs {
+            let wrapped = pos.rem_euclid(self.duration_secs);
+            if wrapped.is_finite() {
+                wrapped
+            } else {
+                0.0
+            }
+        } else {
+            pos
+        };
+        (pos * fps).floor() as u64
     }
 
     /// Seeks back to the start (used when a new wallpaper replaces the current one).
@@ -156,23 +221,111 @@ pub fn is_mp4_container(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && &bytes[4..8] == b"ftyp"
 }
 
-/// `<wallpaper_dir>/.cache/<sanitized name>.mp4` for a `.tex` virtual path such as
-/// `materials/videos/clip.tex` (-> `materials_videos_clip.mp4`).
+/// Prefixes `_` when `name`'s stem before the first dot is a reserved DOS
+/// device (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`–`COM9`,
+/// `LPT1`–`LPT9`, any case, with leading DOS junk trimmed like the VFS
+/// stem check): a cache file named `con.txt-<hash>.mp4` routes to the CON
+/// device on Windows regardless of the trailing extension, so the
+/// `create_new`/rename in extraction would fail and the layer be skipped.
+/// The underscore keeps the name readable and hash-disambiguated.
+fn prefix_dos_device_stem(name: &str) -> String {
+    // Fold super/subscript digits and fullwidth ASCII to ASCII FIRST
+    // (mirroring the VFS DOS-stem folds: `COM¹`, `ＣＯＭ１` name the
+    // device to those layers), then split the stem at the first dot —
+    // splitting before folding let a fullwidth `．` hide the extension
+    // (`ＣＯＭ１．txt` folded to `COM1.TXT`, never matching `COM1`).
+    let folded: String = name
+        .chars()
+        .map(|c| match c {
+            '\u{2070}' | '\u{2080}' => '0',
+            '\u{00B9}' | '\u{2081}' => '1',
+            '\u{00B2}' | '\u{2082}' => '2',
+            '\u{00B3}' | '\u{2083}' => '3',
+            '\u{2074}'..='\u{2079}' => char::from_digit(c as u32 - 0x2070, 10).unwrap_or(c),
+            '\u{2084}'..='\u{2089}' => char::from_digit(c as u32 - 0x2080, 10).unwrap_or(c),
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            // Windows filename normalization folds U+3002 (ideographic
+            // full stop) and U+FF61 (halfwidth ideographic full stop) to
+            // `.`, so `COM1。txt` names the COM1 device with a `.txt`
+            // extension just like `COM1.txt` — fold them here too or
+            // the stem split missed the device.
+            '\u{3002}' | '\u{FF61}' => '.',
+            c => c,
+        })
+        .collect();
+    let stem_src = folded.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '.' | ','));
+    let stem = stem_src.split('.').next().unwrap_or(stem_src);
+    let stem_upper = stem
+        .trim_matches(|c: char| matches!(c, ' ' | '\t' | '.' | ','))
+        .to_ascii_uppercase();
+    if matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        format!("_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// `<wallpaper_dir>/.cache/<sanitized name>-<path hash>.mp4` for a `.tex` virtual path
+/// such as `materials/videos/clip.tex` (-> `materials_videos_clip-<hash>.mp4`).
 ///
 /// The `.tex` extension is stripped, `/` and `\` become `_`, and `.`/empty segments are dropped.
 /// Returns `None` for an empty name or when any segment is `..`.
 pub fn embedded_mp4_cache_path(wallpaper_dir: &Path, tex_virtual_path: &str) -> Option<PathBuf> {
     let mut segments = Vec::new();
-    for seg in tex_virtual_path.split(['/', '\\']) {
+    // Fail closed on fullwidth forms: `／`/`＼` fold to separators and
+    // `．` to a dot in downstream layers, so `／..／x` or a `．．`
+    // segment must be treated exactly like `/../x` / `..` here — the
+    // ASCII-only split/check let them ride into the cache filename and
+    // escape `.cache/` after that folding.
+    for seg in tex_virtual_path.split(['/', '\\', '\u{FF0F}', '\u{FF3C}']) {
         let seg = seg.trim();
-        match seg {
+        let folded: String = seg
+            .chars()
+            .map(|c| match c {
+                '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+                c => c,
+            })
+            .collect();
+        match folded.as_str() {
             "" | "." => continue,
             ".." => return None,
-            s => segments.push(s),
+            _ => segments.push(seg),
         }
     }
     let mut name = segments.join("_");
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".tex") {
+    // Char-boundary safe suffix check: `name[name.len() - 4..]` panics when byte
+    // len-4 falls inside a multibyte char at the end of the name.
+    if name.len() >= 4
+        && name
+            .get(name.len() - 4..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(".tex"))
+    {
         name.truncate(name.len() - 4);
     }
     // Keep the file name portable (Windows reserves these characters).
@@ -187,7 +340,31 @@ pub fn embedded_mp4_cache_path(wallpaper_dir: &Path, tex_virtual_path: &str) -> 
     if name.is_empty() || name.chars().all(|c| c == '.' || c == '_') {
         return None;
     }
-    Some(wallpaper_dir.join(".cache").join(format!("{name}.mp4")))
+    // The joined name alone is many-to-one (`a/b.tex`, `a_b.tex` and `a/b_c` all sanitize
+    // alike), so two different videos would share one cache file and thrash it. Suffix a
+    // stable FNV-1a hash of the full virtual path to disambiguate.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in tex_virtual_path.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let name = if name.len() > 120 {
+        let mut cut = 120;
+        while !name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        name[..cut].to_string()
+    } else {
+        name
+    };
+    // DOS-device guard on the final cache filename's stem (after
+    // truncation, so the guard sees exactly what is written).
+    let name = prefix_dos_device_stem(&name);
+    Some(
+        wallpaper_dir
+            .join(".cache")
+            .join(format!("{name}-{hash:016x}.mp4")),
+    )
 }
 
 /// Writes the MP4 container embedded in an `FIF_MP4` `.tex` to
@@ -223,25 +400,262 @@ pub fn extract_embedded_tex_mp4(
         )
     })?;
 
+    // The cache lives inside the (untrusted) wallpaper directory: a shipped `.cache`
+    // symlink, a symlinked cache file, or a pre-planted `.mp4.part` symlink must not
+    // redirect the extraction write outside it. Refuse symlinks at every step and
+    // create the temp file with O_EXCL (`create_new`) so it is never followed.
+    refuse_symlink(&path, "cache file")?;
+    if let Some(parent) = path.parent() {
+        match fs::symlink_metadata(parent) {
+            Ok(_) => refuse_symlink(parent, "cache directory")?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent)?;
+                refuse_symlink(parent, "cache directory")?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Sweep stale unique temps left by crashed extractors (`<stem>.mp4.part-*` older
+    // than an hour) so they do not accumulate in the wallpaper's cache dir forever.
+    if let Some(parent) = path.parent() {
+        sweep_stale_part_files(parent);
+    }
+
     if cached_video_matches(&path, bytes) {
         return Ok(Some(path));
     }
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let part = path.with_extension("mp4.part");
-    if let Err(err) = fs::write(&part, bytes).and_then(|_| fs::rename(&part, &path)) {
+    // Unique temp per writer (pid + a process-wide counter + a time mix): two
+    // concurrent extractors of the same texture must not share one `.part` file
+    // (one's rename/cleanup would clobber the other's in-flight write).
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_part = |path: &Path| -> PathBuf {
+        let n = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64 ^ ((d.as_secs()) << 32))
+            .unwrap_or(0);
+        // Same DOS-device guard as the cache filename itself, in case a
+        // caller ever hands this extractor a path built elsewhere.
+        let stem = prefix_dos_device_stem(
+            &path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        path.with_file_name(format!(
+            "{stem}.mp4.part-{}-{n}-{:x}",
+            std::process::id(),
+            mix ^ (n.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ))
+    };
+    let attempt = |part: &Path| -> io::Result<()> {
+        refuse_symlink(part, "cache temp file")?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(part)?;
+        // Identity (dev/ino on Unix) of the temp we created through the O_EXCL handle:
+        // rechecked immediately before the rename so a temp swapped by an attacker
+        // between create and rename is detected rather than renamed into place.
+        let created_id = file.metadata().ok().and_then(|m| file_identity(&m));
+        let result = file.write_all(bytes).and_then(|_| file.flush());
+        drop(file);
+        result?;
+        // Revalidate the anchored paths at rename time: a symlinked cache dir or
+        // cache file swapped in after the first checks must not redirect the
+        // rename outside the cache (check-then-use window).
+        if let Some(parent) = path.parent() {
+            refuse_symlink(parent, "cache directory")?;
+        }
+        refuse_symlink(&path, "cache file")?;
+        refuse_symlink(part, "cache temp file")?;
+        let now_meta = fs::symlink_metadata(part)?;
+        if !now_meta.is_file() || now_meta.len() != bytes.len() as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cache temp file changed during extraction: {}",
+                    part.display()
+                ),
+            ));
+        }
+        if let (Some(created), Some(current)) = (created_id, file_identity(&now_meta)) {
+            if created != current {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "cache temp file swapped during extraction: {}",
+                        part.display()
+                    ),
+                ));
+            }
+        }
+        fs::rename(part, &path)
+    };
+    let part = unique_part(&path);
+    if attempt(&part).is_err() {
         let _ = fs::remove_file(&part);
-        return Err(err);
+        // One retry with a fresh unique name covers a freak collision/invalidation.
+        let part2 = unique_part(&path);
+        if let Err(err) = attempt(&part2) {
+            let _ = fs::remove_file(&part2);
+            return Err(err);
+        }
     }
     tracing::debug!(path = %path.display(), bytes = bytes.len(), "extracted embedded tex mp4");
     Ok(Some(path))
 }
 
+/// (device, inode) identity of a freshly created temp file (Unix; `None` elsewhere,
+/// where the length + symlink rechecks still apply).
+fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Whether `name` is an actual extraction temp file, by the exact
+/// generated shape `<stem>.mp4.part-<pid>-<counter>-<hex>` anchored at
+/// the end of the name (see `unique_part`). A substring test also
+/// matched legitimate final cache files whose stem merely contains
+/// `.mp4.part-` (`<name>-<hash>.mp4`): after an hour the sweep deleted
+/// the live cache entry, and the next extract re-did the whole job.
+fn is_part_temp_name(name: &str) -> bool {
+    let Some(idx) = name.rfind(".mp4.part-") else {
+        return false;
+    };
+    let suffix = &name[idx + ".mp4.part-".len()..];
+    let mut parts = suffix.split('-');
+    let (Some(pid), Some(counter), Some(mix), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(pid)
+        && digits(counter)
+        && !mix.is_empty()
+        && mix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Removes `.mp4.part-*` temps older than an hour from the cache dir. Symlinks are
+/// never followed (the link itself is left alone too).
+fn sweep_stale_part_files(dir: &Path) {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_part_temp_name(name) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .is_ok_and(|m| m.elapsed().is_ok_and(|age| age > MAX_AGE));
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn refuse_symlink(path: &Path, what: &str) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to follow symlink {what}: {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opens the cache file fd-first, without following a symlink and without
+/// ever blocking on a FIFO/device swapped in after the metadata checks
+/// (the `O_NOFOLLOW | O_NONBLOCK` pattern used elsewhere in the crate/app;
+/// raw flag values per platform, as we-formats does for `O_NONBLOCK`).
+/// Non-Unix targets keep the stat-then-open shape — Windows has no FIFO
+/// blocking hazard — with the same handle re-verification in the caller.
+fn open_cached_video_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux: O_NOFOLLOW 0o400000, O_NONBLOCK 0o4000. (0o200000 is
+        // O_DIRECTORY — the old value silently dropped the no-follow
+        // guarantee while still opening regular files fine.)
+        // macOS/BSD: O_NOFOLLOW 0x0100, O_NONBLOCK 0x4.
+        let flags: i32 = if cfg!(target_os = "linux") {
+            0o400000 | 0o4000
+        } else {
+            0x0100 | 0x4
+        };
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+    }
+    #[cfg(not(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    )))]
+    {
+        fs::File::open(path)
+    }
+}
+
 /// Compare in bounded chunks rather than allocating a second copy of a large MP4.
 fn cached_video_matches(path: &Path, bytes: &[u8]) -> bool {
-    let Ok(mut file) = fs::File::open(path) else {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    // Metadata (regular file, exact length) before opening: opening a FIFO or
+    // device path first could block or read unboundedly. The open itself is
+    // fd-first no-follow/non-blocking (`open_cached_video_file`), so a path
+    // swapped after this stat cannot redirect the read or wedge the open;
+    // the handle metadata re-check below is the authoritative verdict.
+    if !fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64) {
+        return false;
+    }
+    let Ok(mut file) = open_cached_video_file(path) else {
         return false;
     };
     if !file
@@ -454,5 +868,25 @@ impl VideoTexture {
             }
             None => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_part_temp_name;
+
+    #[test]
+    fn round19_part_temp_matching_is_exact() {
+        // The generated temp shape: `<stem>.mp4.part-<pid>-<n>-<hex>`.
+        assert!(is_part_temp_name("clip-0123abcd.mp4.part-4242-7-deadbeef"));
+        assert!(is_part_temp_name("a.mp4.part-b.mp4.part-1-2-0"));
+        // Legitimate final cache files merely containing the substring
+        // (always ending `.mp4`) are not temps.
+        assert!(!is_part_temp_name("clip.mp4.part-foo-0123456789abcdef.mp4"));
+        assert!(!is_part_temp_name("clip.mp4.part-"));
+        assert!(!is_part_temp_name("clip.mp4.part-1-2"));
+        assert!(!is_part_temp_name("clip.mp4.part-1-2-xyz"));
+        assert!(!is_part_temp_name("clip.mp4.part-a-b-c"));
+        assert!(!is_part_temp_name("clip.mp4"));
     }
 }

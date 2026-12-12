@@ -27,10 +27,51 @@ pub struct WorkshopPreview {
 }
 
 fn u64_field(details: &serde_json::Value, key: &str) -> Option<u64> {
+    fn float_int(f: f64) -> Option<u64> {
+        // Strict < 2^64: u64::MAX as f64 rounds up to exactly 2^64.
+        (f >= 0.0 && f.fract() == 0.0 && f < 18446744073709551616.0).then_some(f as u64)
+    }
     details.get(key).and_then(|v| {
         v.as_u64()
-            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            .or_else(|| v.as_f64().and_then(float_int))
+            .or_else(|| {
+                let s = v.as_str()?.trim();
+                s.parse::<u64>()
+                    .ok()
+                    .or_else(|| s.parse::<f64>().ok().and_then(float_int))
+            })
     })
+}
+
+/// Recognized `banned` encodings: bool, any nonzero number (`1`, `1.0`, `-1`), or a
+/// trimmed string (`"true"`/`"false"`/`"1"`/`"0"`/numeric). Anything else is `None`.
+fn recognized_banned_flag(value: &serde_json::Value) -> Option<bool> {
+    match value {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .map(|f| f != 0.0)
+            .filter(|_| n.as_f64().is_some_and(|f| f.is_finite())),
+        serde_json::Value::String(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => t
+                    .parse::<i64>()
+                    .ok()
+                    .map(|n| n != 0)
+                    // Float spellings ("0.0"/"1.0"/"-1.0") are numeric too.
+                    .or_else(|| {
+                        t.parse::<f64>()
+                            .ok()
+                            .filter(|f| f.is_finite())
+                            .map(|f| f != 0.0)
+                    }),
+            }
+        }
+        _ => None,
+    }
 }
 
 fn str_field(details: &serde_json::Value, key: &str) -> Option<String> {
@@ -47,27 +88,73 @@ pub fn parse_published_file_details(
         .pointer("/response/publishedfiledetails/0")
         .ok_or_else(|| anyhow!("Missing publishedfiledetails in Steam response"))?;
 
-    // Steam reports `result: 1` for success and e.g. `9` (file not found) otherwise.
-    if let Some(result) = u64_field(details, "result") {
-        if result != 1 {
-            bail!("Workshop item #{workshop_id} was not found (Steam result code {result})");
-        }
+    // Steam reports `result: 1` for success and e.g. `9` (file not found) otherwise. The
+    // field is always sent by the live API, so a missing/malformed value fails closed.
+    let result = u64_field(details, "result")
+        .ok_or_else(|| anyhow!("Steam response for #{workshop_id} has no result code"))?;
+    if result != 1 {
+        bail!("Workshop item #{workshop_id} was not found (Steam result code {result})");
+    }
+    // Banned items answer `result: 1` with `banned: 1`. Like `result` above, the flag
+    // must be present in a recognizable form (bool, number incl. `1.0`/negatives, or a
+    // padded `"true"`/`"1"`/`"false"`/`"0"`/numeric string): missing or unrecognized
+    // fails closed instead of silently treating the item as not banned.
+    let banned = details.get("banned").and_then(recognized_banned_flag);
+    let Some(banned) = banned else {
+        bail!("Steam response for #{workshop_id} has no recognizable banned flag");
+    };
+    if banned {
+        bail!("Workshop item #{workshop_id} is banned on Steam");
     }
 
-    // The response must describe the item that was asked for.
+    // The response must describe the item that was asked for. A float-spelled
+    // string id ("2841928371.0") is canonicalized through the float-int parse
+    // first, so it compares equal to the requested digit id below.
     let returned_id = details.get("publishedfileid").and_then(|v| {
         v.as_str()
-            .map(String::from)
+            .map(|s| {
+                let t = s.trim();
+                if crate::workshop_id::normalize_workshop_id(t).is_some() {
+                    t.to_string()
+                } else {
+                    t.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                        .map(|f| (f as u64).to_string())
+                        .unwrap_or_else(|| t.to_string())
+                }
+            })
             .or_else(|| v.as_u64().map(|n| n.to_string()))
+            .or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                    .map(|f| (f as u64).to_string())
+            })
     });
-    if returned_id.as_deref() != Some(workshop_id) {
+    // Normalize both sides (leading zeros differ between spellings of the same id).
+    let returned_normalized = returned_id
+        .as_deref()
+        .and_then(crate::workshop_id::normalize_workshop_id);
+    let requested_normalized = crate::workshop_id::normalize_workshop_id(workshop_id);
+    if returned_normalized.is_none()
+        || requested_normalized.is_none()
+        || returned_normalized != requested_normalized
+    {
         bail!("Steam returned details for a different Workshop item");
     }
 
-    let consumer_app_id = u64_field(details, "consumer_app_id").unwrap_or(0) as u32;
-    if consumer_app_id != WALLPAPER_ENGINE_APP_ID {
+    // Compare as u64 (no truncation aliasing), and require the item to be a Wallpaper Engine
+    // item proper: collections answer here with creator_app_id 766 and must be rejected.
+    let consumer_app_id = u64_field(details, "consumer_app_id").unwrap_or(0);
+    if consumer_app_id != u64::from(WALLPAPER_ENGINE_APP_ID) {
         bail!(
             "Workshop item #{workshop_id} belongs to AppID {consumer_app_id}, not Wallpaper Engine ({WALLPAPER_ENGINE_APP_ID})"
+        );
+    }
+    let creator_app_id = u64_field(details, "creator_app_id").unwrap_or(0);
+    if creator_app_id != u64::from(WALLPAPER_ENGINE_APP_ID) {
+        bail!(
+            "Workshop item #{workshop_id} is not a Wallpaper Engine item (creator AppID {creator_app_id}); it may be a collection"
         );
     }
 
@@ -76,13 +163,19 @@ pub fn parse_published_file_details(
         .and_then(|t| t.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|item| item.get("tag").and_then(|s| s.as_str()).map(String::from))
+                .filter_map(|item| item.get("tag").and_then(|s| s.as_str()))
+                // Trim padding and drop whitespace-only tag names.
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
                 .collect()
         })
         .unwrap_or_default();
 
     Ok(WorkshopPreview {
-        workshop_id: workshop_id.to_string(),
+        // Store the NORMALIZED id (leading zeros stripped), never the caller's raw
+        // spelling — callers key/dedupe on this and must meet the canonical form.
+        workshop_id: requested_normalized.expect("checked above"),
         title: str_field(details, "title")
             .unwrap_or_else(|| "Untitled Workshop Wallpaper".to_string()),
         description: str_field(details, "description").unwrap_or_default(),
@@ -141,7 +234,9 @@ mod tests {
         json!({"response": {"result": 1, "resultcount": 1, "publishedfiledetails": [{
             "publishedfileid": "2841928371",
             "result": 1,
+            "banned": 0,
             "consumer_app_id": consumer,
+            "creator_app_id": consumer,
             "title": "Neon City",
             "description": "A neon scene",
             "preview_url": "https://images.steamusercontent.com/x/",
@@ -159,6 +254,14 @@ mod tests {
         assert_eq!(p.file_size_bytes, 1_048_576);
         assert_eq!(p.time_updated, 1_700_000_000);
         assert_eq!(p.tags, vec!["Scene", "Anime"]);
+    }
+
+    #[test]
+    fn float_spelled_publishedfileid_matches_the_requested_item() {
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["publishedfileid"] = json!("2841928371.0");
+        let p = parse_published_file_details("2841928371", &body).unwrap();
+        assert_eq!(p.workshop_id, "2841928371");
     }
 
     #[test]
@@ -182,6 +285,65 @@ mod tests {
     }
 
     #[test]
+    fn rejects_banned_collections_and_missing_result() {
+        let mut banned = sample(431960);
+        banned["response"]["publishedfiledetails"][0]["banned"] = json!(1);
+        assert!(parse_published_file_details("2841928371", &banned).is_err());
+        let mut collection = sample(431960);
+        collection["response"]["publishedfiledetails"][0]["creator_app_id"] = json!(766);
+        assert!(parse_published_file_details("2841928371", &collection).is_err());
+        let mut no_result = sample(431960);
+        no_result["response"]["publishedfiledetails"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("result");
+        assert!(parse_published_file_details("2841928371", &no_result).is_err());
+        // Banned encodings fail closed: float 1.0, "true", negatives, padded strings,
+        // and a missing/unrecognized flag are all rejected; "0"/false pass.
+        for bad in [
+            json!(1.0),
+            json!(-1),
+            json!("true"),
+            json!(" 1 "),
+            json!("1.0"),
+            json!("yes"),
+        ] {
+            let mut b = sample(431960);
+            b["response"]["publishedfiledetails"][0]["banned"] = bad.clone();
+            assert!(
+                parse_published_file_details("2841928371", &b).is_err(),
+                "banned={bad} must be rejected"
+            );
+        }
+        for good in [
+            json!(0),
+            json!(0.0),
+            json!(false),
+            json!("0"),
+            json!("0.0"),
+            json!(" false "),
+        ] {
+            let mut b = sample(431960);
+            b["response"]["publishedfiledetails"][0]["banned"] = good.clone();
+            assert!(
+                parse_published_file_details("2841928371", &b).is_ok(),
+                "banned={good} must pass"
+            );
+        }
+        let mut missing_banned = sample(431960);
+        missing_banned["response"]["publishedfiledetails"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("banned");
+        assert!(parse_published_file_details("2841928371", &missing_banned).is_err());
+        // A consumer_app_id that only aliases 431960 after u32 truncation is rejected.
+        let mut alias = sample(431960);
+        alias["response"]["publishedfiledetails"][0]["consumer_app_id"] =
+            json!(u64::from(WALLPAPER_ENGINE_APP_ID) + (1u64 << 32));
+        assert!(parse_published_file_details("2841928371", &alias).is_err());
+    }
+
+    #[test]
     fn rejects_missing_item_and_bad_body() {
         let not_found = json!({"response": {"publishedfiledetails": [{"result": 9}]}});
         assert!(parse_published_file_details("1234567", &not_found).is_err());
@@ -191,7 +353,7 @@ mod tests {
     #[test]
     fn numeric_file_size_and_defaults() {
         let body = json!({"response": {"publishedfiledetails": [
-            {"publishedfileid": 1234567u64, "consumer_app_id": 431960, "file_size": 42}
+            {"publishedfileid": 1234567u64, "result": 1, "consumer_app_id": 431960, "creator_app_id": 431960, "banned": 0, "file_size": 42}
         ]}});
         let p = parse_published_file_details("1234567", &body).unwrap();
         assert_eq!(p.file_size_bytes, 42);

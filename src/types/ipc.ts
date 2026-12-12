@@ -3,7 +3,8 @@
 export type FilterMode = 'all' | 'featured' | 'albums';
 export type WallpaperType = 'photo' | 'scene' | 'video' | 'web' | 'application';
 export type FitMode = 'fill' | 'fit_blur' | 'fit_black' | 'stretch';
-export type TransitionType = 'crossfade' | 'blur_dissolve' | 'liquid_glass';
+/** Includes the legacy spellings the backend renderer still parses (`smooth_crossfade`, `liquid_glass_morph`). */
+export type TransitionType = 'crossfade' | 'smooth_crossfade' | 'blur_dissolve' | 'liquid_glass' | 'liquid_glass_morph';
 
 export interface RuntimeMemoryUsage {
   residentBytes: number;
@@ -28,8 +29,9 @@ export interface SavedAlbum {
   displayName: string;
   albumUrl: string;
   isEnabled: boolean;
-  coverThumbnailUrl?: string;
-  imageCount?: number;
+  /** Backend sends `null` (not absent) when the album has no known cover/count. */
+  coverThumbnailUrl?: string | null;
+  imageCount?: number | null;
   addedAt: number;
 }
 
@@ -49,6 +51,13 @@ export interface PublicCatalogAlbum {
 export interface PhotoStatus {
   filterMode: FilterMode;
   featuredOnly: boolean;
+  /** Raw persisted featured-only preference (unlike the derived `featuredOnly`,
+   *  which the filter mode forces). Optional for back-compat with older backends.
+   *  The backend serializes it camelCase (`featuredOnlyPersisted`); the snake_case
+   *  alias is kept for callers/tests addressing the persisted field by its
+   *  backend name. The store passes the status through unchanged either way. */
+  featuredOnlyPersisted?: boolean;
+  featured_only_persisted?: boolean;
   unusedQueue: PhotoItem[];
   favoritePhotos: PhotoItem[];
   currentPhotoByMonitor: Record<string, PhotoItem | null>;
@@ -73,7 +82,7 @@ export interface ProjectJsonComboOption {
 }
 
 export interface ProjectJsonProperty {
-  type: 'slider' | 'bool' | 'color' | 'combo' | 'text' | 'file' | 'scenetexture' | 'directory' | 'group';
+  type: 'slider' | 'bool' | 'color' | 'combo' | 'text' | 'file' | 'scenetexture' | 'directory' | 'group' | 'groupend' | 'title' | 'textinput' | 'divider' | 'image' | 'usershortcut';
   text?: string;
   value?: string | number | boolean;
   order?: number;
@@ -81,14 +90,33 @@ export interface ProjectJsonProperty {
   max?: number;
   step?: number;
   fraction?: boolean;
+  precision?: number;
   options?: ProjectJsonComboOption[];
   condition?: string;
+  /** `image` entries: the image path/URL and its alignment. */
+  image?: string;
+  url?: string;
+  alignment?: string;
+  /** `divider` entries: rule style and tint. */
+  style?: string;
+  color?: string;
+  hue?: number;
+  /** `text` entries: alert style. */
+  alerttype?: string;
+  /** `file`/`directory` entries: picker file filter / mode. */
+  fileType?: string;
+  mode?: string;
 }
 
+/**
+ * The backend forwards the raw `project.json` document (`{}` when unreadable), so every
+ * field the file does not guarantee is optional and `type` is a plain string — the
+ * normalized `WallpaperItem.type` is the field views should branch on.
+ */
 export interface ProjectJsonSchema {
-  title: string;
-  type: 'scene' | 'video' | 'web' | 'application';
-  file: string;
+  title?: string;
+  type?: string;
+  file?: string;
   preview?: string;
   description?: string;
   tags?: string[];
@@ -134,6 +162,9 @@ export interface WallpaperItem {
 
 export interface BackupSummary {
   settings: boolean;
+  hotkeysSkipped: boolean;
+  autostartSkipped?: boolean;
+  refreshFailures: string[];
   playlists: number;
   favorites: number;
   wallpapers: number;
@@ -189,10 +220,13 @@ export interface MonitorInfo {
   width: number;
   height: number;
   scaleFactor: number;
+  /** Always sent by the backend; this is what the `display_native` fps cap resolves to. */
   refreshRateHz: number;
   isPrimary: boolean;
   isPortrait: boolean;
   userPaused: boolean;
+  /** Smart Pause state ('playing' | 'paused_fullscreen' | ...); seeds the policy badge at load. */
+  policyState?: string;
   activeSource: WallpaperSource;
   activeWallpaperId: string | null;
   /** Per-display output volume 0..1 (multiplies the wallpaper's own volume); omitted = 1. */
@@ -215,6 +249,7 @@ export interface Playlist {
   playlistId: string;
   name: string;
   mode: 'photos_only' | 'workshop_only' | 'mixed';
+  /** `0` = never (manual only), preserved by the backend; other values clamp to 10..86400. */
   intervalSeconds: number;
   items: Array<{ kind: 'photo_api_draw' } | { kind: 'workshop'; wallpaperId: string }>;
   /** Own photo transition; absent follows the Photography setting. */
@@ -238,10 +273,10 @@ export interface AppSettings {
   qualityPreset: 'low' | 'medium' | 'high' | 'ultra';
   pauseOnFullscreen: boolean;
   pauseOnMaximized: boolean;
-  batteryPolicy: 'continue' | 'pause_animations' | 'switch_to_photo';
+  batteryPolicy: 'continue_playing' | 'pause_animations' | 'switch_to_photo';
   launchAtLogin: boolean;
   syncLockScreen: boolean;
-  multiMonitorMode: 'independent' | 'span';
+  multiMonitorMode: 'independent' | 'span' | 'clone';
   /** Global shortcut (Tauri accelerator, e.g. `CmdOrCtrl+Alt+Right`) for Next wallpaper; empty = disabled. */
   nextHotkey: string;
   /** Global shortcut for Pause / Resume all displays; empty = disabled. */
@@ -332,6 +367,9 @@ export const IPC_COMMANDS = [
   'playback_set_paused',
   'playback_next',
   'monitor_set_volume',
+  'application_is_trusted',
+  'application_fingerprint',
+  'application_set_trusted',
   // Playlists, Auto-Updater & Global Settings
   'playlist_list',
   'playlist_save',
@@ -343,6 +381,7 @@ export const IPC_COMMANDS = [
   'runtime_shutdown_for_update',
   'restart_app_after_update',
   'runtime_get_memory_usage',
+  'tray_is_reopenable',
   'backup_export',
   'backup_import',
   'playlist_export',
@@ -364,9 +403,19 @@ export const IPC_EVENTS = [
   'playback://pause-changed',
   'system-power',
   'wallpaper://loaded',
+  'wallpaper://span-unsupported',
+  'monitors://changed',
+  'ui://selected-monitor',
 ] as const;
 
 export type IpcEvent = (typeof IPC_EVENTS)[number];
+
+/** Payload of `wallpaper://span-unsupported`. */
+export interface SpanUnsupportedPayload {
+  monitorId: string;
+  wallpaperId: string | null;
+  message: string;
+}
 
 export type PolicyState =
   | 'playing'
@@ -397,6 +446,9 @@ export interface WallpaperLoadedPayload {
 /** Result of `backup_import`. */
 export interface BackupImportSummary {
   settings: boolean;
+  hotkeysSkipped: boolean;
+  autostartSkipped?: boolean;
+  refreshFailures: string[];
   playlists: number;
   favorites: number;
   wallpapers: number;
@@ -411,5 +463,5 @@ export interface WallpaperDiagnosticsPayload {
 
 export interface SystemPowerPayload {
   kind: 'pause' | 'resume';
-  reason: 'sleep' | 'display' | 'lock';
+  reason: 'sleep' | 'display' | 'lock' | 'console_disconnect' | 'remote_disconnect';
 }

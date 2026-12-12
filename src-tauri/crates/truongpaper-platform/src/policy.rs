@@ -53,7 +53,7 @@ impl MonitorPlaybackPolicy {
     }
 }
 
-/// `AppSettings.battery_policy` (`'continue' | 'pause_animations' | 'switch_to_photo'`).
+/// `AppSettings.battery_policy` (`'continue_playing' | 'pause_animations' | 'switch_to_photo'`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BatteryPolicy {
     Continue,
@@ -65,9 +65,12 @@ pub enum BatteryPolicy {
 
 impl BatteryPolicy {
     /// Parses the settings string; unknown values fall back to the default (`pause_animations`).
+    /// The canonical settings value is `continue_playing`; the legacy `continue` (which the
+    /// settings sanitizer rewrites to `pause_animations`, so it must not be the only accepted
+    /// spelling) is still accepted here for any unmigrated value.
     pub fn from_setting(value: &str) -> Self {
         match value {
-            "continue" => Self::Continue,
+            "continue_playing" | "continue" => Self::Continue,
             "switch_to_photo" => Self::SwitchToPhoto,
             _ => Self::PauseAnimations,
         }
@@ -98,6 +101,14 @@ pub struct SystemPowerState {
 ///   `SHELLDLL_DefView`. Fullscreen when it covers the whole monitor.
 /// - `normal_windows`: visible, non-minimized, non-tool, non-desktop top-level windows. Maximized
 ///   when one covers >= 92% of the monitor work area.
+///
+/// Precondition: rects alone cannot distinguish a zoomed (maximized) whole-monitor
+/// foreground window from a borderless fullscreen one, so this wrapper assumes
+/// the foreground rect passed in is *not* zoomed (the Win32 collector filters
+/// zoomed foregrounds and [`WindowSnapshot::foreground_zoomed`] records the bit).
+/// Callers that know the foreground zoomed bit must use
+/// [`decide_occlusion_win32_with_foreground_zoomed`] instead — passing a zoomed
+/// whole-monitor rect here would misclassify it as fullscreen.
 pub fn decide_occlusion_win32(
     monitor_rect: ScreenRect,
     work_area_rect: ScreenRect,
@@ -105,23 +116,106 @@ pub fn decide_occlusion_win32(
     normal_windows: &[ScreenRect],
     prefs: OcclusionPrefs,
 ) -> MonitorPlaybackPolicy {
-    // 1. Foreground fullscreen app/game
+    // Rects alone cannot distinguish a zoomed (maximized) whole-monitor window
+    // from a borderless fullscreen one; treat them as unzoomed here and use
+    // [`decide_occlusion_win32_with_foreground_zoomed`] /
+    // [`decide_occlusion_snapshot`] where the zoomed bit is known (the
+    // production snapshot path).
+    let windows: Vec<SnapshotWindow> = normal_windows
+        .iter()
+        .map(|&rect| SnapshotWindow {
+            rect,
+            zoomed: false,
+        })
+        .collect();
+    decide_occlusion_win32_with_foreground_zoomed(
+        monitor_rect,
+        work_area_rect,
+        foreground,
+        false,
+        &windows,
+        prefs,
+    )
+}
+
+/// Like [`decide_occlusion_win32`], but each candidate window carries its zoomed
+/// (maximized) bit. A zoomed window covering the whole monitor (possible with
+/// an auto-hidden taskbar, where the work area is the whole monitor) counts as
+/// maximized, not fullscreen — the fullscreen branch already excludes zoomed
+/// windows, so without this it was classified as neither.
+///
+/// Precondition: `foreground` must be unzoomed (or `None`); a zoomed foreground
+/// rect covering the monitor would be misclassified as fullscreen. Backward-
+/// compat wrapper over [`decide_occlusion_win32_with_foreground_zoomed`], which
+/// takes the foreground zoomed bit explicitly.
+pub fn decide_occlusion_win32_zoomed(
+    monitor_rect: ScreenRect,
+    work_area_rect: ScreenRect,
+    foreground: Option<ScreenRect>,
+    normal_windows: &[SnapshotWindow],
+    prefs: OcclusionPrefs,
+) -> MonitorPlaybackPolicy {
+    decide_occlusion_win32_with_foreground_zoomed(
+        monitor_rect,
+        work_area_rect,
+        foreground,
+        false,
+        normal_windows,
+        prefs,
+    )
+}
+
+/// [`decide_occlusion_win32_zoomed`] with the foreground window's zoomed bit
+/// supplied explicitly: a zoomed foreground covering the whole monitor counts
+/// as maximized (never fullscreen), matching the candidate-window rule.
+pub fn decide_occlusion_win32_with_foreground_zoomed(
+    monitor_rect: ScreenRect,
+    work_area_rect: ScreenRect,
+    foreground: Option<ScreenRect>,
+    foreground_zoomed: bool,
+    normal_windows: &[SnapshotWindow],
+    prefs: OcclusionPrefs,
+) -> MonitorPlaybackPolicy {
+    // 1. Fullscreen app/game: an unzoomed foreground covering the whole
+    // monitor, OR any non-zoomed window covering it (a borderless fullscreen
+    // window on another monitor is rarely foreground). The two checks are
+    // independent: a zoomed foreground must not suppress detection of a
+    // separate non-zoomed whole-monitor window. A zoomed foreground itself
+    // is maximized (step 2), never fullscreen.
     if prefs.pause_on_fullscreen {
-        if let Some(fg) = foreground {
-            if fg.covers(&monitor_rect) {
-                return MonitorPlaybackPolicy::PausedFullscreen;
-            }
+        let foreground_fullscreen =
+            !foreground_zoomed && foreground.is_some_and(|fg| fg.covers(&monitor_rect));
+        let window_fullscreen = normal_windows
+            .iter()
+            .any(|w| !w.zoomed && w.rect.covers(&monitor_rect));
+        if foreground_fullscreen || window_fullscreen {
+            return MonitorPlaybackPolicy::PausedFullscreen;
         }
     }
 
-    // 2. Any visible normal window covering >= 92% of the monitor work area
+    // 2. Any visible normal window covering >= 92% of the monitor work area.
+    // Whole-monitor-covering windows are excluded (fullscreen-class, handled
+    // above when that pref is on) — unless zoomed, in which case they are
+    // maximized windows whose rect reaches the monitor edges.
     if prefs.pause_on_maximized {
         let work_area = work_area_rect.area();
-        if work_area > 0.0
-            && normal_windows.iter().any(|w| {
-                w.intersection_area(&work_area_rect) * 100.0
+        // Zoomed-foreground shortcut uses the same >=92% work-area rule as
+        // normal windows (not whole-monitor coverage): a maximized window
+        // whose rect misses a monitor edge by a hair (taskbar partially
+        // showing) is still maximized.
+        let foreground_maximized = foreground_zoomed
+            && foreground.is_some_and(|fg| {
+                fg.intersection_area(&work_area_rect) * 100.0
                     >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT
-            })
+            });
+        if work_area > 0.0
+            && (foreground_maximized
+                || normal_windows.iter().any(|w| {
+                    (w.zoomed && w.rect.covers(&monitor_rect))
+                        || (!w.rect.covers(&monitor_rect)
+                            && w.rect.intersection_area(&work_area_rect) * 100.0
+                                >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT)
+                }))
         {
             return MonitorPlaybackPolicy::PausedMaximized;
         }
@@ -131,24 +225,34 @@ pub fn decide_occlusion_win32(
 }
 
 /// Pure macOS decision (spec 6, `evaluate_monitor_occlusion_macos`). `monitor` and
-/// `window_rects` are in Quartz top-left space. The first window that crosses a threshold wins.
+/// `window_rects` are in Quartz top-left space. All windows are scanned so a later
+/// fullscreen window wins over an earlier merely-maximized one (fullscreen
+/// precedence, as on Windows); fullscreen-class windows (>= `MACOS_FULLSCREEN_COVERAGE`)
+/// are excluded from the maximized classification.
 pub fn decide_occlusion_by_coverage(
     monitor: ScreenRect,
     window_rects: &[ScreenRect],
     prefs: OcclusionPrefs,
 ) -> MonitorPlaybackPolicy {
     let monitor_area = monitor.area().max(1.0);
+    let mut fullscreen = false;
+    let mut maximized = false;
     for w in window_rects {
         let inter_area = monitor.intersection_area(w);
         if inter_area <= 0.0 {
             continue;
         }
-        if prefs.pause_on_fullscreen && inter_area >= monitor_area * MACOS_FULLSCREEN_COVERAGE {
-            return MonitorPlaybackPolicy::PausedFullscreen;
+        if inter_area >= monitor_area * MACOS_FULLSCREEN_COVERAGE {
+            fullscreen = true;
+        } else if inter_area >= monitor_area * MACOS_MAXIMIZED_COVERAGE {
+            maximized = true;
         }
-        if prefs.pause_on_maximized && inter_area >= monitor_area * MACOS_MAXIMIZED_COVERAGE {
-            return MonitorPlaybackPolicy::PausedMaximized;
-        }
+    }
+    if prefs.pause_on_fullscreen && fullscreen {
+        return MonitorPlaybackPolicy::PausedFullscreen;
+    }
+    if prefs.pause_on_maximized && maximized {
+        return MonitorPlaybackPolicy::PausedMaximized;
     }
     MonitorPlaybackPolicy::Playing
 }
@@ -270,6 +374,17 @@ fn rect_from_win32(r: &windows::Win32::Foundation::RECT) -> ScreenRect {
     ScreenRect::from_ltrb(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64)
 }
 
+/// Whether a layered-window attribute triple describes a fully transparent
+/// window: `WS_EX_LAYERED` set (`0x00080000`), the `LWA_ALPHA` flag set
+/// (`0x2`, so the saved alpha is the window's opacity and not a colorkey
+/// window's unset byte), and alpha exactly 0. Values mirror the vendored
+/// `windows` 0.62.2 `WS_EX_LAYERED` / `LWA_ALPHA` constants.
+pub fn layered_window_fully_transparent(ex_style: u32, flags: u32, alpha: u8) -> bool {
+    const WS_EX_LAYERED_VALUE: u32 = 0x0008_0000;
+    const LWA_ALPHA_VALUE: u32 = 0x2;
+    (ex_style & WS_EX_LAYERED_VALUE) != 0 && (flags & LWA_ALPHA_VALUE) != 0 && alpha == 0
+}
+
 /// `true` for windows that never hide the wallpaper: the desktop shell itself (also the
 /// top-level `WorkerW` that hosts the icons, which is the foreground window after a click on
 /// the desktop), tool windows, click-through overlays, and cloaked windows (suspended UWP apps,
@@ -290,19 +405,46 @@ unsafe fn is_ignored_desktop_window(
         return true;
     }
     let mut class = [0u16; 64];
-    let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+    // Clamp both ends: a negative return is an error (not a huge length),
+    // and a return above the buffer must never slice past it.
+    let len = (GetClassNameW(hwnd, &mut class).max(0) as usize).min(class.len());
     let class = String::from_utf16_lossy(&class[..len]);
     if class == "Progman" || class == "WorkerW" {
         return true;
     }
-    if let Ok(def_view) = FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null()) {
-        if !def_view.0.is_null() {
-            return true;
+    // A `SHELLDLL_DefView` child only marks the desktop when the host
+    // itself is the desktop root (`Progman`/`WorkerW`, above): shell-view
+    // hosts such as legacy dialogs embed a DefView too and are ordinary
+    // windows, never desktop. (The class check above already returned for
+    // a genuine root; this keeps the DefView test from ever firing for a
+    // non-root host if that check changes.)
+    let is_desktop_root = hwnd == desktop.progman || hwnd == desktop.worker_w;
+    if is_desktop_root {
+        if let Ok(def_view) =
+            FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+        {
+            if !def_view.0.is_null() {
+                return true;
+            }
         }
     }
     let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
         return true;
+    }
+    // A fully transparent layered window (`WS_EX_LAYERED` + `LWA_ALPHA`
+    // with alpha 0 — the Win32 twin of the macOS `kCGWindowAlpha == 0`
+    // skip in `cursor.rs`) hides nothing, so it must not count toward
+    // fullscreen/maximized occlusion; `WS_EX_TRANSPARENT` above is the
+    // unrelated click-through bit, not window alpha.
+    if (ex_style & WS_EX_LAYERED.0) != 0 {
+        let mut alpha: u8 = 0;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && layered_window_fully_transparent(ex_style, flags.0, alpha)
+        {
+            return true;
+        }
     }
     let mut cloaked: u32 = 0;
     DwmGetWindowAttribute(
@@ -315,51 +457,122 @@ unsafe fn is_ignored_desktop_window(
         && cloaked != 0
 }
 
-/// Windows: gathers the foreground window and all candidate top-level windows, then decides
-/// via [`decide_occlusion_win32`].
+/// One top-level window from a [`WindowSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapshotWindow {
+    pub rect: ScreenRect,
+    pub zoomed: bool,
+}
+
+/// One enumeration of the foreground + candidate windows, shared by every monitor's
+/// decision in a tick (collecting per monitor re-enumerated all windows per monitor and
+/// could see a different snapshot for each).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WindowSnapshot {
+    pub foreground: Option<ScreenRect>,
+    /// Whether the foreground window is zoomed (maximized). A bare rect cannot
+    /// tell a zoomed whole-monitor window from a borderless fullscreen one;
+    /// without this bit [`decide_occlusion_snapshot`] would misclassify a
+    /// zoomed foreground as fullscreen. The Win32 collector sets it (it keeps
+    /// zoomed foregrounds in `foreground` with this flag set).
+    pub foreground_zoomed: bool,
+    pub windows: Vec<SnapshotWindow>,
+}
+
+/// Snapshot decision: fullscreen counts the foreground window *and* any non-zoomed window
+/// covering the whole monitor (a borderless fullscreen window on a secondary monitor is
+/// rarely the foreground window); maximized uses the >=92% work-area rule as before.
+pub fn decide_occlusion_snapshot(
+    monitor_rect: ScreenRect,
+    work_area_rect: ScreenRect,
+    snapshot: &WindowSnapshot,
+    prefs: OcclusionPrefs,
+) -> MonitorPlaybackPolicy {
+    // Independent checks: a zoomed foreground suppresses only *itself* as a
+    // fullscreen candidate, never a separate non-zoomed whole-monitor window
+    // (e.g. a fullscreen game on this monitor behind a maximized app that
+    // currently has focus on another monitor).
+    if prefs.pause_on_fullscreen {
+        let foreground_fullscreen = !snapshot.foreground_zoomed
+            && snapshot
+                .foreground
+                .is_some_and(|fg| fg.covers(&monitor_rect));
+        let window_fullscreen = snapshot
+            .windows
+            .iter()
+            .any(|w| !w.zoomed && w.rect.covers(&monitor_rect));
+        if foreground_fullscreen || window_fullscreen {
+            return MonitorPlaybackPolicy::PausedFullscreen;
+        }
+    }
+    if prefs.pause_on_maximized {
+        let work_area = work_area_rect.area();
+        // Whole-monitor-covering windows are fullscreen-class (handled above), not
+        // maximized — even when the fullscreen pref is off. Zoomed windows are the
+        // exception: with an auto-hidden taskbar a maximized window covers the whole
+        // monitor, and the fullscreen branch excludes it, so it must count here or
+        // it is classified as neither.
+        // Same >=92% work-area rule as normal windows, not whole-monitor
+        // coverage (see `decide_occlusion_win32_with_foreground_zoomed`).
+        let foreground_maximized = snapshot.foreground_zoomed
+            && snapshot.foreground.is_some_and(|fg| {
+                fg.intersection_area(&work_area_rect) * 100.0
+                    >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT
+            });
+        if work_area > 0.0
+            && (foreground_maximized
+                || snapshot.windows.iter().any(|w| {
+                    (w.zoomed && w.rect.covers(&monitor_rect))
+                        || (!w.rect.covers(&monitor_rect)
+                            && w.rect.intersection_area(&work_area_rect) * 100.0
+                                >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT)
+                }))
+        {
+            return MonitorPlaybackPolicy::PausedMaximized;
+        }
+    }
+    MonitorPlaybackPolicy::Playing
+}
+
+/// Gathers the foreground window and (optionally) all candidate top-level windows in one
+/// enumeration.
 ///
 /// # Safety
 /// Calls raw Win32 APIs; call from a thread with a Win32 message context, passing handles
 /// obtained from [`setup_desktop_layer`](crate::win_desktop::setup_desktop_layer).
 #[cfg(target_os = "windows")]
-pub unsafe fn evaluate_monitor_occlusion_win32(
-    monitor_rect: windows::Win32::Foundation::RECT,
-    work_area_rect: windows::Win32::Foundation::RECT,
-    pause_on_fullscreen: bool,
-    pause_on_maximized: bool,
+pub unsafe fn collect_window_snapshot_win32(
     desktop: &crate::win_desktop::DesktopHandles,
-) -> MonitorPlaybackPolicy {
+    collect_windows: bool,
+) -> WindowSnapshot {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    let prefs = OcclusionPrefs {
-        pause_on_fullscreen,
-        pause_on_maximized,
-    };
-
     let mut foreground = None;
-    if pause_on_fullscreen {
-        let fg = GetForegroundWindow();
-        // A maximized window is not fullscreen: with an auto-hidden taskbar its rect still covers
-        // the monitor. `pause_on_maximized` handles it instead.
-        if !fg.0.is_null() && !is_ignored_desktop_window(fg, desktop) && !IsZoomed(fg).as_bool() {
-            let mut fg_rect = RECT::default();
-            if GetWindowRect(fg, &mut fg_rect).is_ok() {
-                foreground = Some(rect_from_win32(&fg_rect));
-            }
+    let mut foreground_zoomed = false;
+    let fg = GetForegroundWindow();
+    // A maximized window is not fullscreen: with an auto-hidden taskbar its rect still covers
+    // the monitor. Keep the rect but record the zoomed bit so the snapshot
+    // decision classifies it as maximized (via `foreground_zoomed`), never
+    // fullscreen — the rect alone cannot tell the two apart.
+    if !fg.0.is_null() && !is_ignored_desktop_window(fg, desktop) {
+        let mut fg_rect = RECT::default();
+        if GetWindowRect(fg, &mut fg_rect).is_ok() {
+            foreground_zoomed = IsZoomed(fg).as_bool();
+            foreground = Some(rect_from_win32(&fg_rect));
         }
     }
 
-    let mut normal_windows: Vec<ScreenRect> = Vec::new();
-    if pause_on_maximized {
+    let mut windows: Vec<SnapshotWindow> = Vec::new();
+    if collect_windows {
         struct OccCtx {
             desktop: crate::win_desktop::DesktopHandles,
-            rects: Vec<ScreenRect>,
+            windows: Vec<SnapshotWindow>,
         }
         let mut ctx = OccCtx {
             desktop: *desktop,
-            rects: Vec::new(),
+            windows: Vec::new(),
         };
 
         unsafe extern "system" fn collect_win(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -372,20 +585,50 @@ pub unsafe fn evaluate_monitor_occlusion_win32(
             }
             let mut w_rect = RECT::default();
             if GetWindowRect(hwnd, &mut w_rect).is_ok() {
-                ctx.rects.push(rect_from_win32(&w_rect));
+                ctx.windows.push(SnapshotWindow {
+                    rect: rect_from_win32(&w_rect),
+                    zoomed: IsZoomed(hwnd).as_bool(),
+                });
             }
             BOOL(1)
         }
 
         let _ = EnumWindows(Some(collect_win), LPARAM(&mut ctx as *mut OccCtx as isize));
-        normal_windows = ctx.rects;
+        windows = ctx.windows;
     }
 
-    decide_occlusion_win32(
+    WindowSnapshot {
+        foreground,
+        foreground_zoomed,
+        windows,
+    }
+}
+
+/// Windows: gathers the foreground window and all candidate top-level windows, then decides
+/// via [`decide_occlusion_snapshot`]. Prefer collecting one [`WindowSnapshot`] per tick and
+/// calling [`decide_occlusion_snapshot`] per monitor over this per-monitor convenience.
+///
+/// # Safety
+/// Calls raw Win32 APIs; call from a thread with a Win32 message context, passing handles
+/// obtained from [`setup_desktop_layer`](crate::win_desktop::setup_desktop_layer).
+#[cfg(target_os = "windows")]
+pub unsafe fn evaluate_monitor_occlusion_win32(
+    monitor_rect: windows::Win32::Foundation::RECT,
+    work_area_rect: windows::Win32::Foundation::RECT,
+    pause_on_fullscreen: bool,
+    pause_on_maximized: bool,
+    desktop: &crate::win_desktop::DesktopHandles,
+) -> MonitorPlaybackPolicy {
+    let prefs = OcclusionPrefs {
+        pause_on_fullscreen,
+        pause_on_maximized,
+    };
+    let snapshot =
+        collect_window_snapshot_win32(desktop, pause_on_fullscreen || pause_on_maximized);
+    decide_occlusion_snapshot(
         rect_from_win32(&monitor_rect),
         rect_from_win32(&work_area_rect),
-        foreground,
-        &normal_windows,
+        &snapshot,
         prefs,
     )
 }
@@ -548,6 +791,249 @@ mod tests {
     }
 
     #[test]
+    fn whole_monitor_windows_are_not_maximized_and_macos_scans_all() {
+        const MAX_ONLY: OcclusionPrefs = OcclusionPrefs {
+            pause_on_fullscreen: false,
+            pause_on_maximized: true,
+        };
+        let m = primary();
+        let full = primary();
+        let zoomed = ScreenRect::new(0.0, 25.0, 1920.0, 1080.0 - 25.0 - 70.0);
+        // macOS: earlier maximized + later fullscreen -> fullscreen wins.
+        assert_eq!(
+            decide_occlusion_by_coverage(m, &[zoomed, full], BOTH),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+        // macOS: a fullscreen-class window alone is not "maximized".
+        assert_eq!(
+            decide_occlusion_by_coverage(m, &[full], MAX_ONLY),
+            MonitorPlaybackPolicy::Playing
+        );
+        assert_eq!(
+            decide_occlusion_by_coverage(m, &[zoomed], MAX_ONLY),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        // Windows (pure + snapshot): whole-monitor windows excluded from maximized.
+        assert_eq!(
+            decide_occlusion_win32(m, primary_work(), None, &[full], MAX_ONLY),
+            MonitorPlaybackPolicy::Playing
+        );
+        let snapshot = WindowSnapshot {
+            foreground: None,
+            foreground_zoomed: false,
+            windows: vec![SnapshotWindow {
+                rect: full,
+                zoomed: false,
+            }],
+        };
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &snapshot, MAX_ONLY),
+            MonitorPlaybackPolicy::Playing
+        );
+        // ...but with both prefs on they still classify as fullscreen via snapshot.
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &snapshot, BOTH),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+        // A zoomed whole-monitor window (auto-hidden taskbar) is maximized, in
+        // both the snapshot and the zoom-aware pure decision — never fullscreen.
+        let zoomed_full = WindowSnapshot {
+            foreground: None,
+            foreground_zoomed: false,
+            windows: vec![SnapshotWindow {
+                rect: full,
+                zoomed: true,
+            }],
+        };
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &zoomed_full, MAX_ONLY),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &zoomed_full, BOTH),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        assert_eq!(
+            decide_occlusion_win32_zoomed(m, primary_work(), None, &zoomed_full.windows, MAX_ONLY),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+    }
+
+    #[test]
+    fn zoomed_foreground_covering_monitor_is_maximized_not_fullscreen() {
+        const MAX_ONLY: OcclusionPrefs = OcclusionPrefs {
+            pause_on_fullscreen: false,
+            pause_on_maximized: true,
+        };
+        let m = primary();
+        let full = primary();
+        // Snapshot: a zoomed foreground covering the monitor (auto-hidden
+        // taskbar) is maximized under both prefs, and merely Playing when
+        // only the fullscreen pref is on — never fullscreen.
+        let snapshot = WindowSnapshot {
+            foreground: Some(full),
+            foreground_zoomed: true,
+            windows: Vec::new(),
+        };
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &snapshot, BOTH),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &snapshot, MAX_ONLY),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &snapshot, FS_ONLY),
+            MonitorPlaybackPolicy::Playing
+        );
+        // The zoom-aware pure decision agrees; the unzoomed backward-compat
+        // wrapper keeps its documented precondition (unzoomed foreground).
+        assert_eq!(
+            decide_occlusion_win32_with_foreground_zoomed(
+                m,
+                primary_work(),
+                Some(full),
+                true,
+                &[],
+                BOTH
+            ),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        assert_eq!(
+            decide_occlusion_win32_with_foreground_zoomed(
+                m,
+                primary_work(),
+                Some(full),
+                true,
+                &[],
+                FS_ONLY
+            ),
+            MonitorPlaybackPolicy::Playing
+        );
+        assert_eq!(
+            decide_occlusion_win32_with_foreground_zoomed(
+                m,
+                primary_work(),
+                Some(full),
+                false,
+                &[],
+                BOTH
+            ),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+    }
+
+    #[test]
+    fn zoomed_foreground_does_not_suppress_separate_fullscreen_window() {
+        let m = primary();
+        let full = primary();
+        // Snapshot: zoomed foreground (maximized, focus elsewhere) + a separate
+        // non-zoomed whole-monitor window on this monitor -> fullscreen wins.
+        let snapshot = WindowSnapshot {
+            foreground: Some(full),
+            foreground_zoomed: true,
+            windows: vec![SnapshotWindow {
+                rect: full,
+                zoomed: false,
+            }],
+        };
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &snapshot, BOTH),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+        // Zoom-aware pure decision: same independence for the window scan.
+        assert_eq!(
+            decide_occlusion_win32_with_foreground_zoomed(
+                m,
+                primary_work(),
+                Some(full),
+                true,
+                &snapshot.windows,
+                BOTH
+            ),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+        // And a non-zoomed whole-monitor window alone (no foreground) counts
+        // in the pure zoom-aware decision too, not only in the snapshot one.
+        assert_eq!(
+            decide_occlusion_win32_with_foreground_zoomed(
+                m,
+                primary_work(),
+                None,
+                false,
+                &snapshot.windows,
+                BOTH
+            ),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+    }
+
+    #[test]
+    fn zoomed_foreground_maximized_uses_work_area_coverage_not_monitor_cover() {
+        let m = primary();
+        let work = primary_work();
+        // Maximized rect stopping 32px short of the monitor's bottom edge
+        // (taskbar partially showing): covers >=92% of the work area but does
+        // NOT cover the whole monitor.
+        let maximized = ScreenRect::from_ltrb(-8.0, -8.0, 1928.0, 1048.0);
+        assert!(!maximized.covers(&m));
+        let snapshot = WindowSnapshot {
+            foreground: Some(maximized),
+            foreground_zoomed: true,
+            windows: Vec::new(),
+        };
+        assert_eq!(
+            decide_occlusion_snapshot(m, work, &snapshot, BOTH),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        assert_eq!(
+            decide_occlusion_win32_with_foreground_zoomed(
+                m,
+                work,
+                Some(maximized),
+                true,
+                &[],
+                BOTH
+            ),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        // Below the 92% work-area threshold a zoomed foreground is neither.
+        let small_zoomed = ScreenRect::new(0.0, 0.0, 960.0, 1040.0);
+        let snapshot = WindowSnapshot {
+            foreground: Some(small_zoomed),
+            foreground_zoomed: true,
+            windows: Vec::new(),
+        };
+        assert_eq!(
+            decide_occlusion_snapshot(m, work, &snapshot, BOTH),
+            MonitorPlaybackPolicy::Playing
+        );
+    }
+
+    #[test]
+    fn fully_transparent_layered_windows_are_ignored() {
+        const LAYERED: u32 = 0x0008_0000; // WS_EX_LAYERED
+        const LWA_ALPHA: u32 = 0x2;
+        const LWA_COLORKEY: u32 = 0x1;
+        // Fully transparent layered window: ignored, like a macOS
+        // alpha-0 window.
+        assert!(layered_window_fully_transparent(LAYERED, LWA_ALPHA, 0));
+        assert!(layered_window_fully_transparent(
+            LAYERED,
+            LWA_COLORKEY | LWA_ALPHA,
+            0
+        ));
+        // Any visible alpha, a colorkey-only layered window (alpha byte
+        // is not opacity), or a non-layered window does not count.
+        assert!(!layered_window_fully_transparent(LAYERED, LWA_ALPHA, 1));
+        assert!(!layered_window_fully_transparent(LAYERED, LWA_ALPHA, 255));
+        assert!(!layered_window_fully_transparent(LAYERED, LWA_COLORKEY, 0));
+        assert!(!layered_window_fully_transparent(0, LWA_ALPHA, 0));
+        assert!(!layered_window_fully_transparent(LAYERED, 0, 0));
+    }
+
+    #[test]
     fn battery_policy_and_display_sleep() {
         let on_battery = SystemPowerState {
             on_battery_or_low_power: true,
@@ -596,6 +1082,11 @@ mod tests {
 
     #[test]
     fn battery_policy_parsing_and_names() {
+        assert_eq!(
+            BatteryPolicy::from_setting("continue_playing"),
+            BatteryPolicy::Continue
+        );
+        // Legacy spelling kept for unmigrated values.
         assert_eq!(
             BatteryPolicy::from_setting("continue"),
             BatteryPolicy::Continue

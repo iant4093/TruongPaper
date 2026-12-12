@@ -115,6 +115,16 @@ pub fn rasterize_overlay(
     }
     let fonts = fonts()?;
     let layout = OverlayLayout::for_display(width, height);
+    // The strip is several full-width float/byte buffers; refuse absurd sizes instead
+    // of attempting a multi-gigabyte allocation (displays are far below this).
+    // Width is capped separately from area: a 100000x10 strip fits the
+    // area bound but still allocates full-width rows and lays out at a
+    // pointsize derived from the absurd width.
+    if width > MAX_OVERLAY_WIDTH
+        || u64::from(width) * u64::from(layout.band_height) > MAX_OVERLAY_PIXELS
+    {
+        return None;
+    }
     let (w, h) = (width as usize, layout.band_height as usize);
     let mut cover = vec![0f32; w * h];
 
@@ -132,6 +142,8 @@ pub fn rasterize_overlay(
                 .as_deref()
                 .map_or(0.0, |d| line_width(&fonts.sans, layout.date_px, d)),
         );
+    // Shared raster budget across every line of the strip (see `draw_line`).
+    let mut draw_budget: u64 = crate::text::MAX_TOTAL_RASTER_PIXELS;
     let mut y = bottom;
     if let Some(date) = &text.date {
         draw_line(
@@ -144,6 +156,7 @@ pub fn rasterize_overlay(
             left,
             y,
             false,
+            &mut draw_budget,
         );
         y -= layout.date_px * 1.7;
     }
@@ -158,22 +171,44 @@ pub fn rasterize_overlay(
             left,
             y,
             false,
+            &mut draw_budget,
         );
     }
     // Right: album name above the camera settings.
+    // Room beside the clock column, shared by the exif line and the album
+    // block: neither may run into the clock.
+    let room = if left_column > 0.0 {
+        right - (left + left_column + layout.margin * 1.5)
+    } else {
+        right - left
+    };
     let mut y = bottom;
     if let Some(exif) = &text.exif {
-        draw_line(
-            &mut cover,
-            w,
-            h,
-            &fonts.sans,
-            layout.exif_px,
-            exif,
-            right,
-            y,
-            true,
-        );
+        // The camera-settings line is clamped to the room with an ellipsis
+        // (one line via `wrap_words`, like the album text below) instead of
+        // running unwrapped over the clock column. With no room beside the
+        // clock the line is skipped entirely: substituting a fraction of
+        // the display width drew it straight over the clock column.
+        let max_width = if room.is_finite() { room.max(0.0) } else { 0.0 };
+        if max_width > 0.0 {
+            let lines = wrap_words(exif, max_width, 1, |s| {
+                line_width_capped(&fonts.sans, layout.exif_px, s, max_width)
+            });
+            if let Some(line) = lines.first() {
+                draw_line(
+                    &mut cover,
+                    w,
+                    h,
+                    &fonts.sans,
+                    layout.exif_px,
+                    line,
+                    right,
+                    y,
+                    true,
+                    &mut draw_budget,
+                );
+            }
+        }
         y -= layout.exif_px * 1.9;
     }
     if let Some(album) = &text.album {
@@ -182,15 +217,14 @@ pub fn rasterize_overlay(
             .exif
             .as_deref()
             .map_or(0.0, |e| line_width(&fonts.sans, layout.exif_px, e));
-        let room = if left_column > 0.0 {
-            right - (left + left_column + layout.margin * 1.5)
-        } else {
-            right - left
-        };
         let max_width = album_wrap_width(width as f32, exif_width, room);
-        let lines = wrap_words(album, max_width, ALBUM_MAX_LINES, |s| {
-            line_width(&fonts.serif, layout.album_px, s)
-        });
+        let lines = if max_width > 0.0 {
+            wrap_words(album, max_width, ALBUM_MAX_LINES, |s| {
+                line_width_capped(&fonts.serif, layout.album_px, s, max_width)
+            })
+        } else {
+            Vec::new()
+        };
         for line in lines.iter().rev() {
             draw_line(
                 &mut cover,
@@ -202,6 +236,7 @@ pub fn rasterize_overlay(
                 right,
                 y,
                 true,
+                &mut draw_budget,
             );
             y -= layout.album_px * 1.2;
         }
@@ -237,64 +272,220 @@ pub fn rasterize_overlay(
 
 /// Most lines an album name may take; longer names end with an ellipsis.
 const ALBUM_MAX_LINES: usize = 3;
+/// Most pixels in the caption strip (an 8K display strip is about 8M).
+const MAX_OVERLAY_PIXELS: u64 = 32_000_000;
+/// Widest strip rasterized: displays are far below this; the cap is
+/// separate from the area bound so a very wide/thin strip is refused
+/// instead of laying out at an absurd width.
+const MAX_OVERLAY_WIDTH: u32 = 8192;
 
 /// How wide an album line may be: about 40% of the display (at least as wide as the camera
 /// settings line under it), never wider than the `room` beside the clock.
 fn album_wrap_width(display_width: f32, exif_width: f32, room: f32) -> f32 {
+    let sane = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let (display_width, exif_width) = (sane(display_width), sane(exif_width));
+    let explicit_room = (room.is_finite() && room > 0.0).then_some(room);
+    // No room beside the clock (room <= 0 / non-finite): suppress the album
+    // block entirely (width 0, guarded at the call site like the exif line)
+    // instead of falling back to a fraction of the display width that runs
+    // straight over the clock column.
+    if explicit_room.is_none() {
+        return 0.0;
+    }
+    let room = explicit_room.unwrap_or(display_width);
     let preferred = (display_width * 0.4).max(exif_width);
-    // With almost no room beside the clock, keep a readable width rather than one word a line.
-    preferred.min(room).max(display_width * 0.25)
+    // The 25% floor keeps a readable width, but never past an explicit `room`: applying
+    // it after the `min(room)` let album lines run straight over the clock column.
+    let floor = (display_width * 0.25).min(room);
+    preferred.min(room).max(floor).min(room)
 }
 
-/// Splits `text` at spaces into lines no wider than `max_width` (by `measure`). A single word
-/// wider than that keeps a line of its own. Past `max_lines`, the last line ends with `…`.
+/// Splits one over-wide word into chunks that each fit `max_width` (by `measure`),
+/// breaking at char boundaries. A single char wider than the limit stays its own chunk.
+/// The break point is binary-searched (measure is monotone in prefix length for
+/// glyph advances) rather than grown char by char re-measuring the whole
+/// candidate each time, which was O(n²) in the word length.
+fn hard_break_word(word: &str, max_width: f32, measure: &impl Fn(&str) -> f32) -> Vec<String> {
+    // Char-boundary byte offsets of `word` (plus its end).
+    let mut bounds: Vec<usize> = word.char_indices().map(|(i, _)| i).collect();
+    bounds.push(word.len());
+    let char_count = bounds.len() - 1;
+    let mut chunks = Vec::new();
+    let mut start = 0usize; // char index into `bounds`
+    let mut ellipsis_width: Option<f32> = None;
+    while start < char_count {
+        let remaining = char_count - start;
+        // Fast path: the whole remainder fits (one capped measure instead
+        // of a binary search over ever-longer prefixes).
+        let rest = &word[bounds[start]..];
+        if measure(rest) <= max_width {
+            chunks.push(rest.to_string());
+            break;
+        }
+        // Widest fitting prefix in (1..=remaining], binary search over char counts.
+        // `lo` is a known-fitting count (0 = empty), `hi` an exclusive bound.
+        let mut lo = 0usize;
+        let mut hi = remaining + 1;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let prefix = &word[bounds[start]..bounds[start + mid]];
+            if measure(prefix) <= max_width {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        // Nothing fit (even one char is over-wide): the single char is its
+        // own chunk — unless the room cannot even fit an ellipsis, in
+        // which case emitting an over-wide chunk only overruns the column
+        // and the char is skipped instead.
+        if lo == 0 {
+            let ew = *ellipsis_width.get_or_insert_with(|| measure("…"));
+            if max_width < ew {
+                start += 1;
+                continue;
+            }
+        }
+        let take = lo.max(1);
+        chunks.push(word[bounds[start]..bounds[start + take]].to_string());
+        start += take;
+    }
+    chunks
+}
+
+/// Splits `text` at spaces into lines no wider than `max_width` (by `measure`). A single
+/// word wider than that is hard-broken at the measure boundary instead of keeping a line
+/// of its own that overruns the column. Past `max_lines`, the last line ends with `…`.
+/// Most input bytes [`wrap_words`] scans: album/exif strings come from file
+/// metadata and a pathological megabyte string would otherwise be measured
+/// word by word long after the output lines have been truncated away.
+const MAX_WRAP_SCAN_BYTES: usize = 8192;
+
 fn wrap_words(
     text: &str,
     max_width: f32,
     max_lines: usize,
     measure: impl Fn(&str) -> f32,
 ) -> Vec<String> {
+    // Bound the scan (at a char boundary): past the cap the text is treated
+    // as truncated, which the ellipsis pass below marks.
+    let mut scan_len = text.len().min(MAX_WRAP_SCAN_BYTES);
+    while scan_len > 0 && !text.is_char_boundary(scan_len) {
+        scan_len -= 1;
+    }
+    let scan_truncated = scan_len < text.len();
+    let text = &text[..scan_len];
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
-        if current.is_empty() {
-            current.push_str(word);
-            continue;
-        }
-        let candidate = format!("{current} {word}");
-        if measure(&candidate) <= max_width {
-            current = candidate;
+        // Split an over-wide word up front; full chunks become lines, the tail chunk
+        // becomes the open line further words may still join.
+        let chunks = if measure(word) > max_width {
+            hard_break_word(word, max_width, &measure)
         } else {
-            lines.push(std::mem::replace(&mut current, word.to_string()));
+            vec![word.to_string()]
+        };
+        for chunk in chunks {
+            if current.is_empty() {
+                current = chunk;
+                continue;
+            }
+            let candidate = format!("{current} {chunk}");
+            if measure(&candidate) <= max_width {
+                current = candidate;
+            } else {
+                lines.push(std::mem::replace(&mut current, chunk));
+            }
         }
     }
     if !current.is_empty() {
         lines.push(current);
     }
     let max_lines = max_lines.max(1);
-    if lines.len() > max_lines {
+    if lines.len() > max_lines || (scan_truncated && !lines.is_empty()) {
         lines.truncate(max_lines);
-        let last = lines.last_mut().expect("at least one line");
+        let Some(last) = lines.last_mut() else {
+            return lines;
+        };
+        let mut skip_last = false;
         loop {
             let with_ellipsis = format!("{}…", last.trim_end_matches([' ', ',', '-', '&']));
-            if measure(&with_ellipsis) <= max_width || !last.contains(' ') {
+            if measure(&with_ellipsis) <= max_width {
                 *last = with_ellipsis;
                 break;
             }
-            // Drop the last word until the ellipsis fits.
-            let cut = last.rfind(' ').unwrap_or(0);
-            last.truncate(cut);
+            if let Some(cut) = last.rfind(' ') {
+                // Drop the last word until the ellipsis fits.
+                last.truncate(cut);
+            } else if last.chars().count() > 1 {
+                // Single hard-broken chunk: drop chars until the ellipsis fits.
+                last.pop();
+            } else if measure("…") <= max_width {
+                *last = "…".to_string();
+                break;
+            } else {
+                // Even a lone ellipsis overruns the column: skip the line
+                // entirely instead of emitting an over-wide ellipsis.
+                skip_last = true;
+                break;
+            }
+        }
+        if skip_last {
+            lines.pop();
         }
     }
     lines
 }
 
-/// Width in pixels of `text` at `px`.
+/// Width in pixels of `text` at `px`. Glyphs the primary font lacks (CJK in a serif/
+/// sans caption font) are measured from the same system fallback `draw_line` uses.
 fn line_width(font: &FontVec, px: f32, text: &str) -> f32 {
     let scaled = font.as_scaled(PxScale::from(px));
     let mut x = 0.0;
     let mut prev = None;
     for c in text.chars() {
+        if let Some(fb) = crate::text::fallback_font_for(font, c) {
+            let fs = fb.as_scaled(PxScale::from(px));
+            x += fs.h_advance(fs.glyph_id(c));
+            prev = None;
+            continue;
+        }
+        let id = scaled.glyph_id(c);
+        if let Some(p) = prev {
+            x += scaled.kern(p, id);
+        }
+        x += scaled.h_advance(id);
+        prev = Some(id);
+    }
+    x
+}
+
+/// `line_width` measured over the *whole* string, with a character budget
+/// as the only bound: there is no cap-based early exit, because an
+/// intermediate overflow does not decide the total — later negative
+/// kerning can bring the width back under any cap (a prefix over the line
+/// width was wrongly reported as over-wide). Past
+/// [`MAX_MEASURE_CHARS`] characters the walk stops regardless of the
+/// accumulation (the returned width is then the measured prefix, a lower
+/// bound the wrap comparisons treat conservatively); `wrap_words` already
+/// truncates its scan to 8192 bytes, so this only bounds pathological
+/// direct inputs. The budget keeps megabyte strings bounded.
+const MAX_MEASURE_CHARS: usize = 8192;
+
+fn line_width_capped(font: &FontVec, px: f32, text: &str, _cap: f32) -> f32 {
+    let scaled = font.as_scaled(PxScale::from(px));
+    let mut x = 0.0;
+    let mut prev = None;
+    for (n, c) in text.chars().enumerate() {
+        if n >= MAX_MEASURE_CHARS {
+            break;
+        }
+        if let Some(fb) = crate::text::fallback_font_for(font, c) {
+            let fs = fb.as_scaled(PxScale::from(px));
+            x += fs.h_advance(fs.glyph_id(c));
+            prev = None;
+            continue;
+        }
         let id = scaled.glyph_id(c);
         if let Some(p) = prev {
             x += scaled.kern(p, id);
@@ -318,9 +509,43 @@ fn draw_line(
     x: f32,
     baseline: f32,
     align_right: bool,
+    budget: &mut u64,
 ) {
     let scale = PxScale::from(px);
     let scaled = font.as_scaled(scale);
+    // Whole-line vertical outside skip BEFORE any outline parse: glyph ink
+    // spans roughly [baseline - ascent, baseline + |descent|]; with a
+    // generous slack (2x the font extents plus 2px) a line entirely
+    // outside the strip vertically parses nothing. (Previously only the
+    // horizontal outside check existed, and only after the parse, so a
+    // line far above/below the strip paid a parse + full-bounds raster
+    // iteration per glyph.)
+    {
+        let above = scaled.ascent().abs() * 2.0 + px * 2.0;
+        let below = scaled.descent().abs() * 2.0 + px * 2.0;
+        if baseline - above > h as f32 || baseline + below < 0.0 {
+            return;
+        }
+    }
+    // Charge each glyph's full pixel bounds against the shared strip
+    // budget before rasterising (as `text::blit` does): `outlined.draw`
+    // iterates every pixel in the bounds, so an unbounded caption string
+    // of huge glyphs paid that work per glyph with no bound at all.
+    let charge_bounds = |bounds: &ab_glyph::Rect, budget: &mut u64| -> bool {
+        let bw = (bounds.max.x as f64 - bounds.min.x as f64).ceil();
+        let bh = (bounds.max.y as f64 - bounds.min.y as f64).ceil();
+        let area = bw * bh;
+        if !area.is_finite() || area < 0.0 || area > *budget as f64 {
+            // Drain on reject: the attempted charge is spent either
+            // way, so remaining glyphs hit the loop's budget-exhausted
+            // early-out instead of each paying an outline parse only
+            // to be rejected again against the same small remainder.
+            *budget = 0;
+            return false;
+        }
+        *budget = budget.saturating_sub((area as u64).max(1));
+        true
+    };
     let mut pen = if align_right {
         x - line_width(font, px, text)
     } else {
@@ -328,6 +553,44 @@ fn draw_line(
     };
     let mut prev = None;
     for c in text.chars() {
+        // Budget exhausted: stop before any further fallback lookup or
+        // outline parse for this line (remaining glyphs would be
+        // rejected by `charge_bounds` after paying the parse).
+        if *budget == 0 {
+            return;
+        }
+        // Per-glyph CJK fallback: the serif/sans caption fonts have no CJK faces, so
+        // draw those glyphs from a system font that does (as `text::rasterize` does).
+        if let Some(fb) = crate::text::fallback_font_for(font, c) {
+            let fs = fb.as_scaled(scale);
+            let id = fs.glyph_id(c);
+            prev = None;
+            let glyph = id.with_scale_and_position(scale, point(pen, baseline));
+            pen += fs.h_advance(id);
+            if let Some(outlined) = fb.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                // Fully outside the strip (either axis): skip the
+                // rasterisation (the pen already advanced above, so
+                // following glyphs keep their places).
+                if bounds.max.x <= 0.0
+                    || bounds.min.x >= w as f32
+                    || bounds.max.y <= 0.0
+                    || bounds.min.y >= h as f32
+                    || !charge_bounds(&bounds, budget)
+                {
+                    continue;
+                }
+                outlined.draw(|gx, gy, cov| {
+                    let px = bounds.min.x as i64 + gx as i64;
+                    let py = bounds.min.y as i64 + gy as i64;
+                    if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
+                        let i = py as usize * w + px as usize;
+                        cover[i] = (cover[i] + cov).min(1.0);
+                    }
+                });
+            }
+            continue;
+        }
         let id = scaled.glyph_id(c);
         if let Some(p) = prev {
             pen += scaled.kern(p, id);
@@ -339,6 +602,14 @@ fn draw_line(
             continue;
         };
         let bounds = outlined.px_bounds();
+        if bounds.max.x <= 0.0
+            || bounds.min.x >= w as f32
+            || bounds.max.y <= 0.0
+            || bounds.min.y >= h as f32
+            || !charge_bounds(&bounds, budget)
+        {
+            continue;
+        }
         outlined.draw(|gx, gy, c| {
             let px = bounds.min.x as i64 + gx as i64;
             let py = bounds.min.y as i64 + gy as i64;
@@ -352,6 +623,9 @@ fn draw_line(
 
 /// Separable box blur with the given radius.
 fn box_blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    if w == 0 || h == 0 || src.len() < w.saturating_mul(h) {
+        return vec![0f32; w.saturating_mul(h)];
+    }
     let norm = 1.0 / (2 * r + 1) as f32;
     let mut tmp = vec![0f32; w * h];
     for y in 0..h {
@@ -649,11 +923,43 @@ mod tests {
     }
 
     #[test]
-    fn a_word_wider_than_the_line_keeps_its_own_line() {
-        assert_eq!(
-            wrap_words("a verylongword b", 5.0, 3, chars),
-            vec!["a", "verylongword", "b"]
+    fn ellipsis_is_emitted_only_when_it_fits() {
+        // Room narrower than the ellipsis itself: no over-wide `…` line.
+        let lines = wrap_words("one two three four", 0.5, 1, chars);
+        assert!(
+            lines.iter().all(|l| chars(l) <= 0.5),
+            "over-wide line emitted: {lines:?}"
         );
+        // Room for exactly the ellipsis: the truncated line is just `…`.
+        let lines = wrap_words("one two three four five", 1.0, 1, chars);
+        assert!(lines.iter().all(|l| chars(l) <= 1.0), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.ends_with('…')),
+            "expected an ellipsis line that fits: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_word_wider_than_the_line_is_hard_broken() {
+        assert_eq!(
+            wrap_words("a verylongword b", 5.0, 10, chars),
+            vec!["a", "veryl", "ongwo", "rd b"]
+        );
+    }
+
+    #[test]
+    fn album_width_survives_non_finite_inputs() {
+        for args in [
+            (f32::NAN, 300.0, 1500.0),
+            (2000.0, f32::INFINITY, 1500.0),
+            (2000.0, 300.0, f32::NAN),
+            (2000.0, 300.0, -10.0),
+        ] {
+            let w = album_wrap_width(args.0, args.1, args.2);
+            assert!(w.is_finite() && w >= 0.0, "{args:?} -> {w}");
+        }
+        assert!(box_blur(&[], 0, 5, 2).is_empty());
+        assert!(box_blur(&[1.0], 0, 0, 2).is_empty());
     }
 
     #[test]
@@ -662,9 +968,14 @@ mod tests {
         assert_eq!(album_wrap_width(2000.0, 300.0, 1500.0), 800.0);
         // A wide camera line widens the album column.
         assert_eq!(album_wrap_width(2000.0, 900.0, 1500.0), 900.0);
-        // Little room beside the clock: the room wins, down to a readable minimum.
+        // Little room beside the clock: the room always wins (the 25% floor is
+        // itself clamped to the room, so lines cannot run over the clock column).
         assert_eq!(album_wrap_width(2000.0, 300.0, 600.0), 600.0);
-        assert_eq!(album_wrap_width(2000.0, 300.0, 100.0), 500.0);
+        assert_eq!(album_wrap_width(2000.0, 300.0, 100.0), 100.0);
+        // No room beside the clock suppresses the album block (width 0).
+        assert_eq!(album_wrap_width(2000.0, 300.0, 0.0), 0.0);
+        assert_eq!(album_wrap_width(2000.0, 300.0, -10.0), 0.0);
+        assert_eq!(album_wrap_width(2000.0, 300.0, f32::NAN), 0.0);
     }
 
     #[test]

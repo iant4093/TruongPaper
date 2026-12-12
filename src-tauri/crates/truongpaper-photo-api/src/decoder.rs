@@ -8,7 +8,7 @@
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Seek};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::error::{PhotoApiError, PhotoApiResult};
@@ -17,6 +17,2136 @@ use crate::error::{PhotoApiError, PhotoApiResult};
 pub const MAX_TEXTURE_DIMENSION: u32 = 8192;
 /// Floor for the clamp, so a bogus device limit cannot shrink photos to thumbnails.
 pub const MIN_TEXTURE_DIMENSION: u32 = 2048;
+/// Largest decoder edge accepted before any pixel allocation (crafted headers declaring
+/// gigapixel dimensions are rejected instead of forcing a multi-gigabyte allocation).
+pub const MAX_DECODE_DIMENSION: u32 = 16384;
+/// Largest total decoded byte size accepted before allocation.
+pub const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+/// Largest WebP `EXIF` chunk accepted before a decoder is created. The `image` crate's
+/// WebP wrapper reads the whole EXIF chunk into memory when `orientation()` is asked for
+/// (sized by the chunk's untrusted u32 length, under image-webp's default
+/// `usize::MAX` memory limit, which the `image` wrapper does not expose a setter for), so
+/// the RIFF chunk table is pre-scanned and an oversized EXIF chunk is rejected up front.
+pub const MAX_WEBP_EXIF_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Result of the WebP prescan: the EXIF-over-limit verdict plus the
+/// retained-allocation features (animated canvas, lossless/ALPH presence)
+/// the decode limit check needs.
+#[derive(Debug, Default, Clone, Copy)]
+struct WebpPrescan {
+    /// An `EXIF` chunk exceeds [`MAX_WEBP_EXIF_BYTES`], or the scan budget
+    /// ran out before the walk finished (fail closed: chunks beyond the
+    /// budget are assumed present, mirroring image-webp's registration of
+    /// ANMF/EXIF subchunks the decoder would reach).
+    over_exif_limit: bool,
+    is_webp: bool,
+    animated: bool,
+    canvas: Option<(u32, u32)>,
+    has_vp8l: bool,
+    alph_lossless: bool,
+    /// An uncompressed ALPH plane (1 B/px) was seen.
+    alph_raw: bool,
+    /// Largest macroblock-padded pixel count among VP8 frame headers seen
+    /// (top-level or ANMF subchunk): YUV planes are allocated at the inner
+    /// frame's own padded dims, which can differ from the canvas.
+    vp8_padded_px: u64,
+    /// Macroblock-padded width of that same consumed VP8 frame (0 when its
+    /// header did not parse): sizes the per-column retained vecs (top
+    /// macroblock table and border planes) in the retained-peak charge.
+    vp8_padded_w: u64,
+    /// Declared size of the CONSUMED VP8 stream (path-prioritized like the
+    /// vendored decoder): its partitions are retained at ~2× the payload
+    /// plus the per-macroblock table (see `check_decoder_limits`).
+    vp8_payload_bytes: u64,
+    /// The consumed inner VP8 frame's dims exceed the ANMF frame dims
+    /// (animated path): the vendored decoder would reject the mismatch
+    /// (or allocate planes the frame buffer cannot hold), so the limit
+    /// check refuses outright instead of charging the padded dims.
+    vp8_dims_mismatch: bool,
+    /// Claimed VP8 partition allocations for the consumed stream
+    /// (mirrors we-formats' probe): charged at max(3x payload, claimed).
+    vp8_partition_claimed_bytes: u64,
+    /// Largest ANMF frame pixel count seen (frame header w/h at +6/+9):
+    /// the animated path retains the current frame buffer at frame dims.
+    frame_px: u64,
+    /// Meta-Huffman groups of the first counted VP8L / lossless-ALPH stream
+    /// (`0` = none counted; `u32::MAX` = counted stream did not parse
+    /// boundedly — fail closed in `check_decoder_limits`).
+    meta_groups: u32,
+    /// Entropy-image pixel count of that stream (`0` = no meta image).
+    entropy_px: u64,
+    /// Total encoded input length (bytes, relative to the reader start;
+    /// `0` when the seek-derived length was unavailable). The JPEG
+    /// decoder retains the whole encoded stream (`read_to_end` at
+    /// construction) for the entire `from_decoder` call, so this is
+    /// charged into the retained peak for JPEG inputs.
+    input_bytes: u64,
+    /// Whether the input starts with the JPEG SOI magic.
+    is_jpeg: bool,
+    /// Retained PNG ancillary bytes the vendored png decoder holds from
+    /// PRE-IDAT chunks (only those are read during header decode), charged
+    /// per type at CAPACITY/growth-peak, not length (mirroring we-formats'
+    /// `embedded_retained_bound`): `iCCP` at compressed-buffer growth peak
+    /// + decompressed-profile growth peak (measured by a bounded inflate
+    /// in the prescan; an inflate error charges the counted-so-far
+    /// inflated bytes, which the real decoder allocated before failing),
+    /// `zTXt`/`iTXt` at raw growth peak + retained compressed copy +
+    /// string capacity, `tEXt` at raw growth peak + retained Latin-1
+    /// `String` growth peak (up to 2 B/byte in UTF-8), `eXIf` at raw
+    /// growth peak + cloned retained buffer — every counted entry also
+    /// charged [`PNG_ENTRY_OVERHEAD_BYTES`]. Capped at
+    /// [`MAX_DECODE_BYTES`]; `0` for non-PNG inputs. The bound is also
+    /// gated PRE-construction (`png_ancillary_transient_over`), because
+    /// `into_decoder()` itself performs these allocations.
+    png_ancillary_bound: u64,
+    /// Retained i16 coefficient-block bytes a PROGRESSIVE (SOF2) JPEG holds
+    /// through decode: per component `ceil(w_i/8) * ceil(h_i/8)` DCT blocks
+    /// at 128 B/block (64 `i16` coefficients), with component dims scaled
+    /// by the SOF2 sampling factors — ~3 B/px for 4:2:0, ~6 B/px for 4:4:4.
+    /// `0` for non-progressive/non-JPEG inputs.
+    jpeg_coeff_bytes: u64,
+    /// Header metadata the JPEG decoder copies out of APP segments while
+    /// `into_decoder()` constructs it (APP1 Exif/XMP/Extended-XMP payloads
+    /// — Extended-XMP also reassembled into a second Vec — APP2
+    /// ICC/gain-map/MPF payloads, and APP13 IPTC payloads), on top of the
+    /// whole encoded input it retains. The copies live in the decoder's
+    /// info struct for the entire decode, so they are charged BOTH in the
+    /// PRE-construction verdict (see `jpeg_header_transient_over`) and in
+    /// the decode-peak check (`check_decoder_limits`).
+    jpeg_header_metadata_bytes: u64,
+    /// Extra retained frame buffers for a GIF first frame: the temporary
+    /// subframe buffer for a frame that does not take the decoder's
+    /// direct-write path (4 B/frame-px, retained while the canvas output
+    /// fills), PLUS the gif crate `PixelConverter`'s indexed staging
+    /// buffer (1 B/px for a non-interlaced frame — direct-write frames
+    /// stage the whole frame indexed while RGBA is alive, so a direct
+    /// 16384x8192 frame peaks ~128 MiB past its 512 MiB output; one row
+    /// for an interlaced frame). `0` for non-GIF inputs.
+    gif_subframe_bytes: u64,
+    /// XMP/ICC application-extension bytes the gif decoder accumulates
+    /// during `read_info` (before the first frame) and retains in the
+    /// decoder for the whole decode: each profile Vec is capped by the
+    /// gif crate's 50 MB per-Vec limit on LENGTH, but the Vecs grow by
+    /// doubling `extend_from_slice`, so their CAPACITY (next power of two
+    /// at/above the length, up to ~64 MiB per Vec) is what is charged.
+    /// `0` for non-GIF inputs.
+    gif_extension_bytes: u64,
+    /// Extra retained bytes for a TGA `read_image`: colour-mapped images
+    /// copy the raw index buffer (`w*h*ceil(depth/8)`) into a second Vec
+    /// while the output buffer is alive, and 15-bit true-colour (Rgb5x1)
+    /// images do the same. `0` when the header is not a plausible TGA
+    /// header that takes one of those paths (or for non-TGA inputs).
+    tga_expansion_bytes: u64,
+    /// Whether the header parses as a plausible TGA header the
+    /// vendored decoder would accept (any supported image type, not
+    /// only the expansion-copy paths): TGA has no magic bytes, so
+    /// format guessing never selects it and valid TGAs need the
+    /// explicit `ImageFormat::Tga` hint at decode time.
+    tga_plausible: bool,
+}
+
+/// Whether the seekable input is a WebP whose `EXIF` RIFF chunk exceeds
+/// [`MAX_WEBP_EXIF_BYTES`]. Only chunk headers are read (8 bytes per chunk, seeking over
+/// payloads); the reader position is restored before returning.
+fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
+    webp_prescan(reader).over_exif_limit
+}
+
+/// Measures one `iCCP` chunk's DECOMPRESSED profile size by inflating its
+/// zlib stream boundedly (counting, discarding output). The chunk payload
+/// is profile-name (NUL-terminated, <= 80 bytes) + compression-method byte
+/// (must be 0) + zlib stream, mirroring png 0.18's `parse_iccp_raw`.
+/// Returns `None` only on a malformed chunk HEADER (name/method): the png
+/// decoder swallows iCCP parse errors and retains no profile then, so the
+/// caller charges only the compressed length. An INFLATE error returns the
+/// bytes counted SO FAR instead: fdeflate allocates the inflated Vec as it
+/// goes, so that partial count is a lower bound on an allocation the real
+/// decoder already made before the error was swallowed. A profile
+/// inflating past [`MAX_DECODE_BYTES`] returns that cap (fail closed).
+fn iccp_profile_len<R: BufRead + Seek>(
+    reader: &mut R,
+    payload_abs: u64,
+    chunk_len: u64,
+) -> Option<u64> {
+    use std::io::Read as _;
+    reader.seek(SeekFrom::Start(payload_abs)).ok()?;
+    // Stream the chunk through a bounded `take` instead of materializing
+    // the whole compressed payload: a crafted chunk at the caller's
+    // 512 MiB ceiling must not allocate (or grow) a Vec of that size in
+    // the prescan before any verdict. Read the profile name byte-by-byte
+    // (<= 81 bytes to the NUL), the compression-method byte, then inflate
+    // the remaining compressed bytes counting discarding output.
+    let mut limited = reader.by_ref().take(chunk_len);
+    // Profile-name scan mirrors png 0.18's `parse_iccp_raw` loop exactly
+    // (`for len in 0..=80`): an EMPTY name (NUL at len 0) and a non-NUL at
+    // len 80 are `InvalidKeywordSize` there — swallowed by `parse_iccp`,
+    // so the decoder retains NO profile and the caller charges only the
+    // compressed buffer (`None` here). Measuring/inflating an
+    // empty-named profile would charge a large profile the decoder
+    // never retains and falsely reject the image over the budget.
+    let mut name_len = 0u64;
+    loop {
+        if name_len > 80 {
+            return None;
+        }
+        let mut b = [0u8; 1];
+        limited.read_exact(&mut b).ok()?;
+        if (b[0] == 0 && name_len == 0) || (b[0] != 0 && name_len == 80) {
+            return None;
+        }
+        name_len += 1;
+        if b[0] == 0 {
+            break;
+        }
+    }
+    if name_len >= chunk_len {
+        return None;
+    }
+    let mut method = [0u8; 1];
+    limited.read_exact(&mut method).ok()?;
+    if method[0] != 0 {
+        return None;
+    }
+    let compressed_len = chunk_len - name_len - 1;
+    let mut decoder = flate2::read::ZlibDecoder::new(limited.take(compressed_len));
+    let mut total = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => return Some(total),
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > MAX_DECODE_BYTES {
+                    return Some(MAX_DECODE_BYTES);
+                }
+            }
+            Err(_) => return Some(total),
+        }
+    }
+}
+
+/// Capacity a doubling-grown Vec holds for `len` bytes: the next power
+/// of two at/above the length (0 for empty) — the retention the png
+/// decoder's chunk/profile/string buffers actually keep, not their
+/// lengths.
+fn png_capacity_bound(len: u64) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        len.next_power_of_two()
+    }
+}
+
+/// Peak bytes while a doubling-grown Vec reaches `len`: at the final
+/// growth the new `next_pow2(len)` buffer coexists with the old one at
+/// half that capacity, so the transient is capacity + capacity/2
+/// (`reserve_exact` doubling in the png decoder's chunk reader and in
+/// fdeflate's inflate output alike).
+fn png_growth_peak(len: u64) -> u64 {
+    let cap = png_capacity_bound(len);
+    cap.saturating_add(cap / 2)
+}
+
+/// Peak bytes while the JPEG decoder's whole-input `read_to_end` buffer
+/// grows to `len`: std Vec growth doubles capacity at the final reserve,
+/// so the old (half-capacity) and new (full-capacity) buffers coexist —
+/// the same old+new model as [`png_growth_peak`] (`next_pow2(len)` plus
+/// half of it; e.g. a just-over-256 MiB input peaks at ~768 MiB, not the
+/// ~257 MiB its length charges). Charged for the JPEG whole-input buffer
+/// in both the pre-construction transient verdict and the retained peak.
+fn jpeg_read_to_end_peak(len: u64) -> u64 {
+    png_growth_peak(len)
+}
+
+/// Per-entry overhead the png `Info` structs retain beyond the payload
+/// bytes (text-chunk structs with their `String` headers, Vec slots and
+/// heap-string bookkeeping): a floor of 112 B per counted ancillary
+/// entry — millions of minimal entries otherwise charge only their few
+/// payload bytes while retaining hundreds of MiB of entry structs.
+const PNG_ENTRY_OVERHEAD_BYTES: u64 = 112;
+
+/// Retained-size bound for the PNG decoder's ancillary handling, counting
+/// only PRE-IDAT chunks (the decoder reads those while reading its header;
+/// an `iCCP` after IDAT is a format error it rejects, and header-bound
+/// retention stops at IDAT). Per vendored png 0.18:
+/// - `iCCP`: compressed chunk buffer plus the decompressed profile
+///   bytes (inflated under `max_alloc` and retained for the whole
+///   decode; the raw chunk buffer coexists with the profile Vec while
+///   it inflates) — measured, NOT estimated as compressed*1032 (which
+///   rejected every valid profile over ~520 KiB compressed). A malformed
+///   profile header charges only the compressed buffer; an inflate
+///   error charges the counted-so-far inflated bytes. Both buffers are
+///   charged at their doubling-growth PEAK (capacity + half capacity),
+///   not their lengths: a 170 MiB chunk's `reserve_exact` growth peaks
+///   at old+new ≈ 384 MiB while its length charges only 170.
+/// - `zTXt`/`iTXt`: raw chunk buffer growth peak plus the retained
+///   COMPRESSED copy (`to_vec`, never decompressed on the decode path)
+///   plus string capacities (next-pow2) plus per-entry overhead.
+/// - `tEXt`: raw chunk buffer growth peak plus the retained Latin-1
+///   `String` growth peak on its up-to-2B/byte UTF-8 expansion plus
+///   per-entry overhead.
+/// - `eXIf`: raw chunk buffer growth peak plus the cloned retained
+///   buffer plus per-entry overhead.
+/// The walk is iteration-bounded; running out of budget without reaching
+/// `IEND`/`IDAT` fails closed at the cap.
+fn png_ancillary_retained_bound<R: BufRead + Seek>(
+    reader: &mut R,
+    start: u64,
+    stream_len_rel: Option<u64>,
+) -> u64 {
+    let mut rel = 8u64; // PNG signature length
+    let mut bound = 0u64;
+    // png's `parse_iccp` accepts only the FIRST iCCP chunk (setting
+    // `have_iccp` before parsing it); a duplicate is a benign
+    // `DuplicateChunk` format error and its profile is never inflated
+    // or retained (first wins). The duplicate's raw chunk buffer is
+    // still read in full, so it charges only its compressed growth
+    // peak — measuring/inflating it too would double-charge a large
+    // profile the decoder discards and falsely reject the image.
+    let mut seen_iccp = false;
+    for _ in 0..(1 << 20) {
+        if stream_len_rel.is_some_and(|len| rel.saturating_add(8) > len) {
+            return bound.min(MAX_DECODE_BYTES);
+        }
+        if reader
+            .seek(SeekFrom::Start(start.saturating_add(rel)))
+            .is_err()
+        {
+            return bound.min(MAX_DECODE_BYTES);
+        }
+        let mut header = [0u8; 8];
+        if reader.read_exact(&mut header).is_err() {
+            return bound.min(MAX_DECODE_BYTES);
+        }
+        let chunk_len = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let ty = &header[4..8];
+        if ty == b"IEND" || ty == b"IDAT" {
+            return bound.min(MAX_DECODE_BYTES);
+        }
+        let charge = |bound: &mut u64, extra: u64| -> bool {
+            *bound = bound.saturating_add(extra);
+            *bound >= MAX_DECODE_BYTES
+        };
+        match ty {
+            b"iCCP" => {
+                if chunk_len > MAX_DECODE_BYTES {
+                    return MAX_DECODE_BYTES;
+                }
+                if seen_iccp {
+                    // Duplicate: raw chunk buffer growth peak only (see
+                    // `seen_iccp` above) — no inflate, no retained entry.
+                    if charge(&mut bound, png_growth_peak(chunk_len)) {
+                        return MAX_DECODE_BYTES;
+                    }
+                } else {
+                    seen_iccp = true;
+                    let profile = iccp_profile_len(
+                        reader,
+                        start.saturating_add(rel).saturating_add(8),
+                        chunk_len,
+                    )
+                    .unwrap_or(0);
+                    // Raw chunk buffer (doubling-growth peak) + decompressed
+                    // profile Vec (fdeflate doubling-growth peak) coexist
+                    // through the inflate; lengths alone undercharge both.
+                    if charge(
+                        &mut bound,
+                        png_growth_peak(chunk_len)
+                            .saturating_add(png_growth_peak(profile))
+                            .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
+                    ) {
+                        return MAX_DECODE_BYTES;
+                    }
+                }
+            }
+            b"zTXt" | b"iTXt" => {
+                // Raw chunk buffer growth peak + the retained compressed
+                // copy (`to_vec`, exact length) + keyword/string
+                // capacities (next-pow2 bound) + entry overhead.
+                if charge(
+                    &mut bound,
+                    png_growth_peak(chunk_len)
+                        .saturating_add(chunk_len)
+                        .saturating_add(png_capacity_bound(chunk_len))
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
+                ) {
+                    return MAX_DECODE_BYTES;
+                }
+            }
+            b"tEXt" => {
+                // Raw chunk buffer growth peak + the retained Latin-1
+                // `String` (up to 2 B/byte expanded, doubling-growth
+                // peak on the expanded length) + entry overhead.
+                if charge(
+                    &mut bound,
+                    png_growth_peak(chunk_len)
+                        .saturating_add(png_growth_peak(chunk_len.saturating_mul(2)))
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
+                ) {
+                    return MAX_DECODE_BYTES;
+                }
+            }
+            b"eXIf" => {
+                // Raw chunk buffer growth peak + cloned retained copy
+                // (exact length) + entry overhead.
+                if charge(
+                    &mut bound,
+                    png_growth_peak(chunk_len)
+                        .saturating_add(chunk_len)
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
+                ) {
+                    return MAX_DECODE_BYTES;
+                }
+            }
+            _ => {}
+        }
+        rel = rel
+            .saturating_add(8)
+            .saturating_add(chunk_len)
+            .saturating_add(4); // CRC
+    }
+    MAX_DECODE_BYTES
+}
+
+/// Extra retained bytes for a GIF first frame, as `(subframe, extension)`:
+/// mirroring `GifDecoder::read_image` + the gif crate's `PixelConverter`,
+/// a frame with `left == 0`, the canvas width, and
+/// `top + height <= canvas height` writes directly into the canvas
+/// output (no 4 B/px frame buffer), but its indexed pixels are still
+/// staged whole-frame (1 B/px) in the converter while the RGBA output
+/// is alive when the frame is non-interlaced — an interlaced frame
+/// stages one row at a time. Any other first frame additionally gets
+/// the temporary 4 B/frame-px subframe buffer. The second value charges
+/// the XMP/ICC application-extension Vecs `read_info` accumulates before
+/// the first frame (each capped at the gif crate's 50,000,000-byte
+/// per-Vec limit) and retains through the decode. The walk is seek-only
+/// over block headers/sub-block lengths and iteration bounded; budget
+/// exhaustion fails closed at the decode cap.
+fn gif_subframe_retained_bytes<R: BufRead + Seek>(
+    reader: &mut R,
+    start: u64,
+    stream_len_rel: Option<u64>,
+) -> (u64, u64) {
+    const GIF_VEC_CAP: u64 = 50_000_000;
+    const XMP_APP_ID: &[u8] = b"XMP DataXMP";
+    const ICC_APP_ID: &[u8] = b"ICCRGBG1012";
+    let at = |reader: &mut R, rel: u64, buf: &mut [u8]| -> bool {
+        stream_len_rel.is_none_or(|len| rel.saturating_add(buf.len() as u64) <= len)
+            && reader
+                .seek(SeekFrom::Start(start.saturating_add(rel)))
+                .is_ok()
+            && reader.read_exact(buf).is_ok()
+    };
+    // Logical screen descriptor at rel 6: width(2) height(2) packed(1)…
+    let mut lsd = [0u8; 5];
+    if !at(reader, 6, &mut lsd) {
+        return (0, 0);
+    }
+    let canvas_w = u64::from(u16::from_le_bytes([lsd[0], lsd[1]]));
+    let canvas_h = u64::from(u16::from_le_bytes([lsd[2], lsd[3]]));
+    let mut rel = 13u64;
+    if lsd[4] & 0x80 != 0 {
+        // Global color table: 3 * 2^(size+1) bytes.
+        rel = rel.saturating_add(3 * (1u64 << ((lsd[4] & 0x07) + 1)));
+    }
+    // Retained XMP/ICC Vec sizes (peaks across repeated extensions of
+    // the same kind, each capped at the gif crate's per-Vec limit).
+    let mut xmp_peak = 0u64;
+    let mut icc_peak = 0u64;
+    // Charge Vec CAPACITY, not length: the gif crate grows these Vecs by
+    // doubling `extend_from_slice`, so capacity is the next power of two
+    // at/above the length (a 33.5 MiB-length Vec holds a 64 MiB buffer).
+    let extension_total = |xmp_peak: u64, icc_peak: u64| -> u64 {
+        let capacity_bound = |len: u64| -> u64 {
+            let len = len.min(GIF_VEC_CAP);
+            if len == 0 {
+                0
+            } else {
+                len.next_power_of_two()
+            }
+        };
+        capacity_bound(xmp_peak).saturating_add(capacity_bound(icc_peak))
+    };
+    let mut budget = 1usize << 20;
+    loop {
+        if budget == 0 {
+            // Exhaustion fails BOTH charges closed at the cap: returning
+            // only the extension bytes counted so far let ~1M tiny
+            // sub-blocks burn the budget before a large XMP/ICC app
+            // extension, leaving `gif_extension_bytes` under the
+            // inspect gate while `GifDecoder::new` then grew the Vecs
+            // to their 50 MB caps. `u64::MAX` fails every gate closed.
+            return (MAX_DECODE_BYTES, u64::MAX);
+        }
+        budget -= 1;
+        let mut sep = [0u8; 1];
+        if !at(reader, rel, &mut sep) {
+            return (0, extension_total(xmp_peak, icc_peak));
+        }
+        rel = rel.saturating_add(1);
+        match sep[0] {
+            0x3B => return (0, extension_total(xmp_peak, icc_peak)), // trailer: no frame
+            0x21 => {
+                // Extension: label byte, then data sub-blocks. An
+                // application extension (0xFF) whose first sub-block is
+                // the 11-byte XMP/ICC identifier accumulates the
+                // following sub-blocks into a retained Vec (XMP keeps a
+                // length byte per sub-block); a fresh extension of the
+                // same kind replaces the Vec.
+                let mut label = [0u8; 1];
+                if !at(reader, rel, &mut label) {
+                    return (0, extension_total(xmp_peak, icc_peak));
+                }
+                rel = rel.saturating_add(1);
+                let is_app = label[0] == 0xFF;
+                #[derive(Clone, Copy, PartialEq)]
+                enum AppKind {
+                    Xmp,
+                    Icc,
+                }
+                let mut app_kind: Option<AppKind> = None;
+                let mut xmp_cur = 0u64;
+                let mut icc_cur = 0u64;
+                let mut first_sub_block = true;
+                loop {
+                    if budget == 0 {
+                        // Budget exhaustion fails closed regardless of
+                        // the bytes counted so far (see the outer loop).
+                        return (MAX_DECODE_BYTES, u64::MAX);
+                    }
+                    budget -= 1;
+                    let mut sz = [0u8; 1];
+                    if !at(reader, rel, &mut sz) {
+                        return (0, extension_total(xmp_peak, icc_peak));
+                    }
+                    rel = rel.saturating_add(1);
+                    if sz[0] == 0 {
+                        break;
+                    }
+                    if is_app && first_sub_block {
+                        first_sub_block = false;
+                        if sz[0] == 11 {
+                            let mut ident = [0u8; 11];
+                            if at(reader, rel, &mut ident) {
+                                if ident.as_slice() == XMP_APP_ID {
+                                    app_kind = Some(AppKind::Xmp);
+                                    xmp_cur = 0;
+                                } else if ident.as_slice() == ICC_APP_ID {
+                                    app_kind = Some(AppKind::Icc);
+                                    icc_cur = 0;
+                                }
+                            }
+                        }
+                    } else if let Some(kind) = app_kind {
+                        match kind {
+                            // XMP retains data.len() as a byte plus the data.
+                            AppKind::Xmp => {
+                                xmp_cur = xmp_cur
+                                    .saturating_add(1)
+                                    .saturating_add(u64::from(sz[0]))
+                                    .min(GIF_VEC_CAP);
+                                xmp_peak = xmp_peak.max(xmp_cur);
+                            }
+                            AppKind::Icc => {
+                                icc_cur = icc_cur.saturating_add(u64::from(sz[0])).min(GIF_VEC_CAP);
+                                icc_peak = icc_peak.max(icc_cur);
+                            }
+                        }
+                    }
+                    rel = rel.saturating_add(u64::from(sz[0]));
+                }
+            }
+            0x2C => {
+                // Image descriptor: left(2) top(2) width(2) height(2) packed(1).
+                let mut desc = [0u8; 9];
+                if !at(reader, rel, &mut desc) {
+                    return (0, extension_total(xmp_peak, icc_peak));
+                }
+                let left = u64::from(u16::from_le_bytes([desc[0], desc[1]]));
+                let top = u64::from(u16::from_le_bytes([desc[2], desc[3]]));
+                let w = u64::from(u16::from_le_bytes([desc[4], desc[5]]));
+                let h = u64::from(u16::from_le_bytes([desc[6], desc[7]]));
+                let interlaced = desc[8] & 0x40 != 0;
+                let direct = left == 0 && w == canvas_w && top.saturating_add(h) <= canvas_h;
+                // PixelConverter indexed staging: whole frame (1 B/px)
+                // for a non-interlaced frame, one row for an interlaced
+                // one. Non-direct frames ALSO allocate the image
+                // crate's 4 B/px temporary subframe buffer (and, for a
+                // frame larger than the canvas, the allocation the
+                // decoder attempts from those dims before any bounds
+                // rejection). Capped fail-closed.
+                let frame_px = w.saturating_mul(h);
+                let indexed = if interlaced { w } else { frame_px };
+                let subframe = if direct {
+                    indexed
+                } else {
+                    frame_px.saturating_mul(4).saturating_add(indexed)
+                }
+                .min(MAX_DECODE_BYTES);
+                return (subframe, extension_total(xmp_peak, icc_peak));
+            }
+            _ => return (0, extension_total(xmp_peak, icc_peak)),
+        }
+    }
+}
+
+/// Extra retained bytes for a TGA decode's raw-buffer expansion copy,
+/// parsing the 18-byte header the way the vendored `TgaDecoder::new`
+/// validates it. The copy (`vec_try_with_capacity(num_raw_bytes)` then
+/// `extend_from_slice`, while the output buffer is alive) happens only
+/// for colour-mapped images (types 1/9 with a colour map present) and
+/// for 15-bit true-colour (Rgb5x1) images; every other header — including
+/// anything that is not a plausible/supported TGA header at all — charges
+/// 0. `num_raw_bytes = width * height * ceil(pixel_depth/8)`.
+/// A TGA header the vendored decoder accepts, parsed the way its
+/// `TgaDecoder::new` validates it (supported image types, colour-map
+/// constraints, and the exhaustive colour-type match). `None` for
+/// anything else.
+struct TgaHeaderInfo {
+    width: u64,
+    height: u64,
+    pixel_depth: u64,
+    map_entry_size: u64,
+    map_type: u8,
+    map_length: u64,
+    color_mapped: bool,
+    is_color: bool,
+    attrib_bits: u64,
+    other_bits: u64,
+}
+
+fn parse_tga_header<R: BufRead + Seek>(reader: &mut R, start: u64) -> Option<TgaHeaderInfo> {
+    let mut h = [0u8; 18];
+    if reader.seek(SeekFrom::Start(start)).is_err() || reader.read_exact(&mut h).is_err() {
+        return None;
+    }
+    let map_type = h[1];
+    let image_type = h[2];
+    if ![1u8, 2, 3, 9, 10, 11].contains(&image_type) {
+        return None;
+    }
+    let map_entry_size = u64::from(h[7]);
+    let width = u64::from(u16::from_le_bytes([h[12], h[13]]));
+    let height = u64::from(u16::from_le_bytes([h[14], h[15]]));
+    let pixel_depth = u64::from(h[16]);
+    let attrib_bits = u64::from(h[17] & 0x0F);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let color_mapped = matches!(image_type, 1 | 9);
+    let is_color = matches!(image_type, 1 | 2 | 9 | 10);
+    if color_mapped
+        && (map_type != 1 || ![8, 16].contains(&pixel_depth) || pixel_depth > map_entry_size)
+    {
+        return None;
+    }
+    // Colour type the vendored decoder would select (mirrors its match).
+    let total_bits = if color_mapped {
+        map_entry_size
+    } else {
+        pixel_depth
+    };
+    let other_bits = total_bits.checked_sub(attrib_bits)?;
+    let supported = matches!(
+        (attrib_bits, other_bits, is_color),
+        (0, 32, true)
+            | (8, 24, true)
+            | (0, 24, true)
+            | (1, 15, true)
+            | (0, 15, true)
+            | (0, 16, true)
+            | (8, 8, false)
+            | (0, 8, false)
+            | (8, 0, false)
+    );
+    if !supported {
+        return None;
+    }
+    if map_type == 1 && ![15, 16, 24, 32].contains(&map_entry_size) {
+        return None;
+    }
+    Some(TgaHeaderInfo {
+        width,
+        height,
+        pixel_depth,
+        map_entry_size,
+        map_type,
+        map_length: u64::from(u16::from_le_bytes([h[5], h[6]])),
+        color_mapped,
+        is_color,
+        attrib_bits,
+        other_bits,
+    })
+}
+
+fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
+    let Some(info) = parse_tga_header(reader, start) else {
+        return 0;
+    };
+    let rgb5x1 = info.is_color
+        && matches!(
+            (info.attrib_bits, info.other_bits),
+            (1, 15) | (0, 15) | (0, 16)
+        );
+    let color_map_present = info.color_mapped && info.map_type == 1;
+    if !color_map_present && !rgb5x1 {
+        return 0;
+    }
+    // The colour map itself is read into a Vec retained in the decoder
+    // for the whole decode: charge it alongside the expansion copy
+    // whenever a map is present (`map_type == 1`), including on the
+    // Rgb5x1 path. The vendored decoder PRE-EXPANDS 15/16-bit entries
+    // to 3-byte RGB entries before retaining the map, so a <=16-bit
+    // entry is retained at max(ceil(bits/8), 3) bytes (charging the
+    // raw 2 bytes undercounted ~128 KiB at the maximum map length);
+    // 24/32-bit entries retain their raw byte count. The retained
+    // Vec's capacity is the next power of two at/above its length
+    // (the doubling-growth capacity model used for the PNG Vecs).
+    let color_map_bytes = if info.map_type == 1 {
+        let retained_entry_bytes = if info.map_entry_size <= 16 {
+            info.map_entry_size.div_ceil(8).max(3)
+        } else {
+            info.map_entry_size.div_ceil(8)
+        };
+        png_capacity_bound(info.map_length.saturating_mul(retained_entry_bytes))
+    } else {
+        0
+    };
+    info.width
+        .saturating_mul(info.height)
+        .saturating_mul(info.pixel_depth.div_ceil(8))
+        .saturating_add(color_map_bytes)
+        .min(MAX_DECODE_BYTES)
+}
+
+fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
+    let mut out = WebpPrescan::default();
+    let Ok(start) = reader.stream_position() else {
+        return out;
+    };
+    let restore = |reader: &mut R| {
+        let _ = reader.seek(SeekFrom::Start(start));
+    };
+    // Iteration budget for the chunk walks below: each iteration reads one
+    // 8-byte chunk header, so the number of headers that can exist in the
+    // remaining stream is `remaining/8`; cap that further at an absolute
+    // 1<<20 iterations so a header-stuffed (or seek-stuffed) stream cannot
+    // turn the prescan into unbounded seek/read work. Past the budget the
+    // prescan FAILS CLOSED (flagged over-limit): image-webp registers
+    // ANMF/EXIF subchunks the decoder reaches beyond anything this scan
+    // covered, so an unscanned suffix is assumed to carry an oversized
+    // EXIF rather than letting `orientation()` materialize it.
+    let mut stream_len_rel: Option<u64> = None;
+    let mut iter_budget: usize = match reader.seek(SeekFrom::End(0)) {
+        Ok(end) => {
+            stream_len_rel = Some(end.saturating_sub(start));
+            let _ = reader.seek(SeekFrom::Start(start));
+            (end.saturating_sub(start) / 8)
+                .saturating_add(1)
+                .min(1 << 20) as usize
+        }
+        Err(_) => {
+            let _ = reader.seek(SeekFrom::Start(start));
+            1 << 20
+        }
+    };
+    out.input_bytes = stream_len_rel.unwrap_or(0);
+    // All offsets below are RELATIVE to the saved start position: the reader may be
+    // positioned mid-stream (embedded image), and absolute offsets would scan the
+    // wrong bytes (and restore to the wrong place only by luck).
+    let mut header = [0u8; 12];
+    if reader.read_exact(&mut header).is_err() {
+        restore(reader);
+        return out;
+    }
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WEBP" {
+        // Non-WebP retained-input features (see the fields on
+        // `WebpPrescan`): sniffed from the same 12-byte header, with
+        // seek-only bounded walks for PNG ancillary chunks and the GIF
+        // first frame. The reader position is restored either way.
+        if &header[..8] == b"\x89PNG\r\n\x1a\n" {
+            out.png_ancillary_bound = png_ancillary_retained_bound(reader, start, stream_len_rel);
+        } else if &header[..6] == b"GIF87a" || &header[..6] == b"GIF89a" {
+            let (gif_subframe, gif_extension) =
+                gif_subframe_retained_bytes(reader, start, stream_len_rel);
+            out.gif_subframe_bytes = gif_subframe;
+            out.gif_extension_bytes = gif_extension;
+        } else if &header[..2] == b"\xFF\xD8" {
+            out.is_jpeg = true;
+            let jpeg = jpeg_prescan(reader, start);
+            out.jpeg_coeff_bytes = jpeg.coeff_bytes;
+            out.jpeg_header_metadata_bytes = jpeg.header_metadata_bytes;
+        } else {
+            // No magic for TGA: a strict header parse decides whether the
+            // vendored decoder's expansion copy applies (0 otherwise),
+            // and — separately — whether the header is a plausible TGA
+            // at all, so decode entry points can hand the decoder the
+            // explicit format hint guessing can never produce.
+            out.tga_plausible = parse_tga_header(reader, start).is_some();
+            out.tga_expansion_bytes = tga_expansion_bound(reader, start);
+        }
+        restore(reader);
+        return out;
+    }
+    out.is_webp = true;
+    let mut riff_end = u64::from(u32::from_le_bytes([
+        header[4], header[5], header[6], header[7],
+    ]))
+    .saturating_add(8);
+    let read_chunk_at = |reader: &mut R, rel: u64| -> Option<([u8; 4], u64)> {
+        reader
+            .seek(SeekFrom::Start(start.saturating_add(rel)))
+            .ok()?;
+        let mut chunk = [0u8; 8];
+        reader.read_exact(&mut chunk).ok()?;
+        Some((
+            [chunk[0], chunk[1], chunk[2], chunk[3]],
+            u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])),
+        ))
+    };
+    let read_byte_at = |reader: &mut R, rel: u64| -> Option<u8> {
+        reader
+            .seek(SeekFrom::Start(start.saturating_add(rel)))
+            .ok()?;
+        let mut b = [0u8; 1];
+        reader.read_exact(&mut b).ok()?;
+        Some(b[0])
+    };
+    let read_span_at = |reader: &mut R, rel: u64, len: usize| -> Option<Vec<u8>> {
+        reader
+            .seek(SeekFrom::Start(start.saturating_add(rel)))
+            .ok()?;
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).ok()?;
+        Some(buf)
+    };
+    // Partial span read: whatever bytes are actually present (up to
+    // `max_len`), never zero-padding a short read into a full span and
+    // never discarding a short read's bytes. Used for the VP8 partition
+    // size array, where a truncated stream whose first partition is
+    // complete but fewer than 21 size bytes follow must still charge
+    // the allocations the vendored decoder made from the sizes present.
+    let read_span_at_partial = |reader: &mut R, rel: u64, max_len: usize| -> Vec<u8> {
+        if reader
+            .seek(SeekFrom::Start(start.saturating_add(rel)))
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; max_len];
+        let mut filled = 0usize;
+        while filled < max_len {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => break,
+            }
+        }
+        buf.truncate(filled);
+        buf
+    };
+    // Inner VP8 dims from a frame header at payload rel `payload_rel`
+    // (frame tag 3 B, `9D 01 2A` start code, then 14-bit LE dims),
+    // INCLUDING zero dims — a zero-dimension VP8 header is a mismatch
+    // against any real ANMF frame, not an absent header.
+    let vp8_raw_dims_at = |reader: &mut R, payload_rel: u64| -> Option<(u32, u32)> {
+        let hdr = read_span_at(reader, payload_rel, 10)?;
+        if hdr[3..6] != [0x9d, 0x01, 0x2a] {
+            return None;
+        }
+        let le14 = |at: usize| u32::from(u16::from_le_bytes([hdr[at], hdr[at + 1]])) & 0x3fff;
+        Some((le14(6), le14(8)))
+    };
+    let vp8_dims_at = |reader: &mut R, payload_rel: u64| -> Option<(u32, u32)> {
+        let (w, h) = vp8_raw_dims_at(reader, payload_rel)?;
+        (w > 0 && h > 0).then_some((w, h))
+    };
+    // Animated VP8-vs-ANMF-frame mismatch: inner dims exceeding the
+    // frame, or a zero inner dimension against a nonzero frame (the
+    // decoder's ALPH/VP8 frame path assumes the frame buffer holds the
+    // inner frame). The limit check rejects these fail-closed.
+    let vp8_mismatch_at = |reader: &mut R, payload_rel: u64, frame: Option<(u32, u32)>| -> bool {
+        let Some((w, h)) = vp8_raw_dims_at(reader, payload_rel) else {
+            return false;
+        };
+        w == 0 || h == 0 || frame.is_some_and(|(fw, fh)| w > fw || h > fh)
+    };
+    let vp8_padded_px_at = |reader: &mut R, payload_rel: u64| -> Option<u64> {
+        let (w, h) = vp8_dims_at(reader, payload_rel)?;
+        Some(
+            u64::from(w.div_ceil(16))
+                .saturating_mul(16)
+                .saturating_mul(u64::from(h.div_ceil(16)).saturating_mul(16)),
+        )
+    };
+    // Claimed partition allocations for the VP8 stream at `payload_rel`:
+    // assemble header + first-partition + size-array bytes (each bounded)
+    // and run the shared we-formats probe over the synthetic buffer.
+    let vp8_claimed_at = |reader: &mut R, payload_rel: u64, size: u64| -> u64 {
+        if size < 3 {
+            return 0;
+        }
+        let Some(hdr) = read_span_at(reader, payload_rel, 10) else {
+            return 0;
+        };
+        let tag = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], 0]);
+        let keyframe = tag & 1 == 0;
+        let header_len = if keyframe { 10 } else { 3 };
+        if keyframe && (size < 10 || hdr[3..6] != [0x9d, 0x01, 0x2a]) {
+            return 0;
+        }
+        let first_size = (tag >> 5) as u64;
+        let present_end = match stream_len_rel {
+            Some(len) => payload_rel.saturating_add(size).min(len),
+            None => payload_rel.saturating_add(size),
+        };
+        let first_start = payload_rel.saturating_add(header_len);
+        let first_present = first_size.min(present_end.saturating_sub(first_start));
+        let mut buf: Vec<u8> = hdr[..header_len as usize].to_vec();
+        if first_present > 0 {
+            match read_span_at(reader, first_start, first_present as usize) {
+                Some(data) => buf.extend_from_slice(&data),
+                None => return u64::try_from(first_size.div_ceil(4) * 4).unwrap_or(u64::MAX),
+            }
+        }
+        if first_present == first_size && first_size > 0 {
+            // Read the size array PARTIALLY: a truncated stream whose
+            // first partition is complete but fewer than 21 size bytes
+            // follow still yields the sizes that ARE present (the
+            // decoder's `init_partitions` allocates the first partition
+            // before failing the size read, and claims further
+            // partitions from the sizes it got). The all-or-nothing
+            // 21-byte read charged nothing for those allocations.
+            let sizes_start = first_start + first_size;
+            let sizes_present = match stream_len_rel {
+                Some(len) => (len.saturating_sub(sizes_start)).min(21),
+                None => 21,
+            };
+            if sizes_present > 0 {
+                // Partial-capable read: present size bytes charge even
+                // when fewer than the full 21 follow (or the stream
+                // length was unavailable and the read comes up short).
+                let sizes = read_span_at_partial(reader, sizes_start, sizes_present as usize);
+                buf.extend_from_slice(&sizes);
+            }
+        }
+        // Pad the synthetic buffer like the vendored partition allocation
+        // (`vec![[0; 4]; size.div_ceil(4)]`, zero-filled): zero-pad to a
+        // 4-byte boundary plus ONE synthetic zero byte, mirroring the bool
+        // decoder's final-partial-chunk padding and its single one-past-the
+        // -end byte, so the shared probe can read the last chunk exactly as
+        // the vendored decoder would.
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        buf.push(0);
+        truongpaper_we_formats::binary::vp8_partition_claimed_bytes(
+            &buf,
+            0,
+            usize::try_from(size).unwrap_or(usize::MAX),
+        )
+    };
+    // Bounded read of a VP8L payload prefix for the shared meta-Huffman
+    // count: the entropy image sits right after the transforms near the
+    // stream start, so a bounded prefix decides it for every stream whose
+    // dims fit the decode budget; a longer stream that does not parse in
+    // the window fails closed (unknown groups) like we-formats' probe.
+    const META_READ_CAP: usize = 16 * 1024 * 1024;
+    let parse_meta_at = |reader: &mut R,
+                         payload_rel: u64,
+                         size: u64,
+                         implicit: Option<(u32, u32)>|
+     -> Option<(u32, u64)> {
+        let len = usize::try_from(size.min(META_READ_CAP as u64)).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let data = read_span_at(reader, payload_rel, len)?;
+        truongpaper_we_formats::binary::vp8l_meta_group_info(&data, implicit)
+    };
+    let mut seen_top_alph = false;
+    // Path-prioritized candidates (charged only on the vendored decoder's
+    // consumed path after the walk — see the post-loop resolution): first
+    // top-level VP8/VP8L/ALPH occurrence, VP8X alpha flag, and the FIRST
+    // ANMF frame's first two subchunks under both registration models
+    // (`frame_real`: headers at assumed positions, the animated
+    // `read_frame` model; `frame_reg`: second header read sequentially,
+    // the static chunk-map model). Tuple: (fourcc, payload_rel, size,
+    // ALPH-lossless flag for ALPH entries).
+    let mut first_chunk: [u8; 4] = [0; 4];
+    let mut seen_first_chunk = false;
+    let mut top_vp8: Option<(u64, u64)> = None;
+    let mut top_vp8l: Option<(u64, u64)> = None;
+    let mut top_alph: Option<(u64, u64, Option<bool>)> = None;
+    let mut vp8x_alpha = false;
+    let mut first_anmf_seen = false;
+    let mut first_frame_dims: Option<(u32, u32)> = None;
+    let mut frame_real: Vec<([u8; 4], u64, u64, Option<bool>)> = Vec::new();
+    let mut frame_reg: Vec<([u8; 4], u64, u64, Option<bool>)> = Vec::new();
+    let mut offset = 12u64;
+    // The simple (non-VP8X) path ignores the RIFF size entirely: the
+    // vendored decoder reads the first chunk header at offset 12
+    // unconditionally, so a `riff_size ≤ 4` header must not hide a simple
+    // VP8/VP8L stream from the charges below. Admit exactly that first
+    // header (the loop still stops after it unless the declared end is
+    // further out).
+    if riff_end <= offset {
+        if let Some((fourcc, _)) = read_chunk_at(reader, offset) {
+            if &fourcc == b"VP8 " || &fourcc == b"VP8L" {
+                riff_end = offset + 1;
+            }
+        }
+    }
+    // Mirror image-webp's header bound: its scan loop runs `while position <
+    // max_position` and reads a full 8-byte header there, so a header
+    // STARTING at `riff_end-7..riff_end-1` is reachable by the decoder even
+    // though it extends past the nominal end. Requiring `offset+8 <= end`
+    // here missed exactly those trailing headers.
+    while offset < riff_end {
+        if iter_budget == 0 {
+            // Budget exhausted mid-walk: fail closed (see the budget note).
+            out.over_exif_limit = true;
+            restore(reader);
+            return out;
+        }
+        iter_budget -= 1;
+        let Some((fourcc, size)) = read_chunk_at(reader, offset) else {
+            break;
+        };
+        if !seen_first_chunk {
+            first_chunk = fourcc;
+            seen_first_chunk = true;
+        }
+        // Mirror the decoder's bound: image-webp's VP8X branch scans up to
+        // `riff_size - 12` bytes past the VP8X payload, i.e. `riff_end` extended by
+        // the VP8X chunk's rounded size. A chunk planted in that extension is
+        // reachable by the decoder, so the prescan must reach it too.
+        if offset == 12 && &fourcc == b"VP8X" {
+            riff_end = riff_end.saturating_add(size.saturating_add(size & 1));
+            // Retained-allocation features from the VP8X payload: animation
+            // flag (byte 0, bit 1) and canvas (24-bit LE w-1/h-1 at +4/+7).
+            if let Some(flags) = read_byte_at(reader, offset + 8) {
+                out.animated = flags & 0x02 != 0;
+                vp8x_alpha = flags & 0x10 != 0;
+            }
+            let canvas = read_byte_at(reader, offset + 12)
+                .zip(read_byte_at(reader, offset + 13))
+                .zip(read_byte_at(reader, offset + 14))
+                .zip(read_byte_at(reader, offset + 15))
+                .zip(read_byte_at(reader, offset + 16))
+                .zip(read_byte_at(reader, offset + 17));
+            if let Some((((((w0, w1), w2), h0), h1), h2)) = canvas {
+                out.canvas = Some((
+                    (u32::from(w0) | (u32::from(w1) << 8) | (u32::from(w2) << 16)) + 1,
+                    (u32::from(h0) | (u32::from(h1) << 8) | (u32::from(h2) << 16)) + 1,
+                ));
+            }
+        }
+        // Candidate recording only: charges are resolved post-loop on the
+        // consumed path (stray chunks off that path never contribute).
+        if &fourcc == b"VP8 " && top_vp8.is_none() {
+            top_vp8 = Some((offset + 8, size));
+        }
+        if &fourcc == b"VP8L" && top_vp8l.is_none() {
+            top_vp8l = Some((offset + 8, size));
+        }
+        if &fourcc == b"ALPH" && !seen_top_alph {
+            seen_top_alph = true;
+            let lossless = if size >= 1 {
+                read_byte_at(reader, offset + 8).map(|b| b & 0b11 == 1)
+            } else {
+                None
+            };
+            top_alph = Some((offset + 8, size, lossless));
+        }
+        if &fourcc == b"EXIF" && size > MAX_WEBP_EXIF_BYTES {
+            out.over_exif_limit = true;
+            restore(reader);
+            return out;
+        }
+        // Descend ANMF frames: image-webp registers the first frame's subchunks as
+        // top-level chunks, so an oversized EXIF subchunk inside an ANMF payload
+        // (after its 16-byte frame header) is reachable by `orientation()` exactly
+        // like a top-level EXIF. Scan subchunk headers within this ANMF's bounds.
+        if &fourcc == b"ANMF" && size > 16 {
+            // Claimed (UNCLIPPED) ANMF end: image-webp registers the first
+            // frame's first two subchunks using the claimed frame range, so
+            // a subchunk header inside the claimed end but past `riff_end`
+            // is still reachable. Gate mirroring its loop: the first
+            // subchunk is read unconditionally, the second only while the
+            // advanced position still fits a header inside the claimed end;
+            // beyond the first two, keep the stricter riff-clipped scan.
+            let claimed_end = offset.saturating_add(8 + size);
+            let clipped_end = claimed_end.min(riff_end);
+            // Only the FIRST ANMF is on a consumed path (animated
+            // `read_frame` / static chunk-map registration both take the
+            // first frame); later frames' subchunks are candidates for
+            // nothing (their EXIF headers are still scanned below).
+            let is_first_anmf = !first_anmf_seen;
+            first_anmf_seen = true;
+            // ANMF frame dims (24-bit LE w-1/h-1 at frame-header +6/+9):
+            // the animated frame buffer (and an ALPH VP8L stream's implicit
+            // dims) are sized by these, not the canvas.
+            let mut anmf_frame_dims: Option<(u32, u32)> = None;
+            if let Some(dims) = read_span_at(reader, offset + 8 + 6, 6) {
+                let le24 = |at: usize| {
+                    u32::from(dims[at])
+                        | (u32::from(dims[at + 1]) << 8)
+                        | (u32::from(dims[at + 2]) << 16)
+                };
+                let frame_dims = (le24(0) + 1, le24(3) + 1);
+                anmf_frame_dims = Some(frame_dims);
+                if is_first_anmf {
+                    first_frame_dims = Some(frame_dims);
+                    out.frame_px = u64::from(frame_dims.0).saturating_mul(u64::from(frame_dims.1));
+                }
+            }
+            let mut sub = offset.saturating_add(8 + 16);
+            let mut seen = 0usize;
+            // image-webp registers the first frame's first TWO subchunks by
+            // reading headers SEQUENTIALLY (no seek between them): the
+            // second header is read at the first subchunk's PAYLOAD start,
+            // even though it is registered under the assumed offset after
+            // the first subchunk's claimed payload. Mirror that here: the
+            // second read happens at that sequential payload-start position
+            // while `sub` keeps advancing by the assumed offsets.
+            let mut first_payload_start: Option<u64> = None;
+            loop {
+                if iter_budget == 0 {
+                    // Budget exhausted inside ANMF subchunks: fail closed
+                    // (an oversized EXIF subchunk may sit beyond the scan).
+                    out.over_exif_limit = true;
+                    restore(reader);
+                    return out;
+                }
+                iter_budget -= 1;
+                let readable = if seen == 0 {
+                    true
+                } else if seen == 1 {
+                    sub.saturating_add(8) <= claimed_end
+                } else {
+                    sub.saturating_add(8) <= clipped_end
+                };
+                if !readable {
+                    break;
+                }
+                let read_at = if seen == 1 {
+                    first_payload_start.unwrap_or(sub)
+                } else {
+                    sub
+                };
+                let Some((sub_fourcc, sub_size)) = read_chunk_at(reader, read_at) else {
+                    break;
+                };
+                if seen == 0 {
+                    first_payload_start = Some(sub.saturating_add(8));
+                }
+                // Payload position for this subchunk as the decoder
+                // consumes it: the REGISTERED range start (`sub + 8`, the
+                // assumed offset after the previous subchunk's claimed
+                // payload). For the second subchunk the header was read
+                // sequentially at `read_at`, but its registered payload —
+                // where a later chunk-map read starts, and where
+                // `read_frame` seeks for the VP8 stream after ALPH — is
+                // `sub + 8`; inner dims / ALPH info / VP8L meta bytes are
+                // read there, never at `read_at + 8`.
+                let payload_at = sub.saturating_add(8);
+                // Candidate recording for the first frame's first two
+                // subchunks, under both models (see the candidate block
+                // above): `frame_reg` from the sequential header just
+                // read (`sub_fourcc`/`sub_size` at `read_at`), payload at
+                // the assumed `payload_at`; `frame_real` with the header
+                // re-read at its REAL assumed position `sub` — for a
+                // well-formed [ALPH, VP8] frame the sequential read lands
+                // inside ALPH payload bytes, while `read_frame` seeks to
+                // the real second header after the ALPH payload.
+                if is_first_anmf && seen < 2 {
+                    let reg_lossless = if &sub_fourcc == b"ALPH" && sub_size >= 1 {
+                        read_byte_at(reader, payload_at).map(|b| b & 0b11 == 1)
+                    } else {
+                        None
+                    };
+                    frame_reg.push((sub_fourcc, payload_at, sub_size, reg_lossless));
+                    let (real_fourcc, real_size) = if seen == 0 {
+                        (sub_fourcc, sub_size)
+                    } else {
+                        read_chunk_at(reader, sub).unwrap_or((sub_fourcc, sub_size))
+                    };
+                    let real_lossless = if &real_fourcc == b"ALPH" && real_size >= 1 {
+                        read_byte_at(reader, payload_at).map(|b| b & 0b11 == 1)
+                    } else {
+                        None
+                    };
+                    frame_real.push((real_fourcc, payload_at, real_size, real_lossless));
+                }
+                let _ = anmf_frame_dims;
+                if &sub_fourcc == b"EXIF" && sub_size > MAX_WEBP_EXIF_BYTES {
+                    out.over_exif_limit = true;
+                    restore(reader);
+                    return out;
+                }
+                sub = sub
+                    .saturating_add(8)
+                    .saturating_add(sub_size.saturating_add(sub_size & 1));
+                seen += 1;
+            }
+        }
+        offset = offset
+            .saturating_add(8)
+            .saturating_add(size.saturating_add(size & 1));
+    }
+    // Path-prioritized resolution (mirroring image-webp's consumed paths):
+    // only the stream the vendored decoder would actually decode charges
+    // meta-Huffman groups / VP8 retention / ALPH planes — stray chunks off
+    // that path (a stray top-level VP8L before an animated ANMF, an ALPH
+    // before a static VP8L, …) contribute nothing, and the charge is the
+    // max over the actually-consumed stream only.
+    let clamped_payload = |payload: u64, size: u64| -> u64 {
+        match stream_len_rel {
+            Some(len) => size.min(len.saturating_sub(payload)),
+            None => size,
+        }
+    };
+    let set_vp8 = |reader: &mut R, out: &mut WebpPrescan, payload: u64, size: u64| {
+        out.vp8_padded_px = vp8_padded_px_at(reader, payload).unwrap_or(0);
+        out.vp8_padded_w = vp8_dims_at(reader, payload)
+            .map(|(w, _)| u64::from(w.div_ceil(16).saturating_mul(16)))
+            .unwrap_or(0);
+        out.vp8_payload_bytes = clamped_payload(payload, size);
+        out.vp8_partition_claimed_bytes = vp8_claimed_at(reader, payload, size);
+    };
+    let set_meta = |reader: &mut R,
+                    out: &mut WebpPrescan,
+                    payload: u64,
+                    size: u64,
+                    implicit: Option<(u32, u32)>| {
+        match parse_meta_at(reader, payload, size, implicit) {
+            Some((groups, entropy_px)) => {
+                out.meta_groups = groups;
+                out.entropy_px = entropy_px;
+            }
+            None => out.meta_groups = u32::MAX,
+        }
+    };
+    if out.animated {
+        // `read_frame` on the first frame only: real subchunk positions.
+        match frame_real.first() {
+            Some((fc, payload, size, _)) if fc == b"VP8 " => {
+                set_vp8(reader, &mut out, *payload, *size);
+                // Inner VP8 dims must fit the ANMF frame dims (and be
+                // nonzero): a mismatch is rejected by the limit check,
+                // never charged (or worse, trusted for plane allocation)
+                // as-is.
+                if vp8_mismatch_at(reader, *payload, first_frame_dims) {
+                    out.vp8_dims_mismatch = true;
+                }
+            }
+            Some((fc, payload, size, _)) if fc == b"VP8L" => {
+                out.has_vp8l = true;
+                set_meta(reader, &mut out, *payload, *size, None);
+            }
+            Some((fc, payload, size, lossless)) if fc == b"ALPH" => {
+                match lossless {
+                    Some(true) => out.alph_lossless = true,
+                    Some(false) => out.alph_raw = true,
+                    None => {}
+                }
+                // The next REAL subchunk is the VP8 stream (no fourcc
+                // check in `read_frame`): dims + payload from its header
+                // at the real assumed position.
+                if let Some((_, p2, s2, _)) = frame_real.get(1) {
+                    set_vp8(reader, &mut out, *p2, *s2);
+                    if vp8_mismatch_at(reader, *p2, first_frame_dims) {
+                        out.vp8_dims_mismatch = true;
+                    }
+                }
+                if *lossless == Some(true) {
+                    // Lossless ALPH is a VP8L stream at FRAME dims;
+                    // `read_frame` refuses frame dims over 16384 first.
+                    if first_frame_dims.is_some_and(|(w, h)| w > 16384 || h > 16384) {
+                        out.meta_groups = u32::MAX;
+                    } else {
+                        set_meta(
+                            reader,
+                            &mut out,
+                            payload.saturating_add(1),
+                            size.saturating_sub(1),
+                            first_frame_dims,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else if &first_chunk == b"VP8 " {
+        if let Some((payload, size)) = top_vp8 {
+            set_vp8(reader, &mut out, payload, size);
+        }
+    } else if &first_chunk == b"VP8L" {
+        if let Some((payload, size)) = top_vp8l {
+            out.has_vp8l = true;
+            set_meta(reader, &mut out, payload, size, None);
+        }
+    } else if &first_chunk == b"VP8X" {
+        // Extended static: chunk-map priority — VP8L first (top-level,
+        // else the first frame's registered subchunk), else VP8 with
+        // ALPH only under the VP8X alpha flag. Registered subchunks use
+        // the sequential-header model; ALPH meta is at CANVAS dims here
+        // (frame dims only on the animated path above).
+        let reg_find = |want: &[u8; 4]| {
+            frame_reg
+                .iter()
+                .find(|(fc, _, _, _)| fc == want)
+                .map(|(_, p, s, l)| (*p, *s, *l))
+        };
+        if let Some((payload, size)) =
+            top_vp8l.or_else(|| reg_find(b"VP8L").map(|(p, s, _)| (p, s)))
+        {
+            out.has_vp8l = true;
+            set_meta(reader, &mut out, payload, size, None);
+        } else {
+            let mut vp8_consumed = false;
+            if let Some((payload, size)) =
+                top_vp8.or_else(|| reg_find(b"VP8 ").map(|(p, s, _)| (p, s)))
+            {
+                vp8_consumed = true;
+                set_vp8(reader, &mut out, payload, size);
+            }
+            // ALPH is only read on the VP8 branch (`read_image` errors
+            // ChunkMissing without a VP8 range before touching ALPH).
+            if vp8_consumed && vp8x_alpha {
+                if let Some((payload, size, lossless)) = top_alph.or_else(|| reg_find(b"ALPH")) {
+                    match lossless {
+                        Some(true) => {
+                            out.alph_lossless = true;
+                            let canvas = out.canvas;
+                            set_meta(
+                                reader,
+                                &mut out,
+                                payload.saturating_add(1),
+                                size.saturating_sub(1),
+                                canvas,
+                            );
+                        }
+                        Some(false) => out.alph_raw = true,
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    restore(reader);
+    out
+}
+
+/// Decoder limits applied BEFORE `into_decoder()` constructs the format decoder.
+/// The limits matter at construction time: the PNG decoder decompresses its `iCCP`
+/// chunk while reading the header (bounded by the `max_alloc` handed to it), so the
+/// reader must carry the caps before `into_decoder()`/`decode()` runs — setting them
+/// afterwards (the old flow) let the default 512 MiB budget bound a decompression
+/// bomb that the inspect path never needed.
+fn decoder_limits(max_alloc: u64) -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(max_alloc);
+    limits
+}
+
+/// Allocation budget for the dimensions/orientation inspect path: header parsing
+/// only, so an oversized ancillary chunk (PNG `iCCP`, WebP EXIF is prescanned
+/// separately) fails fast instead of decompressing up to the full decode budget.
+const INSPECT_MAX_ALLOC_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest encoded input handed to a decoder on the inspect path. The JPEG
+/// decoder (`image` crate) `read_to_end`s the whole stream inside
+/// `into_decoder()` — before any dimension limits could be checked — so an
+/// unbounded file would allocate unboundedly just to report its dimensions.
+/// The inspect path therefore caps the decoder read with `take()` at this
+/// size and rejects over-limit NON-JPEG inputs outright from the stream
+/// LENGTH (seek, no read); over-limit JPEGs are instead judged — and
+/// answered, EXIF-swap included — from the bounded SOF prescan alone, which
+/// streams the header by seek without ever loading the whole file.
+pub const MAX_INSPECT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Result of the bounded JPEG header prescan (see [`jpeg_prescan`]).
+#[derive(Debug, Default)]
+struct JpegPrescanInfo {
+    dims: Option<(u32, u32)>,
+    /// EXIF Orientation (1..=8) from the first parseable APP1 `Exif\0\0`
+    /// segment, or 1 when none was found: lets the over-`MAX_INSPECT_BYTES`
+    /// JPEG path answer swapped dims from the prescan alone (the decoder
+    /// constructor is never handed the oversized stream).
+    orientation: u8,
+    /// SOF component count of the dims frame (0 when no SOF was
+    /// recorded): the colour type's bytes-per-pixel basis for the
+    /// inspect precheck (1 = grayscale L8, 3 = RGB8, 4 = RGBA/CMYK).
+    num_components: usize,
+    coeff_bytes: u64,
+    header_metadata_bytes: u64,
+}
+
+/// Retained coefficient bytes for a progressive (SOF2) frame: per
+/// component, MCU-padded DCT blocks of 128 B (64 `i16` coefficients) —
+/// `ceil(w/(8*h_max)) * hs` by `ceil(h/(8*v_max)) * vs` blocks, with
+/// `(h_sampling, v_sampling)` per component relative to the maxima.
+/// zune-jpeg retains these blocks for the whole `decode_into` on
+/// progressive scans (~3 B/px at 4:2:0, ~6 B/px at 4:4:4).
+/// A zero sampling nibble is malformed: fail closed at the cap.
+fn progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> u64 {
+    if sampling.is_empty() {
+        return 0;
+    }
+    let h_max = sampling.iter().map(|c| c.0).max().unwrap_or(0);
+    let v_max = sampling.iter().map(|c| c.1).max().unwrap_or(0);
+    if h_max == 0 || v_max == 0 {
+        return MAX_DECODE_BYTES;
+    }
+    let mut total = 0u64;
+    for &(hs, vs) in sampling {
+        if hs == 0 || vs == 0 {
+            return MAX_DECODE_BYTES;
+        }
+        // zune-jpeg allocates coefficient blocks per MCU, not per
+        // component-8x8 grid: MCUs are `ceil(w / (8*h_max))` by
+        // `ceil(h / (8*v_max))`, each holding `hs*vs` blocks of this
+        // component. MCU padding adds up to hs-1/vs-1 extra blocks per
+        // row/column over the naive per-component ceil (e.g. a 4:2:0
+        // luma plane at w=24: 3 blocks naive vs 4 MCU-padded).
+        let mcus_x = u64::from(w).div_ceil(8 * u64::from(h_max));
+        let mcus_y = u64::from(h).div_ceil(8 * u64::from(v_max));
+        let blocks = mcus_x
+            .saturating_mul(u64::from(hs))
+            .saturating_mul(mcus_y.saturating_mul(u64::from(vs)));
+        total = total.saturating_add(blocks.saturating_mul(128));
+        if total >= MAX_DECODE_BYTES {
+            return MAX_DECODE_BYTES;
+        }
+    }
+    total
+}
+
+/// Entropy-coded scan-data skip after an SOS payload: advances to the
+/// next marker byte, mirroring zune-jpeg's `advance_to_next_sos` between
+/// scans — FF00-stuffed bytes are data, FF fill bytes are skipped, RSTn
+/// markers are skipped, and any other FF-prefixed byte is returned as
+/// the next marker (EOI included, handled by the caller). `None` on EOF
+/// or when the entropy `budget` (total scan-data bytes across all scans)
+/// is exhausted. Chunked reads keep this off the per-byte syscall path.
+fn jpeg_entropy_next_marker<R: BufRead + Seek>(reader: &mut R, budget: &mut u64) -> Option<u8> {
+    let mut chunk = [0u8; 8192];
+    let mut idx = 0usize;
+    let mut end = 0usize;
+    let mut chunk_start = 0u64;
+    let mut in_ff = false;
+    loop {
+        if idx >= end {
+            chunk_start = reader.stream_position().unwrap_or(0);
+            end = match reader.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => n,
+                Err(_) => return None,
+            };
+            idx = 0;
+        }
+        let b = chunk[idx];
+        idx += 1;
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        if !in_ff {
+            if b == 0xFF {
+                in_ff = true;
+            }
+            continue;
+        }
+        if b == 0xFF {
+            continue; // fill byte
+        }
+        in_ff = false;
+        match b {
+            0x00 | 0xD0..=0xD7 => continue, // stuffed byte / RSTn: scan data
+            marker => {
+                // The chunked read may have buffered past the marker:
+                // rewind to just past the marker byte so the caller's
+                // seek-based segment walk resumes at the right offset.
+                let _ = reader.seek(SeekFrom::Start(chunk_start + idx as u64));
+                return Some(marker);
+            }
+        }
+    }
+}
+
+/// EXIF Orientation (tag 0x0112) from one APP1 `Exif\0\0` segment
+/// payload, read boundedly by seek within the segment (a JPEG segment
+/// is at most ~64 KiB, so every read here is header-sized): TIFF byte
+/// order + magic 42 + IFD0 offset, then a scan of the IFD0 entries that
+/// lie fully inside the segment. `None` on any malformation (the caller
+/// keeps searching later APP1 segments / defaults to 1).
+fn jpeg_exif_orientation<R: BufRead + Seek>(
+    reader: &mut R,
+    payload_start: u64,
+    payload_len: u64,
+) -> Option<u8> {
+    let segment_end = payload_start.saturating_add(payload_len);
+    let tiff_start = payload_start.saturating_add(6); // past `Exif\0\0`
+    if tiff_start.saturating_add(8) > segment_end {
+        return None;
+    }
+    reader.seek(SeekFrom::Start(tiff_start)).ok()?;
+    let mut header = [0u8; 8];
+    reader.read_exact(&mut header).ok()?;
+    let little_endian = match &header[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |b: &[u8]| -> u16 {
+        if little_endian {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        }
+    };
+    let u32_at = |b: &[u8]| -> u32 {
+        if little_endian {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        }
+    };
+    if u16_at(&header[2..4]) != 42 {
+        return None;
+    }
+    let ifd_pos = tiff_start.checked_add(u32_at(&header[4..8]) as u64)?;
+    if ifd_pos.saturating_add(2) > segment_end {
+        return None;
+    }
+    reader.seek(SeekFrom::Start(ifd_pos)).ok()?;
+    let mut count_bytes = [0u8; 2];
+    reader.read_exact(&mut count_bytes).ok()?;
+    let count = u64::from(u16_at(&count_bytes));
+    let entries_start = ifd_pos.saturating_add(2);
+    let entries_available = segment_end.saturating_sub(entries_start) / 12;
+    for i in 0..count.min(entries_available) {
+        reader
+            .seek(SeekFrom::Start(entries_start.saturating_add(i * 12)))
+            .ok()?;
+        let mut entry = [0u8; 12];
+        reader.read_exact(&mut entry).ok()?;
+        if u16_at(&entry[0..2]) != 0x0112 {
+            continue;
+        }
+        // SHORT (3) count-1 values sit in the first two value bytes;
+        // LONG (4) in all four. Anything else is not an orientation.
+        let value = match u16_at(&entry[2..4]) {
+            3 => u32::from(u16_at(&entry[8..10])),
+            4 => u32_at(&entry[8..12]),
+            _ => return None,
+        };
+        return if (1..=8).contains(&value) {
+            Some(value as u8)
+        } else {
+            None
+        };
+    }
+    None
+}
+
+/// Bounded JPEG header prescan: walks marker segments until EOI,
+/// across scans (entropy data between SOS payloads is skipped to the
+/// next marker so inter-scan APP segments are counted too),
+/// collecting (a) the first SOF0/SOF1/SOF2's dimensions (zune-jpeg treats
+/// other SOF markers as unsupported and never records a frame from them),
+/// (b) retained coefficient-block bounds from the SOF sampling factors —
+/// always for progressive SOF2 frames, and for baseline/extended frames
+/// whose FIRST scan (SOS) carries fewer components than the frame: zune
+/// retains full-frame coefficient vectors on a partial first scan — and
+/// (c) the APP1/APP2/APP13 payload bytes zune-jpeg copies during header
+/// decode (Exif/XMP/Extended-XMP in APP1 — Extended-XMP is copied again
+/// into the reassembled Vec, charged twice — ICC/gain-map/MPF in APP2,
+/// and IPTC after the `Photoshop 3.0` prefix in APP13).
+/// The marker search mirrors zune-jpeg's header loop byte-for-byte:
+/// non-FF junk bytes between segments are skipped (non-strict mode), a
+/// run of FF fill bytes after an FF is skipped, an FF00-stuffed byte
+/// drops the following byte as junk, and TEM/RST/SOI and every other
+/// unhandled marker are length-skipped exactly like zune's UNKNOWN arm
+/// (RST markers carry a length there, they are NOT standalone). The scan
+/// budget bounds junk/fill bytes; exhausting it (or the 256-segment cap)
+/// without SOS/EOI fails the metadata charge closed at the cap. Payloads
+/// are seeked over except for the short checked prefixes. The reader
+/// position is restored to `start` either way.
+fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInfo {
+    #[derive(Default)]
+    struct Acc {
+        info: JpegPrescanInfo,
+        finished: bool, // reached EOI (or non-JPEG input)
+        saw_sos: bool,
+        sof_marker: Option<u8>,
+        sof_num_components: usize,
+        sof_sampling: Vec<(u32, u32)>,
+        orientation: Option<u8>,
+    }
+    const EXT_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+    const HDR_META_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+    const IPTC_PREFIX: &[u8] = b"Photoshop 3.0\0";
+    let acc = (|| -> Option<Acc> {
+        let mut acc = Acc::default();
+        reader.seek(SeekFrom::Start(start)).ok()?;
+        let mut soi = [0u8; 2];
+        if reader.read_exact(&mut soi).is_err() || &soi != b"\xFF\xD8" {
+            acc.finished = true;
+            return Some(acc);
+        }
+        // Junk/fill byte budget for the resync scan (segment payloads are
+        // seeked over and do not count). Exhaustion fails closed below.
+        let mut scan_budget: usize = 1 << 20;
+        // Inter-scan walk: zune keeps parsing markers between scans
+        // (progressive spectral scans — and baseline restarts via
+        // `advance_to_next_sos`), push-accumulating APP copies (ICC,
+        // gain-map, Extended-XMP, …) into never-cleared info Vecs, so
+        // an APP segment AFTER the first SOS is retained exactly like a
+        // header one. The 256-segment budget applies per scan run (it
+        // resets after each SOS payload, mirroring the per-scan header
+        // parse); entropy data between scans is skipped by
+        // `jpeg_entropy_next_marker` under its own byte budget. A
+        // GLOBAL segment cap bounds the total walk across SOS cycles
+        // on top of the per-run cap — without it, alternating tiny
+        // SOS/APP cycles (each costing only the entropy bytes budgeted)
+        // could iterate millions of times. Past the global cap the
+        // walk stops unfinished and the metadata charge fails closed
+        // at the cap below, like the PNG/WebP/GIF prescan budgets.
+        let mut entropy_budget: u64 = MAX_DECODE_BYTES;
+        let mut pending_marker: Option<u8> = None;
+        let mut segments_in_run = 0usize;
+        let mut total_segments = 0usize;
+        while segments_in_run < 256 {
+            segments_in_run += 1;
+            total_segments += 1;
+            if total_segments > (1 << 20) {
+                return Some(acc);
+            }
+            // Marker: byte-scan resync mirroring zune-jpeg's header loop
+            // (or the marker the entropy skip already located).
+            let marker: u8 = if let Some(m) = pending_marker.take() {
+                m
+            } else {
+                'scan: loop {
+                    let mut found_ff = false;
+                    while scan_budget > 0 {
+                        scan_budget -= 1;
+                        let mut b = [0u8; 1];
+                        match reader.read_exact(&mut b) {
+                            Ok(()) => {}
+                            Err(_) => return Some(acc),
+                        }
+                        if b[0] == 0xFF {
+                            found_ff = true;
+                            break;
+                        }
+                    }
+                    if !found_ff {
+                        return Some(acc);
+                    }
+                    let mut prev = 0xFFu8;
+                    loop {
+                        if scan_budget == 0 {
+                            return Some(acc);
+                        }
+                        scan_budget -= 1;
+                        let mut b = [0u8; 1];
+                        if reader.read_exact(&mut b).is_err() {
+                            return Some(acc);
+                        }
+                        if b[0] == 0xFF || b[0] == 0x00 {
+                            prev = b[0];
+                            continue;
+                        }
+                        if prev == 0xFF {
+                            break 'scan b[0];
+                        }
+                        // FF00-stuffed: zune drops this byte as junk (its
+                        // fill loop ends with prev == 0x00, so the marker
+                        // test fails) and resumes scanning after it.
+                        break;
+                    }
+                }
+            };
+            match marker {
+                0xD9 => {
+                    acc.finished = true;
+                    break;
+                }
+                0xDA => {
+                    // First-scan component count (SOS payload byte 0):
+                    // a baseline/extended frame whose first scan carries
+                    // fewer components than the frame retains full-frame
+                    // coefficient blocks in zune, exactly like progressive.
+                    // (Only the FIRST scan decides this; later scans fall
+                    // through to the generic length-skip below.)
+                    if !acc.saw_sos && acc.sof_marker.is_some_and(|m| m != 0xC2) {
+                        // Peek the length + Ns, then seek back: the
+                        // generic length-skip below re-reads them (the
+                        // old code broke out of the walk here, so the
+                        // consumption never mattered).
+                        let sos_len_pos = reader.stream_position().ok();
+                        let mut len_bytes = [0u8; 2];
+                        if reader.read_exact(&mut len_bytes).is_ok()
+                            && u16::from_be_bytes(len_bytes) >= 3
+                        {
+                            let mut ns = [0u8; 1];
+                            if reader.read_exact(&mut ns).is_ok()
+                                && (ns[0] as usize) < acc.sof_num_components
+                            {
+                                if let Some((width, height)) = acc.info.dims {
+                                    acc.info.coeff_bytes =
+                                        progressive_coeff_bytes(width, height, &acc.sof_sampling);
+                                }
+                            }
+                        }
+                        if let Some(pos) = sos_len_pos {
+                            let _ = reader.seek(SeekFrom::Start(pos));
+                        }
+                    }
+                    acc.saw_sos = true;
+                }
+                _ => {}
+            }
+            // Every other marker — including TEM (0x01), RSTn (0xD0-0xD7)
+            // and repeated SOI — is length-skipped, mirroring zune's
+            // UNKNOWN arm in `parse_marker_inner`.
+            let mut len_bytes = [0u8; 2];
+            if reader.read_exact(&mut len_bytes).is_err() {
+                return Some(acc);
+            }
+            let seg_len = u64::from(u16::from_be_bytes(len_bytes));
+            if seg_len < 2 {
+                return Some(acc);
+            }
+            let payload_len = seg_len - 2;
+            let payload_start = match reader.stream_position() {
+                Ok(p) => p,
+                Err(_) => return Some(acc),
+            };
+            // Short prefix peek for the APP segments zune copies.
+            let peek_len = match marker {
+                0xE1 => payload_len.min(EXT_XMP_PREFIX.len() as u64) as usize,
+                0xE2 => payload_len.min(HDR_META_PREFIX.len() as u64) as usize,
+                0xED => payload_len.min(IPTC_PREFIX.len() as u64) as usize,
+                _ => 0,
+            };
+            let mut peek = vec![0u8; peek_len];
+            if peek_len > 0 && reader.read_exact(&mut peek).is_err() {
+                return Some(acc);
+            }
+            match marker {
+                0xE1 => {
+                    if acc.orientation.is_none() && peek.starts_with(b"Exif\0\0") {
+                        acc.orientation = jpeg_exif_orientation(reader, payload_start, payload_len);
+                    }
+                    acc.info.header_metadata_bytes = acc
+                        .info
+                        .header_metadata_bytes
+                        .saturating_add(app_segment_copy_len(&peek, payload_len));
+                    if peek.starts_with(EXT_XMP_PREFIX) {
+                        acc.info.header_metadata_bytes =
+                            acc.info.header_metadata_bytes.saturating_add(
+                                payload_len.saturating_sub(EXT_XMP_PREFIX.len() as u64),
+                            );
+                    }
+                }
+                0xE2 => {
+                    let extra = if peek.starts_with(b"ICC_PROFILE\0") {
+                        payload_len.saturating_sub(14)
+                    } else if peek.starts_with(HDR_META_PREFIX) {
+                        payload_len.saturating_sub(HDR_META_PREFIX.len() as u64)
+                    } else if peek.starts_with(b"MPF\0") {
+                        payload_len.saturating_sub(4)
+                    } else {
+                        0
+                    };
+                    acc.info.header_metadata_bytes =
+                        acc.info.header_metadata_bytes.saturating_add(extra);
+                }
+                0xED => {
+                    // APP13 IPTC: zune copies the payload after the
+                    // `Photoshop 3.0\0` prefix into `iptc_data`, retained
+                    // in the decoder info for the whole decode.
+                    if peek.starts_with(IPTC_PREFIX) {
+                        acc.info.header_metadata_bytes = acc
+                            .info
+                            .header_metadata_bytes
+                            .saturating_add(payload_len.saturating_sub(IPTC_PREFIX.len() as u64));
+                    }
+                }
+                _ => {}
+            }
+            if matches!(marker, 0xC0 | 0xC1 | 0xC2) && acc.sof_marker.is_none() {
+                // SOF payload: precision(1) height(2 BE) width(2 BE)
+                // num_components(1), then per component id/sampling/qt.
+                // Only SOF0/SOF1/SOF2 record a frame in zune: an earlier
+                // fake SOF3.. segment must not shadow the real SOF2 dims
+                // or its coefficient charge.
+                if seg_len < 7 {
+                    return Some(acc);
+                }
+                reader.seek(SeekFrom::Start(payload_start)).ok()?;
+                let mut sof = [0u8; 6];
+                if reader.read_exact(&mut sof).is_err() {
+                    return Some(acc);
+                }
+                let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
+                let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+                let num_components = sof[5] as usize;
+                let want = (num_components * 3).min(payload_len.saturating_sub(6) as usize);
+                let mut comps = vec![0u8; want];
+                if reader.read_exact(&mut comps).is_ok() {
+                    acc.sof_sampling = comps
+                        .chunks_exact(3)
+                        .map(|c| (u32::from(c[1] >> 4), u32::from(c[1] & 0x0F)))
+                        .collect();
+                }
+                if marker == 0xC2 {
+                    acc.info.coeff_bytes =
+                        progressive_coeff_bytes(width, height, &acc.sof_sampling);
+                }
+                acc.sof_marker = Some(marker);
+                acc.sof_num_components = num_components;
+                acc.info.dims = Some((width, height));
+            }
+            // Skip this segment's payload by seek (bounded header read).
+            if reader
+                .seek(SeekFrom::Start(payload_start.saturating_add(payload_len)))
+                .is_err()
+            {
+                return Some(acc);
+            }
+            if marker == 0xDA {
+                // SOS payload skipped: walk the entropy-coded scan data
+                // to the next marker and keep counting segments (APP
+                // copies between scans are retained by zune exactly
+                // like header ones). EOF/budget exhaustion here means
+                // the walk never reached EOI: fail closed below.
+                match jpeg_entropy_next_marker(reader, &mut entropy_budget) {
+                    Some(next) => {
+                        pending_marker = Some(next);
+                        segments_in_run = 0;
+                        continue;
+                    }
+                    None => return Some(acc),
+                }
+            }
+        }
+        Some(acc)
+    })()
+    .unwrap_or_default();
+    let _ = reader.seek(SeekFrom::Start(start));
+    let mut info = acc.info;
+    info.num_components = acc.sof_num_components;
+    info.orientation = acc.orientation.unwrap_or(1);
+    if !acc.finished {
+        // Segment/scan budget exhausted (or the walk broke down) before
+        // SOS/EOI: uncounted APP segments may still be copied by the
+        // decoder during header decode, so fail the metadata charge
+        // closed at the cap. (A non-JPEG input returns above with
+        // `finished = true`.)
+        info.header_metadata_bytes = MAX_DECODE_BYTES;
+    }
+    info
+}
+
+/// Bytes zune copies out of an APP1 segment: payload after the recognized
+/// Exif/XMP/Extended-XMP prefix, else 0 (unknown APP1 formats are skipped).
+fn app_segment_copy_len(peek: &[u8], payload_len: u64) -> u64 {
+    const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    const EXT_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+    if peek.starts_with(b"Exif\0\0") {
+        payload_len.saturating_sub(6)
+    } else if peek.starts_with(EXT_XMP_PREFIX) {
+        payload_len.saturating_sub(EXT_XMP_PREFIX.len() as u64)
+    } else if peek.starts_with(XMP_PREFIX) {
+        payload_len.saturating_sub(XMP_PREFIX.len() as u64)
+    } else {
+        0
+    }
+}
+
+/// Pre-construction JPEG verdict: the image JPEG decoder `read_to_end`s the
+/// whole input AND zune's header decode copies APP metadata out of it, so
+/// at construction peak it simultaneously retains input + metadata copies.
+/// Reject BEFORE `into_decoder()` when that transient alone exceeds the
+/// decode budget — checking only afterwards (the old flow) had already
+/// allocated it. `input_cap` is the `take()` cap the caller hands the
+/// decoder (the effective retained input length).
+fn jpeg_header_transient_over(prescan: &WebpPrescan, input_cap: u64) -> bool {
+    prescan.is_jpeg
+        && jpeg_read_to_end_peak(prescan.input_bytes.min(input_cap))
+            .saturating_add(prescan.jpeg_header_metadata_bytes)
+            > MAX_DECODE_BYTES
+}
+
+/// Pre-construction PNG verdict: `into_decoder()` itself reads every
+/// PRE-IDAT ancillary chunk (inflating `iCCP`, copying text chunks into
+/// `Info`), so an ancillary peak that alone busts the budget must reject
+/// BEFORE construction — checking only in `check_decoder_limits`
+/// afterwards (the old flow) had already allocated it (a trailing-padded
+/// or bomb `iCCP` peaked hundreds of MiB past the supposed ceiling
+/// before the rejection). The prescan bound is capped at
+/// [`MAX_DECODE_BYTES`], so `>=` is the bust test.
+fn png_ancillary_transient_over(prescan: &WebpPrescan) -> bool {
+    prescan.png_ancillary_bound >= MAX_DECODE_BYTES
+}
+
+/// Rejects a decoder whose header declares absurd dimensions/total_bytes, before
+/// `from_decoder` allocates the full pixel buffer from those untrusted numbers.
+/// For WebP the bound is retained-aware, summing EVERY buffer the vendored
+/// decoder holds at peak (shared derivation with we-formats'
+/// `webp_retained_peak`): the output buffer (`total_bytes`), plus for
+/// animated WebP BOTH the full-canvas buffer and the current frame buffer
+/// (sized by the ANMF frame dims when the prescan found them), macroblock-
+/// padded YUV planes at the inner VP8 frame's own dims (~1.5 B/inner-px),
+/// VP8L transform subimages, an uncompressed ALPH's 1 B/px plane or a
+/// lossless ALPH's 4 B/px temporary + 1 B/px plane, and the VP8L
+/// meta-Huffman tables (~118 KiB/group) plus entropy-image buffers
+/// (6 B/entropy-px). A static VP8L decode peaks at ~7.5 B/px (3 B/px
+/// output + 4 B/px temporary + transform subimages), charged as a floor.
+fn check_decoder_limits<D: ImageDecoder>(
+    decoder: &D,
+    prescan: &WebpPrescan,
+) -> PhotoApiResult<u64> {
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err(PhotoApiError::Rejected(format!(
+            "image dimensions {width}x{height} are invalid (zero dimension)"
+        )));
+    }
+    if width > MAX_DECODE_DIMENSION || height > MAX_DECODE_DIMENSION {
+        return Err(PhotoApiError::Rejected(format!(
+            "image dimensions {width}x{height} exceed the {MAX_DECODE_DIMENSION}px decode limit"
+        )));
+    }
+    if prescan.vp8_dims_mismatch {
+        return Err(PhotoApiError::Rejected(
+            "image inner VP8 dimensions exceed the ANMF frame dimensions".to_string(),
+        ));
+    }
+    let mut retained_peak = decoder.total_bytes();
+    if prescan.is_webp {
+        // Meta-Huffman groups are allocated before any output bound: an
+        // unparseable counted VP8L stream (or a count over the shared cap)
+        // refuses outright instead of charging nothing.
+        const MAX_VP8L_META_GROUPS: u32 = 2_048;
+        const VP8L_META_GROUP_BYTES: u64 = 118 * 1024;
+        if prescan.meta_groups > MAX_VP8L_META_GROUPS {
+            return Err(PhotoApiError::Rejected(format!(
+                "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
+            )));
+        }
+        let (cw, ch) = prescan.canvas.unwrap_or((width, height));
+        let canvas_px = u64::from(cw).saturating_mul(u64::from(ch));
+        let canvas_bytes = canvas_px.saturating_mul(4);
+        let frame_px = if prescan.frame_px > 0 {
+            prescan.frame_px
+        } else {
+            canvas_px
+        };
+        if prescan.animated {
+            // ALL THREE buffers coexist at the composite peak: the output
+            // buffer (`total_bytes`, already counted), the retained
+            // full-canvas buffer, and the current frame buffer.
+            retained_peak = retained_peak
+                .saturating_add(canvas_bytes)
+                .saturating_add(frame_px.saturating_mul(4));
+        }
+        if prescan.vp8_padded_px > 0 || prescan.vp8_payload_bytes > 0 {
+            // YUV planes at the inner VP8 frame's macroblock-padded dims
+            // (~1.5 B/inner-px), retained while the RGBA output fills.
+            retained_peak =
+                retained_peak.saturating_add(prescan.vp8_padded_px.saturating_mul(3) / 2);
+            // VP8 payload retention: `init_partitions` keeps one copy of
+            // every partition, plus for the final partition BOTH the
+            // `read_to_end` buffer (whose capacity can double past its
+            // length) and the chunk copy it is copied into — charging
+            // ~3× the consumed payload covers that final-partition peak,
+            // and the retained `macroblocks` vec charges ~90 B per 16×16
+            // macroblock (32 B entry at up-to-2× capacity, plus the old
+            // buffer alive during the doubling growth) — mirroring
+            // we-formats' `webp_retained_peak`.
+            let mb_cols = prescan.vp8_padded_w / 16;
+            retained_peak = retained_peak
+                .saturating_add(
+                    prescan
+                        .vp8_payload_bytes
+                        .saturating_mul(3)
+                        .max(prescan.vp8_partition_claimed_bytes),
+                )
+                .saturating_add((prescan.vp8_padded_px / 256).saturating_mul(90))
+                // Per-column retained vecs mirroring we-formats: the `top`
+                // macroblock table (32 B/entry) and the border planes
+                // (top y at padded width + 20, left borders 17+9+9, top
+                // u/v at 8 B/column each), plus the boxed token-probability
+                // tables (~4 KiB, allocated with the decoder).
+                .saturating_add(mb_cols.saturating_mul(32))
+                .saturating_add(
+                    prescan
+                        .vp8_padded_w
+                        .saturating_add(55)
+                        .saturating_add(mb_cols.saturating_mul(16)),
+                )
+                .saturating_add(4 * 1024);
+        }
+        if prescan.has_vp8l {
+            if prescan.animated {
+                // Transform subimages of the frame stream (~1/2 B/px).
+                retained_peak = retained_peak.saturating_add(frame_px / 2);
+            } else {
+                // Static VP8L retained peak ~7.5 B/px: 3 B/px output
+                // (already in `total_bytes` for a no-alpha stream; the
+                // floor covers the alpha-less temp path regardless) +
+                // 4 B/px temporary + transform subimages.
+                retained_peak = retained_peak.max(canvas_px.saturating_mul(15) / 2);
+            }
+        }
+        let alph_px = if prescan.animated {
+            frame_px
+        } else {
+            canvas_px
+        };
+        if prescan.alph_lossless {
+            retained_peak = retained_peak.saturating_add(alph_px.saturating_mul(5));
+            // The lossless-ALPH VP8L stream also allocates transform
+            // subimages (~1/2 B/px), on top of its temp+plane charges.
+            retained_peak = retained_peak.saturating_add(alph_px / 2);
+        } else if prescan.alph_raw {
+            retained_peak = retained_peak.saturating_add(alph_px);
+        }
+        if prescan.meta_groups > 0 {
+            // Even a single group allocates its Huffman tables (~118 KiB)
+            // plus the color cache (≤8 KiB at 11 bits, the vendored max).
+            retained_peak = retained_peak
+                .saturating_add(
+                    u64::from(prescan.meta_groups).saturating_mul(VP8L_META_GROUP_BYTES),
+                )
+                .saturating_add(8 * 1024);
+        }
+        retained_peak = retained_peak.saturating_add(prescan.entropy_px.saturating_mul(6));
+    }
+    if !prescan.is_webp {
+        // Non-WebP decoders also retain buffers alongside the output
+        // buffer `total_bytes` charges — at decode peak `from_decoder`
+        // holds all of these simultaneously:
+        // - JPEG: the whole encoded stream (the decoder `read_to_end`s
+        //   it at construction, capped by the caller's `take`), charged
+        //   at its `read_to_end` growth PEAK (old+new buffers coexist
+        //   at the final doubling reserve — a >256 MiB input peaks at
+        //   ~768 MiB transiently, far past its ~257 MiB length);
+        // - PNG: pre-IDAT ancillary retention (decompressed `iCCP` profile,
+        //   compressed `zTXt`/`iTXt`, 2x `tEXt`/`eXIf`) from the prescan's
+        //   measured chunk walk;
+        // - GIF: the temporary subframe buffer for a first frame that
+        //   cannot be written directly into the canvas output.
+        if prescan.is_jpeg {
+            retained_peak = retained_peak.saturating_add(jpeg_read_to_end_peak(
+                prescan.input_bytes.min(MAX_DECODE_BYTES),
+            ));
+            // APP metadata copies (Exif/XMP/extXMP/ICC/gainmap/MPF/IPTC)
+            // are retained in the decoder info alongside the input and
+            // the output buffer through `decode_into` — up to ~256 APP
+            // segments (~16.8 MiB) of copies on top of input+output.
+            retained_peak = retained_peak.saturating_add(prescan.jpeg_header_metadata_bytes);
+            // Progressive (SOF2) scans retain every component's i16
+            // coefficient blocks through `decode_into` (~3 B/px at 4:2:0,
+            // ~6 B/px at 4:4:4), on top of encoded input + RGBA output —
+            // without this charge a near-cap 12000^2 progressive JPEG
+            // peaks hundreds of MiB past the supposed ceiling.
+            retained_peak = retained_peak.saturating_add(prescan.jpeg_coeff_bytes);
+        }
+        retained_peak = retained_peak
+            .saturating_add(prescan.png_ancillary_bound)
+            .saturating_add(prescan.gif_subframe_bytes)
+            .saturating_add(prescan.gif_extension_bytes)
+            .saturating_add(prescan.tga_expansion_bytes);
+    }
+    if retained_peak > MAX_DECODE_BYTES {
+        return Err(PhotoApiError::Rejected(format!(
+            "image decodes to {retained_peak} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
+        )));
+    }
+    Ok(retained_peak)
+}
+
+/// Planned destination dims for `DynamicImage::resize(max_w, max_h)`:
+/// the source dims when they already fit, else the vendored
+/// `resize_dimensions` result (aspect preserved, rounded, at least 1).
+fn planned_fit_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || (w <= max_w && h <= max_h) {
+        return (w, h);
+    }
+    let ratio = (f64::from(max_w) / f64::from(w)).min(f64::from(max_h) / f64::from(h));
+    (
+        ((f64::from(w) * ratio).round() as u32).max(1),
+        ((f64::from(h) * ratio).round() as u32).max(1),
+    )
+}
+
+/// Whether the post-decode pipeline (resize -> orient -> RGBA convert)
+/// peaks over [`MAX_DECODE_BYTES`], given the decode retained peak, the
+/// source dims and the PLANNED raw destination dims (known before any
+/// pixel buffer exists). `imageops::resize` is two-pass: its vertical
+/// sample allocates an `Rgba32FImage` of `src_w * dest_h` pixels (16
+/// B/px) while the source is alive, then the horizontal pass allocates
+/// the destination — a tiny 16384^2 L8 source (256 MiB) resizing to
+/// 8192^2 peaks past 2 GiB uncharged. Rotation (90/270/transpose)
+/// allocates a second dest-sized buffer and `into_rgba8` a dest-sized
+/// RGBA copy when the decoded variant is not already Rgba8; each phase's
+/// peak is computed with only the buffers alive at that phase.
+fn post_decode_peak_over(
+    retained_peak: u64,
+    src_dims: (u32, u32),
+    dest_raw: (u32, u32),
+    orientation: Orientation,
+    color_type: image::ColorType,
+) -> bool {
+    let bpp = u64::from(color_type.bytes_per_pixel()).max(1);
+    let dest_px = u64::from(dest_raw.0).saturating_mul(u64::from(dest_raw.1));
+    let dest_bytes = dest_px.saturating_mul(bpp);
+    let resizing = dest_raw != src_dims;
+    // Resize phase: retained decode buffers (incl. the source) +
+    // Rgba32F intermediate (src_w x dest_h x 16) + destination buffer.
+    let resize_peak = if resizing {
+        retained_peak
+            .saturating_add(
+                u64::from(src_dims.0)
+                    .saturating_mul(u64::from(dest_raw.1))
+                    .saturating_mul(16),
+            )
+            .saturating_add(dest_bytes)
+    } else {
+        retained_peak
+    };
+    // Buffers alive after the resize/orient phases: the destination
+    // itself (already counted in `retained_peak` when not resized).
+    let dest_alive = if resizing { dest_bytes } else { retained_peak };
+    let rotate_peak = if matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    ) {
+        dest_alive.saturating_add(dest_bytes)
+    } else {
+        0
+    };
+    let convert_peak = if color_type != image::ColorType::Rgba8 {
+        dest_alive.saturating_add(dest_px.saturating_mul(4))
+    } else {
+        0
+    };
+    resize_peak.max(rotate_peak).max(convert_peak) > MAX_DECODE_BYTES
+}
 
 fn swaps_axes(orientation: Orientation) -> bool {
     matches!(
@@ -28,11 +2158,47 @@ fn swaps_axes(orientation: Orientation) -> bool {
     )
 }
 
-/// Reads the image header + EXIF Orientation (1..8) from any seekable reader without decoding
-/// pixels. Swaps `(width, height)` when the orientation is 5, 6, 7 or 8.
-pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(reader: R) -> Option<(u32, u32)> {
-    let reader = ImageReader::new(reader).with_guessed_format().ok()?;
+/// An `ImageReader` over `inner` with the format guessed from magic
+/// bytes — plus the explicit TGA hint when guessing found nothing and
+/// the prescan's strict header parse accepted the input as a TGA.
+/// TGA has no magic bytes, so `with_guessed_format` alone left every
+/// valid TGA `Unsupported` at all entry points (the expansion bound
+/// was unreachable). A guessed format (e.g. BMP) always wins over the
+/// hint, so a non-TGA that coincidentally parses as a TGA header is
+/// never misrouted.
+fn guessed_reader<R: BufRead + Seek>(
+    inner: R,
+    prescan: &WebpPrescan,
+) -> std::io::Result<ImageReader<R>> {
+    let mut reader = ImageReader::new(inner).with_guessed_format()?;
+    if reader.format().is_none() && prescan.tga_plausible {
+        reader.set_format(image::ImageFormat::Tga);
+    }
+    Ok(reader)
+}
+
+/// [`inspect_display_dimensions_from_reader`] body once the size/SOF prescans
+/// have passed: build the decoder under the inspect allocation budget.
+fn inspect_with_decoder<R: BufRead + Seek>(reader: R, prescan: &WebpPrescan) -> Option<(u32, u32)> {
+    // GIF verdict PRE-construction: `GifDecoder::new` (inside
+    // `into_decoder`) runs `read_info`, accumulating the XMP/ICC
+    // application-extension Vecs with NO max_alloc gate (the gif
+    // decoder ignores the image-crate limits the PNG/JPEG paths carry),
+    // charged at Vec capacity by the prescan walk. Anything over the
+    // 8 MiB inspect allocation budget rejects here, before the Vecs
+    // are ever grown.
+    if jpeg_header_transient_over(prescan, MAX_INSPECT_BYTES)
+        || png_ancillary_transient_over(prescan)
+        || prescan.gif_extension_bytes > INSPECT_MAX_ALLOC_BYTES
+    {
+        return None;
+    }
+    let mut reader = guessed_reader(reader, prescan).ok()?;
+    reader.limits(decoder_limits(INSPECT_MAX_ALLOC_BYTES));
     let mut decoder = reader.into_decoder().ok()?;
+    // Limits BEFORE orientation(): asking a WebP decoder for its orientation materializes
+    // the EXIF chunk, so an oversized header must be rejected without ever reaching it.
+    check_decoder_limits(&decoder, prescan).ok()?;
     let (raw_w, raw_h) = decoder.dimensions();
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     if swaps_axes(orientation) {
@@ -40,6 +2206,83 @@ pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(reader: R) -> O
     } else {
         Some((raw_w, raw_h))
     }
+}
+
+/// Reads the image header + EXIF Orientation (1..8) from any seekable reader without decoding
+/// pixels. Swaps `(width, height)` when the orientation is 5, 6, 7 or 8.
+///
+/// Bounded BEFORE `into_decoder()`: the stream length is taken by seek (no
+/// read); over-[`MAX_INSPECT_BYTES`] inputs are rejected outright EXCEPT
+/// JPEGs, which are answered from the bounded SOF/EXIF prescan (streaming
+/// header walk, dims judged within limits, orientation swap applied)
+/// without ever handing the oversized stream to the decoder constructor.
+/// A JPEG's SOF dimensions are prescanned (bounded header walk) so
+/// over-limit dimensions are rejected without the JPEG decoder's
+/// construction-time `read_to_end` ever allocating the whole stream. The
+/// JPEG read itself is additionally capped with `take(MAX_INSPECT_BYTES)`.
+pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
+    mut reader: R,
+) -> Option<(u32, u32)> {
+    let start = reader.stream_position().unwrap_or(0);
+    let stream_len = reader.seek(SeekFrom::End(0)).ok().map(|end| {
+        let _ = reader.seek(SeekFrom::Start(start));
+        end.saturating_sub(start)
+    });
+    // Size enforcement by seek-derived length (no load): an over-limit
+    // stream is judged by format below — JPEGs are answered from the
+    // bounded prescan, everything else is rejected outright before any
+    // decoder construction (the prescans themselves only seek/read
+    // bounded headers and chunked entropy, never the whole file).
+    let over_inspect_size = stream_len.is_some_and(|len| len > MAX_INSPECT_BYTES);
+    let prescan = webp_prescan(&mut reader);
+    if prescan.over_exif_limit {
+        return None;
+    }
+    let jpeg_info = jpeg_prescan(&mut reader, start);
+    if let Some((w, h)) = jpeg_info.dims {
+        // Colour-type-aware bound: the SOF component count is the
+        // output bytes-per-pixel basis (1 = grayscale, 2 = LA, 3 = RGB,
+        // anything else at the 4 B/px ceiling). A flat x4 precheck
+        // rejected valid 16384x16384 grayscale JPEGs whose real peak
+        // (~320 MiB) fits the budget; `check_decoder_limits` still
+        // models the exact retained total after construction.
+        let bytes_per_pixel: u64 = match jpeg_info.num_components {
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            _ => 4,
+        };
+        let over = w == 0
+            || h == 0
+            || w > MAX_DECODE_DIMENSION
+            || h > MAX_DECODE_DIMENSION
+            || u64::from(w)
+                .saturating_mul(u64::from(h))
+                .saturating_mul(bytes_per_pixel)
+                > MAX_DECODE_BYTES;
+        if over {
+            return None;
+        }
+        if over_inspect_size {
+            // Over-limit JPEG with in-limit prescan dims: answer from the
+            // prescan alone (EXIF orientation swap included) — the stream
+            // is never handed to the decoder, whose constructor would
+            // `read_to_end` the oversized file.
+            return Some(match jpeg_info.orientation {
+                5 | 6 | 7 | 8 => (h, w),
+                _ => (w, h),
+            });
+        }
+    }
+    if over_inspect_size {
+        // Over-limit non-JPEG (or a JPEG whose prescan found no SOF):
+        // rejected from the seek-derived length, as before.
+        return None;
+    }
+    // Always cap the reader handed to the decoder: even when the SOF prescan
+    // found nothing (or the stream length was unknown to the seek check
+    // above), the decoder construction must never read past the inspect cap.
+    inspect_with_decoder(reader.take(MAX_INSPECT_BYTES), &prescan)
 }
 
 /// [`inspect_display_dimensions_from_reader`] for a file on disk.
@@ -60,24 +2303,68 @@ pub struct DecodedGpuPhoto {
     pub height: u32,
 }
 
-/// Effective edge limit for a device: `device_max.min(8192).max(2048)`.
+/// Effective edge limit for a device: a real device limit is respected (only capped at
+/// 8192); the 2048 floor applies only when the device limit is unknown (0), in which case
+/// clamping to a bogus tiny limit would shrink photos to thumbnails.
 pub fn effective_max_dimension(device_max_texture_dim_2d: u32) -> u32 {
-    device_max_texture_dim_2d.clamp(MIN_TEXTURE_DIMENSION, MAX_TEXTURE_DIMENSION)
+    if device_max_texture_dim_2d == 0 {
+        MIN_TEXTURE_DIMENSION
+    } else {
+        device_max_texture_dim_2d.min(MAX_TEXTURE_DIMENSION)
+    }
 }
 
-fn decode_oriented<R: BufRead + Seek>(reader: R) -> PhotoApiResult<DynamicImage> {
-    let reader = ImageReader::new(reader)
-        .with_guessed_format()
-        .map_err(PhotoApiError::Io)?;
+/// Decodes WITHOUT applying EXIF orientation: the caller shrinks to the
+/// texture box first and rotates after (the box is square, so the order
+/// does not change the result), keeping the rotation's double-buffer
+/// peak at the shrunken size instead of the full sensor size.
+fn decode_raw<R: BufRead + Seek>(
+    mut reader: R,
+    planned_dest: &dyn Fn((u32, u32)) -> (u32, u32),
+) -> PhotoApiResult<(DynamicImage, Orientation)> {
+    let prescan = webp_prescan(&mut reader);
+    if prescan.over_exif_limit {
+        return Err(PhotoApiError::Rejected(format!(
+            "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
+        )));
+    }
+    // Bounded reader into `into_decoder()`: the JPEG decoder reads the
+    // whole stream to memory at construction, so the encoded input is
+    // capped at the decode budget before any format decoder sees it.
+    if jpeg_header_transient_over(&prescan, MAX_DECODE_BYTES)
+        || png_ancillary_transient_over(&prescan)
+    {
+        return Err(PhotoApiError::Rejected(format!(
+            "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
+        )));
+    }
+    let mut reader =
+        guessed_reader(reader.take(MAX_DECODE_BYTES), &prescan).map_err(PhotoApiError::Io)?;
+    reader.limits(decoder_limits(MAX_DECODE_BYTES));
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
+    let retained_peak = check_decoder_limits(&decoder, &prescan)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-
-    let mut dyn_img =
+    // Charge the post-decode resize/orient/convert phases HERE, before
+    // `from_decoder` allocates the pixel buffer: the destination dims are
+    // already planned from the header dims + orientation.
+    let src_dims = decoder.dimensions();
+    let dest_raw = planned_dest(src_dims);
+    if post_decode_peak_over(
+        retained_peak,
+        src_dims,
+        dest_raw,
+        orientation,
+        decoder.color_type(),
+    ) {
+        return Err(PhotoApiError::Rejected(format!(
+            "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
+        )));
+    }
+    let dyn_img =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
-    dyn_img.apply_orientation(orientation);
-    Ok(dyn_img)
+    Ok((dyn_img, orientation))
 }
 
 fn decode_from_reader<R: BufRead + Seek>(
@@ -85,11 +2372,17 @@ fn decode_from_reader<R: BufRead + Seek>(
     device_max_texture_dim_2d: u32,
 ) -> PhotoApiResult<DecodedGpuPhoto> {
     let max_dim = effective_max_dimension(device_max_texture_dim_2d);
-    let mut dyn_img = decode_oriented(reader)?;
+    let (mut dyn_img, orientation) = decode_raw(reader, &|dims| {
+        planned_fit_dims(dims.0, dims.1, max_dim, max_dim)
+    })?;
     let (w, h) = (dyn_img.width(), dyn_img.height());
+    // Shrink BEFORE rotating (square box: orientation only swaps the
+    // axes), so an EXIF-rotated large photo never allocates a second
+    // full-size buffer for the rotation on top of the decoded one.
     if w > max_dim || h > max_dim {
         dyn_img = dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Lanczos3);
     }
+    dyn_img.apply_orientation(orientation);
 
     let rgba = dyn_img.into_rgba8();
     let (width, height) = (rgba.width(), rgba.height());
@@ -108,27 +2401,71 @@ pub fn decode_photo_for_wgpu_fitted(
     device_max_texture_dim_2d: u32,
     target: impl FnOnce((u32, u32)) -> (u32, u32),
 ) -> PhotoApiResult<DecodedGpuPhoto> {
-    let reader = ImageReader::new(BufReader::new(File::open(path)?))
-        .with_guessed_format()
-        .map_err(PhotoApiError::Io)?;
+    let mut buf_reader = BufReader::new(File::open(path)?);
+    let prescan = webp_prescan(&mut buf_reader);
+    if prescan.over_exif_limit {
+        return Err(PhotoApiError::Rejected(format!(
+            "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
+        )));
+    }
+    if jpeg_header_transient_over(&prescan, MAX_DECODE_BYTES)
+        || png_ancillary_transient_over(&prescan)
+    {
+        return Err(PhotoApiError::Rejected(format!(
+            "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
+        )));
+    }
+    let mut reader =
+        guessed_reader(buf_reader.take(MAX_DECODE_BYTES), &prescan).map_err(PhotoApiError::Io)?;
+    reader.limits(decoder_limits(MAX_DECODE_BYTES));
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
+    let retained_peak = check_decoder_limits(&decoder, &prescan)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut img =
-        DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     let swap = swaps_axes(orientation);
-    let (w, h) = (img.width(), img.height());
+    let (w, h) = decoder.dimensions();
     let shown = if swap { (h, w) } else { (w, h) };
     let (mut tw, mut th) = target(shown);
+    // Clamp each axis independently into [1, shown]: a target above the photo on one axis
+    // and below it on the other must still respect the device cap on the uncapped axis,
+    // and a zero target edge never reaches resize_exact.
+    tw = tw.max(1).min(shown.0.max(1));
+    th = th.max(1).min(shown.1.max(1));
     let max_dim = effective_max_dimension(device_max_texture_dim_2d) as f64;
     let longest = tw.max(th) as f64;
     if longest > max_dim {
         tw = ((tw as f64 * max_dim / longest).round() as u32).max(1);
         th = ((th as f64 * max_dim / longest).round() as u32).max(1);
     }
-    if (tw, th) != shown && tw <= shown.0 && th <= shown.1 {
-        let (rw, rh) = if swap { (th, tw) } else { (tw, th) };
+    // Planned raw destination (pre-orientation) for the resize charge:
+    // reject BEFORE `from_decoder` allocates when the two-pass resize
+    // intermediate (`src_w x dest_h x 16`) plus the dest/rotate/convert
+    // copies would peak over budget.
+    let dest_raw = if (tw, th) != shown {
+        if swap {
+            (th, tw)
+        } else {
+            (tw, th)
+        }
+    } else {
+        (w, h)
+    };
+    if post_decode_peak_over(
+        retained_peak,
+        (w, h),
+        dest_raw,
+        orientation,
+        decoder.color_type(),
+    ) {
+        return Err(PhotoApiError::Rejected(format!(
+            "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
+        )));
+    }
+    let mut img =
+        DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
+    if (tw, th) != shown {
+        let (rw, rh) = dest_raw;
         img = img.resize_exact(rw, rh, image::imageops::FilterType::Triangle);
     }
     img.apply_orientation(orientation);
@@ -143,13 +2480,44 @@ pub fn decode_photo_for_wgpu_fitted(
 
 /// Encodes a display-oriented JPEG for the app UI, capped at 800 pixels on either edge.
 pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
-    let reader = ImageReader::new(BufReader::new(File::open(path)?))
-        .with_guessed_format()
-        .map_err(PhotoApiError::Io)?;
+    let mut buf_reader = BufReader::new(File::open(path)?);
+    let prescan = webp_prescan(&mut buf_reader);
+    if prescan.over_exif_limit {
+        return Err(PhotoApiError::Rejected(format!(
+            "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
+        )));
+    }
+    if jpeg_header_transient_over(&prescan, MAX_DECODE_BYTES)
+        || png_ancillary_transient_over(&prescan)
+    {
+        return Err(PhotoApiError::Rejected(format!(
+            "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
+        )));
+    }
+    let mut reader =
+        guessed_reader(buf_reader.take(MAX_DECODE_BYTES), &prescan).map_err(PhotoApiError::Io)?;
+    reader.limits(decoder_limits(MAX_DECODE_BYTES));
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
+    let retained_peak = check_decoder_limits(&decoder, &prescan)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    // Charge the thumbnail destination BEFORE `from_decoder` allocates:
+    // `thumbnail(800, 800)` allocates its destination while the near-cap
+    // decoded source is still alive, so retained peak + dest bytes must
+    // fit the budget (the old flow discarded the retained peak here).
+    let src_dims = decoder.dimensions();
+    if src_dims.0.max(src_dims.1) > 800 {
+        let (tw, th) = planned_fit_dims(src_dims.0, src_dims.1, 800, 800);
+        let dest_bytes = u64::from(tw)
+            .saturating_mul(u64::from(th))
+            .saturating_mul(u64::from(decoder.color_type().bytes_per_pixel()).max(1));
+        if retained_peak.saturating_add(dest_bytes) > MAX_DECODE_BYTES {
+            return Err(PhotoApiError::Rejected(format!(
+                "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
+            )));
+        }
+    }
     let mut image =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     // Shrunk first, rotated after: the 800 px box is square, so the order does not change the
@@ -161,7 +2529,7 @@ pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
     let mut bytes = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85)
         .encode_image(&image.into_rgb8())
-        .map_err(|err| PhotoApiError::Decode(err.to_string()))?;
+        .map_err(|err| PhotoApiError::Encode(err.to_string()))?;
     Ok(bytes)
 }
 
@@ -252,6 +2620,560 @@ mod tests {
         assert_eq!(inspect_display_dimensions_from_bytes(&jpeg), Some((64, 48)));
     }
 
+    fn png_chunk(ty: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+                }
+            }
+            !crc
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(ty);
+        out.extend_from_slice(data);
+        let mut crc_data = Vec::from(*ty);
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+        out
+    }
+
+    fn lcg_bytes(n: usize) -> Vec<u8> {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 56) as u8
+            })
+            .collect()
+    }
+
+    fn zlib_compress(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn png_ancillary_bound_charges_actual_retained_sizes_pre_idat_only() {
+        let profile = lcg_bytes(700_000);
+        let mut iccp_data = b"ICC\0".to_vec();
+        iccp_data.push(0);
+        iccp_data.extend_from_slice(&zlib_compress(&profile));
+        let ztxt_len = 600_003;
+        let mut ztxt_data = b"k\0\x00".to_vec();
+        ztxt_data.extend_from_slice(&lcg_bytes(600_000));
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(png_chunk(b"IHDR", &[0u8; 13]));
+        png.extend(png_chunk(b"iCCP", &iccp_data));
+        png.extend(png_chunk(b"zTXt", &ztxt_data));
+        png.extend(png_chunk(b"tEXt", &vec![b'a'; 1000]));
+        png.extend(png_chunk(b"eXIf", &vec![b'b'; 2000]));
+        png.extend(png_chunk(b"IDAT", &[]));
+        // Post-IDAT chunks are not counted (the walk stops at IDAT).
+        png.extend(png_chunk(b"tEXt", &vec![b'c'; 500_000]));
+        let mut cursor = Cursor::new(&png);
+        let bound = png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64));
+        let iccp_len = iccp_data.len() as u64;
+        let expected = png_growth_peak(iccp_len)
+            .saturating_add(png_growth_peak(700_000))
+            .saturating_add(3 * PNG_ENTRY_OVERHEAD_BYTES + PNG_ENTRY_OVERHEAD_BYTES)
+            .saturating_add(png_growth_peak(ztxt_len as u64))
+            .saturating_add(ztxt_len as u64)
+            .saturating_add(png_capacity_bound(ztxt_len as u64))
+            .saturating_add(png_growth_peak(1000))
+            .saturating_add(png_growth_peak(2000))
+            .saturating_add(png_growth_peak(2000))
+            .saturating_add(2000);
+        assert_eq!(
+            bound, expected,
+            "growth-peak/capacity charges per entry (iCCP compressed+profile peaks, zTXt peak+copy+capacity, tEXt peak+expanded peak, eXIf peak+copy; 112B/entry overhead), post-IDAT ignored"
+        );
+    }
+
+    #[test]
+    fn png_iccp_empty_name_and_duplicate_match_decoder_retention() {
+        let profile = lcg_bytes(100_000);
+        let compressed = zlib_compress(&profile);
+        // Empty profile name (NUL first): png's parse_iccp_raw rejects
+        // it (InvalidKeywordSize, swallowed by parse_iccp), so the
+        // decoder retains NO profile — the prescan charges only the
+        // compressed chunk growth peak + entry overhead.
+        let mut empty_data = vec![0u8, 0];
+        empty_data.extend_from_slice(&compressed);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(png_chunk(b"IHDR", &[0u8; 13]));
+        png.extend(png_chunk(b"iCCP", &empty_data));
+        png.extend(png_chunk(b"IDAT", &[]));
+        let mut cursor = Cursor::new(&png);
+        let bound = png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64));
+        assert_eq!(
+            bound,
+            png_growth_peak(empty_data.len() as u64) + PNG_ENTRY_OVERHEAD_BYTES,
+            "empty-named iCCP charges no retained profile"
+        );
+        // Duplicate iCCP: first wins in the decoder (the duplicate is a
+        // benign DuplicateChunk error, never inflated/retained), so the
+        // second chunk charges only its compressed growth peak.
+        let mut iccp_data = b"ICC\0".to_vec();
+        iccp_data.push(0);
+        iccp_data.extend_from_slice(&compressed);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(png_chunk(b"IHDR", &[0u8; 13]));
+        png.extend(png_chunk(b"iCCP", &iccp_data));
+        png.extend(png_chunk(b"iCCP", &iccp_data));
+        png.extend(png_chunk(b"IDAT", &[]));
+        let mut cursor = Cursor::new(&png);
+        let bound = png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64));
+        let first = png_growth_peak(iccp_data.len() as u64)
+            + png_growth_peak(100_000)
+            + PNG_ENTRY_OVERHEAD_BYTES;
+        assert_eq!(
+            bound,
+            first + png_growth_peak(iccp_data.len() as u64),
+            "duplicate iCCP charges compressed peak only (first wins)"
+        );
+    }
+
+    #[test]
+    fn jpeg_read_to_end_peak_charges_doubling_transient() {
+        // Just over 256 MiB: final doubling reserve coexists
+        // old(256 MiB) + new(512 MiB) = 768 MiB transient.
+        assert_eq!(
+            jpeg_read_to_end_peak(256 * 1024 * 1024 + 1),
+            768 * 1024 * 1024
+        );
+        let over = |input_bytes: u64| {
+            jpeg_header_transient_over(
+                &WebpPrescan {
+                    is_jpeg: true,
+                    input_bytes,
+                    ..Default::default()
+                },
+                MAX_DECODE_BYTES,
+            )
+        };
+        // 300 MiB input: peak 768 MiB alone busts the 512 MiB budget
+        // pre-construction (its length alone would have passed).
+        assert!(over(300 * 1024 * 1024));
+        // 200 MiB input: peak 384 MiB fits.
+        assert!(!over(200 * 1024 * 1024));
+    }
+
+    #[test]
+    fn jpeg_prescan_global_segment_cap_bounds_sos_cycles() {
+        // Alternating tiny SOS cycles (entropy returns the next SOS
+        // marker directly, so neither the per-run segment cap nor the
+        // junk scan budget bounds the walk): the global segment cap
+        // must stop the walk unfinished (metadata fails closed).
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&b"\xFF\xDA\x00\x02".repeat(1_050_000));
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let info = jpeg_prescan(&mut Cursor::new(&jpeg), 0);
+        assert_eq!(info.header_metadata_bytes, MAX_DECODE_BYTES);
+    }
+
+    #[test]
+    fn inspect_over_64mib_jpeg_answers_from_prescan_with_swap() {
+        // A rotated JPEG padded (after EOI) past MAX_INSPECT_BYTES:
+        // answered from the bounded SOF/EXIF prescan, swapped, without
+        // handing the oversized stream to the decoder constructor.
+        let mut big = with_exif_orientation(&make_jpeg(64, 48), 6);
+        big.resize(MAX_INSPECT_BYTES as usize + 1, 0);
+        assert_eq!(inspect_display_dimensions_from_bytes(&big), Some((48, 64)));
+        // Orientation 1 keeps raw dims on the same path.
+        let mut big = with_exif_orientation(&make_jpeg(64, 48), 1);
+        big.resize(MAX_INSPECT_BYTES as usize + 1, 0);
+        assert_eq!(inspect_display_dimensions_from_bytes(&big), Some((64, 48)));
+        // Over-limit non-JPEG streams are still rejected outright.
+        let junk = vec![0u8; MAX_INSPECT_BYTES as usize + 1];
+        assert_eq!(inspect_display_dimensions_from_bytes(&junk), None);
+    }
+
+    #[test]
+    fn png_ancillary_transient_gate_rejects_before_decoder_construction() {
+        // A declared-huge pre-IDAT tEXt (header only, payload absent):
+        // the prescan charge alone busts the budget, so the decode
+        // rejects with `Rejected` before `into_decoder()` would ever
+        // allocate the chunk buffer.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(png_chunk(b"IHDR", &[0u8; 13]));
+        png.extend(170_000_000u32.to_be_bytes());
+        png.extend(b"tEXt");
+        let mut cursor = Cursor::new(&png);
+        let bound = png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64));
+        assert_eq!(bound, MAX_DECODE_BYTES);
+        let prescan = WebpPrescan {
+            png_ancillary_bound: bound,
+            ..Default::default()
+        };
+        assert!(png_ancillary_transient_over(&prescan));
+        assert!(matches!(
+            decode_photo_bytes_for_wgpu(&png, 8192),
+            Err(PhotoApiError::Rejected(_))
+        ));
+    }
+
+    #[test]
+    fn progressive_coeff_bytes_use_mcu_padded_blocks() {
+        // 4:2:0 at 24x24: MCUs are 2x2; Y holds 2x2 blocks/MCU (16
+        // blocks), each chroma 1x1 (4 blocks) — the naive per-component
+        // ceil would charge only 9 Y blocks and 4 per chroma.
+        assert_eq!(
+            progressive_coeff_bytes(24, 24, &[(2, 2), (1, 1), (1, 1)]),
+            (16 + 4 + 4) * 128
+        );
+        // Aligned dims: 16x16 4:2:0 is exactly one MCU (4 Y blocks, 1
+        // per chroma).
+        assert_eq!(
+            progressive_coeff_bytes(16, 16, &[(2, 2), (1, 1), (1, 1)]),
+            (4 + 1 + 1) * 128
+        );
+    }
+
+    #[test]
+    fn png_with_large_valid_iccp_still_decodes() {
+        // A ~600 KiB (incompressible) ICC profile charged at
+        // compressed*1032 exceeded the whole decode budget before; at its
+        // actual decompressed size a tiny image decodes fine.
+        use image::ImageEncoder as _;
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]));
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(img.as_raw(), 8, 8, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let profile = lcg_bytes(600_000);
+        let mut iccp_data = b"ICC\0".to_vec();
+        iccp_data.push(0);
+        iccp_data.extend_from_slice(&zlib_compress(&profile));
+        let chunk = png_chunk(b"iCCP", &iccp_data);
+        // Splice after the IHDR chunk (8 sig + 4 len + 4 type + 13 data + 4 crc).
+        let at = 33;
+        png.splice(at..at, chunk);
+        assert_eq!(inspect_display_dimensions_from_bytes(&png), Some((8, 8)));
+        let decoded = decode_photo_bytes_for_wgpu(&png, 8192).unwrap();
+        assert_eq!((decoded.width, decoded.height), (8, 8));
+    }
+
+    #[test]
+    fn resize_intermediate_is_charged_before_decode() {
+        // 16384x16384 L8 (256 MiB retained) shrinking to 8192x8192: the
+        // two-pass resize intermediate alone is 16384*8192*16 = 2 GiB.
+        assert!(post_decode_peak_over(
+            256 * 1024 * 1024,
+            (16384, 16384),
+            (8192, 8192),
+            Orientation::NoTransforms,
+            image::ColorType::L8,
+        ));
+        assert_eq!(planned_fit_dims(16384, 16384, 8192, 8192), (8192, 8192));
+        assert_eq!(planned_fit_dims(100, 50, 8192, 8192), (100, 50));
+        // An ordinary shrink fits comfortably.
+        assert!(!post_decode_peak_over(
+            72_000_000,
+            (6000, 4000),
+            (2048, 1365),
+            Orientation::NoTransforms,
+            image::ColorType::Rgb8,
+        ));
+    }
+
+    #[test]
+    fn tga_expansion_bound_copies_only_colormapped_and_rgb5x1() {
+        fn tga_header(
+            image_type: u8,
+            map_type: u8,
+            map_entry: u8,
+            w: u16,
+            h: u16,
+            depth: u8,
+        ) -> Vec<u8> {
+            let mut b = vec![0u8; 18];
+            b[1] = map_type;
+            b[2] = image_type;
+            b[7] = map_entry;
+            b[12..14].copy_from_slice(&w.to_le_bytes());
+            b[14..16].copy_from_slice(&h.to_le_bytes());
+            b[16] = depth;
+            b
+        }
+        // Colour-mapped 8-bit indices: raw copy 100*50*1.
+        let hdr = tga_header(1, 1, 24, 100, 50, 8);
+        assert_eq!(tga_expansion_bound(&mut Cursor::new(&hdr), 0), 100 * 50);
+        // 15-bit true-colour: raw copy 100*50*2.
+        let hdr = tga_header(2, 0, 0, 100, 50, 16);
+        assert_eq!(tga_expansion_bound(&mut Cursor::new(&hdr), 0), 100 * 50 * 2);
+        // Colour map retained alongside the copy: 256 entries x 3 B
+        // (24-bit entries) charged at the retained Vec's pow2 capacity
+        // (768 -> 1024) on top of the 100*50 raw copy.
+        let mut hdr = tga_header(1, 1, 24, 100, 50, 8);
+        hdr[5..7].copy_from_slice(&256u16.to_le_bytes());
+        assert_eq!(
+            tga_expansion_bound(&mut Cursor::new(&hdr), 0),
+            100 * 50 + png_capacity_bound(256 * 3)
+        );
+        // 15-bit entries retain the vendored decoder's 3 B/entry
+        // pre-expansion (not the raw ceil(15/8) = 2 B/entry).
+        let mut hdr = tga_header(1, 1, 15, 100, 50, 8);
+        hdr[5..7].copy_from_slice(&256u16.to_le_bytes());
+        assert_eq!(
+            tga_expansion_bound(&mut Cursor::new(&hdr), 0),
+            100 * 50 + png_capacity_bound(256 * 3)
+        );
+        // 24-bit true-colour reads straight into the output: no copy.
+        let hdr = tga_header(2, 0, 0, 100, 50, 24);
+        assert_eq!(tga_expansion_bound(&mut Cursor::new(&hdr), 0), 0);
+    }
+
+    #[test]
+    fn valid_tga_inspects_and_decodes_via_format_hint() {
+        // TGA has no magic bytes: guessing alone left every valid TGA
+        // Unsupported. A minimal uncompressed true-colour 24-bit TGA
+        // (2x2, BGR rows bottom-up) must inspect and decode through
+        // the explicit hint.
+        let mut tga = vec![0u8; 18];
+        tga[2] = 2; // uncompressed true-colour
+        tga[12..14].copy_from_slice(&2u16.to_le_bytes());
+        tga[14..16].copy_from_slice(&2u16.to_le_bytes());
+        tga[16] = 24;
+        tga.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+        assert_eq!(inspect_display_dimensions_from_bytes(&tga), Some((2, 2)));
+        let decoded = decode_photo_bytes_for_wgpu(&tga, 8192).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        // A header that does not parse as TGA stays undecodable.
+        let mut bogus = tga.clone();
+        bogus[2] = 99;
+        assert_eq!(inspect_display_dimensions_from_bytes(&bogus), None);
+        assert!(decode_photo_bytes_for_wgpu(&bogus, 8192).is_err());
+    }
+
+    #[test]
+    fn jpeg_prescan_reads_sof2_sampling_and_app_metadata() {
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        let mut jpeg = vec![0xFF, 0xD8];
+        let mut app1 = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+        app1.extend_from_slice(&vec![b'x'; 1000]);
+        jpeg.extend(seg(0xE1, &app1));
+        let mut app2 = b"ICC_PROFILE\0".to_vec();
+        app2.extend_from_slice(&[1, 1]);
+        app2.extend_from_slice(&vec![b'y'; 2000]);
+        jpeg.extend(seg(0xE2, &app2));
+        let mut app13 = b"Photoshop 3.0\0".to_vec();
+        app13.extend_from_slice(&vec![b'z'; 500]);
+        jpeg.extend(seg(0xED, &app13));
+        // SOF2, 800x800, 4:2:0 (Y 2x2, Cb/Cr 1x1).
+        let mut sof = vec![
+            8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+        ];
+        jpeg.extend(seg(0xC2, &sof));
+        sof.clear();
+        jpeg.extend(seg(0xDA, &[0u8; 6])); // SOS ends the walk
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let info = jpeg_prescan(&mut Cursor::new(&jpeg), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        // Y: 100x100 blocks; Cb/Cr: 50x50 each -> 15000 blocks * 128 B.
+        assert_eq!(info.coeff_bytes, 15_000 * 128);
+        // APP1 XMP copy 1000 B + APP2 ICC copy 2000 B + APP13 IPTC copy 500 B.
+        assert_eq!(info.header_metadata_bytes, 3500);
+        // Baseline SOF0 with a FULL first scan (SOS Ns=3 = frame
+        // components) charges no coefficients.
+        let mut baseline = jpeg.clone();
+        let pos = baseline.windows(2).position(|w| w == [0xFF, 0xC2]).unwrap();
+        baseline[pos + 1] = 0xC0;
+        let sos = baseline.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        baseline[sos + 4] = 3; // SOS Ns at payload start (after FF DA + len)
+        let info = jpeg_prescan(&mut Cursor::new(&baseline), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert_eq!(info.coeff_bytes, 0);
+        // Baseline SOF0 whose FIRST scan carries fewer components (Ns=1):
+        // zune retains full-frame coefficient vectors, charged like SOF2.
+        let mut partial = baseline.clone();
+        partial[sos + 4] = 1;
+        let info = jpeg_prescan(&mut Cursor::new(&partial), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert_eq!(info.coeff_bytes, 15_000 * 128);
+        // Junk bytes + FF fill before the SOF2 segment: the byte-scan
+        // resync still finds SOF2 (a length-walk from the junk byte landed
+        // past it, missing dims/coeffs entirely).
+        let mut junky = vec![0xFF, 0xD8, 0x42, 0xFF, 0xFF, 0xFF];
+        junky.extend(seg(
+            0xC2,
+            &[
+                8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+            ],
+        ));
+        junky.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0]));
+        let info = jpeg_prescan(&mut Cursor::new(&junky), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert_eq!(info.coeff_bytes, 15_000 * 128);
+        // A fake SOF3 segment before the real SOF2 must not shadow its
+        // dims/coeffs (zune records a frame only from SOF0/1/2).
+        let mut fake = vec![0xFF, 0xD8];
+        fake.extend(seg(0xC3, &[8u8, 0x00, 0x0A, 0x00, 0x0A, 1, 1, 0x11, 0]));
+        fake.extend(seg(
+            0xC2,
+            &[
+                8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+            ],
+        ));
+        fake.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0]));
+        let info = jpeg_prescan(&mut Cursor::new(&fake), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert_eq!(info.coeff_bytes, 15_000 * 128);
+    }
+
+    #[test]
+    fn jpeg_prescan_counts_inter_scan_app_segments() {
+        // zune parses markers BETWEEN scans (progressive spectral
+        // selection, baseline restart via advance_to_next_sos) and
+        // push-accumulates APP copies into never-cleared info Vecs: an
+        // APP2 ICC segment after the first SOS is retained exactly like
+        // a header one, so the prescan must walk inter-scan segments
+        // (skipping entropy data incl. FF00-stuffed bytes and RSTn)
+        // instead of stopping at the first SOS.
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn sof(marker: u8) -> Vec<u8> {
+            seg(
+                marker,
+                &[
+                    8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+                ],
+            )
+        }
+        fn app2_icc(n: usize) -> Vec<u8> {
+            let mut p = b"ICC_PROFILE\0".to_vec();
+            p.extend_from_slice(&[1, 1]);
+            p.extend_from_slice(&vec![b'y'; n]);
+            seg(0xE2, &p)
+        }
+        // Entropy bytes: plain data, an FF00-stuffed byte, an RST3.
+        let entropy: [u8; 6] = [0x11, 0xFF, 0x00, 0x22, 0xFF, 0xD3];
+        // Progressive: APP2 ICC (500 B copy) after scan 1, APP1
+        // Extended-XMP (300 B, charged twice: segment + reassembled)
+        // after scan 2, then EOI.
+        let mut prog = vec![0xFF, 0xD8];
+        prog.extend(sof(0xC2));
+        prog.extend(seg(0xDA, &[1u8, 0, 0, 0, 0, 0]));
+        prog.extend_from_slice(&entropy);
+        prog.extend(app2_icc(500));
+        prog.extend(seg(0xDA, &[1u8, 0, 0, 0, 0, 0]));
+        prog.extend_from_slice(&entropy);
+        let mut ext = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
+        ext.extend_from_slice(&vec![b'x'; 300]);
+        prog.extend(seg(0xE1, &ext));
+        prog.extend_from_slice(&[0xFF, 0xD9]);
+        let info = jpeg_prescan(&mut Cursor::new(&prog), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert_eq!(info.header_metadata_bytes, 500 + 2 * 300);
+        // Baseline: same walk after its single SOS (advance_to_next_sos
+        // restart): the inter-scan APP2 is counted too.
+        let mut base = vec![0xFF, 0xD8];
+        base.extend(sof(0xC0));
+        base.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0]));
+        base.extend_from_slice(&entropy);
+        base.extend(app2_icc(700));
+        base.extend_from_slice(&[0xFF, 0xD9]);
+        let info = jpeg_prescan(&mut Cursor::new(&base), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert_eq!(info.coeff_bytes, 0);
+        assert_eq!(info.header_metadata_bytes, 700);
+    }
+
+    #[test]
+    fn gif_prescan_charges_converter_staging_and_xmp_icc_extensions() {
+        fn gif_with(left: u16, packed: u8) -> Vec<u8> {
+            let mut gif = b"GIF89a".to_vec();
+            gif.extend_from_slice(&100u16.to_le_bytes()); // canvas w
+            gif.extend_from_slice(&100u16.to_le_bytes()); // canvas h
+            gif.extend_from_slice(&[0, 0, 0]); // packed(0), bg, aspect
+                                               // XMP application extension: id sub-block + 10 + 20 data bytes
+                                               // (retained with a length byte per sub-block: 11+21 = 32).
+            gif.extend_from_slice(&[0x21, 0xFF, 11]);
+            gif.extend_from_slice(b"XMP DataXMP");
+            gif.extend_from_slice(&[10]);
+            gif.extend_from_slice(&[b'x'; 10]);
+            gif.extend_from_slice(&[20]);
+            gif.extend_from_slice(&[b'x'; 20]);
+            gif.push(0);
+            // ICC application extension: id sub-block + 30 data bytes.
+            gif.extend_from_slice(&[0x21, 0xFF, 11]);
+            gif.extend_from_slice(b"ICCRGBG1012");
+            gif.extend_from_slice(&[30]);
+            gif.extend_from_slice(&[b'y'; 30]);
+            gif.push(0);
+            // Image descriptor.
+            gif.push(0x2C);
+            gif.extend_from_slice(&left.to_le_bytes());
+            gif.extend_from_slice(&0u16.to_le_bytes()); // top
+            gif.extend_from_slice(&100u16.to_le_bytes()); // w
+            gif.extend_from_slice(&100u16.to_le_bytes()); // h
+            gif.push(packed);
+            gif
+        }
+        // Direct non-interlaced: whole-frame indexed staging (1 B/px)
+        // while RGBA is alive — no longer free.
+        let gif = gif_with(0, 0);
+        let (subframe, extension) =
+            gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
+        assert_eq!(subframe, 100 * 100);
+        // ICC length 30 charges its Vec capacity (next power of two ≥30).
+        assert_eq!(extension, 32 + 32);
+        // Direct interlaced: one indexed row only.
+        let gif = gif_with(0, 0x40);
+        let (subframe, extension) =
+            gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
+        assert_eq!(subframe, 100);
+        assert_eq!(extension, 32 + 32);
+        // Non-direct non-interlaced: 4 B/px subframe + 1 B/px staging.
+        let gif = gif_with(10, 0);
+        let (subframe, _) =
+            gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
+        assert_eq!(subframe, 100 * 100 * 4 + 100 * 100);
+        // Non-direct interlaced: 4 B/px subframe + one indexed row.
+        let gif = gif_with(10, 0x40);
+        let (subframe, _) =
+            gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
+        assert_eq!(subframe, 100 * 100 * 4 + 100);
+    }
+
+    #[test]
+    fn gif_prescan_budget_exhaustion_fails_extension_charge_closed() {
+        // ~1.1M tiny sub-blocks burn the prescan iteration budget
+        // before any XMP/ICC extension is counted: the extension
+        // charge must fail closed at u64::MAX (not the counted-so-far
+        // bytes), so the inspect gate rejects before GifDecoder grows
+        // its Vecs.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&100u16.to_le_bytes());
+        gif.extend_from_slice(&100u16.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0]);
+        gif.extend_from_slice(&[0x21, 0x01]);
+        for _ in 0..1_100_000 {
+            gif.extend_from_slice(&[1, b'x']);
+        }
+        gif.push(0);
+        let (subframe, extension) =
+            gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
+        assert_eq!(subframe, MAX_DECODE_BYTES);
+        assert_eq!(extension, u64::MAX);
+    }
+
     #[test]
     fn exif_orientations_1_to_8_swap_axes_only_for_5_to_8() {
         let base = make_jpeg(64, 48);
@@ -315,8 +3237,139 @@ mod tests {
         assert_eq!(effective_max_dimension(16384), 8192);
         assert_eq!(effective_max_dimension(8192), 8192);
         assert_eq!(effective_max_dimension(4096), 4096);
-        assert_eq!(effective_max_dimension(512), 2048);
+        // A genuine small device limit is respected, not floored to 2048.
+        assert_eq!(effective_max_dimension(512), 512);
         assert_eq!(effective_max_dimension(0), 2048);
+    }
+
+    #[test]
+    fn webp_exif_prescan_caps_chunk_and_restores_position() {
+        fn webp_with_exif(exif_size: u32) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"RIFF");
+            v.extend_from_slice(&((20 + exif_size) as u32).to_le_bytes());
+            v.extend_from_slice(b"WEBP");
+            v.extend_from_slice(b"EXIF");
+            v.extend_from_slice(&exif_size.to_le_bytes());
+            v
+        }
+        // Oversized chunk header (no payload needed: the length alone convicts it).
+        let mut cursor = Cursor::new(webp_with_exif(9 * 1024 * 1024));
+        assert!(webp_exif_chunk_over_limit(&mut cursor));
+        assert_eq!(cursor.position(), 0);
+        // Within the cap: not flagged, position restored.
+        let mut cursor = Cursor::new(webp_with_exif(1024));
+        assert!(!webp_exif_chunk_over_limit(&mut cursor));
+        assert_eq!(cursor.position(), 0);
+        // Non-WebP input is never flagged.
+        let jpeg = make_jpeg(8, 8);
+        let mut cursor = Cursor::new(jpeg);
+        assert!(!webp_exif_chunk_over_limit(&mut cursor));
+        assert_eq!(cursor.position(), 0);
+        // The inspect path rejects the oversized-EXIF WebP without decoding.
+        assert_eq!(
+            inspect_display_dimensions_from_bytes(&webp_with_exif(9 * 1024 * 1024)),
+            None
+        );
+    }
+
+    #[test]
+    fn webp_prescan_fails_closed_on_budget_exhaustion_and_reads_canvas() {
+        // More zero-size chunks than the 1<<20 iteration budget: the walk
+        // cannot reach the end, so it must fail closed (over-limit) instead
+        // of reporting "no oversized EXIF found".
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&u32::MAX.to_le_bytes());
+        v.extend_from_slice(b"WEBP");
+        for _ in 0..(1 << 20) + 16 {
+            v.extend_from_slice(b"JUNK");
+            v.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let mut cursor = Cursor::new(v);
+        assert!(webp_exif_chunk_over_limit(&mut cursor));
+        assert_eq!(cursor.position(), 0);
+        // VP8X canvas + animation flag are reported for the retained bound.
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&28u32.to_le_bytes());
+        v.extend_from_slice(b"WEBP");
+        v.extend_from_slice(b"VP8X");
+        v.extend_from_slice(&10u32.to_le_bytes());
+        v.push(0x02); // animation flag
+        v.extend_from_slice(&[0, 0, 0]);
+        v.extend_from_slice(&99u32.to_le_bytes()[0..3]); // canvas w-1 = 99
+        v.extend_from_slice(&49u32.to_le_bytes()[0..3]); // canvas h-1 = 49
+        let mut cursor = Cursor::new(v);
+        let prescan = webp_prescan(&mut cursor);
+        assert!(prescan.is_webp && !prescan.over_exif_limit);
+        assert!(prescan.animated);
+        assert_eq!(prescan.canvas, Some((100, 50)));
+        assert_eq!(cursor.position(), 0);
+    }
+
+    #[test]
+    fn webp_prescan_reads_second_anmf_alph_at_registered_range_start() {
+        // STATIC VP8X (alpha flag, no animation): the first ANMF
+        // subchunk's payload start is where chunk-map registration reads
+        // the second header SEQUENTIALLY — we plant a fake "ALPH" header
+        // there — while the REGISTERED second-subchunk range starts after
+        // the first subchunk's claimed payload. The ALPH info byte at the
+        // registered range start is lossless (1); the byte at the
+        // sequential read+8 is raw (0). (On the ANIMATED path this same
+        // file-shape is consumed by `read_frame` from the real first
+        // subchunk instead, and the registered ALPH never charges.)
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&u32::MAX.to_le_bytes());
+        v.extend_from_slice(b"WEBP");
+        // VP8X: alpha flag (static), canvas 10x10.
+        v.extend_from_slice(b"VP8X");
+        v.extend_from_slice(&10u32.to_le_bytes());
+        v.push(0x10);
+        v.extend_from_slice(&[0, 0, 0]);
+        v.extend_from_slice(&9u32.to_le_bytes()[0..3]);
+        v.extend_from_slice(&9u32.to_le_bytes()[0..3]);
+        // ANMF payload: 16-byte frame header (frame 4x3) + subchunks.
+        let mut anmf = Vec::new();
+        anmf.extend_from_slice(&[0, 0, 0]); // x
+        anmf.extend_from_slice(&[0, 0, 0]); // y
+        anmf.extend_from_slice(&3u32.to_le_bytes()[0..3]); // w-1 = 3
+        anmf.extend_from_slice(&2u32.to_le_bytes()[0..3]); // h-1 = 2
+        anmf.extend_from_slice(&220u32.to_le_bytes()[0..3]); // duration
+        anmf.push(0); // frame info
+                      // Subchunk 1: JUNK size 4 (its payload start is the sequential
+                      // second-header read position; the registered second-subchunk
+                      // range starts 4 bytes later than the sequential header).
+        anmf.extend_from_slice(b"JUNK");
+        anmf.extend_from_slice(&4u32.to_le_bytes());
+        // At that sequential position: a fake ALPH header whose info byte
+        // (sequential +8) reads raw.
+        anmf.extend_from_slice(b"ALPH");
+        anmf.extend_from_slice(&4u32.to_le_bytes());
+        anmf.push(0x00);
+        anmf.extend_from_slice(&[0, 0, 0]);
+        // Registered second payload (after subchunk 1's claimed 4 bytes):
+        // info byte lossless.
+        anmf.push(0x01);
+        anmf.extend_from_slice(&[0, 0, 0]);
+        v.extend_from_slice(b"ANMF");
+        v.extend_from_slice(&(anmf.len() as u32).to_le_bytes());
+        v.extend_from_slice(&anmf);
+        // A top-level VP8 puts the static path on its VP8 branch, where
+        // the registered ALPH (chunk-map fallback) is consumed.
+        v.extend_from_slice(b"VP8 ");
+        v.extend_from_slice(&4u32.to_le_bytes());
+        v.extend_from_slice(&[0, 0, 0, 0]);
+        let mut cursor = Cursor::new(v);
+        let prescan = webp_prescan(&mut cursor);
+        assert!(!prescan.animated);
+        assert_eq!(prescan.frame_px, 12);
+        assert!(
+            prescan.alph_lossless,
+            "ALPH byte must come from the registered range start"
+        );
+        assert_eq!(cursor.position(), 0);
     }
 
     #[test]

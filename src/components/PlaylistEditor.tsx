@@ -1,11 +1,19 @@
 // The playlist form, shared by the Playlists page and the details drawer.
-import React from 'react';
+import React, { useMemo, useRef, useState } from 'react';
+
+type PlaylistItem = Playlist['items'][number];
 import { Check } from 'lucide-react';
-import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/format';
+import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, capTrimmedLength, rustTrim, wallpaperPreviewSrc } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import type { Playlist, TransitionType } from '../types/ipc';
 import { Dropdown } from './Dropdown';
 import { SegmentedControl, Thumb } from './ui';
+
+/** The backend rejects playlist names past 128 characters. */
+export const MAX_PLAYLIST_NAME_LENGTH = 128;
+
+/** The backend caps a playlist at 1000 items. */
+export const MAX_PLAYLIST_ITEMS = 1000;
 
 /** "Same as photos" uses the Photography transition. */
 type TransitionChoice = 'photos' | TransitionType;
@@ -13,84 +21,312 @@ export const TRANSITION_LENGTHS: ReadonlyArray<readonly [number, string]> = [
   [0.5, '0.5 s'], [1, '1 s'], [1.5, '1.5 s'], [2, '2 s'], [3, '3 s'],
 ];
 
+/** Picks of each kind, kept across mode switches so toggling mode is not destructive. */
+export interface PlaylistModeStash {
+  playlistId: string;
+  workshop: PlaylistItem[];
+  photos: PlaylistItem[];
+  /** True when an (even empty) photos pick was ever chosen: an explicit 0
+   *  photos-per-round must not be overridden by the non-empty fallback. */
+  photosExplicit?: boolean;
+}
+
 export const PlaylistEditor: React.FC<{
   value: Playlist;
   onChange: (next: Playlist) => void;
   /** Narrow layout for the details drawer. */
   compact?: boolean;
-}> = ({ value: draft, onChange, compact }) => {
+  /** A save is in flight in the host: the whole form is inert. */
+  disabled?: boolean;
+  /** Lifted mode stash (survives the host view unmounting, e.g. leaving the Playlists tab). */
+  stash?: PlaylistModeStash | null;
+  onStashChange?: (stash: PlaylistModeStash) => void;
+}> = ({ value: draft, onChange, compact, disabled = false, stash: stashProp, onStashChange }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const photoSeconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
   const workshopItems = wallpapers.filter((w) => w.type !== 'photo');
-  const chosen = new Set(draft.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])));
+  // Library id set for the missing-filter below: precomputed once per
+  // library change instead of an O(chosen × library) `.some` scan per
+  // render/keystroke.
+  const workshopIds = useMemo(
+    () => new Set(wallpapers.filter((w) => w.type !== 'photo').map((w) => w.wallpaperId)),
+    [wallpapers],
+  );
+  // `chosen` is derived stash-aware below (union of the draft view and the
+  // full stash list), so picks past the 1000 cap still read as chosen.
   const photoDraws = draft.items.filter((i) => i.kind === 'photo_api_draw').length;
   const transition: TransitionChoice = draft.transition?.type ?? 'photos';
-  const toggle = (wallpaperId: string) => onChange({
-    ...draft,
-    items: chosen.has(wallpaperId)
-      ? draft.items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
-      : [...draft.items, { kind: 'workshop', wallpaperId }],
-  });
+  // Picks of the other kind survive mode toggles: stash them (per playlist) instead of
+  // destructively rewriting items when the mode changes. The stash is kept current on
+  // every pick edit (toggle / photos-per-round), not only on mode switches, and is
+  // lifted by the Playlists host so it survives leaving the tab; the drawer host keeps
+  // the local ref below.
+  const stashRef = useRef<PlaylistModeStash | null>(null);
+  const itemsSignature = (items: PlaylistItem[]) => JSON.stringify(items.map((i) => (i.kind === 'workshop' ? i.wallpaperId : null)));
+  // Signature of the items internal edits (toggle / mode switch / photos-per-round)
+  // are about to push through onChange: those already commit the stash, so a
+  // matching change on the next render is not an external replacement.
+  const pendingInternalItemsSigRef = useRef<string | null>(null);
+  const prevItemsSigRef = useRef<string | null>(null);
+  // The signature internal edits are about to push through onChange. It
+  // includes the mode (and the photosExplicit the mode implies for seeding):
+  // an external same-items mode-only change must still count as a replacement.
+  const draftSignature = (items: PlaylistItem[], mode: Playlist['mode']) =>
+    `${mode}|${items.some((i) => i.kind === 'photo_api_draw') || mode === 'mixed'}|${itemsSignature(items)}`;
+  const noteInternalItems = (items: PlaylistItem[], mode: Playlist['mode'] = draft.mode) => { pendingInternalItemsSigRef.current = draftSignature(items, mode); };
+  // A host clearing its stash to null (e.g. opening a fresh draft of the same
+  // playlist) must also clear the local ref, or the stale ref resurrects old picks.
+  const prevStashPropRef = useRef(stashProp);
+  if (prevStashPropRef.current !== stashProp) {
+    if (stashProp === null && prevStashPropRef.current !== null && prevStashPropRef.current !== undefined) {
+      stashRef.current = null;
+    }
+    prevStashPropRef.current = stashProp;
+  }
+  if (stashRef.current === null || stashRef.current.playlistId !== draft.playlistId) {
+    stashRef.current = {
+      playlistId: draft.playlistId,
+      workshop: draft.items.filter((i) => i.kind === 'workshop'),
+      photos: draft.items.filter((i) => i.kind === 'photo_api_draw'),
+      photosExplicit: draft.items.some((i) => i.kind === 'photo_api_draw') || draft.mode === 'mixed',
+    };
+    pendingInternalItemsSigRef.current = null;
+    prevItemsSigRef.current = draftSignature(draft.items, draft.mode);
+  } else {
+    // Items replaced externally (same playlist + mode, e.g. the drawer host
+    // re-seeding the draft from the store after a resize/refresh): the stash
+    // was seeded from the OLD items, so a later mode switch would resurrect
+    // picks that are no longer in the draft. The drawer passes no stash prop,
+    // so the host-null reset above never fires there — detect the base-items
+    // signature change here and reseed from the new items. Internal edits are
+    // exempt (they committed the stash themselves via noteInternalItems).
+    const sig = draftSignature(draft.items, draft.mode);
+    if (prevItemsSigRef.current !== null && sig !== prevItemsSigRef.current) {
+      if (pendingInternalItemsSigRef.current === sig) {
+        pendingInternalItemsSigRef.current = null;
+      } else {
+        // Any external reseed consumes the pending-internal marker: leaving
+        // it set would exempt a later, genuinely external change that happens
+        // to reproduce the stale signature.
+        pendingInternalItemsSigRef.current = null;
+        if (!(stashProp && stashProp.playlistId === draft.playlistId)) {
+          stashRef.current = {
+            playlistId: draft.playlistId,
+            workshop: draft.items.filter((i) => i.kind === 'workshop'),
+            photos: draft.items.filter((i) => i.kind === 'photo_api_draw'),
+            photosExplicit: draft.items.some((i) => i.kind === 'photo_api_draw') || draft.mode === 'mixed',
+          };
+        }
+      }
+      prevItemsSigRef.current = sig;
+    }
+  }
+  const stash: PlaylistModeStash = stashProp && stashProp.playlistId === draft.playlistId
+    ? stashProp
+    : stashRef.current;
+  const chosen = new Set([
+    ...draft.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])),
+    ...stash.workshop.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])),
+  ]);
+  // The draft's single photos_only draw is the synthetic one switchMode
+  // forced in when no real photo pick is stashed: it must never be captured
+  // as a real pick on the way out. Derived purely from stash+mode — whenever
+  // the stash holds no photo pick, the lone draw on screen was forced in by
+  // entering photos_only (including over an explicit-zero stash, whose
+  // photosExplicit flag must not reclassify the forced draw as a pick and
+  // thereby clobber the explicit zero on the way back to mixed). Derived
+  // from the stash rather than an editor-local ref, so it survives the host
+  // view unmounting (tab switch) and remounting with only draft+stash lifted.
+  const isSyntheticForcedDraw = draft.mode === 'photos_only'
+    && draft.items.length === 1 && draft.items[0].kind === 'photo_api_draw'
+    && stash.photos.length === 0;
+  // The 1000 cap applies to the draft VIEW only: the stash keeps the full
+  // lists. When the draft on screen is a capped prefix of a stash list, the
+  // stash's full list wins — committing from the capped draft prefix would
+  // destroy the items past the cap. Shared by switchMode/toggle/photos-per-round.
+  // The view-is-prefix check is a SUBSEQUENCE match, not index alignment:
+  // after appends/removals shift positions (toggle off a middle item, then
+  // append a new one at the end), the capped draft is no longer an index
+  // prefix of the stash even though every draft item is still in the stash
+  // in order — index alignment would then discard the past-cap tail.
+  const fullList = (draftList: PlaylistItem[], stashList: PlaylistItem[]): PlaylistItem[] => {
+    if (draftList.length === 0) return stashList;
+    if (stashList.length <= draftList.length) return draftList;
+    const draftJson = draftList.map((item) => JSON.stringify(item));
+    let matched = 0;
+    for (const item of stashList) {
+      if (JSON.stringify(item) === draftJson[matched]) {
+        matched += 1;
+        if (matched === draftJson.length) break;
+      }
+    }
+    return matched === draftJson.length ? stashList : draftList;
+  };
+  const commitStash = (workshop: PlaylistItem[], photos: PlaylistItem[], photosExplicit?: boolean) => {
+    const next: PlaylistModeStash = { playlistId: draft.playlistId, workshop, photos, photosExplicit: photosExplicit ?? photos.length > 0 };
+    stashRef.current = next;
+    onStashChange?.(next);
+  };
+  // Items past the backend's 1000 cap can never be saved: adding paths cap at
+  // the limit and surface a hint instead of silently growing an unsavable draft.
+  // The hint is derived from the current draft each render (an externally
+  // replaced over-cap draft shows it; one shrinking back under clears it),
+  // OR from a refused add attempt at exactly the cap.
+  // Scoped to the playlist the refusal happened on: switching drafts must
+  // not show playlist A's cap-refusal hint on playlist B.
+  const [limitHitState, setLimitHitState] = useState<{ playlistId: string; hit: boolean }>({ playlistId: draft.playlistId, hit: false });
+  const setLimitHit = (hit: boolean) => setLimitHitState({ playlistId: draft.playlistId, hit });
+  const limitHitAttempt = limitHitState.playlistId === draft.playlistId && limitHitState.hit;
+  const limitHit = draft.items.length > MAX_PLAYLIST_ITEMS
+    || (limitHitAttempt && draft.items.length >= MAX_PLAYLIST_ITEMS);
+  const capItems = (items: PlaylistItem[]): PlaylistItem[] => {
+    const capped = items.length > MAX_PLAYLIST_ITEMS;
+    setLimitHit(capped);
+    return capped ? items.slice(0, MAX_PLAYLIST_ITEMS) : items;
+  };
+  const toggle = (wallpaperId: string) => {
+    const draftWorkshop = draft.items.filter((i) => i.kind === 'workshop');
+    const draftPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
+    const fullWorkshop = fullList(draftWorkshop, stash.workshop);
+    const effectivePhotos = draftPhotos.length > 0 ? fullList(draftPhotos, stash.photos) : stash.photos;
+    // Toggle-on guard considers the FULL stash lists (not the capped view):
+    // the view can sit under the cap while the full lists are already at it
+    // (past-cap items the view would admit on the next rebuild), and adding
+    // past that must still refuse with the hint.
+    if (!chosen.has(wallpaperId) && fullWorkshop.length + effectivePhotos.length >= MAX_PLAYLIST_ITEMS) { setLimitHit(true); return; }
+    setLimitHit(false);
+    // Commit from STASH-AWARE full lists (never the capped draft prefix):
+    // toggle on the full workshop list so items past the cap survive.
+    const nextWorkshop = chosen.has(wallpaperId)
+      ? fullWorkshop.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
+      : [...fullWorkshop, { kind: 'workshop' as const, wallpaperId }];
+    commitStash(
+      nextWorkshop,
+      effectivePhotos,
+      effectivePhotos.length > 0 || stash.photosExplicit === true,
+    );
+    // Rebuild the VIEW from the full lists (capped): freeing a slot by
+    // toggling off re-admits the next past-cap stash item dynamically
+    // instead of leaving the hole in the on-screen draft — for photos too
+    // (the full effective list, not just the draft's on-screen draws), so
+    // freed space admits past-cap photos when there is room for them.
+    const viewItems: PlaylistItem[] = draft.mode === 'photos_only'
+      ? draft.items
+      : draft.mode === 'workshop_only'
+        ? nextWorkshop
+        : [...effectivePhotos, ...nextWorkshop];
+    const items = capItems(viewItems);
+    noteInternalItems(items);
+    onChange({ ...draft, items });
+  };
+  const switchMode = (mode: Playlist['mode']) => {
+    if (mode === draft.mode) return;
+    const currentWorkshop = draft.items.filter((i) => i.kind === 'workshop');
+    // A forced photos_only draw is synthetic (see below): on the way out it is
+    // not a real pick, so the stash's photos/explicit flag stay authoritative
+    // instead of the forced draw overwriting an explicit zero.
+    const leavingSyntheticDraw = isSyntheticForcedDraw;
+    const currentPhotos = leavingSyntheticDraw
+      ? []
+      : draft.items.filter((i) => i.kind === 'photo_api_draw');
+    const workshop = fullList(currentWorkshop, stash.workshop);
+    const photos = fullList(currentPhotos, stash.photos);
+    // An explicit stash (incl. an explicit 0 photos-per-round) wins over the
+    // "insert one draw" fallback in mixed mode; photos_only still needs a draw
+    // to be a valid non-empty playlist.
+    const photosExplicit = currentPhotos.length > 0 || stash.photosExplicit === true;
+    commitStash(workshop, photos, photosExplicit);
+    const items: PlaylistItem[] = mode === 'photos_only'
+      ? (photos.length > 0 ? photos : [{ kind: 'photo_api_draw' }])
+      : mode === 'workshop_only'
+        ? workshop
+        : photosExplicit && photos.length === 0
+          ? workshop
+          : [...(photos.length > 0 ? photos : [{ kind: 'photo_api_draw' as const }]), ...workshop];
+    // Whether the draw now on screen was forced in by this switch is derived
+    // from the stash committed above (photos_only + empty stash + no explicit
+    // zero pick), so it need not be remembered here — deriving it survives a
+    // remount. The mixed-mode fallback draw above is likewise only inserted
+    // when photos were neither picked nor explicitly zero, so it never
+    // outlives the switch.
+    const cappedItems = capItems(items);
+    noteInternalItems(cappedItems, mode);
+    onChange({ ...draft, mode, items: cappedItems });
+  };
 
   return (
     <div className={`playlist-editor${compact ? ' is-compact' : ''}`}>
       <label className="settings-field">
         <span>Name</span>
+        {/* No maxLength attribute: it counts UTF-16 units, while the limit (and the
+            backend) counts code points — slicing in onChange enforces the real cap. */}
         <input type="text" className="text-input" aria-label="Playlist name" value={draft.name}
-          onChange={(e) => onChange({ ...draft, name: e.target.value })} />
+          disabled={disabled}
+          // Keep the RAW typed text (internal/trailing spaces included);
+          // the 128 cap applies to the trimmed length only, and trimming
+          // itself happens at validation/save — trimming the controlled
+          // value per keystroke mangled "Calm Waters" into "CalmWaters".
+          onChange={(e) => onChange({ ...draft, name: capTrimmedLength(e.target.value, MAX_PLAYLIST_NAME_LENGTH) })} />
       </label>
 
       <div className="settings-field">
         <span>Shows</span>
         <SegmentedControl
+          label="Playlist shows"
           value={draft.mode}
           options={[
             ['photos_only', 'Photos'],
             ['workshop_only', 'Wallpapers'],
             ['mixed', 'Both'],
           ]}
-          onChange={(mode) => onChange({
-            ...draft,
-            mode,
-            items: mode === 'photos_only'
-              ? [{ kind: 'photo_api_draw' }]
-              : mode === 'workshop_only'
-                ? draft.items.filter((i) => i.kind === 'workshop')
-                : draft.items.some((i) => i.kind === 'photo_api_draw') ? draft.items : [{ kind: 'photo_api_draw' }, ...draft.items],
-          })}
+          disabled={disabled}
+          onChange={switchMode}
         />
       </div>
 
       <div className="playlist-editor-row">
         <div className="settings-field">
           <span>Change every</span>
-          <Dropdown<number> label="Change every" value={draft.intervalSeconds}
-            options={ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
+          <Dropdown<number> label="Change every" value={draft.intervalSeconds} disabled={disabled}
+            options={ROTATION_INTERVALS.some((r) => r.seconds === draft.intervalSeconds)
+              ? ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)
+              : [...ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const), [draft.intervalSeconds, `${draft.intervalSeconds}s (custom)`] as const]}
             onChange={(intervalSeconds) => onChange({ ...draft, intervalSeconds })} />
         </div>
         {draft.mode === 'mixed' && (
           <label className="settings-field">
             <span>Photos per round</span>
-            <input type="number" className="text-input" min={0} max={10} value={photoDraws} aria-label="Photos per round"
+            <input type="number" className="text-input" min={0} max={10} value={photoDraws} aria-label="Photos per round" disabled={disabled}
               onChange={(e) => {
-                const n = Math.max(0, Math.min(10, Number(e.target.value) || 0));
-                onChange({
-                  ...draft,
-                  items: [
-                    ...Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const })),
-                    ...draft.items.filter((i) => i.kind === 'workshop'),
-                  ],
-                });
+                const wanted = Math.max(0, Math.min(10, Number(e.target.value) || 0));
+                // Rebuild from the FULL stash workshop list (not the capped
+                // view prefix): committing from the view alone would destroy
+                // past-cap items, and the combined cap must be measured
+                // against the full list the rebuild starts from.
+                const workshop = fullList(draft.items.filter((i) => i.kind === 'workshop'), stash.workshop);
+                // Cap the combined total at the backend limit, with the hint.
+                const n = Math.min(wanted, Math.max(0, MAX_PLAYLIST_ITEMS - workshop.length));
+                const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
+                // Keep the stash current: a later mode switch must restore these picks.
+                // Even 0 is explicit: mark it so a later mixed switch keeps 0 draws.
+                commitStash(workshop, photos, true);
+                const items = capItems([...photos, ...workshop]);
+                if (n < wanted) setLimitHit(true);
+                noteInternalItems(items);
+                onChange({ ...draft, items });
               }} />
           </label>
         )}
       </div>
+      {limitHit && (
+        <div role="status" className="view-subtitle">Playlist limit of {MAX_PLAYLIST_ITEMS} items reached — remove an item before adding more.</div>
+      )}
 
       <div className="playlist-editor-row">
         <div className="settings-field">
           <span>Transition</span>
-          <Dropdown<TransitionChoice> label="Playlist transition" value={transition}
-            options={[['photos', 'Same as Photography'], ...(Object.keys(TRANSITION_LABEL) as TransitionType[]).map((k) => [k, TRANSITION_LABEL[k]] as const)]}
+          <Dropdown<TransitionChoice> label="Playlist transition" value={transition} disabled={disabled}
+            options={[['photos', 'Same as Photography'], ...(Object.keys(TRANSITION_LABEL) as Array<keyof typeof TRANSITION_LABEL>).map((k) => [k, TRANSITION_LABEL[k]] as const)]}
             onChange={(choice) => onChange({
               ...draft,
               transition: choice === 'photos' ? undefined : { type: choice, durationSeconds: draft.transition?.durationSeconds ?? photoSeconds },
@@ -99,8 +335,10 @@ export const PlaylistEditor: React.FC<{
         {draft.transition && (
           <div className="settings-field">
             <span>Effect length</span>
-            <Dropdown<number> label="Playlist effect length" value={nearestLength(draft.transition.durationSeconds)}
-              options={TRANSITION_LENGTHS}
+            <Dropdown<number> label="Playlist effect length" value={draft.transition.durationSeconds} disabled={disabled}
+              options={TRANSITION_LENGTHS.some(([s]) => s === draft.transition!.durationSeconds)
+                ? TRANSITION_LENGTHS
+                : [...TRANSITION_LENGTHS, [draft.transition.durationSeconds, `${draft.transition.durationSeconds} s (custom)`] as const]}
               onChange={(durationSeconds) => onChange({ ...draft, transition: { ...draft.transition!, durationSeconds } })} />
           </div>
         )}
@@ -109,16 +347,28 @@ export const PlaylistEditor: React.FC<{
       {draft.mode !== 'photos_only' && (
         <div className="settings-field">
           <span>Wallpapers · {chosen.size} chosen</span>
-          {workshopItems.length === 0 ? (
+          {workshopItems.length === 0 && chosen.size === 0 ? (
             <div className="view-subtitle">No wallpapers in the library yet.</div>
           ) : (
             <div className="playlist-picks" role="group" aria-label="Wallpapers in this playlist">
+              {[...chosen].filter((id) => !workshopIds.has(id)).map((missingId) => (
+                <button key={`missing:${missingId}`} type="button" className="playlist-pick is-on"
+                  aria-pressed={true} aria-label={`Remove ${missingId} (not in library)`} title={missingId}
+                  disabled={disabled} onClick={() => toggle(missingId)}>
+                  <span className="playlist-pick-thumb">
+                    <Thumb src={undefined} alt="" height="auto" lazy />
+                    <span className="playlist-pick-check" aria-hidden="true"><Check size={12} strokeWidth={3} /></span>
+                  </span>
+                  <span className="playlist-pick-title">{missingId}</span>
+                  <span className="playlist-pick-kind">Not in library</span>
+                </button>
+              ))}
               {workshopItems.map((w) => {
                 const on = chosen.has(w.wallpaperId);
                 return (
                   <button key={w.wallpaperId} type="button" className={`playlist-pick${on ? ' is-on' : ''}`}
                     aria-pressed={on} aria-label={`${on ? 'Remove' : 'Add'} ${w.title}`} title={w.title}
-                    onClick={() => toggle(w.wallpaperId)}>
+                    disabled={disabled} onClick={() => toggle(w.wallpaperId)}>
                     <span className="playlist-pick-thumb">
                       <Thumb src={wallpaperPreviewSrc(w)} alt="" height="auto" lazy />
                       <span className="playlist-pick-check" aria-hidden="true">{on && <Check size={12} strokeWidth={3} />}</span>
@@ -136,9 +386,26 @@ export const PlaylistEditor: React.FC<{
   );
 };
 
-function nearestLength(seconds: number): number {
-  return TRANSITION_LENGTHS.reduce((best, [s]) => (Math.abs(s - seconds) < Math.abs(best - seconds) ? s : best), 1);
-}
+/** Rust `str::trim` set (Pattern_White_Space), as the backend trims ids. */
+const trimRustWs = rustTrim;
 
-/** True when the playlist can be saved. */
-export const playlistIsValid = (p: Playlist) => p.items.length > 0 && !!p.name.trim();
+/** True when the playlist can be saved. Mirrors the backend (`save_playlist`):
+ *  at least one item the mode actually allows — photos_only needs a photo
+ *  draw, workshop_only needs a workshop item (mixed allows either) — plus
+ *  its id rejections: a blank (after Rust trim) or >512-char workshop item
+ *  id, or a >512-char playlist id, is refused. */
+export const playlistIsValid = (p: Playlist) => {
+  const name = trimRustWs(p.name);
+  const modeOk = p.mode === 'photos_only'
+    ? p.items.some((i) => i.kind === 'photo_api_draw')
+    : p.mode === 'workshop_only'
+      ? p.items.some((i) => i.kind === 'workshop')
+      : p.items.length > 0;
+  const idsOk = [...trimRustWs(p.playlistId)].length <= 512
+    && p.items.every((i) => {
+      if (i.kind !== 'workshop') return true;
+      const wallpaperId = trimRustWs(i.wallpaperId);
+      return wallpaperId !== '' && [...wallpaperId].length <= 512;
+    });
+  return modeOk && idsOk && p.items.length <= MAX_PLAYLIST_ITEMS && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
+};

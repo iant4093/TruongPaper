@@ -381,7 +381,7 @@ impl CompositorPipeline {
     /// Runs a 4-pass Dual-Kawase blur chain (2 downsample + 2 upsample passes) from `src_view`
     /// into either `self.from_blurred_view` (`is_target_to == false`) or `self.to_blurred_view` (`is_target_to == true`).
     pub fn precompute_kawase_blur(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
@@ -443,6 +443,9 @@ impl CompositorPipeline {
             rpass.set_bind_group(0, bg, &[]);
             rpass.draw(0..3, 0..1);
         }
+        // The blurred pixels no longer correspond to any recorded content key; a later
+        // keyed call must not skip its blur just because its key matches an older one.
+        self.blur_keys[usize::from(is_target_to)] = None;
     }
 
     /// [`Self::precompute_kawase_blur`], skipped while `content_key` is the key last blurred
@@ -569,7 +572,7 @@ impl CompositorPipeline {
     /// Renders the fitted, transitioned, and color-graded wallpaper frame into `target_surface_view`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -583,6 +586,9 @@ impl CompositorPipeline {
             0,
             bytemuck::bytes_of(uniforms),
         );
+        // Keep the keyed cache honest: the buffer now holds these uniforms, whatever a
+        // previous keyed call left recorded.
+        self.written_uniforms = Some(*uniforms);
 
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("compositor_bg"),
@@ -695,12 +701,31 @@ pub fn downscale_for_display(
     {
         return img;
     }
-    let (sw, sh, pixels) = match std::sync::Arc::try_unwrap(img) {
-        Ok(d) => (d.width, d.height, d.pixels),
-        Err(shared) => (shared.width, shared.height, shared.pixels.clone()),
+    // Single-copy ownership: an unshared Arc moves its pixels straight
+    // into the ImageBuffer; a shared Arc clones exactly once into it
+    // (the previous shape cloned the pixels out of the Arc and then
+    // cloned them again into `from_raw`, two extra full allocations
+    // while the original stayed live in other owners).
+    let (sw, sh, buf) = match std::sync::Arc::try_unwrap(img) {
+        Ok(d) => {
+            let (sw, sh, pixels) = (d.width, d.height, d.pixels);
+            let buf = image::RgbaImage::from_raw(sw, sh, pixels);
+            (sw, sh, buf)
+        }
+        Err(shared) => {
+            let buf =
+                image::RgbaImage::from_raw(shared.width, shared.height, shared.pixels.clone());
+            (shared.width, shared.height, buf)
+        }
     };
-    let Some(buf) = image::RgbaImage::from_raw(sw, sh, pixels) else {
-        unreachable!("pixel length was validated above");
+    let Some(buf) = buf else {
+        // Length was validated above, so `from_raw` cannot refuse here;
+        // never panic on the photo path regardless.
+        return std::sync::Arc::new(RgbaImageData {
+            width: sw,
+            height: sh,
+            pixels: vec![0; sw as usize * sh as usize * 4],
+        });
     };
     let resized = image::imageops::resize(&buf, w, h, image::imageops::FilterType::Triangle);
     std::sync::Arc::new(RgbaImageData {
@@ -710,6 +735,11 @@ pub fn downscale_for_display(
     })
 }
 
+/// Largest decoded photo edge / allocation, so a crafted header cannot expand into
+/// gigabytes before the downscale below runs (mirrors the scene texture decoder).
+const MAX_PHOTO_DECODE_DIMENSION: u32 = 16384;
+const MAX_PHOTO_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+
 /// Decodes a cached photo (JPEG / PNG / WebP / GIF / BMP / TGA, sniffed from the content) to
 /// RGBA8. Images whose longer edge exceeds `max_dimension` are downscaled (aspect preserved) so
 /// they fit in a texture.
@@ -717,16 +747,91 @@ pub fn load_rgba_image(
     path: &std::path::Path,
     max_dimension: u32,
 ) -> anyhow::Result<RgbaImageData> {
-    let img = image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .decode()?;
-    let max = max_dimension.max(1);
-    let img = if img.width() > max || img.height() > max {
-        img.resize(max, max, image::imageops::FilterType::Triangle)
-    } else {
-        img
+    use image::ImageDecoder as _;
+    use std::io::Read as _;
+    // Read the (bounded) file bytes up front so the WebP retained-peak
+    // probe below charges the same shared formula the scene container
+    // decoder uses; a file larger than the decode cap is refused
+    // rather than read unboundedly.
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_PHOTO_DECODE_ALLOC + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PHOTO_DECODE_ALLOC {
+        anyhow::bail!(
+            "photo {} exceeds the {MAX_PHOTO_DECODE_ALLOC} byte decode cap",
+            path.display()
+        );
+    }
+    let make_reader = || -> anyhow::Result<image::ImageReader<std::io::Cursor<&[u8]>>> {
+        let mut reader =
+            image::ImageReader::new(std::io::Cursor::new(&bytes[..])).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_PHOTO_DECODE_DIMENSION);
+        limits.max_image_height = Some(MAX_PHOTO_DECODE_DIMENSION);
+        limits.max_alloc = Some(MAX_PHOTO_DECODE_ALLOC);
+        reader.limits(limits);
+        Ok(reader)
     };
-    let rgba = img.to_rgba8();
+    // Bound the peak before decoding: `max_alloc` caps the decoder's
+    // native-format buffer, but `to_rgba8()` (and the downscale below)
+    // keep that buffer alive while allocating their copies, and a
+    // WebP decoder additionally retains VP8L meta-Huffman tables /
+    // VP8 YUV planes the alloc limit never sees. Charge native + RGBA
+    // (RGBA8 inputs convert in place) plus the shared WebP retained
+    // allowance — over the meta-group cap maps to `u64::MAX`, so the
+    // peak check rejects outright like the scene path.
+    let mut decoder = make_reader()?.into_decoder()?;
+    // EXIF orientation (rotated phone JPEGs): captured here, under the same
+    // limits, and applied to the decoded image below — decoding without it
+    // left rotated photos sideways.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let (w, h) = decoder.dimensions();
+    if w > MAX_PHOTO_DECODE_DIMENSION || h > MAX_PHOTO_DECODE_DIMENSION {
+        anyhow::bail!("photo {w}x{h} exceeds the {MAX_PHOTO_DECODE_DIMENSION}px side cap");
+    }
+    let max = max_dimension.max(1);
+    let needs_resize = w > max || h > max;
+    let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
+    let px = u64::from(w).saturating_mul(u64::from(h));
+    let rgba_bytes = px.saturating_mul(4);
+    let native_bytes = px.saturating_mul(native_bpp);
+    // The carrier `bytes` (up to the 512 MiB read cap above) stay alive
+    // for the whole decode below, alongside every buffer charged here:
+    // a crafted large ancillary payload plus a just-under-the-cap
+    // decode otherwise peaks at ~1 GiB while the charge reads ~512 MiB.
+    let mut peak_bytes =
+        (bytes.len() as u64).saturating_add(if decoder.color_type() == image::ColorType::Rgba8 {
+            rgba_bytes
+        } else {
+            native_bytes.saturating_add(rgba_bytes)
+        });
+    if needs_resize {
+        // `resize` allocates its output while the decoded image lives.
+        peak_bytes = peak_bytes.saturating_add(native_bytes);
+    }
+    let webp_retained =
+        truongpaper_we_formats::binary::webp_retained_peak(&bytes, w, h).unwrap_or(u64::MAX);
+    peak_bytes = peak_bytes.saturating_add(webp_retained);
+    if peak_bytes > MAX_PHOTO_DECODE_ALLOC {
+        anyhow::bail!(
+            "photo {w}x{h} would peak at {peak_bytes} bytes (carrier + native {native_bpp}bpp + RGBA + WebP retained), over the {MAX_PHOTO_DECODE_ALLOC} byte cap"
+        );
+    }
+    let mut img = make_reader()?.decode()?;
+    // Shrink first (square box: orientation only swaps the axes), then
+    // rotate/flip into display orientation so no second full-size buffer
+    // is allocated beyond the resize's own.
+    if needs_resize {
+        img = img.resize(max, max, image::imageops::FilterType::Triangle);
+    }
+    img.apply_orientation(orientation);
+    let rgba = match img {
+        image::DynamicImage::ImageRgba8(buf) => buf,
+        other => other.to_rgba8(),
+    };
     let (width, height) = rgba.dimensions();
     Ok(RgbaImageData {
         width,
@@ -838,8 +943,22 @@ pub fn clamp_transition_duration(secs: f32) -> f32 {
 /// Linear transition progress in `[0, 1]` for `elapsed` seconds into a (clamped) transition.
 /// The shader applies `smoothstep` on top of this value.
 pub fn transition_progress(elapsed_secs: f32, duration_secs: f32) -> f32 {
+    if elapsed_secs.is_nan() {
+        return 0.0;
+    }
     let d = clamp_transition_duration(duration_secs);
     (elapsed_secs / d).clamp(0.0, 1.0)
+}
+
+/// Whether drawing with `uniforms` samples either Kawase-blurred texture: a FitBlur
+/// layer needs its backdrop blur, and Blur-Dissolve samples both blurred textures
+/// directly even in Fill/Stretch modes. Hosts must precompute the blur in both cases;
+/// keying it on the fit mode alone leaves stale (or black) blurred textures under a
+/// blur-dissolve transition.
+pub fn uniforms_need_blur(uniforms: &CompositorUniforms) -> bool {
+    uniforms.transition_mode == TransitionMode::BlurDissolve as u32
+        || uniforms.from_fit_mode == FitMode::FitBlur as u32
+        || uniforms.to_fit_mode == FitMode::FitBlur as u32
 }
 
 /// What `sample_fitted_layer` in `compositor.wgsl` samples for a given screen UV.
@@ -860,18 +979,37 @@ pub fn fitted_layer_sample(
     fit_mode: FitMode,
     u: &CompositorUniforms,
 ) -> FittedSample {
-    let clamp01 = |v: f32| v.clamp(0.0, 1.0);
-    let zoom = u.zoom.max(0.05);
+    let finite_or = |v: f32, default: f32| if v.is_finite() { v } else { default };
+    let clamp01 = |v: f32| finite_or(v, 0.5).clamp(0.0, 1.0);
+    let zoom = finite_or(u.zoom, 1.0).max(0.05);
+    let screen_uv = [finite_or(screen_uv[0], 0.0), finite_or(screen_uv[1], 0.0)];
+    // Mirror `canvas_uv` in `compositor.wgsl`: span mode maps the
+    // monitor-local UV into the shared canvas sub-rectangle first
+    // (`offset + uv * scale`), and zoom/offset act in canvas space.
+    let canvas_uv = [
+        finite_or(u.span_offset_x, 0.0) + screen_uv[0] * finite_or(u.span_scale_x, 1.0),
+        finite_or(u.span_offset_y, 0.0) + screen_uv[1] * finite_or(u.span_scale_y, 1.0),
+    ];
     let centered = [
-        (screen_uv[0] - 0.5) / zoom - u.offset_x * 0.5,
-        (screen_uv[1] - 0.5) / zoom - u.offset_y * 0.5,
+        (canvas_uv[0] - 0.5) / zoom - finite_or(u.offset_x, 0.0) * 0.5,
+        (canvas_uv[1] - 0.5) / zoom - finite_or(u.offset_y, 0.0) * 0.5,
     ];
 
     if fit_mode == FitMode::Stretch {
         return FittedSample::Sharp([clamp01(centered[0] + 0.5), clamp01(centered[1] + 0.5)]);
     }
 
-    let ratio = u.monitor_aspect / img_aspect.max(0.001);
+    let monitor_aspect = if u.monitor_aspect.is_finite() && u.monitor_aspect > 0.0 {
+        u.monitor_aspect
+    } else {
+        1.0
+    };
+    let img_aspect = if img_aspect.is_finite() && img_aspect > 0.0 {
+        img_aspect
+    } else {
+        1.0
+    };
+    let ratio = monitor_aspect / img_aspect.max(0.001);
     // Cover scale (Fill + backdrop) and contain scale (Fit) are reciprocal-per-axis choices.
     let cover_scale = if ratio > 1.0 {
         [1.0, 1.0 / ratio]
@@ -900,11 +1038,44 @@ pub fn fitted_layer_sample(
     if in_bounds {
         FittedSample::Sharp(uv_fit)
     } else if fit_mode == FitMode::FitBlur {
+        // Mirror `sample_fitted_layer` in compositor.wgsl: the backdrop
+        // UV derives from `centered` (zoom/offset applied), not raw
+        // screen UV, or the blur seams against the fitted edge under
+        // zoom/pan.
         FittedSample::Blurred([
-            clamp01((screen_uv[0] - 0.5) * cover_scale[0] + 0.5),
-            clamp01((screen_uv[1] - 0.5) * cover_scale[1] + 0.5),
+            clamp01(centered[0] * cover_scale[0] + 0.5),
+            clamp01(centered[1] * cover_scale[1] + 0.5),
         ])
     } else {
         FittedSample::Black
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round27_fitted_layer_sample_applies_span_uniforms() {
+        // Span mode: canvas_uv = offset + uv * scale (mirrors
+        // `canvas_uv` in `compositor.wgsl` line 53) before the
+        // zoom/offset centring. monitor/img aspects are 1 and zoom 1,
+        // so Stretch maps canvas UV straight through clamped.
+        let mut u = CompositorUniforms::default();
+        u.span_offset_x = 0.25;
+        u.span_offset_y = 0.5;
+        u.span_scale_x = 0.5;
+        u.span_scale_y = 0.25;
+        let got = fitted_layer_sample([0.5, 0.5], 1.0, FitMode::Stretch, &u);
+        // canvas = (0.25 + 0.5*0.5, 0.5 + 0.5*0.25) = (0.5, 0.625)
+        assert_eq!(got, FittedSample::Sharp([0.5, 0.625]));
+        // Identity span (the default) leaves the mapping unchanged.
+        let plain = fitted_layer_sample(
+            [0.5, 0.5],
+            1.0,
+            FitMode::Stretch,
+            &CompositorUniforms::default(),
+        );
+        assert_eq!(plain, FittedSample::Sharp([0.5, 0.5]));
     }
 }

@@ -3,20 +3,20 @@ name = "truongpaper-platform"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-truongpaper-core = { path = "../truongpaper-core" }
 truongpaper-we-formats = { path = "../truongpaper-we-formats" }
 anyhow.workspace = true
-thiserror.workspace = true
 http.workspace = true
 percent-encoding.workspace = true
-raw-window-handle.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows.workspace = true
+# `Win32_System_SystemInformation` for `GetSystemTimeAsFileTime` (`memory.rs`):
+# not in the workspace feature list, so name it here (features union).
+windows = { workspace = true, features = ["Win32_System_SystemInformation"] }
 # `#[windows_core::implement]` (the IMFMediaEngineNotify callback) expands to `::windows_core` paths.
 windows-core = "0.62"
 
@@ -27,5 +27,6 @@ block2.workspace = true
 objc2-foundation.workspace = true
 objc2-app-kit.workspace = true
 objc2-core-graphics.workspace = true
+dispatch2 = "0.3"
 core-graphics.workspace = true
 core-foundation.workspace = true

@@ -28,12 +28,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::Mutex;
 use windows::core::{Interface, BSTR, HRESULT, PCWSTR};
-use windows::Win32::Foundation::{HMODULE, RECT, S_OK};
+use windows::Win32::Foundation::{HMODULE, RECT, S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
 };
@@ -51,7 +51,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateAttributes, MFCreateDXGIDeviceManager, MFShutdown, MFStartup, MFARGB, MFSTARTUP_FULL,
     MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_ERROR,
     MF_MEDIA_ENGINE_EVENT_FORMATCHANGE, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
-    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION,
+    MF_MEDIA_ENGINE_EVENT_RESOURCELOST, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -65,8 +65,14 @@ pub const MAX_VIDEO_RATE: f32 = 2.0;
 const PLAYING_POLL: Duration = Duration::from_millis(4);
 /// Poll interval while paused after a first frame, or after a failure (only commands matter).
 const IDLE_POLL: Duration = Duration::from_millis(100);
+/// Consecutive `next_frame` errors before the decoder latches `Failed` (before that,
+/// retries back off exponentially instead of spinning/log-spamming at poll rate).
+const MAX_FRAME_ERRORS: u32 = 30;
 /// Upper bound for engine creation in [`WinVideoDecoder::open`] (D3D11 device + engine).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for joining the decode thread in `Drop`: a thread stuck inside
+/// Media Foundation is detached rather than stalling process teardown forever.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Clamps a playback rate to `0.1..=2.0`; non-finite values fall back to `1.0`.
 pub fn clamp_video_rate(rate: f32) -> f32 {
@@ -84,6 +90,26 @@ pub fn clamp_video_volume(volume: f32) -> f32 {
     } else {
         volume.clamp(0.0, 1.0)
     }
+}
+
+/// Builds the `SetSource` BSTR directly from the path's wide units
+/// (`OsStrExt::encode_wide`), with NO lossy UTF-8 conversion in between:
+/// `to_string_lossy` replaces unpaired surrogates in a Windows filename
+/// with U+FFFD, so Media Foundation would open a different (missing)
+/// file than the one that exists on disk.
+fn wide_path_bstr(path: &Path) -> BSTR {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    BSTR::from_wide(&wide)
+}
+
+/// Backoff before the next `RESOURCELOST` recreation attempt: 100ms,
+/// doubling per failed attempt, capped at 5s. A transient TDR usually
+/// clears within the first retries; the cap keeps a permanently failing
+/// recreation from spinning device creation at poll rate.
+fn resource_lost_retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6);
+    Duration::from_millis((100u64 << shift).min(5_000))
 }
 
 /// `(width, height, stride, bytes)` of a BGRA frame. Rows are tightly packed (`stride == width * 4`).
@@ -116,6 +142,13 @@ struct FrameSlot {
 struct Shared {
     slot: Mutex<FrameSlot>,
     status: Mutex<WinVideoStatus>,
+    /// Last playback rate whose *default* rate was successfully applied
+    /// on the decode thread (`SetPlaybackRate` + `SetDefaultPlaybackRate`
+    /// both succeeded). `rate()` reports this — the rate that survives the
+    /// engine's internal restart at each loop — not the last requested
+    /// rate, which an async command may not have applied (or may have
+    /// failed to make the default).
+    applied_rate: Mutex<f32>,
 }
 
 enum Command {
@@ -135,7 +168,6 @@ pub struct WinVideoDecoder {
     shared: Arc<Shared>,
     commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
-    rate: f32,
     paused: bool,
 }
 
@@ -156,6 +188,7 @@ impl WinVideoDecoder {
                 fresh: false,
             }),
             status: Mutex::new(WinVideoStatus::Loading),
+            applied_rate: Mutex::new(1.0),
         });
         let (commands, command_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -168,7 +201,10 @@ impl WinVideoDecoder {
         match ready_rx.recv_timeout(OPEN_TIMEOUT) {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                let _ = thread.join();
+                // Bounded join (the errored thread is unwinding, but an
+                // unbounded `join()` here would hang `open` forever if it
+                // wedged in teardown): wait up to JOIN_TIMEOUT, then detach.
+                join_thread_bounded(thread, JOIN_TIMEOUT, "video decode thread (open failed)");
                 return Err(err);
             }
             Err(_) => {
@@ -182,7 +218,6 @@ impl WinVideoDecoder {
             shared,
             commands,
             thread: Some(thread),
-            rate: 1.0,
             paused: true,
         })
     }
@@ -209,10 +244,12 @@ impl WinVideoDecoder {
         Some((slot.width, slot.height, slot.width as usize * 4))
     }
 
-    /// Sets the playback rate (clamped to `0.1..=2.0`). Applied immediately.
+    /// Requests a playback rate (clamped to `0.1..=2.0`). Applied
+    /// asynchronously on the decode thread; [`Self::rate`] reports the
+    /// last rate fully applied there (playback + default), which is the
+    /// initial `1.0` until the first successful application.
     pub fn set_rate(&mut self, rate: f32) {
-        self.rate = clamp_video_rate(rate);
-        let _ = self.commands.send(Command::Rate(self.rate));
+        let _ = self.commands.send(Command::Rate(clamp_video_rate(rate)));
     }
 
     pub fn set_volume(&mut self, volume: f32) {
@@ -239,8 +276,11 @@ impl WinVideoDecoder {
         self.paused
     }
 
+    /// The last playback rate successfully applied as the engine default
+    /// on the decode thread (see [`Shared::applied_rate`]); `1.0` until
+    /// the first `Rate` command fully applies.
     pub fn rate(&self) -> f32 {
-        self.rate
+        *self.shared.applied_rate.lock()
     }
 
     /// Current load state; lets callers detect files Media Foundation cannot decode.
@@ -249,11 +289,32 @@ impl WinVideoDecoder {
     }
 }
 
+/// Joins `thread`, waiting at most `timeout`: a thread stuck inside Media
+/// Foundation is detached (dropping the handle) rather than blocking the
+/// caller — `open` error paths and `Drop` included — forever.
+fn join_thread_bounded(thread: JoinHandle<()>, timeout: Duration, what: &str) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if thread.is_finished() {
+            let _ = thread.join();
+            return;
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!("{what} did not exit within {timeout:?}; detaching it");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 impl Drop for WinVideoDecoder {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Shutdown);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // Bounded join (see `join_thread_bounded`): the decode loop polls
+            // commands at IDLE_POLL cadence, so a healthy thread exits almost
+            // immediately.
+            join_thread_bounded(thread, JOIN_TIMEOUT, "video decode thread");
         }
     }
 }
@@ -327,8 +388,16 @@ impl Drop for MfGuard {
     }
 }
 
+/// COM + Media Foundation guards. Field declaration order is drop order in
+/// Rust, so `mf` is declared first: `MFShutdown` must run before
+/// `CoUninitialize` (a `(ComGuard, MfGuard)` tuple would drop COM first).
+struct MediaFoundationGuards {
+    _mf: MfGuard,
+    _com: ComGuard,
+}
+
 /// Starts COM (MTA) and Media Foundation on the current thread.
-fn start_media_foundation() -> Result<(ComGuard, MfGuard)> {
+fn start_media_foundation() -> Result<MediaFoundationGuards> {
     // SAFETY: plain COM/MF initialization calls; the guards undo them in reverse order.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED)
@@ -336,7 +405,10 @@ fn start_media_foundation() -> Result<(ComGuard, MfGuard)> {
             .context("CoInitializeEx")?;
         let com = ComGuard;
         MFStartup(MF_VERSION, MFSTARTUP_FULL).context("MFStartup")?;
-        Ok((com, MfGuard))
+        Ok(MediaFoundationGuards {
+            _mf: MfGuard,
+            _com: com,
+        })
     }
 }
 
@@ -378,8 +450,23 @@ struct Engine {
     engine: IMFMediaEngine,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    _manager: IMFDXGIDeviceManager,
+    manager: IMFDXGIDeviceManager,
+    /// DXGI device-manager reset token handed to `MFCreateDXGIDeviceManager`
+    /// at creation. Kept (instead of dropped after the initial
+    /// `ResetDevice`) so a `RESOURCELOST` recreation can `ResetDevice` the
+    /// same manager onto a fresh D3D11 device with the original token.
+    reset_token: u32,
+    /// Clone of the event channel sender given to the notify callback, so
+    /// a recreated engine's callback reports into the same channel the run
+    /// loop is draining.
+    events: Sender<EngineEvent>,
     targets: Option<RenderTargets>,
+    /// A format-change (or frame tick) reported a video stream whose
+    /// native size could not yet be read (zero/failed query). While set,
+    /// the run loop re-queries the size on subsequent frames/iterations
+    /// until it is nonzero, instead of latching `Failed` forever on the
+    /// first failed query (which no later event may ever revisit).
+    video_size_pending: bool,
 }
 
 /// Creates a D3D11 device suitable for the media engine (video decode + BGRA render targets).
@@ -450,7 +537,7 @@ impl Engine {
             .context("IMFDXGIDeviceManager::ResetDevice")?;
 
         let notify: IMFMediaEngineNotify = EngineNotify {
-            events: Mutex::new(events),
+            events: Mutex::new(events.clone()),
         }
         .into();
         let mut attributes: Option<IMFAttributes> = None;
@@ -475,7 +562,7 @@ impl Engine {
             engine.SetLoop(true)?;
             // Muted until the host makes this monitor the scene's sound owner.
             engine.SetMuted(true)?;
-            engine.SetSource(&BSTR::from(path.as_os_str().to_string_lossy().as_ref()))
+            engine.SetSource(&wide_path_bstr(path))
         };
         if let Err(err) = configure() {
             let _ = engine.Shutdown();
@@ -485,9 +572,79 @@ impl Engine {
             engine,
             device,
             context,
-            _manager: manager,
+            manager,
+            reset_token,
+            events,
             targets: None,
+            video_size_pending: false,
         })
+    }
+
+    /// Recreates the D3D11 device and media engine after
+    /// `MF_MEDIA_ENGINE_EVENT_RESOURCELOST` (the GPU device was lost, e.g.
+    /// a driver TDR reset): the old device/engine are dead, so the run
+    /// loop's frame transfers would only fail until the strike latch froze
+    /// the last frame forever. Creates a fresh device, resets the existing
+    /// DXGI device manager onto it with the original reset token kept from
+    /// creation, and builds a fresh engine (looping, autoplay off — the
+    /// caller reapplies mute/volume/rate and resumes playback). The new
+    /// engine starts muted at rate 1 like [`Engine::create`].
+    ///
+    /// # Safety
+    /// COM and Media Foundation must be initialized on the calling thread,
+    /// and every method of the returned engine must be called from that
+    /// thread (same contract as [`Engine::create`]).
+    unsafe fn recreate_after_resource_lost(&mut self, path: &Path) -> Result<()> {
+        // Release the dead engine (and its callback/device references)
+        // before replacing the device it was bound to.
+        let _ = self.engine.Shutdown();
+        self.targets = None;
+        let (device, context) = create_device()?;
+        let _ = device
+            .cast::<ID3D11Multithread>()
+            .context("ID3D11Multithread")?
+            .SetMultithreadProtected(true);
+        self.manager
+            .ResetDevice(&device, self.reset_token)
+            .context("IMFDXGIDeviceManager::ResetDevice after RESOURCELOST")?;
+
+        let notify: IMFMediaEngineNotify = EngineNotify {
+            events: Mutex::new(self.events.clone()),
+        }
+        .into();
+        let mut attributes: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attributes, 3).context("MFCreateAttributes")?;
+        let attributes = attributes.ok_or_else(|| anyhow!("MFCreateAttributes returned null"))?;
+        attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+        attributes.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &self.manager)?;
+        attributes.SetUINT32(
+            &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+            DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
+        )?;
+
+        let factory: IMFMediaEngineClassFactory =
+            CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)
+                .context("CoCreateInstance(MFMediaEngineClassFactory)")?;
+        let engine = factory
+            .CreateInstance(0, &attributes)
+            .context("IMFMediaEngineClassFactory::CreateInstance")?;
+
+        let configure = || -> windows::core::Result<()> {
+            engine.SetAutoPlay(false)?;
+            engine.SetLoop(true)?;
+            engine.SetMuted(true)?;
+            engine.SetSource(&wide_path_bstr(path))
+        };
+        if let Err(err) = configure() {
+            let _ = engine.Shutdown();
+            return Err(anyhow!(err).context("configure recreated media engine"));
+        }
+        self.engine = engine;
+        self.device = device;
+        self.context = context;
+        self.targets = None;
+        self.video_size_pending = false;
+        Ok(())
     }
 
     fn run(
@@ -500,10 +657,42 @@ impl Engine {
         let mut paused = true;
         let mut delivered = false;
         let mut failed = false;
+        let mut frame_errors: u32 = 0;
+        let mut backoff_until: Option<Instant> = None;
+        // Last mute/volume applied to the engine (created muted at the
+        // default volume in `Engine::create`): reapplied to a recreated
+        // engine after RESOURCELOST so recovery preserves the mix.
+        let mut muted = true;
+        let mut volume = 1.0f32;
+        // Last rate requested via a `Rate` command (like mute/volume
+        // above): reapplied to a recreated engine, including a rate
+        // requested while a `RESOURCELOST` recreation was retrying
+        // (its `apply` against the dead engine could not take effect).
+        let mut requested_rate = 1.0f32;
+        // `RESOURCELOST` recreation retry state: the old engine is shut
+        // down as soon as recreation is first attempted, so a failed
+        // recreation must not latch `Failed` — a transient TDR often
+        // clears within a few retries. While pending, the loop wakes at
+        // `resource_lost_retry_at` (or immediately on a further
+        // `RESOURCELOST` tick-event) and retries with backoff instead.
+        let mut resource_lost_pending = false;
+        let mut resource_lost_attempts: u32 = 0;
+        let mut resource_lost_retry_at: Option<Instant> = None;
         let mut back: Vec<u8> = Vec::new();
         loop {
-            let timeout = if failed || (paused && delivered) {
+            let timeout = if resource_lost_pending {
+                match resource_lost_retry_at {
+                    Some(until) => until
+                        .saturating_duration_since(Instant::now())
+                        .max(PLAYING_POLL),
+                    None => PLAYING_POLL,
+                }
+            } else if failed || (paused && delivered) {
                 IDLE_POLL
+            } else if let Some(until) = backoff_until {
+                until
+                    .saturating_duration_since(Instant::now())
+                    .max(PLAYING_POLL)
             } else {
                 PLAYING_POLL
             };
@@ -513,13 +702,45 @@ impl Engine {
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             while let Some(cmd) = next {
-                if !self.apply(cmd, &mut paused) {
+                match &cmd {
+                    Command::Muted(m) => muted = *m,
+                    Command::Volume(v) => volume = *v,
+                    Command::Rate(r) => requested_rate = *r,
+                    _ => {}
+                }
+                if !self.apply(cmd, &mut paused, shared) {
                     return;
                 }
                 next = commands.try_recv().ok();
             }
 
             while let Ok((event, param1, param2)) = events.try_recv() {
+                if event == MF_MEDIA_ENGINE_EVENT_RESOURCELOST.0 as u32 {
+                    // The D3D11 device behind the engine is dead (GPU TDR):
+                    // frame transfers would fail until the strike latch
+                    // froze the last frame for the decoder's lifetime.
+                    // Mark recreation pending and attempt it just below
+                    // (after this drain): a failed recreation does NOT
+                    // latch `Failed` — the old engine is already shut
+                    // down by the attempt, so the loop keeps retrying
+                    // recreation with backoff on subsequent ticks (and
+                    // immediately on a further RESOURCELOST tick-event)
+                    // until it succeeds, instead of freezing forever on
+                    // a transient TDR. Stop draining here: events still
+                    // queued are from the dead engine.
+                    resource_lost_pending = true;
+                    resource_lost_attempts = 0;
+                    resource_lost_retry_at = Some(Instant::now());
+                    break;
+                }
+                if resource_lost_pending {
+                    // Stale event from the dead engine while recreation is
+                    // pending/retrying (see above): only a fresh
+                    // RESOURCELOST (handled first) matters; anything else
+                    // would query the shut-down engine and overwrite the
+                    // retrying status.
+                    continue;
+                }
                 if let Some(status) = self.status_for_event(event, param1, param2) {
                     if let WinVideoStatus::Failed(reason) = &status {
                         if !failed {
@@ -529,17 +750,144 @@ impl Engine {
                             );
                         }
                         failed = true;
+                    } else if matches!(status, WinVideoStatus::Ready { .. }) {
+                        // A later Ready clears the Failed latch (and frame-error
+                        // backoff): the failure was transient (e.g. a format
+                        // change mid-load), not terminal.
+                        failed = false;
+                        frame_errors = 0;
+                        backoff_until = None;
                     }
                     *shared.status.lock() = status;
                 }
             }
+            // `RESOURCELOST` recreation attempt: due immediately on the
+            // event above, and again on each tick once the backoff
+            // expires after a failure. Success recreates device+engine
+            // (manager reset onto the new device with the kept token),
+            // resets the strike latch/backoff, and reapplies
+            // mute/volume/rate before resuming. Failure schedules the
+            // next attempt with backoff and reports `Failed` (retrying)
+            // — never a terminal latch, since the old engine is already
+            // shut down and a transient TDR clears on a later attempt.
+            if resource_lost_pending
+                && resource_lost_retry_at.is_some_and(|until| Instant::now() >= until)
+            {
+                // The engine being replaced ran at whatever rate was last
+                // applied; a fresh engine starts at the default 1.0 (see
+                // `recreate_after_resource_lost`). Reset `applied_rate`
+                // to that default at recreation start: a rate requested
+                // during the outage applied against the dead engine and
+                // failed, leaving the stale pre-loss rate reported by
+                // `rate()` — and a requested 1.0 then matched the stale
+                // comparison below, skipping the reapply entirely.
+                *shared.applied_rate.lock() = 1.0;
+                // SAFETY: engine recreation on its own thread.
+                match unsafe { self.recreate_after_resource_lost(path) } {
+                    Ok(()) => {
+                        resource_lost_pending = false;
+                        resource_lost_attempts = 0;
+                        resource_lost_retry_at = None;
+                        failed = false;
+                        frame_errors = 0;
+                        backoff_until = None;
+                        // The fresh engine must re-report its size
+                        // (metadata event, or the size re-query pending
+                        // path) before it can be `Ready` again.
+                        self.video_size_pending = true;
+                        *shared.status.lock() = WinVideoStatus::Loading;
+                        let _ = self.apply(Command::Muted(muted), &mut paused, shared);
+                        let _ = self.apply(Command::Volume(volume), &mut paused, shared);
+                        // Reapply only a rate the fresh engine is not
+                        // already at: `applied_rate` was reset to the
+                        // fresh-engine default (1.0) at recreation start,
+                        // so this comparison forces the reapply whenever
+                        // the requested rate differs from the default.
+                        let applied_rate = *shared.applied_rate.lock();
+                        if requested_rate != applied_rate {
+                            let _ = self.apply(Command::Rate(requested_rate), &mut paused, shared);
+                        }
+                        if !paused {
+                            // SAFETY: engine call on its own thread.
+                            if let Err(err) = unsafe { self.engine.Play() } {
+                                tracing::debug!(
+                                    "resuming recreated media engine for {}: {err}",
+                                    path.display()
+                                );
+                            }
+                        }
+                        tracing::warn!(
+                            "embedded video {} lost its D3D11 device \
+                             (MF_MEDIA_ENGINE_EVENT_RESOURCELOST); recreated \
+                             device and media engine",
+                            path.display()
+                        );
+                    }
+                    Err(err) => {
+                        resource_lost_attempts = resource_lost_attempts.saturating_add(1);
+                        let delay = resource_lost_retry_delay(resource_lost_attempts);
+                        resource_lost_retry_at = Some(Instant::now() + delay);
+                        if resource_lost_attempts == 1 {
+                            tracing::warn!(
+                                "embedded video {} stays on its placeholder: \
+                                 D3D11 device lost and recreation failed: \
+                                 {err:#}; retrying recreation in {delay:?}",
+                                path.display()
+                            );
+                        } else {
+                            tracing::debug!(
+                                "embedded video {} recreation attempt {} failed: \
+                                 {err:#}; retrying in {delay:?}",
+                                path.display(),
+                                resource_lost_attempts
+                            );
+                        }
+                        failed = true;
+                        self.video_size_pending = false;
+                        *shared.status.lock() = WinVideoStatus::Failed(format!(
+                            "D3D11 device lost (RESOURCELOST) and media engine \
+                             recreation failed: {err:#}; retrying"
+                        ));
+                    }
+                }
+            }
+            if resource_lost_pending {
+                // Recreation pending (backing off or just failed): the
+                // engine is dead, so no size query/frame transfer this
+                // tick — wake at the retry time (or on the next
+                // RESOURCELOST tick-event) and try again.
+                continue;
+            }
+            // Size re-query path: a format change whose size query came
+            // back zero/failed set `video_size_pending` (no later event
+            // may revisit it). Retry the size query here, on subsequent
+            // iterations/frames, until it is nonzero: success clears the
+            // Failed latch/backoff and reports Ready (like a Ready event
+            // above); still-zero while Failed keeps retrying on the idle
+            // poll instead of latching Failed forever.
+            if self.video_size_pending {
+                if let Some(status) = self.ready_status_if_sized() {
+                    self.video_size_pending = false;
+                    failed = false;
+                    frame_errors = 0;
+                    backoff_until = None;
+                    *shared.status.lock() = status;
+                } else if failed {
+                    continue;
+                }
+            }
             if failed {
+                continue;
+            }
+            if backoff_until.is_some_and(|until| Instant::now() < until) {
                 continue;
             }
 
             // SAFETY: the engine and device live on this thread (see `Engine::create`).
             match unsafe { self.next_frame(&mut back) } {
                 Ok(Some((width, height))) => {
+                    frame_errors = 0;
+                    backoff_until = None;
                     let mut slot = shared.slot.lock();
                     std::mem::swap(&mut slot.data, &mut back);
                     slot.width = width;
@@ -547,14 +895,39 @@ impl Engine {
                     slot.fresh = true;
                     delivered = true;
                 }
+                // No new frame (`S_FALSE` tick): neither success nor failure for
+                // backoff purposes — leave the error streak/backoff untouched.
                 Ok(None) => {}
-                Err(err) => tracing::debug!("video frame transfer for {}: {err}", path.display()),
+                Err(err) => {
+                    frame_errors += 1;
+                    if frame_errors >= MAX_FRAME_ERRORS {
+                        if !failed {
+                            tracing::warn!(
+                                "embedded video {} stays on its placeholder: video frame \
+                                 transfer failed {frame_errors}x in a row: {err}",
+                                path.display()
+                            );
+                            *shared.status.lock() = WinVideoStatus::Failed(format!(
+                                "video frame transfer failed repeatedly: {err}"
+                            ));
+                        }
+                        failed = true;
+                        backoff_until = None;
+                    } else {
+                        // Exponential backoff (25ms .. 400ms) instead of spinning
+                        // at poll rate on a persistent error.
+                        let shift = (frame_errors - 1).min(4);
+                        backoff_until =
+                            Some(Instant::now() + Duration::from_millis(25u64 << shift));
+                        tracing::debug!("video frame transfer for {}: {err}", path.display());
+                    }
+                }
             }
         }
     }
 
     /// Applies one command. Returns `false` on [`Command::Shutdown`].
-    fn apply(&mut self, cmd: Command, paused: &mut bool) -> bool {
+    fn apply(&mut self, cmd: Command, paused: &mut bool, shared: &Shared) -> bool {
         // SAFETY: engine methods called on its own thread.
         let result = unsafe {
             match cmd {
@@ -567,10 +940,44 @@ impl Engine {
                     self.engine.Pause()
                 }
                 Command::Rate(rate) => {
-                    self.engine.SetPlaybackRate(f64::from(rate)).and_then(|()| {
-                        // Keeps the rate across the engine's internal restart at each loop.
-                        self.engine.SetDefaultPlaybackRate(f64::from(rate))
-                    })
+                    match self.engine.SetPlaybackRate(f64::from(rate)) {
+                        Err(err) => Err(err),
+                        Ok(()) => {
+                            // Set the default rate too, so the rate
+                            // survives the engine's internal restart at
+                            // each loop. Retried boundedly: a transient
+                            // failure must not silently lose the rate at
+                            // the next loop restart, and a persistent one
+                            // is propagated (warned here, returned to the
+                            // generic handler) with the previously applied
+                            // default left reported by `rate()`.
+                            let mut default_result =
+                                self.engine.SetDefaultPlaybackRate(f64::from(rate));
+                            let mut attempt = 1;
+                            while default_result.is_err() && attempt < 3 {
+                                std::thread::sleep(Duration::from_millis(10));
+                                attempt += 1;
+                                default_result =
+                                    self.engine.SetDefaultPlaybackRate(f64::from(rate));
+                            }
+                            match default_result {
+                                Ok(()) => {
+                                    *shared.applied_rate.lock() = rate;
+                                    Ok(())
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "media engine default playback rate {rate} \
+                                         failed after {attempt} attempt(s) ({err}); \
+                                         applied default rate remains {} and the \
+                                         requested rate will not survive the next loop",
+                                        *shared.applied_rate.lock()
+                                    );
+                                    Err(err)
+                                }
+                            }
+                        }
+                    }
                 }
                 Command::Volume(volume) => self.engine.SetVolume(f64::from(volume)),
                 Command::Muted(muted) => self.engine.SetMuted(muted),
@@ -583,8 +990,48 @@ impl Engine {
         true
     }
 
-    fn status_for_event(&self, event: u32, param1: usize, param2: u32) -> Option<WinVideoStatus> {
+    /// `Ready` when the engine currently reports a video stream with a
+    /// nonzero native size, else `None` (no video yet, or the size query
+    /// failed / reported zero — a transient the caller retries).
+    fn ready_status_if_sized(&self) -> Option<WinVideoStatus> {
+        // SAFETY: engine queries on its own thread.
+        unsafe {
+            if !self.engine.HasVideo().as_bool() {
+                return None;
+            }
+            let (mut width, mut height) = (0u32, 0u32);
+            if self
+                .engine
+                .GetNativeVideoSize(Some(&mut width), Some(&mut height))
+                .is_err()
+                || width == 0
+                || height == 0
+            {
+                return None;
+            }
+            Some(WinVideoStatus::Ready {
+                width,
+                height,
+                has_audio: self.engine.HasAudio().as_bool(),
+            })
+        }
+    }
+
+    fn status_for_event(
+        &mut self,
+        event: u32,
+        param1: usize,
+        param2: u32,
+    ) -> Option<WinVideoStatus> {
+        if event == MF_MEDIA_ENGINE_EVENT_RESOURCELOST.0 as u32 {
+            // Handled by the run loop (device/engine recreation), never as
+            // a status: the dead device would otherwise fall through here
+            // and freeze the last frame behind the strike latch forever.
+            return None;
+        }
         if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
+            // Terminal engine error: no size re-query may resurrect it.
+            self.video_size_pending = false;
             let hr = HRESULT(param2 as i32);
             return Some(WinVideoStatus::Failed(format!(
                 "Media Foundation error {} ({}, hr {:#010x}); HEVC/VP9 clips need the matching \
@@ -594,26 +1041,39 @@ impl Engine {
                 param2
             )));
         }
-        if event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32
-            || event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 as u32
-        {
+        let is_loaded_metadata = event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32;
+        let is_format_change = event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 as u32;
+        if is_loaded_metadata || is_format_change {
             // SAFETY: engine queries on its own thread.
             unsafe {
                 if !self.engine.HasVideo().as_bool() {
-                    return Some(WinVideoStatus::Failed(
-                        "no decodable video stream".to_string(),
-                    ));
+                    // Loaded metadata with no video stream is terminal. A format
+                    // change reporting no video (audio-only switch mid-stream, or
+                    // a transient state before the video format settles) is not:
+                    // stay in the current state, mark the size pending so the
+                    // run loop re-queries it on subsequent frames until a
+                    // video stream with a nonzero size appears.
+                    if is_loaded_metadata {
+                        self.video_size_pending = false;
+                        return Some(WinVideoStatus::Failed(
+                            "no decodable video stream".to_string(),
+                        ));
+                    }
+                    self.video_size_pending = true;
+                    return None;
                 }
-                let (mut width, mut height) = (0u32, 0u32);
-                let _ = self
-                    .engine
-                    .GetNativeVideoSize(Some(&mut width), Some(&mut height));
-                return Some(WinVideoStatus::Ready {
-                    width,
-                    height,
-                    has_audio: self.engine.HasAudio().as_bool(),
-                });
             }
+            // A failed/zero size query is not Ready and must not latch:
+            // stay in the current state and mark the size pending so the
+            // run loop re-queries on subsequent frames until nonzero,
+            // instead of reporting a bogus 0x0 frame or waiting forever
+            // for a later format-change event that may never come.
+            if let Some(ready) = self.ready_status_if_sized() {
+                self.video_size_pending = false;
+                return Some(ready);
+            }
+            self.video_size_pending = true;
+            return None;
         }
         None
     }
@@ -631,13 +1091,33 @@ impl Engine {
             &mut pts,
         );
         if hr != S_OK {
-            return Ok(None);
+            // `S_FALSE` is the documented "no new frame" tick. Any other
+            // HRESULT is a real failure and must count toward the caller's
+            // backoff/Failed latch instead of looking like an idle tick.
+            if hr == S_FALSE {
+                return Ok(None);
+            }
+            return Err(anyhow::Error::from(windows::core::Error::from_hresult(hr)))
+                .context("OnVideoStreamTick");
         }
         let (mut width, mut height) = (0u32, 0u32);
-        self.engine
-            .GetNativeVideoSize(Some(&mut width), Some(&mut height))?;
+        let size_query = self
+            .engine
+            .GetNativeVideoSize(Some(&mut width), Some(&mut height));
+        if size_query.is_err() || width == 0 || height == 0 {
+            // Failed/zero size on a frame tick: mark the size pending so
+            // the run loop re-queries it on subsequent iterations until
+            // nonzero (see `video_size_pending`) instead of this error
+            // streak latching Failed forever once it hits the cap.
+            self.video_size_pending = true;
+        }
+        size_query?;
         if width == 0 || height == 0 {
-            return Ok(None);
+            // A tick that produced a frame but reports a zero native size is
+            // a transfer failure, not an idle tick: count it toward the
+            // caller's error streak/backoff/Failed latch instead of returning
+            // `Ok(None)` (which left the streak untouched and spun forever).
+            bail!("GetNativeVideoSize reported {width}x{height} after a video tick");
         }
         let (target, staging) = {
             let targets = self.ensure_targets(width, height)?;
@@ -673,7 +1153,14 @@ impl Engine {
             copy_rows_opaque(out, src, width as usize, height as usize, pitch)
         };
         self.context.Unmap(&staging, 0);
-        Ok(copied.then_some((width, height)))
+        if copied {
+            Ok(Some((width, height)))
+        } else {
+            // Null/short staging data (null `pData`, pitch < row, truncated
+            // copy) is a failed frame transfer: erroring here feeds the
+            // caller's backoff/latch, whereas `Ok(None)` bypassed it forever.
+            bail!("staging texture copy failed for {width}x{height} frame (pitch {pitch})")
+        }
     }
 
     /// (Re)creates the render target and staging textures for `width x height`.
@@ -764,12 +1251,15 @@ pub fn write_test_clip_h264(path: &Path, width: u32, height: u32, frames: u32) -
     let rate = (u64::from(FPS) << 32) | 1;
     let aspect = (1u64 << 32) | 1;
     let stride = width * 4;
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    // Wide units direct from the OsStr (see `wide_path_bstr`): a lossy
+    // conversion would corrupt unpaired-surrogate filenames.
+    let wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
 
     let _guards = start_media_foundation()?;
     // SAFETY: MF is initialized on this thread; every buffer pointer is used within Lock/Unlock.
@@ -807,6 +1297,9 @@ pub fn write_test_clip_h264(path: &Path, width: u32, height: u32, frames: u32) -
             let buffer = MFCreateMemoryBuffer(len)?;
             let mut ptr: *mut u8 = std::ptr::null_mut();
             buffer.Lock(&mut ptr, None, None)?;
+            if ptr.is_null() {
+                bail!("MFCreateMemoryBuffer lock returned a null pointer");
+            }
             let pixels = std::slice::from_raw_parts_mut(ptr, len as usize);
             let bar = (frame as usize * 8) % w;
             for y in 0..h {
@@ -872,6 +1365,15 @@ mod tests {
     }
 
     #[test]
+    fn resource_lost_event_has_the_vendored_value() {
+        // MF_MEDIA_ENGINE_EVENT_RESOURCELOST is 1012 in the vendored
+        // Media Foundation headers: the run loop matches this event to
+        // recreate the D3D11 device/engine instead of freezing the last
+        // frame behind the transfer-strike latch.
+        assert_eq!(MF_MEDIA_ENGINE_EVENT_RESOURCELOST.0, 1012);
+    }
+
+    #[test]
     fn open_rejects_missing_files() {
         let missing = std::env::temp_dir().join("truongpaper-win-video-missing-file.mp4");
         let _ = std::fs::remove_file(&missing);
@@ -889,6 +1391,12 @@ mod tests {
         if let Ok(mut decoder) = WinVideoDecoder::open(&path) {
             assert!(decoder.is_paused());
             decoder.set_rate(5.0);
+            // `rate()` reports the default rate applied on the decode
+            // thread, so poll briefly for the async command to land.
+            let rate_deadline = Instant::now() + Duration::from_secs(5);
+            while decoder.rate() != 2.0 && Instant::now() < rate_deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             assert_eq!(decoder.rate(), 2.0);
             decoder.set_volume(0.5);
             decoder.set_muted(true);

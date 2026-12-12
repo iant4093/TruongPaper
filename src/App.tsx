@@ -1,5 +1,6 @@
 import { Dropdown } from './components/Dropdown';
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from './lib/escapeStack';
 import { Gamepad2, Images, LayoutGrid, ListMusic, Monitor, Settings as SettingsIcon } from 'lucide-react';
 import { ContextMenu } from './components/ContextMenu';
 import { DetailsDrawer } from './components/DetailsDrawer';
@@ -11,6 +12,8 @@ import { AllWallpapersView } from './components/views/AllWallpapersView';
 import { errorMessage, useAppStore } from './store/useAppStore';
 import { toast } from './store/feedback';
 import { usePageVisible } from './lib/hooks';
+import type { Playlist } from './types/ipc';
+import type { PlaylistModeStash } from './components/PlaylistEditor';
 
 // Everything except the Library is split out, so the first screen loads (and parses) less code.
 const lazyView = <K extends string>(load: () => Promise<Record<K, React.ComponentType<any>>>, name: K) =>
@@ -29,6 +32,90 @@ const MonitorsView = lazyView(loaders.monitors, 'MonitorsView');
 const SettingsView = lazyView(loaders.settings, 'SettingsView');
 const SteamAuthModal = lazyView(() => import('./components/SteamAuthModal'), 'SteamAuthModal');
 const WorkshopPreviewModal = lazyView(() => import('./components/WorkshopPreviewModal'), 'WorkshopPreviewModal');
+
+/**
+ * Recoverable fallback for render/boot errors (including lazy view chunks that fail to
+ * load): shows the failure with a reload instead of a white screen. `main.tsx` wraps the
+ * whole app in it; the app also wraps the current view so switching tabs retries.
+ */
+/**
+ * Small per-modal boundary: a lazy modal chunk that fails to load (or throws while
+ * rendering) must not take the whole Studio/draft down with it — the modal simply
+ * does not appear, and the rest of the app keeps working.
+ */
+export class ModalErrorBoundary extends React.Component<{ children: React.ReactNode; onError?: (error: Error) => void }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  private reported = false;
+
+  componentDidCatch(error: Error): void {
+    console.error('A modal failed to load', error);
+    // The parent clears the modal-open store flag (so a stale open modal cannot
+    // re-render into this boundary forever) and surfaces the failure; the boundary
+    // itself is keyed by that open state at the call site, so reopening remounts
+    // it with a fresh (null) error instead of latching the first failure. Report
+    // only once per mount: the parent's cleanup flips the open flag, which can
+    // remount this boundary and re-fire the same cached lazy rejection.
+    if (this.reported) return;
+    this.reported = true;
+    this.props.onError?.(error);
+  }
+
+  render(): React.ReactNode {
+    if (!this.state.error) return this.props.children;
+    // A failed lazy chunk stays rejected at module level, so remounting this
+    // boundary only re-throws: offer a reload, which is the only retry that
+    // re-imports it. The rest of the app keeps working behind this notice.
+    return (
+      <div role="alert" style={{ position: 'fixed', right: 16, bottom: 16, zIndex: 120, display: 'flex', gap: 10, alignItems: 'center', maxWidth: 420, padding: '10px 12px' }} className="card">
+        <span>That dialog could not be loaded{this.state.error.message ? `: ${this.state.error.message}` : ''}.</span>
+        <button type="button" className="button button-primary" onClick={() => window.location.reload()}>Reload app</button>
+      </div>
+    );
+  }
+}
+
+/**
+ * Mounts only when a lazy modal's chunk actually rendered (it sits inside the
+ * same Suspense as the modal): clears that modal's reported-error episode so a
+ * later failure toasts again. A failed chunk never mounts it, so the
+ * catch → cleanup → remount re-throw stays a single episode (one toast).
+ */
+const ModalLoadSuccess: React.FC<{ onSuccess: () => void }> = ({ onSuccess }) => {
+  useEffect(() => { onSuccess(); }, [onSuccess]);
+  return null;
+};
+
+export class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  componentDidCatch(error: Error): void {
+    console.error('TruongPaper hit a render error', error);
+  }
+
+  private reload = (): void => {
+    window.location.reload();
+  };
+
+  render(): React.ReactNode {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div role="alert" style={{ maxWidth: 480, margin: '12vh auto', padding: 24, textAlign: 'center' }}>
+        <h1 style={{ fontSize: 20 }}>TruongPaper ran into a problem</h1>
+        <p>{this.state.error.message}</p>
+        <button type="button" className="button button-primary" onClick={this.reload}>Reload TruongPaper</button>
+      </div>
+    );
+  }
+}
 
 export type StudioTab = 'all' | 'photos' | 'workshop' | 'playlists' | 'monitors' | 'settings';
 export const STUDIO_TABS = [
@@ -86,23 +173,62 @@ export const App: React.FC = () => {
   const authOpen = useEverTrue(useAppStore((s) => s.authModalOpen));
   const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
   const [activeTab, setActiveTab] = useState<StudioTab>('all');
+  // A dirty playlist draft survives leaving the Playlists tab (the view unmounts, App does not).
+  const [playlistDraftState, setPlaylistDraftState] = useState<{ draft: Playlist | null; original: Playlist | null; stash?: PlaylistModeStash | null; existed?: boolean } | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  // Retry focus recovery: activating Retry clears loadError at attempt
+  // START (effect below), unmounting the focused button and dropping
+  // focus to <body> for the whole flight. Park focus on the view heading
+  // at attempt start (mirroring the other heading parks); on settle,
+  // refocus the heading (success) or the replacement Retry (failure) —
+  // only when focus is still on <body> or the heading we parked on.
+  const loadRetryBtnRef = useRef<HTMLButtonElement>(null);
+  const loadRetryHadFocusRef = useRef(false);
+  const loadParkedHeadingRef = useRef<HTMLElement | null>(null);
+  const viewContentRef = useRef<HTMLDivElement>(null);
+  const focusViewHeadingEarly = useCallback((): HTMLElement | null => {
+    const target = viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]') ?? null;
+    target?.focus();
+    return target;
+  }, []);
+  const loadFocusStranded = (): boolean => {
+    const active = document.activeElement;
+    return active === document.body || (!!loadParkedHeadingRef.current && active === loadParkedHeadingRef.current);
+  };
+  // Failure settle: the replacement Retry button mounts with the new
+  // loadError — land focus on it when the parked focus is still stranded.
+  useEffect(() => {
+    if (!loadError || !loadRetryHadFocusRef.current) return;
+    if (!loadFocusStranded()) { loadRetryHadFocusRef.current = false; loadParkedHeadingRef.current = null; return; }
+    if (loadRetryBtnRef.current) {
+      loadRetryBtnRef.current.focus();
+      loadRetryHadFocusRef.current = false;
+      loadParkedHeadingRef.current = null;
+    }
+  }, [loadError]);
 
   useEffect(() => {
     let cancelled = false;
     let cleanup: (() => void) | undefined;
     setLoadError(null);
     initAppListeners()
-      .then((fn) => { if (cancelled) fn(); else cleanup = fn; })
-      .catch((err) => setLoadError(errorMessage(err)));
+      .then((fn) => {
+        if (cancelled) { fn(); return; }
+        cleanup = fn;
+        // Success settle: Retry replacement does not exist — refocus heading.
+        if (loadRetryHadFocusRef.current && loadFocusStranded()) focusViewHeadingEarly();
+        loadRetryHadFocusRef.current = false;
+        loadParkedHeadingRef.current = null;
+      })
+      .catch((err) => { if (!cancelled) setLoadError(errorMessage(err)); });
     return () => { cancelled = true; cleanup?.(); };
-  }, [initAppListeners, loadAttempt]);
+  }, [initAppListeners, loadAttempt, focusViewHeadingEarly]);
 
   // Warm the other views once the first screen is up, so switching tabs is instant.
   useEffect(() => {
-    const timer = window.setTimeout(() => { Object.values(loaders).forEach((load) => void load()); }, 1500);
+    const timer = window.setTimeout(() => { Object.values(loaders).forEach((load) => void load().catch(() => {})); }, 1500);
     return () => window.clearTimeout(timer);
   }, []);
 
@@ -116,11 +242,29 @@ export const App: React.FC = () => {
   // The control that opened the drawer gets focus back when it closes.
   const openerRef = useRef<HTMLElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const inspectorSlotRef = useRef<HTMLDivElement>(null);
+  // Shared opener-restore for closeDetails and the drawer-hide effect: only a
+  // connected, enabled, visible opener counts, and the focus must VERIFY as
+  // landed (activeElement is the opener) — a hidden opener's focus() can
+  // no-op silently, and checkVisibility may be absent in embedded webviews,
+  // in which case only a definitive false blocks the try. Returns whether
+  // focus actually landed on the opener; callers fall back to the heading.
+  const restoreOpenerFocus = useCallback((): boolean => {
+    const opener = openerRef.current;
+    const openerDisabled = !!opener && 'disabled' in opener && !!(opener as HTMLButtonElement).disabled;
+    const openerVisible = !!opener && (typeof opener.checkVisibility !== 'function'
+      || opener.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }));
+    if (!opener?.isConnected || openerDisabled || !openerVisible) return false;
+    opener.focus();
+    return document.activeElement === opener;
+  }, []);
+  const focusViewHeading = useCallback(() => {
+    viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]')?.focus();
+  }, []);
   const closeDetails = useCallback(() => {
     setDetailsOpen(false);
-    const opener = openerRef.current;
-    if (opener?.isConnected) opener.focus();
-  }, []);
+    if (!restoreOpenerFocus()) focusViewHeading();
+  }, [restoreOpenerFocus, focusViewHeading]);
   const openDetails = useCallback(() => setDetailsOpen(true), []);
   // The top-right button always shows the wallpaper on screen for the chosen display.
   const showingCurrent = useAppStore((s) => {
@@ -128,44 +272,262 @@ export const App: React.FC = () => {
     if (!m) return false;
     if (m.activeSource.kind === 'playlist') return s.selectedPlaylistId === m.activeSource.playlistId;
     if (m.activeSource.kind === 'workshop') return s.selectedWallpaperId === m.activeSource.wallpaperId;
-    return s.selectedPhotoSource;
+    // 'none' shows the system wallpaper: neither the photo source nor any selection is current.
+    return m.activeSource.kind === 'photo_api' ? s.selectedPhotoSource : false;
   });
+  const steamModalOpen = useAppStore((s) => s.authModalOpen);
+  const previewWorkshopId = useAppStore((s) => s.inspectedWorkshop?.workshopId ?? null);
+  // The preview boundary key must stay stable while the modal's exit
+  // animation is pending: `previewOpen` (useEverTrue) keeps
+  // WorkshopPreviewModal mounted after close precisely so its internal
+  // AnimatePresence can play the exit, and a key change to 'closed' at
+  // close remounted the whole subtree, killing that exit before it ran.
+  // The key therefore only rotates once the exit has completed (or a
+  // latched boundary error is being reset by a fresh open).
+  const [previewBoundaryKey, setPreviewBoundaryKey] = useState('preview:episode-0');
+  const previewBoundarySeqRef = useRef(0);
+  const previewExitPendingRef = useRef(false);
+  const previewBoundaryDirtyRef = useRef(false);
+  const previewErroredCloseRef = useRef(false);
+  const prevPreviewWorkshopIdRef = useRef<string | null>(previewWorkshopId);
+  const previewWorkshopIdRef = useRef(previewWorkshopId);
+  previewWorkshopIdRef.current = previewWorkshopId;
+  const rotatePreviewBoundaryKey = useCallback(() => {
+    previewBoundarySeqRef.current += 1;
+    setPreviewBoundaryKey(`preview:episode-${previewBoundarySeqRef.current}`);
+  }, []);
+  useEffect(() => {
+    const prevId = prevPreviewWorkshopIdRef.current;
+    prevPreviewWorkshopIdRef.current = previewWorkshopId;
+    if (prevId && !previewWorkshopId) {
+      if (previewErroredCloseRef.current) {
+        // The boundary latched an error and its cleanup closed the
+        // preview: no AnimatePresence exit will ever complete (children
+        // already unmounted), so the exit is not pending — the next
+        // open rotates the key to reset the latch.
+        previewErroredCloseRef.current = false;
+        previewExitPendingRef.current = false;
+        previewBoundaryDirtyRef.current = true;
+      } else {
+        previewExitPendingRef.current = true;
+      }
+    } else if (!prevId && previewWorkshopId && (previewBoundaryDirtyRef.current || previewErroredCloseRef.current)) {
+      // Also consume a latch set by an error AFTER the close transition
+      // already passed (boundary threw while the exit was pending): no
+      // later id->null transition will ever set the dirty flag for it, so
+      // the next open must rotate here directly or the latched Reload
+      // fallback never remounts.
+      previewBoundaryDirtyRef.current = false;
+      if (previewErroredCloseRef.current) {
+        previewErroredCloseRef.current = false;
+        previewExitPendingRef.current = false;
+      }
+      rotatePreviewBoundaryKey();
+    }
+    // A->B while open and null->open while an exit is pending keep the
+    // same key: no remount mid-open, no remount away from a live exit.
+  }, [previewWorkshopId, rotatePreviewBoundaryKey]);
+  const handlePreviewExitComplete = useCallback(() => {
+    previewExitPendingRef.current = false;
+    // A preview opened during the exit re-entered the same AnimatePresence
+    // child; only a genuinely closed modal rotates the boundary key.
+    if (previewWorkshopIdRef.current) return;
+    rotatePreviewBoundaryKey();
+  }, [rotatePreviewBoundaryKey]);
+  const closeSteamAuthModal = useAppStore((s) => s.closeSteamAuthModal);
+  const closeWorkshopPreview = useAppStore((s) => s.closeWorkshopPreview);
+  // One error toast per modal failure episode: a failed lazy chunk also throws
+  // again when the cleanup above flips the open flag and remounts the boundary
+  // (the rejection is cached), so the same failure must not toast twice. The
+  // episode must NOT end in a passive effect reacting to that same flag flip —
+  // it would clear the just-added key between the first catch-to-toast and the
+  // remount re-throw. It ends only when a modal renders successfully
+  // (ModalLoadSuccess inside its Suspense) — or never, for a chunk that stays
+  // broken, whose boundary fallback keeps the Reload affordance on screen.
+  const reportedModalErrorsRef = useRef<ReadonlySet<string>>(new Set());
+  const clearModalErrorEpisode = useCallback((kind: 'steam' | 'preview') => {
+    reportedModalErrorsRef.current = new Set([...reportedModalErrorsRef.current].filter((k) => !k.startsWith(`${kind}:`)));
+  }, []);
+  const clearSteamModalErrorEpisode = useCallback(() => clearModalErrorEpisode('steam'), [clearModalErrorEpisode]);
+  const clearPreviewModalErrorEpisode = useCallback(() => clearModalErrorEpisode('preview'), [clearModalErrorEpisode]);
+  const reportModalError = useCallback((kind: 'steam' | 'preview', err: Error, cleanup: () => void) => {
+    cleanup();
+    const key = `${kind}:${err.message}`;
+    if (reportedModalErrorsRef.current.has(key)) return;
+    reportedModalErrorsRef.current = new Set(reportedModalErrorsRef.current).add(key);
+    toast.error(err, kind === 'steam' ? 'Steam sign-in could not be loaded' : 'Workshop preview could not be loaded');
+  }, []);
   const openCurrentDetails = useCallback(() => {
     const s = useAppStore.getState();
     const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
     const source = m?.activeSource;
-    if (source?.kind === 'workshop') s.selectWallpaper(source.wallpaperId);
-    else if (source?.kind === 'playlist') s.selectPlaylist(source.playlistId);
-    else s.selectPhotoSource();
+    // No monitor at all: clear any latched drawer instead of leaving it open.
+    if (!source) { setDetailsOpen(false); return; }
+    // 'none' has no selection of its own: don't latch the drawer open onto
+    // whatever stale selection happens to exist.
+    if (source.kind === 'none') return;
+    // Only select (and latch open) when the target is actually inspectable
+    // (loaded): selecting first would destroy the prior selection for an
+    // unloaded id that selects nothing showable. Checking first keeps it.
+    const inspectable = source.kind === 'photo_api'
+      || (source.kind === 'workshop' && s.wallpapers.some((w) => w.wallpaperId === source.wallpaperId))
+      || (source.kind === 'playlist' && s.playlists.some((p) => p.playlistId === source.playlistId));
+    if (!inspectable) { setDetailsOpen(false); return; }
+    if (source.kind === 'workshop') s.selectWallpaper(source.wallpaperId);
+    else if (source.kind === 'playlist') s.selectPlaylist(source.playlistId);
+    else if (source.kind === 'photo_api') s.selectPhotoSource();
     setDetailsOpen(true);
   }, []);
 
   const canInspect = photoSourceSelected || wallpaperSelected || playlistSelected;
   const showInspector = detailsOpen && canInspect;
-  const wasInspectorOpen = useRef(false);
+  // Clear the detailsOpen latch the moment nothing is inspectable: leaving
+  // it set let the NEXT selection resurrect the drawer (and steal focus to
+  // its Close button) long after the selection it was opened for was gone.
   useEffect(() => {
-    if (showInspector && !wasInspectorOpen.current) closeButtonRef.current?.focus();
+    if (!canInspect && detailsOpen) setDetailsOpen(false);
+  }, [canInspect, detailsOpen]);
+  const wasInspectorOpen = useRef(false);
+  const pendingNavFocusRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = wasInspectorOpen.current;
     wasInspectorOpen.current = showInspector;
+    if (showInspector && !wasOpen) closeButtonRef.current?.focus();
+    else if (wasOpen && !showInspector && !pendingNavFocusRef.current) {
+      // The drawer hid without closeDetails (selection loss, or a direct
+      // detailsOpen=false): focus was on the close button or dropped to
+      // <body>. Restore it to the opener, falling back to the view heading
+      // when the opener unmounted with the selection. A close via
+      // closeDetails already focused the opener, so it is left alone.
+      const active = document.activeElement;
+      const inInspector = active instanceof Node && !!inspectorSlotRef.current?.contains(active);
+      if (active === document.body || inInspector) {
+        // Shared verified restore (see restoreOpenerFocus): a focus() that
+        // no-ops on the hidden opener (or had no opener at all) falls back
+        // to the view heading instead of stranding focus on <body>.
+        if (!restoreOpenerFocus()) focusViewHeading();
+      }
+    }
+  }, [showInspector, restoreOpenerFocus, focusViewHeading]);
+  // A drawer navigation (e.g. "All playlists…") switches views: the outgoing
+  // opener is in the old view and may unmount, so focus lands on the
+  // destination heading instead (waiting out a lazily loaded chunk).
+  useEffect(() => {
+    if (!pendingNavFocusRef.current) return;
+    let cancelled = false;
+    const tryFocus = (): boolean => {
+      if (cancelled || !pendingNavFocusRef.current) return true;
+      const active = document.activeElement;
+      const inInspector = active instanceof Node && !!inspectorSlotRef.current?.contains(active);
+      // Abort if the drawer (re)opened while the heading was loading: focus
+      // inside the reopened drawer (its Close button, focused on reopen) is
+      // live user focus, not stranded focus — stealing it to the background
+      // heading would yank focus out of the drawer.
+      const slot = inspectorSlotRef.current;
+      const drawerOpenNow = showInspector || detailsOpen || (!!slot && !slot.hasAttribute('inert'));
+      if (drawerOpenNow) { pendingNavFocusRef.current = false; return true; }
+      if (active !== document.body && !inInspector) { pendingNavFocusRef.current = false; return true; }
+      const target = viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], h2, [tabindex="-1"]');
+      if (!target) return false;
+      target.focus();
+      pendingNavFocusRef.current = false;
+      return true;
+    };
+    if (tryFocus()) return;
+    let observer: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined' && viewContentRef.current) {
+      observer = new MutationObserver(() => { if (tryFocus()) observer?.disconnect(); });
+      observer.observe(viewContentRef.current, { childList: true, subtree: true });
+    }
+    const frame = requestAnimationFrame(() => { tryFocus(); });
+    const timer = window.setTimeout(() => {
+      cancelled = true;
+      observer?.disconnect();
+      pendingNavFocusRef.current = false;
+    }, 3000);
+    return () => { cancelled = true; cancelAnimationFrame(frame); observer?.disconnect(); window.clearTimeout(timer); };
+  }, [activeTab, detailsOpen, showInspector]);
+  // The drawer is a layer in the shared escape stack (under any modal
+  // opened over it): its Escape handler only acts while it is the top
+  // layer, so one press never closes both a modal and the drawer beneath.
+  const drawerEscapeLayerRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    if (!showInspector) return;
+    // Anchor at the inspector slot: a descendant modal queued earlier in
+    // this same commit must land ABOVE this ancestor drawer layer (the
+    // flush slots the drawer token below it by tree order).
+    const layer = pushEscapeLayer(inspectorSlotRef.current);
+    drawerEscapeLayerRef.current = layer;
+    return () => {
+      popEscapeLayer(layer);
+      if (drawerEscapeLayerRef.current === layer) drawerEscapeLayerRef.current = null;
+    };
   }, [showInspector]);
   useEffect(() => {
     if (!showInspector) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented) closeDetails();
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      // Held-Escape auto-repeat: the first press already closed whatever
+      // was on top; repeats of that same held press must not cascade
+      // into closing the drawer underneath a modal it just closed.
+      if (event.repeat) return;
+      const layer = drawerEscapeLayerRef.current;
+      if (layer && !isTopEscapeLayer(layer)) return;
+      closeDetails();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [showInspector, closeDetails]);
 
+  // The selected/first display's source can be inspected only when it is not
+  // 'none' and (for workshop/playlist) actually loaded.
+  const currentInspectable = useAppStore((s) => {
+    const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
+    const source = m?.activeSource;
+    if (!source) return false;
+    if (source.kind === 'photo_api') return true;
+    if (source.kind === 'workshop') return s.wallpapers.some((w) => w.wallpaperId === source.wallpaperId);
+    if (source.kind === 'playlist') return s.playlists.some((p) => p.playlistId === source.playlistId);
+    return false;
+  });
   const activeId = monitors.find(([id]) => id === selectedMonitorId)?.[0] ?? monitors[0]?.[0] ?? '';
-  const navigate = (tab: StudioTab) => { setActiveTab(tab); };
-  const openSettings = useCallback(() => setActiveTab('settings'), []);
+  // Shared navigation focus landing: switching views moves focus to the
+  // destination heading (the pending-nav effect above) instead of dropping
+  // it to <body> when the outgoing view unmounts.
+  const navigate = (tab: StudioTab) => {
+    // Same-tab navigation changes nothing: arming the pending-focus flag
+    // would linger and land focus on a heading at some later unrelated
+    // drawer/tab effect instead of this switch.
+    if (tab === activeTab) return;
+    pendingNavFocusRef.current = true;
+    setActiveTab(tab);
+  };
+  const navigateFromDrawer = (tab: StudioTab) => {
+    // Not closeDetails: refocusing the opener would strand focus on the
+    // outgoing view. The pending flag lands it on the destination heading.
+    pendingNavFocusRef.current = true;
+    setDetailsOpen(false);
+    setActiveTab(tab);
+  };
+  // Settings via the context menu: the menu item unmounts on pick, so arm
+  // the same heading landing as navigate() instead of dropping focus.
+  const openSettings = useCallback(() => {
+    if (activeTab === 'settings') return;
+    pendingNavFocusRef.current = true;
+    setActiveTab('settings');
+  }, [activeTab]);
+  // A playlist deleted from the details drawer must not leave the Playlists
+  // tab's App-lifted draft open for a playlist that no longer exists.
+  const clearPlaylistDraftFor = useCallback((playlistId: string) => {
+    setPlaylistDraftState((prev) => (prev && (prev.draft?.playlistId === playlistId || prev.original?.playlistId === playlistId) ? null : prev));
+  }, []);
 
   const view = (() => {
     switch (activeTab) {
       case 'all': return <AllWallpapersView onOpenDetails={openDetails} onNavigate={navigate} />;
       case 'photos': return <PhotosApiView />;
       case 'workshop': return <SteamWorkshopView onOpenDetails={openDetails} />;
-      case 'playlists': return <PlaylistsView />;
+      case 'playlists': return <PlaylistsView draftState={playlistDraftState} onDraftStateChange={setPlaylistDraftState} />;
       case 'monitors': return <MonitorsView />;
       case 'settings': return <SettingsView />;
     }
@@ -173,17 +535,31 @@ export const App: React.FC = () => {
 
   const navButton = ([key, label, Icon]: (typeof STUDIO_TABS)[number]) => (
     <button key={key} type="button" aria-current={activeTab === key ? 'page' : undefined} title={label}
-      className={`nav-item ${activeTab === key ? 'is-active' : ''}`} onClick={() => setActiveTab(key)}>
+      className={`nav-item ${activeTab === key ? 'is-active' : ''}`} onClick={() => navigate(key)}>
       <Icon size={16} strokeWidth={1.6} /><span>{label}</span>
     </button>
   );
 
   return (
     <div className={`app-window-frame studio-shell${nativeMacTitlebar ? ' native-titlebar' : ''}${windowsCaption ? ' windows-caption' : ''}`}>
-      <Suspense fallback={null}>
-        {authOpen && <SteamAuthModal />}
-        {previewOpen && <WorkshopPreviewModal />}
-      </Suspense>
+      {/* Each lazy modal gets its own boundary, so a failed chunk loses only that modal. */}
+      {/* Steam is keyed by its open state (no exit animation to preserve).
+          The preview boundary key stays stable while its exit animation is
+          pending and only rotates after the exit completes (see the
+          previewBoundaryKey state above), resetting a latched error for
+          the next episode without remounting away a live exit. */}
+      <ModalErrorBoundary key={`steam:${steamModalOpen ? 'open' : 'closed'}`}
+        onError={(err) => reportModalError('steam', err, closeSteamAuthModal)}>
+        <Suspense fallback={null}>
+          {authOpen && <><SteamAuthModal /><ModalLoadSuccess onSuccess={clearSteamModalErrorEpisode} /></>}
+        </Suspense>
+      </ModalErrorBoundary>
+      <ModalErrorBoundary key={previewBoundaryKey}
+        onError={(err) => { previewErroredCloseRef.current = true; reportModalError('preview', err, closeWorkshopPreview); }}>
+        <Suspense fallback={null}>
+          {previewOpen && <><WorkshopPreviewModal onExitComplete={handlePreviewExitComplete} /><ModalLoadSuccess onSuccess={clearPreviewModalErrorEpisode} /></>}
+        </Suspense>
+      </ModalErrorBoundary>
       <FeedbackHost floatingToasts={false} />
       <ContextMenu onOpenSettings={openSettings} />
       <aside className="app-sidebar">
@@ -208,10 +584,14 @@ export const App: React.FC = () => {
               onChange={selectMonitor} placeholder="No displays connected" />
           </div>
           {(() => {
+            // Closing via this button only applies when it represents the
+            // current selection legitimately open; a 'none'/unloaded/no-monitor
+            // source has nothing current to show, so the button stays disabled
+            // even if a stale-selection drawer happens to be open.
             const hide = showInspector && showingCurrent;
             return (
               <button type="button" className={`button details-toggle ${hide ? 'is-active' : ''}`} aria-pressed={hide}
-                disabled={monitors.length === 0}
+                disabled={!currentInspectable && !hide}
                 onClick={(event) => { openerRef.current = event.currentTarget; if (hide) closeDetails(); else openCurrentDetails(); }}>
                 {hide ? 'Hide details' : 'Current wallpaper'}
               </button>
@@ -227,16 +607,25 @@ export const App: React.FC = () => {
             {loadError && (
               <div role="alert" className="error-banner error-banner-dismissible">
                 <span>{loadError}</span>
-                <button type="button" className="button" onClick={() => setLoadAttempt((n) => n + 1)}>Retry</button>
+                <button type="button" ref={loadRetryBtnRef} className="button" onClick={() => {
+                  // Park focus on the view heading BEFORE the attempt-start
+                  // error clear unmounts this focused button.
+                  const hadFocus = document.activeElement === loadRetryBtnRef.current || document.activeElement === document.body;
+                  loadRetryHadFocusRef.current = hadFocus;
+                  loadParkedHeadingRef.current = hadFocus ? focusViewHeadingEarly() : null;
+                  setLoadAttempt((n) => n + 1);
+                }}>Retry</button>
               </div>
             )}
-            <div key={activeTab} className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}>
-              <Suspense fallback={<div className="view-loading" role="status">Loading…</div>}>{dormant ? null : view}</Suspense>
+            <div key={activeTab} ref={viewContentRef} className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}>
+              <ErrorBoundary>
+                <Suspense fallback={<div className="view-loading" role="status">Loading…</div>}>{dormant ? null : view}</Suspense>
+              </ErrorBoundary>
             </div>
           </main>
           {showInspector && <div className="inspector-scrim" aria-hidden="true" onClick={closeDetails} />}
-          <div className="inspector-slot" inert={!showInspector} aria-hidden={!showInspector}>
-            <DetailsDrawer closeRef={closeButtonRef} onClose={closeDetails} onNavigate={(tab) => { closeDetails(); navigate(tab); }} />
+          <div className="inspector-slot" ref={inspectorSlotRef} inert={!showInspector} aria-hidden={!showInspector}>
+            <DetailsDrawer active={showInspector} closeRef={closeButtonRef} onClose={closeDetails} onNavigate={navigateFromDrawer} onPlaylistDeleted={clearPlaylistDraftFor} />
           </div>
         </div>
         <PlaybackBar />

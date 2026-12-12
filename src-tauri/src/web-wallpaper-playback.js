@@ -2,18 +2,459 @@
   // Inject before the project can capture the browser's frame functions.
   const requestFrame = window.requestAnimationFrame.bind(window);
   const cancelFrame = window.cancelAnimationFrame.bind(window);
+  // Native idle-callback pair, captured before page code can replace them
+  // (looked up on `window` first, then the global object, for harnesses
+  // that expose only one). `null` where the platform has no
+  // `requestIdleCallback`: the wrap below then flushes queued callbacks
+  // through the captured native rAF instead.
+  const nativeRequestIdle = (typeof window.requestIdleCallback === 'function'
+    ? window.requestIdleCallback.bind(window)
+    : (typeof globalThis.requestIdleCallback === 'function'
+        ? globalThis.requestIdleCallback.bind(globalThis) : null));
+  const nativeCancelIdle = (typeof window.cancelIdleCallback === 'function'
+    ? window.cancelIdleCallback.bind(window)
+    : (typeof globalThis.cancelIdleCallback === 'function'
+        ? globalThis.cancelIdleCallback.bind(globalThis) : null));
   const frames = new Map();
+  // Pending `requestIdleCallback` entries (our id -> entry), mirroring
+  // `frames` for rAF: scheduled natively while playing, cancelled and
+  // kept queued while host-paused, rescheduled at thaw.
+  const idleCallbacks = new Map();
   const playingMedia = new Set();
+  // Resume intent for DOM media removed (or moved) while host-paused:
+  // elements that WERE connected, lost their connection while carrying a
+  // deferred/host-paused play, and may be reinserted before the thaw.
+  // Keeping the intent here (out of `playingMedia`/`activeMedia`, so the
+  // thaw cannot replay a still-detached ghost) lets a reinsertion restore
+  // it. Never-connected media (a detached `new Audio()` / library pool
+  // voice, disconnected by design) never enters this set — see
+  // `everConnectedMedia`/`pruneDetachedMedia` below. Entries are
+  // WeakRefs (like `masterContexts` below): parked intent must not keep
+  // a removed element alive by itself, and dead refs are pruned on every
+  // sweep that walks the set.
+  const detachedResumeMedia = new Set();
+  function detachedResumeRef(element) {
+    return typeof WeakRef === 'function' ? new WeakRef(element) : element;
+  }
+  function derefDetachedResume(ref) {
+    try { return ref && typeof ref.deref === 'function' ? ref.deref() : ref; } catch { return undefined; }
+  }
+  function liveDetachedResumes() {
+    const live = [];
+    for (const ref of [...detachedResumeMedia]) {
+      const element = derefDetachedResume(ref);
+      if (!element) {
+        detachedResumeMedia.delete(ref);
+        continue;
+      }
+      live.push(element);
+    }
+    return live;
+  }
+  function parkDetachedResume(element) {
+    if (!element) return;
+    for (const ref of [...detachedResumeMedia]) {
+      const live = derefDetachedResume(ref);
+      if (!live) {
+        detachedResumeMedia.delete(ref);
+        continue;
+      }
+      if (live === element) return;
+    }
+    detachedResumeMedia.add(detachedResumeRef(element));
+  }
+  function unparkDetachedResume(element) {
+    for (const ref of [...detachedResumeMedia]) {
+      if (derefDetachedResume(ref) === element) detachedResumeMedia.delete(ref);
+    }
+  }
+  function hasDetachedResume(element) {
+    for (const ref of detachedResumeMedia) {
+      if (derefDetachedResume(ref) === element) return true;
+    }
+    return false;
+  }
+  // Was-playing park, the sibling of `detachedResumeMedia` above: an
+  // element removed (or moved) while actually PLAYING — no deferred/
+  // host-paused intent, so it never enters `playingMedia` — used to lose
+  // all tracking in `dropRemovedMediaNodes`/`pruneDetachedMedia` and,
+  // on a same-batch reinsertion (appendChild move, shadow-tree content
+  // included), never re-entered `activeMedia`: every later pause/volume/
+  // rate sweep missed it and it sounded through host pauses until the
+  // page happened to play/pause it again. Parking the was-playing state
+  // here (WeakRefs, same lifetime rules as the resume park) lets the
+  // reinsertion restore tracking regardless of any parked resume intent.
+  const detachedPlayingMedia = new Set();
+  function liveDetachedPlaying() {
+    const live = [];
+    for (const ref of [...detachedPlayingMedia]) {
+      const element = derefDetachedResume(ref);
+      if (!element) {
+        detachedPlayingMedia.delete(ref);
+        continue;
+      }
+      live.push(element);
+    }
+    return live;
+  }
+  function parkDetachedPlaying(element) {
+    if (!element) return;
+    for (const ref of [...detachedPlayingMedia]) {
+      const live = derefDetachedResume(ref);
+      if (!live) {
+        detachedPlayingMedia.delete(ref);
+        continue;
+      }
+      if (live === element) return;
+    }
+    detachedPlayingMedia.add(detachedResumeRef(element));
+  }
+  function unparkDetachedPlaying(element) {
+    for (const ref of [...detachedPlayingMedia]) {
+      if (derefDetachedResume(ref) === element) detachedPlayingMedia.delete(ref);
+    }
+  }
+  function hasDetachedPlaying(element) {
+    for (const ref of detachedPlayingMedia) {
+      if (derefDetachedResume(ref) === element) return true;
+    }
+    return false;
+  }
+  // Actually playing right now (not merely tracked/deferred): a deferred
+  // page play under a host pause is tracked in `activeMedia` but its
+  // native `paused` is true, and a page-paused element can still sit in
+  // `activeMedia` until its pause event lands — only `paused === false`
+  // (and not ended) is a was-playing removal.
+  function isActivelyPlaying(element) {
+    try { return element.ended !== true && element.paused === false; } catch { return false; }
+  }
+  // Elements observed connected at some point (WeakSet: membership only,
+  // never iterated; entries die with their elements). This is the line
+  // between pool audio (never connected: always keep tracking) and DOM
+  // media (was connected, now detached: prune into `detachedResumeMedia`).
+  const everConnectedMedia = new WeakSet();
+  function noteMediaConnected(element) {
+    try { if (element && element.isConnected === true) everConnectedMedia.add(element); } catch {}
+  }
+  // Drop every form of deferred/carried play intent for an element (the
+  // wrapped `pause()` and every resource reset): a page pause/reset wins
+  // over both a live `playingMedia` entry and a detached-resume intent.
+  // The host's own pauses bypass the wrappers (native pause directly), so
+  // they never clear the intent they just recorded.
+  //
+  // Async-reset generations (round-26): events and observer records carry
+  // no creation sequence, so an `emptied`/`<source>`-observer leg cannot
+  // tell a stale signal for the OLD resource from a fresh one for the new
+  // resource when both land after a same-task `src` swap + `play()`.
+  // Tracked per element (WeakMap, so no strong reference is added):
+  // `gen` increments on every deferred-intent recording
+  // (`recordDeferredPlay`); synchronous resource-reset legs clear the old
+  // intent immediately AND stamp a one-shot stale budget
+  // (`resetDeferredPlay`), which the next async leg consumes instead of
+  // clearing, sparing intent recorded after that reset. The budget is
+  // bounded by the current host pause/thaw period (`hostToggleSeq`): a
+  // stale signal landing after a host toggle no longer matches the
+  // reset, while one landing in the same period (however many awaited
+  // microtasks intervened) still spares the post-reset intent. Async
+  // legs without a live budget defer their clear to a microtask that
+  // rechecks `gen` unchanged since the leg ran — a `play()` recorded
+  // after the leg was detected bumps `gen` and survives. Pending async
+  // clears are flushed synchronously where intent is consumed (thaw,
+  // reattach), so a same-task thaw/reinsertion still observes the clear.
+  const mediaIntentStates = new WeakMap();
+  const pendingAsyncResetMedia = new Set();
+  function mediaIntentState(element) {
+    let state = mediaIntentStates.get(element);
+    if (!state) {
+      state = { gen: 0, staleResets: 0, staleToggle: -1, pending: null };
+      mediaIntentStates.set(element, state);
+    }
+    return state;
+  }
+  function enqueueTaskMicrotask(fn) {
+    try {
+      if (typeof queueMicrotask === 'function') { queueMicrotask(fn); return; }
+    } catch {}
+    try { Promise.resolve().then(fn); } catch {}
+  }
+  function recordDeferredPlay(element) {
+    mediaIntentState(element).gen += 1;
+    playingMedia.add(element);
+  }
+  function clearDeferredPlay(element) {
+    playingMedia.delete(element);
+    unparkDetachedResume(element);
+    // A page pause/resource reset also withdraws a was-playing park:
+    // a later reinsertion must not resurrect playback the page stopped
+    // while the element was detached.
+    unparkDetachedPlaying(element);
+    // Round-26: an already-paused element's page pause/reset never fires
+    // a `pause` event, so the listener leg above cannot drop it from the
+    // strong `activeMedia` set — every later sweep would keep reaching
+    // a dead element. Drop it here too when it has no playing state
+    // (mirrors the `ended`/`pause`-event leg in the listener below).
+    try { if (element.paused || element.ended) activeMedia.delete(element); } catch {}
+  }
+  // Synchronous resource-reset legs: clear now, and stamp the stale
+  // budget an async `emptied`/observer signal for the old resource may
+  // still consume (see the generation note above).
+  function resetDeferredPlay(element) {
+    const state = mediaIntentState(element);
+    state.staleResets += 1;
+    state.staleToggle = hostToggleSeq;
+    clearDeferredPlay(element);
+  }
+  function scheduleAsyncResetClear(element) {
+    if (!element) return;
+    const state = mediaIntentState(element);
+    if (state.staleToggle !== hostToggleSeq) state.staleResets = 0;
+    if (state.staleResets > 0) {
+      // Presumed stale for the pre-reset resource: the synchronous leg
+      // already cleared that intent; spare any intent recorded after
+      // the reset.
+      state.staleResets -= 1;
+      return;
+    }
+    const gen = state.gen;
+    if (state.pending && state.pending.gen === gen) return;
+    const token = { gen };
+    state.pending = token;
+    pendingAsyncResetMedia.add(element);
+    enqueueTaskMicrotask(() => {
+      if (state.pending !== token) return;
+      state.pending = null;
+      pendingAsyncResetMedia.delete(element);
+      if (state.gen === gen) clearDeferredPlay(element);
+    });
+  }
+  function flushAsyncResetClear(element) {
+    const state = mediaIntentStates.get(element);
+    if (!state || !state.pending) return;
+    const token = state.pending;
+    state.pending = null;
+    pendingAsyncResetMedia.delete(element);
+    if (state.gen === token.gen) clearDeferredPlay(element);
+  }
+  function flushAllAsyncResetClears() {
+    for (const element of [...pendingAsyncResetMedia]) flushAsyncResetClear(element);
+  }
   const runningAnimations = new Set();
   const activeMedia = new Set();
   const trackedMedia = new WeakSet();
   const mediaLevels = new WeakMap();
   const routedMedia = new WeakSet();
-  const masterNodes = new Map();
+  // WeakMap so a dropped AudioContext's master is garbage-collectable
+  // (closed contexts are deleted explicitly below); the companion Set exists
+  // only so the volume/pause sweeps can iterate live ones. Its entries are
+  // WeakRef(context) where WeakRef is available (the context itself), so a
+  // context whose close statechange is missed does not stay alive (and its
+  // master reachable) on this set alone; dead/closed refs are pruned on
+  // every sweep.
+  const masterNodes = new WeakMap();
+  const masterContexts = new Set();
+  function masterContextRef(context) {
+    return typeof WeakRef === 'function' ? new WeakRef(context) : context;
+  }
+  function derefMasterContext(ref) {
+    try { return ref && typeof ref.deref === 'function' ? ref.deref() : ref; } catch { return undefined; }
+  }
+  // Live (non-closed) master contexts from `masterContexts`, pruning dead
+  // WeakRefs and closed contexts (and their master nodes) as a side effect.
+  function liveMasterContexts() {
+    const live = [];
+    for (const ref of [...masterContexts]) {
+      const context = derefMasterContext(ref);
+      if (!context || context.state === 'closed') {
+        masterContexts.delete(ref);
+        if (context) masterNodes.delete(context);
+        continue;
+      }
+      live.push(context);
+    }
+    return live;
+  }
+  // Suspended-by-the-preload contexts, held as WeakRefs (like
+  // `masterContexts` above): a strong Set kept every paused context alive
+  // until the next prune sweep, including closed/dropped ones. Dead and
+  // closed refs are pruned on every sweep and at resume time.
   const suspendedContexts = new Set();
+  function addSuspendedContext(context) {
+    // Dedupe by dereferenced identity: the same context reaches here from
+    // several paths (ctor wrap, connect wrap, pause sweep) and each call
+    // used to push a fresh WeakRef, accumulating duplicates per context.
+    for (const ref of [...suspendedContexts]) {
+      const live = derefMasterContext(ref);
+      if (!live || live.state === 'closed') {
+        suspendedContexts.delete(ref);
+        continue;
+      }
+      if (live === context) return;
+    }
+    suspendedContexts.add(masterContextRef(context));
+  }
+  function liveSuspendedContexts() {
+    const live = [];
+    for (const ref of [...suspendedContexts]) {
+      const context = derefMasterContext(ref);
+      if (!context || context.state === 'closed') {
+        suspendedContexts.delete(ref);
+        continue;
+      }
+      live.push(context);
+    }
+    return live;
+  }
+  // Contexts the PAGE suspended while the host was paused (`suspend()` wrap
+  // below): the host thaw resumes only its own suspended set, so these
+  // stay suspended until the page resumes them itself. A page `resume()`
+  // while paused clears the record (intent: running at thaw, deferred —
+  // see the resume wrap).
+  const pageSuspendedContexts = new Set();
+  function addPageSuspendedContext(context) {
+    for (const ref of [...pageSuspendedContexts]) {
+      const live = derefMasterContext(ref);
+      if (!live || live.state === 'closed') {
+        pageSuspendedContexts.delete(ref);
+        continue;
+      }
+      if (live === context) return;
+    }
+    pageSuspendedContexts.add(masterContextRef(context));
+  }
+  function removePageSuspendedContext(context) {
+    for (const ref of [...pageSuspendedContexts]) {
+      if (derefMasterContext(ref) === context) pageSuspendedContexts.delete(ref);
+    }
+  }
+  function isPageSuspendedContext(context) {
+    for (const ref of pageSuspendedContexts) {
+      if (derefMasterContext(ref) === context) return true;
+    }
+    return false;
+  }
+  // Internal token for host-initiated suspends: the `suspend()` wrap below
+  // records PAGE suspends only. Without it, the host's own suspends (ctor
+  // wrap, connect wrap, pause sweep — all while `paused`) were recorded as
+  // page suspends, and the thaw then skipped resuming those contexts
+  // forever. Contexts without a `suspend` (OfflineAudioContext) resolve
+  // immediately instead of throwing into the caller's sweep.
+  let hostSuspending = false;
+  function callHostSuspend(context) {
+    if (!context || typeof context.suspend !== 'function') return Promise.resolve();
+    hostSuspending = true;
+    try { return context.suspend(); } finally { hostSuspending = false; }
+  }
+  // Every AudioContext ever constructed (or observed through a node's
+  // `context`), WeakRef'd like masterContexts: the pause sweep suspends
+  // ALL tracked contexts, not only the destination-connected ones in
+  // `masterContexts` — a never-connected (or not-yet-connected) context
+  // left running advances its clock and starts sounding the moment the
+  // page connects it, mid-pause.
+  const allContexts = new Set();
+  function trackContext(context) {
+    if (!context) return;
+    for (const ref of [...allContexts]) {
+      const live = derefMasterContext(ref);
+      if (!live || live.state === 'closed') {
+        allContexts.delete(ref);
+        continue;
+      }
+      if (live === context) return;
+    }
+    allContexts.add(masterContextRef(context));
+  }
+  function liveAllContexts() {
+    const live = [];
+    for (const ref of [...allContexts]) {
+      const context = derefMasterContext(ref);
+      if (!context || context.state === 'closed') {
+        allContexts.delete(ref);
+        if (context) masterNodes.delete(context);
+        continue;
+      }
+      live.push(context);
+    }
+    return live;
+  }
+  // Open shadow roots wired below, held strongly so `collectAnimations` can
+  // walk their animations (a WeakSet cannot be iterated). Bounded by the
+  // page's own shadow roots, and pruned (below) as soon as a root's host
+  // leaves the document, so removed trees do not accumulate here.
+  const wiredShadowRoots = new Set();
+  // Per-root shadow handlers (stable refs): the prune path removes exactly
+  // these listeners from a pruned root, instead of leaving anonymous
+  // closures wired on a root the scan may later re-wire (duplicates) or the
+  // page keeps alive after the root left the document.
+  const wiredShadowHandlers = new WeakMap();
+  // ShadowRoot -> its host element, so a root can be pruned when the host is
+  // no longer contained in the document (shadow roots have no
+  // disconnectedCallback of their own).
+  const wiredShadowHosts = new WeakMap();
+  // Host -> shadow root for roots wired through the attachShadow wrap.
+  // Closed roots are unreachable via `host.shadowRoot`, so the scan needs
+  // this registry to find (and re-wire after prune) a closed root when the
+  // host is re-inserted. WeakMap: entries die with their hosts, and prune
+  // deliberately keeps the mapping so re-insertion can rewire.
+  const closedShadowRoots = new WeakMap();
+  // Elements already scanned for shadow roots. Hoisted to preload scope
+  // (instead of living in the observer block) so the prune path can delete a
+  // disconnected host's mark: a re-inserted host must be scanned again to
+  // re-wire its (pruned) shadow root.
+  const scannedNodes = new WeakSet();
   let masterVolume = 0;
+  // Last adjustments object handed to `__truongpaper_apply_web_adjustments`
+  // (replayed onto subframes inserted/navigated after it landed), and the
+  // iframe elements already wired for insertion sync (below).
+  let lastAdjustments = null;
+  const syncedSubframes = new WeakSet();
   let nextId = 0;
+  let nextIdleId = 0;
   let paused = false;
+  // Host pause/thaw period counter (incremented on every accepted
+  // `__truongpaper_set_paused` toggle): bounds the stale-async-reset
+  // budget in `mediaIntentState` above to the period its synchronous
+  // reset leg ran in.
+  let hostToggleSeq = 0;
+  // Host controls below are token-gated: the token lives only in this closure and is handed
+  // over by the backend so wallpaper script naming `__truongpaper_set_paused(false)` etc.
+  // cannot drive them. The setter and the controls are defined non-writable/
+  // non-configurable, so a page script cannot overwrite the properties (assignment fails
+  // silently in sloppy mode / throws in strict mode), and the setter accepts a token only
+  // once (first set wins, then it is locked).
+  // Delivery: the backend prepends `window.__truongpaper_injected_host_token = <token>`
+  // to this very init script, so the token is consumed (and the global deleted) during
+  // preload init — before any page script runs — and the setter starts out locked to
+  // the backend token. Page code therefore never sees the token and cannot win the
+  // first-set race. Residual: if that injection is absent (foreign/old host), the
+  // load-finish setter eval is the fallback and the old race reopens (a page calling
+  // the setter with its own token first locks the backend out — it only loses its own
+  // handshake). The threat model is accidental/self-service defeat by the wallpaper's
+  // own code, not a malicious page: the page is the wallpaper.
+  let hostToken = null;
+  let hostTokenLocked = false;
+  try {
+    const injected = window.__truongpaper_injected_host_token;
+    if (typeof injected === 'string' && injected) { hostToken = injected; hostTokenLocked = true; }
+    delete window.__truongpaper_injected_host_token;
+  } catch {}
+  const setHostToken = (token) => {
+    if (hostTokenLocked) return;
+    if (typeof token === 'string' && token) { hostToken = token; hostTokenLocked = true; }
+  };
+  try {
+    Object.defineProperty(window, '__truongpaper_set_host_token', {
+      configurable: false, writable: false, enumerable: false,
+      value: setHostToken,
+    });
+  } catch {}
+  function defineHostControl(name, fn) {
+    try {
+      Object.defineProperty(window, name, { configurable: false, writable: false, enumerable: false, value: fn });
+    } catch {
+      window[name] = fn;
+    }
+    return fn;
+  }
 
   // Preserve the wallpaper's own mix. Multiply media levels and Web Audio's
   // final output by the user's master level instead of replacing the mix.
@@ -35,24 +476,662 @@
     },
   });
 
-  function trackMedia(element) {
-    if (!trackedMedia.has(element)) {
+  // Listener wiring (`pause`/`ended`/`emptied`) is separate from active
+  // tracking: an element can carry intent without ever passing through
+  // `trackMedia` — already playing when the preload landed (parked
+  // was-playing by a removal), or paused only by the host sweep's
+  // document-query leg (`pauseMedia`). Every path that records intent
+  // (track, park, host pause) ensures the listeners first, so the
+  // `emptied` reset leg can actually reach `clearDeferredPlay` for a
+  // parked element: without this, a reset while detached-parked left
+  // the park in place and a reinsertion replayed the new resource.
+  function ensureMediaEventListeners(element) {
+    try {
+      if (!element || trackedMedia.has(element)) return;
       trackedMedia.add(element);
-      for (const event of ['pause', 'ended']) {
-        element.addEventListener(event, () => { if (element.paused || element.ended) activeMedia.delete(element); });
+      for (const event of ['pause', 'ended', 'emptied']) {
+        element.addEventListener(event, (ev) => {
+          if (element.paused || element.ended) activeMedia.delete(element);
+          // A load()/src reset discards the deferred play: resume must
+          // not replay the new resource as if it were playing. This is
+          // unconditional (not paused-only): a post-thaw detached-resume
+          // park and an unpaused detached-playing park must also be
+          // withdrawn by a reset while detached, or a reinsertion would
+          // play a new resource the page never played. The clear is
+          // generation-checked (`scheduleAsyncResetClear`): a stale
+          // `emptied` for the pre-reset resource must not discard intent
+          // a same-task `play()` recorded after the synchronous reset.
+          // (A plain `pause` event must NOT do this: the host's own pause
+          // fires it right after recording the intent. The page's pause
+          // wrapper below clears intent instead.)
+          if (ev && ev.type === 'emptied') scheduleAsyncResetClear(element);
+        });
       }
-    }
+    } catch {}
+  }
+  // NamedNodeMap mutation forms (`attributes.setNamedItem(...)` etc.) are
+  // the remaining attribute-reset spelling: wrap them on the element's own
+  // map instance at track time (best-effort — platform objects may refuse
+  // own properties, in which case the prototype legs above still cover the
+  // string/node forms). The map's methods take the Attr node / local name.
+  const attrMapWrapped = new WeakSet();
+  // `resolveClearTarget` (optional) names the media element whose deferred
+  // play a reset clears — `element` itself for a media element, the CURRENT
+  // parent media element for a `<source>` child (resolved at mutation time,
+  // so a source moved between media elements clears its current parent).
+  function wrapAttrMap(element, resolveClearTarget) {
+    try {
+      const map = element?.attributes;
+      if (!map || attrMapWrapped.has(map) || typeof map.setNamedItem !== 'function') return;
+      attrMapWrapped.add(map);
+      const wrapMapMethod = (name, resets) => {
+        try {
+          const native = map[name];
+          if (typeof native !== 'function') return;
+          Object.defineProperty(map, name, {
+            configurable: true, writable: true,
+            value: function (...args) {
+              if (resets(...args)) {
+                let target = element;
+                try { if (resolveClearTarget) target = resolveClearTarget(); } catch {}
+                if (target) resetDeferredPlay(target);
+              }
+              return native.apply(this, args);
+            },
+          });
+        } catch {}
+      };
+      const nodeResets = (attr) => ['src', 'srcobject'].includes(String(attr?.name ?? '').toLowerCase().split(':').pop());
+      const nameResets = (name) => ['src', 'srcobject'].includes(String(name ?? '').toLowerCase().split(':').pop());
+      wrapMapMethod('setNamedItem', (attr) => nodeResets(attr));
+      wrapMapMethod('removeNamedItem', (name) => nameResets(name));
+      wrapMapMethod('setNamedItemNS', (_ns, attr) => nodeResets(attr));
+      wrapMapMethod('removeNamedItemNS', (_ns, name) => nameResets(name));
+    } catch {}
+  }
+  // A `<source>` child's own NamedNodeMap (`source.attributes.setNamedItem`
+  // for `src`) bypasses both the media-prototype attribute wraps and the
+  // source-prototype string/node/NS wraps, exactly like a media element's
+  // own map: wrap it too, clearing the PARENT media element's deferred
+  // play (a source swap resets its parent's resource).
+  function wrapSourceAttrMap(source, fallbackParent) {
+    if (!source) return;
+    // Whether a parent was discernible at wrap time: only a source that
+    // had none then (a test double without a parent backref, discovered
+    // through its media element's child list/query) may fall back to the
+    // wrap-time parent — a source that HAD a parent and lost it was
+    // removed, and its later map mutations must not clear the old parent.
+    let parentWasUnset = false;
+    try { parentWasUnset = !((source.parentNode ?? source.parentElement) ?? null); } catch {}
+    wrapAttrMap(source, () => {
+      try {
+        const parent = source.parentNode ?? source.parentElement ?? null;
+        if (parent) {
+          if (typeof HTMLMediaElement !== 'undefined' && parent instanceof HTMLMediaElement) return parent;
+          // Test doubles / non-instance parents that are tracked media still
+          // count: the sets only ever hold media elements.
+          if (playingMedia.has(parent) || activeMedia.has(parent)) return parent;
+          // The wrap-time media element itself (identity), even when the
+          // double's parent chain does not satisfy the checks above.
+          if (fallbackParent && parent === fallbackParent) return parent;
+          return null;
+        }
+        return parentWasUnset ? (fallbackParent ?? null) : null;
+      } catch { return null; }
+    });
+  }
+  // Wrap every `<source>` child of a media element (found via its `source`
+  // query and/or its child list): installing only on the media element's
+  // own map left source-child maps unwrapped, so a map-form source swap
+  // escaped the parent's deferred-play clear.
+  function wrapChildSourceAttrMaps(element) {
+    if (!element) return;
+    const seen = new Set();
+    const wrapCandidate = (node, fromSourceQuery) => {
+      if (!node || (typeof node !== 'object' && typeof node !== 'function') || seen.has(node)) return;
+      seen.add(node);
+      if (!fromSourceQuery) {
+        let isSource = false;
+        try {
+          isSource = (typeof HTMLSourceElement !== 'undefined' && node instanceof HTMLSourceElement)
+            || node.tagName === 'SOURCE' || node.localName === 'source' || node.nodeName === 'SOURCE';
+        } catch {}
+        if (!isSource) return;
+      }
+      wrapSourceAttrMap(node, element);
+    };
+    try {
+      const sources = element.querySelectorAll?.('source');
+      if (sources) for (const node of sources) wrapCandidate(node, true);
+    } catch {}
+    try {
+      const kids = element.children ?? element.childNodes;
+      if (kids) for (const kid of kids) wrapCandidate(kid, false);
+    } catch {}
+    // Document/shadow-wide `source` scan for sources linked only by their
+    // parent backref (no forward child list/query on the media element):
+    // wrap exactly those whose current parent is this media element.
+    const wrapDocumentSources = (root) => {
+      try {
+        const all = root?.querySelectorAll?.('source');
+        if (!all) return;
+        for (const node of all) {
+          try {
+            if (node && (node.parentNode === element || node.parentElement === element)) {
+              wrapCandidate(node, true);
+            }
+          } catch {}
+        }
+      } catch {}
+    };
+    try { wrapDocumentSources(document); } catch {}
+    try { for (const root of [...wiredShadowRoots]) wrapDocumentSources(root); } catch {}
+  }
+  function trackMedia(element) {
+    noteMediaConnected(element);
+    ensureMediaEventListeners(element);
+    wrapAttrMap(element);
+    wrapChildSourceAttrMaps(element);
     activeMedia.add(element);
     syncMedia(element);
   }
+  // Removal of the media element itself (not just a `<source>` child):
+  // a tracked DOM element removed from the document while it carries a
+  // deferred/host-paused play must leave both resume sets, or the thaw
+  // replays a detached ghost (audio keeps looping from an element that
+  // is no longer in the page) — but the intent is not lost: it moves to
+  // `detachedResumeMedia` and a reinsertion (a page move: remove +
+  // append elsewhere, possibly while still paused) restores it via
+  // `restoreDetachedMediaNodes`/`pruneDetachedMedia` below. An element
+  // removed while playing (no deferred intent) parks its was-playing
+  // state in `detachedPlayingMedia` instead, so a same-batch move
+  // re-tracks it on reinsertion; an element removed with neither
+  // simply leaves tracking, as before.
+  // `dropRemovedMediaNodes` walks each removed subtree (the element
+  // itself, descendants, and shadow-tree content) for tracked media;
+  // `pruneDetachedMedia` catches disconnections no record delivered by
+  // sweep/thaw time. Never-connected media (detached `new Audio()` /
+  // pool voices) is in neither path's business: it was never marked
+  // `everConnectedMedia`, so every prune keeps it tracked (the pause
+  // sweep and the thaw must still reach it — it sounds by design while
+  // disconnected, and dropping it let it sound straight through a pause
+  // or lose its resume).
+  function dropRemovedMediaNodes(nodes) {
+    if (!nodes) return;
+    const seen = new Set();
+    const stack = [];
+    try { for (const node of nodes) stack.push(node); } catch { return; }
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur || (typeof cur !== 'object' && typeof cur !== 'function') || seen.has(cur)) continue;
+      seen.add(cur);
+      try {
+        const isMedia = (typeof HTMLMediaElement !== 'undefined' && cur instanceof HTMLMediaElement)
+          || playingMedia.has(cur) || activeMedia.has(cur);
+        if (isMedia) {
+          // Removal from an observed tree proves DOM membership even
+          // where `isConnected` was never observed true (test doubles,
+          // shadow content): mark it so later prunes treat it as DOM
+          // media, then park any paused intent for a reinsertion.
+          try { everConnectedMedia.add(cur); } catch {}
+          const hadIntent = playingMedia.has(cur);
+          const wasPlaying = !hadIntent && isActivelyPlaying(cur);
+          // A park must be withdrawable by an `emptied` reset while
+          // detached, even if this element never passed trackMedia.
+          if (hadIntent || wasPlaying) {
+            ensureMediaEventListeners(cur);
+            wrapAttrMap(cur);
+            wrapChildSourceAttrMaps(cur);
+          }
+          playingMedia.delete(cur);
+          activeMedia.delete(cur);
+          if (hadIntent) parkDetachedResume(cur);
+          else if (wasPlaying) parkDetachedPlaying(cur);
+        }
+      } catch {}
+      try { if (cur.shadowRoot) stack.push(cur.shadowRoot); } catch {}
+      try {
+        const kids = cur.children ?? cur.childNodes;
+        if (kids) for (const kid of kids) stack.push(kid);
+      } catch {}
+    }
+  }
+  // A detached-resume (or was-playing) element is back in a tree:
+  // re-track it and restore its intent. While still host-paused that
+  // means rejoining `playingMedia` for the thaw (a was-playing element
+  // still sounding is frozen by `pauseMedia`, which records that same
+  // intent); if the thaw already passed while it was detached, resume
+  // it now. A was-playing element still natively playing needs tracking
+  // only (no play call). An ended element's intent is spent either way.
+  // Final connectedness is verified here and again immediately before
+  // any play(): an element appended and removed in the same task is
+  // disconnected by the time its records deliver, and starting it would
+  // loop audibly off-DOM while strong-held in `activeMedia` — so a
+  // disconnected restore keeps only a paused-intent park (for a later
+  // genuine reinsertion) and drops the was-playing park.
+  function reattachDetachedMedia(element) {
+    // A pending async-reset clear (emptied/observer) lands before the
+    // park it targets can be restored; a play recorded after that leg
+    // bumped the generation and is spared by the flush.
+    flushAsyncResetClear(element);
+    try {
+      if (element.isConnected === false) {
+        unparkDetachedPlaying(element);
+        return;
+      }
+    } catch {}
+    const hadResume = hasDetachedResume(element);
+    const hadPlaying = hasDetachedPlaying(element);
+    if (!hadResume && !hadPlaying) return;
+    unparkDetachedResume(element);
+    unparkDetachedPlaying(element);
+    noteMediaConnected(element);
+    try { everConnectedMedia.add(element); } catch {}
+    trackMedia(element);
+    // `trackMedia` synced the volume, but a was-playing reinsertion
+    // fires no `play` event for `onPlay` to re-sync the rate from, and
+    // the host rate may have changed while the element was detached:
+    // sync it here so the resumed playback is not stale until the next
+    // rate/play. (The parks were already unparked above; syncing the
+    // rate does not disturb any remaining intent.)
+    try { syncRate(element); } catch {}
+    try {
+      if (element.ended) {
+        // `trackMedia` above just rejoined the strong `activeMedia` set,
+        // but an ended element's intent is spent and no `ended` event
+        // will refire to drop it: without this it stays in `activeMedia`
+        // forever (every volume/rate sweep keeps reaching it).
+        activeMedia.delete(element);
+        clearDeferredPlay(element);
+        return;
+      }
+      if (paused) {
+        if (hadResume) {
+          recordDeferredPlay(element);
+        } else if (hadPlaying) {
+          if (element.paused === false) pauseMedia(element);
+          else recordDeferredPlay(element);
+        }
+      } else if (element.paused) {
+        if (element.isConnected === false) {
+          activeMedia.delete(element);
+          if (hadResume) parkDetachedResume(element);
+          return;
+        }
+        try {
+          element.play()?.catch(() => { if (element.paused) activeMedia.delete(element); });
+        } catch {
+          activeMedia.delete(element);
+        }
+      }
+    } catch {}
+  }
+  // Reinsertion records: walk each added subtree for parked media.
+  function restoreDetachedMediaNodes(nodes) {
+    if (!nodes) return;
+    const seen = new Set();
+    const stack = [];
+    try { for (const node of nodes) stack.push(node); } catch { return; }
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur || (typeof cur !== 'object' && typeof cur !== 'function') || seen.has(cur)) continue;
+      seen.add(cur);
+      try {
+        if (hasDetachedResume(cur) || hasDetachedPlaying(cur)) {
+          // Final connectedness, like the prune leg below: an element
+          // appended + removed in the same task has a stale insertion
+          // record in this batch but is disconnected by delivery time.
+          // Never restore tracking or play() it here (reattach also
+          // re-checks before any play); a paused-intent park survives
+          // for a later genuine reinsertion, a was-playing park drops.
+          if (cur.isConnected !== false) reattachDetachedMedia(cur);
+          else unparkDetachedPlaying(cur);
+        }
+      } catch {}
+      try { if (cur.shadowRoot) stack.push(cur.shadowRoot); } catch {}
+      try {
+        const kids = cur.children ?? cur.childNodes;
+        if (kids) for (const kid of kids) stack.push(kid);
+      } catch {}
+    }
+  }
+  function pruneDetachedMedia() {
+    // Parked intents whose element is connected again (a move whose
+    // records were drained/missed): reattach before pruning the rest.
+    for (const element of liveDetachedResumes()) {
+      try {
+        if (element && element.isConnected === true) reattachDetachedMedia(element);
+      } catch {}
+    }
+    // Was-playing parks whose element is connected again (the same
+    // missed-record backstop as the resume leg above): re-track a
+    // moved playing element even if its insertion record was drained
+    // or missed. A finally-disconnected element is left parked here;
+    // only a record-proven appended+removed restore drops the park.
+    for (const element of liveDetachedPlaying()) {
+      try {
+        if (element && element.isConnected !== false) reattachDetachedMedia(element);
+      } catch {}
+    }
+    for (const set of [playingMedia, activeMedia]) {
+      for (const element of [...set]) {
+        try {
+          if (!element) continue;
+          if (element.isConnected === true) {
+            everConnectedMedia.add(element);
+            continue;
+          }
+          // Only elements that WERE connected (tracked-as-DOM) and are
+          // now detached are pruned. Never-connected media keeps its
+          // tracking no matter how often sweeps run before the pause
+          // sweep or the thaw reaches it.
+          if (element.isConnected === false && everConnectedMedia.has(element)) {
+            const hadIntent = playingMedia.has(element);
+            const wasPlaying = !hadIntent && isActivelyPlaying(element);
+            // As in dropRemovedMediaNodes: the park must be
+            // `emptied`-withdrawable even for never-tracked elements.
+            if (hadIntent || wasPlaying) {
+              ensureMediaEventListeners(element);
+              wrapAttrMap(element);
+              wrapChildSourceAttrMaps(element);
+            }
+            playingMedia.delete(element);
+            activeMedia.delete(element);
+            if (hadIntent) parkDetachedResume(element);
+            else if (wasPlaying) parkDetachedPlaying(element);
+          }
+        } catch {}
+      }
+    }
+  }
   const { play, pause } = media;
   media.pause = function () {
-    playingMedia.delete(this);
+    clearDeferredPlay(this);
     return pause.call(this);
   };
+  if (typeof media.load === 'function') {
+    const loadMedia = media.load;
+    media.load = function () {
+      // Unconditional: also withdraws detached parks (post-thaw resume
+      // park / unpaused was-playing park) for a reset while detached.
+      resetDeferredPlay(this);
+      return loadMedia.call(this);
+    };
+  }
+  // A `src` assignment likewise resets the resource: clear any deferred
+  // (paused) play for the old one synchronously with the assignment.
+  try {
+    const srcDesc = Object.getOwnPropertyDescriptor(media, 'src');
+    if (srcDesc && typeof srcDesc.set === 'function' && srcDesc.configurable) {
+      const nativeSrcSet = srcDesc.set;
+      Object.defineProperty(media, 'src', {
+        ...srcDesc,
+        set(value) {
+          resetDeferredPlay(this);
+          return nativeSrcSet.call(this, value);
+        },
+      });
+    }
+  } catch {}
+  // `srcObject` assignment is the same resource reset through the other
+  // reflecting property: clear the deferred (page-intent) play with it.
+  try {
+    const srcObjectDesc = Object.getOwnPropertyDescriptor(media, 'srcObject');
+    if (srcObjectDesc && typeof srcObjectDesc.set === 'function' && srcObjectDesc.configurable) {
+      const nativeSrcObjectSet = srcObjectDesc.set;
+      Object.defineProperty(media, 'srcObject', {
+        ...srcObjectDesc,
+        set(value) {
+          resetDeferredPlay(this);
+          return nativeSrcObjectSet.call(this, value);
+        },
+      });
+    }
+  } catch {}
+  // Attribute-path resets (`setAttribute`/`removeAttribute` for src/
+  // srcObject bypass the IDL setters above): intercept them on the media
+  // prototype so a deferred play intent recorded for the old resource is
+  // cleared with the reset, not replayed onto the new one at thaw. The
+  // clear is unconditional (not paused-only) so a detached park is
+  // withdrawn by a reset while detached, too. The NS variants
+  // (`setAttributeNS`/`removeAttributeNS`) are the same reset through
+  // another spelling and get the same leg: the local name after any
+  // `prefix:` is what must match.
+  try {
+    const nsLocalName = (name) => String(name ?? '').toLowerCase().split(':').pop();
+    const nsResets = (name) => {
+      const attr = nsLocalName(name);
+      return attr === 'src' || attr === 'srcobject';
+    };
+    if (typeof media.removeAttribute === 'function') {
+      const nativeRemoveAttribute = media.removeAttribute;
+      media.removeAttribute = function (name) {
+        const attr = String(name).toLowerCase();
+        if (attr === 'src' || attr === 'srcobject') resetDeferredPlay(this);
+        return nativeRemoveAttribute.call(this, name);
+      };
+    }
+    if (typeof media.setAttribute === 'function') {
+      const nativeSetAttribute = media.setAttribute;
+      media.setAttribute = function (name, value) {
+        const attr = String(name).toLowerCase();
+        if (attr === 'src' || attr === 'srcobject') resetDeferredPlay(this);
+        return nativeSetAttribute.call(this, name, value);
+      };
+    }
+    if (typeof media.removeAttributeNS === 'function') {
+      const nativeRemoveAttributeNS = media.removeAttributeNS;
+      media.removeAttributeNS = function (namespace, name) {
+        if (nsResets(name)) resetDeferredPlay(this);
+        return nativeRemoveAttributeNS.apply(this, arguments);
+      };
+    }
+    if (typeof media.setAttributeNS === 'function') {
+      const nativeSetAttributeNS = media.setAttributeNS;
+      media.setAttributeNS = function (namespace, name, value) {
+        if (nsResets(name)) resetDeferredPlay(this);
+        return nativeSetAttributeNS.apply(this, arguments);
+      };
+    }
+    if (typeof media.toggleAttribute === 'function') {
+      const nativeToggleAttribute = media.toggleAttribute;
+      media.toggleAttribute = function (name, force) {
+        const attr = String(name).toLowerCase();
+        if (attr === 'src' || attr === 'srcobject') resetDeferredPlay(this);
+        return nativeToggleAttribute.apply(this, arguments);
+      };
+    }
+  } catch {}
+  // The same deferred-intent clear for the remaining resource-reset paths:
+  // `setAttributeNode`/`removeAttributeNode` (node form of the above), an
+  // attached `Attr`'s `value` write (the node already in place), and a
+  // `<source>` child's `src` swap (its parent media element resets).
+  try {
+    const attrResets = (attr) => {
+      const attrName = String(attr?.name ?? '').toLowerCase().split(':').pop();
+      return attrName === 'src' || attrName === 'srcobject';
+    };
+    if (typeof media.setAttributeNode === 'function') {
+      const nativeSetAttributeNode = media.setAttributeNode;
+      media.setAttributeNode = function (attr) {
+        if (attrResets(attr)) resetDeferredPlay(this);
+        return nativeSetAttributeNode.call(this, attr);
+      };
+    }
+    if (typeof media.removeAttributeNode === 'function') {
+      const nativeRemoveAttributeNode = media.removeAttributeNode;
+      media.removeAttributeNode = function (attr) {
+        if (attrResets(attr)) resetDeferredPlay(this);
+        return nativeRemoveAttributeNode.call(this, attr);
+      };
+    }
+    // NS node forms: `setAttributeNodeNS(ns, attr)` resets on the attr's
+    // local name; `removeAttributeNodeNS(ns, localName)` takes the name
+    // string itself.
+    if (typeof media.setAttributeNodeNS === 'function') {
+      const nativeSetAttributeNodeNS = media.setAttributeNodeNS;
+      media.setAttributeNodeNS = function (namespace, attr) {
+        if (attrResets(attr)) resetDeferredPlay(this);
+        return nativeSetAttributeNodeNS.apply(this, arguments);
+      };
+    }
+    if (typeof media.removeAttributeNodeNS === 'function') {
+      const nativeRemoveAttributeNodeNS = media.removeAttributeNodeNS;
+      media.removeAttributeNodeNS = function (namespace, name) {
+        const attr = String(name ?? '').toLowerCase().split(':').pop();
+        if (attr === 'src' || attr === 'srcobject') resetDeferredPlay(this);
+        return nativeRemoveAttributeNodeNS.apply(this, arguments);
+      };
+    }
+  } catch {}
+  try {
+    if (typeof Attr !== 'undefined') {
+      const attrValueDesc = Object.getOwnPropertyDescriptor(Attr.prototype, 'value');
+      if (attrValueDesc && typeof attrValueDesc.set === 'function' && attrValueDesc.configurable) {
+        const nativeAttrValueSet = attrValueDesc.set;
+        Object.defineProperty(Attr.prototype, 'value', {
+          ...attrValueDesc,
+          set(value) {
+            try {
+              const owner = this.ownerElement;
+              const attrName = String(this.name ?? '').toLowerCase().split(':').pop();
+              // A `<source>` element's Attr resets its parent media
+              // element's resource, like the source IDL/attribute wraps.
+              let mediaOwner = null;
+              if (owner instanceof HTMLMediaElement) {
+                mediaOwner = owner;
+              } else if (typeof HTMLSourceElement !== 'undefined' && owner instanceof HTMLSourceElement) {
+                const parent = owner.parentNode;
+                if (parent instanceof HTMLMediaElement) mediaOwner = parent;
+                wrapSourceAttrMap(owner, mediaOwner);
+              }
+              if (mediaOwner && (attrName === 'src' || attrName === 'srcobject')) {
+                resetDeferredPlay(mediaOwner);
+              }
+            } catch {}
+            return nativeAttrValueSet.call(this, value);
+          },
+        });
+      }
+    }
+  } catch {}
+  try {
+    if (typeof HTMLSourceElement !== 'undefined') {
+      const sourceSrcDesc = Object.getOwnPropertyDescriptor(HTMLSourceElement.prototype, 'src');
+      if (sourceSrcDesc && typeof sourceSrcDesc.set === 'function' && sourceSrcDesc.configurable) {
+        const nativeSourceSrcSet = sourceSrcDesc.set;
+        Object.defineProperty(HTMLSourceElement.prototype, 'src', {
+          ...sourceSrcDesc,
+          set(value) {
+            try {
+              const parent = this.parentNode;
+              wrapSourceAttrMap(this, parent instanceof HTMLMediaElement ? parent : null);
+              if (parent instanceof HTMLMediaElement) resetDeferredPlay(parent);
+            } catch {}
+            return nativeSourceSrcSet.call(this, value);
+          },
+        });
+      }
+    }
+  } catch {}
+  // Attribute-path resets on the `<source>` element itself
+  // (`setAttribute`/`removeAttribute` for `src` bypass the IDL setter
+  // trap above — and the media-prototype attribute wraps, since a source
+  // is not a media element): route them to the parent media element's
+  // deferred-play clear, synchronously with the reset.
+  try {
+    if (typeof HTMLSourceElement !== 'undefined') {
+      const sourceProto = HTMLSourceElement.prototype;
+      // Unconditional (not paused-only), like the media legs: a reset
+      // while the parent is detached-parked withdraws the park.
+      const clearParentMedia = (el) => {
+        try {
+          const parent = el.parentNode;
+          wrapSourceAttrMap(el, parent instanceof HTMLMediaElement ? parent : null);
+          if (parent instanceof HTMLMediaElement) resetDeferredPlay(parent);
+        } catch {}
+      };
+      const sourceNsResets = (name) => String(name ?? '').toLowerCase().split(':').pop() === 'src';
+      if (typeof sourceProto.setAttribute === 'function') {
+        const nativeSourceSetAttribute = sourceProto.setAttribute;
+        sourceProto.setAttribute = function (name, value) {
+          if (String(name).toLowerCase() === 'src') clearParentMedia(this);
+          return nativeSourceSetAttribute.call(this, name, value);
+        };
+      }
+      if (typeof sourceProto.removeAttribute === 'function') {
+        const nativeSourceRemoveAttribute = sourceProto.removeAttribute;
+        sourceProto.removeAttribute = function (name) {
+          if (String(name).toLowerCase() === 'src') clearParentMedia(this);
+          return nativeSourceRemoveAttribute.call(this, name);
+        };
+      }
+      // Node-form attribute resets on the `<source>` element itself, like
+      // the string forms above.
+      if (typeof sourceProto.setAttributeNode === 'function') {
+        const nativeSourceSetAttributeNode = sourceProto.setAttributeNode;
+        sourceProto.setAttributeNode = function (attr) {
+          if (String(attr?.name ?? '').toLowerCase().split(':').pop() === 'src') clearParentMedia(this);
+          return nativeSourceSetAttributeNode.call(this, attr);
+        };
+      }
+      if (typeof sourceProto.removeAttributeNode === 'function') {
+        const nativeSourceRemoveAttributeNode = sourceProto.removeAttributeNode;
+        sourceProto.removeAttributeNode = function (attr) {
+          if (String(attr?.name ?? '').toLowerCase().split(':').pop() === 'src') clearParentMedia(this);
+          return nativeSourceRemoveAttributeNode.call(this, attr);
+        };
+      }
+      // NS attribute resets on the `<source>` element itself, like the
+      // string/node forms above: `setAttributeNS`/`removeAttributeNS`
+      // take the (qualified/local) name as their second argument,
+      // `setAttributeNodeNS(ns, attr)` the attr node, and
+      // `removeAttributeNodeNS(ns, localName)` the name string.
+      if (typeof sourceProto.setAttributeNS === 'function') {
+        const nativeSourceSetAttributeNS = sourceProto.setAttributeNS;
+        sourceProto.setAttributeNS = function (namespace, name, value) {
+          if (sourceNsResets(name)) clearParentMedia(this);
+          return nativeSourceSetAttributeNS.apply(this, arguments);
+        };
+      }
+      if (typeof sourceProto.removeAttributeNS === 'function') {
+        const nativeSourceRemoveAttributeNS = sourceProto.removeAttributeNS;
+        sourceProto.removeAttributeNS = function (namespace, name) {
+          if (sourceNsResets(name)) clearParentMedia(this);
+          return nativeSourceRemoveAttributeNS.apply(this, arguments);
+        };
+      }
+      if (typeof sourceProto.toggleAttribute === 'function') {
+        const nativeSourceToggleAttribute = sourceProto.toggleAttribute;
+        sourceProto.toggleAttribute = function (name, force) {
+          if (String(name).toLowerCase() === 'src') clearParentMedia(this);
+          return nativeSourceToggleAttribute.apply(this, arguments);
+        };
+      }
+      if (typeof sourceProto.setAttributeNodeNS === 'function') {
+        const nativeSourceSetAttributeNodeNS = sourceProto.setAttributeNodeNS;
+        sourceProto.setAttributeNodeNS = function (namespace, attr) {
+          if (sourceNsResets(attr?.name)) clearParentMedia(this);
+          return nativeSourceSetAttributeNodeNS.apply(this, arguments);
+        };
+      }
+      if (typeof sourceProto.removeAttributeNodeNS === 'function') {
+        const nativeSourceRemoveAttributeNodeNS = sourceProto.removeAttributeNodeNS;
+        sourceProto.removeAttributeNodeNS = function (namespace, name) {
+          if (sourceNsResets(name)) clearParentMedia(this);
+          return nativeSourceRemoveAttributeNodeNS.apply(this, arguments);
+        };
+      }
+    }
+  } catch {}
   media.play = function () {
     if (paused) {
-      playingMedia.add(this);
+      // Deferred page-intent play: track the element first so its
+      // resource resets (`emptied` from load/src/srcObject/attribute
+      // changes, wired in `trackMedia`) clear this intent instead of
+      // the thaw replaying the new resource.
+      trackMedia(this);
+      recordDeferredPlay(this);
       return Promise.resolve();
     }
     trackMedia(this);
@@ -65,13 +1144,17 @@
     const { connect, disconnect } = AudioNode.prototype;
     AudioNode.prototype.connect = function (destination, ...ports) {
       const context = this.context;
-      // Offline rendering is part of the wallpaper's own sound processing.
-      if (typeof context.resume !== 'function' || 'startRendering' in context) {
-        return connect.apply(this, arguments);
-      }
+      trackContext(context);
       if (this.mediaElement instanceof HTMLMediaElement && !routedMedia.has(this.mediaElement)) {
         routedMedia.add(this.mediaElement);
         syncMedia(this.mediaElement);
+      }
+      // Offline rendering is part of the wallpaper's own sound processing.
+      // The routed mark above still applies: this element's output now goes
+      // through the page's graph (offline or live), so its own volume must
+      // stop being scaled by the master level here (the graph path owns it).
+      if (typeof context.resume !== 'function' || 'startRendering' in context) {
+        return connect.apply(this, arguments);
       }
       if (destination && destination === context.destination) {
         let master = masterNodes.get(context);
@@ -80,9 +1163,22 @@
           master.gain.value = paused ? 0 : masterVolume;
           connect.call(master, destination);
           masterNodes.set(context, master);
+          masterContexts.add(masterContextRef(context));
           context.addEventListener('statechange', () => {
-            if (context.state === 'closed') masterNodes.delete(context);
+            if (context.state === 'closed') {
+              masterNodes.delete(context);
+              for (const ref of [...masterContexts]) {
+                const target = derefMasterContext(ref);
+                if (!target || target === context) masterContexts.delete(ref);
+              }
+            }
           });
+        }
+        // A context created or resumed while paused must not sound: suspend it now (the
+        // pause-time sweep over masterNodes only sees contexts that existed back then).
+        if (paused && context.state === 'running') {
+          addSuspendedContext(context);
+          callHostSuspend(context).catch(() => {});
         }
         connect.call(this, master, ...ports);
         return destination;
@@ -94,15 +1190,88 @@
       return master ? disconnect.call(this, master, ...ports) : disconnect.apply(this, arguments);
     };
   }
-  function syncMasterNodes() {
-    for (const master of masterNodes.values()) master.gain.value = paused ? 0 : masterVolume;
+  // Contexts constructed while paused start suspended (and are resumed on unpause with the
+  // others), instead of only being caught if they ever connect to the destination.
+  for (const name of ['AudioContext', 'webkitAudioContext']) {
+    const Ctor = window[name];
+    if (typeof Ctor !== 'function') continue;
+    try {
+      const wrapped = function (...args) {
+        // `new.target` forwarded: a subclass of the wrapped constructor gets
+        // instances with the subclass prototype (and its fields/methods), not
+        // plain `Ctor` instances with the subclass silently dropped.
+        if (!new.target) throw new TypeError("AudioContext constructor requires 'new'");
+        const ctx = Reflect.construct(Ctor, args, new.target);
+        trackContext(ctx);
+        if (paused && ctx.state === 'running') {
+          addSuspendedContext(ctx);
+          callHostSuspend(ctx).catch(() => {});
+        }
+        return ctx;
+      };
+      wrapped.prototype = Ctor.prototype;
+      window[name] = wrapped;
+    } catch {}
   }
-  window.__truongpaper_set_volume = (level) => {
+  // Suspend/resume symmetry: a page `ctx.resume()` while host-paused must
+  // not start the context sounding mid-pause, and a page `ctx.suspend()`
+  // while host-paused records the page's intent to stay suspended — the
+  // host thaw resumes exactly its own suspended set minus the
+  // page-suspended records (`pageSuspendedContexts`), so a context the
+  // page suspended during the pause stays suspended after it. A page
+  // `resume()` while paused is a deferred intent (no-op now, tracked by
+  // clearing the page record and joining the host set the thaw resumes).
+  // Wrapped per constructor prototype (the `webkit` prototype can be a
+  // distinct object); the marker keeps a double-install inert.
+  for (const name of ['AudioContext', 'webkitAudioContext']) {
+    const Ctor = window[name];
+    const proto = Ctor && Ctor.prototype;
+    if (!proto) continue;
+    if (typeof proto.suspend === 'function' && !proto.suspend.__truongpaperWrapped) {
+      const nativeSuspend = proto.suspend;
+      const wrappedSuspend = function (...args) {
+        const result = nativeSuspend.apply(this, args);
+        if (paused && !hostSuspending) addPageSuspendedContext(this);
+        return result;
+      };
+      wrappedSuspend.__truongpaperWrapped = true;
+      try { proto.suspend = wrappedSuspend; } catch {}
+    }
+    if (typeof proto.resume !== 'function' || proto.resume.__truongpaperWrapped) continue;
+    const nativeResume = proto.resume;
+    const wrappedResume = function (...args) {
+      removePageSuspendedContext(this);
+      if (paused) {
+        // No-op for sounding now (mid-pause), but the page's resume intent
+        // is deferred to the thaw: join the host-suspended set so the
+        // thaw actually resumes this context.
+        addSuspendedContext(this);
+        return Promise.resolve();
+      }
+      return nativeResume.apply(this, args);
+    };
+    wrappedResume.__truongpaperWrapped = true;
+    try { proto.resume = wrappedResume; } catch {}
+  }
+  function syncMasterNodes() {
+    for (const context of liveMasterContexts()) {
+      const master = masterNodes.get(context);
+      if (master) master.gain.value = paused ? 0 : masterVolume;
+    }
+  }
+  defineHostControl('__truongpaper_set_volume', (token, level) => {
+    if (!hostToken || token !== hostToken) return;
     masterVolume = Math.min(1, Math.max(0, Number(level) || 0));
     for (const element of activeMedia) syncMedia(element);
     document.querySelectorAll('video, audio').forEach(syncMedia);
+    // A was-playing element removed while playing is parked OUT of
+    // `activeMedia` but keeps sounding while detached: the volume
+    // sweep must still reach it (the park itself is kept for the
+    // reinsertion resume intent).
+    for (const element of liveDetachedPlaying()) syncMedia(element);
     syncMasterNodes();
-  };
+    propagateVolumeToSubframes(masterVolume);
+  });
 
   function schedule(id, frame) {
     frame.handle = requestFrame((time) => {
@@ -128,85 +1297,1399 @@
     frames.delete(key);
   };
 
+  // Idle callbacks freeze with the page clock like rAF/timers: an
+  // unwrapped `requestIdleCallback` kept firing at the real rate while
+  // host-paused (the browser still considers a covered page idle).
+  // While paused the callback is only queued here (its native `timeout`
+  // option is not even handed to the platform yet, so the paused
+  // stretch does not consume the timeout budget — delivery timestamps
+  // stay on the frozen page clock); the thaw reschedules every queued
+  // entry natively, whose deadline is then wrapped onto the page clock
+  // (`wrapNativeIdleDeadline` below). Cancelling
+  // removes the queued entry (and its native handle, when scheduled).
+  // Without a native pair, queued entries flush through the captured
+  // native rAF with a synthetic deadline. The deadline is the frame's own
+  // budget: `timeRemaining()` counts down from the frame timestamp (the
+  // rAF callback argument, same timeline as the native performance clock)
+  // plus a 50ms budget, so a `while (deadline.timeRemaining() > 0)` work
+  // loop terminates against real elapsed time instead of spinning on a
+  // constant 50. The fallback also honors `options.timeout`: a timer
+  // armed at schedule time delivers with `didTimeout` set if no frame
+  // arrives first (a throttled rAF must not starve the callback forever).
+  // The timer is the native one (captured with the page-timer natives
+  // below): the wrapped page timers freeze/scale with the page clock,
+  // which would distort the timeout budget. Host pause unschedules the
+  // entry (timer cleared), and the thaw re-arms it, so a paused stretch
+  // does not consume the budget — matching the native path above.
+  // Every delivered deadline rides the PAGE clock (round-26): its
+  // `timeStamp` is page time and `timeRemaining()` counts down in page
+  // milliseconds (frozen while host-paused, scaled by the host rate),
+  // whether the platform supplied the deadline natively or the fallback
+  // frame/timeout synthesized it. The fallback's budget is the frame's
+  // page timestamp plus 50 page-ms.
+  function makeIdleDeadline(frameTime, didTimeout = false) {
+    let startReal = frameTime;
+    if (typeof startReal !== 'number' || !Number.isFinite(startReal)) {
+      try { startReal = realPerfNow(); } catch { startReal = 0; }
+    }
+    let startPage;
+    try { startPage = pageClock(startReal); } catch { startPage = startReal; }
+    if (typeof startPage !== 'number' || !Number.isFinite(startPage)) startPage = 0;
+    const deadlineAt = startPage + 50;
+    return {
+      timeStamp: startPage,
+      didTimeout: !!didTimeout,
+      timeRemaining() {
+        if (didTimeout) return 0;
+        let now;
+        try { now = pageClock(realPerfNow()); } catch { return 50; }
+        if (typeof now !== 'number' || !Number.isFinite(now)) return 50;
+        return Math.max(0, Math.min(50, deadlineAt - now));
+      },
+    };
+  }
+  // Wrap a platform IdleDeadline onto the page clock: `timeStamp` remaps
+  // through `pageClock` (falling back to the delivery instant's page
+  // time when the platform deadline carries none), `didTimeout` passes
+  // through, and `timeRemaining()` counts down from the page-time
+  // deadline (delivery page time plus the platform's remaining budget
+  // scaled through `pageClock`) against the live page clock — so it
+  // freezes while paused and scales with the host rate instead of
+  // ticking in real time.
+  function wrapNativeIdleDeadline(deadline) {
+    let nativeStamp = null;
+    try {
+      const ts = deadline ? deadline.timeStamp : undefined;
+      if (typeof ts === 'number' && Number.isFinite(ts)) nativeStamp = ts;
+    } catch {}
+    let deliveryReal = null;
+    try { deliveryReal = realPerfNow(); } catch {}
+    let deliveryPage;
+    try { deliveryPage = pageClock(deliveryReal); } catch { deliveryPage = deliveryReal; }
+    if (typeof deliveryPage !== 'number' || !Number.isFinite(deliveryPage)) deliveryPage = 0;
+    let timeStamp;
+    try { timeStamp = nativeStamp !== null ? pageClock(nativeStamp) : deliveryPage; } catch { timeStamp = deliveryPage; }
+    if (typeof timeStamp !== 'number' || !Number.isFinite(timeStamp)) timeStamp = deliveryPage;
+    let didTimeout = false;
+    try { didTimeout = !!(deadline && deadline.didTimeout); } catch {}
+    let remainingAtDelivery = null;
+    try {
+      if (deadline && typeof deadline.timeRemaining === 'function') {
+        const remaining = Number(deadline.timeRemaining());
+        if (Number.isFinite(remaining)) remainingAtDelivery = remaining;
+      }
+    } catch {}
+    let deadlinePage;
+    if (remainingAtDelivery !== null) {
+      let scaled = remainingAtDelivery;
+      try {
+        const mapped = pageClock((typeof deliveryReal === 'number' ? deliveryReal : 0) + remainingAtDelivery) - deliveryPage;
+        if (typeof mapped === 'number' && Number.isFinite(mapped) && mapped >= 0) scaled = mapped;
+      } catch {}
+      deadlinePage = deliveryPage + scaled;
+    } else {
+      deadlinePage = timeStamp + 50;
+    }
+    return {
+      timeStamp,
+      didTimeout,
+      timeRemaining() {
+        if (didTimeout) return 0;
+        let now;
+        try { now = pageClock(realPerfNow()); } catch { return Math.max(0, deadlinePage - deliveryPage); }
+        if (typeof now !== 'number' || !Number.isFinite(now)) return Math.max(0, deadlinePage - deliveryPage);
+        return Math.max(0, deadlinePage - now);
+      },
+    };
+  }
+  // Cancel an entry's fallback timeout (if armed), invalidating any
+  // already-queued timeout task via the generation counter.
+  function clearIdleTimeout(entry) {
+    entry.timeoutGeneration = (entry.timeoutGeneration || 0) + 1;
+    if (entry.timeoutHandle !== null && entry.timeoutHandle !== undefined) {
+      const handle = entry.timeoutHandle;
+      entry.timeoutHandle = null;
+      try { if (typeof realClearTimeout === 'function') realClearTimeout(handle); } catch {}
+    }
+  }
+  function scheduleIdleViaFrame(id, entry) {
+    if (entry.scheduled || paused) return;
+    entry.scheduled = true;
+    entry.viaFrame = true;
+    entry.handle = requestFrame((time) => {
+      entry.scheduled = false;
+      entry.handle = null;
+      clearIdleTimeout(entry); // the frame won the race with the timeout
+      if (paused) return; // stale delivery: stay queued for the thaw
+      if (!idleCallbacks.delete(id)) return;
+      entry.callback.call(window, makeIdleDeadline(time, false));
+    });
+    let timeoutMs = null;
+    try {
+      const t = entry.options ? Number(entry.options.timeout) : NaN;
+      if (Number.isFinite(t) && t >= 0) timeoutMs = t;
+    } catch {}
+    let hasRealTimer = false;
+    try { hasRealTimer = typeof realSetTimeout === 'function'; } catch {}
+    if (timeoutMs !== null && hasRealTimer) {
+      const generation = (entry.timeoutGeneration = (entry.timeoutGeneration || 0) + 1);
+      try {
+        entry.timeoutHandle = realSetTimeout(() => {
+          if (entry.timeoutGeneration !== generation) return; // stale/superseded
+          entry.timeoutHandle = null;
+          entry.scheduled = false;
+          if (entry.handle !== null && entry.handle !== undefined) {
+            try { cancelFrame(entry.handle); } catch {}
+          }
+          entry.handle = null;
+          if (paused) return; // stay queued: the thaw reschedules + re-arms
+          if (!idleCallbacks.delete(id)) return;
+          entry.callback.call(window, makeIdleDeadline(undefined, true));
+        }, timeoutMs);
+      } catch {
+        entry.timeoutHandle = null;
+      }
+    }
+  }
+  function scheduleIdle(id, entry) {
+    if (entry.scheduled || paused) return;
+    if (!nativeRequestIdle) {
+      scheduleIdleViaFrame(id, entry);
+      return;
+    }
+    entry.scheduled = true;
+    entry.viaFrame = false;
+    try {
+      entry.handle = nativeRequestIdle((deadline) => {
+        entry.scheduled = false;
+        entry.handle = null;
+        if (paused) return; // stale delivery: stay queued for the thaw
+        if (!idleCallbacks.delete(id)) return;
+        entry.callback.call(window, wrapNativeIdleDeadline(deadline));
+      }, entry.options);
+    } catch {
+      entry.scheduled = false;
+      entry.handle = null;
+      scheduleIdleViaFrame(id, entry);
+    }
+  }
+  function unscheduleIdle(entry) {
+    clearIdleTimeout(entry);
+    if (!entry.scheduled) return;
+    entry.scheduled = false;
+    const handle = entry.handle;
+    entry.handle = null;
+    try {
+      if (entry.viaFrame) {
+        if (handle !== null && handle !== undefined) cancelFrame(handle);
+      } else if (nativeCancelIdle && handle !== null && handle !== undefined) {
+        nativeCancelIdle(handle);
+      }
+    } catch {}
+  }
+  window.requestIdleCallback = (callback, options) => {
+    if (typeof callback !== 'function') {
+      // Mirror the rAF delegate: the native pair throws its own TypeError.
+      if (nativeRequestIdle) return nativeRequestIdle(callback, options);
+      throw new TypeError("Failed to execute 'requestIdleCallback' on 'Window': parameter 1 is not of type 'Function'.");
+    }
+    const id = ++nextIdleId;
+    const entry = { callback, options, handle: null, scheduled: false, viaFrame: false, timeoutHandle: null, timeoutGeneration: 0 };
+    idleCallbacks.set(id, entry);
+    if (!paused) scheduleIdle(id, entry);
+    return id;
+  };
+  window.cancelIdleCallback = (id) => {
+    const key = Number(id);
+    const entry = idleCallbacks.get(key);
+    if (!entry) return;
+    idleCallbacks.delete(key);
+    unscheduleIdle(entry);
+  };
+
   function pauseMedia(element) {
+    noteMediaConnected(element);
+    // The NamedNodeMap wrap must install on THIS path too, not only in
+    // `trackMedia`: a sweep-only element (reached via the document query
+    // in the host-pause sweep, never through `play`/`trackMedia`) escapes
+    // the map-form src reset otherwise, and the thaw replays its new
+    // resource. Same for its `<source>` children's maps (parent clear).
+    // Installed before the paused/ended early-out so every sweep visit
+    // ensures the maps even when no intent is recorded this time.
+    wrapAttrMap(element);
+    wrapChildSourceAttrMaps(element);
     if (element.paused || element.ended) return;
-    playingMedia.add(element);
+    // Intent recorded here (possibly via the sweep's document query,
+    // for an element `trackMedia` never saw): its resets — `emptied`
+    // included — must be able to withdraw this intent.
+    ensureMediaEventListeners(element);
+    recordDeferredPlay(element);
     pause.call(element);
   }
 
-  function pauseAnimations() {
-    for (const animation of document.getAnimations()) {
-      // The host's reveal must still finish when applying a paused wallpaper.
-      if (animation.playState !== 'running' || animation.id === 'truongpaper-reveal') continue;
+  // `document.getAnimations()` excludes animations targeting shadow-tree
+  // content, so also walk every wired (open) shadow root's own animations.
+  // Closed roots are unreachable here (no script can hold them except through
+  // the `attachShadow` wrap below) — documented residual.
+  // Drops wired roots whose host is no longer in the document (a removed
+  // subtree's animations must stop being walked, and the root must become
+  // collectable). The shared MutationObserver also observes the document,
+  // so it is never disconnected wholesale for one root; instead the pruned
+  // root is unobserved where the engine supports it (below), its host's
+  // scan mark is forgotten for re-insertion, and queued records are drained
+  // through the scan rather than discarded.
+  function pruneDisconnectedShadowRoots() {
+    // Closed audio contexts held in `suspendedContexts` must not accumulate
+    // for as long as the page stays paused (strong refs): drop them on
+    // every sweep — this prune runs from the observer and animation sweeps.
+    liveSuspendedContexts();
+    // Tracked media whose element left the document drops out of the
+    // resume/volume sets on every sweep (see `dropRemovedMediaNodes`).
+    try { pruneDetachedMedia(); } catch {}
+    for (const root of [...wiredShadowRoots]) {
+      let host = null;
+      try { host = wiredShadowHosts.get(root) ?? root.host ?? null; } catch {}
+      if (host && host.isConnected === false) {
+        wiredShadowRoots.delete(root);
+        wiredShadowHosts.delete(root);
+        // Remove this root's listeners (stable refs recorded at wiring)
+        // before forgetting it: a re-wire must not stack duplicates, and a
+        // root the page keeps alive must not keep driving this preload.
+        try {
+          const handlers = wiredShadowHandlers.get(root);
+          if (handlers) {
+            root.removeEventListener('play', handlers.onPlay, true);
+            root.removeEventListener('animationstart', handlers.onShadowAnimation, true);
+            root.removeEventListener('transitionrun', handlers.onShadowAnimation, true);
+            wiredShadowHandlers.delete(root);
+          }
+        } catch {}
+        // Forget the host's scan mark *and its ancestors'* so a later
+        // re-insertion (moved subtree) is scanned and re-wired instead of
+        // skipped at the first scan-marked ancestor: the scan only descends
+        // through unmarked nodes, so unmarking just the host left a pruned
+        // nested host unreachable under a marked ancestor. The parent chain
+        // ends at the detached root (or hops a shadow root to its host).
+        try {
+          let anc = host;
+          while (anc) {
+            scannedNodes.delete(anc);
+            anc = anc.parentNode ?? anc.host ?? null;
+          }
+        } catch {}
+        // Stop observing the pruned root where the engine supports per-target
+        // unobserve (MutationObserver.unobserve, modern Chrome/WebView2;
+        // feature-detected): the shared observer otherwise keeps the
+        // detached root alive and delivering records. Where unavailable the
+        // root stays observed (documented residual, bounded by the shadow
+        // roots ever created) but is no longer wired or walked.
+        try {
+          if (shadowObserver && typeof shadowObserver.unobserve === 'function') shadowObserver.unobserve(root);
+        } catch {}
+      }
+    }
+    // Drain queued records *through the scan* instead of discarding them:
+    // takeRecords() alone dropped insertions queued before this prune (a new
+    // shadow host that would then never be scanned or wired).
+    try {
+      const queued = shadowObserver?.takeRecords();
+      if (queued && scanForShadowRootsFn) {
+        // Batch-shared dedupe sets (as in the observer callback): a subtree
+        // reachable through several drained records — or through a record's
+        // target and its `addedNodes` — is walked once.
+        const drainQueued = new Set();
+        const drainSeen = new Set();
+        for (const record of queued) {
+          // A media element removed *itself* (or inside a removed
+          // subtree) leaves the resume sets here too, not only in the
+          // observer callback below.
+          try { dropRemovedMediaNodes(record.removedNodes); } catch {}
+          // Drained records run the observer callback's other per-record
+          // work too, or takes through this prune would lose it: a
+          // `<source>` add/remove under a media element resets that
+          // element's deferred play (unconditionally, like the other
+          // resource resets, so detached parks are withdrawn too).
+          if (typeof HTMLSourceElement !== 'undefined'
+              && record.target instanceof HTMLMediaElement) {
+            for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
+              if (node instanceof HTMLSourceElement) {
+                scheduleAsyncResetClear(record.target);
+                wrapSourceAttrMap(node, record.target);
+              }
+            }
+          }
+          // A reinsertion drained here restores parked resume intent
+          // (after this record's removal/source handling, in order).
+          try { restoreDetachedMediaNodes(record.addedNodes); } catch {}
+          // Target scan too (see the observer callback): a declarative
+          // shadow root attaching to an already-scanned host queues no
+          // `addedNodes` under it, so a drain through `addedNodes` alone
+          // would lose it exactly like the callback used to.
+          try { scanForShadowRootsFn(record.target, drainQueued); } catch {}
+          try { syncInsertedSubframes(record.target, drainSeen); } catch {}
+          for (const node of record.addedNodes ?? []) {
+            scanForShadowRootsFn(node, drainQueued);
+            // Subframe insertion sync (after the scan wires any shadow
+            // roots in the subtree, so shadow-tree iframes are found).
+            try { syncInsertedSubframes(node, drainSeen); } catch {}
+          }
+        }
+      }
+    } catch {}
+  }
+
+  function collectAnimations() {
+    pruneDisconnectedShadowRoots();
+    const all = new Set(document.getAnimations());
+    for (const root of wiredShadowRoots) {
       try {
-        animation.pause();
-        runningAnimations.add(animation);
+        if (typeof root.getAnimations === 'function') {
+          for (const animation of root.getAnimations()) all.add(animation);
+        }
+      } catch {}
+    }
+    // Detached parked media subtrees: their WAAPI animations keep
+    // advancing off-DOM and document.getAnimations() may miss them, so
+    // collect from the parked elements themselves (pause sweep reach).
+    try {
+      for (const el of [...liveDetachedPlaying(), ...liveDetachedResumes()]) {
+        try { for (const a of el.getAnimations?.() ?? []) all.add(a); } catch {}
+        try { el.querySelectorAll?.('*').forEach?.((n) => { try { for (const a of n.getAnimations?.() ?? []) all.add(a); } catch {} }); } catch {}
+      }
+    } catch {}
+    return [...all];
+  }
+
+  // Page-pause isolation for animations (mirrors media: the overridden
+  // `media.pause` deletes from `playingMedia`): when the host pauses an
+  // animation, wrap that instance's `pause` so a later PAGE-initiated pause
+  // during the host pause removes it from `runningAnimations` and the thaw
+  // cannot resurrect the page's own pause. Host pauses go through the
+  // captured native `pause` directly, never the wrapper. Wrappers are
+  // restored at thaw, so later page play()/host cycles re-wrap afresh.
+  // Residual: an animation object that refuses own-property wrapping (and
+  // a page pause issued through a reference obtained before wrapping while
+  // the object was never host-paused) keeps the unfixed replay behaviour.
+  const wrappedAnimations = new Map();
+  function wrapAnimationPause(animation) {
+    if (!animation || wrappedAnimations.has(animation) || typeof animation.pause !== 'function') return;
+    const nativePause = animation.pause;
+    let ownPause;
+    try { ownPause = Object.getOwnPropertyDescriptor(animation, 'pause'); } catch {}
+    const wrapper = function (...args) {
+      runningAnimations.delete(animation);
+      return nativePause.apply(this, args);
+    };
+    try {
+      Object.defineProperty(animation, 'pause', { configurable: true, writable: true, value: wrapper });
+    } catch {
+      try { animation.pause = wrapper; } catch {}
+    }
+    let installed = false;
+    try { installed = animation.pause === wrapper; } catch {}
+    if (!installed) return;
+    // `timeline`/`startTime`/`currentTime` assignment traps: writing
+    // any of them while host-paused can restart the animation
+    // immediately (a fresh startTime/currentTime on a paused/idle
+    // animation plays it) at the wrong rate, and WAAPI seeks fire no
+    // `animationstart` for the sweep to catch. Trap the setters on the
+    // instance: delegate natively, then re-pause + rate-sync while
+    // paused (the thaw replays via `runningAnimations`). Removed
+    // again at thaw below.
+    const timingTraps = {};
+    for (const prop of ['timeline', 'startTime', 'currentTime']) {
+      try {
+        let desc = null;
+        let obj = animation;
+        while (obj && !desc) {
+          desc = Object.getOwnPropertyDescriptor(obj, prop);
+          obj = Object.getPrototypeOf(obj);
+        }
+        if (!desc || typeof desc.set !== 'function') continue;
+        const nativeGet = desc.get;
+        const nativeSet = desc.set;
+        const getter = function () { return nativeGet ? nativeGet.call(this) : undefined; };
+        const setter = function (value) {
+          nativeSet.call(this, value);
+          if (paused) {
+            syncAnimationRate(animation);
+            if (animation.playState === 'running') {
+              try { hostPauseAnimation(animation); } catch {}
+            }
+          }
+        };
+        Object.defineProperty(animation, prop, {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get: getter,
+          set: setter,
+        });
+        const own = Object.getOwnPropertyDescriptor(animation, prop);
+        if (own && own.get === getter) timingTraps[prop] = getter;
+      } catch {}
+    }
+    wrappedAnimations.set(animation, { nativePause, ownPause, wrapper, timingTraps });
+  }
+  function unwrapAnimationPauses() {
+    for (const [animation, record] of wrappedAnimations) {
+      // Only unwrap when the CURRENT own `pause` is still the wrapper
+      // this preload installed (descriptor value identical): a page
+      // replacement installed during the pause must survive the thaw
+      // instead of being blindly deleted/restored over.
+      let ownPauseNow;
+      let isOwnWrapper = false;
+      try {
+        ownPauseNow = Object.getOwnPropertyDescriptor(animation, 'pause');
+        isOwnWrapper = !!ownPauseNow && 'value' in ownPauseNow && ownPauseNow.value === record.wrapper;
+      } catch {}
+      if (isOwnWrapper) {
+        try {
+          if (record.ownPause) Object.defineProperty(animation, 'pause', record.ownPause);
+          else delete animation.pause;
+        } catch {
+          try { if (record.ownPause && 'value' in record.ownPause) animation.pause = record.ownPause.value; } catch {}
+        }
+      }
+      // Drop the timing traps installed by `wrapAnimationPause` (only
+      // ours — a page replacement of the accessor is left alone).
+      try {
+        for (const prop of Object.keys(record.timingTraps ?? {})) {
+          const own = Object.getOwnPropertyDescriptor(animation, prop);
+          if (own && own.get === record.timingTraps[prop]) delete animation[prop];
+        }
+      } catch {}
+    }
+    wrappedAnimations.clear();
+  }
+  function hostPauseAnimation(animation) {
+    wrapAnimationPause(animation);
+    const record = wrappedAnimations.get(animation);
+    const nativePause = record ? record.nativePause : animation.pause;
+    nativePause.call(animation);
+    runningAnimations.add(animation);
+  }
+
+  // Inline-SVG SMIL (`<animate>`, `<animateTransform>`, `<animateMotion>`,
+  // `<set>`) is not part of `document.getAnimations()` and has no
+  // `animationstart` event, so the WAAPI/CSS sweeps below never see it: a
+  // paused wallpaper's SMIL kept pumping. SMIL timelines are per-SVG-root:
+  // `SVGSVGElement.pauseAnimations()` freezes the timeline,
+  // `unpauseAnimations()` resumes it, and `getCurrentTime()`/
+  // `setCurrentTime(t)` read/restore its clock. There is no SMIL playback-rate
+  // setter, so a host rate is applied by stepping `setCurrentTime` forward
+  // by the elapsed wall time beyond what the timeline itself advances
+  // (`dt * (rate - 1)`, `syncSmilRateStepper` below) — best-effort only.
+  // Only timelines the host itself paused are recorded (a page-paused SVG is
+  // left alone), mirroring `runningAnimations`.
+  const hostPausedSmil = new Map();
+  // Internal token for host-initiated SMIL pauses (mirrors the AudioContext
+  // host-suspend token): `pauseSmilAnimations` calls the (wrapped)
+  // `svg.pauseAnimations()` while host-paused, and the wrap below must not
+  // mistake those host pauses for a PAGE pause clearing the host record.
+  let hostPausingSmil = false;
+  function callHostPauseAnimations(svg) {
+    const previous = hostPausingSmil;
+    hostPausingSmil = true;
+    try { return svg.pauseAnimations(); } finally { hostPausingSmil = previous; }
+  }
+  let smilRateHandle = null;
+  let smilRateLast = null;
+  function collectSmilSvgs() {
+    const svgs = [];
+    const seen = new Set();
+    const usable = (svg) => svg && typeof svg.pauseAnimations === 'function';
+    // Dedupe by element identity: an element parked in BOTH detached sets
+    // (or reachable as a parked element and as another parked subtree's
+    // descendant, or via document and a shadow root) must appear once —
+    // a duplicate would make the rate stepper apply `dt * (rate - 1)`
+    // twice per frame to that timeline.
+    const pushSvg = (svg) => {
+      if (!usable(svg) || seen.has(svg)) return;
+      seen.add(svg);
+      svgs.push(svg);
+    };
+    try { document.querySelectorAll?.('svg')?.forEach?.(pushSvg); } catch {}
+    for (const root of [...wiredShadowRoots]) {
+      try { root.querySelectorAll?.('svg')?.forEach?.(pushSvg); } catch {}
+    }
+    try {
+      for (const el of [...liveDetachedPlaying(), ...liveDetachedResumes()]) {
+        if (usable(el) && el.localName === 'svg') pushSvg(el);
+        el.querySelectorAll?.('svg')?.forEach?.(pushSvg);
+      }
+    } catch {}
+    return svgs;
+  }
+  function pauseSmilAnimations() {
+    for (const svg of collectSmilSvgs()) {
+      if (hostPausedSmil.has(svg)) {
+        // Already recorded as host-paused — but if the timeline is in
+        // fact running (the page unpaused it through a path the
+        // prototype wrap could not see), re-pause it here so a sweep
+        // still catches the escape instead of skipping it forever.
+        try {
+          const isPaused = typeof svg.animationsPaused === 'function' ? svg.animationsPaused() : true;
+          if (!isPaused) {
+            try {
+              const cur = typeof svg.getCurrentTime === 'function' ? svg.getCurrentTime() : undefined;
+              if (typeof cur === 'number' && Number.isFinite(cur)) hostPausedSmil.set(svg, cur);
+            } catch {}
+            callHostPauseAnimations(svg);
+          }
+        } catch {}
+        continue;
+      }
+      try {
+        if (typeof svg.animationsPaused === 'function' && svg.animationsPaused()) continue;
+        let svgTime = 0;
+        try { svgTime = typeof svg.getCurrentTime === 'function' ? svg.getCurrentTime() : 0; } catch {}
+        callHostPauseAnimations(svg);
+        hostPausedSmil.set(svg, svgTime);
+      } catch {}
+    }
+  }
+  function resumeSmilAnimations() {
+    for (const [svg, svgTime] of [...hostPausedSmil]) {
+      // The record is dropped only after a successful unpause (below):
+      // deleting it up front lost it forever when `setCurrentTime` /
+      // `unpauseAnimations` threw, leaving the timeline paused with no
+      // record for a later thaw to retry.
+      try {
+        // Respect a page seek made while paused: the timeline's current
+        // time is authoritative (the recorded pre-pause time is only the
+        // fallback for engines/fakes that cannot report it), so a
+        // `setCurrentTime` seek during the pause survives the thaw
+        // instead of being overwritten by the frozen snapshot.
+        let targetTime = svgTime;
+        try {
+          if (typeof svg.getCurrentTime === 'function') {
+            const currentTime = svg.getCurrentTime();
+            if (typeof currentTime === 'number' && Number.isFinite(currentTime)) targetTime = currentTime;
+          }
+        } catch {}
+        if (typeof svg.setCurrentTime === 'function') svg.setCurrentTime(targetTime);
+        if (typeof svg.unpauseAnimations === 'function') svg.unpauseAnimations();
+        hostPausedSmil.delete(svg);
+      } catch {}
+    }
+    try { syncSmilRateStepper(); } catch {}
+  }
+  // A page `unpauseAnimations()` while host-paused must not resume SMIL:
+  // delegate natively, then immediately re-pause and keep the timeline
+  // recorded for the thaw (at its current, possibly page-seeked, time).
+  // The thaw's own `unpauseAnimations()` runs with `paused` already
+  // cleared, so it passes through (its record is dropped right after).
+  // `setCurrentTime` seeks while paused update the record in step, so
+  // the thaw resumes from the seeked time (see `resumeSmilAnimations`,
+  // which drops a record only after its unpause succeeds).
+  // Symmetrically, a page `pauseAnimations()` while host-paused is the
+  // page's own pause intent and wins over the host record: clear it, so
+  // the thaw cannot unpause a timeline the page itself paused (host
+  // pauses go through `callHostPauseAnimations`, never this wrap's
+  // clear). The unpause wrap also re-syncs the SMIL rate stepper: the
+  // stepper self-terminates when every timeline is paused, so a later
+  // page unpause would otherwise run at 1x despite an active host rate.
+  try {
+    const SvgElementCtor = typeof SVGSVGElement !== 'undefined' ? SVGSVGElement : window.SVGSVGElement;
+    if (SvgElementCtor && SvgElementCtor.prototype) {
+      const nativePauseAnimations = SvgElementCtor.prototype.pauseAnimations;
+      const nativeUnpauseAnimations = SvgElementCtor.prototype.unpauseAnimations;
+      if (typeof nativeUnpauseAnimations === 'function'
+          && !nativeUnpauseAnimations.__truongpaperWrapped) {
+        const wrappedUnpauseAnimations = function (...args) {
+          const result = nativeUnpauseAnimations.apply(this, args);
+          if (paused) {
+            try {
+              let currentTime;
+              try {
+                currentTime = typeof this.getCurrentTime === 'function' ? this.getCurrentTime() : undefined;
+              } catch {}
+              if (typeof nativePauseAnimations === 'function') nativePauseAnimations.apply(this);
+              else if (typeof this.pauseAnimations === 'function') callHostPauseAnimations(this);
+              if (typeof currentTime === 'number' && Number.isFinite(currentTime)) {
+                hostPausedSmil.set(this, currentTime);
+              } else if (!hostPausedSmil.has(this)) {
+                hostPausedSmil.set(this, 0);
+              }
+            } catch {}
+          }
+          try { syncSmilRateStepper(); } catch {}
+          return result;
+        };
+        wrappedUnpauseAnimations.__truongpaperWrapped = true;
+        SvgElementCtor.prototype.unpauseAnimations = wrappedUnpauseAnimations;
+      }
+      if (typeof nativePauseAnimations === 'function'
+          && !nativePauseAnimations.__truongpaperWrapped) {
+        const wrappedPauseAnimations = function (...args) {
+          const result = nativePauseAnimations.apply(this, args);
+          if (paused && !hostPausingSmil) hostPausedSmil.delete(this);
+          return result;
+        };
+        wrappedPauseAnimations.__truongpaperWrapped = true;
+        SvgElementCtor.prototype.pauseAnimations = wrappedPauseAnimations;
+      }
+      if (typeof SvgElementCtor.prototype.setCurrentTime === 'function'
+          && !SvgElementCtor.prototype.setCurrentTime.__truongpaperWrapped) {
+        const nativeSetCurrentTime = SvgElementCtor.prototype.setCurrentTime;
+        const wrappedSetCurrentTime = function (...args) {
+          const result = nativeSetCurrentTime.apply(this, args);
+          if (paused && hostPausedSmil.has(this)
+              && typeof args[0] === 'number' && Number.isFinite(args[0])) {
+            hostPausedSmil.set(this, args[0]);
+          }
+          return result;
+        };
+        wrappedSetCurrentTime.__truongpaperWrapped = true;
+        SvgElementCtor.prototype.setCurrentTime = wrappedSetCurrentTime;
+      }
+    }
+  } catch {}
+  // Rate-stepping loop for SMIL (see above): driven by the captured native
+  // rAF (not the wrapped page clock, which freezes/scales page callbacks —
+  // the step must measure wall time), self-terminating while paused, at
+  // rate 1, or when no SMIL SVG remains. Started only when an SVG with SMIL
+  // pause support exists; re-checked from the resume path, the rate-change
+  // path in `__truongpaper_apply_web_adjustments`, the mutation observer
+  // (a newly inserted `<svg>` while a rate is active), and the page
+  // `unpauseAnimations()` wrap (a page unpause after the stepper
+  // self-terminated on all-paused timelines).
+  function syncSmilRateStepper() {
+    if (paused || rate === 1) { smilRateLast = null; return; }
+    if (smilRateHandle !== null) return;
+    if (!collectSmilSvgs().length) return;
+    const step = (time) => {
+      smilRateHandle = null;
+      if (paused || rate === 1) { smilRateLast = null; return; }
+      const svgs = collectSmilSvgs().filter((svg) => {
+        try { return !(typeof svg.animationsPaused === 'function' && svg.animationsPaused()); }
+        catch { return true; }
+      });
+      if (!svgs.length) { smilRateLast = null; return; }
+      if (smilRateLast !== null && typeof time === 'number') {
+        const dt = (time - smilRateLast) / 1000;
+        // Sub-second only: a long gap (hidden tab, throttled rAF) must not
+        // teleport every SMIL timeline.
+        if (dt > 0 && dt < 1) {
+          for (const svg of svgs) {
+            try {
+              if (typeof svg.getCurrentTime === 'function' && typeof svg.setCurrentTime === 'function') {
+                svg.setCurrentTime(svg.getCurrentTime() + dt * (rate - 1));
+              }
+            } catch {}
+          }
+        }
+      }
+      smilRateLast = typeof time === 'number' ? time : null;
+      smilRateHandle = requestFrame(step);
+    };
+    smilRateHandle = requestFrame(step);
+  }
+
+  function pauseAnimations() {
+    // SMIL timelines first (not in `getAnimations()`; see above).
+    try { pauseSmilAnimations(); } catch {}
+    for (const animation of collectAnimations()) {
+      // The host's reveal must still finish when applying a paused wallpaper.
+      if (animation.id === 'truongpaper-reveal') continue;
+      try {
+        if (animation.playState === 'running') {
+          hostPauseAnimation(animation);
+        } else {
+          // Idle/finished (and page-paused) animations are not tracked
+          // for replay, but they still need their seek traps: a
+          // `currentTime`/`startTime`/`timeline` assignment while
+          // paused restarts one natively with no sweep to catch it.
+          // Wrapping installs those traps (and the page-pause
+          // interceptor); a seek-restart then host-pauses + tracks it
+          // through the trap, and the thaw unwraps it again.
+          wrapAnimationPause(animation);
+        }
       } catch {}
     }
   }
 
-  document.addEventListener('play', (event) => {
-    if (!(event.target instanceof HTMLMediaElement)) return;
-    trackMedia(event.target);
-    if (paused) pauseMedia(event.target);
-  }, true);
+  // Animations created through WAAPI while paused would start running (the pause-time
+  // sweep and the animationstart listener only catch CSS-driven ones): pause them on
+  // creation and let the resume path play them again.
+  if (typeof Element !== 'undefined' && typeof Element.prototype.animate === 'function') {
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+      const animation = animate.apply(this, args);
+      if (animation && animation.id !== 'truongpaper-reveal') {
+        // Newly created WAAPI animations start at rate 1: apply the current playback
+        // rate at creation (the `animationstart` listener would only catch it later,
+        // and only for CSS-driven starts).
+        if (rate !== 1) syncAnimationRate(animation);
+        // The host's reveal exemption, as in the pause sweep: never freeze it.
+        if (paused && animation.playState === 'running') {
+          try {
+            hostPauseAnimation(animation);
+          } catch {}
+        } else if (paused) {
+          // Created idle/finished while paused: no replay tracking, but
+          // a later seek assignment must still be trapped.
+          try { wrapAnimationPause(animation); } catch {}
+        }
+      }
+      return animation;
+    };
+  }
+
+  // Direct WAAPI starts escape the sweeps above: `new Animation(...)` plays
+  // and `animation.play()`/`reverse()` on an existing (possibly host-paused)
+  // animation start it running while paused, at the wrong rate. Intercept
+  // the prototype starts: sync the rate, then pause immediately while
+  // paused (the resume path replays via `runningAnimations`). The reveal
+  // exemption matches the sweeps. Host resume calls `play()` only after
+  // `paused` clears, so this never fights the thaw.
+  //
+  // Rate sync is sign-aware: the native start just applied its own sign
+  // (`reverse()` negates the rate; `play()` resumes the current direction,
+  // which may be backward), so overwrite only the magnitude with the host
+  // rate, preserving that sign — writing `+rate` unconditionally flipped
+  // every reversed animation back to forward play.
+  if (typeof Animation !== 'undefined' && Animation.prototype) {
+    for (const name of ['play', 'reverse']) {
+      const nativeStart = Animation.prototype[name];
+      if (typeof nativeStart !== 'function') continue;
+      Animation.prototype[name] = function (...args) {
+        const result = nativeStart.apply(this, args);
+        if (this.id !== 'truongpaper-reveal') {
+          if (rate !== 1) {
+            try {
+              const nativeRate = this.playbackRate;
+              // `reverse()` on a zero rate lands at -1 natively; keep
+              // that direction instead of defaulting it forward.
+              const sign = nativeRate < 0 || (nativeRate === 0 && name === 'reverse') ? -1 : 1;
+              this.playbackRate = sign * rate;
+            } catch {}
+          }
+          if (paused && this.playState === 'running') {
+            try { hostPauseAnimation(this); } catch {}
+          } else if (paused) {
+            try { wrapAnimationPause(this); } catch {}
+          }
+        }
+        return result;
+      };
+    }
+    // `new Animation(...)` autoplays without ever calling `play()`: wrap
+    // the constructor so an animation created while paused starts paused
+    // (and at the host rate), instead of running until the async
+    // `animationstart` sweep catches it. `new.target` is forwarded so
+    // subclasses keep their prototype, mirroring the AudioContext wrap.
+    const NativeAnimation = Animation;
+    const WrappedAnimation = function (...args) {
+      if (!new.target) throw new TypeError("Animation constructor requires 'new'");
+      const animation = Reflect.construct(NativeAnimation, args, new.target);
+      if (animation && animation.id !== 'truongpaper-reveal') {
+        if (rate !== 1) syncAnimationRate(animation);
+        if (paused && animation.playState === 'running') {
+          try { hostPauseAnimation(animation); } catch {}
+        } else if (paused) {
+          try { wrapAnimationPause(animation); } catch {}
+        }
+      }
+      return animation;
+    };
+    WrappedAnimation.prototype = NativeAnimation.prototype;
+    try { Object.setPrototypeOf(WrappedAnimation, NativeAnimation); } catch {}
+    try { window.Animation = WrappedAnimation; } catch {}
+  }
+
+  // The media element a `play` event belongs to: inside a shadow tree `event.target`
+  // is retargeted to the host, so resolve through the composed path when available.
+  function mediaFromEvent(event) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+    return path.find((el) => el instanceof HTMLMediaElement) || null;
+  }
+  function onPlay(event) {
+    const element = mediaFromEvent(event);
+    if (!element) return;
+    trackMedia(element);
+    syncRate(element);
+    if (paused) pauseMedia(element);
+  }
+  document.addEventListener('play', onPlay, true);
   document.addEventListener('animationstart', () => { if (paused) pauseAnimations(); }, true);
   document.addEventListener('transitionrun', () => { if (paused) pauseAnimations(); }, true);
 
   // Playback speed and picture controls (Details panel), the same math as the video host.
   let rate = 1;
   const setRate = Object.getOwnPropertyDescriptor(media, 'playbackRate');
+  // Sign-aware rate sync: a reversed animation/media element (negative
+  // native rate) keeps its direction — only the magnitude follows the
+  // host rate. Writing `+rate` unconditionally flipped every reversed
+  // element back to forward play.
   function syncRate(element) {
     try {
-      if (setRate?.set) setRate.set.call(element, rate);
-      else element.playbackRate = rate;
+      let sign = 1;
+      try {
+        const current = setRate?.get ? setRate.get.call(element) : element.playbackRate;
+        if (current < 0) sign = -1;
+      } catch {}
+      if (setRate?.set) setRate.set.call(element, sign * rate);
+      else element.playbackRate = sign * rate;
     } catch {}
   }
-  document.addEventListener('play', (event) => {
-    if (event.target instanceof HTMLMediaElement) syncRate(event.target);
-  }, true);
+  let syncingAnimationRate = false;
+  function syncAnimationRate(animation) {
+    if (syncingAnimationRate) return;
+    try {
+      const sign = animation.playbackRate < 0 ? -1 : 1;
+      syncingAnimationRate = true;
+      try { animation.playbackRate = sign * rate; } finally { syncingAnimationRate = false; }
+    } catch {}
+  }
+  // Playback-rate setter traps: a script assignment to `playbackRate`
+  // while paused (or while a host rate is active) delegates natively, then
+  // re-syncs the magnitude to the host rate (sign preserved) — otherwise
+  // the assigned rate runs the element against the page clock until the
+  // next sweep. `syncRate` writes through the captured native descriptor
+  // (and `syncAnimationRate` under `syncingAnimationRate`), so neither
+  // re-enters its trap.
+  try {
+    if (setRate?.set && setRate.configurable) {
+      const nativeMediaRateSet = setRate.set;
+      Object.defineProperty(media, 'playbackRate', {
+        ...setRate,
+        set(value) {
+          nativeMediaRateSet.call(this, value);
+          if (paused || rate !== 1) syncRate(this);
+        },
+      });
+    }
+  } catch {}
+  try {
+    if (typeof Animation !== 'undefined' && Animation.prototype) {
+      let rateDesc = null;
+      let rateObj = Animation.prototype;
+      while (rateObj && !rateDesc) {
+        rateDesc = Object.getOwnPropertyDescriptor(rateObj, 'playbackRate');
+        rateObj = Object.getPrototypeOf(rateObj);
+      }
+      if (rateDesc && typeof rateDesc.set === 'function' && rateDesc.configurable) {
+        const nativeAnimRateGet = rateDesc.get;
+        const nativeAnimRateSet = rateDesc.set;
+        Object.defineProperty(Animation.prototype, 'playbackRate', {
+          configurable: true,
+          enumerable: rateDesc.enumerable,
+          get() { return nativeAnimRateGet ? nativeAnimRateGet.call(this) : undefined; },
+          set(value) {
+            nativeAnimRateSet.call(this, value);
+            if (!syncingAnimationRate && (paused || rate !== 1) && this.id !== 'truongpaper-reveal') {
+              try { syncAnimationRate(this); } catch {}
+            }
+          },
+        });
+      }
+    }
+  } catch {}
+  // Prototype-level seek traps for `currentTime`/`startTime`/`timeline`:
+  // the per-instance traps in `wrapAnimationPause` only exist on
+  // animations the sweeps/creation wraps have seen, so an idle/finished
+  // animation that was never swept (created before the preload, obtained
+  // without the wraps) could still be seek-restarted while paused.
+  // Trapping the prototype setters delegates natively, then re-pauses +
+  // rate-syncs while paused (the reveal is exempt, like the rate trap);
+  // on a wrapped instance this composes idempotently with its own trap
+  // (the second check sees an already-paused animation). Unpaused
+  // assignments pass through untouched, so the thaw still deletes only
+  // the per-instance traps.
+  try {
+    if (typeof Animation !== 'undefined' && Animation.prototype) {
+      for (const prop of ['currentTime', 'startTime', 'timeline']) {
+        let desc = null;
+        let obj = Animation.prototype;
+        while (obj && !desc) {
+          desc = Object.getOwnPropertyDescriptor(obj, prop);
+          obj = Object.getPrototypeOf(obj);
+        }
+        if (!desc || typeof desc.set !== 'function' || !desc.configurable) continue;
+        const nativeAnimTimingGet = desc.get;
+        const nativeAnimTimingSet = desc.set;
+        Object.defineProperty(Animation.prototype, prop, {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get() { return nativeAnimTimingGet ? nativeAnimTimingGet.call(this) : undefined; },
+          set(value) {
+            nativeAnimTimingSet.call(this, value);
+            if (paused && this.id !== 'truongpaper-reveal') {
+              try { syncAnimationRate(this); } catch {}
+              try {
+                if (this.playState === 'running') hostPauseAnimation(this);
+              } catch {}
+            }
+          },
+        });
+      }
+    }
+  } catch {}
+  // `updatePlaybackRate(rate)` changes an animation's rate without going
+  // through the `playbackRate` setter trap above: re-sync the magnitude to
+  // the host rate (sign preserved by `syncAnimationRate`) after it, while
+  // paused or a host rate is active. The reveal animation is exempt, like
+  // the setter trap.
+  try {
+    if (typeof Animation !== 'undefined' && Animation.prototype
+        && typeof Animation.prototype.updatePlaybackRate === 'function'
+        && !Animation.prototype.updatePlaybackRate.__truongpaperWrapped) {
+      const nativeUpdatePlaybackRate = Animation.prototype.updatePlaybackRate;
+      const wrappedUpdatePlaybackRate = function (...args) {
+        const result = nativeUpdatePlaybackRate.apply(this, args);
+        if (!syncingAnimationRate && (paused || rate !== 1) && this.id !== 'truongpaper-reveal') {
+          try { syncAnimationRate(this); } catch {}
+        }
+        return result;
+      };
+      wrappedUpdatePlaybackRate.__truongpaperWrapped = true;
+      Animation.prototype.updatePlaybackRate = wrappedUpdatePlaybackRate;
+    }
+  } catch {}
+  // Media inside shadow trees escapes the document listeners above: `play` does not
+  // reliably compose out of a shadow root, and retargeting hides the element anyway.
+  // Wire the same handler into shadow roots directly — via an `attachShadow` wrap for
+  // roots created after this preload ran, and a MutationObserver scan for roots that
+  // already exist (open roots only; a closed root no script can reach is unreachable
+  // here too, except in the one case the page itself hands the root to `attachShadow`
+  // through the wrap).
+  let shadowObserver = null;
+  // The scan function, assigned by the observer block below so the prune
+  // path (defined earlier) can drain queued records through it.
+  let scanForShadowRootsFn = null;
+  function wireShadowRoot(root) {
+    if (!root || typeof root.addEventListener !== 'function' || wiredShadowRoots.has(root)) return;
+    wiredShadowRoots.add(root);
+    try {
+      wiredShadowHosts.set(root, root.host ?? null);
+      if (root.host) closedShadowRoots.set(root.host, root);
+    } catch {}
+    root.addEventListener('play', onPlay, true);
+    // Animation/transition starts inside a shadow tree do not reliably
+    // compose out to the document listeners above: sweep this root's
+    // animations (pause while paused, current rate otherwise) directly.
+    const onShadowAnimation = () => {
+      if (paused) pauseAnimations();
+      if (rate !== 1) {
+        for (const a of collectAnimations()) {
+          if (a.id !== 'truongpaper-reveal') syncAnimationRate(a);
+        }
+      }
+    };
+    root.addEventListener('animationstart', onShadowAnimation, true);
+    root.addEventListener('transitionrun', onShadowAnimation, true);
+    // Stable refs for the prune path's removeEventListener (above).
+    wiredShadowHandlers.set(root, { onPlay, onShadowAnimation });
+    // A document-level observer cannot see insertions inside a shadow tree:
+    // observe this root too (its callback rescans recursively, below).
+    try { shadowObserver?.observe(root, { childList: true, subtree: true }); } catch {}
+  }
+  if (typeof Element !== 'undefined' && typeof Element.prototype.attachShadow === 'function') {
+    const attachShadow = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (init) {
+      const root = attachShadow.call(this, init);
+      wireShadowRoot(root);
+      return root;
+    };
+  }
+  // Installs the shared shadow/subframe observer once `documentElement`
+  // exists. At document-start injection it may not yet (the parser creates
+  // `<html>` after the preload runs): the old `if (document.documentElement)`
+  // guard then skipped this block permanently — no observer, no scan, shadow
+  // media/animations/iframes escaping sync forever. `wallpaper-stage.js`
+  // already retries for exactly this; mirror it: when the first attempt
+  // finds no root element, a `MutationObserver` on `document` (plus a
+  // DOMContentLoaded backstop) retries the install as soon as the element
+  // appears, exactly once. Roots wired through the `attachShadow` wrap
+  // before install are observed by the install itself.
+  let shadowObserverInstalled = false;
+  const installShadowObserver = () => {
+    if (shadowObserverInstalled || typeof MutationObserver !== 'function') return false;
+    const rootElement = document.documentElement;
+    if (!rootElement) return false;
+    shadowObserverInstalled = true;
+    // Recursive scan: `querySelectorAll` alone stays in the light DOM, so nested
+    // open roots (a shadow root inside a shadow root) were never wired. Walk
+    // each element's open shadow root as well; observing wired roots (above)
+    // covers later insertions inside them.
+    const scanForShadowRoots = (node, sharedQueued) => {
+      // Queue dedupe: mark every node seen *on enqueue* (whether it was
+      // already scan-marked or not) in a per-scan set, so a subtree
+      // reachable through several queued ancestors is walked once per
+      // scan instead of re-pushing its whole descendant list from every
+      // ancestor (the old push-on-pop shape) — O(n) per scan, and the
+      // pruned-host rewire pre-check below still runs on the first visit
+      // to each node. Iterative stack throughout (no recursion). The
+      // observer callback passes one shared set for the whole batch, so
+      // a subtree reachable through several records in that callback is
+      // also walked only once (batch-level dedupe across records).
+      const queued = sharedQueued ?? new Set();
+      const stack = [];
+      const enqueue = (el) => {
+        if (!el || (typeof el !== 'object' && typeof el !== 'function')) return;
+        if (queued.has(el)) return;
+        queued.add(el);
+        stack.push(el);
+      };
+      enqueue(node);
+      while (stack.length) {
+        const cur = stack.pop();
+        // Shadow check before the scanned-skip: re-inserting a pruned subtree
+        // deletes only its host's scan mark, so nested hosts below it are
+        // still scan-marked; checking (and re-wiring) their shadow roots
+        // first makes the re-insertion rewire the whole subtree. Already
+        // wired roots are left alone (and not re-walked).
+        try {
+          // Closed roots are null via `cur.shadowRoot`; the registry from
+          // the attachShadow wrap is the only way the scan can find them.
+          const root = cur.shadowRoot || closedShadowRoots.get(cur);
+          if (root) {
+            if (!wiredShadowRoots.has(root)) wireShadowRoot(root);
+            // Descend into already-wired roots too: a pruned nested host
+            // below a still-wired root only rewires when the scan reaches
+            // it through this root's elements.
+            enqueue(root);
+          }
+        } catch {}
+        if (!scannedNodes.has(cur)) {
+          scannedNodes.add(cur);
+        }
+        // Descend regardless of the scan mark: a shadow root keeps its
+        // mark even when nested hosts below it were pruned, and a scanned
+        // element ancestor must still recheck pruned hosts below it
+        // rather than stranding a re-inserted subtree's inner roots —
+        // the dedupe above is what bounds the walk, not a skip. Walk the
+        // child list directly (light children + this node's shadow
+        // elements via the enqueue above): `querySelectorAll('*')` per
+        // node re-scanned every descendant subtree on every visit.
+        try {
+          const kids = cur.children ?? cur.childNodes;
+          if (kids) for (const kid of kids) enqueue(kid);
+        } catch {}
+      }
+    };
+    scanForShadowRootsFn = scanForShadowRoots;
+    shadowObserver = new MutationObserver((records) => {
+      pruneDisconnectedShadowRoots();
+      try { pruneDetachedMedia(); } catch {}
+      // The media element itself removed (or inside a removed subtree):
+      // drop it from the resume/volume sets so the thaw cannot replay a
+      // detached ghost element.
+      for (const record of records) {
+        try { dropRemovedMediaNodes(record.removedNodes); } catch {}
+      }
+      // A `<source>` child added/removed under a media element resets its
+      // resource (like a `src` swap): clear any deferred play intent.
+      // Unconditional (not paused-only), like the other resource resets,
+      // so a detached park is withdrawn by a reset while detached too.
+      if (typeof HTMLSourceElement !== 'undefined') {
+        for (const record of records) {
+          if (!(record.target instanceof HTMLMediaElement)) continue;
+          for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
+            if (node instanceof HTMLSourceElement) {
+              scheduleAsyncResetClear(record.target);
+              // Map-form resets on this (possibly newly inserted) source
+              // child must clear its parent media too (see wrapSourceAttrMap).
+              wrapSourceAttrMap(node, record.target);
+            }
+          }
+        }
+      }
+      // Media reinserted in this batch (moved while paused): restore the
+      // resume intent parked by the removal leg above. Runs after the
+      // removal/source legs so a same-batch move nets out to tracked +
+      // deferred instead of a lost intent or a detached ghost.
+      for (const record of records) {
+        try { restoreDetachedMediaNodes(record.addedNodes); } catch {}
+      }
+      const batchQueued = new Set();
+      const batchSeen = new Set();
+      for (const record of records) {
+        // Scan the record TARGET (its subtree/host) — not only `addedNodes`:
+        // an open declarative shadow root can attach to an already-scanned
+        // host with no `addedNodes` under that host at all. In streamed HTML
+        // the host was scanned before its `<template shadowrootmode>` was
+        // parsed; attaching the root (at most a template-removal record
+        // targeting the host) produces no insertion record for the shadow
+        // content, and this document-level observer cannot see inside the
+        // unwired root either — so scanning only `addedNodes` never wired
+        // it, and its media/animations/iframes escaped sync permanently.
+        // The target scan checks the target's own `shadowRoot` first, and
+        // `batchQueued` bounds the walk to once per node per batch. Subframe
+        // sync runs over the target too (same reasoning for an iframe parsed
+        // into a just-attached declarative root), deduped per batch by
+        // `batchSeen`.
+        try { scanForShadowRoots(record.target, batchQueued); } catch {}
+        try { syncInsertedSubframes(record.target, batchSeen); } catch {}
+        for (const node of record.addedNodes ?? []) {
+          // Scan first (wires shadow roots in the subtree), then subframe
+          // sync over the flat tree so shadow-tree iframes are found too.
+          scanForShadowRoots(node, batchQueued);
+          syncInsertedSubframes(node, batchSeen);
+        }
+      }
+      // SMIL has no `animationstart` event: a newly inserted `<svg>` while
+      // paused must be paused here, and one inserted at a host rate != 1
+      // must join the `setCurrentTime` stepper.
+      try {
+        if (paused) { pauseSmilAnimations(); pauseAnimations(); }
+        else syncSmilRateStepper();
+      } catch {}
+    });
+    shadowObserver.observe(rootElement, { childList: true, subtree: true });
+    // Roots wired before this install (the `attachShadow` wrap runs even
+    // while `documentElement` was still missing) were never observed:
+    // observe them now, or insertions inside them stay invisible.
+    for (const wiredRoot of [...wiredShadowRoots]) {
+      try { shadowObserver.observe(wiredRoot, { childList: true, subtree: true }); } catch {}
+    }
+    // Roots that already existed when this preload ran (no insertion will fire).
+    scanForShadowRoots(rootElement);
+    // Frames already present likewise get insertion sync (their load may
+    // still be in flight; a completed one's state applies immediately).
+    // `subframeWindows` (hoisted below) includes shadow-tree iframes from
+    // the roots the scan just wired, not only the light DOM.
+    try { subframeWindows().forEach(syncInsertedSubframe); } catch {}
+    return true;
+  };
+  if (!installShadowObserver()) {
+    // Deferred install (see above): retry until `documentElement` exists.
+    // A `MutationObserver` on `document` fires when the parser inserts
+    // `<html>` (the `wallpaper-stage.js` pattern); DOMContentLoaded is the
+    // backstop if the mutation path is unavailable in some engine.
+    let retryObserver = null;
+    const retryInstall = () => {
+      if (!installShadowObserver()) return;
+      try { retryObserver?.disconnect(); } catch {}
+      retryObserver = null;
+    };
+    try {
+      if (typeof MutationObserver === 'function') {
+        retryObserver = new MutationObserver(retryInstall);
+        retryObserver.observe(document, { childList: true });
+      }
+    } catch {}
+    try { document.addEventListener?.('DOMContentLoaded', retryInstall, { once: true }); } catch {}
+  }
   document.addEventListener('animationstart', () => {
-    if (rate !== 1) for (const a of document.getAnimations()) a.playbackRate = rate;
+    if (rate !== 1) for (const a of collectAnimations()) { if (a.id !== 'truongpaper-reveal') syncAnimationRate(a); }
   }, true);
   // Wallpapers animate from the frame timestamp, performance.now(), Date.now() (GSAP, most
-  // canvas effects) or timers: all of them run at `rate`. `new Date()` keeps the real time so
-  // clocks stay right.
+  // canvas effects) or timers: all of them run at `rate` and freeze while paused. `new
+  // Date()` with no arguments joins the same page clock (below); explicit-argument
+  // construction keeps native semantics. Residual escapes, best-effort only: Web Workers
+  // run their own clocks (terminating one to freeze it would kill its state, so workers
+  // are left running and documented here rather than silently assumed frozen), and event
+  // timestamps are remapped only where `Event.prototype.timeStamp` is wrappable.
   const realPerfNow = performance.now.bind(performance);
   const realDateNow = Date.now;
   let clockBase = 0;
   let realBase = 0;
   let dateBase = realDateNow();
   let dateRealBase = dateBase;
-  const pageClock = (real) => clockBase + (real - realBase) * rate;
+  // Paused stretches do not advance the page clocks: the effective real time subtracts the
+  // accumulated paused duration (and the current stretch), identically for the performance
+  // and the Date timelines (elapsed durations are timeline-independent).
+  let pausedAccum = 0;
+  let pausedSincePerf = null;
+  let pausedSinceDate = null;
+  const effectivePerf = (real) => real - pausedAccum - (pausedSincePerf === null ? 0 : real - pausedSincePerf);
+  const effectiveDate = (real) => real - pausedAccum - (pausedSinceDate === null ? 0 : real - pausedSinceDate);
+  const pageClock = (real) => clockBase + (effectivePerf(real) - realBase) * rate;
+  const pageDateNow = () => Math.floor(dateBase + (effectiveDate(realDateNow()) - dateRealBase) * rate);
   try {
     Object.defineProperty(performance, 'now', { configurable: true, writable: true, value: () => pageClock(realPerfNow()) });
   } catch {}
-  Date.now = () => Math.floor(dateBase + (realDateNow() - dateRealBase) * rate);
-  const scaleDelay = (delay) => {
-    const ms = Number(delay) || 0;
-    return rate === 1 || !(ms > 0) ? delay : ms / rate;
-  };
-  for (const name of ['setTimeout', 'setInterval']) {
-    const real = window[name];
-    if (typeof real !== 'function') continue;
-    window[name] = function (handler, delay, ...args) {
-      return real.call(window, handler, scaleDelay(delay), ...args);
+  // `new Date()` (no arguments) returns the frozen/scaled page time instead of escaping
+  // the clock freeze; explicit arguments delegate to the native constructor. Guards keep
+  // this inert where `window.Date` is not a constructor (test doubles).
+  const RealDate = window.Date;
+  if (typeof RealDate === 'function') {
+    const FrozenDate = function (...args) {
+      // Called without `new`, native `Date()` returns a *string* — mirror that.
+      if (!new.target) return new RealDate(pageDateNow()).toString();
+      // `new.target` is forwarded so `class X extends Date` keeps working: the
+      // instance gets the subclass's prototype (not just `RealDate.prototype`), and
+      // `instanceof X` / subclass methods/fields behave as with the native wrapper.
+      const values = args.length === 0 ? [pageDateNow()] : args;
+      return Reflect.construct(RealDate, values, new.target);
     };
+    FrozenDate.prototype = RealDate.prototype;
+    Object.setPrototypeOf(FrozenDate, RealDate);
+    FrozenDate.now = pageDateNow;
+    try { window.Date = FrozenDate; } catch {}
+  } else {
+    try { Date.now = pageDateNow; } catch {}
   }
-  window.__truongpaper_apply_web_adjustments = (adj) => {
+  // Event timestamps ride the real performance timeline: remap reads through the page
+  // clock where the platform allows wrapping the getter. Spec `timeStamp` is immutable
+  // per event, but a live remap would mutate already-dispatched events as pause/rate
+  // changes move the page clock — so the remapped value is cached per event object
+  // (WeakMap) at first read: stored events keep the timestamp they were read with.
+  // Known residual: an event first read only *after* a pause/rate change maps its real
+  // timestamp through the page clock at read time, not at dispatch — event
+  // construction cannot be intercepted universally, so dispatch-time stamping for
+  // every event type (capture listeners per type) is deliberately not attempted.
+  try {
+    if (typeof Event !== 'undefined') {
+      const ts = Object.getOwnPropertyDescriptor(Event.prototype, 'timeStamp');
+      if (ts && typeof ts.get === 'function' && ts.configurable) {
+        const realTimeStamp = ts.get;
+        const remappedTimeStamps = new WeakMap();
+        Object.defineProperty(Event.prototype, 'timeStamp', {
+          configurable: true,
+          get() {
+            if (!remappedTimeStamps.has(this)) {
+              remappedTimeStamps.set(this, pageClock(realTimeStamp.call(this)));
+            }
+            return remappedTimeStamps.get(this);
+          },
+        });
+      }
+    }
+  } catch {}
+  // `document.timeline.currentTime` rides the same timeline as
+  // performance.now(): remap reads through the page clock so direct
+  // readers see frozen/scaled time while paused or rate-modified
+  // (native animations themselves are paused/rate-synced separately).
+  try {
+    const tl = document.timeline;
+    // `currentTime` is declared on `AnimationTimeline.prototype` in spec
+    // engines, not on `DocumentTimeline.prototype` (the instance's immediate
+    // prototype) — an immediate-prototype lookup misses it and the remap
+    // never installs. Walk the prototype chain to find the descriptor and
+    // install the remap on the prototype that actually declares it.
+    let tlDesc = null;
+    let tlFoundProto = null;
+    let tlObj = tl ?? null;
+    while (tlObj && !tlDesc) {
+      tlDesc = Object.getOwnPropertyDescriptor(tlObj, 'currentTime');
+      if (tlDesc) tlFoundProto = tlObj;
+      if (!tlDesc) tlObj = Object.getPrototypeOf(tlObj);
+    }
+    if (tlDesc && tlFoundProto && typeof tlDesc.get === 'function' && tlDesc.configurable) {
+      const realTlCurrentTime = tlDesc.get;
+      Object.defineProperty(tlFoundProto, 'currentTime', {
+        configurable: true, enumerable: tlDesc.enumerable,
+        get() {
+          const v = realTlCurrentTime.call(this);
+          return v === null || v === undefined ? v : pageClock(v);
+        },
+      });
+    }
+  } catch {}
+  // Timers run on the page clock and freeze with it: each entry tracks its due time in page
+  // milliseconds, the underlying real timer is cancelled while paused, and remaining time
+  // (due - pageNow, scaled by rate) is re-armed on resume. Ids are ours, so clear* is wrapped
+  // to match.
+  const realSetTimeout = window.setTimeout;
+  const realClearTimeout = window.clearTimeout;
+  const pendingTimers = new Map();
+  let nextTimerId = 0;
+  function scheduleTimer(entry) {
+    if (entry.handle !== null || paused) return;
+    const remainingReal = Math.max(0, (entry.duePage - pageClock(realPerfNow())) / rate);
+    entry.handle = realSetTimeout(() => fireTimer(entry), remainingReal);
+  }
+  function fireTimer(entry) {
+    entry.handle = null;
+    if (!pendingTimers.has(entry.id)) return;
+    // A native callback already queued when pause froze timers must not run its
+    // handler while paused (rAF has the same guard): leave the entry pending —
+    // thawTimers() re-arms it on resume with its page-clock due time intact.
+    if (paused) return;
+    if (entry.intervalMs === null) {
+      pendingTimers.delete(entry.id);
+    } else {
+      entry.duePage = Math.max(entry.duePage + entry.intervalMs, pageClock(realPerfNow()) + entry.intervalMs);
+    }
+    // Native timers call handlers with `window`/`globalThis` as `this` (never the timer
+    // entry), and a throwing interval handler must not kill the interval's re-arm.
+    try {
+      if (typeof entry.handler === 'function') entry.handler.call(window, ...entry.args);
+      else if (typeof entry.handler === 'string') (0, eval)(entry.handler);
+    } finally {
+      if (entry.intervalMs !== null && pendingTimers.has(entry.id)) {
+        // The handler may have rearmed this entry while it ran (rate change
+        // or thaw): that handle is stale now that fireTimer rearms it
+        // itself, and `scheduleTimer`'s guard would suppress this rearm
+        // behind it, leaving the interval on the mid-handler schedule.
+        // Cancel the stale handle before nulling + rearming.
+        if (entry.handle !== null) {
+          realClearTimeout(entry.handle);
+          entry.handle = null;
+        }
+        scheduleTimer(entry);
+      }
+    }
+  }
+  function addTimer(handler, delay, intervalMs, args) {
+    const id = ++nextTimerId;
+    const ms = Math.max(0, Number(delay) || 0);
+    const entry = { id, handler, args, intervalMs, duePage: pageClock(realPerfNow()) + ms, handle: null };
+    pendingTimers.set(id, entry);
+    scheduleTimer(entry);
+    return id;
+  }
+  function freezeTimers() {
+    for (const entry of pendingTimers.values()) {
+      if (entry.handle !== null) {
+        realClearTimeout(entry.handle);
+        entry.handle = null;
+      }
+    }
+  }
+  function thawTimers() {
+    for (const entry of pendingTimers.values()) scheduleTimer(entry);
+  }
+  if (typeof realSetTimeout === 'function') {
+    window.setTimeout = (handler, delay, ...args) => addTimer(handler, delay, null, args);
+    window.setInterval = (handler, delay, ...args) => {
+      const ms = Math.max(1, Number(delay) || 0);
+      return addTimer(handler, ms, ms, args);
+    };
+    const clearTimer = (id) => {
+      const entry = pendingTimers.get(Number(id));
+      if (!entry) return;
+      if (entry.handle !== null) realClearTimeout(entry.handle);
+      pendingTimers.delete(entry.id);
+    };
+    window.clearTimeout = clearTimer;
+    window.clearInterval = clearTimer;
+  }
+  defineHostControl('__truongpaper_apply_web_adjustments', (token, adj) => {
+    if (!hostToken || token !== hostToken) return;
+    lastAdjustments = adj;
     const next = Math.min(3, Math.max(0.1, Number(adj?.playbackSpeed ?? 1) || 1));
     if (next !== rate) {
       const now = realPerfNow();
       const dateNow = realDateNow();
       clockBase = pageClock(now);
-      realBase = now;
-      dateBase = dateBase + (dateNow - dateRealBase) * rate;
-      dateRealBase = dateNow;
+      realBase = effectivePerf(now);
+      dateBase = dateBase + (effectiveDate(dateNow) - dateRealBase) * rate;
+      dateRealBase = effectiveDate(dateNow);
       rate = next;
       document.querySelectorAll('video, audio').forEach(syncRate);
       for (const element of activeMedia) syncRate(element);
-      for (const a of document.getAnimations()) {
-        if (a.id !== 'truongpaper-reveal') a.playbackRate = rate;
+      // Detached was-playing parks (see the volume sweep): rate must
+      // reach an element still sounding while detached, park kept.
+      for (const element of liveDetachedPlaying()) syncRate(element);
+      for (const a of collectAnimations()) {
+        if (a.id !== 'truongpaper-reveal') syncAnimationRate(a);
+      }
+      // SMIL has no rate setter: (re)start the `setCurrentTime` stepper at
+      // the new rate (it self-terminates at rate 1 / while paused).
+      try { syncSmilRateStepper(); } catch {}
+      // Pending native timers were armed with the old rate's remaining time: cancel and
+      // re-arm each one so the new rate applies immediately instead of after the old
+      // (already-scheduled) delay elapses.
+      for (const entry of pendingTimers.values()) {
+        if (entry.handle !== null) {
+          realClearTimeout(entry.handle);
+          entry.handle = null;
+        }
+        scheduleTimer(entry);
       }
     }
     const root = document.documentElement;
@@ -222,38 +2705,196 @@
     root.style.transform = zoom === 1 && x === 0 && y === 0 ? '' : `scale(${zoom}) translate(${x}vw, ${y}vh)`;
     root.style.filter = brightness === 1 && contrast === 1 && saturation === 1 && hue === 0
       ? '' : `brightness(${brightness}) contrast(${contrast}) saturate(${saturation}) hue-rotate(${hue}rad)`;
-  };
+    propagateAdjustmentsToSubframes(adj);
+  });
 
-  window.__truongpaper_set_paused = (next) => {
+  // Propagate the pause state to same-origin subframes (this preload runs
+  // in every frame with the same injected token, so the child's setter is
+  // reachable and token-valid). Cross-origin frames throw on
+  // `contentWindow` access and frames without the preload have no setter:
+  // both are caught/skipped here — a documented residual (a cross-origin
+  // subframe's media/animations cannot be paused from this frame at all).
+  function subframeWindows() {
+    const frames = [];
+    try { document.querySelectorAll('iframe').forEach((f) => frames.push(f)); } catch {}
+    for (const root of [...wiredShadowRoots]) {
+      try { root.querySelectorAll('iframe').forEach((f) => frames.push(f)); } catch {}
+    }
+    return frames;
+  }
+  function propagatePausedToSubframes(next) {
+    for (const frameEl of subframeWindows()) {
+      try { frameEl.contentWindow?.__truongpaper_set_paused?.(hostToken, next); } catch {}
+    }
+  }
+  // Volume + adjustments propagate exactly like pause (above): a subframe
+  // keeping its own defaults would keep its own speed/volume/filter while
+  // the parent frame follows the host's.
+  function propagateVolumeToSubframes(level) {
+    for (const frameEl of subframeWindows()) {
+      try { frameEl.contentWindow?.__truongpaper_set_volume?.(hostToken, level); } catch {}
+    }
+  }
+  function propagateAdjustmentsToSubframes(adj) {
+    for (const frameEl of subframeWindows()) {
+      try { frameEl.contentWindow?.__truongpaper_apply_web_adjustments?.(hostToken, adj); } catch {}
+    }
+  }
+  // Insertion/navigate sync: a frame inserted (or navigated) after the
+  // host state was set starts at this preload's defaults (unpaused, rate
+  // 1, master volume 0), so apply the current paused/rate/volume/adjustments
+  // to it on load (and immediately, for an already-complete frame whose
+  // load fired before the observer callback ran). The load listener stays
+  // on the element, so later navigations re-sync the same way.
+  function applyStateToSubframe(frameEl) {
+    try {
+      const cw = frameEl.contentWindow;
+      if (!cw) return;
+      cw.__truongpaper_set_paused?.(hostToken, paused);
+      cw.__truongpaper_set_volume?.(hostToken, masterVolume);
+      if (lastAdjustments) cw.__truongpaper_apply_web_adjustments?.(hostToken, lastAdjustments);
+    } catch {}
+  }
+  function syncInsertedSubframe(frameEl) {
+    if (!frameEl || syncedSubframes.has(frameEl)) return;
+    syncedSubframes.add(frameEl);
+    try { frameEl.addEventListener('load', () => applyStateToSubframe(frameEl)); } catch {}
+    applyStateToSubframe(frameEl);
+  }
+  function syncInsertedSubframes(node, batchSeen) {
+    try {
+      // Flat-tree walk: a plain `querySelectorAll('iframe')` on the inserted
+      // node stays in its light DOM and misses iframes inside shadow trees
+      // in the subtree. Walk the subtree (open shadow roots directly,
+      // closed roots through the wired registry) and sync every iframe
+      // found by the traversal itself; `syncedSubframes` dedupes repeat
+      // visits to a frame element. The walk collects iframes directly
+      // (`tagName === 'IFRAME'`), with NO per-node `querySelectorAll`:
+      // querying every visited node's descendants re-scanned each subtree
+      // per node (quadratic), on top of the child walk that already visits
+      // them. `batchSeen`, when the observer callback passes one shared set
+      // for the whole batch, additionally dedupes whole-subtree re-walks
+      // across records (a subtree reachable from several records in one
+      // batch is walked once).
+      const seen = batchSeen ?? new Set();
+      const stack = [node];
+      while (stack.length) {
+        const cur = stack.pop();
+        if (!cur || (typeof cur !== 'object' && typeof cur !== 'function') || seen.has(cur)) continue;
+        seen.add(cur);
+        if (cur.tagName === 'IFRAME') syncInsertedSubframe(cur);
+        try {
+          const root = cur.shadowRoot || closedShadowRoots.get(cur);
+          if (root && !seen.has(root)) stack.push(root);
+        } catch {}
+        try {
+          const kids = cur.children ?? cur.childNodes;
+          if (kids) for (const kid of kids) stack.push(kid);
+        } catch {}
+      }
+    } catch {}
+  }
+  defineHostControl('__truongpaper_set_paused', (token, next) => {
+    if (!hostToken || token !== hostToken) return;
     if (paused === next) return;
     paused = next;
+    hostToggleSeq += 1;
+    propagatePausedToSubframes(next);
     syncMasterNodes();
     if (paused) {
-      for (const context of masterNodes.keys()) {
-        if (context.state === 'running') {
-          suspendedContexts.add(context);
-          context.suspend().catch(() => {});
+      pausedSincePerf = realPerfNow();
+      pausedSinceDate = realDateNow();
+      freezeTimers();
+      // Suspend ALL tracked contexts, not only destination-connected
+      // ones (`liveMasterContexts`): an unconnected running context
+      // would keep advancing (and sound once connected) through the pause.
+      for (const context of liveAllContexts()) {
+        // Contexts without a `suspend` (OfflineAudioContext, tracked via a
+        // node's `context`) are skipped, not fatal: throwing here would
+        // abort suspending the remaining contexts and the media/animation
+        // pause below.
+        if (context.state === 'running' && typeof context.suspend === 'function') {
+          addSuspendedContext(context);
+          callHostSuspend(context).catch(() => {});
         }
       }
       for (const frame of frames.values()) {
         if (frame.handle !== null) cancelFrame(frame.handle);
         frame.handle = null;
       }
+      // Pending idle callbacks stay queued (native handles cancelled)
+      // until the thaw reschedules them.
+      for (const entry of idleCallbacks.values()) unscheduleIdle(entry);
       for (const element of activeMedia) pauseMedia(element);
       document.querySelectorAll('video, audio').forEach(pauseMedia);
+      // Detached was-playing parks are out of `activeMedia` and out of
+      // the document query, but still sounding: pause them here too.
+      // `pauseMedia` records the resume intent in `playingMedia`
+      // without touching the park, so a later reinsertion (or the
+      // thaw's prune converting it to a resume park) still resumes.
+      for (const element of liveDetachedPlaying()) pauseMedia(element);
       pauseAnimations();
     } else {
-      for (const context of suspendedContexts) context.resume().catch(() => {});
+      if (pausedSincePerf !== null) pausedAccum += realPerfNow() - pausedSincePerf;
+      pausedSincePerf = null;
+      pausedSinceDate = null;
+      thawTimers();
+      for (const context of liveSuspendedContexts()) {
+        // Page-suspended during the pause: the page's own suspend intent
+        // wins over the thaw — leave it suspended until the page itself
+        // resumes (the wrap clears the record then). Dead/closed
+        // page-suspended refs are pruned below along with the host set.
+        if (isPageSuspendedContext(context)) continue;
+        try { context.resume().catch(() => {}); } catch {}
+      }
       suspendedContexts.clear();
+      for (const ref of [...pageSuspendedContexts]) {
+        const live = derefMasterContext(ref);
+        if (!live || live.state === 'closed') pageSuspendedContexts.delete(ref);
+      }
       for (const [id, frame] of frames) schedule(id, frame);
-      for (const element of playingMedia) {
-        if (!element.ended) element.play()?.catch(() => {});
+      // Flush queued idle callbacks: reschedule each pending entry
+      // natively (their timeout budget starts now, on the thawed page
+      // clock, not at the real time they were requested).
+      for (const [id, entry] of idleCallbacks) {
+        try { scheduleIdle(id, entry); } catch {}
+      }
+      // Media removed while paused must not be replayed as a detached
+      // ghost; drop it (and any stale synchronous `play()` failure)
+      // instead of aborting the rest of the thaw. Draining queued
+      // observer records first catches a removal whose record was
+      // still queued (not yet delivered) at thaw time.
+      try { pruneDisconnectedShadowRoots(); } catch {}
+      try { pruneDetachedMedia(); } catch {}
+      // Pending async-reset clears (emptied/observer legs detected in
+      // this same task) land before the thaw replays anything; intent
+      // recorded after such a leg has bumped its generation and survives.
+      flushAllAsyncResetClears();
+      for (const element of [...playingMedia]) {
+        try {
+          if (!element.ended) element.play()?.catch(() => {});
+        } catch {
+          clearDeferredPlay(element);
+        }
       }
       playingMedia.clear();
-      for (const animation of runningAnimations) {
-        if (animation.playState === 'paused') animation.play();
+      // Per-animation guard: a stale entry whose `play()` throws (e.g.
+      // `timeline === null` while paused, permitted by the seek traps)
+      // must not abort the loop — remaining animations, SMIL resume and
+      // trap unwrapping below still have to run, and the stale entry is
+      // dropped so every later thaw does not re-throw it.
+      for (const animation of [...runningAnimations]) {
+        try {
+          if (animation.playState === 'paused') animation.play();
+        } catch {
+          runningAnimations.delete(animation);
+        }
       }
       runningAnimations.clear();
+      // SMIL timelines the host paused (not WAAPI `Animation`s): restore
+      // each timeline's frozen clock, unpause, and re-arm rate-stepping.
+      try { resumeSmilAnimations(); } catch {}
+      try { unwrapAnimationPauses(); } catch {}
     }
-  };
+  });
 })();

@@ -26,13 +26,168 @@ describe('caption settings', () => {
     expect(hasOwnCaption(s, 'B')).toBe(true);
   });
 
+  it('PARTIAL per-monitor override: missing fields default to false (never undefined) — unit + checkbox', () => {
+    // Desired behavior (round-22 production fix): captionFor must
+    // normalize a partial stored override ({time:true} with album/exif
+    // ABSENT) to explicit booleans. Returning the raw partial leaves
+    // album/exif `undefined` — checkboxes render unchecked either way,
+    // so the COMPONENT leg alone cannot distinguish; the unit leg
+    // pins the values themselves (=== false, own keys present via
+    // toStrictEqual), and captionPatch must not propagate undefined.
+    const s = settings({
+      photoShowTime: false, photoShowAlbum: true, photoShowExif: true,
+      photoCaptionByMonitor: { B: { time: true } as never },
+    });
+    const parts = captionFor(s, 'B');
+    expect(parts.time).toBe(true);
+    expect(parts.album).toBe(false); // NOT the default (true), NOT undefined
+    expect(parts.exif).toBe(false);
+    expect(parts).toStrictEqual({ time: true, album: false, exif: false });
+    expect(captionPatch(s, 'B', 'album', true)).toEqual({
+      photoCaptionByMonitor: { B: { time: true, album: true, exif: false } },
+    });
+    // Component leg: single-display B scope — the partial override's
+    // missing parts render UNCHECKED, its present part checked.
+    render(<CaptionControls settings={s} monitors={[monitor('B', 'Right')]} onChange={vi.fn()} />);
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole('checkbox', { name: /^Camera settings/ }) as HTMLInputElement).checked).toBe(false);
+  });
+
+  it('treats missing caption fields as off', () => {
+    const bare = {} as AppSettings;
+    expect(captionFor(bare, 'A')).toEqual({ time: false, album: false, exif: false });
+    expect(captionFor(null, 'A')).toEqual({ time: false, album: false, exif: false });
+    expect(captionFor(undefined, '')).toEqual({ time: false, album: false, exif: false });
+    expect(hasOwnCaption(bare, 'A')).toBe(false);
+    // Only the fields actually set are on.
+    expect(captionFor({ photoShowExif: true } as AppSettings, 'B')).toEqual({ time: false, album: false, exif: true });
+    // The "All displays" scope never counts as its own caption.
+    expect(hasOwnCaption({ photoCaptionByMonitor: { '': { time: true, album: true, exif: true } } } as unknown as AppSettings, '')).toBe(false);
+  });
+
+  it('monitor ids colliding with Object.prototype (toString/constructor) are not phantom overrides', () => {
+    const s = settings(); // default: time on, album/exif off; no overrides
+    // Inherited members must not count as a display's own caption…
+    expect(hasOwnCaption(s, 'toString')).toBe(false);
+    expect(hasOwnCaption(s, 'constructor')).toBe(false);
+    expect(hasOwnCaption(null, 'toString')).toBe(false);
+    // …and captionFor those ids falls back to the DEFAULT, never to the
+    // inherited function/object on Object.prototype.
+    expect(captionFor(s, 'toString')).toEqual({ time: true, album: false, exif: false });
+    expect(captionFor(s, 'constructor')).toEqual({ time: true, album: false, exif: false });
+    // An OWN override under the same name is a real override, though.
+    const withOwn = settings({
+      photoCaptionByMonitor: Object.fromEntries([
+        ['toString', { time: false, album: true, exif: true }],
+        ['constructor', { time: false, album: false, exif: true }],
+      ]),
+    });
+    expect(hasOwnCaption(withOwn, 'toString')).toBe(true);
+    expect(hasOwnCaption(withOwn, 'constructor')).toBe(true);
+    expect(captionFor(withOwn, 'toString')).toEqual({ time: false, album: true, exif: true });
+    expect(captionFor(withOwn, 'constructor')).toEqual({ time: false, album: false, exif: true });
+    // Patching a prototype-named display creates a genuine own entry copied
+    // from the default (not a write onto Object.prototype).
+    expect(captionPatch(s, 'toString', 'album', true)).toEqual({
+      photoCaptionByMonitor: { toString: { time: true, album: true, exif: false } },
+    });
+  });
+
+  it('__proto__ OWN entry is a real override (no phantom without one, no prototype write on patch); a null-valued own entry reads all-off', () => {
+    // Round-23 #96 twins of the toString/constructor leg above:
+    // '__proto__' is the dangerous spelling — an object literal entry
+    // would invoke the setter, and a spread/patch that assigns (rather
+    // than defines) could mutate the result's prototype or pollute
+    // Object.prototype for every later caption lookup.
+    const protoParts = { time: false, album: true, exif: true };
+    const withProto = settings({
+      photoCaptionByMonitor: Object.fromEntries([['__proto__', protoParts]]) as never,
+    });
+    expect(hasOwnCaption(withProto, '__proto__')).toBe(true);
+    expect(captionFor(withProto, '__proto__')).toEqual(protoParts);
+    // Patching it keeps an OWN entry with the patched parts, on a
+    // normal-prototype map (the computed-key write must DEFINE, not set).
+    const patched = captionPatch(withProto, '__proto__', 'exif', false);
+    const patchedMap = patched.photoCaptionByMonitor!;
+    expect(Object.hasOwn(patchedMap, '__proto__')).toBe(true);
+    expect(patchedMap['__proto__']).toEqual({ time: false, album: true, exif: false });
+    expect(Object.getPrototypeOf(patchedMap)).toBe(Object.prototype);
+    // No pollution leaked to unrelated objects.
+    expect(({} as Record<string, unknown>).album).toBeUndefined();
+    // Without an own entry, '__proto__' is NOT a phantom override: it
+    // falls back to the default, and patching mints a genuine own entry.
+    const bare = settings();
+    expect(hasOwnCaption(bare, '__proto__')).toBe(false);
+    expect(captionFor(bare, '__proto__')).toEqual({ time: true, album: false, exif: false });
+    const minted = captionPatch(bare, '__proto__', 'album', true);
+    expect(Object.hasOwn(minted.photoCaptionByMonitor!, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(minted.photoCaptionByMonitor!)).toBe(Object.prototype);
+
+    // Null-valued OWN entry: hasOwn is true (the display HAS an override
+    // record), captionFor normalizes it to all-off (never the default,
+    // never a crash reading .time of null), and patch/follow operate on
+    // it like any other entry.
+    const nullS = settings({ photoCaptionByMonitor: { B: null } as never });
+    expect(hasOwnCaption(nullS, 'B')).toBe(true);
+    expect(captionFor(nullS, 'B')).toEqual({ time: false, album: false, exif: false });
+    expect(captionPatch(nullS, 'B', 'album', true)).toEqual({
+      photoCaptionByMonitor: { B: { time: false, album: true, exif: false } },
+    });
+    expect(followDefaultCaptionPatch(nullS, 'B')).toEqual({ photoCaptionByMonitor: {} });
+  });
+
   it('a change for one display copies the default and leaves the others alone', () => {
     const s = settings({ photoCaptionByMonitor: { B: { time: false, album: true, exif: false } } });
     expect(captionPatch(s, 'A', 'exif', true)).toEqual({
       photoCaptionByMonitor: { A: { time: true, album: false, exif: true }, B: { time: false, album: true, exif: false } },
     });
     expect(captionPatch(s, ALL_DISPLAYS, 'album', true)).toEqual({ photoShowAlbum: true });
+    expect(captionPatch(s, ALL_DISPLAYS, 'time', false)).toEqual({ photoShowTime: false });
+    expect(captionPatch(s, ALL_DISPLAYS, 'exif', true)).toEqual({ photoShowExif: true });
     expect(followDefaultCaptionPatch(s, 'B')).toEqual({ photoCaptionByMonitor: {} });
+    // With a second display's override present, following the default clears
+    // only the named display and leaves the other override untouched.
+    const withC = settings({
+      photoCaptionByMonitor: {
+        B: { time: false, album: true, exif: false },
+        C: { time: false, album: false, exif: true },
+      },
+    });
+    expect(followDefaultCaptionPatch(withC, 'B')).toEqual({
+      photoCaptionByMonitor: { C: { time: false, album: false, exif: true } },
+    });
+  });
+
+  it('__proto__ mint VALUE + followDefaultCaptionPatch("__proto__") removes only that entry, prototype intact (round-24 #96)', () => {
+    const bare = settings(); // default {time:true, album:false, exif:false}
+    // Minted value: captionPatch copies the DEFAULT then applies the part.
+    const minted = captionPatch(bare, '__proto__', 'album', true);
+    const mintedMap = minted.photoCaptionByMonitor!;
+    expect(Object.hasOwn(mintedMap, '__proto__')).toBe(true);
+    expect(mintedMap['__proto__']).toEqual({ time: true, album: true, exif: false });
+    expect(Object.getPrototypeOf(mintedMap)).toBe(Object.prototype);
+    // followDefault on a map holding an own __proto__ entry PLUS a normal
+    // sibling: removes ONLY __proto__ (destructuring rest must DEFINE the
+    // survivor and DROP the proto key without setting the prototype),
+    // sibling intact, result prototype normal, no pollution.
+    const withBoth = settings({
+      photoCaptionByMonitor: {
+        ...Object.fromEntries([['__proto__', { time: false, album: true, exif: true }]]),
+        B: { time: false, album: true, exif: false },
+      } as never,
+    });
+    expect(hasOwnCaption(withBoth, '__proto__')).toBe(true);
+    const followed = followDefaultCaptionPatch(withBoth, '__proto__');
+    const followedMap = followed.photoCaptionByMonitor!;
+    expect(Object.hasOwn(followedMap, '__proto__')).toBe(false);
+    expect(followedMap).toEqual({ B: { time: false, album: true, exif: false } });
+    expect(Object.getPrototypeOf(followedMap)).toBe(Object.prototype);
+    expect(({} as Record<string, unknown>).album).toBeUndefined();
+    // And after following, '__proto__' reads the default again.
+    const afterFollow = settings({ photoCaptionByMonitor: followedMap });
+    expect(hasOwnCaption(afterFollow, '__proto__')).toBe(false);
+    expect(captionFor(afterFollow, '__proto__')).toEqual({ time: true, album: false, exif: false });
   });
 });
 
@@ -43,16 +198,169 @@ describe('CaptionControls', () => {
     expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
   });
 
+  it('zero monitors (transient [] before the display list lands): no picker, defaults shown, toggle patches the All-displays DEFAULT', () => {
+    // The empty-list transient: monitors=[] must not crash scope
+    // resolution (monitors[0] access) or mint a per-monitor scope — the
+    // scope falls back to ALL_DISPLAYS, checkboxes show the defaults, and
+    // a toggle writes photoShow* (never a photoCaptionByMonitor entry for
+    // a display that does not exist).
+    const onChange = vi.fn();
+    render(<CaptionControls settings={settings()} monitors={[]} onChange={onChange} />);
+    expect(screen.queryByRole('combobox', { name: 'Caption display' })).toBeNull();
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole('checkbox', { name: /^Camera settings/ }) as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Album name' }));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenLastCalledWith({ photoShowAlbum: true });
+    expect(onChange.mock.calls.some(([patch]) => 'photoCaptionByMonitor' in (patch as object))).toBe(false);
+  });
+
+  it('single display with NO own override: toggling routes to the All-displays DEFAULT (photoShow*), not a per-monitor override', () => {
+    // The twin of the own-override pin below: with one display and NO
+    // stored override for it, the scope is ALL_DISPLAYS (it follows the
+    // default), so a toggle must emit the photoShow* default patch — a
+    // scope-always-monitorId implementation would mint a shadowing
+    // photoCaptionByMonitor override for the only display instead.
+    const onChange = vi.fn();
+    render(<CaptionControls settings={settings()} monitors={[two[0]]} onChange={onChange} />);
+    expect(screen.queryByRole('combobox', { name: 'Caption display' })).toBeNull();
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Album name' }));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenLastCalledWith({ photoShowAlbum: true });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Time and date' }));
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onChange).toHaveBeenLastCalledWith({ photoShowTime: false });
+    // No call may carry a per-monitor override map.
+    expect(onChange.mock.calls.some(([patch]) => 'photoCaptionByMonitor' in (patch as object))).toBe(false);
+    // And no own-override reset affordance in this scope.
+    expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull();
+  });
+
+  it("single display: that display's own override drives the checkboxes and toggle patches it (not the default)", () => {
+    // With exactly one display there is no picker, but a stored per-monitor
+    // override for that display still governs what it shows (captionFor):
+    // the controls must reflect the OVERRIDE, and toggling must patch the
+    // override — patching the All-displays default would leave the override
+    // shadowing the change on the only display that exists.
+    const onChange = vi.fn();
+    const s = settings({ photoCaptionByMonitor: { A: { time: false, album: true, exif: true } } });
+    render(<CaptionControls settings={s} monitors={[two[0]]} onChange={onChange} />);
+    expect(screen.queryByRole('combobox', { name: 'Caption display' })).toBeNull();
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: /^Camera settings/ }) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Time and date' }));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith({
+      photoCaptionByMonitor: { A: { time: true, album: true, exif: true } },
+    });
+    // Own-override RESET in single-display mode, exercised WITHOUT any
+    // picker/fallback mask: the reset patch must name THIS display (A) —
+    // a patch computed against the ALL_DISPLAYS fallback would leave A's
+    // override in place (followDefaultCaptionPatch on '' removes nothing),
+    // so the exact {} map proves the destination really is A.
+    fireEvent.click(screen.getByRole('button', { name: 'Use All displays setting' }));
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onChange).toHaveBeenLastCalledWith({ photoCaptionByMonitor: {} });
+  });
+
+  it('renders with settings=null (not loaded): every part off AND disabled, no crash', () => {
+    render(<CaptionControls settings={null} monitors={[two[0]]} onChange={vi.fn()} />);
+    for (const name of ['Time and date', 'Album name', /^Camera settings/]) {
+      const box = screen.getByRole('checkbox', { name }) as HTMLInputElement;
+      expect(box.checked, String(name)).toBe(false);
+      // Null settings pose as loaded-but-off for {} — the null leg must
+      // additionally be DISABLED so no edit can fire pre-load.
+      expect(box.disabled, String(name)).toBe(true);
+    }
+  });
+
+  it('settings=null with MULTIPLE displays: picker present, every part off AND disabled in All and per-display scopes', () => {
+    // Multi-monitor twin of the single-display null leg above: with >1
+    // displays the scope picker renders pre-load, but captionFor(null,*)
+    // is all-off in EVERY scope and the toggles stay disabled — switching
+    // scope must not enable or pre-check anything before settings land.
+    const onChange = vi.fn();
+    render(<CaptionControls settings={null} monitors={two} onChange={onChange} />);
+    const boxesOffAndDisabled = () => {
+      for (const name of ['Time and date', 'Album name', /^Camera settings/]) {
+        const box = screen.getByRole('checkbox', { name }) as HTMLInputElement;
+        expect(box.checked, String(name)).toBe(false);
+        expect(box.disabled, String(name)).toBe(true);
+      }
+    };
+    expect(screen.getByRole('combobox', { name: 'Caption display' })).toBeTruthy();
+    boxesOffAndDisabled();
+    // Switching scope to a single display pre-load changes nothing:
+    // still all-off and disabled (captionFor(null, 'B') is all-off, no
+    // own override exists to show).
+    fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Right' }));
+    boxesOffAndDisabled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('starts with every part off when the settings carry no caption fields', () => {
+    render(<CaptionControls settings={{} as AppSettings} monitors={[two[0]]} onChange={vi.fn()} />);
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole('checkbox', { name: /^Camera settings/ }) as HTMLInputElement).checked).toBe(false);
+  });
+
   it('turns a part on for one display only', async () => {
     const onChange = vi.fn();
     render(<CaptionControls settings={settings()} monitors={two} onChange={onChange} />);
     await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
     await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Right' })); });
     expect(screen.getByText(/follows All displays/)).toBeTruthy();
+    // Follows-scope: no own override yet on Right, so the reset affordance
+    // ("Use All displays setting") must be ABSENT in this scope.
+    expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull();
     fireEvent.click(screen.getByRole('checkbox', { name: 'Album name' }));
     expect(onChange).toHaveBeenCalledWith({
       photoCaptionByMonitor: { B: { time: true, album: true, exif: false } },
     });
+    // RE-SELECT All displays (round-20 #96 scope-reset leg): returning the
+    // picker to All must reset the scope — checkboxes show the DEFAULTS
+    // again, the every-display text returns, the reset button stays absent,
+    // and the next toggle writes the photoShow* default patch (a scope
+    // stuck on Right would keep patching B's override instead).
+    await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'All displays' })); });
+    expect(screen.getByRole('combobox', { name: 'Caption display' }).textContent).toContain('All displays');
+    expect(screen.getByText('Every display shows the same caption. Pick a display to change only that one.')).toBeTruthy();
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Album name' }));
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onChange).toHaveBeenLastCalledWith({ photoShowAlbum: true });
+  });
+
+  it('falls back to All displays when the selected display is removed', async () => {
+    const onChange = vi.fn();
+    const s = settings({ photoCaptionByMonitor: { B: { time: false, album: true, exif: false } } });
+    const { rerender } = render(<CaptionControls settings={s} monitors={two} onChange={onChange} />);
+    await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Right' })); });
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(false);
+    // Right is unplugged: the scope falls back to All displays (the defaults),
+    // without emitting any change.
+    rerender(<CaptionControls settings={s} monitors={[two[0], monitor('C', 'Third')]} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Caption display' }).textContent).toContain('All displays');
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByText('Every display shows the same caption. Pick a display to change only that one.')).toBeTruthy();
+    expect(onChange).not.toHaveBeenCalled();
+    // Toggling a caption now writes the DEFAULT (All displays) scope — the
+    // removed display's stale per-monitor override must not be revived.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Album name' }));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith({ photoShowAlbum: true });
+    expect(onChange.mock.calls.some(([patch]) => 'photoCaptionByMonitor' in (patch as object))).toBe(false);
   });
 
   it('shows which displays have their own caption and can reset one', async () => {
@@ -62,9 +370,28 @@ describe('CaptionControls', () => {
     expect(screen.getByText('Right has its own caption.')).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
     await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Right' })); });
+    // Own-caption scope text (round-20 #96): with Right selected AND owning
+    // an override, the subtitle is the own-caption sentence (distinct from
+    // the All-scope "Right has its own caption." summary above).
+    expect(screen.getByText('This display has its own caption.')).toBeTruthy();
     expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(false);
     expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Use All displays setting' }));
     expect(onChange).toHaveBeenCalledWith({ photoCaptionByMonitor: {} });
+  });
+
+  it('plural overrides branch: two own captions read "have their own caption" in the All scope', async () => {
+    // Grammar branch (PhotosApiView withOwn.length === 1 ? 'has its' :
+    // 'have their'): with TWO displays owning overrides, the All-scope
+    // summary must use the plural form and name BOTH displays.
+    const s = settings({
+      photoCaptionByMonitor: {
+        B: { time: false, album: true, exif: false },
+        C: { time: false, album: false, exif: true },
+      },
+    });
+    render(<CaptionControls settings={s} monitors={[two[0], two[1], monitor('C', 'Third')]} onChange={vi.fn()} />);
+    expect(screen.getByText('Right, Third have their own caption.')).toBeTruthy();
+    expect(screen.queryByText(/has its own caption\./)).toBeNull();
   });
 });

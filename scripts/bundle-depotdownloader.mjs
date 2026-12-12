@@ -1,61 +1,69 @@
 // scripts/bundle-depotdownloader.mjs
 // Pinned, checksum-verified DepotDownloader v3.4.0 sidecar bundler for Steam Workshop downloads.
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+// Pins live in depotdownloader-pins.mjs (shared with verify-depotdownloader.mjs):
+// the zip digest gates the download, and the extracted-executable digest gates
+// the copy into src-tauri/bin/ — both verified before anything is executed.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEPOTDOWNLOADER_VERSION as version,
+  DEPOTDOWNLOADER_LICENSE_SHA256,
+  assertFileSha256,
+  pinForTarget,
+  sha256Bytes,
+} from './depotdownloader-pins.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const host = execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(/^host: (.+)$/m)?.[1];
-const target = process.env.TAURI_ENV_TARGET_TRIPLE || host;
-
-const ASSETS_BY_TARGET = {
-  'aarch64-apple-darwin': {
-    zipName: 'DepotDownloader-macos-arm64.zip',
-    sha256: '60e80c7c496f3f9a079cd3c62036b35d088c27bc0149baf38f009eb57a52f6a5',
-    exeName: 'DepotDownloader',
-  },
-  'x86_64-apple-darwin': {
-    zipName: 'DepotDownloader-macos-x64.zip',
-    sha256: '3214b689564d73e9342a8a4aef693de6ad3d293801b0f300a4466f60ec75befb',
-    exeName: 'DepotDownloader',
-  },
-  'x86_64-pc-windows-msvc': {
-    zipName: 'DepotDownloader-windows-x64.zip',
-    sha256: '41c9e9f0df54b3ad02e67a11726756e5c73283bd7c2e1b04acfa5ae4c2ed3767',
-    exeName: 'DepotDownloader.exe',
-  },
-  'aarch64-pc-windows-msvc': {
-    zipName: 'DepotDownloader-windows-arm64.zip',
-    sha256: '1449ba47775e9974036e615bedf00d72bef747cc5b93a78048ed4e0b2c63b2b3',
-    exeName: 'DepotDownloader.exe',
-  },
-};
-
-if (!target || !ASSETS_BY_TARGET[target]) {
-  throw new Error(`DepotDownloader sidecar is not configured for target: ${target}`);
+// Consult the supplied triple ($TAURI_ENV_TARGET_TRIPLE) BEFORE probing
+// rustc: when a triple is supplied the probe is skipped entirely, so a
+// missing rustc cannot fail a build that already knows its target. When
+// a probe IS needed it goes through $RUSTC (Cargo's own override) rather
+// than a hardcoded `rustc` name.
+const suppliedTriple = process.env.TAURI_ENV_TARGET_TRIPLE?.trim() || undefined;
+const rustcExe = process.env.RUSTC?.trim() || 'rustc';
+let host;
+if (!suppliedTriple) {
+  try {
+    host = execFileSync(rustcExe, ['-vV'], { encoding: 'utf8' }).match(/^host: (.+)$/m)?.[1];
+  } catch (err) {
+    throw new Error(`Cannot determine the host target triple: ${rustcExe} -vV failed (${err instanceof Error ? err.message : String(err)}) and TAURI_ENV_TARGET_TRIPLE is not set.`);
+  }
+  if (!host) throw new Error(`Cannot determine the host target triple: no "host:" line in ${rustcExe} -vV output and TAURI_ENV_TARGET_TRIPLE is not set.`);
 }
+const target = suppliedTriple || host;
 
-const version = '3.4.0';
-const windows = target.includes('windows');
-const { zipName, sha256, exeName } = ASSETS_BY_TARGET[target];
+// pinForTarget throws for unconfigured targets (fail closed, no download).
+const { zipName, zipSha256, exeName, exeSha256 } = pinForTarget(target);
+const windows = target ? target.includes('windows') : false; // pinForTarget above already threw for an unknown target
 
 const outDir = join(root, 'src-tauri', 'bin');
 const downloadsDir = join(outDir, 'downloads');
 mkdirSync(downloadsDir, { recursive: true });
 
 const destBinary = join(outDir, `DepotDownloader-${target}${windows ? '.exe' : ''}`);
+let alreadyBundled = false;
 if (existsSync(destBinary)) {
-  console.log(`[depotdownloader] Already bundled: ${destBinary}`);
-  process.exit(0);
+  // Was: exit 0 unverified. Now the already-bundled binary must match the pin.
+  // The license files are still fetched/checked below (ensureLicenses), so an
+  // already-bundled tree without its licenses cannot pass as complete.
+  assertFileSha256(destBinary, exeSha256, 'already-bundled DepotDownloader sidecar');
+  alreadyBundled = true;
+  console.log(`[depotdownloader] Already bundled and verified: ${destBinary}`);
 }
 
+/**
+ * @param {string} url
+ * @param {string} destPath
+ * @param {string} [expectedSha256]
+ * @returns {Promise<void>}
+ */
 async function downloadFile(url, destPath, expectedSha256) {
   if (existsSync(destPath)) {
     if (!expectedSha256) return;
-    const existingDigest = createHash('sha256').update(readFileSync(destPath)).digest('hex');
-    if (existingDigest === expectedSha256) return;
+    if (sha256Bytes(readFileSync(destPath)) === expectedSha256) return;
+    // Cached copy does not match the pin: fall through and re-download.
   }
   const response = await fetch(url);
   if (!response.ok) {
@@ -63,37 +71,139 @@ async function downloadFile(url, destPath, expectedSha256) {
   }
   const bytes = Buffer.from(await response.arrayBuffer());
   if (expectedSha256) {
-    const digest = createHash('sha256').update(bytes).digest('hex');
+    // Verify the downloaded bytes before they touch disk as the pinned artifact.
+    const digest = sha256Bytes(bytes);
     if (digest !== expectedSha256) {
       throw new Error(`SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${digest}`);
     }
   }
-  writeFileSync(destPath, bytes);
+  // Write via a sibling temp file + rename so an interrupted run cannot leave a
+  // truncated file that a later run mistakes for the complete download.
+  const tmpPath = `${destPath}.tmp-${process.pid}`;
+  writeFileSync(tmpPath, bytes);
+  renameSync(tmpPath, destPath);
 }
 
+/**
+ * Fetch the GPL license text unless the pinned copy is already on disk.
+ * The on-disk file must match the pinned digest for this DepotDownloader
+ * version (depotdownloader-pins.mjs) and carry the GPLv2 markers — any
+ * non-empty file used to pass, so a truncated or substituted "license"
+ * shipped unverified. A mismatch is refetched (and the download itself is
+ * digest-checked before it touches disk).
+ */
+async function ensureLicenses() {
+  const licensesDir = join(outDir, 'licenses');
+  mkdirSync(licensesDir, { recursive: true });
+  const licensePath = join(licensesDir, 'DepotDownloader-LICENSE.txt');
+  const licenseOk = () => {
+    if (!existsSync(licensePath) || statSync(licensePath).size === 0) return false;
+    const bytes = readFileSync(licensePath);
+    if (sha256Bytes(bytes) !== DEPOTDOWNLOADER_LICENSE_SHA256) return false;
+    const text = bytes.toString('utf8');
+    return text.includes('GNU GENERAL PUBLIC LICENSE') && text.includes('Version 2, June 1991');
+  };
+  if (licenseOk()) return;
+  // Wrong/truncated/stale copy: refetch it rather than shipping it as the license.
+  if (existsSync(licensePath)) unlinkSync(licensePath);
+  await downloadFile(
+    `https://raw.githubusercontent.com/SteamRE/DepotDownloader/DepotDownloader_${version}/LICENSE`,
+    licensePath,
+    DEPOTDOWNLOADER_LICENSE_SHA256,
+  );
+  if (!licenseOk()) {
+    throw new Error(`[depotdownloader] Bundled license at ${licensePath} does not match the pinned GPLv2 digest/markers. Refusing to bundle it.`);
+  }
+}
+
+if (!alreadyBundled) {
 const zipPath = join(downloadsDir, `DepotDownloader_${version}_${zipName}`);
 const releaseUrl = `https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_${version}/${zipName}`;
-await downloadFile(releaseUrl, zipPath, sha256);
+await downloadFile(releaseUrl, zipPath, zipSha256);
+// Re-assert on the on-disk zip (covers the cached-file path as well).
+assertFileSha256(zipPath, zipSha256, 'DepotDownloader zip');
 
 if (windows) {
+  // Fallback chain so a clean checkout works without a 7-Zip install
+  // (CI preinstalls 7-Zip, which hid the hard requirement): 7z → the
+  // Windows-inbox tar.exe (bsdtar handles zip) → PowerShell
+  // Expand-Archive. Each attempt must actually produce the executable;
+  // a missing/failing tool falls through to the next, and if none works
+  // the error names every tool tried instead of a bare spawn ENOENT.
+  const extractedPath = join(downloadsDir, exeName);
   const sevenZip = 'C:\\Program Files\\7-Zip\\7z.exe';
-  execFileSync(existsSync(sevenZip) ? sevenZip : '7z', ['e', zipPath, `-o${downloadsDir}`, exeName, '-y'], {
-    stdio: 'ignore',
-  });
+  const psQuote = (/** @type {string} */ p) => `'${p.replace(/'/g, "''")}'`;
+  /** @type {Array<{ label: string, run: () => void }>} */
+  const extractors = [
+    {
+      label: '7-Zip (7z)',
+      run: () => {
+        execFileSync(existsSync(sevenZip) ? sevenZip : '7z', ['e', zipPath, `-o${downloadsDir}`, exeName, '-y'], { stdio: 'ignore' });
+      },
+    },
+    {
+      label: 'Windows tar.exe (bsdtar)',
+      run: () => {
+        execFileSync('tar.exe', ['-xf', zipPath, '-C', downloadsDir, exeName], { stdio: 'ignore' });
+      },
+    },
+    {
+      label: 'PowerShell Expand-Archive',
+      run: () => {
+        const cmd = `Expand-Archive -LiteralPath ${psQuote(zipPath)} -DestinationPath ${psQuote(downloadsDir)} -Force`;
+        const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { stdio: 'ignore' });
+        if (res.error) throw res.error;
+        if (res.status !== 0) throw new Error(`powershell.exe exited ${res.status}`);
+      },
+    },
+  ];
+  const failures = [];
+  let extracted = false;
+  // Remove any stale executable BEFORE the loop: an existsSync-only success
+  // check would accept a leftover from a prior run when every extractor
+  // errors, skipping the remaining fallbacks and failing later with a
+  // misleading SHA mismatch instead of naming the extractor failures.
+  try { if (existsSync(extractedPath)) unlinkSync(extractedPath); } catch { /* per-attempt removal below retries */ }
+  for (const extractor of extractors) {
+    // Record absence before EACH attempt (a failed attempt may leave a
+    // partial file behind): success counts only when the executable
+    // APPEARS during this attempt — present afterwards with a nonzero
+    // size, having been absent immediately before the run. (An mtime
+    // comparison against attempt-start would be wrong here: tar/7z
+    // restore the zip member's stored timestamp, not the extraction time.)
+    try { if (existsSync(extractedPath)) unlinkSync(extractedPath); } catch { /* absence check below gates success */ }
+    const existedBeforeAttempt = existsSync(extractedPath);
+    let producedSize = 0;
+    try {
+      extractor.run();
+    } catch (err) {
+      failures.push(`${extractor.label}: ${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    if (!existedBeforeAttempt && existsSync(extractedPath)) {
+      try { producedSize = statSync(extractedPath).size; } catch { producedSize = 0; }
+    }
+    if (producedSize > 0) { extracted = true; break; }
+    failures.push(`${extractor.label}: ran but did not produce ${extractedPath}`);
+  }
+  if (!extracted) {
+    throw new Error(
+      `[depotdownloader] Could not extract ${zipName} on Windows with any available tool (${failures.join('; ')}). ` +
+        'Install 7-Zip (https://www.7-zip.org/), or use a Windows install with tar.exe (Windows 10 1803+) / Windows PowerShell 5.1+, then re-run.',
+    );
+  }
 } else {
   execFileSync('unzip', ['-j', '-o', zipPath, exeName, '-d', downloadsDir], { stdio: 'ignore' });
 }
 
 const extractedExe = join(downloadsDir, exeName);
+// Fail closed: the extracted executable must match its pin before it is copied
+// into the bundle (and therefore before anything can execute it).
+assertFileSha256(extractedExe, exeSha256, 'extracted DepotDownloader executable');
 copyFileSync(extractedExe, destBinary);
 chmodSync(destBinary, 0o755);
-
-const licensesDir = join(outDir, 'licenses');
-mkdirSync(licensesDir, { recursive: true });
-await downloadFile(
-  `https://raw.githubusercontent.com/SteamRE/DepotDownloader/DepotDownloader_${version}/LICENSE`,
-  join(licensesDir, 'DepotDownloader-LICENSE.txt')
-);
-
-const digest = createHash('sha256').update(readFileSync(destBinary)).digest('hex');
+const digest = assertFileSha256(destBinary, exeSha256, 'bundled DepotDownloader sidecar');
 console.log(`[depotdownloader] Bundled DepotDownloader ${version} for ${target} (sha256: ${digest})`);
+}
+
+await ensureLicenses();

@@ -84,24 +84,120 @@ fn fields(b: &[u8]) -> Option<Vec<Field>> {
     Some(out)
 }
 
-/// Key (field 1) of a map entry.
+/// Key (field 1) of a map entry. Protobuf semantics are last-wins for repeated
+/// singular fields, so a duplicated key field resolves to its LAST occurrence.
 fn entry_key(entry: &[u8]) -> Option<String> {
     let f = fields(entry)?;
-    let key = f.iter().find(|f| f.number == 1)?.body.clone()?;
+    let key = f.iter().rev().find(|f| f.number == 1)?.body.clone()?;
     String::from_utf8(entry[key].to_vec()).ok()
+}
+
+/// Reads a store file bounded by bytes actually read (cap+1): `Ok(None)` when the
+/// contents exceed [`MAX_STORE_BYTES`], instead of a stat-then-unbounded-read that a
+/// growing file races past.
+fn read_store_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_STORE_BYTES + 1).read_to_end(&mut buf)?;
+    Ok((buf.len() as u64 <= MAX_STORE_BYTES).then_some(buf))
+}
+
+/// Simple case folding of one character, mirroring .NET
+/// `OrdinalIgnoreCase` (Unicode simple case folding per codepoint, NOT
+/// full folding): where the full lowercase mapping is a single char it
+/// is the simple fold for almost every codepoint, but a handful of
+/// codepoints fold differently from (or despite having no) lowercase
+/// mapping — Kelvin sign U+212A → `k`, long s U+017F → `s`, micro sign
+/// U+00B5 → Greek mu U+03BC, final sigma U+03C2 → sigma U+03C3,
+/// combining ypogegrammeni U+0345 → U+03B9, long-s-with-dot U+1E9B →
+/// U+1E61 (ṡ, NOT `s`), Greek prosgegrammeni U+1FBE → U+03B9, the
+/// Greek symbol letters (U+03D0 ϐ → U+03B2, U+03D1 ϑ → U+03B8,
+/// U+03D5 ϕ → U+03C6, U+03D6 ϖ → U+03C0, U+03F0 ϰ → U+03BA,
+/// U+03F1 ϱ → U+03C1, U+03F5 ϵ → U+03B5), the Greek small letters
+/// whose canonical fold differs from their (identity) lowercase
+/// (U+1FD3 → U+0390, U+1FE3 → U+03B0), the long-s-t ligature
+/// U+FB05 → U+FB06, and the Cyrillic variant
+/// small letters U+1C80–U+1C88 (whose lowercase is themselves, so the
+/// lowercase fallback below would never equate them with the standard
+/// letters U+0432/0434/043E/0441/0442/044A/0463/A64B they fold to).
+/// Cherokee is the one range where the simple fold differs from the
+/// lowercase mapping in the OTHER direction (U+13A0–13F5 fold to
+/// themselves, U+AB70–ABBF fold up to U+13A0–13EF, U+13F8–13FD fold to
+/// U+13F0–13F5); mapping both ranges explicitly keeps the same
+/// equivalences the lowercase fallback coincidentally produced, at
+/// the canonical fold targets. Chars whose full lowercase expands
+/// (U+0130 İ → i + combining dot) have NO simple fold and fold to
+/// themselves. Multi-char full folds (U+1FB3 Greek ypogegrammeni
+/// letters → alpha+iota, ß → ss) have no single-char simple fold for
+/// the lowercase letter itself, so it folds to itself — its capital
+/// counterpart still reaches it through the single-char lowercase
+/// mapping (U+1FBC → U+1FB3).
+fn fold_key_char(c: char) -> char {
+    match c {
+        '\u{212A}' => 'k',
+        '\u{017F}' => 's',
+        '\u{1E9B}' => '\u{1E61}',
+        '\u{00B5}' => '\u{03BC}',
+        '\u{03C2}' => '\u{03C3}',
+        '\u{0345}' | '\u{1FBE}' => '\u{03B9}',
+        '\u{03D0}' => '\u{03B2}',
+        '\u{03D1}' => '\u{03B8}',
+        '\u{03D5}' => '\u{03C6}',
+        '\u{03D6}' => '\u{03C0}',
+        '\u{03F0}' => '\u{03BA}',
+        '\u{03F1}' => '\u{03C1}',
+        '\u{03F5}' => '\u{03B5}',
+        '\u{1FD3}' => '\u{0390}',
+        '\u{1FE3}' => '\u{03B0}',
+        '\u{FB05}' => '\u{FB06}',
+        '\u{1C80}' => '\u{0432}',
+        '\u{1C81}' => '\u{0434}',
+        '\u{1C82}' => '\u{043E}',
+        '\u{1C83}' => '\u{0441}',
+        '\u{1C84}' | '\u{1C85}' => '\u{0442}',
+        '\u{1C86}' => '\u{044A}',
+        '\u{1C87}' => '\u{0463}',
+        '\u{1C88}' => '\u{A64B}',
+        // Cherokee capitals fold to themselves (not to their
+        // lowercase U+AB70… forms); the small letters fold up to them.
+        '\u{13A0}'..='\u{13F5}' => c,
+        '\u{13F8}'..='\u{13FD}' => char::from_u32(0x13F0 + (c as u32 - 0x13F8)).unwrap_or(c),
+        '\u{AB70}'..='\u{ABBF}' => char::from_u32(0x13A0 + (c as u32 - 0xAB70)).unwrap_or(c),
+        _ => {
+            let mut lower = c.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            }
+        }
+    }
+}
+
+/// `.NET OrdinalIgnoreCase` equality for account keys: codepoint-wise
+/// simple-fold equality (see [`fold_key_char`]), so keys Steam/.NET
+/// treat as the same account (`KELVIN` vs `Kelvin`, `ſteam` vs
+/// `steam`) match here too — `eq_ignore_ascii_case` missed every
+/// non-ASCII fold.
+fn ordinal_ignore_case_eq(a: &str, b: &str) -> bool {
+    let mut ai = a.chars();
+    let mut bi = b.chars();
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if fold_key_char(x) == fold_key_char(y) => {}
+            _ => return false,
+        }
+    }
 }
 
 /// `store` without the entries of `account` in the maps `remove` (field numbers). `None` when
 /// `store` is not an `AccountSettingsStore` or holds nothing for `account`.
 fn without_account(store: &[u8], account: &str, remove: &[u64]) -> Option<Vec<u8>> {
     let parsed = fields(store)?;
-    // Only fields the format has: anything else means this is some other program's file.
-    if parsed
-        .iter()
-        .any(|f| ![2, 4, 5].contains(&f.number) || f.body.is_none())
-    {
-        return None;
-    }
+    // Unknown/future fields are preserved byte-for-byte on rewrite (only entries in
+    // `remove` whose key matches are dropped): rejecting them would make legacy or
+    // newer stores unwritable even though the token removal itself is well-defined.
+    // `has_login_token` applies the same no-whitelist rule, so both agree on a store.
     let mut out = Vec::with_capacity(store.len());
     let mut removed = false;
     for f in &parsed {
@@ -109,7 +205,7 @@ fn without_account(store: &[u8], account: &str, remove: &[u64]) -> Option<Vec<u8
             && f.body
                 .clone()
                 .and_then(|body| entry_key(&store[body]))
-                .is_some_and(|key| key.eq_ignore_ascii_case(account));
+                .is_some_and(|key| ordinal_ignore_case_eq(&key, account));
         if drop {
             removed = true;
         } else {
@@ -121,10 +217,16 @@ fn without_account(store: &[u8], account: &str, remove: &[u64]) -> Option<Vec<u8
 
 fn inflate(compressed: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
+    // Read one byte past the cap: an oversized store is rejected outright instead of being
+    // silently truncated (a truncated prefix could parse and then be rewritten without the
+    // remainder of the file).
     flate2::read::DeflateDecoder::new(compressed)
-        .take(MAX_STORE_BYTES)
+        .take(MAX_STORE_BYTES + 1)
         .read_to_end(&mut out)
         .ok()?;
+    if out.len() as u64 > MAX_STORE_BYTES {
+        return None;
+    }
     Some(out)
 }
 
@@ -135,95 +237,678 @@ fn deflate(raw: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-/// Folders .NET may use as the per-user IsolatedStorage root.
+/// Home-directory candidates for the Unix IsolatedStorage roots, std-only
+/// (no libc `getpwuid`, no `dirs` dependency):
+/// 1. `$HOME` when set, non-empty and absolute (an empty or relative HOME
+///    would make the roots CWD-relative and scan the process working
+///    directory — never acceptable for a credential-store scan).
+/// 2. Otherwise the passwd entry: `/etc/passwd` is parsed for the entry
+///    whose UID matches `$UID` (when set) or whose name matches `$USER`,
+///    and its home field (field 6) is used when absolute.
+/// 3. Otherwise the conventional dirs-equivalent path — `/Users/<USER>` on
+///    macOS, `/home/<USER>` on Linux — but only when `$USER` is a plain
+///    single path component and that directory actually exists.
+fn home_dir_candidates() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        if home.is_absolute() {
+            out.push(home);
+            return out;
+        }
+        // Empty/relative HOME: fall through to the passwd/conventional
+        // candidates instead of ever treating "" as a relative root.
+    }
+    #[cfg(unix)]
+    {
+        // `UID` gets the same empty-filtering as `USER` (an empty UID must
+        // behave as unset, not as a uid that can never match), and a UID
+        // passwd match additionally requires the env value to PARSE as a
+        // number (compared numerically against the passwd uid field) plus
+        // `USER` agreement when both are present. A present-but-unparseable
+        // UID yields no passwd match at all AND is positive mismatch
+        // evidence: the conventional `/Users/<USER>` / `/home/<USER>`
+        // fallback below is SKIPPED (a UID exists that cannot be verified
+        // against the passwd entry for `USER`, so the conventional home
+        // could be the wrong user's).
+        // Non-UTF8 env values are PRESENT-unparseable, never unset:
+        // `std::env::var` Err(NotUnicode) must not silently drop a UID/USER
+        // that actually exists and would disagree with the passwd entry.
+        // Presence is tracked on the OsString; parsing/agreement require
+        // valid UTF-8 (os_str compare via `to_str()`).
+        let uid_os = std::env::var_os("UID").filter(|v| !v.is_empty());
+        let uid_present = uid_os.is_some();
+        let uid = uid_os
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .and_then(|u| u.trim().parse::<u32>().ok());
+        let user_os = std::env::var_os("USER").filter(|v| !v.is_empty());
+        let user_present = user_os.is_some();
+        let user = user_os
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .filter(|u| !u.is_empty())
+            .map(str::to_string);
+        // Positive mismatch evidence (ANY of it skips the conventional
+        // fallback entirely, since that fallback would return the WRONG
+        // user's home):
+        // - a UID is present but unparseable/non-UTF8 (cannot be verified
+        //   against any passwd entry);
+        // - the env UID's own passwd entry exists but its name differs
+        //   from a present USER;
+        // - USER's passwd entry exists but its UID differs from the env
+        //   UID (including an unparseable passwd UID field).
+        let mut passwd_uid_mismatch = uid_present && uid.is_none();
+        // First matching home, recorded but NOT returned yet: the whole file
+        // is scanned so mismatch evidence on ANY line (even after the match)
+        // wins over the match — a later line whose UID/name contradicts the
+        // env identity means the match is not this user's home.
+        let mut matched_home: Option<PathBuf> = None;
+        match std::fs::read_to_string("/etc/passwd") {
+            Ok(passwd) => {
+                for line in passwd.lines() {
+                    let fields: Vec<&str> = line.split(':').collect();
+                    // Lines with at least the name/uid fields participate
+                    // in the MISMATCH checks below (a `name:x:uid` line is
+                    // enough evidence); only the home-returning match
+                    // needs the full 6-field shape.
+                    if fields.len() < 2 {
+                        continue;
+                    }
+                    let name = fields[0];
+                    let entry_uid_parsed = fields
+                        .get(2)
+                        .and_then(|entry_uid| entry_uid.trim().parse::<u32>().ok());
+                    if let (Some(uid), Some(user)) = (uid, &user) {
+                        if entry_uid_parsed == Some(uid) && name != user.as_str() {
+                            passwd_uid_mismatch = true;
+                        }
+                        if name == user.as_str() && entry_uid_parsed != Some(uid) {
+                            passwd_uid_mismatch = true;
+                        }
+                    }
+                    if fields.len() < 6 {
+                        continue;
+                    }
+                    let home = fields[5];
+                    let matches = match (uid, &user) {
+                        (Some(uid), Some(user)) => {
+                            entry_uid_parsed == Some(uid) && name == user.as_str()
+                        }
+                        (Some(uid), None) if !user_present => entry_uid_parsed == Some(uid),
+                        (None, Some(user)) if !uid_present => name == user.as_str(),
+                        _ => false,
+                    };
+                    if matches && home.starts_with('/') && matched_home.is_none() {
+                        matched_home = Some(PathBuf::from(home));
+                    }
+                }
+            }
+            Err(_) => {
+                // Unreadable/non-UTF8 passwd: no entry can vouch for the
+                // env identity, so a parseable UID counts as mismatch
+                // evidence and the conventional fallback is skipped.
+                if uid.is_some() {
+                    passwd_uid_mismatch = true;
+                }
+            }
+        }
+        if passwd_uid_mismatch {
+            return out;
+        }
+        if let Some(home) = matched_home {
+            out.push(home);
+            return out;
+        }
+        if let Some(user) = user {
+            // Single-component sanity: the conventional path is built by
+            // joining the username, so separators/dots must never let it
+            // escape the conventional parent.
+            let plain = !user.is_empty()
+                && user != "."
+                && user != ".."
+                && user
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            if plain {
+                #[cfg(target_os = "macos")]
+                let candidate = PathBuf::from(format!("/Users/{user}"));
+                #[cfg(target_os = "linux")]
+                let candidate = PathBuf::from(format!("/home/{user}"));
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                let candidate = PathBuf::from(format!("/home/{user}"));
+                if candidate.is_dir() {
+                    out.push(candidate);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Folders .NET may use as the per-user IsolatedStorage root. Empty or
+/// relative env values never produce a root (they would be CWD-relative):
+/// on Windows an empty/unset `LOCALAPPDATA` falls back to
+/// `%USERPROFILE%\AppData\Local`; on Unix an unset/empty/relative `HOME`
+/// falls back per [`home_dir_candidates`].
 fn isolated_storage_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if cfg!(windows) {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            roots.push(PathBuf::from(local).join("IsolatedStorage"));
+        let local = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|profile| profile.join("AppData").join("Local"))
+            });
+        if let Some(local) = local {
+            roots.push(local.join("IsolatedStorage"));
         }
-    } else if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        // .NET 8+ on macOS, then older .NET / other Unix.
-        roots.push(home.join("Library/Application Support/IsolatedStorage"));
-        roots.push(home.join(".local/share/IsolatedStorage"));
+    } else {
+        // .NET on Unix honours $XDG_DATA_HOME (default ~/.local/share);
+        // a relative XDG value is invalid per spec and ignored.
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            roots.push(xdg.join("IsolatedStorage"));
+        }
+        for home in home_dir_candidates() {
+            // .NET 8+ on macOS, then older .NET / other Unix.
+            roots.push(home.join("Library/Application Support/IsolatedStorage"));
+            roots.push(home.join(".local/share/IsolatedStorage"));
+        }
     }
+    let mut seen = std::collections::HashSet::new();
+    roots.retain(|r| r.is_absolute() && seen.insert(r.clone()));
     roots
 }
 
 /// Every `account.config` under `root` (IsolatedStorage nests it 4 folders deep).
+/// Symlinked dirs/files are followed deliberately, but only when their canonical
+/// target stays inside the canonicalized root, so a link cannot pull the scan (or a
+/// rewrite) outside IsolatedStorage. Unreadable dirs are logged instead of silently
+/// skipped. Stale `truongpaper-tmp-*` crash leftovers from [`forget_in_file`] are
+/// swept on the scan (only ones older than an hour, so a concurrent update's temp
+/// file is never removed from under it).
+#[allow(dead_code)] // completeness-discarding view retained for tests/callers
 fn store_files(root: &Path) -> Vec<PathBuf> {
+    store_files_scan(root).0
+}
+
+/// [`store_files`] plus a completeness flag: `false` when any part of the tree
+/// could not be scanned (unreadable dir, uninspectable entry, an out-of-root or
+/// unresolvable symlink, or a directory skipped at the depth cap), so a store
+/// may hide in the unscanned remainder. Fail-closed callers
+/// ([`has_login_token`]) treat an incomplete scan as "token present".
+/// Whether `path`'s existence must be treated as UNPROVEN for completeness
+/// purposes: `exists()` returns false both for genuinely missing paths and
+/// for metadata errors (EACCES on a parent, symlink loop, …), which would
+/// silently mark an unscannable tree complete. Classify via
+/// `symlink_metadata`: `Ok` (present, incl. a dangling link) or any error
+/// OTHER than `NotFound` (PermissionDenied, FilesystemLoop, …) counts as
+/// incomplete; only a clean `NotFound` is proven missing.
+fn existence_unproven(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
+    const TMP_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
     let mut found = Vec::new();
+    let mut complete = true;
+    let canonical_root = root.canonicalize().ok();
+    if canonical_root.is_none() && existence_unproven(root) {
+        complete = false;
+    }
     let mut stack = vec![(root.to_path_buf(), 0usize)];
+    // Canonical identities of directories already scanned: an in-root
+    // symlinked dir is pushed by its canonical target, and a self-link
+    // (`a/self -> a`) or any link cycle would otherwise rescan the same
+    // tree at every depth (branching^depth — a hang on sign-in/out, with
+    // duplicate found paths). A revisit is NOT an incomplete scan: the
+    // tree under it was already scanned once.
+    let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        if let Ok(canon_dir) = dir.canonicalize() {
+            if !visited_dirs.insert(canon_dir) {
+                continue;
+            }
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                if existence_unproven(&dir) {
+                    complete = false;
+                    tracing::warn!(
+                        "skipping unreadable isolated storage dir {}: {err}",
+                        dir.display()
+                    );
+                }
+                continue;
+            }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            // Iteration errors (a dir entry that cannot be read) mark the scan
+            // incomplete instead of being silently flattened away.
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    complete = false;
+                    tracing::warn!(
+                        "skipping unreadable isolated storage entry in {}: {err}",
+                        dir.display()
+                    );
+                    continue;
+                }
+            };
             let Ok(kind) = entry.file_type() else {
+                complete = false;
                 continue;
             };
             let path = entry.path();
-            if kind.is_dir() && depth < 6 {
-                stack.push((path, depth + 1));
-            } else if kind.is_file() && entry.file_name() == "account.config" {
-                found.push(path);
+            let file_name = entry.file_name();
+            // Only regular `truongpaper-tmp-*` FILES are our crash leftovers:
+            // a directory or symlink merely carrying the substring is scanned
+            // normally, so it cannot conceal an `account.config` beneath it.
+            if kind.is_file()
+                && !kind.is_symlink()
+                && file_name.to_string_lossy().contains("truongpaper-tmp")
+            {
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|modified| {
+                        std::time::SystemTime::now()
+                            .duration_since(modified)
+                            .is_ok_and(|age| age > TMP_STALE_AFTER)
+                    });
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            let is_link = kind.is_symlink();
+            let is_dir = kind.is_dir() || (is_link && path.is_dir());
+            let is_file = kind.is_file() || (is_link && path.is_file());
+            if is_link && !is_dir && !is_file {
+                // Dangling symlink (target missing) or a link to something that
+                // is neither file nor dir — including a `symlink_metadata`
+                // failure: the scan cannot prove nothing hides behind it.
+                complete = false;
+                continue;
+            }
+            if is_dir && depth >= 6 {
+                // Depth cap: a store below here would be missed — incomplete scan.
+                complete = false;
+            } else if is_dir {
+                if is_link {
+                    match (path.canonicalize(), &canonical_root) {
+                        (Ok(canon_dir), Some(canon_root)) if canon_dir.starts_with(canon_root) => {
+                            stack.push((canon_dir, depth + 1));
+                        }
+                        _ => {
+                            complete = false;
+                            tracing::warn!(
+                                "skipping symlinked isolated storage dir outside its root: {}",
+                                path.display()
+                            );
+                        }
+                    }
+                } else {
+                    stack.push((path, depth + 1));
+                }
+            } else if is_file
+                && file_name
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("account.config")
+            {
+                if is_link {
+                    match (path.canonicalize(), &canonical_root) {
+                        (Ok(canon_file), Some(canon_root))
+                            if canon_file.starts_with(canon_root) =>
+                        {
+                            // Queue the canonical TARGET path, not the link path:
+                            // `forget_in_file` renames its temp file over the path
+                            // it is given, and renaming over a symlink would
+                            // replace the link itself and leave the real store
+                            // (with its token) untouched.
+                            found.push(canon_file);
+                        }
+                        _ => {
+                            complete = false;
+                            tracing::warn!(
+                                "skipping symlinked account store outside its root: {}",
+                                path.display()
+                            );
+                        }
+                    }
+                } else {
+                    found.push(path);
+                }
             }
         }
     }
-    found
+    (found, complete)
 }
 
 /// Removes `account` from the DepotDownloader store at `path`. `Ok(true)` when it changed.
+fn malformed_entry(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string())
+}
+
+/// Identity fingerprint of a store file for the freshness recheck in
+/// [`forget_in_file`]: (dev, ino, mtime, len) on Unix; (len, mtime) elsewhere
+/// (std exposes no inode there). `None` when the file cannot be stat'ed.
+fn store_fingerprint(path: &Path) -> Option<(u64, u64, u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0, 0);
+    Some((dev, ino, meta.len(), meta.modified().ok()))
+}
+
 fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result<bool> {
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > MAX_STORE_BYTES {
-        return Ok(false);
+    // Oversized/unparseable stores are failures, not "nothing to remove": the caller
+    // records them in `failed_stores` so fail-closed sign-in paths notice the token
+    // may still be present (mirroring `has_login_token`).
+    let Some(compressed) = read_store_bounded(path)? else {
+        return Err(malformed_entry("account store exceeds the size limit"));
+    };
+    let fingerprint = store_fingerprint(path);
+    let Some(raw) = inflate(&compressed) else {
+        return Err(malformed_entry("account store is not valid deflate data"));
+    };
+    let Some(parsed) = fields(&raw) else {
+        return Err(malformed_entry("account store is not valid protobuf"));
+    };
+    // A malformed entry in a field we are removing (no readable key) cannot be proven
+    // to belong to another account: fail closed and leave the file untouched instead
+    // of silently keeping a possibly-matching token.
+    if parsed.iter().any(|f| {
+        remove.contains(&f.number)
+            && f.body
+                .clone()
+                .and_then(|body| entry_key(&raw[body]))
+                .is_none()
+    }) {
+        return Err(malformed_entry(
+            "account store has a malformed entry that cannot be attributed",
+        ));
     }
-    let compressed = std::fs::read(path)?;
-    let Some(updated) = inflate(&compressed).and_then(|raw| without_account(&raw, account, remove))
-    else {
+    let Some(updated) = without_account(&raw, account, remove) else {
         return Ok(false);
     };
     let packed = deflate(&updated)?;
-    // Written next to the file and renamed over it, so a crash never leaves half a store.
-    let tmp = path.with_extension("config.truongpaper-tmp");
-    std::fs::write(&tmp, packed)?;
+    // Written next to the file and renamed over it, so a crash never leaves half a store. The
+    // temp name is unique per call and created without following symlinks. The replacement
+    // is owner-only (0600 on Unix) ALWAYS — never the original file's mode, which may have
+    // been group/world-readable and would expose the remaining tokens. On Windows there is
+    // no mode bit to set; the file inherits the per-user IsolatedStorage ACLs instead.
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let tmp = path.with_extension(format!(
+        "config.truongpaper-tmp{}-{}-{nanos}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&packed)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    // Freshness recheck: the store may have changed between our read and the rename
+    // (another process writing a new token). Re-reading and comparing the exact bytes
+    // we transformed aborts the rewrite instead of clobbering the newer store. This is
+    // reported as a failure (`failed_stores`) like other unwritable stores.
+    match read_store_bounded(path) {
+        Ok(Some(current)) if current == compressed => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "account store changed while it was being updated",
+            ));
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    // Final stat immediately before the rename: catches a swap (new inode) or
+    // rewrite (mtime/len) that landed after the byte recheck above. Residual:
+    // std has no renameat2(RENAME_EXCHANGE/NOREPLACE) and no file locking here,
+    // so a writer racing between this stat and the rename itself can still be
+    // clobbered — the window is now the single rename syscall gap, and the
+    // byte-identical recheck keeps it to a writer that changed the file twice
+    // within it. Accepted and documented rather than claimed closed.
+    if store_fingerprint(path) != fingerprint {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "account store changed while it was being updated",
+        ));
+    }
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
+    // fsync the parent directory so the rename itself survives a crash (best-effort on
+    // platforms that do not support directory sync).
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(true)
 }
 
-fn forget(account: &str, remove: &[u64]) -> usize {
+/// Outcome of a forget pass: how many stores changed, and which stores could not be
+/// updated (their tokens may still be present — callers that must fail closed, like the
+/// password sign-in path, check `failed_stores` and/or re-run [`has_login_token`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ForgetOutcome {
+    pub changed: usize,
+    pub failed_stores: Vec<PathBuf>,
+}
+
+/// Whether a required known-folder root could not be resolved, so a
+/// non-empty root list still does not prove the scan covered every
+/// location .NET may use. On macOS the known-folder roots are HOME-derived
+/// (`~/Library/Application Support/IsolatedStorage` etc.): an XDG-only root
+/// list (absolute `XDG_DATA_HOME` set, but no HOME-derived candidate at all)
+/// is NOT sufficient on its own — the token may sit in the Library location
+/// under a home this process failed to resolve. (On Windows the roots are
+/// built only from the known folder itself, so the plain empty-roots guard
+/// already covers it; on other Unix the XDG root is authoritative when set.)
+fn missing_required_known_folder_root() -> bool {
+    cfg!(target_os = "macos") && home_dir_candidates().is_empty()
+}
+
+fn forget(account: &str, remove: &[u64]) -> ForgetOutcome {
     let account = account.trim();
     if account.is_empty() {
-        return 0;
+        // Fail closed: an empty account name cannot prove any token gone,
+        // so record a failure (empty-path sentinel) instead of a clean
+        // no-op success — mirroring the scan side, which reports `true`.
+        tracing::warn!("cannot forget login data for an empty account name");
+        let mut outcome = ForgetOutcome::default();
+        outcome.failed_stores.push(PathBuf::new());
+        return outcome;
     }
-    let mut changed = 0;
-    for root in isolated_storage_roots() {
-        for file in store_files(&root) {
+    let mut outcome = ForgetOutcome::default();
+    let roots = isolated_storage_roots();
+    if roots.is_empty() || missing_required_known_folder_root() {
+        // Fail closed: with no resolved root — or, on macOS, only an
+        // XDG-derived root and no HOME-derived root — the token cannot be
+        // proven gone, so the pass records a failure (empty-path sentinel)
+        // instead of reporting a clean no-op success.
+        tracing::warn!("no isolated storage roots resolved; cannot forget login data");
+        outcome.failed_stores.push(PathBuf::new());
+        return outcome;
+    }
+    for root in roots {
+        // An incomplete scan of a root is a forget FAILURE for that root (its
+        // unscanned remainder may hold the token): record the root itself in
+        // `failed_stores` so fail-closed callers notice, instead of discarding
+        // the completeness flag and reporting a clean pass.
+        let (files, complete) = store_files_scan(&root);
+        if !complete {
+            tracing::warn!(
+                "incomplete isolated storage scan under {}: a store may remain",
+                root.display()
+            );
+            outcome.failed_stores.push(root.clone());
+        }
+        for file in files {
             match forget_in_file(&file, account, remove) {
-                Ok(true) => changed += 1,
+                Ok(true) => outcome.changed += 1,
                 Ok(false) => {}
-                Err(err) => tracing::warn!("could not update {}: {err}", file.display()),
+                Err(err) => {
+                    tracing::warn!("could not update {}: {err}", file.display());
+                    outcome.failed_stores.push(file);
+                }
             }
         }
     }
-    changed
+    outcome
 }
 
 /// Sign out: removes the remembered login token and Steam Guard data of `account`, so the
 /// next sign-in needs the password again. Returns how many stores changed.
 pub fn forget_account(account: &str) -> usize {
+    forget_account_checked(account).changed
+}
+
+/// [`forget_account`] with per-store failures reported for fail-closed callers.
+pub fn forget_account_checked(account: &str) -> ForgetOutcome {
     forget(account, &[LOGIN_TOKENS, GUARD_DATA])
 }
 
 /// Before a password sign-in: drops only the login token (Steam Guard data stays, so no extra
 /// code prompt), so DepotDownloader really checks the password instead of reusing the token.
 pub fn forget_login_token(account: &str) -> usize {
+    forget_login_token_checked(account).changed
+}
+
+/// [`forget_login_token`] with per-store failures reported for fail-closed callers.
+pub fn forget_login_token_checked(account: &str) -> ForgetOutcome {
     forget(account, &[LOGIN_TOKENS])
+}
+
+/// Whether one parsed store holds a login-token entry (field [`LOGIN_TOKENS`])
+/// for `account`; with `include_guard`, a guard-data entry (field [`GUARD_DATA`])
+/// also counts. A TOKEN entry whose key cannot be read counts as present in BOTH
+/// modes (it may be this account's; that cannot be proven otherwise — scan
+/// incompleteness, fail-closed). An unreadable GUARD entry, however, only counts
+/// in guard-inclusive mode: in token-only mode it does not count at all (readable
+/// or not), because [`forget_login_token`] deliberately leaves guard data behind,
+/// so the password-sign-in verification must not refuse on it. Guard-inclusive
+/// mode keeps the fail-closed treatment for unreadable guard entries.
+fn store_has_login_entry(raw: &[u8], account: &str, include_guard: bool) -> bool {
+    let Some(parsed) = fields(raw) else {
+        return true;
+    };
+    parsed.iter().any(|f| {
+        let key = f.body.clone().and_then(|body| entry_key(&raw[body]));
+        match f.number {
+            LOGIN_TOKENS => key.is_none_or(|k| ordinal_ignore_case_eq(&k, account)),
+            GUARD_DATA => match key {
+                None => include_guard,
+                Some(k) => include_guard && ordinal_ignore_case_eq(&k, account),
+            },
+            _ => false,
+        }
+    })
+}
+
+fn scan_has_login_entry(account: &str, include_guard: bool) -> bool {
+    let account = account.trim();
+    if account.is_empty() {
+        // Fail closed (mirrors `forget`): an empty account name can never
+        // prove absence, so report a possible leftover instead of a clean
+        // "no token" answer.
+        return true;
+    }
+    let roots = isolated_storage_roots();
+    if roots.is_empty() || missing_required_known_folder_root() {
+        // Fail closed: no resolved root — or, on macOS, only an XDG-derived
+        // root with no HOME-derived root — means a store may exist in a
+        // location this scan never looked at.
+        return true;
+    }
+    for root in roots {
+        let (files, complete) = store_files_scan(&root);
+        if !complete {
+            return true;
+        }
+        for file in files {
+            // Fail closed: ANY store we cannot read, inflate, or parse
+            // (including oversized) counts as still holding an entry, because
+            // the forget passes cannot rewrite it either.
+            let compressed = match read_store_bounded(&file) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) | Err(_) => return true,
+            };
+            let Some(raw) = inflate(&compressed) else {
+                return true;
+            };
+            if store_has_login_entry(&raw, account, include_guard) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether any DepotDownloader store still holds a LOGIN TOKEN (field
+/// [`LOGIN_TOKENS`]) for `account` — the password-sign-in verification:
+/// after [`forget_login_token`] drops the token (guard data intentionally
+/// stays), a readable field-5 guard entry alone must NOT count, or every
+/// password sign-in for an account with guard data would be refused.
+/// Fail-closed cases still count: an unreadable/oversized/unparseable store,
+/// an incomplete directory scan, and any token entry whose key cannot be read
+/// (an unreadable guard entry counts only in the guard-inclusive check below).
+/// Logout verification needs the guard-inclusive check
+/// ([`has_login_token_or_guard_data`]) because sign-out removes both fields.
+pub fn has_login_token(account: &str) -> bool {
+    scan_has_login_entry(account, false)
+}
+
+/// [`has_login_token`] plus guard data: whether any store still holds a login
+/// token OR a Steam Guard data entry for `account`. This is the sign-out
+/// verification (sign-out removes both fields, so a field-5 leftover means
+/// the forget pass did not fully land).
+pub fn has_login_token_or_guard_data(account: &str) -> bool {
+    scan_has_login_entry(account, true)
 }
 
 #[cfg(test)]
@@ -319,6 +1004,139 @@ mod tests {
         // Nothing left to remove: the file is not rewritten.
         assert!(!forget_in_file(&file, "ian_t", &[LOGIN_TOKENS]).unwrap());
         assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
-        assert!(!nested.join("account.config.truongpaper-tmp").exists());
+        // No temp leftovers at all (the temp suffix carries pid/counter/nanos, so
+        // checking one fixed name would pass vacuously).
+        let leftovers: Vec<_> = std::fs::read_dir(&nested)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("truongpaper-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+    }
+
+    #[test]
+    fn guard_data_alone_is_not_a_login_token() {
+        // Token present: both modes report it.
+        assert!(store_has_login_entry(&store(), "ian_t", false));
+        assert!(store_has_login_entry(&store(), "ian_t", true));
+        // After forget_login_token (field 4 dropped, field 5 stays): the
+        // password-path token check is clean, the logout check is not.
+        let after = without_account(&store(), "ian_t", &[LOGIN_TOKENS]).unwrap();
+        assert!(!store_has_login_entry(&after, "ian_t", false));
+        assert!(store_has_login_entry(&after, "ian_t", true));
+        // Per-account: "other" keeps its own token, "nobody" has neither.
+        assert!(store_has_login_entry(&after, "other", false));
+        assert!(!store_has_login_entry(&after, "nobody", true));
+        // An UNREADABLE field-5 guard entry alone (key cannot be parsed) does not
+        // count in token-only mode, but still counts fail-closed when guard data
+        // is included; an unreadable field-4 token entry counts in both modes.
+        let mut unreadable_guard = Vec::new();
+        bytes_field(5, &[0xff], &mut unreadable_guard);
+        assert!(!store_has_login_entry(&unreadable_guard, "ian_t", false));
+        assert!(store_has_login_entry(&unreadable_guard, "ian_t", true));
+        let mut unreadable_token = Vec::new();
+        bytes_field(4, &[0xff], &mut unreadable_token);
+        assert!(store_has_login_entry(&unreadable_token, "ian_t", false));
+        assert!(store_has_login_entry(&unreadable_token, "ian_t", true));
+    }
+
+    #[test]
+    fn account_keys_compare_with_dotnet_ordinal_ignore_case() {
+        // Simple-fold-only equivalences .NET OrdinalIgnoreCase accepts
+        // but eq_ignore_ascii_case missed: Kelvin sign, long s, micro
+        // sign, final sigma.
+        assert!(ordinal_ignore_case_eq("\u{212A}ELVIN", "kelvin"));
+        assert!(ordinal_ignore_case_eq("\u{017F}team", "STEAM"));
+        assert!(ordinal_ignore_case_eq("\u{00B5}", "\u{039C}"));
+        assert!(ordinal_ignore_case_eq("\u{03C2}", "\u{03A3}"));
+        // Long-s-with-dot folds to s-with-dot (U+1E61), never plain `s`.
+        assert!(ordinal_ignore_case_eq("\u{1E9B}", "\u{1E61}"));
+        assert!(ordinal_ignore_case_eq("\u{1E9B}", "\u{1E60}"));
+        assert!(!ordinal_ignore_case_eq("\u{1E9B}", "s"));
+        // Greek symbol letters fold to the standard small letters.
+        assert!(ordinal_ignore_case_eq("\u{03D0}", "\u{0392}"));
+        assert!(ordinal_ignore_case_eq("\u{03D1}", "\u{0398}"));
+        assert!(ordinal_ignore_case_eq("\u{03D5}", "\u{03A6}"));
+        assert!(ordinal_ignore_case_eq("\u{03D6}", "\u{03A0}"));
+        assert!(ordinal_ignore_case_eq("\u{03F0}", "\u{039A}"));
+        assert!(ordinal_ignore_case_eq("\u{03F1}", "\u{03A1}"));
+        assert!(ordinal_ignore_case_eq("\u{03F5}", "\u{0395}"));
+        // Cyrillic variant small letters fold to the standard letters.
+        assert!(ordinal_ignore_case_eq("\u{1C80}", "\u{0412}"));
+        assert!(ordinal_ignore_case_eq("\u{1C81}", "\u{0414}"));
+        assert!(ordinal_ignore_case_eq("\u{1C82}", "\u{041E}"));
+        assert!(ordinal_ignore_case_eq("\u{1C84}", "\u{0422}"));
+        assert!(ordinal_ignore_case_eq("\u{1C85}", "\u{0422}"));
+        assert!(ordinal_ignore_case_eq("\u{1C86}", "\u{042A}"));
+        assert!(ordinal_ignore_case_eq("\u{1C87}", "\u{0462}"));
+        assert!(ordinal_ignore_case_eq("\u{1C88}", "\u{A64A}"));
+        // Greek prosgegrammeni folds to iota.
+        assert!(ordinal_ignore_case_eq("\u{1FBE}", "\u{0399}"));
+        // Cherokee capitals/small letters fold together.
+        assert!(ordinal_ignore_case_eq("\u{13A0}", "\u{AB70}"));
+        assert!(ordinal_ignore_case_eq("\u{13F0}", "\u{13F8}"));
+        assert!(ordinal_ignore_case_eq("ian_t", "IAN_T"));
+        assert!(!ordinal_ignore_case_eq("ian_t", "ian_u"));
+        assert!(!ordinal_ignore_case_eq("ian", "ian_t"));
+        // U+0130 has no simple fold (full fold is two codepoints): it
+        // equals only itself, never plain `i`.
+        assert!(ordinal_ignore_case_eq("\u{0130}", "\u{0130}"));
+        assert!(!ordinal_ignore_case_eq("\u{0130}", "i"));
+        // End to end: a token stored under a Kelvin-spelled key is found
+        // (and removable) under its ASCII-folded account name.
+        let mut keyed = Vec::new();
+        bytes_field(
+            4,
+            &string_entry("\u{212A}elvin_\u{017F}", "tok"),
+            &mut keyed,
+        );
+        assert!(store_has_login_entry(&keyed, "kelvin_s", false));
+        let out = without_account(&keyed, "KELVIN_S", &[LOGIN_TOKENS]).unwrap();
+        assert!(keys(&out, 4).is_empty());
+    }
+
+    #[test]
+    fn scan_tmp_gating_case_and_dangling_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // A DIRECTORY carrying the tmp substring is scanned, and the store
+        // name match is case-insensitive (Windows/macOS filesystems).
+        let tmp_dir = root.join("truongpaper-tmp-x");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let upper = tmp_dir.join("ACCOUNT.CONFIG");
+        std::fs::write(&upper, deflate(&store()).unwrap()).unwrap();
+        // A regular tmp FILE is skipped as a crash leftover.
+        std::fs::write(root.join("account.config.truongpaper-tmp1-2-3"), b"junk").unwrap();
+        let (found, complete) = store_files_scan(root);
+        assert!(complete);
+        assert_eq!(found, vec![upper]);
+
+        // A dangling symlink marks the scan incomplete.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+            let (_found, complete) = store_files_scan(root);
+            assert!(!complete);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_skips_symlink_cycles_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sub = root.join("a");
+        std::fs::create_dir_all(&sub).unwrap();
+        let store_path = sub.join("account.config");
+        std::fs::write(&store_path, deflate(&store()).unwrap()).unwrap();
+        // Self-link and parent-link cycles inside the root: without a
+        // visited set these rescan the tree at every depth (and duplicate
+        // the found path); with it the scan terminates promptly, complete,
+        // with the store found exactly once.
+        std::os::unix::fs::symlink(&sub, sub.join("self")).unwrap();
+        std::os::unix::fs::symlink(root, sub.join("up")).unwrap();
+        let (found, complete) = store_files_scan(root);
+        assert!(complete);
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 }

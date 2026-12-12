@@ -194,6 +194,39 @@ fn self_including_header_terminates() {
 }
 
 #[test]
+fn diamond_includes_expand_memoised_text_at_every_occurrence() {
+    // Round 19: diamond graphs re-read/re-expanded shared subtrees at
+    // every occurrence (exponential reads on a chain). The memoised
+    // expansion must still be inserted at *every* occurrence (output
+    // semantics unchanged), just without re-reading the files.
+    let tmp = TempDir::new("include-diamond");
+    tmp.write("core/shaders/leaf.h", "#define LEAF_MARKER 1\n");
+    tmp.write(
+        "core/shaders/d.h",
+        "#include \"leaf.h\"\n#define D_MARKER 1\n",
+    );
+    tmp.write("core/shaders/b.h", "#include \"d.h\"\n#include \"d.h\"\n");
+    tmp.write("core/shaders/c.h", "#include \"d.h\"\n#include \"d.h\"\n");
+    tmp.write(
+        "wall/shaders/a.frag",
+        "#include \"b.h\"\n#include \"c.h\"\nvoid main() {}\n",
+    );
+    let vfs = mount(&tmp);
+    let f = pp(
+        &vfs,
+        "shaders/a.frag",
+        WeShaderStage::Fragment,
+        &HashMap::new(),
+        None,
+        &NO_SLOTS,
+    );
+    // d.h is reached 4 times (twice via b.h, twice via c.h); the leaf
+    // rides along each time.
+    assert_eq!(f.matches("#define D_MARKER 1").count(), 4, "{f}");
+    assert_eq!(f.matches("#define LEAF_MARKER 1").count(), 4, "{f}");
+}
+
+#[test]
 fn header_including_itself_many_times_stays_small() {
     // Without cycle detection this grows as 4^16 copies until memory runs out.
     let tmp = TempDir::new("include-bomb");
@@ -688,5 +721,129 @@ fn scalar_uniform_arrays_use_a_16_byte_stride_and_stay_indexable() {
         t.vertex_wgsl.contains("array<vec4<f32>, 16>"),
         "{}",
         t.vertex_wgsl
+    );
+}
+
+#[test]
+fn grouped_uniform_and_sampler_declarators_are_all_reflected() {
+    let tmp = TempDir::new("grouped");
+    let vert = "uniform float g_A, g_B;\nattribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\nvoid main() {\n gl_Position = vec4(a_Position, 1.0);\n v_TexCoord = a_TexCoord;\n}\n";
+    let frag = "varying vec2 v_TexCoord;\nuniform sampler2D g_Texture0, g_Texture1;\nvoid main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) + texSample2D(g_Texture1, v_TexCoord); }\n";
+    let t = translate_pair(&tmp, vert, frag).unwrap_or_else(|e| panic!("{e}"));
+    let names: Vec<&str> = t.uniform_fields.iter().map(|f| f.name.as_str()).collect();
+    assert!(
+        names.contains(&"g_A") && names.contains(&"g_B"),
+        "{names:?}"
+    );
+    assert!(
+        t.fragment_glsl450.contains("g_Texture1_WeTex"),
+        "{}",
+        t.fragment_glsl450
+    );
+    assert!(
+        t.fragment_glsl450.contains("binding = 1"),
+        "{}",
+        t.fragment_glsl450
+    );
+}
+
+#[test]
+fn invalid_combo_names_are_not_emitted_as_defines() {
+    let tmp = TempDir::new("bad-combo");
+    tmp.write("wall/shaders/a.vert", "void main() {}\n");
+    let vfs = mount(&tmp);
+    let combos: HashMap<String, i32> = [
+        ("GOOD_NAME".to_string(), 1),
+        ("bad-name".to_string(), 1),
+        ("1BAD".to_string(), 1),
+        ("EVIL\n#define PWNED 1".to_string(), 1),
+        ("semi;colon".to_string(), 1),
+    ]
+    .into_iter()
+    .collect();
+    let v = pp(
+        &vfs,
+        "shaders/a.vert",
+        WeShaderStage::Vertex,
+        &combos,
+        None,
+        &NO_SLOTS,
+    );
+    assert!(v.contains("#define GOOD_NAME 1\n"), "{v}");
+    assert!(!v.contains("bad-name"), "{v}");
+    assert!(!v.contains("#define 1BAD"), "{v}");
+    assert!(!v.contains("PWNED"), "{v}");
+    assert!(!v.contains("semi;colon"), "{v}");
+}
+
+#[test]
+fn include_with_trailing_comment_resolves() {
+    let tmp = TempDir::new("include-comment");
+    tmp.write(
+        "wall/shaders/helper.h",
+        "float helperValue() { return 1.0; }\n",
+    );
+    tmp.write(
+        "wall/shaders/a.frag",
+        "#include \"helper.h\" // blur helpers\nvoid main() { gl_FragColor = vec4(helperValue()); }\n",
+    );
+    let vfs = mount(&tmp);
+    let f = pp(
+        &vfs,
+        "shaders/a.frag",
+        WeShaderStage::Fragment,
+        &HashMap::new(),
+        None,
+        &NO_SLOTS,
+    );
+    assert!(f.contains("helperValue() { return 1.0; }"), "{f}");
+    assert!(!f.contains("#include"), "{f}");
+}
+
+#[test]
+fn deeply_nested_includes_error_instead_of_leaking_raw_source() {
+    let tmp = TempDir::new("include-deep");
+    // h0 includes h1 ... h19 includes h20: past the depth cap, each file distinct so
+    // the cycle check cannot save us.
+    tmp.write("wall/shaders/h0.h", "#include \"h1.h\"\n");
+    for i in 1..20 {
+        tmp.write(
+            &format!("wall/shaders/h{i}.h"),
+            &format!("#include \"h{}.h\"\n", i + 1),
+        );
+    }
+    tmp.write("wall/shaders/h20.h", "float deep() { return 0.0; }\n");
+    tmp.write(
+        "wall/shaders/a.frag",
+        "#include \"h0.h\"\nvoid main() { gl_FragColor = vec4(1.0); }\n",
+    );
+    let vfs = mount(&tmp);
+    let err = preprocess_we_shader(
+        &vfs,
+        "shaders/a.frag",
+        WeShaderStage::Fragment,
+        &HashMap::new(),
+        None,
+        &NO_SLOTS,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("include"), "{err}");
+}
+
+#[test]
+fn nonstandard_sampler_names_get_distinct_slots_past_the_standard_range() {
+    let tmp = TempDir::new("extra-sampler");
+    let vert = "attribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\nvoid main() { gl_Position = vec4(a_Position, 1.0); v_TexCoord = a_TexCoord; }\n";
+    let frag = "varying vec2 v_TexCoord;\nuniform sampler2D g_Texture0;\nuniform sampler2D g_MyMask;\nvoid main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) + texSample2D(g_MyMask, v_TexCoord); }\n";
+    let t = translate_pair(&tmp, vert, frag).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        t.fragment_glsl450.contains("binding = 16") && t.fragment_glsl450.contains("binding = 24"),
+        "{}",
+        t.fragment_glsl450
+    );
+    assert_eq!(
+        truongpaper_renderer::scene_renderer::reflect_texture_slots(&[vert, frag]),
+        vec![0, 16],
+        "reflected slots must match the emitted bindings"
     );
 }

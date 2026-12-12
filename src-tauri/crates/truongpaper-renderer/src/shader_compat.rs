@@ -25,6 +25,70 @@ macro_rules! re {
     }};
 }
 
+/// Strips brace-less substatement headers (`else`, `do`, `if (…)` —
+/// including `else if (…)` chains) and `case …:`/`default:` labels
+/// from the front of `s`, leaving the substatement itself. Used wherever a statement/declaration is read
+/// after an optional header: without it the header token (`else`,
+/// `if(c)`) masquerades as the statement's first token and typed
+/// analyses (declaration types, target typing) miss the statement.
+pub(crate) fn strip_braceless_prefix(mut s: &str) -> &str {
+    loop {
+        let t = s.trim_start();
+        let word_end = t
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(t.len());
+        let word = &t[..word_end];
+        if matches!(word, "else" | "do") {
+            s = &t[word_end..];
+            continue;
+        }
+        // `case <expr>:` / `default:` labels are statement boundaries
+        // too: `case 1: d = w;` must read the assignment after the
+        // label, not the label as its first token (the grouped/typed
+        // segment scans missed same-line declarators after a label).
+        if word == "case" {
+            let rest = &t[word_end..];
+            let mut depth = 0i32;
+            let mut label_end = None;
+            for (off, ch) in rest.char_indices() {
+                match ch {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    ':' if depth <= 0 => {
+                        label_end = Some(off);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(sep) = label_end {
+                s = &rest[sep + 1..];
+                continue;
+            }
+            return t;
+        }
+        if word == "default" {
+            let after = t[word_end..].trim_start();
+            if let Some(rest) = after.strip_prefix(':') {
+                s = rest;
+                continue;
+            }
+        }
+        if matches!(word, "if" | "for" | "while" | "switch") {
+            let after = t[word_end..].trim_start();
+            if let Some(rest) = after.strip_prefix('(') {
+                let open = t.len() - rest.len() - 1;
+                if let Some(close) = matching_close_paren(t, open) {
+                    let _ = rest;
+                    s = &t[close + 1..];
+                    continue;
+                }
+            }
+        }
+        return t;
+    }
+}
+
 /// Preamble macros that a shader may legitimately re-define as functions.
 const PREAMBLE_NAMES: &[&str] = &[
     "log10", "saturate", "fmod", "mul", "ddx", "ddy", "atan2", "frac", "lerp",
@@ -32,21 +96,1110 @@ const PREAMBLE_NAMES: &[&str] = &[
 
 /// Applies every source-level fix to an include-expanded shader body.
 pub fn fixup_hlsl_source(body: &str) -> String {
-    let uniforms: HashSet<String> = re!(r"(?m)^\s*uniform\s+\w+\s+(\w+)")
-        .captures_iter(body)
-        .map(|c| c[1].to_string())
-        .collect();
+    let uniforms: HashSet<String> = uniform_names(body);
     let widths = vector_widths(body);
-    let bools: HashSet<String> = re!(r"\bbool\s+(\w+)")
+    let mut bools: HashSet<String> = re!(r"\bbool\s+(\w+)")
         .captures_iter(body)
         .map(|c| c[1].to_string())
         .collect();
-    let main_variable = re!(r"\b(?:vec[234]|float[234]?|int)\s+main\b").is_match(body);
+    // Grouped continuators (`bool a, b = flag;`, `bool a,\n b;`) and grouped
+    // parameters (`float f(bool a, b)`): the regex above only sees the first
+    // declarator, so later names converted through the wrong family. Scan
+    // statement segments (whole body, joined like the `decl_types` scan
+    // below, so a declarator list split across lines reads as one) and
+    // parenthesised lists for every `bool` declarator.
+    {
+        let joined: String = body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clean_bool_name = |raw: &str| -> String {
+            raw.trim()
+                .split(['=', '[', '('])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(',')
+                .to_string()
+        };
+        for segment in joined.split([';', '{', '}']) {
+            let mut rest = strip_braceless_prefix(segment).trim();
+            loop {
+                let first = rest.split_whitespace().next().unwrap_or("");
+                if matches!(
+                    first,
+                    "const"
+                        | "static"
+                        | "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "varying"
+                        | "uniform"
+                        | "attribute"
+                        | "in"
+                        | "out"
+                        | "inout"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
+                ) && rest.len() > first.len()
+                {
+                    rest = rest[first.len()..].trim_start();
+                } else {
+                    break;
+                }
+            }
+            let Some((ty, declarators)) = rest.split_once(char::is_whitespace) else {
+                continue;
+            };
+            if ty != "bool"
+                && !matches!(
+                    ty,
+                    "bvec2" | "bvec3" | "bvec4" | "bool2" | "bool3" | "bool4"
+                )
+            {
+                continue;
+            }
+            for declarator in split_top_level(declarators.trim()) {
+                let name = clean_bool_name(declarator);
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                {
+                    bools.insert(name);
+                }
+            }
+        }
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'(' {
+                if let Some(close) = matching_close_paren(body, i) {
+                    let inner = &body[i + 1..close];
+                    let mut inherited_bool = false;
+                    for segment in split_top_level(inner) {
+                        for (clause_idx, clause) in segment.split(';').enumerate() {
+                            if clause_idx > 0 {
+                                inherited_bool = false;
+                            }
+                            let mut rest = clause.trim();
+                            loop {
+                                let first = rest.split_whitespace().next().unwrap_or("");
+                                if matches!(
+                                    first,
+                                    "const"
+                                        | "static"
+                                        | "in"
+                                        | "out"
+                                        | "inout"
+                                        | "highp"
+                                        | "mediump"
+                                        | "lowp"
+                                        | "flat"
+                                        | "smooth"
+                                        | "centroid"
+                                        | "noperspective"
+                                        | "sample"
+                                ) && rest.len() > first.len()
+                                {
+                                    rest = rest[first.len()..].trim_start();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let mut toks = rest.split_whitespace();
+                            let Some(first) = toks.next() else {
+                                continue;
+                            };
+                            if first == "bool"
+                                || matches!(
+                                    first,
+                                    "bvec2" | "bvec3" | "bvec4" | "bool2" | "bool3" | "bool4"
+                                )
+                            {
+                                inherited_bool = true;
+                                if let Some(name_tok) = toks.next() {
+                                    let name = clean_bool_name(name_tok);
+                                    if !name.is_empty()
+                                        && name
+                                            .chars()
+                                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                    {
+                                        bools.insert(name);
+                                    }
+                                }
+                            } else if matches!(
+                                first,
+                                "float"
+                                    | "int"
+                                    | "uint"
+                                    | "void"
+                                    | "vec2"
+                                    | "vec3"
+                                    | "vec4"
+                                    | "ivec2"
+                                    | "ivec3"
+                                    | "ivec4"
+                                    | "uvec2"
+                                    | "uvec3"
+                                    | "uvec4"
+                                    | "float2"
+                                    | "float3"
+                                    | "float4"
+                                    | "int2"
+                                    | "int3"
+                                    | "int4"
+                                    | "uint2"
+                                    | "uint3"
+                                    | "uint4"
+                                    | "mat2"
+                                    | "mat3"
+                                    | "mat4"
+                            ) {
+                                // A typed non-bool parameter ends the bool
+                                // inheritance: following bare continuators
+                                // take THIS type, not bool (and the type
+                                // token itself is never a bool name).
+                                inherited_bool = false;
+                            } else if inherited_bool {
+                                let name = clean_bool_name(first);
+                                if !name.is_empty()
+                                    && !first.contains('(')
+                                    && name
+                                        .chars()
+                                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                {
+                                    bools.insert(name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    // Declared scalar-family types, for target-typed bool conversion
+    // (`int x = flag;` needs `int(flag)`, not `float(flag)`).
+    let conv_of_type = |ty: &str| -> &'static str {
+        if ty.starts_with("ivec") || ty.starts_with("int") {
+            "int"
+        } else if ty.starts_with("uvec") || ty.starts_with("uint") {
+            "uint"
+        } else {
+            "float"
+        }
+    };
+    let is_decl_type_name = |ty: &str| {
+        matches!(
+            ty,
+            "vec2"
+                | "vec3"
+                | "vec4"
+                | "float2"
+                | "float3"
+                | "float4"
+                | "ivec2"
+                | "ivec3"
+                | "ivec4"
+                | "uvec2"
+                | "uvec3"
+                | "uvec4"
+                | "int2"
+                | "int3"
+                | "int4"
+                | "uint2"
+                | "uint3"
+                | "uint4"
+                | "float"
+                | "int"
+                | "uint"
+        )
+    };
+    let mut decl_types: HashMap<String, &'static str> = re!(
+        r"(?m)\b(vec[234]|float[234]|ivec[234]|uvec[234]|int[234]|uint[234]|float|int|uint)\s+(\w+)\s*[\[;=,]"
+    )
+    .captures_iter(body)
+    .map(|c| (c[2].to_string(), conv_of_type(&c[1])))
+    .collect();
+    // The regex above only sees a name directly after its type, so grouped
+    // continuators (`int a, b = flag;` — `b` has no type of its own) and the
+    // last parameter (followed by `)`, not `[,;=`) were missing and their
+    // assignments converted through `float(...)`. Record them too: statement
+    // declarator lists (split at top-level commas, call initializers intact)
+    // and parenthesised parameter/for-init lists (continuators inherit the
+    // previous declarator's type until a `;` resets it).
+    {
+        fn strip_qualifiers<'a>(mut rest: &'a str) -> &'a str {
+            loop {
+                let trimmed = rest.trim_start();
+                let word_end = trimmed
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(trimmed.len());
+                let word = &trimmed[..word_end];
+                if matches!(
+                    word,
+                    "const"
+                        | "static"
+                        | "varying"
+                        | "uniform"
+                        | "attribute"
+                        | "in"
+                        | "out"
+                        | "inout"
+                        | "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
+                ) && word_end < trimmed.len()
+                {
+                    rest = trimmed[word_end..].trim_start();
+                } else {
+                    return trimmed;
+                }
+            }
+        }
+        fn clean_decl_name<'a>(raw: &'a str) -> &'a str {
+            raw.trim()
+                .split(['=', '[', '('])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(',')
+        }
+        let record_decl = |decl_types: &mut HashMap<String, &'static str>, ty: &str, name: &str| {
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                decl_types.insert(name.to_string(), conv_of_type(ty));
+            }
+        };
+        // Scan the whole (comment-stripped) body segment by segment, not
+        // per line: a grouped declaration split across lines
+        // (`int a,\n b = …;`) is one declarator list, and a brace-less
+        // substatement header (`else int a, b;`, `if (c) int a, b;`) must
+        // not masquerade as the declaration's type token.
+        let joined: String = body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        {
+            for segment in joined.split([';', '{', '}']) {
+                let rest = strip_qualifiers(strip_braceless_prefix(segment));
+                let Some((ty, declarators)) = rest.split_once(char::is_whitespace) else {
+                    continue;
+                };
+                if !is_decl_type_name(ty) {
+                    continue;
+                }
+                let parts = split_top_level(declarators.trim());
+                // A function header (`float f(int a)`) is not a variable
+                // declaration: its first declarator opens a paren list
+                // before any `=`. Parameters are scanned below instead.
+                if let Some(first) = parts.first() {
+                    let paren_at = first.find('(');
+                    let eq_at = first.find('=');
+                    if paren_at.is_some_and(|p| eq_at.is_none_or(|e| p < e)) {
+                        continue;
+                    }
+                }
+                for declarator in parts {
+                    record_decl(&mut decl_types, ty, clean_decl_name(declarator));
+                }
+            }
+        }
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'(' {
+                if let Some(close) = matching_close_paren(body, i) {
+                    let inner = &body[i + 1..close];
+                    let mut inherited: Option<&str> = None;
+                    for segment in split_top_level(inner) {
+                        for (clause_idx, clause) in segment.split(';').enumerate() {
+                            if clause_idx > 0 {
+                                inherited = None;
+                            }
+                            let rest = strip_qualifiers(clause);
+                            let mut toks = rest.split_whitespace();
+                            let Some(first_tok) = toks.next() else {
+                                continue;
+                            };
+                            if is_decl_type_name(first_tok) {
+                                if let Some(name_tok) = toks.next() {
+                                    let name = clean_decl_name(name_tok);
+                                    record_decl(&mut decl_types, first_tok, name);
+                                    if !name.is_empty() {
+                                        inherited = Some(first_tok);
+                                    }
+                                }
+                            } else if let Some(ty) = inherited {
+                                // Typeless continuation (`float f(vec3 a, b)`):
+                                // `b` inherits `vec3`. A call argument list
+                                // never sets `inherited`, so calls stay clean.
+                                let name = clean_decl_name(first_tok);
+                                if !rest[..rest.len().saturating_sub(rest.trim_start().len())
+                                    + first_tok.len()]
+                                    .contains('(')
+                                {
+                                    record_decl(&mut decl_types, ty, name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    // Struct field types and struct-typed variables, for member-access
+    // assignment targets (`s.valid = flag`): the field's declared type
+    // (`bool`/`int`/`uint`/`float`, recorded from the `struct` definition)
+    // decides the conversion, never the base variable's name alone.
+    let mut struct_fields: StructFieldTypes = HashMap::new();
+    let mut struct_var_types: StructVarTypes = HashMap::new();
+    {
+        fn strip_q<'a>(mut rest: &'a str) -> &'a str {
+            loop {
+                let trimmed = rest.trim_start();
+                let word_end = trimmed
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(trimmed.len());
+                let word = &trimmed[..word_end];
+                if matches!(
+                    word,
+                    "const"
+                        | "static"
+                        | "varying"
+                        | "uniform"
+                        | "attribute"
+                        | "in"
+                        | "out"
+                        | "inout"
+                        | "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
+                ) && word_end < trimmed.len()
+                {
+                    rest = trimmed[word_end..].trim_start();
+                } else {
+                    return trimmed;
+                }
+            }
+        }
+        fn clean_sv_name(raw: &str) -> &str {
+            raw.trim()
+                .split(['=', '[', '(', ':'])
+                .next()
+                .unwrap_or("")
+                .trim()
+        }
+        fn is_sv_ident(name: &str) -> bool {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        let struct_joined: String = body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Struct definitions: field name -> raw field type.
+        for c in re!(r"\bstruct\s+(\w+)\s*\{").captures_iter(&struct_joined) {
+            let open = c.get(0).map(|m| m.end()).unwrap_or(0).saturating_sub(1);
+            let mut depth = 0i32;
+            let mut close = None;
+            for (i, ch) in struct_joined[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else {
+                continue;
+            };
+            let inner = &struct_joined[open + 1..close];
+            let mut fields: HashMap<String, String> = HashMap::new();
+            for field_decl in inner.split(';') {
+                let rest = strip_q(field_decl).trim();
+                if rest.is_empty() {
+                    continue;
+                }
+                let Some((first, after_first)) = rest.split_once(char::is_whitespace) else {
+                    continue;
+                };
+                let (raw_ty, declarators) = if first == "struct" {
+                    let after_first = after_first.trim_start();
+                    match after_first.split_once(char::is_whitespace) {
+                        Some((ty, decls)) => (ty.to_string(), decls),
+                        None => continue,
+                    }
+                } else {
+                    (first.to_string(), after_first)
+                };
+                for declarator in split_top_level(declarators.trim()) {
+                    let name = clean_sv_name(declarator);
+                    if is_sv_ident(name) {
+                        fields.insert(name.to_string(), raw_ty.clone());
+                    }
+                }
+            }
+            struct_fields.insert(c[1].to_string(), fields);
+        }
+        // Struct-typed variables from statement segments (`S s;`,
+        // `struct S a, b;` — continuators inherit the struct type).
+        for segment in struct_joined.split([';', '{', '}']) {
+            let rest = strip_q(strip_braceless_prefix(segment));
+            let rest = rest.trim();
+            let Some((first, after_first)) = rest.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let (ty, declarators) = if first == "struct" {
+                let after_first = after_first.trim_start();
+                match after_first.split_once(char::is_whitespace) {
+                    Some((sn, decls)) if struct_fields.contains_key(sn) => (sn, decls),
+                    _ => continue,
+                }
+            } else if struct_fields.contains_key(first) {
+                (first, after_first)
+            } else {
+                continue;
+            };
+            let parts = split_top_level(declarators.trim());
+            if let Some(first_decl) = parts.first() {
+                let paren_at = first_decl.find('(');
+                let eq_at = first_decl.find('=');
+                if paren_at.is_some_and(|p| eq_at.is_none_or(|e| p < e)) {
+                    continue;
+                }
+            }
+            for declarator in parts {
+                let name = clean_sv_name(declarator);
+                if is_sv_ident(name) {
+                    struct_var_types.insert(name.to_string(), ty.to_string());
+                }
+            }
+        }
+        // Struct-typed parameters (`float f(S s)`, `float f(S a, b)`).
+        let sv_bytes = struct_joined.as_bytes();
+        let mut svi = 0usize;
+        while svi < sv_bytes.len() {
+            if sv_bytes[svi] == b'(' {
+                if let Some(close) = matching_close_paren(&struct_joined, svi) {
+                    let inner = &struct_joined[svi + 1..close];
+                    let mut inherited: Option<String> = None;
+                    for seg in split_top_level(inner) {
+                        for (clause_idx, clause) in seg.split(';').enumerate() {
+                            if clause_idx > 0 {
+                                inherited = None;
+                            }
+                            let rest = strip_q(clause);
+                            let mut toks = rest.split_whitespace();
+                            let Some(first) = toks.next() else {
+                                continue;
+                            };
+                            if first == "struct" {
+                                if let (Some(sn), Some(name_tok)) = (toks.next(), toks.next()) {
+                                    if struct_fields.contains_key(sn) {
+                                        let name = clean_sv_name(name_tok);
+                                        if is_sv_ident(name) {
+                                            struct_var_types
+                                                .insert(name.to_string(), sn.to_string());
+                                        }
+                                        inherited = Some(sn.to_string());
+                                    }
+                                }
+                            } else if struct_fields.contains_key(first) {
+                                if let Some(name_tok) = toks.next() {
+                                    let name = clean_sv_name(name_tok);
+                                    if is_sv_ident(name) && !name_tok.contains('(') {
+                                        struct_var_types
+                                            .insert(name.to_string(), first.to_string());
+                                    }
+                                    inherited = Some(first.to_string());
+                                }
+                            } else if is_decl_type_name(first) {
+                                inherited = None;
+                            } else if let Some(ty) = &inherited {
+                                let name = clean_sv_name(first);
+                                if is_sv_ident(name) && !first.contains(['(', '.']) {
+                                    struct_var_types.insert(name.to_string(), ty.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            svi += 1;
+        }
+    }
+    // Names that are never compile-time constants in a `const` initializer:
+    // every declared parameter/local/varying/attribute (the `decl_types`
+    // keys plus bools and matrix names), except names declared `const`
+    // with a constant initializer themselves. `const float k = param;` (or
+    // a varying) must convert to a plain declaration — GLSL `const`
+    // initializers cannot reference parameters or varyings, and the old
+    // uniform/`g_*`-only check kept them verbatim.
+    let non_constant_idents: HashSet<String> = {
+        let mut declared_names: HashSet<String> = decl_types
+            .keys()
+            .cloned()
+            .chain(bools.iter().cloned())
+            .collect();
+        for c in re!(r"\bmat[234]\s+(\w+)").captures_iter(body) {
+            declared_names.insert(c[1].to_string());
+        }
+        // Bool-family/vector/matrix spellings the `decl_types` scan does
+        // not record (bvecN/boolN/matN/floatNxN): first declarators via
+        // regex (trailing class excludes function names), grouped
+        // declarators and parameter continuators via the segment/paren
+        // scans below — a `const` initializer mentioning any of them is
+        // non-constant even when the name is a later grouped declarator.
+        for c in re!(r"\b(bvec[234]|bool[234]|mat[234]|float[234]x[234])\s+(\w+)\s*[\[;=,)]")
+            .captures_iter(body)
+        {
+            declared_names.insert(c[2].to_string());
+        }
+        {
+            let clean_nc_name = |raw: &str| -> String {
+                raw.trim()
+                    .split(['=', '[', '('])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(',')
+                    .to_string()
+            };
+            let is_nc_type = |ty: &str| {
+                matches!(
+                    ty,
+                    "bool"
+                        | "bvec2"
+                        | "bvec3"
+                        | "bvec4"
+                        | "bool2"
+                        | "bool3"
+                        | "bool4"
+                        | "mat2"
+                        | "mat3"
+                        | "mat4"
+                        | "float2x2"
+                        | "float3x3"
+                        | "float4x4"
+                )
+            };
+            // Struct/custom type names: a declared type token that is a
+            // plain identifier but no builtin type or keyword (`S s;`,
+            // `struct S s;`, a typedef alias). Variables/parameters of
+            // such types are runtime values, never compile-time
+            // constants — `const float k = s.x;` must not stay `const`.
+            // Expression statements cannot masquerade: their first token
+            // carries `(`/`.`/`=`/operator bytes (rejected by the plain-
+            // identifier test) or has no declarator name after it, and a
+            // call/header segment is rejected by the paren guard below.
+            let is_custom_type = |ty: &str| {
+                !ty.is_empty()
+                    && ty.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !matches!(
+                        ty,
+                        "bool"
+                            | "bvec2"
+                            | "bvec3"
+                            | "bvec4"
+                            | "bool2"
+                            | "bool3"
+                            | "bool4"
+                            | "mat2"
+                            | "mat3"
+                            | "mat4"
+                            | "float"
+                            | "float2"
+                            | "float3"
+                            | "float4"
+                            | "float2x2"
+                            | "float3x3"
+                            | "float4x4"
+                            | "int"
+                            | "int2"
+                            | "int3"
+                            | "int4"
+                            | "ivec2"
+                            | "ivec3"
+                            | "ivec4"
+                            | "uint"
+                            | "uint2"
+                            | "uint3"
+                            | "uint4"
+                            | "uvec2"
+                            | "uvec3"
+                            | "uvec4"
+                            | "vec2"
+                            | "vec3"
+                            | "vec4"
+                            | "void"
+                            | "return"
+                            | "if"
+                            | "else"
+                            | "while"
+                            | "for"
+                            | "do"
+                            | "switch"
+                            | "case"
+                            | "default"
+                            | "break"
+                            | "continue"
+                            | "struct"
+                            | "true"
+                            | "false"
+                            | "const"
+                            | "static"
+                            | "uniform"
+                            | "varying"
+                            | "attribute"
+                            | "in"
+                            | "out"
+                            | "inout"
+                            | "highp"
+                            | "mediump"
+                            | "lowp"
+                            | "precision"
+                    )
+            };
+            let joined_nc: String = body
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for segment in joined_nc.split([';', '{', '}']) {
+                let mut rest = strip_braceless_prefix(segment).trim();
+                loop {
+                    let first = rest.split_whitespace().next().unwrap_or("");
+                    if matches!(
+                        first,
+                        "const"
+                            | "static"
+                            | "extern"
+                            | "highp"
+                            | "mediump"
+                            | "lowp"
+                            | "varying"
+                            | "uniform"
+                            | "attribute"
+                            | "in"
+                            | "out"
+                            | "inout"
+                    ) && rest.len() > first.len()
+                    {
+                        rest = rest[first.len()..].trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                let Some((ty, declarators)) = rest.split_once(char::is_whitespace) else {
+                    continue;
+                };
+                if ty == "struct" {
+                    // `struct S s;`: the variable is the second token.
+                    let mut toks = declarators.split_whitespace();
+                    let _type_name = toks.next();
+                    if let Some(name_tok) = toks.next() {
+                        let name = clean_nc_name(name_tok);
+                        if !name.is_empty()
+                            && name
+                                .chars()
+                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        {
+                            declared_names.insert(name);
+                        }
+                    }
+                    continue;
+                }
+                if !is_nc_type(ty) && !is_custom_type(ty) {
+                    continue;
+                }
+                let parts = split_top_level(declarators.trim());
+                if let Some(first) = parts.first() {
+                    let paren_at = first.find('(');
+                    let eq_at = first.find('=');
+                    if paren_at.is_some_and(|p| eq_at.is_none_or(|e| p < e)) {
+                        continue;
+                    }
+                }
+                for declarator in parts {
+                    let name = clean_nc_name(declarator);
+                    if !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    {
+                        declared_names.insert(name);
+                    }
+                }
+            }
+            let bytes_nc = body.as_bytes();
+            let mut i = 0usize;
+            while i < bytes_nc.len() {
+                if bytes_nc[i] == b'(' {
+                    if let Some(close) = matching_close_paren(body, i) {
+                        let inner = &body[i + 1..close];
+                        let mut inherited: Option<&str> = None;
+                        // Declarator-aware position tracking: a bare
+                        // identifier segment AFTER a complete declarator
+                        // in this list is a grouped continuator name, not
+                        // a type (`float f(mat3 a, b)` — `b` used to be
+                        // swallowed as a custom type and never recorded,
+                        // so `const float k = b[0][0];` stayed const).
+                        let mut declarator_seen = false;
+                        for segment in split_top_level(inner) {
+                            for (clause_idx, clause) in segment.split(';').enumerate() {
+                                if clause_idx > 0 {
+                                    inherited = None;
+                                    declarator_seen = false;
+                                }
+                                let mut rest = clause.trim();
+                                loop {
+                                    let first = rest.split_whitespace().next().unwrap_or("");
+                                    if matches!(
+                                        first,
+                                        "const"
+                                            | "static"
+                                            | "extern"
+                                            | "in"
+                                            | "out"
+                                            | "inout"
+                                            | "highp"
+                                            | "mediump"
+                                            | "lowp"
+                                    ) && rest.len() > first.len()
+                                    {
+                                        rest = rest[first.len()..].trim_start();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let mut toks = rest.split_whitespace();
+                                let Some(first) = toks.next() else {
+                                    continue;
+                                };
+                                let tok_count = rest.split_whitespace().count();
+                                if first == "struct" {
+                                    // `struct S s` parameter: `s` is the
+                                    // declared name (second token after
+                                    // the keyword is the type name).
+                                    inherited = Some(first);
+                                    let _type_name = toks.next();
+                                    if let Some(name_tok) = toks.next() {
+                                        let name = clean_nc_name(name_tok);
+                                        if !name.is_empty()
+                                            && name
+                                                .chars()
+                                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                        {
+                                            declared_names.insert(name);
+                                        }
+                                    }
+                                    declarator_seen = true;
+                                } else if declarator_seen && tok_count == 1 {
+                                    // Bare single-token segment after a
+                                    // complete declarator: a continuator
+                                    // NAME (`b` in `mat3 a, b`), not a type
+                                    // — record it and keep the inherited
+                                    // type for later continuators. A builtin
+                                    // type token alone stays an unnamed
+                                    // parameter type, handled below.
+                                    let base = first.split(['[', '(', '=']).next().unwrap_or(first);
+                                    let name = clean_nc_name(first);
+                                    if !is_nc_type(base)
+                                        && is_custom_type(base)
+                                        && !first.contains('(')
+                                        && !name.is_empty()
+                                        && name
+                                            .chars()
+                                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                    {
+                                        declared_names.insert(name);
+                                    }
+                                } else if is_nc_type(first) || is_custom_type(first) {
+                                    inherited = Some(first);
+                                    if let Some(name_tok) = toks.next() {
+                                        let name = clean_nc_name(name_tok);
+                                        if !name.is_empty()
+                                            && name
+                                                .chars()
+                                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                        {
+                                            declared_names.insert(name);
+                                        }
+                                    }
+                                    declarator_seen = true;
+                                } else if inherited.is_some() {
+                                    let name = clean_nc_name(first);
+                                    if !name.is_empty()
+                                        && !first.contains('(')
+                                        && name
+                                            .chars()
+                                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                    {
+                                        declared_names.insert(name);
+                                    }
+                                    declarator_seen = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        const CTORS: &[&str] = &[
+            "float", "int", "uint", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4",
+            "mat2", "mat3", "mat4", "float2", "float3", "float4", "int2", "int3", "int4", "CAST2",
+            "CAST3", "CAST4",
+        ];
+        let mut const_pairs: Vec<(String, String)> = Vec::new();
+        for c in re!(r"(?m)(?:^|[;{}])\s*const\s+(?:(?:highp|mediump|lowp)\s+)?\w+\s+([^;]+);")
+            .captures_iter(body)
+        {
+            let decls = c[1].split("//").next().unwrap_or(&c[1]);
+            for declarator in split_top_level(decls.trim()) {
+                let Some(eq) = declarator.find('=') else {
+                    continue;
+                };
+                let name = declarator[..eq]
+                    .trim()
+                    .split(['[', '('])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                {
+                    const_pairs.push((name.to_string(), declarator[eq + 1..].to_string()));
+                }
+            }
+        }
+        let mut constant_names: HashSet<String> = HashSet::new();
+        loop {
+            let mut progressed = false;
+            for (name, rhs) in &const_pairs {
+                if constant_names.contains(name) {
+                    continue;
+                }
+                let calls_ok = re!(r"(\w+)\s*\(")
+                    .captures_iter(rhs)
+                    .all(|c| CTORS.contains(&&c[1]));
+                let ok = calls_ok
+                    && re!(r"\w+").find_iter(rhs).all(|m| {
+                        let id = m.as_str();
+                        !(id.starts_with("g_") || uniforms.contains(id))
+                            && (!declared_names.contains(id) || constant_names.contains(id))
+                    });
+                if ok {
+                    constant_names.insert(name.clone());
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        declared_names
+            .difference(&constant_names)
+            .cloned()
+            .collect()
+    };
+    // A `main` local in any declarator position of a declaration
+    // statement (`vec2 a, main;` — `main` is a grouped continuator the
+    // type-token regex missed, and `uint`/`ivec`/`bool` locals were
+    // never in its type set): scan statement segments' declarator
+    // lists for a declarator named exactly `main`.
+    let main_variable = {
+        let is_decl_ty = |t: &str| {
+            let base = t.trim_end_matches(|c: char| c.is_ascii_digit());
+            matches!(
+                base,
+                "vec" | "ivec" | "uvec" | "bvec" | "float" | "int" | "uint" | "bool" | "mat"
+            ) && (base.len() == t.len() || t[base.len()..].chars().all(|c| c.is_ascii_digit()))
+        };
+        let joined: String = body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut found = false;
+        for segment in joined.split([';', '{', '}']) {
+            let mut rest = strip_braceless_prefix(segment).trim();
+            loop {
+                let first = rest.split_whitespace().next().unwrap_or("");
+                if matches!(
+                    first,
+                    "const"
+                        | "varying"
+                        | "uniform"
+                        | "in"
+                        | "out"
+                        | "attribute"
+                        | "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
+                ) && rest.len() > first.len()
+                {
+                    rest = rest[first.len()..].trim_start();
+                } else {
+                    break;
+                }
+            }
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if !is_decl_ty(ty) {
+                continue;
+            }
+            for declarator in split_top_level(declarators) {
+                let declarator = declarator.trim();
+                // A function declarator (`main(…)`) is not a variable.
+                let cut = declarator.find(['=', '[', '(']).unwrap_or(declarator.len());
+                if declarator[cut..].starts_with('(') {
+                    continue;
+                }
+                let name = declarator[..cut].trim();
+                if name == "main" {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        if !found {
+            // Parenthesised declarator lists the statement scan cannot
+            // see: function parameters (`float f(float main)`) and
+            // for-init declarators (`for (int main = 0; …)`) sit inside
+            // parens, never at a statement-segment head. Scan every
+            // paren list: comma clauses are declarators (typeless
+            // continuators inherit the previous clause's type), and
+            // `;` clauses (for-init/condition/increment) reset it.
+            let clean_name = |raw: &str| -> String {
+                raw.trim()
+                    .split(['=', '[', '('])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(',')
+                    .to_string()
+            };
+            let bytes = joined.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() && !found {
+                if bytes[i] == b'(' {
+                    if let Some(close) = matching_close_paren(&joined, i) {
+                        let inner = &joined[i + 1..close];
+                        let mut inherited: Option<&str> = None;
+                        for segment in split_top_level(inner) {
+                            for (clause_idx, clause) in segment.split(';').enumerate() {
+                                if clause_idx > 0 {
+                                    inherited = None;
+                                }
+                                let mut rest = clause.trim();
+                                loop {
+                                    let first = rest.split_whitespace().next().unwrap_or("");
+                                    if matches!(
+                                        first,
+                                        "const"
+                                            | "varying"
+                                            | "uniform"
+                                            | "attribute"
+                                            | "in"
+                                            | "out"
+                                            | "inout"
+                                            | "highp"
+                                            | "mediump"
+                                            | "lowp"
+                                            | "flat"
+                                            | "smooth"
+                                            | "centroid"
+                                            | "noperspective"
+                                            | "sample"
+                                    ) && rest.len() > first.len()
+                                    {
+                                        rest = rest[first.len()..].trim_start();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let mut toks = rest.split_whitespace();
+                                let Some(first_tok) = toks.next() else {
+                                    continue;
+                                };
+                                if is_decl_ty(first_tok) {
+                                    if let Some(name_tok) = toks.next() {
+                                        if clean_name(name_tok) == "main" {
+                                            found = true;
+                                            break;
+                                        }
+                                        inherited = Some(first_tok);
+                                    }
+                                } else if inherited.is_some()
+                                    && !first_tok.contains('(')
+                                    && clean_name(first_tok) == "main"
+                                {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if found {
+                                break;
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        found
+    };
 
     let mut out_lines: Vec<String> = Vec::new();
     for name in PREAMBLE_NAMES {
+        // Any function definition of a preamble macro name needs the
+        // `#undef`: qualifiers (`static`/`inline`/precision) before
+        // the return type, `uint`-family return types, and definitions
+        // not at line start (mid-line after a `;`/`{`/`}`) all count.
         let defines_function = Regex::new(&format!(
-            r"(?m)^\s*(?:float|int|bool|void|vec[234]|float[234]|mat[234])\s+{name}\s*\("
+            r"(?m)(?:^|[;{{}}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(?:float|int|uint|bool|void|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|bool[234]|mat[234])\s+{name}\s*\("
         ))
         .map(|r| r.is_match(body))
         .unwrap_or(false);
@@ -56,7 +1209,23 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     }
 
     let mut depth = 0i32;
+    // Return type of the function whose body the current line is in (the bool
+    // flag plus the conversion family for numeric returns: `int`/`uint`/
+    // `float`), so `!h` in a `return` is typed by its function, not by syntax.
+    let mut fn_stack: Vec<(i32, bool, &'static str)> = Vec::new();
+    let mut pending_fn_is_bool: Option<(bool, &'static str)> = None;
     let mut conditionals = 0i32;
+    // Names turned into `#define`s by this pass (`const float k = ...` at global scope, the
+    // unsized-array alias below). A later `const` initializer mentioning one expands to the
+    // same non-constant expression, so it must be treated as non-constant too even though
+    // the token itself is neither a uniform nor `g_*`.
+    let mut macro_converted: HashSet<String> = HashSet::new();
+    // Brace depth of the innermost enclosing struct's field block
+    // (`struct S { … }` fields sit one depth past the opening line):
+    // a field named `main` is exempt from the `tp_main_var` rename
+    // below (its `.main` accesses were already preserved, so
+    // renaming the declaration broke the pair).
+    let mut struct_field_depth: Option<i32> = None;
     for line in body.lines() {
         let trimmed = line.trim_start();
         // A stray `#endif` / `#else` (the shader author's typo) is ignored by Wallpaper Engine.
@@ -70,70 +1239,593 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 conditionals -= 1;
             }
         }
-        let mut l = line.to_string();
-        if let Some(c) = re!(r"^(\s*)float\s+(\w+)\s*\[\s*\]\s*=\s*(\w+)\s*;").captures(&l.clone())
+        // Track the enclosing function's return type for `return !h` typing
+        // below: a header line (or a multi-line header completed by a `{` line)
+        // pushes on entry; the stack pops when the brace depth falls back to
+        // the entry depth at the end of the iteration.
         {
-            l = format!("{}#define {} {}", &c[1], &c[2], &c[3]);
-        } else if let Some(c) =
-            re!(r"^(\s*#\s*define\s+\w+\s+[-+]?[0-9.]+f?)\s*;(.*)$").captures(&l.clone())
-        {
-            l = format!("{}{}", &c[1], &c[2]);
-        }
-        if main_variable && !re!(r"\bvoid\s+main\b").is_match(&l) {
-            l = re!(r"\bmain\b").replace_all(&l, "tp_main_var").into_owned();
-        }
-        if let Some(c) =
-            re!(r"^(\s*)const\s+(\w+)\s+(\w+)\s*=\s*(.+?)\s*;\s*(?://.*)?$").captures(&l.clone())
-        {
-            let (indent, ty, name, rhs) = (&c[1], &c[2], &c[3], &c[4]);
-            if !is_constant_initializer(rhs, &uniforms) {
-                // GLSL (and naga) only allow constant expressions here; HLSL does not mind.
-                // A global becomes a macro so every function sees the value; a local loses
-                // its `const`.
-                l = if depth == 0 {
-                    format!("{indent}#define {name} ({rhs})")
+            // Last header occurrence anywhere after a `;`/`{`/`}` (or
+            // line start) on this line: a second compact function
+            // (`… } float g() {`) was previously typed by the first
+            // function's return because only line-start headers
+            // matched. The brace depth at that header (line-start
+            // depth plus braces before it on the line) is its stack
+            // entry, so the end-of-line pop stays correct.
+            let header = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool[234]|bvec[234]|bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
+                .captures_iter(line)
+                .last();
+            if let Some(h) = header {
+                let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
+                let is_bool_ret = is_bool_type_name(ty);
+                let ret_conv = conv_of_type(ty);
+                let after = &line[h.get(0).map(|m| m.end()).unwrap_or(0)..];
+                let brace_at = after.find('{');
+                let semi_at = after.find(';');
+                let opens_body = brace_at.is_some_and(|b| semi_at.is_none_or(|s| b < s));
+                if opens_body {
+                    // Depth at the return-type token (not the match
+                    // start): a second header after `}` on the same
+                    // line matched starting at that `}`, and excluding
+                    // it put the entry one deep, popping the function
+                    // at the end of its opening line.
+                    let before = line[..h.get(1).map(|m| m.start()).unwrap_or(0)]
+                        .split("//")
+                        .next()
+                        .unwrap_or("");
+                    let entry = depth + before.matches('{').count() as i32
+                        - before.matches('}').count() as i32;
+                    fn_stack.push((entry, is_bool_ret, ret_conv));
+                    pending_fn_is_bool = None;
+                } else if semi_at.is_some() {
+                    pending_fn_is_bool = None; // prototype or constructor decl
                 } else {
-                    format!("{indent}{ty} {name} = {rhs};")
-                };
+                    pending_fn_is_bool = Some((is_bool_ret, ret_conv));
+                }
+            } else if let Some((is_bool_ret, ret_conv)) = pending_fn_is_bool {
+                if line.contains('{') {
+                    fn_stack.push((depth, is_bool_ret, ret_conv));
+                    pending_fn_is_bool = None;
+                } else if line.contains(';') {
+                    pending_fn_is_bool = None;
+                }
             }
         }
+        let current_fn_is_bool = fn_stack.last().map(|&(_, b, _)| b);
+        let current_fn_ret_conv = fn_stack.last().map(|&(_, _, c)| c).unwrap_or("float");
+        let mut l = line.to_string();
+        {
+            // Unsized-array alias rewrite, mid-line aware (like the const
+            // fix below): the alias may follow a `{`/`;`/`}` boundary or a
+            // brace-less substatement header, and several aliases (or an
+            // alias plus trailing statements) may share one line. Each
+            // conversion emits the prefix on its own segment (a brace-less
+            // header gets an empty-block body so it cannot capture the
+            // following statement once the declaration is gone), the
+            // `#define` on its own line, and the remainder is re-scanned —
+            // trailing text after the first `;` is preserved, never
+            // dropped or swallowed by the define.
+            let mut pieces: Vec<String> = Vec::new();
+            let mut rest = l.clone();
+            loop {
+                let Some(c) = re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*)float\s+(\w+)\s*\[\s*\]\s*=\s*(\w+)\s*;(.*)$")
+                    .captures(&rest)
+                else {
+                    pieces.push(rest);
+                    break;
+                };
+                macro_converted.insert(c[2].to_string());
+                let prefix = c[1].trim_end();
+                if !prefix.trim().is_empty() {
+                    // A prefix ending in `;`/`{`/`}` is a complete segment;
+                    // anything else (a brace-less header ending in `)` or
+                    // `else`/`do`) needs a body statement of its own.
+                    if prefix.ends_with([';', '{', '}']) {
+                        pieces.push(prefix.to_string());
+                    } else {
+                        pieces.push(format!("{prefix} {{}}"));
+                    }
+                }
+                pieces.push(format!("#define {} {}", &c[2], &c[3]));
+                rest = c[4].to_string();
+                if rest.trim().is_empty() {
+                    break;
+                }
+            }
+            l = pieces.join("\n");
+        }
+        if let Some(c) = re!(r"^(\s*#\s*define\s+\w+\s+(?:[-+]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[fFuU]*|\(+\s*(?:[-+]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[fFuU]*)\s*\)+))\s*;(.*)$")
+            .captures(&l.clone())
+        {
+            // Any number of parenthesis layers (`(1e-4)`, `((1e-4))`)
+            // lose the trailing `;` — but only when they balance.
+            let value = &c[1];
+            let balanced = value.matches('(').count() == value.matches(')').count();
+            if balanced {
+                l = format!("{}{}", &c[1], &c[2]);
+            }
+        }
+        if main_variable {
+            // Rename every `main` local, preserving only the entry-point
+            // signature token itself. Skipping the whole line whenever it
+            // merely contained `void main` missed locals on compact
+            // one-liners (`void main() { vec2 main = …; … }`); renaming
+            // everything on such a line would rename the entry point too.
+            let sig_main = re!(r"\bvoid\s+main\b").find(&l).and_then(|m| {
+                let text = m.as_str();
+                text.rfind("main")
+                    .map(|off| (m.start() + off)..(m.start() + off + 4))
+            });
+            // Struct state at this line: cleared once the brace
+            // depth fell below the field block, (re)armed by a
+            // `struct … {` opener on an earlier line.
+            if struct_field_depth.is_some_and(|d| depth < d) {
+                struct_field_depth = None;
+            }
+            let in_struct_fields = struct_field_depth.is_some_and(|d| depth == d);
+            // Struct-body spans on this line (`struct S { … }`): a field
+            // `main` exemption applies only inside such a span (or the
+            // multi-line field block). The old "struct opener anywhere
+            // earlier on the line" test also exempted a local `main`
+            // declared after the struct closed on the same line
+            // (`struct S{float main;}; void main(){vec2 main=uv;}`).
+            let struct_body_ranges: Vec<(usize, usize)> = {
+                let bytes = l.as_bytes();
+                let mut ranges = Vec::new();
+                for sm in re!(r"\bstruct\b").find_iter(&l) {
+                    let mut open = None;
+                    for (off, &b) in bytes[sm.end()..].iter().enumerate() {
+                        if b == b'{' {
+                            open = Some(sm.end() + off);
+                            break;
+                        }
+                        if b == b';' {
+                            break;
+                        }
+                    }
+                    let Some(open) = open else { continue };
+                    let mut bd = 0i32;
+                    let mut close = l.len();
+                    for (off, &b) in bytes[open..].iter().enumerate() {
+                        match b {
+                            b'{' => bd += 1,
+                            b'}' => {
+                                bd -= 1;
+                                if bd == 0 {
+                                    close = open + off;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ranges.push((open + 1, close));
+                }
+                ranges
+            };
+            let mut renamed = String::with_capacity(l.len() + 16);
+            let mut last = 0usize;
+            for m in re!(r"\bmain\b").find_iter(&l) {
+                renamed.push_str(&l[last..m.start()]);
+                // A member named `main` (`obj.main`) is not the local
+                // variable: renaming it would corrupt the member access.
+                let member_main = l[..m.start()].trim_end().ends_with('.');
+                // A struct *field* named `main` (`struct S { float
+                // main; };`, fields on the opener line or below it):
+                // exempt the declaration like the accesses — renaming
+                // only the declaration left `obj.main` dangling.
+                let after_main = l[m.end()..].trim_start();
+                let depth_at_main = depth + l[..m.start()].matches('{').count() as i32
+                    - l[..m.start()].matches('}').count() as i32;
+                let in_struct_body = struct_body_ranges
+                    .iter()
+                    .any(|&(a, b)| m.start() >= a && m.start() < b)
+                    || (in_struct_fields && depth_at_main == depth);
+                let struct_field_main =
+                    matches!(after_main.chars().next(), Some(';' | '[' | '=' | ','))
+                        && in_struct_body;
+                if Some(m.range()) == sig_main || member_main || struct_field_main {
+                    renamed.push_str("main");
+                } else {
+                    renamed.push_str("tp_main_var");
+                }
+                last = m.end();
+            }
+            if re!(r"\bstruct\s*(?:\w+\s*)?\{").is_match(&l) {
+                struct_field_depth = Some(depth + 1);
+            }
+            renamed.push_str(&l[last..]);
+            l = renamed;
+        }
+        // The declarator list ends at the FIRST semicolon: the old
+        // `;\s*(?://.*)?$` tail let `.+?` run to the *last* semicolon on a
+        // multi-statement line, swallowing following statements into the
+        // last declarator's RHS. Any trailing text after that first `;` is
+        // kept verbatim (on its own line, so a converted `#define` cannot
+        // swallow it) and reattached below.
+        // A `const` may also sit mid-line after a `;`/`{`/`}` boundary
+        // (`x = 1.0; const float k = u_x;`, `void main() { const float k = …; }`):
+        // the line-start pattern misses those, so try the prefixed form too
+        // (only when the anchored one misses, to keep its preference). The
+        // prefix is emitted on its own line below so a converted `#define`
+        // never lands mid-line.
+        // Rescan per segment: a converted const emits prefix/decls/trailing
+        // as separate segments, and the trailing segment may itself carry
+        // another `const` (`const float a = u; const float b = v;`) that a
+        // single-shot pass on the line would leave unconverted. Segments are
+        // rescanned left-to-right with the brace depth each preceding
+        // segment opened (`void main() { const …; const …; }` keeps the
+        // second const local, not a global `#define`).
+        // Segment-aware rescan: the alias pass above joins its pieces
+        // with newlines (`#define …` on its own line), and the anchored
+        // const regexes (`^…$`, `.` not matching `\n`) would never match
+        // a multi-piece line as one segment — scan each piece instead.
+        let mut const_segments: Vec<String> =
+            l.split('\n').map(|piece| piece.to_string()).collect();
+        let mut running_depth = depth;
+        let mut seg_idx = 0usize;
+        while seg_idx < const_segments.len() {
+            let segment_text = const_segments[seg_idx].clone();
+            let const_parts: Option<(String, String, String, String, String)> = re!(
+            r"^(\s*)(?:(?:highp|mediump|lowp)\s+)?const\s+(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+([^;]+?)\s*;([^\n]*)$"
+        )
+        .captures(&segment_text.clone())
+        .map(|c| {
+            (
+                String::new(),
+                c[1].to_string(),
+                c[2].to_string(),
+                c[3].to_string(),
+                c[4].to_string(),
+            )
+        })
+        .or_else(|| {
+            // The prefix boundary may also be a brace-less substatement
+            // header (`if (c) const …`, `else const …`, `else if (c)
+            // const …`, `for (…) const …`, `while (…) const …`): the
+            // header's closing `)` or the `else`/`do` keyword ends it,
+            // not a `;`/`{`/`}`.
+            re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)(\s*))(?:(?:highp|mediump|lowp)\s+)?const\s+(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+([^;]+?)\s*;([^\n]*)$")
+                .captures(&segment_text.clone())
+                .map(|c| {
+                    (
+                        c[1].to_string(),
+                        c[2].to_string(),
+                        c[3].to_string(),
+                        c[4].to_string(),
+                        c[5].to_string(),
+                    )
+                })
+        });
+            let Some((prefix, indent, ty, declarators_src, trailing_src)) = const_parts else {
+                let seg_code = segment_text.split("//").next().unwrap_or("");
+                running_depth +=
+                    seg_code.matches('{').count() as i32 - seg_code.matches('}').count() as i32;
+                seg_idx += 1;
+                continue;
+            };
+            // Effective depth at the `const`: the running depth of the
+            // preceding segments on this line plus a mid-segment prefix may
+            // itself open a body (`void main() { const …`), making the
+            // declaration local even though the physical line started at
+            // depth 0.
+            let const_depth = running_depth + prefix.matches('{').count() as i32
+                - prefix.matches('}').count() as i32;
+            // Grouped declarators (`const float a = u_x, b = 2.0;`) are split per
+            // declarator: capturing the whole rest as one RHS turned `b`'s
+            // initializer into part of `a`'s macro and dropped `b` entirely.
+            let plain_eq = |s: &str| {
+                s.char_indices().find_map(|(i, ch)| {
+                    if ch != '=' {
+                        return None;
+                    }
+                    let prev = s[..i].chars().next_back();
+                    let next = s[i + 1..].chars().next();
+                    if next == Some('=') || prev.is_some_and(|p| "=<>!+-*/%&|".contains(p)) {
+                        None
+                    } else {
+                        Some(i)
+                    }
+                })
+            };
+            // Declarators keep their original order: a kept `const` group must not move
+            // after converted siblings (and vice versa) — consecutive kept declarators
+            // stay grouped, each converted declarator is emitted in place.
+            let mut ordered: Vec<String> = Vec::new();
+            let mut kept: Vec<String> = Vec::new();
+            // Brace-aware declarator split: `split_top_level` ignores
+            // `{}` depth, so an array brace initializer's commas split
+            // one declarator into `w[3] = {u_x` / `1.0` / `2.0}`.
+            let declarators: Vec<&str> = {
+                let mut parts = Vec::new();
+                let (mut depth, mut start) = (0i32, 0usize);
+                for (i, ch) in declarators_src.char_indices() {
+                    match ch {
+                        '(' | '[' | '{' => depth += 1,
+                        ')' | ']' | '}' => depth -= 1,
+                        ',' if depth == 0 => {
+                            parts.push(&declarators_src[start..i]);
+                            start = i + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                parts.push(&declarators_src[start..]);
+                parts
+            };
+            for declarator in declarators {
+                let declarator = declarator.trim();
+                if declarator.is_empty() {
+                    continue;
+                }
+                let converted_decl = plain_eq(declarator).and_then(|eq| {
+                    let (name, rhs) = (declarator[..eq].trim(), declarator[eq + 1..].trim());
+                    // Array declarators (`w[3] = {…}`) convert too: the
+                    // name parse accepts a plain identifier plus bracket
+                    // suffixes instead of rejecting the whole declarator
+                    // (which left `const float w[3] = {uniforms}` in place
+                    // for naga to reject).
+                    let base_name = name.split('[').next().unwrap_or("");
+                    let array_suffix = &name[base_name.len()..];
+                    let name_ok = !base_name.is_empty()
+                        && base_name
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        && (array_suffix.is_empty()
+                            || (array_suffix.starts_with('[')
+                                && array_suffix.ends_with(']')
+                                && array_suffix.matches('[').count()
+                                    == array_suffix.matches(']').count()
+                                && array_suffix.split(['[', ']']).all(|seg| {
+                                    seg.chars().all(|ch| {
+                                        ch.is_ascii_alphanumeric()
+                                            || ch == '_'
+                                            || ch.is_whitespace()
+                                            || "+-*/%()".contains(ch)
+                                    })
+                                })));
+                    if !name_ok
+                        || name.is_empty()
+                        || is_constant_initializer(
+                            rhs,
+                            &uniforms,
+                            &macro_converted,
+                            &non_constant_idents,
+                        )
+                    {
+                        return None;
+                    }
+                    // GLSL (and naga) only allow constant expressions here; HLSL does
+                    // not mind. A global becomes a macro so every function sees the
+                    // value; a local loses its `const`.
+                    Some(if const_depth == 0 && array_suffix.is_empty() {
+                        macro_converted.insert(base_name.to_string());
+                        macro_converted.insert(name.to_string());
+                        format!("{indent}#define {name} ({rhs})")
+                    } else {
+                        // Array consts must not macroize as
+                        // `#define w[3] ({…})`: the macro name carries
+                        // the brackets, so every `w[i]` use expands the
+                        // identifier `w` alone and breaks. Emit a plain
+                        // (non-const) variable declaration instead,
+                        // like the local case.
+                        if const_depth == 0 {
+                            macro_converted.insert(base_name.to_string());
+                        }
+                        format!("{indent}{ty} {name} = {rhs};")
+                    })
+                });
+                match converted_decl {
+                    Some(line) => {
+                        if !kept.is_empty() {
+                            ordered.push(format!(
+                                "{indent}const {ty} {};",
+                                std::mem::take(&mut kept).join(", ")
+                            ));
+                        }
+                        ordered.push(line);
+                    }
+                    None => kept.push(declarator.to_string()),
+                }
+            }
+            if ordered.is_empty() {
+                // Every declarator is a kept constant: the segment stays
+                // verbatim, but its trailing text may carry another `const`
+                // (`const float a = 1.0; const float b = u_x;`). Split the
+                // trailing piece into its own segment and land the rescan
+                // on it instead of advancing past the kept const (which
+                // silently skipped the trailing conversion).
+                let trailing = trailing_src.trim();
+                if !trailing.is_empty() && !kept.is_empty() {
+                    let head = format!("{prefix}{indent}const {ty} {};", kept.join(", "));
+                    let head_code = head.split("//").next().unwrap_or("");
+                    running_depth += head_code.matches('{').count() as i32
+                        - head_code.matches('}').count() as i32;
+                    const_segments.splice(seg_idx..=seg_idx, [head, trailing.to_string()]);
+                    seg_idx += 1;
+                    continue;
+                }
+                let seg_code = segment_text.split("//").next().unwrap_or("");
+                running_depth +=
+                    seg_code.matches('{').count() as i32 - seg_code.matches('}').count() as i32;
+                seg_idx += 1;
+                continue;
+            }
+            if !kept.is_empty() {
+                ordered.push(format!("{indent}const {ty} {};", kept.join(", ")));
+            }
+            // Prefix (mid-line case) and trailing text each get their own
+            // segment; the per-segment passes below then see every piece
+            // even when the first segment is a `#define`. The replacement is
+            // rescanned in place (no advance): the trailing piece may carry
+            // another `const` declaration, and the preceding pieces re-walk
+            // only to accumulate their brace depth into `running_depth`.
+            let mut replacement: Vec<String> = Vec::new();
+            if !prefix.trim().is_empty() {
+                replacement.push(prefix.trim_end().to_string());
+            }
+            replacement.extend(ordered);
+            let trailing = trailing_src.trim();
+            if !trailing.is_empty() {
+                replacement.push(trailing.to_string());
+            }
+            const_segments.splice(seg_idx..=seg_idx, replacement);
+        }
+        l = const_segments.join("\n");
+        // The `const`reewrite above joins its pieces with newlines; the
+        // anchored passes below (`^…` regexes, the `#` gate) would only see
+        // the first segment and skip trailing text after a converted
+        // `#define`. Run them per segment instead.
+        l = l
+            .split('\n')
+            .map(|segment| {
+                let mut l = segment.to_string();
         l = comparison_arithmetic(&l);
         if !bools.is_empty() {
-            l = re!(r"(\w+\s*(?:\*=|\+=|-=)\s*)(\w+)(\s*;)")
+            // Whole-RHS bare bool operands convert for every assignment form:
+            // compound (`bar /= flag`, `bar *= (flag)`) and plain
+            // (`x = flag;`, `float x = flag;` — the match starts at the
+            // declarator name, so the declared type stays in the prefix).
+            // A plain assignment to a *bool* target keeps the bool form: the
+            // LHS base is then a declared bool (`bool b = flag;`, `b = flag;`
+            // with `b` in `bools`). Grouping parens around the operand are
+            // preserved (`(flag)` -> `(float(flag))`) when balanced.
+            // Target-typed: an `int`/`uint` target takes `int(flag)` /
+            // `uint(flag)` (a `float(flag)` store is rejected by naga), a
+            // float/vector target takes `float(flag)`. The declared type is
+            // captured when the match is a declaration (`int x = flag;`), and
+            // otherwise looked up from the declaration scan (`x = flag;`
+            // with `x` declared `int` earlier).
+            l = re!(r"((?:(vec[234]|float[234]?|ivec[234]|uvec[234]|int[234]?|uint[234]?)\s+)?(?:\w+(?:\s*\.\s*\w+|\s*\[[^\]]*\])*)\s*(?:\*=|\+=|-=|/=|=)\s*)(\(*\s*)(\w+)(\s*\)*\s*;)")
                 .replace_all(&l, |c: &regex::Captures| {
-                    if bools.contains(&c[2]) {
-                        format!("{}float({}){}", &c[1], &c[2], &c[3])
-                    } else {
-                        c[0].to_string()
+                    if !bools.contains(&c[4]) {
+                        return c[0].to_string();
                     }
+                    let opens = c[3].matches('(').count();
+                    let closes = c[5].matches(')').count();
+                    if opens != closes {
+                        return c[0].to_string();
+                    }
+                    let head = &c[1];
+                    let compound = ["*=", "+=", "-=", "/="].iter().any(|op| head.contains(op));
+                    let lhs_full = head.trim_end_matches(['=', '*', '+', '-', '/']).trim_end_matches('=').trim();
+                    let lhs = match c.get(2) {
+                        Some(ty) => lhs_full
+                            .strip_prefix(ty.as_str())
+                            .unwrap_or(lhs_full)
+                            .trim_start(),
+                        None => lhs_full,
+                    };
+                    let base: String = lhs
+                        .chars()
+                        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                        .collect();
+                    // Member-access targets type by their struct field,
+                    // never by the base name alone; an unknown field is
+                    // left unconverted rather than guessed (`s.valid =
+                    // flag` on a bool field must not become `float(flag)`).
+                    let member_fam = match resolve_member_target_conv(
+                        lhs,
+                        &struct_fields,
+                        &struct_var_types,
+                    ) {
+                        Some(Some("bool")) | Some(None) => return c[0].to_string(),
+                        Some(Some(fam)) => Some(fam),
+                        None => None,
+                    };
+                    if !compound {
+                        // Plain `=`: `==` must never read as this assignment.
+                        if c[3].trim_start().starts_with('=') || head.trim_end().ends_with('=') && head.matches('=').count() > 1 && !head.contains(['*', '+', '-', '/']) {
+                            // `head` ends at the matched `=`; a second `=`
+                            // before it means the operator was `==`.
+                            let before_op = head.trim_end_matches('=').trim_end();
+                            if before_op.ends_with('=') {
+                                return c[0].to_string();
+                            }
+                        }
+                        if bools.contains(&base) {
+                            return c[0].to_string();
+                        }
+                    }
+                    let conv = if let Some(fam) = member_fam {
+                        fam
+                    } else {
+                        match c
+                        .get(2)
+                        .map(|m| m.as_str())
+                        .or_else(|| decl_types.get(&base).copied())
+                    {
+                        Some(t)
+                            if t == "int"
+                                || t.starts_with("ivec")
+                                || t.starts_with("int") =>
+                        {
+                            "int"
+                        }
+                        Some(t)
+                            if t == "uint"
+                                || t.starts_with("uvec")
+                                || t.starts_with("uint") =>
+                        {
+                            "uint"
+                        }
+                        _ => "float",
+                    }
+                    };
+                    format!("{}{}{conv}({}){}", &c[1], &c[3], &c[4], &c[5])
                 })
                 .into_owned();
         }
         if let Some(c) =
-            re!(r"^(\s*)(\w+)\s*(\*=|\+=|-=)\s*([^;?]*(?:<|>|==|!=|&&|\|\|)[^;?]*);(.*)$")
+            re!(r"^((?:.*?[;{}])?\s*)(\w+(?:\.\w+|\[[^\]]*\])*)\s*(\*=|\+=|-=|/=)\s*(.+?)\s*;(.*)$")
                 .captures(&l.clone())
         {
-            // `bar *= a > 0.0 && b < 1.0;` multiplies by a bool in HLSL.
-            if !c[4].trim_start().starts_with("float(") {
-                l = format!(
-                    "{}{} {} float({});{}",
-                    &c[1],
-                    &c[2],
-                    &c[3],
-                    c[4].trim(),
-                    &c[5]
-                );
+            // `bar *= a > 0.0 && b < 1.0;` multiplies by a bool in HLSL. Only the
+            // comparison subexpression is wrapped: wrapping the whole RHS turns a vec2
+            // ternary/arithmetic RHS into `float(vec2)`, which collapses the value.
+            if re!(r"<|>|==|!=|&&|\|\||\?").is_match(&c[4]) {
+                let wrapped = wrap_compound_rhs(&c[4], &bools, "float");
+                if wrapped != c[4].trim() {
+                    l = format!("{}{} {} {};", &c[1], &c[2], &c[3], wrapped);
+                    if !c[5].trim().is_empty() {
+                        l.push_str(&c[5]);
+                    }
+                }
             }
         }
         if !l.trim_start().starts_with('#') {
-            l = negate_non_bool(&l);
+            let fn_headers = fn_header_types(&l);
+            l = bool_rvalue_conversion_typed(
+                &l,
+                &bools,
+                &decl_types,
+                current_fn_is_bool.unwrap_or(false),
+                current_fn_ret_conv,
+                &fn_headers,
+                &struct_fields,
+                &struct_var_types,
+            );
+            l = negate_non_bool(
+                &l,
+                &bools,
+                current_fn_is_bool,
+                current_fn_ret_conv,
+                &fn_headers,
+                &decl_types,
+            );
             l = ternary_condition_bool(&l, &bools);
-            l = for_loop_int_bounds(&l);
-            l = convert_vector_statement(&l, &widths);
+            l = for_loop_int_bounds_typed(&l, &decl_types);
+            l = convert_vector_statement(&l, &widths, &decl_types);
         }
+                l
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
 
         let code = l.split("//").next().unwrap_or("");
         depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+        while fn_stack.last().is_some_and(|&(entry, _, _)| depth <= entry) {
+            fn_stack.pop();
+        }
         out_lines.push(l);
     }
 
@@ -178,30 +1870,337 @@ fn prune_unused_blend_helpers(lines: &mut Vec<String>) {
     }
 }
 
+fn type_width(ty: &str) -> usize {
+    match ty {
+        "float" | "int" | "uint" | "bool" => 1,
+        // Matrices have no vector width: the trailing digit is their dimension, and
+        // recording e.g. `mat4` as width 4 made truncation append swizzles to matrices.
+        t if t.starts_with("mat") => 0,
+        t if t.ends_with(|c: char| c.is_ascii_digit()) => t[t.len() - 1..].parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// Width of every vector variable declared in the shader; names declared with two different
 /// widths (shadowing) are left out.
 fn vector_widths(body: &str) -> HashMap<String, usize> {
     let decl = re!(
-        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const)\s+)*(?:(?:highp|mediump|lowp)\s+)?(vec[234]|float[234]?|int|uint|bool|mat[234]|[ib]vec[234])\s+(\w+)\s*[;=,]"
+        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool|mat[234])\s+(\w+)\s*[;=,]"
     );
     let mut widths: HashMap<String, Option<usize>> = HashMap::new();
-    for c in decl.captures_iter(body) {
-        // Scalars and matrices are recorded too so a shadowing declaration cancels the entry.
-        let width: usize = match &c[1] {
-            "float" | "int" | "uint" | "bool" => 1,
-            t if t.starts_with("vec") || t.starts_with("float") => {
-                t[t.len() - 1..].parse().unwrap_or(0)
-            }
-            _ => 0,
-        };
+    let record = |name: &str, width: usize, widths: &mut HashMap<String, Option<usize>>| {
         widths
-            .entry(c[2].to_string())
+            .entry(name.to_string())
             .and_modify(|w| {
                 if *w != Some(width) {
                     *w = None;
                 }
             })
             .or_insert(Some(width));
+    };
+    for c in decl.captures_iter(body) {
+        // Scalars and matrices are recorded too so a shadowing declaration cancels the entry.
+        // Every `*vecN`/`floatN` type takes its width from the trailing digit; the previous
+        // match only recognised float vectors, leaving ivec/bvec/uvec at width 0.
+        let width = type_width(&c[1]);
+        record(&c[2], width, &mut widths);
+    }
+    // Grouped declarators (`vec2 a = x, b = y;`): record every name, not just the first.
+    let grouped = re!(
+        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool)\s+(.+?);\s*(?://.*)?$"
+    );
+    for c in grouped.captures_iter(body) {
+        let width = type_width(&c[1]);
+        for declarator in split_top_level(&c[2]) {
+            let declarator = declarator.trim();
+            // A `(` before any `=`/`[` is a function declarator, not a variable.
+            let cut = declarator.find(['=', '[', '(']).unwrap_or(declarator.len());
+            if declarator[..cut].contains('(') {
+                continue;
+            }
+            if let Some(name) = declarator[..cut].split_whitespace().next() {
+                if name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    && !name.is_empty()
+                {
+                    record(name, width, &mut widths);
+                }
+            }
+        }
+    }
+    // Mid-line declarations (`{ vec3 a = …; }`, `if (c) { vec2 b; }`,
+    // `x = 1.0; vec4 d;`): the anchored regexes above only see line-start
+    // declarations. Scan statement segments (split at `;`/`{`/`}`) the same
+    // way, recording every declarator; a `(` before any `=`/`[` marks a
+    // function declarator/header segment, not a variable.
+    // Whole-body scan (joined, like the `decl_types` scan in
+    // `fixup_hlsl_source`): a grouped declaration split across lines
+    // (`vec2 a,\n b = …;`) is one declarator list — per-line scanning
+    // recorded `a` and silently dropped `b`.
+    let joined_body: String = body
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for line in [&joined_body] {
+        let code = line.as_str();
+        for segment in code.split([';', '{', '}']) {
+            // `case …:`/`default:` labels (and brace-less headers) are
+            // statement boundaries: strip them so a declaration after a
+            // same-line label (`case 1: vec2 d = w;`) records its width.
+            let mut rest = strip_braceless_prefix(segment).trim();
+            loop {
+                // Re-strip at each round: a `case …:`/`default:` label
+                // (or brace-less header) revealed after a qualifier was
+                // stripped (`const`/`else` before it) must not hide the
+                // declaration after it either.
+                rest = strip_braceless_prefix(rest).trim();
+                // Brace-less substatement prefixes: `else vec3 b;`,
+                // `if (c) vec2 a = …;`, `else if (c) …`, `for (…) vec4 d;`.
+                // Strip the keyword (and its parenthesised header) so the
+                // declaration after it is seen at its real type.
+                let mut stripped_control = false;
+                if let Some(after) = rest.strip_prefix("else") {
+                    if after.is_empty() || after.starts_with(char::is_whitespace) {
+                        rest = after.trim_start();
+                        stripped_control = true;
+                    }
+                }
+                if !stripped_control {
+                    for kw in ["if", "for", "while", "switch"] {
+                        let Some(after) = rest.strip_prefix(kw) else {
+                            continue;
+                        };
+                        let Some(first) = after.chars().next() else {
+                            continue;
+                        };
+                        if first != '(' && !first.is_whitespace() {
+                            continue;
+                        }
+                        let after = after.trim_start();
+                        if let Some(close) = after
+                            .strip_prefix('(')
+                            .map(|_| matching_close_paren(after, 0))
+                            .flatten()
+                        {
+                            rest = after[close + 1..].trim_start();
+                            stripped_control = true;
+                        }
+                        break;
+                    }
+                }
+                if stripped_control {
+                    continue;
+                }
+                let Some(first) = rest.split_whitespace().next() else {
+                    break;
+                };
+                if first == "do" {
+                    rest = rest[first.len()..].trim_start();
+                    continue;
+                }
+                if matches!(
+                    first,
+                    "varying"
+                        | "uniform"
+                        | "in"
+                        | "out"
+                        | "attribute"
+                        | "const"
+                        | "static"
+                        | "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
+                ) {
+                    rest = rest[first.len()..].trim_start();
+                } else {
+                    break;
+                }
+            }
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if !matches!(
+                ty,
+                "vec2"
+                    | "vec3"
+                    | "vec4"
+                    | "ivec2"
+                    | "ivec3"
+                    | "ivec4"
+                    | "uvec2"
+                    | "uvec3"
+                    | "uvec4"
+                    | "bvec2"
+                    | "bvec3"
+                    | "bvec4"
+                    | "float"
+                    | "float2"
+                    | "float3"
+                    | "float4"
+                    | "int"
+                    | "int2"
+                    | "int3"
+                    | "int4"
+                    | "uint"
+                    | "uint2"
+                    | "uint3"
+                    | "uint4"
+                    | "bool"
+                    | "bool2"
+                    | "bool3"
+                    | "bool4"
+                    | "mat2"
+                    | "mat3"
+                    | "mat4"
+            ) {
+                continue;
+            }
+            let width = type_width(ty);
+            for declarator in split_top_level(declarators) {
+                let cut = declarator.find(['=', '[', '(']).unwrap_or(declarator.len());
+                if declarator[..cut].contains('(') || declarator[cut..].starts_with('(') {
+                    continue;
+                }
+                if let Some(name) = declarator[..cut].trim().split_whitespace().next() {
+                    if !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    {
+                        record(name, width, &mut widths);
+                    }
+                }
+            }
+        }
+    }
+    // Function parameters on one line (`float f(vec4 c, float s) { ... }`):
+    // the anchored regexes above only see declarations at line start, so a
+    // parameter's width was never recorded and a wider actual argument was
+    // truncated against the wrong width. Scan every parenthesised list for
+    // `<type> <name>` comma segments (grouped continuation names inherit the
+    // previous segment's width); call arguments carry no type tokens, so
+    // they are not mistaken for declarations.
+    {
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'(' {
+                i += 1;
+                continue;
+            }
+            let Some(close) = matching_close_paren(body, i) else {
+                i += 1;
+                continue;
+            };
+            let mut inherited: Option<usize> = None;
+            for segment in split_top_level(&body[i + 1..close]) {
+                // Only the first `;` clause of a segment can declare (a
+                // for-header's init); later clauses are cond/increment.
+                let clause = segment.split(';').next().unwrap_or(segment).trim();
+                if clause.is_empty() {
+                    continue;
+                }
+                let mut rest = clause;
+                loop {
+                    let mut parts = rest.split_whitespace();
+                    let Some(first) = parts.next() else { break };
+                    if matches!(
+                        first,
+                        "in" | "out" | "inout" | "const" | "highp" | "mediump" | "lowp"
+                    ) {
+                        rest = rest[first.len()..].trim_start();
+                        continue;
+                    }
+                    break;
+                }
+                let mut tokens = rest.split_whitespace();
+                let Some(first) = tokens.next() else {
+                    continue;
+                };
+                let clean_name = |raw: &str| -> String {
+                    raw.split(['[', '=', '(', ','])
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches(',')
+                        .to_string()
+                };
+                // Only known type names start a declaration segment:
+                // `type_width` also returns > 0 for any digit-ending token
+                // (`v_TexCoord2`, `g_Texture1`), which in a call-argument
+                // list is a variable, not a type.
+                let first_is_type = matches!(
+                    first,
+                    "mat2"
+                        | "mat3"
+                        | "mat4"
+                        | "float"
+                        | "int"
+                        | "uint"
+                        | "bool"
+                        | "vec2"
+                        | "vec3"
+                        | "vec4"
+                        | "ivec2"
+                        | "ivec3"
+                        | "ivec4"
+                        | "uvec2"
+                        | "uvec3"
+                        | "uvec4"
+                        | "bvec2"
+                        | "bvec3"
+                        | "bvec4"
+                        | "bool2"
+                        | "bool3"
+                        | "bool4"
+                        | "float2"
+                        | "float3"
+                        | "float4"
+                        | "int2"
+                        | "int3"
+                        | "int4"
+                        | "uint2"
+                        | "uint3"
+                        | "uint4"
+                );
+                let width = if first_is_type { type_width(first) } else { 0 };
+                if first_is_type {
+                    inherited = Some(width);
+                    if let Some(name_tok) = tokens.next() {
+                        let name = clean_name(name_tok);
+                        if !name.is_empty()
+                            && name
+                                .chars()
+                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        {
+                            record(&name, width, &mut widths);
+                        }
+                    }
+                } else if let Some(width) = inherited {
+                    // Grouped continuation declarator (`vec3 a, b`): bare name
+                    // at the inherited width. A segment containing a call
+                    // before any `=`/`[` is an argument, not a declarator.
+                    let cut = clause.find(['=', '[', '(']).unwrap_or(clause.len());
+                    let name = clean_name(&clause[..cut]);
+                    if !clause[..cut].contains('(')
+                        && !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    {
+                        record(&name, width, &mut widths);
+                    }
+                }
+            }
+            i += 1;
+        }
     }
     widths
         .into_iter()
@@ -209,90 +2208,3228 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
         .collect()
 }
 
-/// `cond ? a : b` where `cond` is a bare identifier: HLSL accepts a float or int condition, GLSL
-/// needs a bool, so `outside ? a : b` becomes `bool(outside) ? a : b`.
+/// Every name declared by `uniform` lines (grouped declarators included).
+fn uniform_names(body: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("uniform")
+            .filter(|r| r.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+        else {
+            continue;
+        };
+        let decl = rest
+            .split("//")
+            .next()
+            .unwrap_or(rest)
+            .trim()
+            .trim_end_matches(';');
+        let Some((_, declarators)) = decl.split_once(char::is_whitespace) else {
+            continue;
+        };
+        for declarator in split_top_level(declarators) {
+            let name = declarator.split(['=', '[']).next().unwrap_or("").trim();
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    // Multiple declarations per line (`uniform float a; uniform float b;`,
+    // `void main() { uniform … }` is not legal but a mid-line second
+    // declaration after another statement is): the per-line scan above only
+    // sees a `uniform` at the trimmed line start, so a const initializer
+    // referencing the second name read as constant. Scan statement segments
+    // over the joined body too.
+    let joined: String = body
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for segment in joined.split([';', '{', '}']) {
+        let mut rest = strip_braceless_prefix(segment).trim();
+        loop {
+            let first = rest.split_whitespace().next().unwrap_or("");
+            if matches!(first, "highp" | "mediump" | "lowp") && rest.len() > first.len() {
+                rest = rest[first.len()..].trim_start();
+            } else {
+                break;
+            }
+        }
+        let Some(after) = rest
+            .strip_prefix("uniform")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        else {
+            continue;
+        };
+        let mut after = after.trim_start();
+        loop {
+            let first = after.split_whitespace().next().unwrap_or("");
+            if matches!(first, "highp" | "mediump" | "lowp") && after.len() > first.len() {
+                after = after[first.len()..].trim_start();
+            } else {
+                break;
+            }
+        }
+        let Some((_, declarators)) = after.split_once(char::is_whitespace) else {
+            continue;
+        };
+        for declarator in split_top_level(declarators) {
+            let name = declarator.split(['=', '[']).next().unwrap_or("").trim();
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Strips whole-expression grouping parens.
+fn strip_whole_parens(s: &str) -> &str {
+    let mut t = s.trim();
+    while t.starts_with('(') && matching_close_paren(t, 0).is_some_and(|c| c == t.len() - 1) {
+        t = t[1..t.len() - 1].trim();
+    }
+    t
+}
+
+/// `(then, else)` branches of a top-level ternary, else `None`.
+fn split_top_level_ternary(s: &str) -> Option<(&str, &str)> {
+    let b = s.as_bytes();
+    let (mut depth, mut nested, mut q) = (0i32, 0i32, None);
+    for (i, &ch) in b.iter().enumerate() {
+        match ch {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'?' if depth <= 0 => {
+                q = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let q = q?;
+    for (i, &ch) in b.iter().enumerate().skip(q + 1) {
+        match ch {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'?' if depth <= 0 => nested += 1,
+            b':' if depth <= 0 => {
+                if nested == 0 {
+                    return Some((&s[q + 1..i], &s[i + 1..]));
+                }
+                nested -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Base identifier of a bare member/index chain (`v.x`, `arr[i]`,
+/// `s.field.y`) spanning the whole expression, else `None`.
+fn bare_chain_base(s: &str) -> Option<&str> {
+    let t = s.trim();
+    let mut chars = t.char_indices();
+    let (_, first) = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    let base_end = t
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(t.len());
+    let base = &t[..base_end];
+    let mut rest = &t[base_end..];
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some(base);
+        }
+        if let Some(after) = rest.strip_prefix('.') {
+            let id_len = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if id_len == 0 {
+                return None;
+            }
+            rest = &after[id_len..];
+        } else if let Some(after) = rest.strip_prefix('[') {
+            match after.find(']') {
+                Some(at) => rest = &after[at + 1..],
+                None => return None,
+            }
+        } else {
+            return None;
+        }
+    }
+}
+
+/// Whether an rvalue already has bool type (comparison/logical,
+/// negation, ternary with a bool branch, bool literal/variable):
+/// bool targets keep it verbatim.
+fn rhs_is_bool_producing(s: &str, bools: &HashSet<String>) -> bool {
+    let t = strip_whole_parens(s);
+    if t.starts_with('!') && !t.starts_with("!=") {
+        return true;
+    }
+    if matches!(t, "true" | "false") {
+        return true;
+    }
+    if has_top_level_comparison(t) {
+        return true;
+    }
+    if let Some((then_b, else_b)) = split_top_level_ternary(t) {
+        return rhs_is_bool_producing(then_b, bools) || rhs_is_bool_producing(else_b, bools);
+    }
+    bare_chain_base(t).is_some_and(|base| bools.contains(base))
+}
+
+/// Whether an rvalue is recognisably numeric (literal, bare
+/// numeric-typed variable/chain, arithmetic over numerics, or a
+/// ternary of numerics): bool targets need `bool(...)` around it.
+fn rhs_is_numeric_rvalue(
+    s: &str,
+    bools: &HashSet<String>,
+    decl_types: &HashMap<String, &'static str>,
+) -> bool {
+    if rhs_is_bool_producing(s, bools) {
+        return false;
+    }
+    let t = strip_whole_parens(s);
+    if re!(r"^[-+]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[fFuU]?$")
+        .is_match(t)
+    {
+        return true;
+    }
+    if let Some(base) = bare_chain_base(t) {
+        // Any bare chain over a non-bool base reads as a numeric rvalue
+        // for a bool target (`bool b = strength.x;` / `arr[0]` over a
+        // base the declaration scans missed): wrapping `bool(...)` is
+        // valid for scalar bool/numeric chains alike, while leaving it
+        // bare (`bool b = strength;` with an untracked `strength`) is
+        // invalid GLSL.
+        return !bools.contains(base);
+    }
+    // Unary sign over a numeric rvalue (`bool b = -strength;`).
+    if let Some(rest) = t.strip_prefix('-').or_else(|| t.strip_prefix('+')) {
+        let rest = rest.trim_start();
+        if !rest.is_empty() && rhs_is_numeric_rvalue(rest, bools, decl_types) {
+            return true;
+        }
+    }
+    // A whole-expression call (`bool b = g();` for a float-returning
+    // `g`): `bool(...)` around a scalar bool/numeric call result is
+    // valid, around a vector/matrix constructor or texture sample it
+    // is not (and the bare float→bool store was invalid there too).
+    if call_spans_whole_expression(t) {
+        if let Some(open) = t.find('(') {
+            let callee = t[..open].trim();
+            let is_vec_constructor = matches!(
+                callee,
+                "vec2"
+                    | "vec3"
+                    | "vec4"
+                    | "float2"
+                    | "float3"
+                    | "float4"
+                    | "ivec2"
+                    | "ivec3"
+                    | "ivec4"
+                    | "uvec2"
+                    | "uvec3"
+                    | "uvec4"
+                    | "bvec2"
+                    | "bvec3"
+                    | "bvec4"
+                    | "bool2"
+                    | "bool3"
+                    | "bool4"
+                    | "int2"
+                    | "int3"
+                    | "int4"
+                    | "uint2"
+                    | "uint3"
+                    | "uint4"
+                    | "mat2"
+                    | "mat3"
+                    | "mat4"
+            ) || matches!(
+                callee,
+                "texture" | "textureLod" | "texSample2D" | "texSample2DLod"
+            );
+            if !is_vec_constructor
+                && !callee.is_empty()
+                && callee
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                return true;
+            }
+        }
+    }
+    if let Some((then_b, else_b)) = split_top_level_ternary(t) {
+        return rhs_is_numeric_rvalue(then_b, bools, decl_types)
+            && rhs_is_numeric_rvalue(else_b, bools, decl_types);
+    }
+    // Arithmetic over a top-level binary operator (exponent signs are
+    // part of a numeric token, not operators).
+    let b = t.as_bytes();
+    let (mut depth, mut prev_sig) = (0i32, None::<u8>);
+    for (i, &ch) in b.iter().enumerate() {
+        match ch {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'+' | b'-' | b'*' | b'/' | b'%' if depth <= 0 => {
+                let exponent_sign = matches!(ch, b'+' | b'-')
+                    && matches!(prev_sig, Some(b'e' | b'E'))
+                    && i >= 2
+                    && (b[i - 2].is_ascii_digit() || b[i - 2] == b'.')
+                    && b.get(i + 1).is_some_and(|d| d.is_ascii_digit());
+                let binary = prev_sig.is_some_and(|p| {
+                    p.is_ascii_alphanumeric() || p == b'_' || p == b')' || p == b']'
+                });
+                if binary && !exponent_sign {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        if !ch.is_ascii_whitespace() {
+            prev_sig = Some(ch);
+        }
+    }
+    false
+}
+
+/// Bool-target ternary with mismatched branches (`bool b = c ? flag : 1.0;`,
+/// `return c ? flag : 1.0;` in a bool function): GLSL unifies the branch
+/// types, so a bool branch beside a numeric branch is invalid verbatim
+/// (the old bool-producing keep-verbatim skipped it entirely). Convert
+/// the numeric branch through `bool(...)` so both branches are bool;
+/// both-bool ternaries keep their form, and an unclassifiable branch
+/// leaves the ternary untouched. Returns the rewritten rvalue.
+fn fix_mixed_ternary_for_bool(
+    s: &str,
+    bools: &HashSet<String>,
+    decl_types: &HashMap<String, &'static str>,
+) -> Option<String> {
+    let t = s.trim();
+    let mut negs = 0usize;
+    let mut core = t;
+    while let Some(rest) = core.strip_prefix('!') {
+        if rest.starts_with('=') {
+            break;
+        }
+        negs += 1;
+        core = rest.trim_start();
+    }
+    let was_paren = core.starts_with('(')
+        && matching_close_paren(core, 0).is_some_and(|cl| cl == core.len() - 1);
+    let inner = strip_whole_parens(core);
+    let (then_b, else_b) = split_top_level_ternary(inner)?;
+    // Condition text before the top-level `?`.
+    let mut depth = 0i32;
+    let mut qpos = None;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '?' if depth <= 0 => {
+                qpos = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let cond = &inner[..qpos?];
+    #[derive(PartialEq)]
+    enum BranchKind {
+        Bool(String),
+        Numeric(String),
+        Unknown,
+    }
+    let class_of = |branch: &str| -> BranchKind {
+        let b = branch.trim();
+        if rhs_is_bool_producing(b, bools) {
+            // A nested mixed ternary inside a bool-producing branch is
+            // itself fixed recursively; a plain bool branch keeps form.
+            BranchKind::Bool(
+                fix_mixed_ternary_for_bool(b, bools, decl_types).unwrap_or_else(|| b.to_string()),
+            )
+        } else if rhs_is_numeric_rvalue(b, bools, decl_types) {
+            let converted = convert_bool_rvalue(b, bools, "float");
+            let ct = converted.trim();
+            if ct.starts_with("bool(") && call_spans_whole_expression(ct) {
+                BranchKind::Numeric(converted)
+            } else {
+                BranchKind::Numeric(format!("bool({converted})"))
+            }
+        } else {
+            BranchKind::Unknown
+        }
+    };
+    let (then_k, else_k) = (class_of(then_b), class_of(else_b));
+    let fixed = match (&then_k, &else_k) {
+        (BranchKind::Bool(a), BranchKind::Numeric(b)) => {
+            format!("{} ? {} : {}", cond.trim(), a, b)
+        }
+        (BranchKind::Numeric(a), BranchKind::Bool(b)) => {
+            format!("{} ? {} : {}", cond.trim(), a, b)
+        }
+        _ => return None,
+    };
+    let core_text = if was_paren {
+        format!("({fixed})")
+    } else {
+        fixed
+    };
+    Some(format!("{}{}", "!".repeat(negs), core_text))
+}
+
+/// HLSL converts a bool to float in a numeric rvalue (`float x = flag * 2.0;`,
+/// `x = (flag && ok) * 2.0;`, `bar /= flag;`, `x = !(a < b);` via the grouping
+/// wrap). This pass applies that conversion to the RHS of plain assignments
+/// and declarations too (the compound-assignment blocks above only covered
+/// `*=`/`+=`/`-=` with a comparison/logical RHS, and a bare-identifier RHS).
+/// A plain assignment/declaration with a bool target keeps the bool form
+/// for bool-producing rvalues (`bool b = flag && ok;` is valid GLSL
+/// as-is), while a numeric rvalue to a bool target wraps `bool(...)`
+/// (`bool b = strength;`, `return strength;` in a bool function).
+/// `(type-token byte position, is-bool return, conversion family)`
+/// for every function header on a line, in order. Two compact
+/// functions sharing a line (`float f() { … } bool g() { … }`) type
+/// each `return` by the last header *before* it, not by the line's
+/// last header overall.
+/// Whether a type spelling is bool-typed: scalar `bool` plus the bool
+/// vectors (`bvec2/3/4`, HLSL `bool2/3/4`). Header/target typing compared
+/// only `ty == "bool"`, so `bvec2 f() { return v; }` converted the return
+/// through `float(v)` and `bvec2 x = !v;` through `float(!v)`.
+fn is_bool_type_name(ty: &str) -> bool {
+    ty == "bool" || ty.starts_with("bvec") || (ty.starts_with("bool") && ty.len() > 4)
+}
+
+fn fn_header_types(line: &str) -> Vec<(usize, bool, &'static str)> {
+    re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool[234]|bvec[234]|bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
+        .captures_iter(line)
+        .map(|h| {
+            let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
+            let conv = if ty.starts_with("ivec") || ty.starts_with("int") {
+                "int"
+            } else if ty.starts_with("uvec") || ty.starts_with("uint") {
+                "uint"
+            } else {
+                "float"
+            };
+            (
+                h.get(1).map(|m| m.start()).unwrap_or(0),
+                is_bool_type_name(ty),
+                conv,
+            )
+        })
+        .collect()
+}
+
+/// Struct name -> (field name -> raw field type spelling), recorded from
+/// `struct` definitions during the declaration scan.
+type StructFieldTypes = HashMap<String, HashMap<String, String>>;
+/// Variable name -> struct type name for `S s;` / `struct S s;` declarations.
+type StructVarTypes = HashMap<String, String>;
+
+/// Conversion family of a struct field's raw type spelling (`bool` for
+/// bool-family fields, `int`/`uint`/`float` otherwise); `None` for a
+/// field typed by another struct (non-numeric as a final member).
+fn struct_field_conv(raw: &str) -> Option<&'static str> {
+    if raw == "bool" || raw.starts_with("bvec") || (raw.starts_with("bool") && raw.len() > 4) {
+        Some("bool")
+    } else if raw == "int" || raw.starts_with("ivec") || raw.starts_with("int") {
+        Some("int")
+    } else if raw == "uint" || raw.starts_with("uvec") || raw.starts_with("uint") {
+        Some("uint")
+    } else if raw == "float" || raw.starts_with("vec") || raw.starts_with("float") {
+        Some("float")
+    } else {
+        None
+    }
+}
+
+/// Resolves a member-access assignment target (`s.valid`, `arr[i].valid`,
+/// `a.inner.x`): `None` when `seg` has no member access at bracket depth
+/// 0, `Some(None)` when the member's field type is unknown (base variable
+/// not a known struct instance, or field not declared on it), and
+/// `Some(Some(conv))` with the field's conversion family when known.
+/// Member targets must never be typed by the base name alone: `s.valid`
+/// with a bool field converted through `float(flag)` corrupts the store.
+fn resolve_member_target_conv(
+    seg: &str,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> Option<Option<&'static str>> {
+    let bytes = seg.as_bytes();
+    let mut idents: Vec<&str> = Vec::new();
+    let mut is_member: Vec<bool> = Vec::new();
+    let mut depth = 0i32;
+    let mut pending_dot = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth = (depth - 1).max(0);
+                i += 1;
+            }
+            b'.' if depth == 0 => {
+                pending_dot = true;
+                i += 1;
+            }
+            b if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                idents.push(&seg[start..i]);
+                is_member.push(pending_dot);
+                pending_dot = false;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    let base = idents.first().copied()?;
+    let members: Vec<&str> = idents
+        .iter()
+        .zip(is_member.iter())
+        .filter(|(_, m)| **m)
+        .map(|(id, _)| *id)
+        .collect();
+    if members.is_empty() {
+        return None;
+    }
+    let Some(mut cur) = var_structs.get(base).map(|s| s.as_str()) else {
+        // A swizzle target on a non-struct base (`v.xy = flag`) is not a
+        // struct member access: keep the base-name typing for it (the
+        // declared vector family decides), instead of treating it as an
+        // unknown field and leaving the bool unconverted.
+        let all_swizzle = members
+            .iter()
+            .all(|m| (1..=4).contains(&m.len()) && m.chars().all(|c| "xyzwrgba".contains(c)));
+        return if all_swizzle { None } else { Some(None) };
+    };
+    for (idx, member) in members.iter().enumerate() {
+        let Some(raw) = struct_fields.get(cur).and_then(|f| f.get(*member)) else {
+            return Some(None);
+        };
+        if idx + 1 == members.len() {
+            return Some(struct_field_conv(raw));
+        }
+        cur = raw.as_str();
+    }
+    Some(None)
+}
+
+fn bool_rvalue_conversion(
+    line: &str,
+    bools: &HashSet<String>,
+    decl_types: &HashMap<String, &'static str>,
+    fn_is_bool: bool,
+    fn_ret_conv: &'static str,
+    fn_headers: &[(usize, bool, &'static str)],
+) -> String {
+    bool_rvalue_conversion_typed(
+        line,
+        bools,
+        decl_types,
+        fn_is_bool,
+        fn_ret_conv,
+        fn_headers,
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bool_rvalue_conversion_typed(
+    line: &str,
+    bools: &HashSet<String>,
+    decl_types: &HashMap<String, &'static str>,
+    fn_is_bool: bool,
+    fn_ret_conv: &'static str,
+    fn_headers: &[(usize, bool, &'static str)],
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> String {
+    // Runs even with zero declared bool variables: a comparison/logical
+    // rvalue needs conversion on its own (`float x = a > b;` ->
+    // `float x = float(a > b);`, `int x = a > b;` -> `int(a > b)`), and
+    // `wrap_compound_rhs` keys only off the comparison operators. The
+    // bare-bool-operand parts simply find nothing without `bools`.
+    let (code, comment) = match line.split_once("//") {
+        Some((a, b)) => (a, format!("//{b}")),
+        None => (line, String::new()),
+    };
+    let is_decl_type = |t: &str| {
+        matches!(
+            t,
+            "bool"
+                | "float"
+                | "int"
+                | "uint"
+                | "void"
+                | "vec2"
+                | "vec3"
+                | "vec4"
+                | "ivec2"
+                | "ivec3"
+                | "ivec4"
+                | "uvec2"
+                | "uvec3"
+                | "uvec4"
+                | "bvec2"
+                | "bvec3"
+                | "bvec4"
+                | "float2"
+                | "float3"
+                | "float4"
+                | "int2"
+                | "int3"
+                | "int4"
+                | "uint2"
+                | "uint3"
+                | "uint4"
+                | "bool2"
+                | "bool3"
+                | "bool4"
+                | "mat2"
+                | "mat3"
+                | "mat4"
+        )
+    };
+    let is_bool_type =
+        |t: &str| t == "bool" || t.starts_with("bvec") || (t.starts_with("bool") && t.len() > 4);
+    // Target conversion family: an `int`/`uint` target takes `int(flag)` /
+    // `uint(flag)` (a `float(flag)` store is rejected by naga there); every
+    // other numeric target takes `float(flag)`.
+    let conv_of_decl_type = |t: &str| -> &'static str {
+        if t == "int" || t.starts_with("ivec") || t.starts_with("int") {
+            "int"
+        } else if t == "uint" || t.starts_with("uvec") || t.starts_with("uint") {
+            "uint"
+        } else {
+            "float"
+        }
+    };
+    struct Assign {
+        rhs_start: usize,
+        rhs_end: usize,
+        compound: bool,
+        // Bitwise/shift compound (`&=`, `|=`, `^=`, `<<=`, `>>=`): a
+        // bool target keeps its bool RHS (no float conversion).
+        bitwise_compound: bool,
+        bool_target: bool,
+        conv: &'static str,
+        /// Member-access target whose field type is unknown (or a bool
+        /// field under a compound operator): the RHS must not be
+        /// guess-converted by the base name's family.
+        skip: bool,
+    }
+    let bytes = code.as_bytes();
+    let mut assigns: Vec<Assign> = Vec::new();
+    let (mut paren, mut bracket) = (0i32, 0i32);
+    // Unmatched ternary `?` at statement level: an `=` inside a
+    // ternary branch (`c ? x = flag * 2.0 : a`) is not the statement's
+    // assignment — its "target" read back to the statement start and
+    // the RHS scan ran past the `:` (`bool(flag * 2.0 : a)` corrupt).
+    // Skip `=` while a ternary is open at this level. The else-branch
+    // depth is tracked separately and does NOT drop at `:`: an
+    // assignment in the else branch (`flag ? a : x = strength`) is
+    // likewise not the statement assignment (reading its target back
+    // to the statement start typed it by the condition — `x =
+    // bool(strength)`), so `=` stays skipped through the else branch
+    // until a statement/declarator boundary.
+    let mut ternary_depth = 0i32;
+    let mut ternary_else_depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b'?' if paren <= 0 && bracket <= 0 => ternary_depth += 1,
+            b':' if paren <= 0 && bracket <= 0 => {
+                // Only a ternary's own `:` (one is open) enters the
+                // else branch; a case/default label colon at depth 0
+                // must not — `case 1: float y = …` is a declaration.
+                if ternary_depth > 0 {
+                    ternary_depth -= 1;
+                    ternary_else_depth += 1;
+                }
+            }
+            b',' if paren <= 0 && bracket <= 0 => ternary_else_depth = 0,
+            b';' | b'{' | b'}' if paren <= 0 && bracket <= 0 => {
+                ternary_depth = 0;
+                ternary_else_depth = 0;
+            }
+            b'=' if paren <= 0 && bracket <= 0 => {
+                if ternary_depth > 0 || ternary_else_depth > 0 {
+                    i += 1;
+                    continue;
+                }
+                let prev_byte = if i > 0 { Some(bytes[i - 1]) } else { None };
+                // Shift compounds (`<<=`/`>>=`) carry two op bytes;
+                // a lone `<`/`>` before `=` is a comparison (`<=`).
+                let shift_compound = matches!(prev_byte, Some(b'<' | b'>'))
+                    && i >= 2
+                    && bytes[i - 2] == bytes[i - 1];
+                let bitwise_compound =
+                    shift_compound || matches!(prev_byte, Some(b'&' | b'|' | b'^'));
+                // Bitwise/shift compound assigns (`mask &= flag`,
+                // `mask <<= (a<b)`) convert their bool RHS exactly
+                // like `*=`/`+=`/`-=`/`/=`/`%=` do.
+                let compound =
+                    bitwise_compound || matches!(prev_byte, Some(b'*' | b'+' | b'-' | b'/' | b'%'));
+                let plain_ok = {
+                    let prev_sig = code[..i].trim_end().chars().next_back();
+                    bytes.get(i + 1) != Some(&b'=')
+                        && !prev_sig.is_some_and(|c| "=<>!+-*/%&|^".contains(c))
+                };
+                if !compound && !plain_ok {
+                    i += 1;
+                    continue;
+                }
+                let op_start = if shift_compound {
+                    i - 2
+                } else if compound {
+                    i - 1
+                } else {
+                    i
+                };
+                let rhs_start = i + 1;
+                let stmt_start = code[..op_start]
+                    .rfind(|c| c == ';' || c == '{' || c == '}')
+                    .map(|x| x + 1)
+                    .unwrap_or(0);
+                let stmt_prefix = &code[stmt_start..op_start];
+                // Brace-less headers and precision/const qualifiers are
+                // not the type: `else int x = …`, `if (c) uint y = …` and
+                // `highp int z = …` are int/uint declarations and must
+                // target-type through `int(…)`/`uint(…)`, not `float(…)`.
+                let stripped = strip_braceless_prefix(stmt_prefix);
+                let toks: Vec<&str> = stripped.split_whitespace().collect();
+                let type_idx = toks
+                    .iter()
+                    .position(|t| !matches!(*t, "const" | "highp" | "mediump" | "lowp"))
+                    .unwrap_or(toks.len());
+                let type_tok = toks.get(type_idx).copied();
+                let declaration =
+                    toks.len() - type_idx >= 2 && type_tok.is_some_and(|t| is_decl_type(t));
+                let (bool_target, conv, skip) = if declaration {
+                    (
+                        type_tok.is_some_and(|t| is_bool_type(t)),
+                        type_tok.map_or("float", conv_of_decl_type),
+                        false,
+                    )
+                } else {
+                    // Segment after the last top-level comma (grouped
+                    // declarators / comma expressions), leading `else`/`do`
+                    // stripped; its base identifier decides.
+                    let mut seg = stmt_prefix;
+                    {
+                        let b = seg.as_bytes();
+                        let (mut d, mut cut) = (0i32, 0usize);
+                        for (idx, &ch) in b.iter().enumerate() {
+                            match ch {
+                                b'(' | b'[' | b'{' => d += 1,
+                                b')' | b']' | b'}' => d -= 1,
+                                b',' if d <= 0 => cut = idx + 1,
+                                _ => {}
+                            }
+                        }
+                        seg = seg[cut..].trim_start();
+                    }
+                    seg = strip_braceless_prefix(seg);
+                    let base: String = seg
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    // Member-access targets type by their field, never by
+                    // the base name alone (`s.valid = flag` with a bool
+                    // field must not become `float(flag)`, and a comparison
+                    // RHS likewise); unknown fields skip conversion.
+                    match resolve_member_target_conv(seg, struct_fields, var_structs) {
+                        Some(Some("bool")) => (true, "float", compound),
+                        Some(Some(fam)) => (false, fam, false),
+                        Some(None) => (false, "float", true),
+                        None => (
+                            bools.contains(&base),
+                            decl_types.get(&base).copied().unwrap_or("float"),
+                            false,
+                        ),
+                    }
+                };
+                // RHS ends at the first top-level `;` or `,` (the comma
+                // separates grouped declarators / comma expressions).
+                let (mut dp, mut db, mut dc) = (0i32, 0i32, 0i32);
+                let mut rhs_end = code.len();
+                let mut j = rhs_start;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'(' => dp += 1,
+                        b')' => dp -= 1,
+                        b'[' => db += 1,
+                        b']' => db -= 1,
+                        b'{' => dc += 1,
+                        b'}' => {
+                            if dc <= 0 {
+                                rhs_end = j;
+                                break;
+                            }
+                            dc -= 1;
+                        }
+                        b';' | b',' if dp <= 0 && db <= 0 && dc <= 0 => {
+                            rhs_end = j;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if rhs_start < rhs_end {
+                    assigns.push(Assign {
+                        rhs_start,
+                        rhs_end,
+                        compound,
+                        bitwise_compound,
+                        bool_target,
+                        conv,
+                        skip,
+                    });
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // `return` statements convert like assignments typed by the enclosing
+    // function's return conversion (`return flag * 2.0;` in a float
+    // function, `return arr[flag];`): the assignment scan above never saw
+    // them, leaving HLSL's implicit bool conversion in invalid GLSL. A
+    // bool-returning function keeps bool-producing returns verbatim and
+    // wraps numeric ones (`return strength;` -> `return bool(strength);`)
+    // through the bool-target arm below.
+    {
+        let b = code.as_bytes();
+        let mut j = 0usize;
+        while j + 6 <= b.len() {
+            let word_return = &b[j..j + 6] == b"return"
+                && (j == 0 || !(b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_'))
+                && b.get(j + 6)
+                    .is_some_and(|c| c.is_ascii_whitespace() || *c == b'(');
+            if !word_return {
+                j += 1;
+                continue;
+            }
+            let rhs_start = j + 6;
+            let (mut dp, mut db) = (0i32, 0i32);
+            let mut rhs_end = b.len();
+            let mut k = rhs_start;
+            while k < b.len() {
+                match b[k] {
+                    b'(' => dp += 1,
+                    b')' => dp -= 1,
+                    b'[' => db += 1,
+                    b']' => db -= 1,
+                    b';' if dp <= 0 && db <= 0 => {
+                        rhs_end = k;
+                        break;
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+            if rhs_start < rhs_end && !code[rhs_start..rhs_end].trim().is_empty() {
+                // Typed by the last header before this `return` on
+                // the line (two compact functions sharing a line),
+                // else the enclosing function's type from the stack.
+                let (ret_bool, ret_conv) = fn_headers
+                    .iter()
+                    .rev()
+                    .find(|(pos, _, _)| *pos <= j)
+                    .map(|&(_, b, c)| (b, c))
+                    .unwrap_or((fn_is_bool, fn_ret_conv));
+                assigns.push(Assign {
+                    rhs_start,
+                    rhs_end,
+                    compound: false,
+                    bitwise_compound: false,
+                    bool_target: ret_bool,
+                    conv: ret_conv,
+                    skip: false,
+                });
+            }
+            j = rhs_end.max(j + 6);
+        }
+        assigns.sort_by_key(|a| a.rhs_start);
+    }
+    let mut out = String::with_capacity(code.len() + 16);
+    let mut last = 0usize;
+    let mut changed = false;
+    for a in &assigns {
+        if a.skip || a.rhs_start < last || (a.bitwise_compound && a.bool_target) {
+            continue;
+        }
+        let rhs = &code[a.rhs_start..a.rhs_end];
+        let converted = if a.bool_target && !a.compound {
+            // Bool target: bool-producing rvalues stay verbatim
+            // (`bool b = flag && ok;` is valid GLSL); numeric rvalues
+            // wrap `bool(...)` after converting any bool operands
+            // inside them (`bool b = flag * 2.0;` ->
+            // `bool b = bool(float(flag) * 2.0);`).
+            let trimmed = rhs.trim();
+            if rhs_is_bool_producing(trimmed, bools) {
+                // Bool-producing rvalues stay verbatim — except a
+                // ternary whose branches mismatch (`c ? flag : 1.0`):
+                // its numeric branch wraps `bool(...)` so the branches
+                // unify as bool.
+                match fix_mixed_ternary_for_bool(trimmed, bools, decl_types) {
+                    Some(fixed) => fixed,
+                    None => continue,
+                }
+            } else if !rhs_is_numeric_rvalue(trimmed, bools, decl_types) {
+                continue;
+            } else {
+                let inner = convert_bool_rvalue(rhs, bools, "float");
+                let inner_trim = inner.trim();
+                if inner_trim.starts_with("bool(") && call_spans_whole_expression(inner_trim) {
+                    inner
+                } else {
+                    format!("bool({inner})")
+                }
+            }
+        } else {
+            convert_bool_rvalue(rhs, bools, a.conv)
+        };
+        if converted == rhs.trim() {
+            continue;
+        }
+        let lead = rhs.len() - rhs.trim_start().len();
+        let core_start = a.rhs_start + lead;
+        let core_end = core_start + rhs.trim().len();
+        out.push_str(&code[last..core_start]);
+        out.push_str(&converted);
+        last = core_end;
+        changed = true;
+    }
+    if !changed {
+        return line.to_string();
+    }
+    out.push_str(&code[last..]);
+    out.push_str(&comment);
+    out
+}
+
+/// Wraps a bracket index whose whole content is a bool-producing
+/// expression (`arr[a && b]`, `arr[x > y]`, `arr[c ? 0 : 1]`) in
+/// `int(...)`: HLSL converts the bool result to an integer index, GLSL
+/// requires an integral index expression. Nested brackets convert
+/// innermost-first; a content that is already a whole `int(...)` call
+/// (or a plain numeric/identifier index) is left alone.
+fn wrap_bool_producing_bracket_indices(s: &str) -> String {
+    fn process(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(s.len() + 8);
+        let mut last = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'[' {
+                i += 1;
+                continue;
+            }
+            let mut close = None;
+            {
+                let mut depth = 0i32;
+                for (off, &ch) in bytes[i..].iter().enumerate() {
+                    match ch {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(i + off);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let Some(close) = close else { break };
+            let inner = process(&s[i + 1..close]);
+            // Detection strips grouping parens around the whole content.
+            let mut probe = inner.trim();
+            while probe.starts_with('(')
+                && matching_close_paren(probe, 0).is_some_and(|c| c == probe.len() - 1)
+            {
+                probe = probe[1..probe.len() - 1].trim();
+            }
+            let already_int = probe.starts_with("int(")
+                && matching_close_paren(probe, 3).is_some_and(|c| c == probe.len() - 1);
+            let b = probe.as_bytes();
+            let (mut depth, mut found) = (0i32, false);
+            let mut j = 0usize;
+            while j < b.len() && !found {
+                match b[j] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    b'&' if depth <= 0 && b.get(j + 1) == Some(&b'&') => found = true,
+                    b'|' if depth <= 0 && b.get(j + 1) == Some(&b'|') => found = true,
+                    b'=' | b'!' if depth <= 0 && b.get(j + 1) == Some(&b'=') => found = true,
+                    b'<' | b'>' if depth <= 0 => {
+                        if b.get(j + 1) == Some(&b[j]) {
+                            j += 2;
+                            continue;
+                        }
+                        found = true;
+                    }
+                    b'?' if depth <= 0 => found = true,
+                    _ => {}
+                }
+                j += 1;
+            }
+            out.push_str(&s[last..=i]);
+            if found && !already_int {
+                out.push_str("int(");
+                out.push_str(&inner);
+                out.push(')');
+            } else {
+                out.push_str(&inner);
+            }
+            out.push(']');
+            last = close + 1;
+            i = close + 1;
+        }
+        out.push_str(&s[last..]);
+        out
+    }
+    process(s)
+}
+
+/// Converts one rvalue: comparison/logical groups via [`wrap_compound_rhs`],
+/// then bare known-bool operands in arithmetic position.
+fn convert_bool_rvalue(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
+    let trimmed = rhs.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = trimmed.to_string();
+    if re!(r"<|>|==|!=|&&|\|\||\?").is_match(&out) {
+        out = wrap_compound_rhs(&out, bools, conv);
+    }
+    out = wrap_bool_producing_bracket_indices(&out);
+    wrap_bare_bool_operands(&out, bools, conv)
+}
+
+/// Rescans the index brackets inside an already-wrapped bool chain
+/// (`flags[flag]` -> the inner `flag` becomes `int(flag)`): wrapping the
+/// whole chain verbatim left a bool index inside `float(flags[flag])`.
+/// The base word itself is left alone (the caller wraps it).
+fn wrap_bool_chain_indices(chain: &str, bools: &HashSet<String>) -> String {
+    let bytes = chain.as_bytes();
+    let mut out = String::with_capacity(chain.len() + 8);
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut depth = 0i32;
+            let mut close = None;
+            for (off, &ch) in bytes[i..].iter().enumerate() {
+                match ch {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i + off + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(close) = close {
+                out.push_str(&chain[last..=i]);
+                out.push_str(&wrap_bare_bool_operands(
+                    &chain[i + 1..close - 1],
+                    bools,
+                    "int",
+                ));
+                out.push(']');
+                last = close;
+                i = close;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&chain[last..]);
+    out
+}
+
+/// Wraps a bare known-bool operand that sits in arithmetic position
+/// (`flag * 2.0`, `2.0 + flag`, a whole-rvalue `flag`/`(flag)`) in
+/// `float(...)` (or the caller's target conversion). Inside a call only
+/// arithmetic subexpressions convert (`f(flag * 2.0)`); the bare argument
+/// itself (`f(flag)`) keeps its bool type. Shift/bitwise neighbours are
+/// integral contexts and convert through `int(...)`. Inside an index
+/// bracket a bare bool also converts to `int(...)` (`arr[flag]` ->
+/// `arr[int(flag)]`). Logical/comparison operands, ternary conditions
+/// and `!`-operands keep their bool form (handled by the other passes).
+fn wrap_bare_bool_operands(s: &str, bools: &HashSet<String>, conv: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Frame {
+        Call,
+        Group,
+        Bracket,
+    }
+    let bytes = s.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                let prev = s[..i].trim_end().chars().next_back();
+                let is_call = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+                stack.push(if is_call { Frame::Call } else { Frame::Group });
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                stack.push(Frame::Bracket);
+                i += 1;
+                continue;
+            }
+            b')' => {
+                if matches!(stack.last(), Some(Frame::Call | Frame::Group)) {
+                    stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+            b']' => {
+                if matches!(stack.last(), Some(Frame::Bracket)) {
+                    stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+            b'0'..=b'9' => {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &s[start..i];
+                // Extend over member/index chains (`arr[i]`, `v.x` over a bool
+                // base); a call suffix disqualifies below.
+                let mut chain_end = i;
+                loop {
+                    let mut j = chain_end;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'.' {
+                        let mut k = j + 1;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        let id_start = k;
+                        while k < bytes.len()
+                            && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_')
+                        {
+                            k += 1;
+                        }
+                        if k == id_start {
+                            break;
+                        }
+                        chain_end = k;
+                    } else if j < bytes.len() && bytes[j] == b'[' {
+                        let mut depth = 0i32;
+                        let mut close = None;
+                        for (off, &ch) in bytes[j..].iter().enumerate() {
+                            match ch {
+                                b'[' => depth += 1,
+                                b']' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        close = Some(j + off + 1);
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        match close {
+                            Some(c) => chain_end = c,
+                            None => break,
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                // Innermost non-grouping frame decides: inside an index
+                // bracket (`arr[flag]`, `arr[(flag)]`) a bare bool converts
+                // to `int(...)` (HLSL bool-to-int index; GLSL indices must
+                // be integral) instead of the caller's target conversion.
+                // Inside a call's arguments only the bare operand itself
+                // is blocked (`f(flag)` keeps its bool argument type);
+                // an arithmetic subexpression inside the arguments still
+                // converts (`f(flag * 2.0)` -> `f(float(flag) * 2.0)`),
+                // decided by the neighbour checks below.
+                let (in_call, bracket_index) = {
+                    let mut in_call = false;
+                    let mut bracket_index = false;
+                    for f in stack.iter().rev() {
+                        match f {
+                            Frame::Bracket => {
+                                bracket_index = true;
+                                break;
+                            }
+                            Frame::Call => {
+                                in_call = true;
+                                break;
+                            }
+                            Frame::Group => continue,
+                        }
+                    }
+                    (in_call, bracket_index)
+                };
+                if !bools.contains(word) {
+                    // Descend into an index bracket (`arr[flag]`,
+                    // `f(arr[flag])`): the base word is not itself a bool,
+                    // but its index may hold a bare bool operand —
+                    // skipping the whole chain here made the documented
+                    // index conversion unreachable for non-bool bases.
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'[' {
+                        continue;
+                    }
+                    i = chain_end;
+                    continue;
+                }
+                let imm_next = s[chain_end..].trim_start().chars().next();
+                if imm_next == Some('(') {
+                    i = chain_end;
+                    continue;
+                }
+                let before_trim = s[..start].trim_end();
+                if before_trim.ends_with("&&") || before_trim.ends_with("||") {
+                    i = chain_end;
+                    continue;
+                }
+                if s[chain_end..].trim_start().starts_with("&&")
+                    || s[chain_end..].trim_start().starts_with("||")
+                {
+                    i = chain_end;
+                    continue;
+                }
+                if before_trim.ends_with('.') {
+                    // Member name (`arr[0].flag` reached by descending into
+                    // the bracket): the bool-name match is a field access,
+                    // not a bare operand.
+                    i = chain_end;
+                    continue;
+                }
+                // Neighbours skipping grouping parens.
+                let mut n = chain_end;
+                let mut next_closed_parens = 0usize;
+                while n < bytes.len() && (bytes[n].is_ascii_whitespace() || bytes[n] == b')') {
+                    if bytes[n] == b')' {
+                        next_closed_parens += 1;
+                    }
+                    n += 1;
+                }
+                let next_ch = s[n..].chars().next();
+                let mut p = start;
+                while p > 0 && (bytes[p - 1].is_ascii_whitespace() || bytes[p - 1] == b'(') {
+                    p -= 1;
+                }
+                let prev_ch = if p > 0 {
+                    s[..p].chars().next_back()
+                } else {
+                    None
+                };
+                // Shift (`<<`/`>>`) and single `&`/`|` neighbours are
+                // integral contexts, not comparisons/logical operators:
+                // `flag << 2`, `mask = flag & 1` convert the bool operand
+                // (to `int(...)`), while `<`/`<=`/`&&`/`||` operands stay
+                // bool. The two-character forms must be told apart from
+                // their comparison/logical spellings.
+                let next_integral = s[n..].starts_with("<<")
+                    || s[n..].starts_with(">>")
+                    || next_ch == Some('^')
+                    || ((next_ch == Some('&') || next_ch == Some('|'))
+                        && !s[n..].starts_with("&&")
+                        && !s[n..].starts_with("||"));
+                let prev_integral = s[..p].ends_with("<<")
+                    || s[..p].ends_with(">>")
+                    || prev_ch == Some('^')
+                    || ((prev_ch == Some('&') || prev_ch == Some('|'))
+                        && !s[..p].ends_with("&&")
+                        && !s[..p].ends_with("||"));
+                let prev_arith = matches!(prev_ch, Some('*' | '/' | '+' | '-' | '%'));
+                let next_arith = matches!(next_ch, Some('*' | '/' | '+' | '-' | '%'));
+                let integral = prev_integral || next_integral;
+                // Comparison/logical/ternary neighbours skip — except:
+                // `f(x, flag * 2.0)` reads the comma as a guard neighbour
+                // while the `*` makes this an arithmetic subexpression
+                // that must convert, so an arithmetic/integral neighbour
+                // on the other side rescues a prev-side guard (never a
+                // next-side comparison: `flag < x` has no arithmetic
+                // neighbour on the `<` side itself).
+                let next_guarded =
+                    matches!(next_ch, Some('<' | '>' | '=' | '?' | '!')) && !next_integral;
+                let prev_guarded = matches!(
+                    prev_ch,
+                    Some('<' | '>' | '=' | '!' | ',' | '?' | ':' | '&' | '|')
+                ) && !prev_integral
+                    && !prev_arith
+                    && !next_arith
+                    && !next_integral;
+                // A comparison operand inside a parenthesised comparison
+                // stays bool even when an arithmetic operator follows the
+                // closing paren: `(ready == flag) * 2.0` — the `*` is
+                // outside the comparison group, so rescuing `flag` via
+                // `next_arith` produced `ready == float(flag)`. The
+                // comparison adjacency (`==`, `<`, …) on the prev side
+                // (or the next-guarded comparison itself) decides.
+                let prev_is_comparison = s[..p].ends_with("==")
+                    || s[..p].ends_with("!=")
+                    || s[..p].ends_with("<=")
+                    || s[..p].ends_with(">=")
+                    || matches!(prev_ch, Some('<' | '>'));
+                let comparison_operand_guarded = prev_is_comparison && next_closed_parens > 0;
+                if next_guarded || prev_guarded || comparison_operand_guarded {
+                    i = chain_end;
+                    continue;
+                }
+                let whole = p == 0 && s[n..].trim().is_empty();
+                // Index position is convertible on its own (the guards
+                // above already excluded logical/comparison/ternary
+                // operands, which must stay bool). Inside a call only an
+                // arithmetic/integral subexpression converts — the bare
+                // argument itself stays bool.
+                let convertible = if bracket_index {
+                    true
+                } else if in_call {
+                    prev_arith || next_arith || integral
+                } else {
+                    whole || prev_arith || next_arith || integral
+                };
+                if !convertible {
+                    i = chain_end;
+                    continue;
+                }
+                out.push_str(&s[last..start]);
+                out.push_str(if bracket_index || (integral && conv != "uint") {
+                    "int"
+                } else {
+                    conv
+                });
+                out.push('(');
+                out.push_str(&wrap_bool_chain_indices(&s[start..chain_end], bools));
+                out.push(')');
+                last = chain_end;
+                i = chain_end;
+                continue;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+/// `cond ? a : b` where `cond` is a bare identifier (or a parenthesised /
+/// member / indexed operand): HLSL accepts a float or int condition, GLSL
+/// needs a bool, so `outside ? a : b` becomes `bool(outside) ? a : b` (and
+/// `(flag) ?`, `v.x ?`, `arr[i] ?` likewise, parens preserved).
+/// Compound logical ternary conditions (`(outside && ready) ? a : b`,
+/// `outside && ready ? a : b`): every float/int operand of the
+/// `&&`/`||` chain becomes `bool(...)`. The identifier regex pass
+/// only wraps a single trailing operand (and leaves a parenthesised
+/// compound untouched entirely — its trailing `)` unbalances the
+/// operand split), so the full condition segment before each `?` is
+/// converted here, operand by operand. Already-bool operands
+/// (comparisons, known bools, literals, calls) keep their form.
+fn compound_logical_ternary_condition_bool(line: &str, bools: &HashSet<String>) -> String {
+    fn split_logical(s: &str) -> (Vec<String>, Vec<&'static str>) {
+        let bytes = s.as_bytes();
+        let (mut parts, mut ops) = (Vec::new(), Vec::new());
+        let (mut depth_paren, mut depth_bracket, mut start) = (0i32, 0i32, 0usize);
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => depth_paren += 1,
+                b')' => depth_paren -= 1,
+                b'[' => depth_bracket += 1,
+                b']' => depth_bracket -= 1,
+                b'&' | b'|'
+                    if depth_paren <= 0
+                        && depth_bracket <= 0
+                        && bytes.get(i + 1) == Some(&bytes[i]) =>
+                {
+                    parts.push(s[start..i].trim().to_string());
+                    ops.push(if bytes[i] == b'&' { "&&" } else { "||" });
+                    i += 2;
+                    start = i;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        parts.push(s[start..].trim().to_string());
+        (parts, ops)
+    }
+    fn simple_chain_base(core: &str) -> Option<String> {
+        let bytes = core.as_bytes();
+        let mut i = 0usize;
+        let skip_ws = |i: &mut usize| {
+            while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+                *i += 1;
+            }
+        };
+        let ident = |i: &mut usize| -> Option<String> {
+            skip_ws(i);
+            let start = *i;
+            if *i >= bytes.len() || !(bytes[*i].is_ascii_alphabetic() || bytes[*i] == b'_') {
+                return None;
+            }
+            while *i < bytes.len() && (bytes[*i].is_ascii_alphanumeric() || bytes[*i] == b'_') {
+                *i += 1;
+            }
+            Some(core[start..*i].to_string())
+        };
+        let base = ident(&mut i)?;
+        loop {
+            skip_ws(&mut i);
+            if i >= bytes.len() {
+                return Some(base);
+            }
+            match bytes[i] {
+                b'.' => {
+                    i += 1;
+                    ident(&mut i)?;
+                }
+                b'[' => {
+                    let mut depth = 0i32;
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'[' => depth += 1,
+                            b']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    closed = true;
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    /// Leading `!` run of an operand: `(negations, rest)`. `!=` is a
+    /// comparison, not a negation, and ends the run before it.
+    fn strip_negation_run(s: &str) -> Option<(String, &str)> {
+        let mut rest = s.trim_start();
+        let mut negs = String::new();
+        while let Some(r) = rest.strip_prefix('!') {
+            if r.starts_with('=') {
+                break;
+            }
+            negs.push('!');
+            rest = r.trim_start();
+        }
+        if negs.is_empty() {
+            None
+        } else {
+            Some((negs, rest.trim()))
+        }
+    }
+    /// Whether `s` (one logical operand, parens/negations allowed) is
+    /// already bool-typed: a literal, a comparison/logical group, a
+    /// negation of a bool operand, a `bool(...)` cast, or a simple
+    /// chain over a known-bool base.
+    fn operand_is_bool_producing(s: &str, bools: &HashSet<String>) -> bool {
+        let mut t = s.trim();
+        loop {
+            t = t.trim_start();
+            if t.starts_with('(') && matching_close_paren(t, 0).is_some_and(|c| c == t.len() - 1) {
+                t = t[1..t.len() - 1].trim();
+            } else {
+                break;
+            }
+        }
+        if matches!(t, "true" | "false") || has_top_level_comparison(t) {
+            return true;
+        }
+        // Top-level `&&`/`||` inside the (unwrapped) operand: bool result.
+        {
+            let b = t.as_bytes();
+            let (mut depth, mut i) = (0i32, 0usize);
+            while i < b.len() {
+                match b[i] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    b'&' | b'|' if depth <= 0 && b.get(i + 1) == Some(&b[i]) => {
+                        return true;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        if let Some((_, rest)) = strip_negation_run(t) {
+            return operand_is_bool_producing(rest, bools);
+        }
+        if whole_call_callee(t) == Some("bool") {
+            return true;
+        }
+        simple_chain_base(t).is_some_and(|base| bools.contains(&base))
+    }
+    /// First identifier of a whole-expression call (`f(..)`, `obj.f(..)`,
+    /// `float(..)`): the callee chain (identifiers, members, indexes)
+    /// must be followed by a parenthesised argument list whose close
+    /// paren ends the expression.
+    fn whole_call_callee(s: &str) -> Option<&str> {
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        let skip_ws = |i: &mut usize| {
+            while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+                *i += 1;
+            }
+        };
+        skip_ws(&mut i);
+        let start = i;
+        if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            return None;
+        }
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let callee = &s[start..i];
+        loop {
+            skip_ws(&mut i);
+            if i >= bytes.len() {
+                return None;
+            }
+            match bytes[i] {
+                b'.' => {
+                    i += 1;
+                    skip_ws(&mut i);
+                    let id_start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    if i == id_start {
+                        return None;
+                    }
+                }
+                b'[' => {
+                    let mut depth = 0i32;
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'[' => depth += 1,
+                            b']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    closed = true;
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                b'(' => {
+                    return matching_close_paren(s, i)
+                        .filter(|&c| c == s.trim_end().len() - 1)
+                        .map(|_| callee);
+                }
+                _ => return None,
+            }
+        }
+    }
+    fn convert_operand(part: &str, bools: &HashSet<String>) -> String {
+        let trimmed = part.trim();
+        let (mut lead, mut trail, mut core) = (String::new(), String::new(), trimmed);
+        loop {
+            core = core.trim_start();
+            match core.strip_prefix('(') {
+                Some(rest)
+                    if matching_close_paren(core, 0).is_some_and(|c| c == core.len() - 1) =>
+                {
+                    lead.push('(');
+                    core = rest.trim_end();
+                    if let Some(without) = core.strip_suffix(')') {
+                        trail.insert(0, ')');
+                        core = without;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let core = core.trim();
+        if core.is_empty() || matches!(core, "true" | "false") || has_top_level_comparison(core) {
+            return trimmed.to_string();
+        }
+        // Negated operand (`!h`, `!f(x)`, `!(h)`): `!` on a float/int is
+        // invalid GLSL, so the inner operand converts first
+        // (`!bool(h)`); a negation of an already-bool operand stays.
+        if let Some((negs, rest)) = strip_negation_run(core) {
+            if operand_is_bool_producing(rest, bools) {
+                return trimmed.to_string();
+            }
+            return format!("{lead}{negs}bool({rest}){trail}");
+        }
+        // Call/cast operand (`f(x)`, `obj.f(x)`, `float(h)` — including a
+        // cast whose inner negation a prior pass already converted,
+        // `float(!bool(h))`): the whole call is the operand, so wrap it
+        // in `bool(...)` unless it already is a `bool(...)` cast. The
+        // simple-chain check below cannot see past the call's `(`.
+        if whole_call_callee(core).is_some_and(|callee| callee != "bool") {
+            return format!("{lead}bool({core}){trail}");
+        }
+        let Some(base) = simple_chain_base(core) else {
+            return trimmed.to_string();
+        };
+        if bools.contains(&base) {
+            trimmed.to_string()
+        } else {
+            format!("{lead}bool({core}){trail}")
+        }
+    }
+    // Start index of the condition segment ending at the `?` at `q`:
+    // walk back balancing brackets to a statement/branch boundary.
+    fn condition_start(line: &str, q: usize) -> usize {
+        let bytes = line.as_bytes();
+        let (mut depth_paren, mut depth_bracket) = (0i32, 0i32);
+        let mut i = q;
+        while i > 0 {
+            i -= 1;
+            let top = depth_paren <= 0 && depth_bracket <= 0;
+            match bytes[i] {
+                b')' => depth_paren += 1,
+                b']' => depth_bracket += 1,
+                b'(' => {
+                    if depth_paren > 0 {
+                        depth_paren -= 1;
+                    } else {
+                        return i + 1;
+                    }
+                }
+                b'[' => {
+                    if depth_bracket > 0 {
+                        depth_bracket -= 1;
+                    } else {
+                        return i + 1;
+                    }
+                }
+                b';' | b',' | b'{' | b'}' | b':' | b'?' if top => return i + 1,
+                b'=' if top => {
+                    let prev = (i > 0).then(|| bytes[i - 1]);
+                    let next_is_eq = bytes.get(i + 1) == Some(&b'=');
+                    if !next_is_eq && !matches!(prev, Some(b'<' | b'>' | b'=' | b'!')) {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        0
+    }
+
+    let mut out = line.to_string();
+    let mut search_from = 0usize;
+    while let Some(rel) = out[search_from..].find('?') {
+        let q = search_from + rel;
+        let start = condition_start(&out, q);
+        let segment = &out[start..q];
+        let trim_start = segment.len() - segment.trim_start().len();
+        let trim_end = segment.trim_end().len();
+        let core = segment[trim_start..trim_end].trim();
+        // Unwrap whole-paren layers around the whole condition.
+        let (mut lead, mut trail, mut inner) = (String::new(), String::new(), core);
+        loop {
+            let t = inner.trim_start();
+            if t.starts_with('(') && matching_close_paren(t, 0).is_some_and(|c| c == t.len() - 1) {
+                lead.push('(');
+                trail.insert(0, ')');
+                inner = t[1..t.len() - 1].trim();
+            } else {
+                break;
+            }
+        }
+        let (parts, ops) = split_logical(inner);
+        if parts.len() >= 2 {
+            let converted: Vec<String> = parts.iter().map(|p| convert_operand(p, bools)).collect();
+            let mut joined = String::new();
+            for (idx, part) in converted.iter().enumerate() {
+                if idx > 0 {
+                    joined.push_str(&format!(" {} ", ops[idx - 1]));
+                }
+                joined.push_str(part);
+            }
+            let rebuilt = format!("{lead}{joined}{trail}");
+            if rebuilt != core {
+                let seg_start = start + trim_start;
+                let seg_end = start + trim_end;
+                out = format!(
+                    "{}{}{}{}",
+                    &out[..seg_start],
+                    rebuilt,
+                    &out[seg_end..q],
+                    &out[q..]
+                );
+                search_from = seg_start + rebuilt.len() + 1;
+                continue;
+            }
+        }
+        search_from = q + 1;
+    }
+    out
+}
+
 fn ternary_condition_bool(line: &str, bools: &HashSet<String>) -> String {
-    let ternary = re!(r"(^\s*|[=(,:?]\s*|\breturn\s+)([A-Za-z_]\w*)(\s*\?)");
-    ternary
+    // The assignment alternative consumes one char before `=` (which may be the last
+    // char of the LHS) and refuses `<`, `>`, `=` and `!` there, so the `=` of a
+    // comparison (`a <= flag ? ...`, `a == flag ? ...`) is never read as an assignment
+    // prefix and the condition is not wrongly wrapped (Rust regex has no lookbehind).
+    // The bracket-context alternative must not offer a bare `=` either: it matched
+    // the `=` of `<=`/`==` (context char `=`, then the operand name), wrapping a
+    // comparison operand as `bool(flag)` in `a <= flag ? ...`. Assignment contexts
+    // are covered by the `[^<>=!]\s*=\s*` alternative, which refuses to read a
+    // comparison's `=` as an assignment.
+    let ternary = re!(
+        r"(^\s*|[^<>=!]\s*=\s*|[(,:?\[;{}]\s*|\breturn\s+|\belse\s+|\bdo\s+|&&\s*|\|\|\s*)(\(*\s*[A-Za-z_]\w*(?:\s*\.\s*\w+|\s*\[[^\]]*\])*\s*\)*)(\s*\?)"
+    );
+    let base = ternary
         .replace_all(line, |c: &regex::Captures| {
-            let name = &c[2];
-            if bools.contains(name) || matches!(name, "true" | "false") {
+            // Split the operand into grouping parens and the core expression.
+            // Unbalanced parens mean the trailing `)` belonged to an enclosing
+            // call/context (`f(flag) ? …` — the call result is the condition,
+            // not `flag`): leave the match untouched.
+            let operand = c[2].trim();
+            let (mut leading, mut core) = (String::new(), operand);
+            loop {
+                core = core.trim_start();
+                match core.strip_prefix('(') {
+                    Some(rest) => {
+                        leading.push('(');
+                        core = rest;
+                    }
+                    None => break,
+                }
+            }
+            let (mut trailing, mut core) = (String::new(), core.trim_end());
+            loop {
+                match core.strip_suffix(')') {
+                    Some(rest) => {
+                        trailing.insert(0, ')');
+                        core = rest.trim_end();
+                    }
+                    None => break,
+                }
+            }
+            if leading.len() != trailing.len() {
+                return c[0].to_string();
+            }
+            let core = core.trim();
+            if bools.contains(core) || matches!(core, "true" | "false") {
                 c[0].to_string()
             } else {
-                format!("{}bool({name}){}", &c[1], &c[3])
+                // The operand's trailing `\s*` may have absorbed the space
+                // before `?`; restore it so `bool(x) ?` keeps its spacing.
+                let suffix = if !c[3].starts_with(char::is_whitespace)
+                    && c[2].ends_with(char::is_whitespace)
+                {
+                    format!(" {}", &c[3])
+                } else {
+                    c[3].to_string()
+                };
+                format!("{}{leading}bool({core}){trailing}{suffix}", &c[1])
             }
         })
-        .into_owned()
+        .into_owned();
+    // Compound logical conditions: convert every operand of a
+    // `&&`/`||` chain (the identifier pass above wraps at most the
+    // trailing operand, and nothing of a parenthesised compound).
+    let base = compound_logical_ternary_condition_bool(&base, bools);
+    // Bare call conditions (`outside(f(x)) ? …` is the outer call,
+    // `f(x) ? a : b` here): the identifier pass above leaves a call result
+    // alone (its operand regex stops at the call's `(`), but a float/int
+    // returning callee is not a GLSL condition. `bool(call)` is valid for
+    // float/int/bool returns, so wrap a call that is the whole condition
+    // segment (preceded by an assignment/return/logical/grouping context
+    // and followed by `?`). Constructor calls already converting to bool
+    // (`bool(...)`) and larger condition expressions are left alone.
+    let s = base;
+    let bytes = s.as_bytes();
+    let mut wraps: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let name = &s[start..i];
+        if matches!(name, "bool" | "if" | "while" | "for" | "switch" | "return") {
+            continue;
+        }
+        // Not a member call (`obj.f(x) ?`): the bare-call rule only.
+        if start > 0 && s[..start].trim_end().ends_with('.') {
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'(' {
+            continue;
+        }
+        let Some(close) = matching_close_paren(&s, j) else {
+            continue;
+        };
+        // Parenthesised condition (`(f(y)) ? …`): the call's own `)` is not
+        // followed by `?`, its grouping `)`s are. Count grouping `(`s right
+        // before the callee (a `(` preceded by an identifier character is a
+        // call paren like `outside(`, not grouping) and skip that many `)`
+        // after the call before looking for `?`.
+        let mut grouping = 0usize;
+        {
+            let mut idx = start;
+            loop {
+                let before = s[..idx].trim_end();
+                if !before.ends_with('(') {
+                    break;
+                }
+                let open = before.len() - 1;
+                let prev = s[..open].trim_end().chars().next_back();
+                if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    break;
+                }
+                grouping += 1;
+                idx = open;
+            }
+        }
+        let mut after = close + 1;
+        let mut skipped = 0usize;
+        while skipped < grouping {
+            let rest = s[after..].trim_start();
+            if !rest.starts_with(')') {
+                break;
+            }
+            skipped += 1;
+            after = s.len() - rest.len() + 1;
+        }
+        if skipped < grouping {
+            continue;
+        }
+        let next = s[after..].trim_start().chars().next();
+        if next != Some('?') {
+            continue;
+        }
+        let before = s[..start].trim_end();
+        let context_ok = before.is_empty()
+            || before.ends_with(['(', ',', ':', '?', '[', ';', '{', '}'])
+            || before.ends_with("&&")
+            || before.ends_with("||")
+            || ((before.ends_with("else") || before.ends_with("do"))
+                && before[..before.len() - if before.ends_with("else") { 4 } else { 2 }]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_')))
+            || (before.ends_with('=')
+                && !before[..before.len() - 1].ends_with(['<', '>', '=', '!']))
+            || (before.ends_with("return")
+                && before[..before.len() - 6]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_')));
+        if !context_ok {
+            continue;
+        }
+        wraps.push((start, close + 1));
+        i = close + 1;
+    }
+    if wraps.is_empty() {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len() + wraps.len() * 6);
+    let mut last = 0usize;
+    for (a, b) in wraps {
+        out.push_str(&s[last..a]);
+        out.push_str("bool(");
+        out.push_str(&s[a..b]);
+        out.push(')');
+        last = b;
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 /// `for (int i = -radius; i <= radius; ...)` where the bounds are floats: HLSL converts them
 /// implicitly, GLSL does not, so the initialiser and the compared bound get an `int(...)`.
+#[allow(dead_code)]
 fn for_loop_int_bounds(line: &str) -> String {
-    let Some(c) = re!(
-        r"^(\s*for\s*\(\s*int\s+(\w+)\s*=\s*)([^;]+);\s*(\w+)\s*(<=|>=|<|>|!=)\s*([^;]+);(.*)$"
-    )
-    .captures(line) else {
+    for_loop_int_bounds_typed(line, &std::collections::HashMap::new())
+}
+
+/// Typed variant: `decl_types` (name -> conversion family) resolves
+/// predeclared loop variables (`int i; for (i = lo; …)`) declared on
+/// earlier lines; init-less headers (`for (int i; …)`) carry their type
+/// in the header itself.
+fn for_loop_int_bounds_typed(
+    line: &str,
+    decl_types: &std::collections::HashMap<String, &'static str>,
+) -> String {
+    // Capture the whole condition (not just `var op bound`): a parenthesised
+    // (`(i <= r)`, `((i <= r))`) or flipped (`r >= i`) first comparison never
+    // matched the old `var op bound` shape and escaped conversion entirely.
+    // `wrap_var_comparisons_preserving_parens` normalises every segment's
+    // comparison sides (either orientation, parens preserved).
+    // The prefix carries anything before the `for` on the line (a `{`, `;`,
+    // `)`, `else`, …) verbatim, so a mid-line loop converts too; the old
+    // `^\s*for` anchoring missed every loop not at line start.
+    let Some(fm) = re!(r"\bfor\s*\(").find(line) else {
         return line.to_string();
     };
-    let literal = re!(r"^[-+]?\d+$");
-    if c[2] != c[4] {
+    let prefix = &line[..fm.end()];
+    let open = fm.end() - 1;
+    let Some(close) = matching_close_paren(line, open) else {
+        return line.to_string();
+    };
+    let header = &line[open + 1..close];
+    // Split the header at its two top-level `;` (init/condition/increment);
+    // semicolons inside nested parens/brackets/braces are not separators.
+    let mut clauses: Vec<&str> = Vec::new();
+    {
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        for (i, ch) in header.char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ';' if depth == 0 => {
+                    clauses.push(&header[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        clauses.push(&header[start..]);
+    }
+    if clauses.len() != 3 {
         return line.to_string();
     }
-    let wrap = |e: &str| {
-        let e = e.trim();
-        if literal.is_match(e) || e.starts_with("int(") && call_spans_whole_expression(e) {
-            e.to_string()
+    let (init_clause, condition_clause, incr_clause) = (clauses[0], clauses[1], clauses[2]);
+    let init_t = init_clause.trim();
+    fn leading_ident<'a>(s: &'a str) -> Option<(&'a str, &'a str)> {
+        let end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(s.len());
+        if end == 0 {
+            None
         } else {
-            format!("int({e})")
+            Some((&s[..end], &s[end..]))
+        }
+    }
+    // Resolve (loop var, conversion, init RHS if an assignment form).
+    // `uint` loops convert bounds through `uint(...)` exactly like `int`
+    // loops through `int(...)` (a float bound compared against a uint
+    // loop variable is just as invalid GLSL).
+    let predeclared_conv = |var: &str| -> Option<&'static str> {
+        if let Some(conv) = decl_types.get(var).copied() {
+            if matches!(conv, "int" | "uint") {
+                return Some(conv);
+            }
+        }
+        // Same-line predeclaration (`int i; for (i = lo; …)`).
+        let pat = Regex::new(&format!(r"\b(int|uint)\s+{}\b", regex::escape(var))).ok()?;
+        pat.captures_iter(&line[..fm.start()]).last().map(|c| {
+            if &c[1] == "uint" {
+                "uint"
+            } else {
+                "int"
+            }
+        })
+    };
+    enum InitForm<'a> {
+        // `int i = <rhs>` / `i = <rhs>` (rhs kept for grouped wrapping).
+        Assign { var: String, rhs: &'a str },
+        // `int i` / `i` (no initializer to wrap).
+        Bare { var: String, text: String },
+    }
+    let form: InitForm;
+    let conv: &'static str;
+    let ty_tok: Option<&str>;
+    // Strip precision qualifiers at the init head (`highp int i = …`):
+    // the bare `int`/`uint` match fell through to the predeclared-var
+    // path, looked up a bogus `highp` variable there, and left the loop
+    // unconverted.
+    let init_head = {
+        let mut head = init_t;
+        loop {
+            let word = head.split_whitespace().next().unwrap_or("");
+            if matches!(word, "highp" | "mediump" | "lowp") && head.len() > word.len() {
+                head = head[word.len()..].trim_start();
+            } else {
+                break head;
+            }
         }
     };
+    if let Some(ty) = ["int", "uint"].into_iter().find(|ty| {
+        init_head
+            .strip_prefix(ty)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    }) {
+        ty_tok = Some(ty);
+        conv = if ty == "uint" { "uint" } else { "int" };
+        let after_ty = init_head[ty.len()..].trim_start();
+        let Some((var, rest)) = leading_ident(after_ty) else {
+            return line.to_string();
+        };
+        let rest = rest.trim_start();
+        if let Some(rhs) = rest.strip_prefix('=').filter(|rhs| !rhs.starts_with('=')) {
+            form = InitForm::Assign {
+                var: var.to_string(),
+                rhs,
+            };
+        } else if rest.is_empty() || rest.starts_with('[') {
+            form = InitForm::Bare {
+                var: var.to_string(),
+                text: init_t.to_string(),
+            };
+        } else {
+            return line.to_string();
+        }
+    } else if let Some((var, rest)) = leading_ident(init_t) {
+        ty_tok = None;
+        let Some(c) = predeclared_conv(var) else {
+            return line.to_string();
+        };
+        conv = c;
+        let rest = rest.trim_start();
+        if let Some(rhs) = rest.strip_prefix('=').filter(|rhs| !rhs.starts_with('=')) {
+            form = InitForm::Assign {
+                var: var.to_string(),
+                rhs,
+            };
+        } else if rest.is_empty() {
+            form = InitForm::Bare {
+                var: var.to_string(),
+                text: var.to_string(),
+            };
+        } else {
+            return line.to_string();
+        }
+    } else {
+        return line.to_string();
+    }
+    let conv_prefix = format!("{conv}(");
+    // (`re!` caches per call site, so a variable pattern must not be
+    // routed through it — check integer literals directly instead.)
+    let is_int_literal = |e: &str| {
+        let bare = if conv == "uint" {
+            e.strip_suffix('u').unwrap_or(e)
+        } else {
+            e.strip_prefix(['-', '+']).unwrap_or(e)
+        };
+        !bare.is_empty() && bare.bytes().all(|b| b.is_ascii_digit())
+    };
+    let wrap = |e: &str| {
+        let e = e.trim();
+        if is_int_literal(e) || e.starts_with(&conv_prefix) && call_spans_whole_expression(e) {
+            e.to_string()
+        } else {
+            format!("{conv}({e})")
+        }
+    };
+    let wrap_grouped = |rhs: &str| -> (String, Vec<String>) {
+        // Grouped init (`int i = lo, j = hi`): wrap EVERY declarator's
+        // initializer (wrapping the whole clause produced `int(lo, j = hi)`,
+        // wrapping only the first left later float-bound declarators
+        // unconverted). Later declarator names also join the condition
+        // comparison wrapping.
+        let init_parts = split_top_level(rhs);
+        let mut extra_vars: Vec<String> = Vec::new();
+        let wrapped = match init_parts.split_first() {
+            Some((first, rest)) if !rest.is_empty() => {
+                let wrapped_rest: Vec<String> = rest
+                    .iter()
+                    .map(|p| {
+                        let p = p.trim();
+                        match p.split_once('=') {
+                            Some((name_raw, rhs_raw))
+                                if !rhs_raw.trim_start().starts_with('=')
+                                    && name_raw
+                                        .trim()
+                                        .chars()
+                                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                    && !name_raw.trim().is_empty() =>
+                            {
+                                extra_vars.push(name_raw.trim().to_string());
+                                format!("{} = {}", name_raw.trim(), wrap(rhs_raw))
+                            }
+                            _ => p.to_string(),
+                        }
+                    })
+                    .collect();
+                format!("{}, {}", wrap(first), wrapped_rest.join(", "))
+            }
+            _ => wrap(rhs),
+        };
+        (wrapped, extra_vars)
+    };
+    let (var, init_rebuilt, extra_vars) = match &form {
+        InitForm::Assign { var, rhs } => {
+            let (wrapped, extra) = wrap_grouped(rhs);
+            let rebuilt = match ty_tok {
+                Some(ty) => format!("{ty} {var} = {wrapped}"),
+                None => format!("{var} = {wrapped}"),
+            };
+            (var.clone(), rebuilt, extra)
+        }
+        InitForm::Bare { var, text } => (var.clone(), text.clone(), Vec::new()),
+    };
+    let condition = wrap_var_comparisons_preserving_parens(condition_clause, &var, conv);
+    let condition = extra_vars.iter().fold(condition, |cond, extra| {
+        wrap_var_comparisons_preserving_parens(&cond, extra, conv)
+    });
+    // Recurse into the rest of the line: a second `for` later on the same
+    // line (`…) { … } for (int j = …; …)`) otherwise escapes conversion.
     format!(
-        "{}{}; {} {} {};{}",
-        &c[1],
-        wrap(&c[3]),
-        &c[4],
-        &c[5],
-        wrap(&c[6]),
-        &c[7]
+        "{}{}; {};{}){}",
+        prefix,
+        init_rebuilt,
+        condition,
+        incr_clause,
+        for_loop_int_bounds_typed(&line[close + 1..], decl_types)
     )
+}
+
+/// Converts loop-variable comparison bounds inside a condition segment whose
+/// outer parens are being preserved (a parenthesised compound condition):
+/// `(i >= min || flag)` → `(i >= int(min) || flag)`. Non-comparison segments
+/// and already-`int(...)` bounds pass through untouched (modulo the spacing
+/// around top-level `&&`/`||` inside the preserved parens).
+fn wrap_var_comparisons_preserving_parens(s: &str, var: &str, conv: &str) -> String {
+    wrap_var_comparisons_inner(s, var, conv, 0)
+}
+
+fn wrap_var_comparisons_inner(s: &str, var: &str, conv: &str, depth: usize) -> String {
+    let s = s.trim();
+    // Cap the per-paren-layer recursion (same stack-overflow shape as
+    // `negate_non_bool`): past the cap, fail soft with the text unchanged.
+    if depth >= 64 {
+        return s.to_string();
+    }
+    if s.starts_with('(') && matching_close_paren(s, 0).is_some_and(|c| c == s.len() - 1) {
+        return format!(
+            "({})",
+            wrap_var_comparisons_inner(&s[1..s.len() - 1], var, conv, depth + 1)
+        );
+    }
+    let conv_prefix = format!("{conv}(");
+    let wrap_bound = |e: &str| -> String {
+        let e = e.trim();
+        // Not `re!`: that macro caches one pattern per call site, and
+        // this site serves both `int` and `uint` literal shapes.
+        let bare = if conv == "uint" {
+            e.strip_suffix('u').unwrap_or(e)
+        } else {
+            e.strip_prefix(['-', '+']).unwrap_or(e)
+        };
+        let is_literal = !bare.is_empty() && bare.bytes().all(|b| b.is_ascii_digit());
+        if is_literal || (e.starts_with(&conv_prefix) && call_spans_whole_expression(e)) {
+            e.to_string()
+        } else {
+            format!("{conv}({e})")
+        }
+    };
+    let seg_re = re!(r"^(\w+)\s*(<=|>=|==|<|>|!=)\s*(.+)$");
+    let flipped = re!(r"^(.+?)\s*(<=|>=|==|<|>|!=)\s*(\w+)$");
+    let mut out = String::new();
+    let mut rest = s;
+    loop {
+        let (piece, separator) = match top_level_logical_split(rest) {
+            Some(at) => (&rest[..at], Some(&rest[at..at + 2])),
+            None => (rest, None),
+        };
+        let piece_raw_len = piece.len();
+        let piece = piece.trim();
+        if piece.starts_with('!') && !piece.starts_with("!=") {
+            // Negated (parenthesised) bound (`!(i >= limit)`): the
+            // loop-var comparison sits under the `!`, so unwrap the
+            // negation run, convert the bound inside, and re-emit.
+            let negs = piece.bytes().take_while(|&b| b == b'!').count();
+            let rest = piece[negs..].trim_start();
+            if rest.is_empty() {
+                out.push_str(piece);
+            } else {
+                out.push_str(&"!".repeat(negs));
+                out.push_str(&wrap_var_comparisons_inner(rest, var, conv, depth + 1));
+            }
+        } else if let Some(m) = seg_re
+            .captures(piece)
+            .filter(|m| m.get(1).is_some_and(|x| x.as_str() == var))
+        {
+            out.push_str(&format!("{} {} {}", &m[1], &m[2], wrap_bound(&m[3])));
+        } else if let Some(m) = flipped
+            .captures(piece)
+            .filter(|m| m.get(3).is_some_and(|x| x.as_str() == var))
+        {
+            out.push_str(&format!("{} {} {}", wrap_bound(&m[1]), &m[2], &m[3]));
+        } else if piece.starts_with('(')
+            && matching_close_paren(piece, 0).is_some_and(|c| c == piece.len() - 1)
+        {
+            out.push_str(&wrap_var_comparisons_inner(piece, var, conv, depth + 1));
+        } else {
+            out.push_str(piece);
+        }
+        match separator {
+            Some(sep) => {
+                out.push_str(&format!(" {sep} "));
+                rest = &rest[piece_raw_len + 2..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// Byte index of the first top-level `&&`/`||` in `s` (not nested in brackets), if any.
+fn top_level_logical_split(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'&' | b'|' if depth <= 0 && i + 1 < bytes.len() && bytes[i + 1] == bytes[i] => {
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether the text between an assignment/`return` and a negation is either
+/// direct (only whitespace and grouping parens) or a ternary branch start:
+/// the last top-level `?`/`:` before the negation is followed by only
+/// whitespace/grouping parens. Separators inside call arguments or index
+/// brackets do not count (their type is the callee's/index's, not the
+/// assignment target's), so `bool b = f(c ? !h : x)` keeps no override.
+fn direct_or_ternary_branch(s: &str) -> bool {
+    if s.chars().all(|c| c.is_whitespace() || c == '(') {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    let mut paren_stack: Vec<bool> = Vec::new();
+    let mut bracket = 0i32;
+    let mut last_sep: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                let before = s[..i].trim_end();
+                let word: String = before
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let is_call = !word.is_empty()
+                    && !matches!(
+                        word.as_str(),
+                        "if" | "while"
+                            | "for"
+                            | "switch"
+                            | "return"
+                            | "else"
+                            | "do"
+                            | "case"
+                            | "default"
+                    );
+                paren_stack.push(is_call);
+            }
+            b')' => {
+                paren_stack.pop();
+            }
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'?' | b':' if bracket <= 0 && !paren_stack.iter().any(|&c| c) => {
+                last_sep = Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    last_sep.is_some_and(|sep| s[sep + 1..].chars().all(|c| c.is_whitespace() || c == '('))
 }
 
 /// HLSL converts a float to bool for `!x`; GLSL requires a bool operand. In value positions
 /// (call arguments, ternary branches, arithmetic) the result is a float again, as in HLSL.
-fn negate_non_bool(line: &str) -> String {
-    let negation = re!(r"!\s*([A-Za-z_]\w*)\b(\s*[(.\[])?");
-    let bool_decl = line.trim_start().starts_with("bool ");
+fn negate_non_bool(
+    line: &str,
+    bools: &HashSet<String>,
+    fn_return_is_bool: Option<bool>,
+    fn_return_conv: &'static str,
+    fn_headers: &[(usize, bool, &'static str)],
+    decl_types: &HashMap<String, &'static str>,
+) -> String {
+    negate_non_bool_inner(
+        line,
+        bools,
+        fn_return_is_bool,
+        fn_return_conv,
+        fn_headers,
+        decl_types,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn negate_non_bool_inner(
+    line: &str,
+    bools: &HashSet<String>,
+    fn_return_is_bool: Option<bool>,
+    fn_return_conv: &'static str,
+    fn_headers: &[(usize, bool, &'static str)],
+    decl_types: &HashMap<String, &'static str>,
+    depth: usize,
+) -> String {
+    // Cap the per-`!()`-nesting recursion: `!(!(!…))` thousands deep
+    // recursed once per layer before any bracket guard ran and
+    // overflowed the stack (abort). Past the cap, fail soft with the
+    // operand text unchanged.
+    if depth >= 64 {
+        return line.to_string();
+    }
+    // Capture the whole run of `!`s: `!!x` is a double negation (bool(x) in a condition,
+    // float(bool(x)) in a value), not a single one — rewriting only the second `!` would
+    // invert the meaning.
+    let negation = re!(r"(!+)\s*([A-Za-z_]\w*)");
+    // Extends an operand starting at `end` over member/index/call chains
+    // (`!foo()`, `!v.x`, `!arr[i]`), whose results need the same `bool(...)` wrap as a
+    // bare identifier; previously such operands were skipped and left invalid.
+    let extend_operand = |mut end: usize| -> usize {
+        loop {
+            let rest = &line[end..];
+            let skipped = rest.len() - rest.trim_start().len();
+            let Some(ch) = rest.trim_start().chars().next() else {
+                return end;
+            };
+            let at = end + skipped;
+            match ch {
+                '.' => {
+                    let after = line[at + 1..].trim_start();
+                    let id_len = after
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    if id_len == 0 {
+                        return end;
+                    }
+                    end = at + 1 + (line[at + 1..].len() - after.len()) + id_len;
+                }
+                '[' => {
+                    let mut depth = 0i32;
+                    let mut close = None;
+                    for (i, c) in line[at..].char_indices() {
+                        match c {
+                            '[' => depth += 1,
+                            ']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    close = Some(at + i + 1);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    match close {
+                        Some(c) => end = c,
+                        None => return end,
+                    }
+                }
+                '(' => match matching_close_paren(line, at) {
+                    Some(close) => end = close + 1,
+                    None => return end,
+                },
+                _ => return end,
+            }
+        }
+    };
     let mut out = String::with_capacity(line.len() + 16);
     let mut last = 0;
-    for c in negation.captures_iter(line) {
-        let whole = c.get(0).expect("match");
-        out.push_str(&line[last..whole.start()]);
-        last = whole.end();
-        if c.get(2).is_some() || matches!(&c[1], "true" | "false") {
-            out.push_str(whole.as_str());
+    let mut captures: Vec<_> = negation
+        .captures_iter(line)
+        .map(|c| {
+            (
+                c.get(0).expect("match").range(),
+                c[1].len(),
+                c.get(2).expect("operand").range(),
+            )
+        })
+        .collect();
+    // Parenthesised operands (`!(a < b)`, `!(flag && ok)`, `!(x)`): the
+    // identifier regex cannot capture them, so they escaped conversion in
+    // value/target-typed contexts (`float x = !(a < b);` stayed a bool
+    // assigned to a float). Capture the balanced paren group as the operand;
+    // the target-typing and known-bool logic below then applies unchanged.
+    {
+        let b = line.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i] != b'!' {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < b.len() && b[i] == b'!' {
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'=' {
+                continue; // `!=`
+            }
+            let mut j = i;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'(' {
+                if let Some(close) = matching_close_paren(line, j) {
+                    captures.push((start..j, i - start, j..close + 1));
+                }
+            }
+        }
+        captures.sort_by_key(|c| c.0.start);
+    }
+    for (whole, negs, operand_id) in captures {
+        if whole.start < last {
+            // Inside an operand chain already consumed (`!arr[!i]`): the outer wrap
+            // covers this text.
             continue;
         }
-        let before = line[..whole.start()].trim_end();
-        let value_context = !bool_decl
+        out.push_str(&line[last..whole.start]);
+        let operand_end = extend_operand(operand_id.end);
+        last = operand_end;
+        let bare = operand_end == operand_id.end;
+        let name = &line[operand_id.clone()];
+        // A bare known-bool (or bool literal) operand is *not* bypassed any
+        // more: in a float context (`float x = !flag;`, `!flag * 2.0`) the
+        // negation must convert to float like any other operand, and in an
+        // index context to int (below). The emit at the end of this loop
+        // handles the known-bool forms without a redundant `bool(...)`.
+        // A parenthesised operand may itself contain negations
+        // (`!(!h)`): convert those first (recursion on the smaller text),
+        // so the outer wrap below does not leave an invalid inner `!`.
+        let operand_owned: String;
+        // Inner negations inside a consumed call/index chain (`!f(!x)`,
+        // `!arr[!i]`) are skipped as captures below on the assumption the
+        // outer wrap covers them — it does not convert the inside of the
+        // chain, so recurse on the whole operand text (as for a
+        // parenthesised operand) whenever the extended operand contains
+        // a negation of its own.
+        let operand: &str =
+            if name.starts_with('(') || line[operand_id.start..operand_end].contains('!') {
+                operand_owned = negate_non_bool_inner(
+                    &line[operand_id.start..operand_end],
+                    bools,
+                    None,
+                    "float",
+                    &[],
+                    decl_types,
+                    depth + 1,
+                );
+                &operand_owned
+            } else {
+                &line[operand_id.start..operand_end]
+            };
+        let before = line[..whole.start].trim_end();
+        // `a == !h` / `a != !h`: only a *known bool* LHS makes this a condition
+        // context (`!bool(h)` compares bool-to-bool). Against a float LHS the
+        // negation is a value: `float(!bool(h))`. Unknown LHS types are values. The
+        // LHS may be a member/index chain (`obj.flag`, `arr[i]`): take the whole
+        // trailing chain and test its base identifier (a declared-bool array/scalar).
+        let comparison_bool = (before.ends_with("==") || before.ends_with("!=")) && {
+            let lhs = before[..before.len().saturating_sub(2)].trim_end();
+            let mut depth = 0i32;
+            let mut start = lhs.len();
+            for (i, c) in lhs.char_indices().rev() {
+                match c {
+                    ']' => depth += 1,
+                    '[' => depth -= 1,
+                    _ if depth == 0 && !(c.is_ascii_alphanumeric() || c == '_' || c == '.') => {
+                        break;
+                    }
+                    _ => {}
+                }
+                start = i;
+            }
+            let token: String = lhs[start..]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let base: String = token
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            // Parenthesised bool LHS (`(flag) == !h`, `(a<b) == !h`,
+            // `((flag)) != !h`): the trailing-chain walk above stops
+            // at the closing paren with an empty token, so unwrap
+            // whole-paren layers and test the inner expression — a
+            // known-bool or comparison/logical inside makes this a
+            // bool comparison (has_top_level_comparison also covers
+            // top-level `&&`/`||`).
+            let mut inner = lhs.trim();
+            let mut paren_wrapped = false;
+            loop {
+                let t = inner.trim();
+                if !t.ends_with(')') {
+                    break;
+                }
+                // Matching `(` for the trailing `)` (scan backward).
+                let mut depth = 0i32;
+                let mut open = None;
+                for (idx, ch) in t.char_indices().rev() {
+                    match ch {
+                        ')' => depth += 1,
+                        '(' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                open = Some(idx);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(o) = open else { break };
+                // A call's argument list is not a grouping paren:
+                // `f(x) == !h` types by the callee, not the argument.
+                if t[..o]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    break;
+                }
+                paren_wrapped = true;
+                inner = t[o + 1..t.len() - 1].trim();
+            }
+            let paren_bool = paren_wrapped
+                && (matches!(inner, "true" | "false")
+                    || bools.contains(inner)
+                    || has_top_level_comparison(inner));
+            bools.contains(&token)
+                || bools.contains(&base)
+                || paren_bool
+                || matches!(token.as_str(), "true" | "false")
+        };
+        // Target typing: a negation that is the direct RHS of a declaration or
+        // assignment (or a direct `return` operand) takes its target's type —
+        // a bool target keeps the bool form (`const bool b = !h` →
+        // `!bool(h)`, not `float(!bool(h))`), a numeric target takes the float
+        // form (`float f() { return !h; }` → `float(!bool(h))`, not a bool
+        // returned as float). Only a direct RHS (nothing but whitespace and
+        // grouping parens between the `=`/`return` and the `!`, or a ternary
+        // branch of that RHS: `bool b = c ? !h : x`) is overridden; nested
+        // call arguments keep the syntactic rules below. Grouped declarators
+        // (`bool a = x, b = !h`) type by the *last* assignment before the
+        // negation, whose declarator inherits the statement's declared type.
+        let (bool_override, numeric_override, target_conv) = {
+            let stmt_start = line[..whole.start]
+                .rfind(|c| c == ';' || c == '{' || c == '}')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let stmt_prefix = &line[stmt_start..whole.start];
+            // Last plain assignment `=` at bracket depth 0: in a grouped
+            // declaration the negation belongs to its own declarator, not
+            // the statement's first.
+            let mut eq_at: Option<usize> = None;
+            {
+                let b = stmt_prefix.as_bytes();
+                let mut d = 0i32;
+                let mut i = 0;
+                while i < b.len() {
+                    match b[i] {
+                        b'(' | b'[' | b'{' => d += 1,
+                        b')' | b']' | b'}' => d -= 1,
+                        b'=' if d <= 0 => {
+                            let prev = (i > 0)
+                                .then(|| b[i - 1])
+                                .and_then(|p| (p as char).is_ascii_graphic().then_some(p as char));
+                            let next = b.get(i + 1).copied();
+                            // Compound assigns (`+=`, `*=`, `<<=`, …) are
+                            // assignments too: their target types the
+                            // negation (`int x; x += !h` → `int(!bool(h))`).
+                            // The op suffix is stripped from the LHS below.
+                            let compound = prev.is_some_and(|p| "+-*/%&|^".contains(p))
+                                || ((prev == Some('<') || prev == Some('>'))
+                                    && i >= 2
+                                    && b[i - 2] == b[i - 1]);
+                            if next != Some(b'=')
+                                && (!prev.is_some_and(|p| "=<>!".contains(p)) || compound)
+                            {
+                                eq_at = Some(i);
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            let direct = |from: usize| direct_or_ternary_branch(&stmt_prefix[from..]);
+            // Brace-less headers (`else return !h`, `if (c) return !h`) must
+            // not masquerade as the statement's first token: strip them
+            // before the return-typed check below, exactly like the
+            // declaration-target check above.
+            let trimmed = strip_braceless_prefix(stmt_prefix.trim());
+            if let Some(eq) = eq_at.filter(|&eq| direct(eq + 1)) {
+                // Strip a compound-assign op suffix (`x += …` LHS is `x`,
+                // `x <<= …` LHS is `x`) so target typing reads the target.
+                let lhs_end = if eq >= 2 && matches!(&stmt_prefix[eq - 2..eq], "<<" | ">>") {
+                    eq - 2
+                } else if eq > 0
+                    && stmt_prefix[..eq]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| "+-*/%&|^".contains(c))
+                {
+                    eq - 1
+                } else {
+                    eq
+                };
+                let lhs = stmt_prefix[..lhs_end].trim();
+                // Brace-less headers (`if (c) int x = !h`, `else uint y =
+                // !h`) and precision/`const` qualifiers are not the type:
+                // skip them all so an int/uint declaration target-types
+                // the negation as `int(!bool(…))`/`uint(!bool(…))`.
+                let lhs_stripped = strip_braceless_prefix(lhs);
+                let tokens: Vec<&str> = lhs_stripped.split_whitespace().collect();
+                let type_idx = tokens
+                    .iter()
+                    .position(|t| !matches!(*t, "const" | "highp" | "mediump" | "lowp"))
+                    .unwrap_or(tokens.len());
+                let type_tok = tokens.get(type_idx).copied();
+                let is_decl_type = |t: &str| {
+                    matches!(
+                        t,
+                        "bool"
+                            | "float"
+                            | "int"
+                            | "uint"
+                            | "void"
+                            | "vec2"
+                            | "vec3"
+                            | "vec4"
+                            | "ivec2"
+                            | "ivec3"
+                            | "ivec4"
+                            | "uvec2"
+                            | "uvec3"
+                            | "uvec4"
+                            | "bvec2"
+                            | "bvec3"
+                            | "bvec4"
+                            | "float2"
+                            | "float3"
+                            | "float4"
+                            | "int2"
+                            | "int3"
+                            | "int4"
+                            | "uint2"
+                            | "uint3"
+                            | "uint4"
+                            | "bool2"
+                            | "bool3"
+                            | "bool4"
+                            | "mat2"
+                            | "mat3"
+                            | "mat4"
+                    )
+                };
+                if tokens.len() - type_idx >= 2 && type_tok.is_some_and(|t| is_decl_type(t)) {
+                    // Declaration: `bool b = …` / `const bool b = …` / `float x = …`.
+                    // An `int`/`uint` declaration takes `int(!bool(h))` /
+                    // `uint(!bool(h))`, not the float form (naga rejects a
+                    // float store into an integer target).
+                    let is_bool_ty = type_tok.is_some_and(|t| is_bool_type_name(t));
+                    let conv = match type_tok.unwrap_or("float") {
+                        t if t == "int" || t.starts_with("ivec") || t.starts_with("int") => "int",
+                        t if t == "uint" || t.starts_with("uvec") || t.starts_with("uint") => {
+                            "uint"
+                        }
+                        _ => "float",
+                    };
+                    (is_bool_ty, !is_bool_ty, conv)
+                } else {
+                    // Assignment: a known-bool LHS base keeps the bool form.
+                    // The LHS is this declarator's segment (after the last
+                    // top-level comma), not the whole statement prefix.
+                    let mut seg_start = 0usize;
+                    {
+                        let b = lhs.as_bytes();
+                        let mut d = 0i32;
+                        for (i, &ch) in b.iter().enumerate() {
+                            match ch {
+                                b'(' | b'[' | b'{' => d += 1,
+                                b')' | b']' | b'}' => d -= 1,
+                                b',' if d <= 0 => seg_start = i + 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                    let seg = strip_braceless_prefix(lhs[seg_start..].trim());
+                    let base: String = seg
+                        .trim_start_matches("const ")
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    let is_bool = bools.contains(&base);
+                    // A previously declared integer target types the
+                    // negation (`x = !h` with `int x` -> `int(!bool(h))`).
+                    let declared_conv = decl_types.get(&base).copied();
+                    (
+                        is_bool,
+                        declared_conv.is_some(),
+                        declared_conv.unwrap_or("float"),
+                    )
+                }
+            } else if trimmed.starts_with("return")
+                && trimmed[6..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                && direct_or_ternary_branch(&trimmed[6..])
+            {
+                // Typed by the last header before this `return` on
+                // the line, else the enclosing function's type.
+                let ret_pos = stmt_start + stmt_prefix.find("return").unwrap_or(0);
+                let (ret_is_bool, ret_conv) = fn_headers
+                    .iter()
+                    .rev()
+                    .find(|(pos, _, _)| *pos <= ret_pos)
+                    .map(|&(_, b, c)| (Some(b), c))
+                    .unwrap_or((fn_return_is_bool, fn_return_conv));
+                match ret_is_bool {
+                    Some(true) => (true, false, "float"),
+                    Some(false) => (false, true, ret_conv),
+                    None => (false, false, "float"),
+                }
+            } else {
+                (false, false, "float")
+            }
+        };
+        // Enclosing-paren walk: strip a whole run of grouping `(` before the
+        // negation (with whitespace between) so `if((!h))` still reads as a
+        // header and `arr[(!h)]` still reads as an index. `pre_chain` is what
+        // precedes that run.
+        let (saw_paren_chain, pre_chain) = {
+            let mut end = before.len();
+            let mut saw = false;
+            loop {
+                let t = before[..end].trim_end();
+                end = t.len();
+                if t.ends_with('(') {
+                    saw = true;
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            (saw, before[..end].trim_end())
+        };
+        // `[` is an index context: GLSL indices are int, so a negation here
+        // converts through `int(!bool(h))` (below) — neither the bool form
+        // nor `float(!bool(h))` is a valid index.
+        // Anywhere inside an index bracket, not only directly after `[`:
+        // `arr[i + !h]`, `arr[(i + !h)]` are index contexts too.
+        let index_context = {
+            let mut bracket_depth = 0i32;
+            for c in before.chars() {
+                match c {
+                    '[' => bracket_depth += 1,
+                    ']' => bracket_depth -= 1,
+                    _ => {}
+                }
+            }
+            bracket_depth > 0
+        };
+        let paren_header = saw_paren_chain
+            && ["if", "while"].iter().any(|kw| {
+                pre_chain.strip_suffix(kw).is_some_and(|head| {
+                    head.chars()
+                        .next_back()
+                        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                })
+            });
+        // A negation directly feeding a ternary (`x = !h ? a : b`, or grouped
+        // `x = (!h) ? a : b`) is the condition, never a float value — even
+        // after `=`, which otherwise reads as value context. Closing parens
+        // are skipped only for grouping chains (not call arguments, whose
+        // result feeds the ternary, not the negation).
+        let ternary_condition = {
+            let mut rest = line[operand_end..].trim_start();
+            let grouping_chain = saw_paren_chain && {
+                let word: String = pre_chain
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                word.is_empty()
+                    || matches!(
+                        word.as_str(),
+                        "if" | "while"
+                            | "for"
+                            | "return"
+                            | "else"
+                            | "do"
+                            | "switch"
+                            | "case"
+                            | "default"
+                    )
+            };
+            if grouping_chain {
+                while let Some(stripped) = rest.strip_prefix(')') {
+                    rest = stripped.trim_start();
+                }
+            }
+            rest.starts_with('?')
+        };
+        // A `(` directly before the negation is a call argument only when an
+        // identifier precedes it (`f(!h)`); a lone grouping paren (`x = (!h) * 2`)
+        // is a value context too — but an `if(`/`while(` header, at any paren
+        // depth, stays a condition.
+        let syntactic_value = !ternary_condition
             && (before.ends_with([',', '?', ':', '*', '+', '/', '-', '='])
+                && !comparison_bool
                 && !before.ends_with("&&")
                 && !before.ends_with("||")
                 || (before.ends_with('(')
-                    && before[..before.len() - 1]
+                    && !paren_header
+                    && (before[..before.len() - 1]
                         .trim_end()
                         .chars()
                         .last()
                         .is_some_and(|p| p.is_ascii_alphanumeric() || p == '_')
-                    && !before[..before.len() - 1].trim_end().ends_with("if")
-                    && !before[..before.len() - 1].trim_end().ends_with("while")));
-        if value_context {
-            out.push_str(&format!("float(!bool({}))", &c[1]));
+                        // Grouping paren (no callee name): also a value context,
+                        // unless the preceding char makes it a condition header
+                        // (handled by `paren_header` above).
+                        || before[..before.len() - 1]
+                            .trim_end()
+                            .chars()
+                            .last()
+                            .is_some_and(|p| matches!(p, '=' | ',' | '*' | '+' | '/' | '-' | '?' | ':' | '(')))));
+        let value_context = if ternary_condition {
+            false
+        } else if bool_override {
+            false
+        } else if numeric_override {
+            true
         } else {
-            out.push_str(&format!("!bool({})", &c[1]));
+            syntactic_value && !index_context
+        };
+        let odd = negs % 2 == 1;
+        // Bare known-bool operands need no redundant `bool(...)` wrap; in a
+        // float context they convert exactly like unknown operands.
+        // A parenthesised comparison/logical (or a parenthesised known bool)
+        // is already bool-typed: no redundant `bool(...)` around it, the
+        // negation converts target-typed as `!bool(...)`/`float(!(...))`.
+        let paren_known_bool = bare && {
+            let mut inner = name.trim();
+            let mut is_paren = false;
+            while inner.starts_with('(')
+                && matching_close_paren(inner, 0).is_some_and(|c| c == inner.len() - 1)
+            {
+                is_paren = true;
+                inner = inner[1..inner.len() - 1].trim();
+            }
+            is_paren
+                && (matches!(inner, "true" | "false")
+                    || bools.contains(inner)
+                    || has_top_level_comparison(inner))
+        };
+        let known_bool =
+            matches!(name, "true" | "false") || (bare && bools.contains(name)) || paren_known_bool;
+        // Already inside a `float(...)` conversion (directly, or as a
+        // ternary branch of its argument): the negation stays bool and the
+        // enclosing conversion applies — wrapping again would double-convert
+        // (`float(c ? float(!(a < b)) : …)` for a bool branch of a float-wrapped
+        // ternary produced by `wrap_compound_rhs`).
+        let in_float_conversion = known_bool && {
+            let direct = before.ends_with('(') && {
+                let head = before[..before.len() - 1].trim_end();
+                let word: String = head
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                word == "float"
+            };
+            let branch = (before.ends_with('?') || before.ends_with(':')) && {
+                let mut stack: Vec<String> = Vec::new();
+                let bb = before.as_bytes();
+                let mut idx = 0usize;
+                while idx < bb.len() {
+                    match bb[idx] {
+                        b'(' => {
+                            let mut e = idx;
+                            while e > 0 && bb[e - 1].is_ascii_whitespace() {
+                                e -= 1;
+                            }
+                            let mut st = e;
+                            while st > 0
+                                && (bb[st - 1].is_ascii_alphanumeric() || bb[st - 1] == b'_')
+                            {
+                                st -= 1;
+                            }
+                            stack.push(before[st..e].to_string());
+                        }
+                        b')' => {
+                            stack.pop();
+                        }
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                stack.last().is_some_and(|w| w == "float")
+            };
+            direct || branch
+        };
+        let known_value_context = if in_float_conversion {
+            false
+        } else {
+            value_context
+        };
+        if index_context && !ternary_condition {
+            // GLSL indices are int: `arr[!h]` → `arr[int(!bool(h))]`.
+            match (odd, known_bool) {
+                (true, true) => out.push_str(&format!("int(!{operand})")),
+                (true, false) => out.push_str(&format!("int(!bool({operand}))")),
+                (false, true) => out.push_str(&format!("int({operand})")),
+                (false, false) => out.push_str(&format!("int(bool({operand}))")),
+            }
+        } else if known_bool {
+            match (odd, known_value_context) {
+                (true, true) => out.push_str(&format!("{target_conv}(!{operand})")),
+                (true, false) => out.push_str(&format!("!{operand}")),
+                (false, true) => out.push_str(&format!("{target_conv}({operand})")),
+                (false, false) => out.push_str(operand),
+            }
+        } else {
+            match (odd, value_context) {
+                (true, true) => out.push_str(&format!("{target_conv}(!bool({operand}))")),
+                (true, false) => out.push_str(&format!("!bool({operand})")),
+                (false, true) => out.push_str(&format!("{target_conv}(bool({operand}))")),
+                (false, false) => out.push_str(&format!("bool({operand})")),
+            }
         }
     }
     out.push_str(&line[last..]);
     out
+}
+
+/// Truncates the results of texture-sample calls in `expr` to `width`
+/// (`texture(s, uv)` -> `texture(s, uv).xyz` for a `vec3` target): HLSL
+/// truncates the vec4 sample on assignment, GLSL does not. Only calls at
+/// expression depth 0 (not nested inside another call's arguments or an
+/// index bracket, where the callee/index type governs) are truncated,
+/// call interiors are copied verbatim, and an existing result swizzle is
+/// shortened to the target width instead of stacked.
+fn truncate_texture_calls(expr: &str, width: usize) -> String {
+    if !(1..4).contains(&width) {
+        return expr.to_string();
+    }
+    const TEXTURE_CALLS: [&str; 4] = ["texSample2D", "texture", "texSample2DLod", "textureLod"];
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len() + 8);
+    let mut last = 0usize;
+    let mut i = 0usize;
+    // One entry per open paren: whether it was a call's argument list.
+    let mut paren_is_call: Vec<bool> = Vec::new();
+    let mut call_depth = 0usize;
+    let mut bracket_depth = 0i32;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                let prev = expr[..i].trim_end().chars().next_back();
+                let is_call = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+                paren_is_call.push(is_call);
+                call_depth += usize::from(is_call);
+                i += 1;
+            }
+            b')' => {
+                if paren_is_call.pop() == Some(true) {
+                    call_depth -= 1;
+                }
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                i += 1;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &expr[start..i];
+                if TEXTURE_CALLS.contains(&word)
+                    && call_depth == 0
+                    && bracket_depth == 0
+                    && !expr[..start].trim_end().ends_with('.')
+                {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'(' {
+                        if let Some(close) = matching_close_paren(expr, j) {
+                            out.push_str(&expr[last..=close]);
+                            last = close + 1;
+                            i = close + 1;
+                            // Existing result swizzle: shorten it to the
+                            // target width; otherwise append ours.
+                            let mut k = i;
+                            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                            let mut swizzled = false;
+                            if k < bytes.len() && bytes[k] == b'.' {
+                                let run_start = k + 1;
+                                let mut run_end = run_start;
+                                while run_end < bytes.len()
+                                    && "xyzwrgba".contains(bytes[run_end] as char)
+                                {
+                                    run_end += 1;
+                                }
+                                if run_end > run_start {
+                                    swizzled = true;
+                                    if run_end - run_start > width {
+                                        out.push_str(&expr[close + 1..=k]);
+                                        out.push_str(&expr[run_start..run_start + width]);
+                                        last = run_end;
+                                        i = run_end;
+                                    }
+                                }
+                            }
+                            // Never insert the truncation before an index
+                            // postfix: `texture(…)[i]` selects a component
+                            // of the full vec4, `.x[i]` would select from
+                            // the truncated value instead.
+                            let indexed = k < bytes.len() && bytes[k] == b'[';
+                            if !swizzled && !indexed {
+                                out.push('.');
+                                out.push_str(&"xyzw"[..width]);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            b if b.is_ascii_digit() => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += expr[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            }
+        }
+    }
+    out.push_str(&expr[last..]);
+    out
+}
+
+/// Whether `core` (whole-parens-stripped) is a scalar conversion wrap
+/// (`float(flag)`, `float(true)`, `int(s)`) of a scalar source: the
+/// bare-bool pass rewrites `vec2 d = flag` to `vec2 d = float(flag)`,
+/// which is still a scalar splat source for a vecN target — the bare
+/// chain/literal checks alone miss the wrapped form and leave an
+/// invalid scalar→vecN store.
+fn is_scalar_wrapped_source(core_in: &str, widths: &HashMap<String, usize>) -> bool {
+    // A leading unary sign (from `-flag`, converted to `-float(flag)` by
+    // the bool pass) hides the conversion prefix; strip signs and whole
+    // parens until the wrapped core is exposed.
+    let mut core = core_in.trim();
+    for _ in 0..16 {
+        core = strip_whole_parens(core).trim();
+        match core.strip_prefix('-').or_else(|| core.strip_prefix('+')) {
+            Some(rest) => core = rest.trim_start(),
+            None => break,
+        }
+    }
+    for conv in ["float", "int", "uint", "bool"] {
+        let Some(rest) = core.strip_prefix(conv) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if !rest.starts_with('(') || !call_spans_whole_expression(core) {
+            continue;
+        }
+        let inner = strip_whole_parens(rest[1..rest.len() - 1].trim());
+        // Unwrap unary `!`/`-`/`+` and nested scalar conversions the
+        // negation/bool passes produce inside the wrap (`float(!bool(h))`
+        // from `vec2 d = !h;`, `float(-bool(flag))` from `-flag`):
+        // without this the inner `!bool(h)`/`-bool(flag)` read as a
+        // non-scalar chain and the vecN splat was skipped.
+        let mut scalar_core = inner;
+        for _ in 0..16 {
+            scalar_core = strip_whole_parens(scalar_core.trim()).trim();
+            if !scalar_core.starts_with("!=") {
+                if let Some(rest) = scalar_core.strip_prefix('!') {
+                    scalar_core = rest.trim_start();
+                    continue;
+                }
+            }
+            if let Some(rest) = scalar_core
+                .strip_prefix('-')
+                .or_else(|| scalar_core.strip_prefix('+'))
+            {
+                scalar_core = rest.trim_start();
+                continue;
+            }
+            let mut unwrapped: Option<&str> = None;
+            for conv2 in ["float", "int", "uint", "bool"] {
+                if let Some(r) = scalar_core.strip_prefix(conv2) {
+                    let r = r.trim_start();
+                    if r.starts_with('(') && call_spans_whole_expression(scalar_core) {
+                        unwrapped = Some(strip_whole_parens(r[1..r.len() - 1].trim()));
+                        break;
+                    }
+                }
+            }
+            match unwrapped {
+                Some(u) => scalar_core = u,
+                None => break,
+            }
+        }
+        if scalar_core == "true" || scalar_core == "false" {
+            return true;
+        }
+        if re!(
+            r"^[-+]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[fFuU]?$"
+        )
+        .is_match(scalar_core)
+        {
+            return true;
+        }
+        if bare_chain_base(scalar_core).is_some_and(|base| {
+            widths.get(base) == Some(&1) || re!(r"\.[xyzwrgba]$").is_match(scalar_core)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `expr` starts (after leading grouping parens / unary
+/// `-`/`+`) with a float-returning builtin call (`step`, `lerp`, …):
+/// `(step(…))` and `-step(…)` are float-valued initialisers exactly
+/// like bare `step(…)`, but their first byte is `(`/`-`, so a
+/// first-word check missed them and kept the `int` type storing a float.
+fn expr_starts_with_float_builtin(expr: &str) -> bool {
+    const FLOAT_BUILTINS: &[&str] = &[
+        "step",
+        "smoothstep",
+        "sign",
+        "saturate",
+        "lerp",
+        "mix",
+        "clamp",
+        "min",
+        "max",
+        "pow",
+    ];
+    let mut s = expr.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix('(') {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+            s = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    let word_end = s
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(s.len());
+    FLOAT_BUILTINS.contains(&&s[..word_end]) && s[word_end..].trim_start().starts_with('(')
 }
 
 /// Statement-level HLSL conversions around vector widths:
@@ -300,88 +5437,395 @@ fn negate_non_bool(line: &str) -> String {
 /// - `vec2 a = 0.0, b = x;` -> a scalar literal initialising a vector gets its constructor;
 /// - `vec2 da = v4 * s;` / `da = v4 * s;` / `da.xy *= v4;` -> a wider vector variable used
 ///   directly as an operand is truncated to the target width.
-fn convert_vector_statement(line: &str, widths: &HashMap<String, usize>) -> String {
+fn convert_vector_statement(
+    line: &str,
+    widths: &HashMap<String, usize>,
+    decl_types: &HashMap<String, &'static str>,
+) -> String {
     // `float v = texSample2D(...)` keeps the first channel; `int bar = step(...)` is a float in
     // HLSL terms (it later multiplies vectors).
+    // Statements may start mid-line (after a `{`, `}` or `;` boundary), not
+    // only at line start: the prefix group carries any preceding text on the
+    // line verbatim (`void main() { float x = …; }` converts the inner decl).
+    // Every return below recurses into the text after the statement it just
+    // handled, so a line carrying several inline statements converts all of
+    // them instead of returning after the first.
     let sampled = re!(
-        r"^(\s*)float\s+(\w+)\s*=\s*((?:texSample2D|texture|texSample2DLod|textureLod)\s*\(.*\))\s*;\s*(//.*)?$"
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*(?:(?:const|lowp|mediump|highp)\s+)*)(float[234]?|vec[234])\s+(\w+)\s*=\s*((?:texSample2D|texture|texSample2DLod|textureLod)\s*\(.*?\))\s*;(.*)$"
     );
     if let Some(c) = sampled.captures(line) {
-        if call_spans_whole_expression(&c[3]) {
-            let comment = c
-                .get(4)
-                .map(|m| format!(" {}", m.as_str()))
-                .unwrap_or_default();
-            return format!("{}float {} = {}.x;{comment}", &c[1], &c[2], &c[3]);
+        if call_spans_whole_expression(&c[4]) {
+            // Target width from the declared type: `vec3 c = texture(..)`
+            // keeps only `.xyz` of the vec4 sample (a scalar keeps `.x`).
+            let ty = &c[2];
+            let width = ty
+                .chars()
+                .last()
+                .and_then(|ch| ch.to_digit(10))
+                .unwrap_or(1) as usize;
+            let call = truncate_texture_calls(&c[4], width);
+            return format!(
+                "{}{} {} = {};{}",
+                &c[1],
+                ty,
+                &c[3],
+                call,
+                convert_vector_statement(&c[5], widths, decl_types)
+            );
         }
     }
-    let int_float =
-        re!(r"^(\s*)int(\s+\w+\s*=\s*(?:step|smoothstep|sign|saturate|lerp|mix)\s*\(.*)$");
-    if let Some(c) = int_float.captures(line) {
-        return format!("{}float{}", &c[1], &c[2]);
-    }
-    let decl = re!(r"^(\s*)(?:const\s+)?(?:vec|float)([234])\s+(.+?)\s*;\s*(//.*)?$");
-    let assign =
-        re!(r"^(\s*)(\w+)(\.[xyzwrgba]{2,4})?\s*(=|\+=|-=|\*=|/=)\s*([^=].*?)\s*;\s*(//.*)?$");
-    if let Some(c) = decl.captures(line) {
-        if !c[3].contains('=') {
-            return line.to_string();
-        }
-        let n: usize = c[2].parse().unwrap_or(0);
-        let ty = line.split_whitespace().next().unwrap_or("");
-        let ty = if ty == "const" {
-            line.split_whitespace().nth(1).unwrap_or("")
-        } else {
-            ty
+    // Plain assignment to a scalar target (`x = texture(…);`, `v.x = …`):
+    // the sample returns a vec4, so a width-1 target (or a 1-component
+    // swizzle target) needs `.x` exactly like the declaration form above.
+    // The prefix boundary may also be a brace-less substatement header
+    // (`if (c) x = texture(…)`, `else x = …`, `for (…) x = …`): the header
+    // closing paren or `else`/`do` ends it, not a `;`/`{`/`}` — otherwise
+    // the assignment was read as the header itself and never got its `.x`.
+    let sampled_plain = re!(
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+)(\[[^\]]*\])?(\.[xyzwrgba])?\s*=\s*((?:texSample2DLod|texSample2D|textureLod|texture)\s*\(.*?\))\s*;(.*)$"
+    );
+    if let Some(c) = sampled_plain.captures(line) {
+        // Target width: a swizzle target's component count, else the
+        // declared variable width. Any width below 4 truncates the
+        // sample (`.x` / `.xy` / `.xyz`), not just scalars.
+        let target_width = match c.get(4) {
+            Some(sw) => Some(sw.as_str().len() - 1),
+            None => widths.get(&c[2]).copied(),
         };
-        let vec_ty = format!("vec{n}");
-        let declarators: Vec<String> = split_top_level(&c[3])
+        if let Some(w) = target_width.filter(|&w| (1..4).contains(&w)) {
+            if call_spans_whole_expression(&c[5]) {
+                return format!(
+                    "{}{}{}{} = {};{}",
+                    &c[1],
+                    &c[2],
+                    c.get(3).map(|m| m.as_str()).unwrap_or(""),
+                    c.get(4).map(|m| m.as_str()).unwrap_or(""),
+                    truncate_texture_calls(&c[5], w),
+                    convert_vector_statement(&c[6], widths, decl_types)
+                );
+            }
+        }
+    }
+    // `int`/`uint` declarations initialised from the float-returning
+    // builtins become `float` declarations: in HLSL the result feeds
+    // float arithmetic later, and a float→int store is rejected by
+    // naga's GLSL front end. `clamp`/`min`/`max`/`pow` join the list
+    // for the same reason (their HLSL result type follows the float
+    // arguments WE authors pass); an all-int `clamp` keeps its value
+    // through the float declaration, matching the step/mix shapes.
+    let int_float = re!(
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*(?:(?:const|lowp|mediump|highp)\s+)*)((?:int|uint))(\s+.+)$"
+    );
+    if let Some(c) = int_float.captures(line) {
+        // Only a declaration whose first declarator initialises from a
+        // float-returning builtin converts; the type token is only
+        // replaced for that declarator (per-declarator split, like the
+        // fragment varyings): replacing the shared type token whole-line
+        // flipped every grouped sibling (`int a = step(…), b = 2;` made
+        // `b` a float too, breaking its int uses).
+        let first_init_is_float_builtin = |decl: &str| -> bool {
+            let Some(eq) = decl.find('=') else {
+                return false;
+            };
+            let init = decl[eq + 1..].trim_start();
+            if init.starts_with('=') {
+                return false;
+            }
+            expr_starts_with_float_builtin(init)
+        };
+        let rest = &c[3];
+        let semi = rest.find(';');
+        let decl_src = match semi {
+            Some(s) => &rest[..s],
+            None => rest,
+        };
+        let declarators = split_top_level(decl_src.trim());
+        // Function-header guard: `int f() { int a = step(…); }` reads
+        // as an `int` declaration whose first declarator's first `=`
+        // is the body's — converting flipped the *return type* to
+        // float and left the inner store `int`. A function declarator
+        // (name followed by `(`) or a `{` before the terminating `;`
+        // means this `int`/`uint` is a return type, not a variable:
+        // keep the header verbatim and convert only the body after
+        // the opening brace.
+        let is_fn_header = declarators
+            .first()
+            .is_some_and(|d| re!(r"^\w+\s*\(").is_match(d.trim()))
+            || decl_src.contains('{');
+        if is_fn_header {
+            let ty_end = c.get(2).map(|m| m.end()).unwrap_or(0);
+            if let Some(rel) = line[ty_end..].find('{') {
+                let brace = ty_end + rel;
+                return format!(
+                    "{}{}",
+                    &line[..=brace],
+                    convert_vector_statement(&line[brace + 1..], widths, decl_types)
+                );
+            }
+            // Prototype-shaped: never convert the type token.
+        } else if declarators
+            .iter()
+            .any(|d| first_init_is_float_builtin(d.trim()))
+        {
+            // Any declarator (not only the first) initialising from
+            // a float builtin flips its own group; siblings keep
+            // the declared int/uint type (`int b = 2, a = step(…);`
+            // -> `int b = 2; float a = step(…);`).
+            let ty = &c[2];
+            let mut pieces: Vec<String> = Vec::new();
+            let mut group: Vec<String> = Vec::new();
+            let mut group_is_float = false;
+            let flush = |pieces: &mut Vec<String>, group: &mut Vec<String>, is_float: bool| {
+                if !group.is_empty() {
+                    pieces.push(format!(
+                        "{} {};",
+                        if is_float { "float" } else { ty },
+                        group.join(", ")
+                    ));
+                    group.clear();
+                }
+            };
+            for d in &declarators {
+                let d = d.trim();
+                if d.is_empty() {
+                    continue;
+                }
+                let is_float = first_init_is_float_builtin(d);
+                if !group.is_empty() && is_float != group_is_float {
+                    flush(&mut pieces, &mut group, group_is_float);
+                }
+                group_is_float = is_float;
+                group.push(d.to_string());
+            }
+            flush(&mut pieces, &mut group, group_is_float);
+            // The line prefix (preceding text / qualifiers) belongs to
+            // the first emitted declaration only.
+            let joined = if let Some((first, tail)) = pieces.split_first() {
+                let mut s = format!("{}{first}", &c[1]);
+                for p in tail {
+                    s.push(' ');
+                    s.push_str(p);
+                }
+                s
+            } else {
+                format!("{}{}", &c[1], &c[2])
+            };
+            return match semi {
+                Some(s) => format!(
+                    "{}{}",
+                    joined,
+                    convert_vector_statement(&rest[s + 1..], widths, decl_types)
+                ),
+                None => joined,
+            };
+        }
+        // Not a float-builtin initialisation: fall through to the
+        // generic declaration pattern below.
+    }
+    // Scalar types (`float`/`int`/`uint` with no width digit) truncate to
+    // width 1 exactly like `.x` assignments do (`float x = color;` ->
+    // `float x = color.x;`); the old pattern required a digit, so scalar
+    // declarations were never truncated.
+    // Generic patterns carry the same `)`/`else`/`do` prefixes as the
+    // sampled patterns above: a brace-less substatement (`else vec2 a = …`,
+    // `if (c) x = wideVec;`, `for (…) vec4 d = …`) must not read its header
+    // as the statement start and skip the conversion.
+    let decl = re!(
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)((?:(?:const|lowp|mediump|highp)\s+)*)(vec[234]|float[234]?|ivec[234]|uvec[234]|bvec[234]|int[234]|uint[234]|bool[234]|int|uint|bool)\s+(.+?)\s*;(.*)$"
+    );
+    // LHS may be bare, indexed (`arr[i] = ...`, width from the array's declaration) or
+    // carry a 1–4 component swizzle (`da.x = ...` truncates to a scalar).
+    let assign = re!(
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+)(\[[^\]]*\])?(\.[xyzwrgba]{1,4})?\s*(\+=|-=|\*=|/=|&=|\|=|\^=|<<=|>>=|%=|=)\s*([^=].*?)\s*;(.*)$"
+    );
+    if let Some(c) = decl.captures(line) {
+        if !c[4].contains('=') {
+            let cut = line.len() - c[5].len();
+            return format!(
+                "{}{}",
+                &line[..cut],
+                convert_vector_statement(&c[5], widths, decl_types)
+            );
+        }
+        // A function definition/pointer declarator (`float BlendFoo(float b)
+        // { return l >= 1.0 ? …; }`) matches the scalar-decl shape with the
+        // `=` of a comparison inside its body: never a variable declaration.
+        if split_top_level(&c[4])
+            .first()
+            .is_some_and(|d| re!(r"^\w+\s*\(").is_match(d.trim()))
+        {
+            let cut = line.len() - c[5].len();
+            return format!(
+                "{}{}",
+                &line[..cut],
+                convert_vector_statement(&c[5], widths, decl_types)
+            );
+        }
+        let ty = c[3].to_string();
+        let n: usize = ty
+            .chars()
+            .last()
+            .and_then(|ch| ch.to_digit(10))
+            .unwrap_or(1) as usize;
+        let vec_ty = if n == 1 {
+            ty.clone()
+        } else if ty.starts_with("ivec") || (ty.starts_with("int") && ty.len() > 3) {
+            format!("ivec{n}")
+        } else if ty.starts_with("uvec") || (ty.starts_with("uint") && ty.len() > 4) {
+            format!("uvec{n}")
+        } else if ty.starts_with("bvec") || (ty.starts_with("bool") && ty.len() > 4) {
+            format!("bvec{n}")
+        } else {
+            format!("vec{n}")
+        };
+        let declarators: Vec<String> = split_top_level(&c[4])
             .into_iter()
             .map(|d| match d.split_once('=') {
-                Some((name, init)) if !init.starts_with('=') => {
+                Some((name, init))
+                    if !init.starts_with('=')
+                        && !name.contains('(')
+                        && !matches!(name.trim_end().chars().last(), Some('>' | '<' | '!')) =>
+                {
                     let init = init.trim();
-                    if re!(r"^[-+]?[0-9]*\.?[0-9]+f?$").is_match(init) {
+                    // Scalar → vector declaration splat: numeric literals
+                    // in every float form (exponent included — the old
+                    // decimal-only pattern left `vec2 d = 1e-3;` bare)
+                    // and width-1 variables/chains (`vec2 d = s;`,
+                    // `vec2 d = v.y;`), which a float→vecN store rejects.
+                    let core = strip_whole_parens(init);
+                    let is_numeric_literal = re!(r"^[-+]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[fFuU]?$").is_match(core);
+                    let scalar_core = core
+                        .strip_prefix('-')
+                        .or_else(|| core.strip_prefix('+'))
+                        .unwrap_or(core)
+                        .trim();
+                    let is_scalar_chain = bare_chain_base(scalar_core).is_some_and(|base| {
+                        widths.get(base) == Some(&1)
+                            || re!(r"\.[xyzwrgba]$").is_match(scalar_core)
+                    });
+                    if n > 1
+                        && (is_numeric_literal
+                            || core == "true"
+                            || core == "false"
+                            || is_scalar_chain
+                            || is_scalar_wrapped_source(core, widths))
+                    {
                         format!("{} = {vec_ty}({init})", name.trim())
                     } else {
-                        format!("{} = {}", name.trim(), truncate_operands(init, n, widths))
+                        // Texture-sample results truncate to the declared
+                        // width first (call interiors stay verbatim), then
+                        // wider bare operands outside calls.
+                        let init = truncate_texture_calls(init, n);
+                        format!("{} = {}", name.trim(), truncate_operands(&init, n, widths))
                     }
                 }
                 _ => d.trim().to_string(),
             })
             .collect();
-        let comment = c
-            .get(4)
-            .map(|m| format!(" {}", m.as_str()))
-            .unwrap_or_default();
-        let konst = if line.trim_start().starts_with("const ") {
-            "const "
-        } else {
-            ""
-        };
-        return format!("{}{konst}{ty} {};{comment}", &c[1], declarators.join(", "));
+        return format!("{}{}{} {};", &c[1], &c[2], ty, declarators.join(", "))
+            + &convert_vector_statement(&c[5], widths, decl_types);
     }
     if let Some(c) = assign.captures(line) {
-        let n = match c.get(3) {
-            Some(sw) => sw.as_str().len() - 1,
-            None => match widths.get(&c[2]) {
-                Some(&w) => w,
-                None => return line.to_string(),
-            },
+        let tail = |line: &str, tail: &str| -> String {
+            let cut = line.len() - tail.len();
+            format!(
+                "{}{}",
+                &line[..cut],
+                convert_vector_statement(tail, widths, decl_types)
+            )
         };
-        let rhs = truncate_operands(&c[5], n, widths);
-        if rhs == c[5] {
-            return line.to_string();
+        let n_opt = match c.get(4) {
+            Some(sw) => Some(sw.as_str().len() - 1),
+            None => widths.get(&c[2]).copied(),
+        };
+        let n = n_opt.unwrap_or(1);
+        let rhs = if n_opt.is_some() {
+            let rhs = truncate_texture_calls(&c[6], n);
+            truncate_operands(&rhs, n, widths)
+        } else {
+            c[6].to_string()
+        };
+        // Scalar → vector assignment splats through the target's
+        // constructor (`vec2 d; d = 0.0;` / `d.xy = 0.0;` /
+        // `d = strength;`): a float→vecN store is rejected by naga,
+        // while declarations already splat literals (the `=` guard
+        // keeps compound assignments, valid component-wise, bare).
+        // The constructor family follows the target's declared type.
+        let rhs_splat = if c[5] == *"=" && n > 1 {
+            let core = {
+                let mut t = rhs.trim();
+                while t.starts_with('(')
+                    && matching_close_paren(t, 0).is_some_and(|cl| cl == t.len() - 1)
+                {
+                    t = t[1..t.len() - 1].trim();
+                }
+                t
+            };
+            // Every float literal form splats (exponent included — the
+            // old decimal-only pattern left `d = 1e-3;` bare), as do
+            // width-1 variables and single-component chains (`s`,
+            // `s.y`, `arr[i]`, optionally signed).
+            let is_literal = re!(r"^[-+]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[fFuU]?$").is_match(core);
+            let scalar_core = core
+                .strip_prefix('-')
+                .or_else(|| core.strip_prefix('+'))
+                .unwrap_or(core)
+                .trim();
+            let is_scalar_var = bare_chain_base(scalar_core).is_some_and(|base| {
+                widths.get(base) == Some(&1) || re!(r"\.[xyzwrgba]$").is_match(scalar_core)
+            });
+            is_literal
+                || core == "true"
+                || core == "false"
+                || is_scalar_var
+                || is_scalar_wrapped_source(core, widths)
+        } else {
+            false
+        };
+        // Plain assignment (not a declaration, so the type cannot
+        // change) of a float-returning builtin result to an int/uint
+        // target wraps in the target constructor (`b = uint(step(…));`):
+        // a float→uint store is rejected by naga, and the declaration
+        // conversion above only covers `uint b = step(…)` initialisers.
+        let int_wrap = if c[5] == *"="
+            && c.get(4).is_none_or(|sw| sw.as_str().len() == 2)
+            && matches!(decl_types.get(&c[2]).copied(), Some("int" | "uint"))
+        {
+            let fam = decl_types.get(&c[2]).copied().unwrap_or("float");
+            let t = rhs.trim();
+            if expr_starts_with_float_builtin(t) && !t.starts_with(&format!("{fam}(")) {
+                Some(format!("{fam}({t})"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if n_opt.is_none() && int_wrap.is_none() {
+            return tail(line, &c[7]);
         }
-        let comment = c
-            .get(6)
-            .map(|m| format!(" {}", m.as_str()))
-            .unwrap_or_default();
+        let rhs = if let Some(wrapped) = int_wrap {
+            wrapped
+        } else if rhs_splat {
+            let vec_ty = match decl_types.get(&c[2]).copied() {
+                Some("int") => format!("ivec{n}"),
+                Some("uint") => format!("uvec{n}"),
+                _ => format!("vec{n}"),
+            };
+            format!("{vec_ty}({})", rhs.trim())
+        } else if rhs == c[6] {
+            return tail(line, &c[7]);
+        } else {
+            rhs
+        };
         return format!(
-            "{}{}{} {} {rhs};{comment}",
+            "{}{}{}{} {} {rhs};{}",
             &c[1],
             &c[2],
             c.get(3).map(|m| m.as_str()).unwrap_or(""),
-            &c[4]
+            c.get(4).map(|m| m.as_str()).unwrap_or(""),
+            &c[5],
+            convert_vector_statement(&c[7], widths, decl_types)
         );
     }
     line.to_string()
@@ -408,13 +5852,17 @@ fn call_spans_whole_expression(expr: &str) -> bool {
     false
 }
 
-/// Splits on commas that are not nested in brackets.
+/// Splits on commas that are not nested in brackets. Brace depth counts
+/// too: an array brace initializer (`float w[3]={1.0,u_x,2.0}`) is one
+/// declarator, and splitting inside its braces marked `w` constant from
+/// the `{1.0` fragment while truncating only the first element of a
+/// `vec2 d[2]={wide,wide}` declaration.
 fn split_top_level(s: &str) -> Vec<&str> {
     let (mut parts, mut depth, mut start) = (Vec::new(), 0i32, 0usize);
     for (i, ch) in s.char_indices() {
         match ch {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = (depth - 1).max(0),
             ',' if depth == 0 => {
                 parts.push(&s[start..i]);
                 start = i + 1;
@@ -429,7 +5877,10 @@ fn split_top_level(s: &str) -> Vec<&str> {
 /// Appends a swizzle to every bare wider-vector variable of `expr` that is not inside a call or
 /// constructor (those take the full vector legitimately).
 fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) -> String {
-    if !(2..=4).contains(&width) {
+    // Width 1 (a `.x` swizzle assignment or a scalar target) truncates wider
+    // operands to `.x` exactly like the vector widths truncate to their swizzle;
+    // returning early left `da.x = v4;` assigning a vec4 to a component.
+    if !(1..=4).contains(&width) {
         return expr.to_string();
     }
     let bytes = expr.as_bytes();
@@ -463,6 +5914,28 @@ fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) 
                 if bare && call_depth == 0 && w > width {
                     out.push('.');
                     out.push_str(&"xyzw"[..width]);
+                } else if before != Some('.')
+                    && call_depth == 0
+                    && w > width
+                    && after == Some('.')
+                    && i < bytes.len()
+                    && bytes[i] == b'.'
+                {
+                    // Already-swizzled wider operand (`v4.xy` into a scalar,
+                    // `v4.xyz` into a vec2): shorten the swizzle run to the
+                    // target width, keeping its leading components (`v4.zw`
+                    // into a float becomes `v4.z`, not `v4.x`).
+                    let run_start = i + 1;
+                    let mut run_end = run_start;
+                    while run_end < bytes.len() && "xyzwrgba".contains(bytes[run_end] as char) {
+                        run_end += 1;
+                    }
+                    let run = &expr[run_start..run_end];
+                    if run.len() > width && run.chars().all(|c| "xyzwrgba".contains(c)) {
+                        out.push('.');
+                        out.push_str(&run[..width]);
+                        i = run_end;
+                    }
                 }
             }
             continue;
@@ -490,60 +5963,283 @@ fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) 
 /// linking by name still works) with the vertex stage's type, and all other uses move to a
 /// writable global of the declared type that `main` initialises from it.
 pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
-    let decl = re!(r"(?m)^\s*(?:varying|in)\s+(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+(\w+)\s*;");
-    let vert_decl =
-        re!(r"(?m)^\s*(?:varying|out)\s+(?:(?:highp|mediump|lowp)\s+)?(vec[234])\s+(\w+)\s*;");
-    let vert_types: HashMap<&str, &str> = vert_decl
-        .captures_iter(vert)
-        .map(|c| {
+    // Grouped declarators (`varying vec2 v_A, v_B;`) capture the whole
+    // list and split per name below: the old single-declarator pattern
+    // never matched a grouped declaration, so its writes localized
+    // nothing.
+    // Precision may precede the storage qualifier (`highp varying …`)
+    // as well as follow it (`varying highp …`); either placement must
+    // match or the declaration is invisible to the split below.
+    let decl = re!(
+        r"(?m)((?:^|[;{}])\s*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)*(?:varying|in)(?:\s+(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample))*\s+)(\w+)\s+([^;\n]+);"
+    );
+    // HLSL vector spellings (`float4`, `int3`, …) localize like their
+    // GLSL counterparts: a `float4` vertex varying against a
+    // `float2` fragment declaration is the wider-match case too.
+    let vert_decl = re!(
+        r"(?m)(?:^|[;{}])\s*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)*(?:varying|out)(?:\s+(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample))*\s+((?:vec|ivec|uvec|bvec|float|int|uint|bool)[234])\s+([^;\n]+);"
+    );
+    // Wrapped grouped declarations (`varying vec2 v_A,\n v_B;`) are
+    // joined onto one line first, so the per-line split below sees the
+    // whole declarator list (a newline inside the list previously made
+    // the declaration invisible and its writes unlocalized).
+    let join_wrapped = |text: &str, storage: &str| -> String {
+        let pat = Regex::new(&format!(
+            r"(?m)(?:^|[;{{}}])[ \t]*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)*(?:{storage})(?:\s+(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample))*\s+\w+\s+[^;]+;"
+        ))
+        .expect("valid regex");
+        pat.replace_all(text, |caps: &regex::Captures| {
+            // Strip `//` line comments before joining: replacing the
+            // newline at a comment's end with a space moved the next
+            // wrapped declarator (`v_A, //note\n v_B;`) into the
+            // comment, dropping `v_B` from the declaration entirely.
+            // `/* … */` block comments are preserved verbatim.
+            let matched = &caps[0];
+            let mut cleaned = String::with_capacity(matched.len());
+            let mut i = 0usize;
+            while i < matched.len() {
+                if matched[i..].starts_with("//") {
+                    while i < matched.len() && !matched[i..].starts_with('\n') {
+                        i += matched[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                    }
+                } else if matched[i..].starts_with("/*") {
+                    let end = matched[i + 2..]
+                        .find("*/")
+                        .map(|e| i + 2 + e + 2)
+                        .unwrap_or(matched.len());
+                    cleaned.push_str(&matched[i..end]);
+                    i = end;
+                } else {
+                    let len = matched[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                    cleaned.push_str(&matched[i..i + len]);
+                    i += len;
+                }
+            }
+            cleaned.replace('\n', " ")
+        })
+        .into_owned()
+    };
+    let frag_joined = join_wrapped(frag, "varying|in");
+    let vert_joined = join_wrapped(vert, "varying|out");
+    let declarator_names = |list: &str| -> Vec<String> {
+        split_top_level(list)
+            .iter()
+            .filter_map(|seg| {
+                let name = seg
+                    .trim()
+                    .split(['[', '=', '('])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                (!name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+                .then(|| name.to_string())
+            })
+            .collect()
+    };
+    let vert_types: HashMap<String, &str> = vert_decl
+        .captures_iter(&vert_joined)
+        .flat_map(|c| {
+            let ty = c.get(1).expect("type").as_str();
+            declarator_names(c.get(2).expect("names").as_str())
+                .into_iter()
+                .map(move |n| (n, ty))
+        })
+        .collect();
+    let width_of = |ty: &str| {
+        for prefix in [
+            "ivec", "uvec", "bvec", "float", "int", "uint", "bool", "vec",
+        ] {
+            if let Some(w) = ty.strip_prefix(prefix) {
+                if w.is_empty() {
+                    // Scalar fragment type (`float`/`int`/`uint`/`bool`):
+                    // width 1, so a `vec4` vertex varying is wider and
+                    // localizes (the empty suffix used to read as None
+                    // and the narrower-than-vertex case never matched).
+                    return matches!(prefix, "float" | "int" | "uint" | "bool").then_some(1);
+                }
+                return w.parse::<usize>().ok().filter(|w| (1..=4).contains(w));
+            }
+        }
+        None
+    };
+    // Collect the declarators that localize (written in the fragment,
+    // or wider in the vertex stage), each with its own input type:
+    // grouped declarations localize per declarator below, so a wider
+    // sibling changes only its own declaration line — replacing the
+    // shared type token whole-line corrupted every sibling's width.
+    #[allow(clippy::type_complexity)]
+    let mut changes: Vec<(String, String, String, Option<usize>)> = Vec::new();
+    for c in decl.captures_iter(&frag_joined) {
+        let ty = &c[2];
+        for name_owned in declarator_names(&c[3]) {
+            let name = name_owned.as_str();
+            // Indexed writes count too (`v_P[0] = …`, `v_P[0].x += …`):
+            // an optional index chain sits between the name and any
+            // swizzle/assignment operator.
+            let written = Regex::new(&format!(
+            r"\b{name}\b(?:\s*\[[^\]]*\])*(?:\s*\.\s*\w+)?\s*(?:<<=|>>=|%=|&=|\|=|\^=|=[^=]|\+=|-=|\*=|/=|\+\+|--)|(?:\+\+|--)\s*{name}\b"
+        ))
+        .map(|r| r.is_match(&frag_joined))
+        .unwrap_or(false);
+            let wider_in_vertex = vert_types
+                .get(name)
+                .copied()
+                .filter(|vt| width_of(vt) > width_of(ty) && width_of(ty).is_some());
+            if !written && wider_in_vertex.is_none() {
+                continue;
+            }
+            if changes.iter().any(|(n, _, _, _)| n == name) {
+                continue;
+            }
+            let input_type = wider_in_vertex.unwrap_or(ty).to_string();
+            let frag_width = wider_in_vertex.map(|_| width_of(ty)).unwrap_or(None);
+            changes.push((name.to_string(), ty.to_string(), input_type, frag_width));
+        }
+    }
+    if changes.is_empty() {
+        return frag.to_string();
+    }
+    let mut init = String::new();
+    let mut globals = String::new();
+    for (name, ty, _input_type, frag_width) in &changes {
+        let local = format!("tp_local_{name}");
+        globals.push_str(&format!("{ty} {local};\n"));
+        match frag_width {
+            Some(w) => init.push_str(&format!("{local} = {name}.{}; ", &"xyzw"[..*w])),
+            None => init.push_str(&format!("{local} = {name}; ")),
+        }
+    }
+    let word_res: Vec<(String, String, Regex)> = changes
+        .iter()
+        .map(|(name, _, _, _)| {
             (
-                c.get(2).expect("name").as_str(),
-                c.get(1).expect("type").as_str(),
+                name.clone(),
+                format!("tp_local_{name}"),
+                Regex::new(&format!(r"\b{}\b", regex::escape(name))).expect("valid regex"),
             )
         })
         .collect();
-    let width_of = |ty: &str| ty.strip_prefix("vec").and_then(|w| w.parse::<usize>().ok());
-    let mut init = String::new();
-    let mut globals = String::new();
-    let mut result = frag.to_string();
-    for c in decl.captures_iter(frag) {
-        let (ty, name) = (&c[1], &c[2]);
-        let written = Regex::new(&format!(
-            r"\b{name}\b(?:\s*\.\s*\w+)?\s*(?:=[^=]|\+=|-=|\*=|/=)"
-        ))
-        .map(|r| r.is_match(frag))
-        .unwrap_or(false);
-        let wider_in_vertex = vert_types
-            .get(name)
-            .copied()
-            .filter(|vt| width_of(vt) > width_of(ty) && width_of(ty).is_some());
-        if !written && wider_in_vertex.is_none() {
-            continue;
-        }
-        let local = format!("tp_local_{name}");
-        let word = Regex::new(&format!(r"\b{name}\b")).expect("valid regex");
-        let input_type = wider_in_vertex.unwrap_or(ty);
-        result = result
-            .lines()
-            .map(|l| {
-                let t = l.trim_start();
-                if t.starts_with('#') {
-                    l.to_string()
-                } else if decl.is_match(l) && l.contains(name) {
-                    l.replacen(ty, input_type, 1)
-                } else {
-                    word.replace_all(l, local.as_str()).into_owned()
+    let input_type_of = |name: &str| -> Option<&str> {
+        changes
+            .iter()
+            .find(|(n, _, _, _)| n == name)
+            .map(|(_, _, it, _)| it.as_str())
+    };
+    let rename_uses = |text: &str| -> String {
+        let mut out_line = text.to_string();
+        for (_, local, word) in &word_res {
+            // Skip member accesses (`obj.v_P` is a struct field, not the
+            // varying): a bare `\bname\b` replacement corrupted them to
+            // `obj.tp_local_v_P`.
+            let mut rebuilt = String::with_capacity(out_line.len() + local.len());
+            let mut last = 0usize;
+            for m in word.find_iter(&out_line) {
+                if out_line[..m.start()].trim_end().ends_with('.') {
+                    continue;
                 }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        result.push('\n');
-        globals.push_str(&format!("{ty} {local};\n"));
-        match (wider_in_vertex, width_of(ty)) {
-            (Some(_), Some(w)) => init.push_str(&format!("{local} = {name}.{}; ", &"xyzw"[..w])),
-            _ => init.push_str(&format!("{local} = {name}; ")),
+                rebuilt.push_str(&out_line[last..m.start()]);
+                rebuilt.push_str(local);
+                last = m.end();
+            }
+            rebuilt.push_str(&out_line[last..]);
+            out_line = rebuilt;
         }
-    }
+        out_line
+    };
+    let mut result = frag_joined
+        .lines()
+        .map(|l| {
+            let t = l.trim_start();
+            if t.starts_with('#') {
+                return l.to_string();
+            }
+            // Process the line as a sequence of chunks: each declaration
+            // is emitted without renaming its declarators, and whatever
+            // follows its `;` on the same line (uses, a second varying
+            // declaration, `void main() { … }`) re-enters the loop —
+            // returning the decl line verbatim left same-line uses after
+            // `varying vec2 v;` unrenamed.
+            let mut out_line = String::new();
+            let mut remaining = l.to_string();
+            loop {
+                let Some(caps) = decl.captures(&remaining) else {
+                    out_line.push_str(&rename_uses(&remaining));
+                    break;
+                };
+                let mstart = caps.get(0).expect("match").start();
+                let mend = caps.get(0).expect("match").end();
+                // Declaration chunk: never rename its declarators. When
+                // a declarator's input type differs from the shared
+                // declared type, split the grouped declaration so only
+                // that declarator's type changes; unchanged siblings
+                // stay grouped under the original type. Text before the
+                // match (preceding same-line statements) renames as uses.
+                let (before_text, emitted_text, rest) = {
+                    let prefix: &str = &caps[1];
+                    let line_ty: &str = &caps[2];
+                    let list: &str = &caps[3];
+                    let segments: Vec<&str> = split_top_level(list)
+                        .into_iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let seg_name =
+                        |seg: &str| -> Option<String> { declarator_names(seg).into_iter().next() };
+                    let needs_split = segments.iter().any(|seg| {
+                        seg_name(seg)
+                            .and_then(|n| input_type_of(&n).map(|it| it != line_ty))
+                            .unwrap_or(false)
+                    });
+                    let emitted_text = if !needs_split {
+                        remaining[mstart..mend].to_string()
+                    } else {
+                        let mut emitted: Vec<String> = Vec::new();
+                        let mut group: Vec<&str> = Vec::new();
+                        for seg in &segments {
+                            let diff_ty = seg_name(seg)
+                                .and_then(|n| input_type_of(&n).map(str::to_string))
+                                .filter(|it| it != line_ty);
+                            match diff_ty {
+                                Some(it) => {
+                                    if !group.is_empty() {
+                                        emitted.push(format!(
+                                            "{prefix}{line_ty} {};",
+                                            group.join(", ")
+                                        ));
+                                        group.clear();
+                                    }
+                                    emitted.push(format!("{prefix}{it} {seg};"));
+                                }
+                                None => group.push(seg),
+                            }
+                        }
+                        if !group.is_empty() {
+                            emitted.push(format!("{prefix}{line_ty} {};", group.join(", ")));
+                        }
+                        emitted.join("\n")
+                    };
+                    (
+                        rename_uses(&remaining[..mstart]),
+                        emitted_text,
+                        remaining[mend..].to_string(),
+                    )
+                };
+                out_line.push_str(&before_text);
+                out_line.push_str(&emitted_text);
+                if rest.trim().is_empty() {
+                    out_line.push_str(&rest);
+                    break;
+                }
+                remaining = rest;
+            }
+            out_line
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    result.push('\n');
     if init.is_empty() {
         return frag.to_string();
     }
@@ -553,30 +6249,90 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     else {
         return frag.to_string();
     };
-    let entry_start = re!(r"\bvoid\s+main\s*\(")
-        .find(&result)
-        .map(|m| m.start())
-        .unwrap_or(at);
+    // The writable copies must be declared before every function that uses them, not
+    // just before `main`: helper functions above `main` reference the locals too.
+    // Insert them after the leading directive block (`#version` must stay first, and the
+    // preamble's `#define float2 vec2` aliases must precede a `float2 tp_local_...;`
+    // declaration), i.e. prefix slice, then globals, then the rest of the source.
+    let mut globals_at = 0usize;
+    let mut in_block_comment = false;
+    // A line ending in a backslash continues onto the next physical line: the pair
+    // is one logical line, so a continuation must never be judged (or stop the
+    // scan) as a fresh directive/declaration.
+    let mut continued = false;
+    for line in result.split_inclusive('\n') {
+        let joins_next = line.trim_end_matches(['\n', '\r']).ends_with('\\');
+        if continued {
+            globals_at += line.len();
+            continued = joins_next;
+            continue;
+        }
+        continued = joins_next;
+        let t = line.trim();
+        // Comment lines (including `/* ... */` blocks) are not code: skip past them
+        // instead of stopping the scan, or the globals land before the body `#define`s
+        // the comments precede.
+        if in_block_comment {
+            globals_at += line.len();
+            if t.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if t.starts_with("/*") && !t.contains("*/") {
+            in_block_comment = true;
+            globals_at += line.len();
+            continue;
+        }
+        // Leading directives, precision, the fragment output declaration and
+        // simple global declarations (`uniform`/`varying`/`out vec4 ...;` lines
+        // ending in `;` with no function body) all stay above the inserted
+        // globals; the first function definition or statement stops the scan.
+        // Stopping at `out vec4 out_FragColor;` (the first non-directive) would
+        // put the globals before body `#define`s they may depend on.
+        let code = t.split("//").next().unwrap_or(t).trim();
+        let is_leading_decl =
+            code.ends_with(';') && !code.contains('{') && !code.starts_with("return ");
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with("//")
+            || t.starts_with("/*")
+            || t.starts_with("precision ")
+            || is_leading_decl
+        {
+            globals_at += line.len();
+        } else {
+            break;
+        }
+    }
+    let globals_at = globals_at.min(at);
     format!(
         "{}{globals}{}{init}{}",
-        &result[..entry_start],
-        &result[entry_start..at],
+        &result[..globals_at],
+        &result[globals_at..at],
         &result[at..]
     )
 }
 
 /// Whether a `const` initializer is a constant expression: no uniform and no function call other
 /// than type constructors.
-fn is_constant_initializer(rhs: &str, uniforms: &HashSet<String>) -> bool {
+fn is_constant_initializer(
+    rhs: &str,
+    uniforms: &HashSet<String>,
+    macro_converted: &HashSet<String>,
+    non_constant: &HashSet<String>,
+) -> bool {
     const CONSTRUCTORS: &[&str] = &[
         "float", "int", "uint", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "mat2",
         "mat3", "mat4", "float2", "float3", "float4", "int2", "int3", "int4", "CAST2", "CAST3",
         "CAST4",
     ];
-    if re!(r"\w+")
-        .find_iter(rhs)
-        .any(|m| m.as_str().starts_with("g_") || uniforms.contains(m.as_str()))
-    {
+    if re!(r"\w+").find_iter(rhs).any(|m| {
+        m.as_str().starts_with("g_")
+            || uniforms.contains(m.as_str())
+            || macro_converted.contains(m.as_str())
+            || non_constant.contains(m.as_str())
+    }) {
         return false;
     }
     re!(r"(\w+)\s*\(")
@@ -584,12 +6340,1020 @@ fn is_constant_initializer(rhs: &str, uniforms: &HashSet<String>) -> bool {
         .all(|c| CONSTRUCTORS.contains(&&c[1]))
 }
 
+/// Whether `s` contains a comparison or logical operator at bracket depth 0.
+fn has_top_level_comparison(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            // Token-aware: `<<`/`>>` are shifts, not comparisons (a lone
+            // `<`/`>` — including `<=`/`>=` — still is).
+            b'<' | b'>' if depth <= 0 => {
+                if i + 1 < b.len() && b[i + 1] == b[i] {
+                    i += 2;
+                    continue;
+                }
+                return true;
+            }
+            // Token-aware: only doubled `&&`/`||` are logical operators; a
+            // single `&`/`|` is bitwise and must not read as a comparison.
+            b'&' | b'|' if depth <= 0 => {
+                if i + 1 < b.len() && b[i + 1] == b[i] {
+                    return true;
+                }
+            }
+            b'=' | b'!' if depth <= 0 && i + 1 < b.len() && b[i + 1] == b'=' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Byte index of the `)` matching the `(` at `open`, if any.
+fn matching_close_paren(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices().skip_while(|&(i, _)| i < open) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The RHS of a compound assignment with its bool/comparison subexpression converted to
+/// float, and nothing else touched: a ternary is left alone (its condition must stay
+/// bool), a root-level comparison/logical wraps whole, and comparisons nested in
+/// grouping parens under an arithmetic root wrap in place (`float(a < b) * vec` stays
+/// a vec) — except grouping parens that are themselves a condition (followed by `?`,
+/// or an `if(`/`while(` header), which must stay bool.
+fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
+    let rhs = rhs.trim();
+    if rhs.is_empty() {
+        return rhs.to_string();
+    }
+    // Ternary: wrap the condition (before the top-level `?`) only.
+    let mut depth = 0i32;
+    let mut question = None;
+    for (i, c) in rhs.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '?' if depth <= 0 => {
+                question = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    if let Some(q) = question {
+        // A ternary condition must stay bool: `float(cond) ? a : b` is invalid GLSL.
+        // But when a *branch* is a bool-producing comparison/logical, the ternary's
+        // result is bool and a compound assignment needs its float: wrap the whole
+        // ternary (`float(c ? a < b : d < e)`) — the condition inside stays bool,
+        // only the result converts. Branches carrying a value type (vectors) keep
+        // the untouched form.
+        let rest = &rhs[q + 1..];
+        // Branch colon matching this `?` (nested ternaries skipped).
+        let mut nested = 0i32;
+        let mut d = 0i32;
+        let mut colon = None;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '(' | '[' | '{' => d += 1,
+                ')' | ']' | '}' => d -= 1,
+                '?' if d <= 0 => nested += 1,
+                ':' if d <= 0 => {
+                    if nested == 0 {
+                        colon = Some(q + 1 + i);
+                        break;
+                    }
+                    nested -= 1;
+                }
+                _ => {}
+            }
+        }
+        // A branch is bool-producing when, after stripping grouping parens and
+        // negation runs (`!(a < b)`, `((a < b))`, `!flag`), it is a comparison /
+        // logical expression, a bool literal, or a bare known-bool operand
+        // (`flag`, `v.x`, `arr[i]` over a declared bool).
+        let branch_is_bool = |branch: &str| -> bool {
+            let mut b = branch.trim();
+            loop {
+                let before_len = b.len();
+                while b.starts_with('(')
+                    && matching_close_paren(b, 0).is_some_and(|c| c == b.len() - 1)
+                {
+                    b = b[1..b.len() - 1].trim();
+                }
+                b = b.trim_start();
+                while let Some(rest) = b.strip_prefix('!') {
+                    if rest.starts_with('=') {
+                        break;
+                    }
+                    b = rest.trim_start();
+                }
+                if b.len() == before_len {
+                    break;
+                }
+            }
+            if matches!(b, "true" | "false") {
+                return true;
+            }
+            if has_top_level_comparison(b) {
+                return true;
+            }
+            // Bare known-bool operand (member/index chains over a bool base).
+            let mut chars = b.char_indices();
+            if let Some((_, first)) = chars.next() {
+                if !(first.is_ascii_alphabetic() || first == '_') {
+                    return false;
+                }
+                let base_end = b
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(b.len());
+                if !bools.contains(&b[..base_end]) {
+                    return false;
+                }
+                let mut rest = &b[base_end..];
+                loop {
+                    rest = rest.trim_start();
+                    if rest.is_empty() {
+                        return true;
+                    }
+                    if let Some(after) = rest.strip_prefix('.') {
+                        let id_len = after
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .map(char::len_utf8)
+                            .sum::<usize>();
+                        if id_len == 0 {
+                            return false;
+                        }
+                        rest = &after[id_len..];
+                    } else if let Some(stripped) = rest.strip_prefix('[') {
+                        match stripped.find(']') {
+                            Some(at) => rest = &stripped[at + 1..],
+                            None => return false,
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            false
+        };
+        if let Some(c) = colon {
+            let then_branch = &rhs[q + 1..c];
+            let else_branch = &rhs[c + 1..];
+            let (then_bool, else_bool) = (branch_is_bool(then_branch), branch_is_bool(else_branch));
+            if then_bool && else_bool {
+                // The whole ternary is the rvalue: convert in the target
+                // family (`int(c ? a < b : d < e)` for an int target).
+                return format!("{conv}({rhs})");
+            }
+            if then_bool || else_bool {
+                // Mismatched branches: wrapping the whole ternary (`float(c ?
+                // a < b : 0.0)`) still fails naga — GLSL unifies the branch
+                // types before the outer conversion applies. Convert only the
+                // bool-producing branch to float so both branches agree.
+                let wrap_branch = |branch: &str, is_bool: bool| {
+                    let branch = branch.trim();
+                    if is_bool {
+                        // Target family, not always float: an int/uint
+                        // target's other branch is int/uint-typed, and
+                        // GLSL ternary branches must unify — `float(a<b)`
+                        // beside `0`/`0u` never does, whatever outer
+                        // conversion wraps the whole ternary afterwards.
+                        format!("{conv}({branch})")
+                    } else {
+                        branch.to_string()
+                    }
+                };
+                let ternary = format!(
+                    "{} ? {} : {}",
+                    rhs[..q].trim_end(),
+                    wrap_branch(then_branch, then_bool),
+                    wrap_branch(else_branch, else_bool)
+                );
+                // Branches unify through float above; an int/uint target
+                // then takes the whole (now numeric) ternary through its
+                // own constructor instead of storing a float.
+                return if conv == "float" {
+                    ternary
+                } else {
+                    format!("{conv}({ternary})")
+                };
+            }
+        }
+        return rhs.to_string();
+    }
+    if has_top_level_comparison(rhs) {
+        // Whole-rvalue conversion in the target family: an int/uint target
+        // takes `int(a > b)`/`uint(a > b)` (a `float(...)` store there is
+        // rejected by naga).
+        if rhs.starts_with(&format!("{conv}(")) && call_spans_whole_expression(rhs) {
+            return rhs.to_string();
+        }
+        return format!("{conv}({rhs})");
+    }
+    // A whole-RHS cast (`float(…)`, and for int/uint targets `int(…)` /
+    // `uint(…)`) whose inner ternary branches mismatch
+    // (`float(c ? a < b : 0.0)`, `int(c ? a < b : 0)`): the outer
+    // conversion does not rescue the branch-type unification naga
+    // performs inside it. Unwrap, convert the bool branch individually
+    // (recursion, target-typed), and let the result stand.
+    for cast in [conv, "float", "int", "uint"] {
+        let prefix = format!("{cast}(");
+        if rhs.starts_with(&prefix) && call_spans_whole_expression(rhs) {
+            let inner = rhs[prefix.len()..rhs.len() - 1].trim();
+            let processed = wrap_compound_rhs(inner, bools, conv);
+            if processed != inner {
+                return processed;
+            }
+            return rhs.to_string();
+        }
+    }
+    // Comparisons only inside grouping parens: wrap those groups (not call arguments).
+    let bytes = rhs.as_bytes();
+    let mut out = String::with_capacity(rhs.len() + 8);
+    // Enclosing frames for bracket context: a parenthesised
+    // comparison that is itself an index (`arr[(a<b)]`) converts
+    // through `int(...)`, never the float family — a float index is
+    // invalid GLSL. Call arguments inside a bracket keep the
+    // target conversion (their type is the callee's).
+    #[derive(Clone, Copy, PartialEq)]
+    enum CmpFrame {
+        Call,
+        Group,
+        Bracket,
+    }
+    let mut frames: Vec<CmpFrame> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let prev = rhs[..i].trim_end().chars().next_back();
+            let is_call = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+            let in_bracket_index = frames
+                .iter()
+                .rev()
+                .find_map(|f| match f {
+                    CmpFrame::Bracket => Some(true),
+                    CmpFrame::Call => Some(false),
+                    CmpFrame::Group => None,
+                })
+                .unwrap_or(false);
+            // A parenthesised comparison/logical group next to a
+            // bitwise/shift operator (`(a < b) & 1`, `(c ? a<b : d<e) << 1`)
+            // is an integral context: converting it through the target
+            // family (`float(a < b) & 1`) is invalid GLSL where the
+            // `int(...)` group is the HLSL bool-to-int value. Doubled
+            // `&&`/`||` neighbours are logical and keep the group bool
+            // (no conversion here at all).
+            let integral_group = matching_close_paren(rhs, i).is_some_and(|close| {
+                let after = rhs[close + 1..].trim_start();
+                let next_integral = after.starts_with("<<")
+                    || after.starts_with(">>")
+                    || (matches!(after.chars().next(), Some('&' | '|' | '^'))
+                        && !after.starts_with("&&")
+                        && !after.starts_with("||"));
+                let before = rhs[..i].trim_end().trim_end_matches('!').trim_end();
+                let prev_integral = before.ends_with("<<")
+                    || before.ends_with(">>")
+                    || ((before.ends_with('&') && !before.ends_with("&&"))
+                        || (before.ends_with('|') && !before.ends_with("||"))
+                        || before.ends_with('^'));
+                next_integral || prev_integral
+            });
+            let group_conv = if in_bracket_index || (integral_group && conv != "uint") {
+                "int"
+            } else {
+                conv
+            };
+            if !is_call {
+                if let Some(close) = matching_close_paren(rhs, i) {
+                    let inner = &rhs[i + 1..close];
+                    // A group that is a condition — followed by `?`, or directly after
+                    // an `if`/`while` header — must stay bool, not become `float(...)`.
+                    let next_non_space = rhs[close + 1..].trim_start().chars().next();
+                    let before_group = rhs[..i].trim_end();
+                    let header_before = ["if", "while"].iter().any(|kw| {
+                        before_group.strip_suffix(kw).is_some_and(|pre| {
+                            pre.chars()
+                                .next_back()
+                                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                        })
+                    });
+                    let is_condition = next_non_space == Some('?') || header_before;
+                    // A group that is itself a ternary (`(c ? vecA : vecB)`): its
+                    // branches carry the vector type, so float-wrapping the group would
+                    // collapse it — bare comparison groups get the wrap below, and
+                    // ternary groups get their branches converted individually
+                    // (recursion: a bool branch becomes `float(...)`, a
+                    // both-bool ternary becomes one `float(...)` result).
+                    let mut inner_depth = 0i32;
+                    let inner_is_ternary = inner.bytes().any(|b| match b {
+                        b'(' | b'[' | b'{' => {
+                            inner_depth += 1;
+                            false
+                        }
+                        b')' | b']' | b'}' => {
+                            inner_depth -= 1;
+                            false
+                        }
+                        b'?' => inner_depth <= 0,
+                        _ => false,
+                    });
+                    if !is_condition && inner_is_ternary {
+                        // Parenthesised ternary group in a value position:
+                        // convert its bool-producing branches in place
+                        // (`(c ? a < b : 0.0) * x` ->
+                        // `(c ? float(a < b) : 0.0) * x`) instead of skipping
+                        // the group whole, which left the bool branch to fail
+                        // branch unification. A vector ternary recurses to
+                        // itself unchanged and stays untouched.
+                        let processed = wrap_compound_rhs(inner, bools, group_conv);
+                        let processed = processed.trim();
+                        if processed != inner.trim() {
+                            // A `!` directly before the group negates the
+                            // ternary result: when both branches were bool
+                            // the recursion produced one `float(ternary)`,
+                            // so lift the negation run into that wrap
+                            // (`float(!(c ? a < b : d < e))`) rather than
+                            // negating the float.
+                            let mut negs = 0usize;
+                            let mut run = 0usize;
+                            for last in out.chars().rev() {
+                                if last == '!' {
+                                    negs += 1;
+                                    run += 1;
+                                } else if last.is_whitespace() {
+                                    run += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if negs > 0
+                                && processed.starts_with(&format!("{group_conv}("))
+                                && call_spans_whole_expression(processed)
+                            {
+                                for _ in 0..run {
+                                    out.pop();
+                                }
+                                let ternary =
+                                    processed[group_conv.len() + 1..processed.len() - 1].trim();
+                                out.push_str(&format!(
+                                    "{group_conv}({}({}))",
+                                    "!".repeat(negs),
+                                    ternary
+                                ));
+                            } else {
+                                out.push_str(&format!("({processed})"));
+                            }
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                    if !is_condition
+                        && !inner_is_ternary
+                        && has_top_level_comparison(inner)
+                        && !inner.trim_start().starts_with(&format!("{group_conv}("))
+                    {
+                        // A `!` directly before the group negates the *comparison*:
+                        // `!float(a < b)` applies `!` to a float (invalid GLSL), so
+                        // lift the negation run into the wrap — for a compound RHS
+                        // the whole group converts: `v *= !(a < b)` ->
+                        // `v *= float(!(a < b))`.
+                        let mut negs = 0usize;
+                        let mut run = 0usize;
+                        for last in out.chars().rev() {
+                            if last == '!' {
+                                negs += 1;
+                                run += 1;
+                            } else if last.is_whitespace() {
+                                run += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if negs > 0 {
+                            for _ in 0..run {
+                                out.pop();
+                            }
+                        }
+                        // Target conversion, not always `float`: an int/uint
+                        // compound target takes `int(!(a < b))` (a float
+                        // store there is rejected by naga; the ternary arm
+                        // above already keys off `conv`).
+                        if negs > 0 {
+                            out.push_str(&format!(
+                                "{group_conv}({}({}))",
+                                "!".repeat(negs),
+                                inner.trim()
+                            ));
+                        } else {
+                            out.push_str(&format!("{group_conv}({})", inner.trim()));
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        match bytes[i] {
+            b'(' => {
+                let prev = rhs[..i].trim_end().chars().next_back();
+                let is_call = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+                frames.push(if is_call {
+                    CmpFrame::Call
+                } else {
+                    CmpFrame::Group
+                });
+            }
+            b'[' => frames.push(CmpFrame::Bracket),
+            b')' => {
+                if matches!(frames.last(), Some(CmpFrame::Call | CmpFrame::Group)) {
+                    frames.pop();
+                }
+            }
+            b']' => {
+                if matches!(frames.last(), Some(CmpFrame::Bracket)) {
+                    frames.pop();
+                }
+            }
+            _ => {}
+        }
+        let ch_len = rhs[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&rhs[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 /// `(a < b) * x` / `x * (a < b)` -> `float(a < b) * x`; HLSL converts the bool implicitly.
 fn comparison_arithmetic(line: &str) -> String {
-    let before = re!(r"(^|[^\w])\(([^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?)\)(\s*\*)");
-    let after = re!(r"(\*\s*)\(([^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?)\)");
-    let l = before.replace_all(line, "${1}float(${2})${3}");
-    after.replace_all(&l, "${1}float(${2})").into_owned()
+    // Any arithmetic operator (not just `*`) converts the bool in HLSL. The group only
+    // needs a comparison in *any* `&&`/`||` segment (`(a < b && flag) * x` converts the
+    // whole group once). The scan is balance-aware rather than a char-class regex:
+    // the old inner pattern `[^(),?:;]+?` stopped at the first nested paren or
+    // call comma, so `(mix(a, b) < c) * x` and `(a < f(x, y)) * z` slipped through
+    // unwrapped. A group qualifies when it is not a call's argument list, contains
+    // a comparison, has no top-level ternary, and sits next to an arithmetic
+    // operator on either side.
+    // Token-aware: `<<`/`>>` (and `<<=`/`>>=`) are shifts, not comparisons —
+    // the old `<|>` regex wrapped `(a << b) * 2.0` as `float(a << b)`.
+    let has_comparison = |s: &str| {
+        // Depth-0 only: a comparison nested in a call/group inside this
+        // group (`(f(a < b)) * x`, `(a + g(b < c)) * x`) does not type the
+        // group bool — wrapping the whole group in `float(...)` would
+        // corrupt a vector/scalar call result. A genuinely parenthesised
+        // comparison (`((a < b)) * x`) is still caught when the scan
+        // reaches the inner group itself.
+        let b = s.as_bytes();
+        let mut depth = 0i32;
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b'<' | b'>' if depth <= 0 => {
+                    if i + 1 < b.len() && b[i + 1] == b[i] {
+                        i += 2;
+                        continue;
+                    }
+                    return true;
+                }
+                b'=' | b'!' if depth <= 0 && i + 1 < b.len() && b[i + 1] == b'=' => return true,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    };
+    // A group whose top-level operator is `&&`/`||` is bool-producing even
+    // with no comparison inside (`(flag && ok) * 2.0`): HLSL converts it to
+    // float in arithmetic, GLSL needs the explicit `float(...)` wrap just
+    // like a comparison group. Only depth-0 logical operators count — one
+    // nested in a call (`(f(a && b)) * x`) types the call, not the group.
+    let has_top_level_logical = |s: &str| {
+        let b = s.as_bytes();
+        let mut depth = 0i32;
+        let mut i = 0usize;
+        while i < b.len() {
+            match b[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b'&' | b'|' if depth <= 0 && i + 1 < b.len() && b[i + 1] == b[i] => return true,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    };
+    // `((a && b))`: the logical sits at depth 1 of the outer group, so the
+    // depth-0 check on the raw inner text misses it — unwrap whole-paren
+    // layers (grouping only, never call arguments) before re-testing.
+    let has_logical_unwrapped = |s: &str| -> bool {
+        let mut t = s.trim();
+        loop {
+            if t.starts_with('(') && matching_close_paren(t, 0).is_some_and(|c| c == t.len() - 1) {
+                t = t[1..t.len() - 1].trim();
+                continue;
+            }
+            break;
+        }
+        has_top_level_logical(t)
+    };
+    // `((a < b))`: same whole-paren nesting for comparisons — the outer
+    // group's inner text `(a < b)` reads the comparison at depth 1, and
+    // the inner group alone fails the arithmetic-neighbour gate (its
+    // neighbour is the outer `)`), so without unwrapping neither layer
+    // converted. Call interiors never unwrap (not whole-paren text).
+    let has_comparison_unwrapped = |s: &str| -> bool {
+        let mut t = s.trim();
+        loop {
+            if t.starts_with('(') && matching_close_paren(t, 0).is_some_and(|c| c == t.len() - 1) {
+                t = t[1..t.len() - 1].trim();
+                continue;
+            }
+            break;
+        }
+        has_comparison(t)
+    };
+    let is_arith = |c: char| matches!(c, '*' | '+' | '-' | '/' | '%');
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 8);
+    // Enclosing frames for bracket context (mirrors `wrap_compound_rhs`):
+    // a parenthesised comparison inside an index bracket converts
+    // through `int(...)`, never the float family — `arr[float(a < b) + 1]`
+    // is an invalid float index. Call arguments inside a bracket keep
+    // the float/modulo conversions (the callee's type governs there).
+    #[derive(Clone, Copy, PartialEq)]
+    enum CmpFrame {
+        Call,
+        Group,
+        Bracket,
+    }
+    let mut frames: Vec<CmpFrame> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let prev = line[..i].trim_end().chars().next_back();
+            // A call's argument list is not a grouping paren — unless the word
+            // before `(` is a keyword (`return (a < b) * x` is a group, as after
+            // `if`/`while` an arithmetic neighbour still converts it).
+            let prev_word: String = line[..i]
+                .trim_end()
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let is_call = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_')
+                && !matches!(
+                    prev_word.as_str(),
+                    "return"
+                        | "if"
+                        | "while"
+                        | "for"
+                        | "switch"
+                        | "else"
+                        | "do"
+                        | "case"
+                        | "default"
+                );
+            let in_bracket_index = frames
+                .iter()
+                .rev()
+                .find_map(|f| match f {
+                    CmpFrame::Bracket => Some(true),
+                    CmpFrame::Call => Some(false),
+                    CmpFrame::Group => None,
+                })
+                .unwrap_or(false);
+            if !is_call {
+                if let Some(close) = matching_close_paren(line, i) {
+                    let inner = &line[i + 1..close];
+                    let after_group = line[close + 1..].trim_start();
+                    let next = after_group.chars().next();
+                    let before_op = prev.is_some_and(is_arith);
+                    // Bitwise/shift neighbours (`&`, `|`, `^`, `<<`,
+                    // `>>`, incl. their compound-assign spellings) are
+                    // integral contexts, like `%`: `float(a < b) & 1`
+                    // is invalid GLSL where `int(a < b) & 1` is the
+                    // HLSL bool-to-int value. Single `&`/`|` count,
+                    // doubled `&&`/`||` are logical operators and the
+                    // group correctly stays bool there.
+                    let integral_next = after_group.starts_with("<<")
+                        || after_group.starts_with(">>")
+                        || (next == Some('&') && !after_group.starts_with("&&"))
+                        || (next == Some('|') && !after_group.starts_with("||"))
+                        || next == Some('^');
+                    let before_group = line[..i].trim_end();
+                    let before_core = {
+                        let mut b = before_group;
+                        loop {
+                            let trimmed = b.trim_end_matches('!').trim_end();
+                            if trimmed.len() == b.len() {
+                                break b;
+                            }
+                            b = trimmed;
+                        }
+                    };
+                    let integral_prev = before_core.ends_with("<<=")
+                        || before_core.ends_with(">>=")
+                        || before_core.ends_with("&=")
+                        || before_core.ends_with("|=")
+                        || before_core.ends_with("^=")
+                        || before_core.ends_with("<<")
+                        || before_core.ends_with(">>")
+                        || (before_core.ends_with('&') && !before_core.ends_with("&&"))
+                        || (before_core.ends_with('|') && !before_core.ends_with("||"))
+                        || before_core.ends_with('^');
+                    let integral = integral_next || integral_prev;
+                    // A `%` neighbour converts through `int(...)`, not
+                    // `float(...)`: GLSL `%` is an integer operator, so
+                    // `float(a < b) % 2` is invalid where `int(a < b) % 2`
+                    // is the HLSL bool-to-int value.
+                    // In a bracket index there is no float wrap and no
+                    // `mod()` rewrite either: `int(a < b) % 2` is a valid
+                    // integer index expression, `mod(float(..), ..)` is not.
+                    let modulo = !in_bracket_index && (prev == Some('%') || next == Some('%'));
+                    let conv = if modulo || in_bracket_index || integral {
+                        "int"
+                    } else {
+                        "float"
+                    };
+                    // A top-level ternary inside keeps its bool branches: wrapping
+                    // the whole group would collapse a vector ternary.
+                    let inner_depth = {
+                        let mut d = 0i32;
+                        let mut ternary = false;
+                        for c in inner.chars() {
+                            match c {
+                                '(' | '[' | '{' => d += 1,
+                                ')' | ']' | '}' => d -= 1,
+                                '?' if d <= 0 => ternary = true,
+                                _ => {}
+                            }
+                        }
+                        ternary
+                    };
+                    if (has_comparison(inner)
+                        || has_comparison_unwrapped(inner)
+                        || has_top_level_logical(inner)
+                        || has_logical_unwrapped(inner))
+                        && !inner_depth
+                        && (before_op || next.is_some_and(is_arith) || integral)
+                        && !inner.trim_start().starts_with(&format!("{conv}("))
+                    {
+                        // Lift a directly preceding `!` run into the wrap:
+                        // `!float(a < b)` negates a float (invalid); the group
+                        // negation converts as a whole, `float(!(a < b))`.
+                        let mut ng = 0usize;
+                        if prev == Some('!') {
+                            let mut run = 0usize;
+                            for c in out.chars().rev() {
+                                if c == '!' {
+                                    ng += 1;
+                                    run += 1;
+                                } else if c.is_whitespace() {
+                                    run += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            for _ in 0..run {
+                                out.pop();
+                            }
+                        }
+                        // A `%` neighbour rewrites to `mod()` with typed
+                        // operands: `int(a < b) % 2.0` (the old wrap) is
+                        // still invalid GLSL when the other operand is a
+                        // float. Only simple-operand shapes rewrite — the
+                        // group as the whole left operand of `%` (nothing
+                        // multiplicative before it) or the whole right
+                        // operand (nothing multiplicative or `%`-chained
+                        // after it); the int-wrap below stays as fallback.
+                        // An integral (bitwise/shift) neighbour keeps the
+                        // int-wrap instead: `mod(float(..), ..)` beside
+                        // `& 1` would still be a float bitwise operand.
+                        if modulo && !integral {
+                            fn primary_end(s: &str, mut j: usize) -> Option<usize> {
+                                let b = s.as_bytes();
+                                while j < b.len() && b[j].is_ascii_whitespace() {
+                                    j += 1;
+                                }
+                                while j < b.len() && matches!(b[j], b'+' | b'-' | b'!') {
+                                    j += 1;
+                                    while j < b.len() && b[j].is_ascii_whitespace() {
+                                        j += 1;
+                                    }
+                                }
+                                if j >= b.len() {
+                                    return None;
+                                }
+                                if b[j] == b'(' {
+                                    j = matching_close_paren(s, j)? + 1;
+                                } else if b[j].is_ascii_alphanumeric()
+                                    || b[j] == b'_'
+                                    || b[j] >= 0x80
+                                {
+                                    while j < b.len()
+                                        && (b[j].is_ascii_alphanumeric()
+                                            || b[j] == b'_'
+                                            || b[j] == b'.'
+                                            || b[j] >= 0x80
+                                            // Exponent sign (`1e-3`): part of
+                                            // the numeric token, not a binary
+                                            // operator ending the operand.
+                                            || (matches!(b[j], b'+' | b'-')
+                                                && j >= 2
+                                                && matches!(b[j - 1], b'e' | b'E')
+                                                && (b[j - 2].is_ascii_digit()
+                                                    || b[j - 2] == b'.')
+                                                && b
+                                                    .get(j + 1)
+                                                    .is_some_and(|d| d.is_ascii_digit())))
+                                    {
+                                        j += 1;
+                                    }
+                                } else {
+                                    return None;
+                                }
+                                loop {
+                                    let save = j;
+                                    while j < b.len() && b[j].is_ascii_whitespace() {
+                                        j += 1;
+                                    }
+                                    if j >= b.len() {
+                                        j = save;
+                                        break;
+                                    }
+                                    match b[j] {
+                                        b'.' => {
+                                            j += 1;
+                                            let name_start = j;
+                                            while j < b.len()
+                                                && (b[j].is_ascii_alphanumeric()
+                                                    || b[j] == b'_'
+                                                    || b[j] >= 0x80)
+                                            {
+                                                j += 1;
+                                            }
+                                            if j == name_start {
+                                                j = save;
+                                                break;
+                                            }
+                                        }
+                                        b'[' => {
+                                            let mut depth = 0i32;
+                                            let mut closed = false;
+                                            while j < b.len() {
+                                                match b[j] {
+                                                    b'[' => depth += 1,
+                                                    b']' => {
+                                                        depth -= 1;
+                                                        if depth == 0 {
+                                                            closed = true;
+                                                            j += 1;
+                                                            break;
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                                j += 1;
+                                            }
+                                            if !closed {
+                                                return None;
+                                            }
+                                        }
+                                        b'(' => {
+                                            j = matching_close_paren(s, j)? + 1;
+                                        }
+                                        _ => {
+                                            j = save;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(j)
+                            }
+                            fn float_wrap(x: &str) -> String {
+                                let x = x.trim();
+                                if x.starts_with("float(")
+                                    && matching_close_paren(x, 5).is_some_and(|c| c == x.len() - 1)
+                                {
+                                    x.to_string()
+                                } else {
+                                    format!("float({x})")
+                                }
+                            }
+                            fn mod_left_start(s: &str) -> Option<usize> {
+                                let t = s.trim_end();
+                                if !t.ends_with('%') {
+                                    return None;
+                                }
+                                let tb = t.as_bytes();
+                                let pct = t.len() - 1;
+                                let mut depth = 0i32;
+                                let mut sep: Option<(usize, u8)> = None;
+                                for (idx, &ch) in tb[..pct].iter().enumerate() {
+                                    match ch {
+                                        b'(' | b'[' | b'{' => depth += 1,
+                                        b')' | b']' | b'}' => depth -= 1,
+                                        b';' | b',' | b'=' | b'+' | b'-' | b'*' | b'/' | b'%'
+                                        | b'?' | b':' | b'&' | b'|'
+                                            if depth <= 0 =>
+                                        {
+                                            // Exponent sign (`1e-3 % …`): the
+                                            // `e` follows a digit/`.` and a
+                                            // digit follows the sign — not a
+                                            // separator (taking it truncated
+                                            // the LHS to the exponent digits).
+                                            let exponent_sign = matches!(ch, b'+' | b'-')
+                                                && idx >= 2
+                                                && matches!(tb[idx - 1], b'e' | b'E')
+                                                && (tb[idx - 2].is_ascii_digit()
+                                                    || tb[idx - 2] == b'.')
+                                                && tb
+                                                    .get(idx + 1)
+                                                    .is_some_and(|d| d.is_ascii_digit());
+                                            if !exponent_sign {
+                                                sep = Some((idx, ch));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                let start = match sep {
+                                    Some((idx, ch)) => {
+                                        if matches!(ch, b'*' | b'/' | b'%') {
+                                            return None;
+                                        }
+                                        if matches!(ch, b'+' | b'-') {
+                                            // Unary sign belongs to the operand.
+                                            let mut p = idx;
+                                            while p > 0 && tb[p - 1].is_ascii_whitespace() {
+                                                p -= 1;
+                                            }
+                                            let unary = p == 0
+                                                || matches!(
+                                                    tb[p - 1],
+                                                    b'(' | b','
+                                                        | b'='
+                                                        | b';'
+                                                        | b'['
+                                                        | b'{'
+                                                        | b'?'
+                                                        | b':'
+                                                        | b'+'
+                                                        | b'-'
+                                                        | b'*'
+                                                        | b'/'
+                                                        | b'%'
+                                                        | b'<'
+                                                        | b'>'
+                                                        | b'!'
+                                                        | b'&'
+                                                        | b'|'
+                                                );
+                                            if unary {
+                                                idx
+                                            } else {
+                                                idx + 1
+                                            }
+                                        } else {
+                                            idx + 1
+                                        }
+                                    }
+                                    None => 0,
+                                };
+                                let lhs_raw = &t[start..pct];
+                                let lhs = lhs_raw.trim();
+                                if lhs.is_empty() {
+                                    return None;
+                                }
+                                let tstart = start + (lhs_raw.len() - lhs_raw.trim_start().len());
+                                let tend = primary_end(t, tstart)?;
+                                if t[tend..pct].trim().is_empty() {
+                                    Some(tstart)
+                                } else {
+                                    None
+                                }
+                            }
+                            let group_operand = if ng > 0 {
+                                format!("float({}({}))", "!".repeat(ng), inner.trim())
+                            } else {
+                                float_wrap(inner)
+                            };
+                            let eff_prev = out.trim_end().chars().next_back();
+                            // Group is the left operand: `(a < b) % rhs`.
+                            if next == Some('%') && !matches!(eff_prev, Some('*' | '/' | '%')) {
+                                let after_close = &line[close + 1..];
+                                let j = close
+                                    + 1
+                                    + (after_close.len() - after_close.trim_start().len());
+                                if bytes.get(j) == Some(&b'%') && bytes.get(j + 1) != Some(&b'=') {
+                                    if let Some(rhs_end) = primary_end(line, j + 1) {
+                                        // `primary_end` must span the whole
+                                        // RHS primary: a cast operand
+                                        // (`% (int)x` — the parenthesised
+                                        // type stops the scan at `x`) or a
+                                        // postfix `++`/`--` continues the
+                                        // primary past `rhs_end`, and
+                                        // rewriting the truncated text
+                                        // corrupts both shapes
+                                        // (`float((int))x`, `mod(...)++`).
+                                        // Decline to the int-wrap fallback,
+                                        // which keeps them intact.
+                                        let after = line[rhs_end..].trim_start();
+                                        let rhs_continues = after.starts_with("++")
+                                            || after.starts_with("--")
+                                            || after.chars().next().is_some_and(|c| {
+                                                c.is_ascii_alphanumeric()
+                                                    || c == '_'
+                                                    || c == '.'
+                                                    || (c as u32) >= 0x80
+                                            });
+                                        if !rhs_continues {
+                                            let rhs_text = line[j + 1..rhs_end].trim();
+                                            out.push_str(&format!(
+                                                "mod({group_operand}, {})",
+                                                float_wrap(rhs_text)
+                                            ));
+                                            i = rhs_end;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            // Group is the right operand: `lhs % (a < b)`.
+                            if eff_prev == Some('%') && !matches!(next, Some('*' | '/' | '%')) {
+                                if let Some(start) = mod_left_start(&out) {
+                                    let pct = out.trim_end().len() - 1;
+                                    let lhs = out[start..pct].trim().to_string();
+                                    out.truncate(start);
+                                    out.push_str(&format!(
+                                        "mod({}, {group_operand})",
+                                        float_wrap(&lhs)
+                                    ));
+                                    i = close + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        if ng > 0 {
+                            out.push_str(&format!("{conv}({}({}))", "!".repeat(ng), inner.trim()));
+                        } else {
+                            out.push_str(&format!("{conv}({})", inner.trim()));
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        match bytes[i] {
+            b'(' => {
+                let prev = line[..i].trim_end().chars().next_back();
+                let is_call = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+                frames.push(if is_call {
+                    CmpFrame::Call
+                } else {
+                    CmpFrame::Group
+                });
+            }
+            b'[' => frames.push(CmpFrame::Bracket),
+            b')' => {
+                if matches!(frames.last(), Some(CmpFrame::Call | CmpFrame::Group)) {
+                    frames.pop();
+                }
+            }
+            b']' => {
+                if matches!(frames.last(), Some(CmpFrame::Bracket)) {
+                    frames.pop();
+                }
+            }
+            _ => {}
+        }
+        let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&line[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
 }
 
 /// Scalar and vector widths an HLSL-style overload may mix.
@@ -623,10 +7387,15 @@ pub fn lax_builtin_overloads(source: &str) -> String {
     let mut defs = String::new();
     let mut routes = String::new();
     for &(name, arity) in FUNCTIONS {
-        let called = Regex::new(&format!(r"\b{name}\s*\("))
-            .map(|r| r.is_match(source))
-            .unwrap_or(false);
-        if !called {
+        let called = |spell: &str| {
+            Regex::new(&format!(r"\b{spell}\s*\("))
+                .map(|r| r.is_match(source))
+                .unwrap_or(false)
+        };
+        // `lerp` is the HLSL spelling of `mix` (the preamble aliases it), so a shader
+        // that only calls `lerp(...)` still needs the `tp_mix` overload set.
+        let lerp_called = name == "mix" && called("lerp");
+        if !called(name) && !lerp_called {
             continue;
         }
         let tp = format!("tp_{name}");
@@ -660,6 +7429,9 @@ pub fn lax_builtin_overloads(source: &str) -> String {
             ));
         }
         routes.push_str(&format!("#undef {name}\n#define {name} {tp}\n"));
+        if lerp_called {
+            routes.push_str(&format!("#undef lerp\n#define lerp {tp}\n"));
+        }
     }
     format!("{defs}{routes}")
 }
@@ -690,6 +7462,265 @@ mod tests {
     }
 
     #[test]
+    fn round18_index_ternary_bitwise_and_negation_conversions() {
+        let no_bools: HashSet<String> = HashSet::new();
+        // (14) Parenthesised comparison in an index bracket takes
+        // int(), not the float family.
+        assert_eq!(
+            convert_bool_rvalue("arr[(a < b)]", &no_bools, "float"),
+            "arr[int(a < b)]"
+        );
+        assert_eq!(
+            convert_bool_rvalue("arr[(a < b) + 1]", &no_bools, "float"),
+            "arr[int(a < b) + 1]"
+        );
+        // (15) Compound logical ternary conditions convert every
+        // float operand, parenthesised or not.
+        assert_eq!(
+            ternary_condition_bool("x = (outside && ready) ? a : b;", &no_bools),
+            "x = (bool(outside) && bool(ready)) ? a : b;"
+        );
+        assert_eq!(
+            ternary_condition_bool("x = outside && ready ? a : b;", &no_bools),
+            "x = bool(outside) && bool(ready) ? a : b;"
+        );
+        let bools: HashSet<String> = ["flag".to_string()].into_iter().collect();
+        assert_eq!(
+            ternary_condition_bool("x = (flag && ready) ? a : b;", &bools),
+            "x = (flag && bool(ready)) ? a : b;"
+        );
+        // (16) Negation after ==/!= with a parenthesised bool LHS
+        // stays bool (no float(!bool(h))).
+        for (line, expect_sub) in [
+            ("x = (a < b) == !h;", "== !bool(h)"),
+            ("x = (flag) == !h;", "== !bool(h)"),
+            ("x = (flag) != !h;", "!= !bool(h)"),
+        ] {
+            let out = negate_non_bool(line, &bools, None, "float", &[], &HashMap::new());
+            assert!(out.contains(expect_sub), "{line} -> {out}");
+            assert!(!out.contains("float(!bool(h))"), "{line} -> {out}");
+        }
+        // (17) Bitwise/shift compound assigns convert bool RHS like
+        // the arithmetic compounds (int target -> int(...)).
+        let decl_types: HashMap<String, &'static str> =
+            [("mask".to_string(), "int")].into_iter().collect();
+        assert_eq!(
+            bool_rvalue_conversion("mask &= flag;", &bools, &decl_types, false, "float", &[]),
+            "mask &= int(flag);"
+        );
+        assert_eq!(
+            bool_rvalue_conversion(
+                "mask <<= (a < b);",
+                &bools,
+                &decl_types,
+                false,
+                "float",
+                &[]
+            ),
+            "mask <<= int(a < b);"
+        );
+        assert_eq!(
+            bool_rvalue_conversion("mask |= flag;", &bools, &decl_types, false, "float", &[]),
+            "mask |= int(flag);"
+        );
+    }
+
+    #[test]
+    fn round19_call_args_bracket_comparison_shift_and_texture_conversions() {
+        let bools: HashSet<String> = ["flag".to_string()].into_iter().collect();
+        let no_bools: HashSet<String> = HashSet::new();
+        // (8) Inside a call, only the bare bool argument itself is
+        // blocked; arithmetic subexpressions in the arguments convert.
+        assert_eq!(
+            wrap_bare_bool_operands("f(flag)", &bools, "float"),
+            "f(flag)"
+        );
+        assert_eq!(
+            wrap_bare_bool_operands("f(flag * 2.0)", &bools, "float"),
+            "f(float(flag) * 2.0)"
+        );
+        assert_eq!(
+            wrap_bare_bool_operands("f(1.0, flag * 2.0)", &bools, "float"),
+            "f(1.0, float(flag) * 2.0)"
+        );
+        assert_eq!(
+            wrap_bare_bool_operands("f(arr[flag])", &bools, "float"),
+            "f(arr[int(flag)])"
+        );
+        // (15) Shift/bitwise neighbours are integral contexts.
+        assert_eq!(
+            wrap_bare_bool_operands("flag << 2", &bools, "float"),
+            "int(flag) << 2"
+        );
+        assert_eq!(
+            wrap_bare_bool_operands("2 << flag", &bools, "float"),
+            "2 << int(flag)"
+        );
+        assert_eq!(
+            wrap_bare_bool_operands("flag & 1", &bools, "int"),
+            "int(flag) & 1"
+        );
+        assert_eq!(
+            wrap_bare_bool_operands("flag | 2", &bools, "uint"),
+            "uint(flag) | 2"
+        );
+        // …while comparisons and logicals stay bool.
+        assert_eq!(
+            wrap_bare_bool_operands("flag < 2", &bools, "float"),
+            "flag < 2"
+        );
+        assert_eq!(
+            wrap_bare_bool_operands("flag && ok", &bools, "float"),
+            "flag && ok"
+        );
+        // (9) A parenthesised comparison with an arithmetic neighbour
+        // inside an index bracket takes int(), never float().
+        assert_eq!(
+            comparison_arithmetic("arr[float(a<b)+1]"),
+            "arr[float(a<b)+1]"
+        );
+        assert_eq!(
+            comparison_arithmetic("x = arr[(a < b) + 1];"),
+            "x = arr[int(a < b) + 1];"
+        );
+        assert_eq!(
+            comparison_arithmetic("x = arr[(a < b) % 2];"),
+            "x = arr[int(a < b) % 2];"
+        );
+        // Outside a bracket the float wrap is unchanged.
+        assert_eq!(
+            comparison_arithmetic("x = (a < b) * 2.0;"),
+            "x = float(a < b) * 2.0;"
+        );
+        // (10) Compound logical ternary: call/cast and negated operands.
+        assert_eq!(
+            ternary_condition_bool("x = f(a) && g(b) ? 1.0 : 0.0;", &no_bools),
+            "x = bool(f(a)) && bool(g(b)) ? 1.0 : 0.0;"
+        );
+        assert_eq!(
+            ternary_condition_bool("x = float(h) && ready ? 1.0 : 0.0;", &no_bools),
+            "x = bool(float(h)) && bool(ready) ? 1.0 : 0.0;"
+        );
+        assert_eq!(
+            ternary_condition_bool("x = float(!bool(h)) && ready ? 1.0 : 0.0;", &no_bools),
+            "x = bool(float(!bool(h))) && bool(ready) ? 1.0 : 0.0;"
+        );
+        assert_eq!(
+            ternary_condition_bool("x = !h && ready ? 1.0 : 0.0;", &no_bools),
+            "x = !bool(h) && bool(ready) ? 1.0 : 0.0;"
+        );
+        assert_eq!(
+            ternary_condition_bool("x = bool(h) && ready ? 1.0 : 0.0;", &no_bools),
+            "x = bool(h) && bool(ready) ? 1.0 : 0.0;"
+        );
+        // (11) Scalar fragment varying against a wider vertex varying.
+        let vert = "varying vec4 v_X;\n";
+        let frag = "varying float v_X;\nvoid main() { x = v_X; }\n";
+        let out = localize_fragment_varyings(vert, frag);
+        assert!(out.contains("vec4 v_X;"), "{out}");
+        assert!(out.contains("tp_local_v_X = v_X.x;"), "{out}");
+        // (12) uint/bvec/bool vector declarations truncate like intN.
+        let widths: HashMap<String, usize> = [("v4".to_string(), 4usize)].into_iter().collect();
+        assert_eq!(
+            convert_vector_statement("uint2 m = v4;", &widths, &HashMap::new()),
+            "uint2 m = v4.xy;"
+        );
+        assert_eq!(
+            convert_vector_statement("bvec3 m = v4;", &widths, &HashMap::new()),
+            "bvec3 m = v4.xyz;"
+        );
+        assert_eq!(
+            convert_vector_statement("uint3 m = 1;", &HashMap::new(), &HashMap::new()),
+            "uint3 m = uvec3(1);"
+        );
+        // (14) Texture samples truncate to vec2/vec3 targets; call
+        // interiors (the sampler/uv operands) stay verbatim.
+        let widths: HashMap<String, usize> = [("c".to_string(), 3usize)].into_iter().collect();
+        assert_eq!(
+            convert_vector_statement("vec3 c = texture(s, uv);", &widths, &HashMap::new()),
+            "vec3 c = texture(s, uv).xyz;"
+        );
+        assert_eq!(
+            convert_vector_statement("vec2 c = texture(s, uv);", &widths, &HashMap::new()),
+            "vec2 c = texture(s, uv).xy;"
+        );
+        assert_eq!(
+            convert_vector_statement("c = texture(s, uv);", &widths, &HashMap::new()),
+            "c = texture(s, uv).xyz;"
+        );
+        assert_eq!(
+            convert_vector_statement("c.xy = texture(s, uv);", &widths, &HashMap::new()),
+            "c.xy = texture(s, uv).xy;"
+        );
+        assert_eq!(
+            convert_vector_statement("vec4 c = texture(s, uv);", &widths, &HashMap::new()),
+            "vec4 c = texture(s, uv);"
+        );
+        assert_eq!(
+            convert_vector_statement("vec3 c = texture(s, uv) * 2.0;", &widths, &HashMap::new()),
+            "vec3 c = texture(s, uv).xyz * 2.0;"
+        );
+        assert_eq!(
+            convert_vector_statement("vec3 c = texture(tex, uv).xyzw;", &widths, &HashMap::new()),
+            "vec3 c = texture(tex, uv).xyz;"
+        );
+    }
+
+    #[test]
+    fn round19_nonconstant_custom_struct_types() {
+        // (13) A struct/custom-typed variable makes a const initializer
+        // non-constant (it becomes a plain declaration).
+        let out = fixup_hlsl_source(
+            "struct S { float x; };\nfloat f(S s) { const float k = s.x; return k; }\n",
+        );
+        assert!(out.contains("float k = s.x;"), "{out}");
+        assert!(!out.contains("const float k"), "{out}");
+        let out = fixup_hlsl_source("float f(S s) { const float k = s.x; return k; }\n");
+        assert!(out.contains("float k = s.x;"), "{out}");
+        // A genuinely constant initializer stays const.
+        let out = fixup_hlsl_source("const float k = 1.0;\nfloat f() { return k; }\n");
+        assert!(
+            !out.contains("float k = 1.0;") || out.contains("const float k"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn round18_int_vector_decl_varying_spellings_and_struct_main() {
+        // (18) int2/3/4 declarations truncate wider operands and
+        // scalar-init through ivecN.
+        let widths: HashMap<String, usize> = [("v4".to_string(), 4usize)].into_iter().collect();
+        assert_eq!(
+            convert_vector_statement("int3 v = v4;", &widths, &HashMap::new()),
+            "int3 v = v4.xyz;"
+        );
+        assert_eq!(
+            convert_vector_statement("int2 v = 1;", &HashMap::new(), &HashMap::new()),
+            "int2 v = ivec2(1);"
+        );
+        // (19) float4 vertex vs float2 fragment varying localizes
+        // with the wider vertex type.
+        let vert = "varying float4 v_X;\n";
+        let frag = "varying float2 v_X;\nvoid main() { v_X = v_X; }\n";
+        let out = localize_fragment_varyings(vert, frag);
+        assert!(out.contains("float4 v_X;"), "{out}");
+        assert!(out.contains("tp_local_v_X = v_X.xy;"), "{out}");
+        // (20) Negated parenthesised for-loop bound converts inside
+        // the negation.
+        assert_eq!(
+            for_loop_int_bounds("for (int i = 0; !(i >= limit); i++) {"),
+            "for (int i = 0; !(i >= int(limit)); i++) {"
+        );
+        // (21) A struct field named main is not renamed (its .main
+        // accesses already were preserved); a local main still is.
+        let body = "struct S { float main; };\nvoid main() { vec2 main = uv; float s = obj.main + main.x; }\n";
+        let out = fixup_hlsl_source(body);
+        assert!(out.contains("float main;"), "{out}");
+        assert!(out.contains("obj.main"), "{out}");
+        assert!(out.contains("tp_main_var"), "{out}");
+    }
+
+    #[test]
     fn float_loop_bounds_are_cast_to_int() {
         assert_eq!(
             for_loop_int_bounds("\t\tfor (int i = -iterations; i <= iterations; i++){"),
@@ -699,6 +7730,92 @@ mod tests {
             for_loop_int_bounds("for (int i = 0; i < 8; i++) {"),
             "for (int i = 0; i < 8; i++) {"
         );
+    }
+
+    #[test]
+    fn for_loop_bound_stops_at_logical_operators() {
+        assert_eq!(
+            for_loop_int_bounds("for (int i = 0; i <= radius && flag; i++) {"),
+            "for (int i = 0; i <= int(radius) && flag; i++) {"
+        );
+        assert_eq!(
+            for_loop_int_bounds("for (int i = -r; i < limit || done; i++) {"),
+            "for (int i = int(-r); i < int(limit) || done; i++) {"
+        );
+    }
+
+    #[test]
+    fn const_depending_on_a_macro_converted_const_becomes_a_macro() {
+        let out = fixup_hlsl_source(
+            "uniform float u_strength;\nconst float k = -u_strength * 0.1;\nconst float inv = 1.0 / k;\n",
+        );
+        assert!(out.contains("#define k (-u_strength * 0.1)"), "{out}");
+        assert!(out.contains("#define inv (1.0 / k)"), "{out}");
+        assert!(!out.contains("const float inv"), "{out}");
+    }
+
+    #[test]
+    fn matrices_have_no_vector_width() {
+        assert_eq!(type_width("mat4"), 0);
+        assert_eq!(type_width("mat2"), 0);
+        assert_eq!(type_width("vec4"), 4);
+        assert_eq!(type_width("ivec3"), 3);
+    }
+
+    #[test]
+    fn compound_assignment_wraps_only_the_comparison_subexpression() {
+        let out = fixup_hlsl_source(
+            "v *= x > 0.0 ? vec2(1.0) : vec2(0.0);\nw *= (a < b) * vec2(2.0);\nbar *= x > 0.0 && x < 1.0;\n",
+        );
+        // A ternary condition must stay bool: `float(x > 0.0) ? ...` would be invalid.
+        assert!(
+            out.contains("v *= x > 0.0 ? vec2(1.0) : vec2(0.0);"),
+            "{out}"
+        );
+        assert!(out.contains("w *= float(a < b) * vec2(2.0);"), "{out}");
+        assert!(out.contains("bar *= float(x > 0.0 && x < 1.0);"), "{out}");
+    }
+
+    #[test]
+    fn negation_after_equality_is_a_condition_not_a_value() {
+        let out = fixup_hlsl_source("x = a == !h;\ny = b != !h;\n");
+        // `a`/`b` are not known bools, so the negation is a float value.
+        assert!(out.contains("a == float(!bool(h))"), "{out}");
+        assert!(out.contains("b != float(!bool(h))"), "{out}");
+        // Against a known-bool LHS it stays a bool condition operand.
+        let out = fixup_hlsl_source("bool flag;\nx = flag == !h;\n");
+        assert!(out.contains("flag == !bool(h)"), "{out}");
+    }
+
+    #[test]
+    fn ternary_after_index_open_bracket_gets_a_bool() {
+        let bools: HashSet<String> = HashSet::new();
+        assert_eq!(
+            ternary_condition_bool("x = arr[flag ? 0 : 1];", &bools),
+            "x = arr[bool(flag) ? 0 : 1];"
+        );
+    }
+
+    #[test]
+    fn localized_globals_come_after_version_and_alias_defines() {
+        let frag = "#version 330\n#define float2 vec2\nvarying float2 v_TexCoord;\nvoid main() {\n\tv_TexCoord.y = 1.0;\n}\n";
+        let out = localize_fragment_varyings("", frag);
+        let version_at = out.find("#version 330").expect("version");
+        let define_at = out.find("#define float2 vec2").expect("alias define");
+        let global_at = out.find("float2 tp_local_v_TexCoord;").expect("global");
+        assert!(version_at < define_at && define_at < global_at, "{out}");
+        assert!(out.starts_with("#version 330\n"), "{out}");
+    }
+
+    #[test]
+    fn lerp_calls_generate_mix_overloads() {
+        let out = lax_builtin_overloads("x = lerp(a, b, t);");
+        assert!(
+            out.contains("vec3 tp_mix(vec4 a0, vec3 a1, float a2)"),
+            "{out}"
+        );
+        assert!(out.contains("#define mix tp_mix"), "{out}");
+        assert!(out.contains("#define lerp tp_mix"), "{out}");
     }
 
     #[test]
@@ -856,6 +7973,140 @@ mod tests {
     }
 
     #[test]
+    fn double_negation_keeps_its_polarity() {
+        let out = fixup_hlsl_source("if (!!h) {}\nv = vec2(h, !!h);\nx = a != b;\n");
+        assert!(out.contains("if (bool(h)) {}"), "{out}");
+        assert!(out.contains("vec2(h, float(bool(h)))"), "{out}");
+        assert!(out.contains("a != b"), "{out}");
+    }
+
+    #[test]
+    fn comparison_results_convert_for_all_arithmetic_operators() {
+        let out =
+            fixup_hlsl_source("x = (a < b) + 1.0;\ny = 2.0 - (c >= d);\nz = (e == f) / 2.0;\n");
+        assert!(out.contains("float(a < b) + 1.0"), "{out}");
+        assert!(out.contains("2.0 - float(c >= d)"), "{out}");
+        assert!(out.contains("float(e == f) / 2.0"), "{out}");
+    }
+
+    #[test]
+    fn integer_vector_widths_are_recorded_and_truncated() {
+        let out =
+            fixup_hlsl_source("varying ivec4 v_P;\nivec2 k = v_P;\nivec2 m = 0;\nvec2 f = v_P;\n");
+        assert!(out.contains("ivec2 k = v_P.xy;"), "{out}");
+        assert!(out.contains("ivec2 m = ivec2(0);"), "{out}");
+        assert!(out.contains("vec2 f = v_P.xy;"), "{out}");
+    }
+
+    #[test]
+    fn localized_varying_globals_precede_helper_functions() {
+        let frag = "varying vec2 v_TexCoord;\nfloat shade() { return tp_local_v_TexCoord.x; }\nvoid main() {\n\tv_TexCoord.y = 1.0;\n}\n";
+        // The helper above only compiles if the global is declared before it; the local
+        // rename inside `shade` is produced by referencing the pre-renamed name here.
+        let out = localize_fragment_varyings("", frag);
+        let global_at = out.find("vec2 tp_local_v_TexCoord;").expect("global");
+        let helper_at = out.find("float shade()").expect("helper");
+        assert!(global_at < helper_at, "{out}");
+    }
+
+    #[test]
+    fn negation_is_target_typed_for_decls_assignments_and_returns() {
+        let out = fixup_hlsl_source(
+            "const bool b = !h;\nbool flag;\nflag = !h;\nfloat xf = !h;\nfloat ff(float h) { return !h; }\nbool gf(float h) { return !h; }\n",
+        );
+        // `h` is a parameter: the global const initializer is not a
+        // constant expression, so it converts (to a macro at global scope,
+        // the existing global-const conversion) instead of staying `const`.
+        assert!(out.contains("#define b (!h)"), "{out}");
+        assert!(out.contains("flag = !bool(h);"), "{out}");
+        assert!(out.contains("float xf = float(!bool(h));"), "{out}");
+        assert!(out.contains("return float(!bool(h));"), "{out}");
+        assert!(out.contains("return !bool(h);"), "{out}");
+    }
+
+    #[test]
+    fn negation_stays_bool_in_index_and_nested_condition_contexts() {
+        let out = fixup_hlsl_source("x = arr[!i];\nif((!h)) {}\nx = (!h) ? a : b;\n");
+        // GLSL indices are int, so the index negation converts to int
+        // (conditions still stay in bool form).
+        assert!(out.contains("arr[int(!bool(i))]"), "{out}");
+        assert!(out.contains("if((!bool(h))) {}"), "{out}");
+        assert!(out.contains("x = (!bool(h)) ? a : b;"), "{out}");
+    }
+
+    #[test]
+    fn ternary_conditions_cover_paren_member_and_index_forms() {
+        let bools: HashSet<String> = HashSet::new();
+        assert_eq!(
+            ternary_condition_bool("x = (flag) ? a : b;", &bools),
+            "x = (bool(flag)) ? a : b;"
+        );
+        assert_eq!(
+            ternary_condition_bool("x = v.x ? a : b;", &bools),
+            "x = bool(v.x) ? a : b;"
+        );
+        assert_eq!(
+            ternary_condition_bool("x = arr[i] ? a : b;", &bools),
+            "x = bool(arr[i]) ? a : b;"
+        );
+        // A call result is the condition, not its argument: a bare call
+        // condition wraps whole in `bool(...)` (valid for float/int/bool
+        // returns), never its argument.
+        assert_eq!(
+            ternary_condition_bool("x = f(flag) ? a : b;", &bools),
+            "x = bool(f(flag)) ? a : b;"
+        );
+        let bools: HashSet<String> = ["flag".to_string()].into_iter().collect();
+        assert_eq!(
+            ternary_condition_bool("x = (flag) ? a : b;", &bools),
+            "x = (flag) ? a : b;"
+        );
+    }
+
+    #[test]
+    fn compound_ternary_wraps_mismatched_bool_branches_individually() {
+        let out = fixup_hlsl_source(
+            "bool flag;\nv *= c ? a < b : 0.0;\nw *= c ? !(a < b) : !(d < e);\nu *= c ? flag : 1.0;\nz *= float(c ? a < b : 0.0);\n",
+        );
+        assert!(out.contains("v *= bool(c) ? float(a < b) : 0.0;"), "{out}");
+        assert!(
+            out.contains("w *= float(bool(c) ? !(a < b) : !(d < e));"),
+            "{out}"
+        );
+        assert!(out.contains("u *= bool(c) ? float(flag) : 1.0;"), "{out}");
+        assert!(out.contains("z *= bool(c) ? float(a < b) : 0.0;"), "{out}");
+    }
+
+    #[test]
+    fn scalar_decls_and_inline_statements_truncate() {
+        let out = fixup_hlsl_source(
+            "varying vec4 color;\nfloat x = color;\nfloat y = color.xy;\nfloat z = color.zw;\nvoid main() { float q = color; bar *= a > 0.0 && b < 1.0; }\n",
+        );
+        assert!(out.contains("float x = color.x;"), "{out}");
+        assert!(out.contains("float y = color.x;"), "{out}");
+        assert!(out.contains("float z = color.z;"), "{out}");
+        assert!(out.contains("{ float q = color.x;"), "{out}");
+        assert!(out.contains("bar *= float(a > 0.0 && b < 1.0);"), "{out}");
+    }
+
+    #[test]
+    fn shifts_are_not_comparisons_and_modulo_converts() {
+        let out = fixup_hlsl_source("x = (a << b) * 2.0;\ny = (a < b) % 2.0;\n");
+        assert!(out.contains("x = (a << b) * 2.0;"), "{out}");
+        // A comparison group next to `%` rewrites to `mod()` with typed
+        // operands (`int(a < b) % 2.0` would still be invalid GLSL).
+        assert!(out.contains("y = mod(float(a < b), float(2.0));"), "{out}");
+    }
+
+    #[test]
+    fn loop_bounds_convert_inside_preserved_parens() {
+        assert_eq!(
+            for_loop_int_bounds("for (int i = 0; i < 8 && (i >= min || flag); i++) {"),
+            "for (int i = 0; i < 8 && (i >= int(min) || flag); i++) {"
+        );
+    }
+
+    #[test]
     fn lax_overloads_cover_mixed_widths_and_only_called_functions() {
         let out = lax_builtin_overloads("x = mix(a, b, t);");
         assert!(
@@ -867,5 +8118,889 @@ mod tests {
         let step = lax_builtin_overloads("v = step(a, 1);");
         assert!(step.contains("vec2 tp_step(vec2 a0, int a1)"), "{step}");
         assert!(step.contains("float tp_step(int a0, float a1)"), "{step}");
+    }
+
+    #[test]
+    fn round8_const_plain_bool_negation_and_midline_conversions() {
+        // Const declarators end at the first semicolon; following statements survive.
+        let out =
+            fixup_hlsl_source("uniform float u_x;\nconst float a = u_x; float b = a + 1.0;\n");
+        assert!(out.contains("#define a (u_x)"), "{out}");
+        assert!(out.contains("float b = a + 1.0;"), "{out}");
+        assert!(!out.contains("(u_x); float b = a + 1.0)"), "{out}");
+        // Plain assignments/declarations and compound `/=` / parenthesised
+        // RHS get the HLSL bool->float conversion; a bool target keeps bool.
+        let out = fixup_hlsl_source(
+            "bool flag;\nfloat x = flag * 2.0;\ny = (flag && ok) * 2.0;\nbar /= flag;\nbaz *= (flag);\nbool b = flag && ok;\n",
+        );
+        assert!(out.contains("float x = float(flag) * 2.0;"), "{out}");
+        assert!(out.contains("y = float(flag && ok) * 2.0;"), "{out}");
+        assert!(out.contains("bar /= float(flag);"), "{out}");
+        assert!(out.contains("baz *= (float(flag));"), "{out}");
+        assert!(out.contains("bool b = flag && ok;"), "{out}");
+        // Parenthesised negation operands convert target-typed.
+        let out = fixup_hlsl_source(
+            "bool flag;\nfloat x = !(a < b);\nbool b = !(flag);\nif (!(a < b)) {}\n",
+        );
+        assert!(out.contains("float x = float(!(a < b));"), "{out}");
+        assert!(out.contains("bool b = !(flag);"), "{out}");
+        assert!(out.contains("if (!(a < b)) {}"), "{out}");
+        // For-loop bounds: mid-line anchoring and `==` bounds.
+        assert_eq!(
+            for_loop_int_bounds("if (c) for (int i = 0; i == r; i++) {"),
+            "if (c) for (int i = 0; i == int(r); i++) {"
+        );
+        // Sampled scalars on multi-statement lines take `.x` at their own
+        // call end, not the last `)` on the line.
+        let out = fixup_hlsl_source("float x = texture(t, uv); y = f(z);\n");
+        assert!(out.contains("float x = texture(t, uv).x;"), "{out}");
+        assert!(out.contains("y = f(z);"), "{out}");
+        // Mid-line vector declarations are recorded.
+        let widths = vector_widths("void m() { vec3 a; x = 1.0; vec2 b, c; }\n");
+        assert_eq!(widths.get("a"), Some(&3), "{widths:?}");
+        assert_eq!(widths.get("b"), Some(&2), "{widths:?}");
+        assert_eq!(widths.get("c"), Some(&2), "{widths:?}");
+    }
+
+    #[test]
+    fn round10_alias_main_int_targets_and_braceless_conversions() {
+        // Unsized-array alias: trailing text after the first `;` survives.
+        let out = fixup_hlsl_source("\tfloat spectrum[] = g_S; float y = 1.0;\n");
+        assert!(out.contains("#define spectrum g_S"), "{out}");
+        assert!(out.contains("float y = 1.0;"), "{out}");
+        // Compact one-liner: locals named `main` rename, the signature stays.
+        let out = fixup_hlsl_source("void main() { vec2 main = uv; float d = length(main); }\n");
+        assert!(out.contains("void main()"), "{out}");
+        assert!(out.contains("vec2 tp_main_var = uv;"), "{out}");
+        assert!(out.contains("length(tp_main_var)"), "{out}");
+        // Target-typed bool conversion: int/uint targets take int()/uint().
+        let out = fixup_hlsl_source("bool flag;\nint x = flag * 2;\nuint y = flag + 1;\n");
+        assert!(out.contains("int x = int(flag) * 2;"), "{out}");
+        assert!(out.contains("uint y = uint(flag) + 1;"), "{out}");
+        // Grouped continuators and last parameters carry their declared type.
+        let out = fixup_hlsl_source("bool flag;\nint a, b;\nb = flag * 2;\n");
+        assert!(out.contains("b = int(flag) * 2;"), "{out}");
+        let out = fixup_hlsl_source("bool flag;\nvoid g(uint q) { q = flag * 2; }\n");
+        assert!(out.contains("q = uint(flag) * 2;"), "{out}");
+        // Negation typing follows int targets (declared and assigned).
+        let out = fixup_hlsl_source("int x = !h;\nint y;\ny = !h;\nuint z = !h;\n");
+        assert!(out.contains("int x = int(!bool(h));"), "{out}");
+        assert!(out.contains("y = int(!bool(h));"), "{out}");
+        assert!(out.contains("uint z = uint(!bool(h));"), "{out}");
+        // `&&`/`||`-only groups are bool-producing in arithmetic.
+        let out = fixup_hlsl_source("x = (a && b) * 2.0;\n");
+        assert!(out.contains("x = float(a && b) * 2.0;"), "{out}");
+        // Mid-line const after a brace-less substatement prefix.
+        let out =
+            fixup_hlsl_source("uniform float u;\nvoid main() { if (c) const float k = u; }\n");
+        assert!(out.contains("if (c)"), "{out}");
+        assert!(out.contains("float k = u;"), "{out}");
+        // Sampled `.x` for a brace-less substatement assignment.
+        let out = fixup_hlsl_source(
+            "varying vec4 color;\nfloat v;\nvoid main() { if (c) v = texture(t, uv); }\n",
+        );
+        assert!(out.contains("v = texture(t, uv).x;"), "{out}");
+    }
+
+    #[test]
+    fn round11_alias_midline_braceless_decl_types_and_member_main() {
+        // Alias after a `{` boundary, with trailing statements preserved.
+        let out = fixup_hlsl_source("void main() { float spectrum[] = g_S; float y = 1.0; }\n");
+        assert!(out.contains("#define spectrum g_S"), "{out}");
+        assert!(out.contains("float y = 1.0;"), "{out}");
+        // Two aliases on one line both convert.
+        let out = fixup_hlsl_source("float a[] = g_A; float b[] = g_B;\n");
+        assert!(out.contains("#define a g_A"), "{out}");
+        assert!(out.contains("#define b g_B"), "{out}");
+        // Brace-less alias: the header keeps its own (empty) body.
+        let out = fixup_hlsl_source("void m() { if (c) float s[] = g_S; y = 1.0; }\n");
+        assert!(out.contains("if (c) {}"), "{out}");
+        assert!(out.contains("#define s g_S"), "{out}");
+        assert!(out.contains("y = 1.0;"), "{out}");
+        // Grouped continuators split across lines + brace-less decls carry
+        // their declared int type into bool/negation target typing.
+        let out = fixup_hlsl_source("bool flag;\nint a,\n b;\nb = flag * 2;\n");
+        assert!(out.contains("b = int(flag) * 2;"), "{out}");
+        let out = fixup_hlsl_source("bool flag;\nvoid m() { if (c) int q = flag * 2; }\n");
+        assert!(out.contains("int q = int(flag) * 2;"), "{out}");
+        let out = fixup_hlsl_source("void m() { if (c) int q = !h; }\n");
+        assert!(out.contains("int q = int(!bool(h));"), "{out}");
+        let out = fixup_hlsl_source("void m() { else_dummy = 0; }\nint r = !h;\n");
+        assert!(out.contains("int r = int(!bool(h));"), "{out}");
+        // Double-parenthesised &&-only group is bool-producing.
+        let out = fixup_hlsl_source("x = ((a && b)) * 2.0;\n");
+        assert!(
+            out.contains("float((a && b))") || out.contains("float(a && b)"),
+            "{out}"
+        );
+        // Brace-less const after `else` / `for (…)` headers.
+        let out = fixup_hlsl_source(
+            "uniform float u;\nvoid main() { if (c) x = 1.0; else const float k = u; }\n",
+        );
+        assert!(out.contains("float k = u;"), "{out}");
+        let out = fixup_hlsl_source(
+            "uniform float u;\nvoid main() { for (i = 0; i < 3; i++) const float k = u; }\n",
+        );
+        assert!(out.contains("float k = u;"), "{out}");
+        // Sampled `.x` after `else` too.
+        let out = fixup_hlsl_source(
+            "float v;\nvoid main() { if (c) x = 1.0; else v = texture(t, uv); }\n",
+        );
+        assert!(out.contains("v = texture(t, uv).x;"), "{out}");
+        // Member named `main` is not the renamed local.
+        let out = fixup_hlsl_source(
+            "void main() { vec2 main = uv; float d = obj.main + length(main); }\n",
+        );
+        assert!(out.contains("obj.main"), "{out}");
+        assert!(out.contains("length(tp_main_var)"), "{out}");
+        assert!(out.contains("void main()"), "{out}");
+    }
+
+    #[test]
+    fn round12_grouped_bools_zero_bool_and_int_targets() {
+        // Grouped bool continuators are known bools (whole-body scan).
+        let out = fixup_hlsl_source("bool a, b;\nfloat x = b * 2.0;\n");
+        assert!(out.contains("float(b)"), "{out}");
+        let out = fixup_hlsl_source("bool a,\n b;\nfloat x = b * 2.0;\n");
+        assert!(out.contains("float(b)"), "{out}");
+        // Zero declared bool variables: comparison rvalues still convert,
+        // in the target family.
+        let out = fixup_hlsl_source("float x = a > b;\n");
+        assert!(out.contains("float x = float(a > b);"), "{out}");
+        let out = fixup_hlsl_source("int x = a > b;\n");
+        assert!(out.contains("int x = int(a > b);"), "{out}");
+        let out = fixup_hlsl_source("uint x = a > b;\n");
+        assert!(out.contains("uint x = uint(a > b);"), "{out}");
+        // Brace-less return negation is return-typed.
+        let out = fixup_hlsl_source("float f() { if (c) return !h; }\n");
+        assert!(out.contains("return float(!bool(h))"), "{out}");
+        let out = fixup_hlsl_source("float f() { else return !h; }\n");
+        assert!(out.contains("return float(!bool(h))"), "{out}");
+    }
+
+    #[test]
+    fn round12_const_rescan_vector_prefixes_and_whole_body_scans() {
+        // Multiple consts on one line: the trailing const rescans and
+        // converts (global -> #define, in place).
+        let out =
+            fixup_hlsl_source("uniform float u;\nconst float a = u;\nconst float b = u * 2.0;\n");
+        assert!(out.contains("#define a (u)"), "{out}");
+        assert!(out.contains("#define b (u * 2.0)"), "{out}");
+        let out =
+            fixup_hlsl_source("uniform float u;\nconst float a = u; const float b = u * 2.0;\n");
+        assert!(out.contains("#define a (u)"), "{out}");
+        assert!(out.contains("#define b (u * 2.0)"), "{out}");
+        // Local multi-const line stays local (depth from the opening brace
+        // on the same line carries to the trailing const).
+        let out = fixup_hlsl_source(
+            "uniform float u;\nvoid main() { const float a = u; const float b = u * 2.0; }\n",
+        );
+        assert!(out.contains("float a = u;"), "{out}");
+        assert!(out.contains("float b = u * 2.0;"), "{out}");
+        assert!(!out.contains("#define b"), "{out}");
+        // Generic vector-statement conversions after `)`/`else` prefixes.
+        let out = fixup_hlsl_source("vec4 w;\nvoid main() { if (c) vec2 d = w; }\n");
+        assert!(
+            out.contains("vec2 d = w.xy;") || out.contains("vec2 d = w.x"),
+            "{out}"
+        );
+        let out = fixup_hlsl_source("vec4 w;\nvec2 d;\nvoid main() { if (c) d = w; }\n");
+        assert!(out.contains("d = w.xy;"), "{out}");
+        // vector_widths whole-body: a declarator split across lines records.
+        let widths = vector_widths("vec2 a,\n b;\n");
+        assert_eq!(widths.get("a"), Some(&2));
+        assert_eq!(widths.get("b"), Some(&2));
+        // uniform_names sees a second declaration on the same line.
+        let names = uniform_names("uniform float a; uniform float b;\n");
+        assert!(names.contains("a") && names.contains("b"), "{names:?}");
+        // ...so a const depending on the second uniform is non-constant and
+        // becomes a macro rather than staying a broken const.
+        let out = fixup_hlsl_source("uniform float a; uniform float b;\nconst float k = b;\n");
+        assert!(out.contains("#define k (b)"), "{out}");
+    }
+
+    #[test]
+    fn round14_alias_const_rescan_bool_returns_brackets_and_for_init() {
+        // Alias pass emits `#define` on its own line: a const later on the
+        // same source line must still rescan and convert per segment.
+        let out =
+            fixup_hlsl_source("uniform float u;\nfloat al[] = g_Arr; const float k = u * 2.0;\n");
+        assert!(out.contains("#define al g_Arr"), "{out}");
+        assert!(out.contains("#define k (u * 2.0)"), "{out}");
+        // Bool-family grouped parameters are known bools: the bvec3
+        // continuator converts like a bool continuator.
+        let out = fixup_hlsl_source("float f(bvec3 m, flag) { return flag * 2.0; }\n");
+        assert!(out.contains("float(flag)"), "{out}");
+        let out =
+            fixup_hlsl_source("float f(bvec3 m, flag) { return m.x; }\nfloat x = flag * 2.0;\n");
+        assert!(out.contains("float x = float(flag) * 2.0;"), "{out}");
+        // Bare-bool conversion in returns, typed by the enclosing function.
+        let out = fixup_hlsl_source("bool flag;\nfloat f() { return flag * 2.0; }\n");
+        assert!(out.contains("return float(flag) * 2.0;"), "{out}");
+        let out = fixup_hlsl_source("bool flag;\nfloat arr[4];\nint g() { return arr[flag]; }\n");
+        assert!(out.contains("return arr[int(flag)];"), "{out}");
+        // Bool-producing bracket indices convert to int.
+        let out = fixup_hlsl_source("float arr[4];\nint x = arr[a && b];\nint y = arr[x > y];\n");
+        assert!(out.contains("arr[int(a && b)]"), "{out}");
+        assert!(out.contains("arr[int(x > y)]"), "{out}");
+        // Grouped for-init: every declarator wraps.
+        let out = fixup_hlsl_source("for (int i = lo, j = hi; i < n; i++) {}\n");
+        assert!(out.contains("int i = int(lo), j = int(hi)"), "{out}");
+        // Exponent-sign LHS of a modulo survives whole in the group rewrite.
+        let out = comparison_arithmetic("1e-3 % (a < b)");
+        assert!(out.contains("mod(float(1e-3)"), "{out}");
+        // Negations inside consumed call/index chains convert.
+        let out = negate_non_bool(
+            "float x = !f(!h);",
+            &HashSet::new(),
+            None,
+            "float",
+            &[],
+            &HashMap::new(),
+        );
+        assert!(!out.contains("f(!h)"), "{out}");
+        let out = negate_non_bool(
+            "float x = !arr[!i];",
+            &HashSet::new(),
+            None,
+            "float",
+            &[],
+            &HashMap::new(),
+        );
+        assert!(!out.contains("[!i]"), "{out}");
+        // Non-constant scan sees grouped bvec/matrix declarators: a const
+        // depending on a grouped matrix continuator converts to a macro.
+        let out = fixup_hlsl_source("mat4 a, b;\nconst float k = b[0][0];\n");
+        assert!(out.contains("#define k (b[0][0])"), "{out}");
+    }
+
+    #[test]
+    fn round16_ternary_target_family_qualified_headers_and_paren_unwrap() {
+        // Mismatched ternary branches convert in the target family, so
+        // the branches unify (`uint(a < b)` beside `0u`, not `float(...)`).
+        let out = fixup_hlsl_source("void f() { uint x; x = c ? a < b : 0u; }");
+        assert!(out.contains("uint(a < b)"), "{out}");
+        assert!(!out.contains("float(a < b) : 0u"), "{out}");
+        let out = fixup_hlsl_source("void f() { int x; x = c ? a < b : 0; }");
+        assert!(out.contains("int(a < b)"), "{out}");
+        // `inline`/`extern` qualified headers track the return type.
+        let out = fixup_hlsl_source("inline bool f() { return !(a < b); }");
+        assert!(out.contains("return !(a < b);"), "{out}");
+        let out = fixup_hlsl_source("inline float f() { return !h; }");
+        assert!(out.contains("return float(!bool(h));"), "{out}");
+        let out = fixup_hlsl_source("extern bool f() { return !h; }");
+        assert!(out.contains("return !bool(h);"), "{out}");
+        // Doubly-parenthesised comparisons convert in arithmetic
+        // contexts the inner group alone cannot reach (call args,
+        // expression statements), like the logical analogue.
+        let out = fixup_hlsl_source("void f() { g(((a < b)) * 2.0); }");
+        assert!(out.contains("float((a < b)) * 2.0"), "{out}");
+        let out = fixup_hlsl_source("void f() { ((a < b)) * 2.0; }");
+        assert!(out.contains("float((a < b)) * 2.0"), "{out}");
+    }
+
+    #[test]
+    fn round20_comparison_guard_bool_index_grouped_varying_and_const_arrays() {
+        // (20) Arithmetic neighbour outside a parenthesised comparison
+        // must not rescue its operands into float().
+        let out = fixup_hlsl_source("bool ready;\nbool flag;\nfloat x = (ready == flag) * 2.0;\n");
+        assert!(out.contains("float(ready == flag) * 2.0"), "{out}");
+        assert!(!out.contains("float(flag)"), "{out}");
+        // (21) A bool index inside a wrapped bool chain converts too.
+        let out = fixup_hlsl_source("bool flags[4];\nbool flag;\nfloat x = flags[flag] * 2.0;\n");
+        assert!(out.contains("float(flags[int(flag)]) * 2.0"), "{out}");
+        // (22) Grouped varying declarators localize per name.
+        let out = localize_fragment_varyings(
+            "varying vec4 v_A;\nvarying vec4 v_B;\n",
+            "varying vec2 v_A, v_B;\nvoid main() { v_A = v_B; v_B = v_A; }\n",
+        );
+        assert!(out.contains("vec2 tp_local_v_A;"), "{out}");
+        assert!(out.contains("vec2 tp_local_v_B;"), "{out}");
+        assert!(out.contains("tp_local_v_A = v_A.xy;"), "{out}");
+        assert!(out.contains("tp_local_v_B = v_B.xy;"), "{out}");
+        // (26) Declaration-line test is word-boundary: the v_Tex write
+        // must not rewrite v_TexCoord's declaration type.
+        let out = localize_fragment_varyings(
+            "varying vec4 v_TexCoord;\n",
+            "varying vec2 v_Tex;\nvarying vec2 v_TexCoord;\nvoid main() { v_Tex = v_TexCoord; }\n",
+        );
+        assert!(out.contains("varying vec2 v_Tex;"), "{out}");
+        assert!(out.contains("varying vec4 v_TexCoord;"), "{out}");
+        assert!(
+            out.contains("tp_local_v_TexCoord = v_TexCoord.xy;"),
+            "{out}"
+        );
+        // (23) Array const declarators convert (brace-aware splitting)
+        // by dropping `const`: a `#define w[3]` macro name would break
+        // every `w[i]` use, so globals emit a plain declaration too.
+        let out = fixup_hlsl_source("uniform float u_x;\nconst float w[3] = {u_x, 1.0, 2.0};\n");
+        assert!(out.contains("float w[3] = {u_x, 1.0, 2.0};"), "{out}");
+        assert!(!out.contains("#define w[3]"), "{out}");
+        assert!(!out.contains("const float w[3]"), "{out}");
+        let out = fixup_hlsl_source(
+            "uniform float u_x;\nvoid main() { const float w[3] = {u_x, 1.0, 2.0}; }\n",
+        );
+        assert!(out.contains("float w[3] = {u_x, 1.0, 2.0};"), "{out}");
+        assert!(!out.contains("const float w[3]"), "{out}");
+    }
+
+    #[test]
+    fn round20_struct_main_scope_numeric_defines_and_loop_forms() {
+        // (24) A local `main` after a same-line struct closes renames;
+        // the struct field itself stays.
+        let out = fixup_hlsl_source("struct S{float main;}; void main(){vec2 main=uv;}\n");
+        assert!(out.contains("float main;"), "{out}");
+        assert!(out.contains("vec2 tp_main_var = uv;"), "{out}");
+        assert!(!out.contains("vec2 main ="), "{out}");
+        // (25) Numeric defines with exponents / hex / u suffixes strip
+        // the trailing semicolon instead of leaking it into the value.
+        let out = fixup_hlsl_source("#define EPS 1e-4;\nfloat x = EPS;\n");
+        assert!(out.contains("#define EPS 1e-4"), "{out}");
+        assert!(!out.contains("1e-4;"), "{out}");
+        let out = fixup_hlsl_source("#define MASK 0xFFu;\nuint x = MASK;\n");
+        assert!(out.contains("#define MASK 0xFFu"), "{out}");
+        assert!(!out.contains("0xFFu;"), "{out}");
+        // (27) Predeclared and init-less int loop variables convert.
+        let out = fixup_hlsl_source("int i;\nvoid main() { for (i = lo; i <= hi; i++) {} }\n");
+        assert!(
+            out.contains("for (i = int(lo); i <= int(hi); i++)"),
+            "{out}"
+        );
+        let out = fixup_hlsl_source("void main() { for (int i; i <= hi; i++) {} }\n");
+        assert!(out.contains("for (int i; i <= int(hi); i++)"), "{out}");
+        assert_eq!(
+            for_loop_int_bounds("int i; for (i = lo; i <= hi; i++) {}"),
+            "int i; for (i = int(lo); i <= int(hi); i++) {}"
+        );
+        assert_eq!(
+            for_loop_int_bounds("for (int i; i <= hi; i++) {}"),
+            "for (int i; i <= int(hi); i++) {}"
+        );
+    }
+
+    #[test]
+    fn round27_brace_const_struct_fields_qualifiers_and_splats() {
+        // (1) A brace initializer whose first element is constant must
+        // not mark the array constant: `u_x` inside `{}` counts.
+        let out = fixup_hlsl_source(
+            "uniform float u_x;\nvoid main() { const float w[3] = {1.0, u_x, 2.0}; const float k = w[0]; }\n",
+        );
+        assert!(out.contains("float w[3] = {1.0, u_x, 2.0};"), "{out}");
+        assert!(out.contains("float k = w[0];"), "{out}");
+        assert!(!out.contains("const float k"), "{out}");
+        // (2) Struct member targets type by field: bool field stays
+        // bool (plain and comparison RHS), numeric fields convert by
+        // their own family, unknown members are left alone.
+        let out = fixup_hlsl_source(
+            "struct S { bool valid; float amount; int n; };\nvoid main() { bool flag; S s; s.valid = flag; s.amount = flag; s.n = flag; s.valid = (a > b); s.amount = (a > b); }\n",
+        );
+        assert!(out.contains("s.valid = flag;"), "{out}");
+        assert!(!out.contains("s.valid = float(flag)"), "{out}");
+        assert!(out.contains("s.amount = float(flag);"), "{out}");
+        assert!(out.contains("s.n = int(flag);"), "{out}");
+        assert!(out.contains("s.valid = (a > b);"), "{out}");
+        assert!(
+            out.contains("s.amount = float((a > b));") || out.contains("s.amount = float(a > b);"),
+            "{out}"
+        );
+        let out = fixup_hlsl_source("void main() { bool flag; U u; u.valid = flag; }\n");
+        assert!(out.contains("u.valid = flag;"), "{out}");
+        assert!(!out.contains("u.valid = float(flag)"), "{out}");
+        // Swizzle targets on vector variables are not struct members:
+        // they keep the base-family conversion.
+        let out = fixup_hlsl_source("void main() { bool flag; vec4 v; v.x = flag; }\n");
+        assert!(out.contains("v.x = float(flag);"), "{out}");
+        // (4) `flat`/`static` grouped bools record every declarator.
+        let out = fixup_hlsl_source("flat bool a, b;\nvoid main() { float x = a; float y = b; }\n");
+        assert!(out.contains("float(a)"), "{out}");
+        assert!(out.contains("float(b)"), "{out}");
+        let out =
+            fixup_hlsl_source("static bool c, d;\nvoid main() { float x = c; float y = d; }\n");
+        assert!(out.contains("float(c)"), "{out}");
+        assert!(out.contains("float(d)"), "{out}");
+        // (5) `static` vector declarations record widths (grouped too).
+        let widths = vector_widths("static vec3 v;\n");
+        assert_eq!(widths.get("v"), Some(&3));
+        let widths = vector_widths("static vec2 a, b;\n");
+        assert_eq!(widths.get("a"), Some(&2));
+        assert_eq!(widths.get("b"), Some(&2));
+        // (6) `static int` continuators type by the declared family.
+        let out = fixup_hlsl_source("bool flag;\nstatic int a, b;\nvoid main() { b = flag; }\n");
+        assert!(out.contains("b = int(flag);"), "{out}");
+        // (3) Every brace-initializer element truncates, not just the first.
+        let out = fixup_hlsl_source("void main() { vec4 wide; vec2 d[2] = {wide, wide}; }\n");
+        assert!(out.contains("{wide.xy, wide.xy}"), "{out}");
+        // (7) Bare bool literals splat like other scalar sources.
+        let out = fixup_hlsl_source("void main() { vec2 d = true; }\n");
+        assert!(out.contains("vec2 d = vec2(true);"), "{out}");
+        let out = fixup_hlsl_source("void main() { vec2 d; d = false; }\n");
+        assert!(out.contains("d = vec2(false);"), "{out}");
+        // (8) A signed wrapped bool still splats.
+        let out = fixup_hlsl_source("void main() { bool flag; vec2 d = -flag; }\n");
+        assert!(out.contains("vec2 d = vec2(-float(flag));"), "{out}");
+    }
+
+    #[test]
+    fn round17_mod_rewrite_declines_cast_and_postfix_rhs() {
+        // Cast RHS: `primary_end` stops after `(int)`, so the operand
+        // scan must decline the mod() rewrite instead of emitting the
+        // truncated `float((int))x`; the int-wrap fallback keeps the
+        // cast intact.
+        let out = comparison_arithmetic("(a < b) % (int)x");
+        assert!(out.contains("int(a < b) % (int)x"), "{out}");
+        assert!(!out.contains("float((int))"), "{out}");
+        // Postfix RHS: rewriting `x` alone would strand `++` on the
+        // mod() call result.
+        let out = comparison_arithmetic("(a < b) % x++");
+        assert!(out.contains("int(a < b) % x++"), "{out}");
+        assert!(!out.contains("mod(float(a < b), float(x))++"), "{out}");
+        // Simple RHS primaries still rewrite (guarded shape unchanged).
+        let out = comparison_arithmetic("(a < b) % 2.0");
+        assert!(out.contains("mod(float(a < b), float(2.0))"), "{out}");
+    }
+
+    #[test]
+    fn round21_shader_compat_integral_bool_splat_and_label_conversions() {
+        // (13) Parenthesised comparison groups next to bitwise/shift
+        // operators convert through int(), never float().
+        assert_eq!(
+            comparison_arithmetic("x = (a < b) & 1;"),
+            "x = int(a < b) & 1;"
+        );
+        assert_eq!(
+            comparison_arithmetic("x = 1 << (a < b);"),
+            "x = 1 << int(a < b);"
+        );
+        assert_eq!(
+            comparison_arithmetic("x = (a < b) >> 1;"),
+            "x = int(a < b) >> 1;"
+        );
+        assert_eq!(
+            comparison_arithmetic("x = (a < b) | 2;"),
+            "x = int(a < b) | 2;"
+        );
+        // Logical neighbours stay bool (no wrap at all).
+        assert_eq!(
+            comparison_arithmetic("x = (a < b) && flag;"),
+            "x = (a < b) && flag;"
+        );
+        // (14) Grouped fragment varying: only the wider declarator's
+        // declaration takes the vertex type; siblings stay grouped.
+        let vert = "varying vec4 v_A;\n";
+        let frag = "varying vec2 v_A, v_B;\nvoid main() { x = v_A; y = v_B; }\n";
+        let out = localize_fragment_varyings(vert, frag);
+        assert!(out.contains("varying vec4 v_A;"), "{out}");
+        assert!(out.contains("varying vec2 v_B;"), "{out}");
+        assert!(!out.contains("varying vec4 v_A, v_B;"), "{out}");
+        assert!(!out.contains("varying vec4 v_B"), "{out}");
+        assert!(out.contains("tp_local_v_A = v_A.xy;"), "{out}");
+        assert!(!out.contains("tp_local_v_B"), "{out}");
+        // (15) Plain scalar -> vector assignments splat.
+        let widths: HashMap<String, usize> = [("d".to_string(), 2usize), ("s".to_string(), 1usize)]
+            .into_iter()
+            .collect();
+        let no_types: HashMap<String, &'static str> = HashMap::new();
+        assert_eq!(
+            convert_vector_statement("d = 0.0;", &widths, &no_types),
+            "d = vec2(0.0);"
+        );
+        assert_eq!(
+            convert_vector_statement("d.xy = 0.0;", &widths, &no_types),
+            "d.xy = vec2(0.0);"
+        );
+        assert_eq!(
+            convert_vector_statement("d = s;", &widths, &no_types),
+            "d = vec2(s);"
+        );
+        // Compound assignments stay component-wise bare.
+        assert_eq!(
+            convert_vector_statement("d += 0.0;", &widths, &no_types),
+            "d += 0.0;"
+        );
+        // (16) Bool targets wrap numeric rvalues in bool(...); bool
+        // rvalues keep their form.
+        let bools: HashSet<String> = ["flag".to_string(), "b".to_string()].into_iter().collect();
+        let decl_types: HashMap<String, &'static str> =
+            [("strength".to_string(), "float")].into_iter().collect();
+        assert_eq!(
+            bool_rvalue_conversion(
+                "bool b = strength;",
+                &bools,
+                &decl_types,
+                false,
+                "float",
+                &[]
+            ),
+            "bool b = bool(strength);"
+        );
+        assert_eq!(
+            bool_rvalue_conversion("b = strength;", &bools, &decl_types, false, "float", &[]),
+            "b = bool(strength);"
+        );
+        assert_eq!(
+            bool_rvalue_conversion(
+                "bool b = flag && ok;",
+                &bools,
+                &decl_types,
+                false,
+                "float",
+                &[]
+            ),
+            "bool b = flag && ok;"
+        );
+        assert_eq!(
+            bool_rvalue_conversion(
+                "bool f() { return strength; }",
+                &bools,
+                &decl_types,
+                true,
+                "float",
+                &[]
+            ),
+            "bool f() { return bool(strength); }"
+        );
+        assert_eq!(
+            bool_rvalue_conversion(
+                "bool f() { return flag; }",
+                &bools,
+                &decl_types,
+                true,
+                "float",
+                &[]
+            ),
+            "bool f() { return flag; }"
+        );
+        // (17) Case/default labels are statement boundaries for the
+        // segment scans: the assignment/declaration after the label
+        // is read at its real type.
+        assert_eq!(strip_braceless_prefix("case 1: d = w;"), "d = w;");
+        assert_eq!(strip_braceless_prefix("default: d = w;"), "d = w;");
+        let out = fixup_hlsl_source(
+            "bool flag;\nvoid m() { switch (x) { case 1: float y = flag * 2.0; } }\n",
+        );
+        assert!(out.contains("float y = float(flag) * 2.0;"), "{out}");
+        // (18) Parenthesised numeric defines lose the trailing `;`.
+        let out = fixup_hlsl_source("#define EPS (1e-4);\nfloat x = EPS;\n");
+        assert!(out.contains("#define EPS (1e-4)\n"), "{out}");
+        assert!(!out.contains("(1e-4);"), "{out}");
+        // (19) Precision-qualified declarations convert like plain ones.
+        let widths: HashMap<String, usize> = [("v4".to_string(), 4usize)].into_iter().collect();
+        assert_eq!(
+            convert_vector_statement("highp vec2 d = v4;", &widths, &no_types),
+            "highp vec2 d = v4.xy;"
+        );
+        // (20) clamp/min/max/pow (and uint) join the int->float decl
+        // conversion for the float-returning builtins.
+        let out = fixup_hlsl_source(
+            "float f() { int a = clamp(x, lo, hi); uint b = step(e, x); int c = pow(x, 2.0); return a; }\n",
+        );
+        assert!(out.contains("float a = clamp(x, lo, hi);"), "{out}");
+        assert!(out.contains("float b = step(e, x);"), "{out}");
+        assert!(out.contains("float c = pow(x, 2.0);"), "{out}");
+    }
+
+    #[test]
+    fn round22_compat_integral_bool_splat_and_label_conversions() {
+        // (7) A parenthesised ternary-comparison group next to a
+        // bitwise operator converts through int(), never float().
+        let out = fixup_hlsl_source(
+            "uniform float a;\nuniform float b;\nuniform float c;\nfloat f() { float x = (c > 0.0 ? a < b : b < a) & 1; return x; }\n",
+        );
+        assert!(out.contains("int(c > 0.0 ? a < b : b < a)"), "{out}");
+        assert!(!out.contains("float(c > 0.0"), "{out}");
+        // (9) Plain scalar→vector assignments splat in every float
+        // literal form and for single-component chains, incl. after a
+        // case label.
+        let out = fixup_hlsl_source("void m() { vec2 d; d = 1e-3; }\n");
+        assert!(out.contains("d = vec2(1e-3);"), "{out}");
+        let out = fixup_hlsl_source("uniform vec2 s;\nvoid m() { vec2 d; d = s.y; }\n");
+        assert!(out.contains("d = vec2(s.y);"), "{out}");
+        let out = fixup_hlsl_source("void m() { vec2 d; switch (x) { case 1: d = 0.0; } }\n");
+        assert!(out.contains("case 1: d = vec2(0.0);"), "{out}");
+        // (10) Bool targets wrap numeric rvalues that are calls or
+        // signed operands too.
+        let out = fixup_hlsl_source("float g();\nvoid m() { bool b = g(); }\n");
+        assert!(out.contains("bool b = bool(g());"), "{out}");
+        let out = fixup_hlsl_source("uniform float strength;\nvoid m() { bool b = -strength; }\n");
+        assert!(out.contains("bool b = bool(-strength);"), "{out}");
+        // (11) Case/default labels: declarations after same-line labels
+        // truncate (width recorded, colon is a statement boundary).
+        let out =
+            fixup_hlsl_source("uniform vec4 w;\nvoid m() { switch (x) { case 1: vec2 d = w; } }\n");
+        assert!(out.contains("vec2 d = w.xy;"), "{out}");
+        let out = fixup_hlsl_source(
+            "uniform vec4 w;\nvoid m() { switch (x) { default: vec2 d = w; } }\n",
+        );
+        assert!(out.contains("vec2 d = w.xy;"), "{out}");
+        // (12) Double-parenthesised numeric defines lose the `;`.
+        let out = fixup_hlsl_source("#define EPS ((1e-4));\nfloat x = EPS;\n");
+        assert!(out.contains("#define EPS ((1e-4))\n"), "{out}");
+        // (13) Precision/const qualifier sequences are accepted by the
+        // sampled and int→float declaration patterns.
+        let out = fixup_hlsl_source(
+            "uniform vec4 w;\nvoid m() { highp vec2 d = w; highp float x = w; }\n",
+        );
+        assert!(out.contains("highp vec2 d = w.xy;"), "{out}");
+        assert!(out.contains("highp float x = w.x;"), "{out}");
+        let out = fixup_hlsl_source("float f() { const highp uint b = step(e, x); return b; }\n");
+        assert!(
+            out.contains("highp float b = step(e, x);") || out.contains("float b = step(e, x);"),
+            "{out}"
+        );
+        // (14) Plain assignment to a uint target wraps the float
+        // builtin result in uint(...).
+        let out = fixup_hlsl_source("float f() { uint b; b = step(e, x); return b; }\n");
+        assert!(out.contains("b = uint(step(e, x));"), "{out}");
+        // (15) Global array consts emit a plain declaration, not a
+        // bracketed macro name.
+        let out = fixup_hlsl_source(
+            "uniform float u_x;\nconst float w[3] = {u_x, 1.0, 2.0};\nvoid m() { float y = w[0]; }\n",
+        );
+        assert!(out.contains("float w[3] = {u_x, 1.0, 2.0};"), "{out}");
+        assert!(!out.contains("#define w[3]"), "{out}");
+        // (16) Bool-target ternaries convert the numeric branch to bool.
+        let out = fixup_hlsl_source("bool flag;\nvoid m() { bool b = c ? flag : 1.0; }\n");
+        assert!(out.contains("? flag : bool(1.0);"), "{out}");
+        let out = fixup_hlsl_source("bool flag;\nbool f() { return c ? 1.0 : flag; }\n");
+        assert!(out.contains("? bool(1.0) : flag;"), "{out}");
+        // (18) `^` is an integral neighbour for bare bool operands.
+        let out = fixup_hlsl_source("bool flag;\nfloat f() { int x = flag ^ 1; return x; }\n");
+        assert!(out.contains("int(flag) ^ 1"), "{out}");
+        // (19) Declaration splat covers scalar variables and exponent
+        // literals.
+        let out = fixup_hlsl_source("uniform float s;\nvoid m() { vec2 d = s; vec2 e = 1e-3; }\n");
+        assert!(out.contains("vec2 d = vec2(s);"), "{out}");
+        assert!(out.contains("vec2 e = vec2(1e-3);"), "{out}");
+        // (20) Grouped int→float conversion splits per declarator:
+        // only the converted declarator changes type.
+        let out = fixup_hlsl_source("float f() { int a = step(e, x), b = 2; return a + b; }\n");
+        assert!(out.contains("float a = step(e, x);"), "{out}");
+        assert!(out.contains("int b = 2;"), "{out}");
+        assert!(!out.contains("float b"), "{out}");
+        // (21) Qualified / uint / mid-line preamble-macro definitions
+        // get their #undef.
+        for src in [
+            "static float log10(float x) { return x; }\n",
+            "inline float saturate(float x) { return x; }\n",
+            "uint log10(float x) { return 0u; }\n",
+        ] {
+            let out = fixup_hlsl_source(src);
+            assert!(out.contains("#undef"), "{src} -> {out}");
+        }
+        // (8) Precision-qualified and wrapped grouped fragment
+        // varyings split per declarator with their own type lines.
+        let vert = "varying vec4 v_A;\nvarying vec3 v_B;\n";
+        let out = localize_fragment_varyings(
+            vert,
+            "highp varying vec2 v_A, v_B;\nvoid main() { x = v_A; y = v_B; }\n",
+        );
+        assert!(out.contains("highp varying vec4 v_A;"), "{out}");
+        assert!(out.contains("highp varying vec3 v_B;"), "{out}");
+        let out = localize_fragment_varyings(
+            vert,
+            "varying vec2 v_A,\n v_B;\nvoid main() { x = v_A; y = v_B; }\n",
+        );
+        assert!(out.contains("varying vec4 v_A;"), "{out}");
+        assert!(out.contains("varying vec3 v_B;"), "{out}");
+        // (17) Indexed writes localize even at equal widths.
+        let out = localize_fragment_varyings(
+            "varying vec4 v_P;\n",
+            "varying vec4 v_P;\nvoid main() { v_P[0] = x; v_P[0].x += y; }\n",
+        );
+        assert!(out.contains("tp_local_v_P[0] = x;"), "{out}");
+        assert!(out.contains("tp_local_v_P[0].x += y;"), "{out}");
+    }
+
+    #[test]
+    fn round23_int_float_guard_main_splat_and_headers() {
+        // (14) Function-header guard: the return type must not flip;
+        // the inner local converts instead.
+        let out = fixup_hlsl_source(
+            "uniform float g_X;\nbool flag;\nint f(float t) { int a = step(0.5, t); return a; }\nfloat g(float t) { return !flag; }\n",
+        );
+        assert!(out.contains("int f(float t)"), "{out}");
+        assert!(out.contains("float a = step(0.5, t);"), "{out}");
+        // (19) Second function after `}` on the same line is bool-typed
+        // by its own header when it follows on a later line-start too.
+        let out = fixup_hlsl_source(
+            "bool flag;\nfloat getf() { return 1.0; } bool getb() { return flag; }\n",
+        );
+        assert!(out.contains("bool getb()"), "{out}");
+        // (18) Grouped `main` continuator and uint/ivec/bool locals rename.
+        let out = fixup_hlsl_source(
+            "vec2 a, main;\nuint main2;\nvoid main() { vec2 p, main; uint q; bool mainb = false; main = p; }\n",
+        );
+        assert!(out.contains("tp_main_var"), "{out}");
+        // (17) float(flag)/float(true) scalar-wrapped splat sources.
+        let out = fixup_hlsl_source(
+            "bool flag;\nvoid main() { vec2 d = float(flag); vec3 e; e = float(true); }\n",
+        );
+        assert!(
+            out.contains("vec2(float(flag))") || out.contains("vec2 d = vec2(float(flag));"),
+            "{out}"
+        );
+        assert!(out.contains("vec3(float(true))"), "{out}");
+        // (24) Exponent/scalar-var splat forms (verify).
+        let out =
+            fixup_hlsl_source("uniform float g_S;\nvoid main() { vec2 d = 1e-3; vec2 e = g_S; }\n");
+        assert!(out.contains("vec2(1e-3)"), "{out}");
+        assert!(out.contains("vec2(g_S)"), "{out}");
+        // (25) Grouped int siblings: only the float-builtin declarator flips.
+        let out = fixup_hlsl_source("void main() { int a = step(0.5, 1.0), b = 2; b = b + 1; }\n");
+        assert!(out.contains("float a = step(0.5, 1.0);"), "{out}");
+        assert!(out.contains("int b = 2;"), "{out}");
+        // (26) `#undef` for a qualified preamble-name definition (verify).
+        let out = fixup_hlsl_source("static float log10(float x) { return x; }\n");
+        assert!(out.contains("#undef log10"), "{out}");
+        // (16) Assignment inside a ternary branch is not the statement
+        // assignment: its RHS must not be wrapped across the colon
+        // (`x = bool(float(flag) * 2.0 : a)` was the corruption).
+        let out = fixup_hlsl_source(
+            "bool flag;\nbool c;\nfloat x;\nfloat a;\nvoid main() { c ? x = flag * 2.0 : a; }\n",
+        );
+        assert!(!out.contains("bool(float(flag) * 2.0 : a)"), "{out}");
+        assert!(!out.contains("(float(flag) * 2.0 :"), "{out}");
+        // (23) `^` integral neighbours and `^=` convert (verify).
+        let out = fixup_hlsl_source(
+            "bool flag;\nint mask;\nvoid main() { mask = flag ^ 1; mask ^= flag; }\n",
+        );
+        assert!(out.contains("int(flag)"), "{out}");
+        // (22) Declaration after a case label records its width (verify):
+        // a vec4 store into the case-local truncates to its vec2 width.
+        let out = fixup_hlsl_source(
+            "uniform vec4 g_C;\nuniform int g_I;\nvoid m() { switch (g_I) { case 1: vec2 d = g_C; } }\n",
+        );
+        assert!(
+            out.contains("vec2 d = g_C.xy;") || out.contains("g_C.xy"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn round23_varying_join_comment_midline_and_compound_writes() {
+        // (15) Line comment inside a wrapped grouped varying must not
+        // swallow the next declarator when lines are joined.
+        let out = localize_fragment_varyings(
+            "varying vec4 v_A;\nvarying vec4 v_B;\n",
+            "varying vec2 v_A, //note\n v_B;\nvoid main() { v_A = x; v_B = y; }\n",
+        );
+        assert!(out.contains("tp_local_v_A"), "{out}");
+        assert!(out.contains("tp_local_v_B"), "{out}");
+        assert!(out.contains("varying vec4 v_B;"), "{out}");
+        // (20) Compound-op writes localize (`%=`, `&=`, `<<=` …).
+        for op in ["%", "&", "|", "^"] {
+            let frag = format!("varying vec4 v_P;\nvoid main() {{ v_P {op}= x; }}\n");
+            let out = localize_fragment_varyings("varying vec4 v_P;\n", &frag);
+            assert!(out.contains("tp_local_v_P"), "{op}: {out}");
+        }
+        let out = localize_fragment_varyings(
+            "varying vec4 v_P;\n",
+            "varying vec4 v_P;\nvoid main() { v_P <<= 1; }\n",
+        );
+        assert!(out.contains("tp_local_v_P"), "{out}");
+        // (21) Mid-line varying after `;` is seen (and writes localize).
+        let out = localize_fragment_varyings(
+            "varying vec4 v_M;\n",
+            "uniform float g_U; varying vec2 v_M;\nvoid main() { v_M = x; }\n",
+        );
+        assert!(out.contains("tp_local_v_M"), "{out}");
+    }
+
+    #[test]
+    fn round24_compat_headers_ternary_and_splat_probes() {
+        // (7) int->float conversion must never flip a same-line
+        // function header's return type, with or without spaces.
+        let out = fixup_hlsl_source("int f(){int a=step(0.5,1.0);return a;}\n");
+        assert!(out.contains("int f()"), "{out}");
+        assert!(
+            out.contains("float a=step(0.5,1.0);") || out.contains("float a = step(0.5,1.0);"),
+            "{out}"
+        );
+        // A generic-decl function header keeps its type and body
+        // declarations on the same line still convert (splat).
+        let out = fixup_hlsl_source("float f(float b) { vec2 d = 0.0; return d.x; }\n");
+        assert!(out.contains("float f(float b)"), "{out}");
+        assert!(out.contains("vec2(0.0)"), "{out}");
+        // (12) Two compact functions on one line: each return is
+        // typed by its own header, not the last header on the line.
+        let out = fixup_hlsl_source(
+            "bool flag;\nfloat getf() { return 1.0; } bool getb() { return flag; }\n",
+        );
+        assert!(out.contains("return 1.0;"), "{out}");
+        assert!(!out.contains("bool(1.0)"), "{out}");
+        assert!(out.contains("return flag;"), "{out}");
+        // Second header's body continuing on following lines keeps
+        // the second function's return typing.
+        let out = fixup_hlsl_source(
+            "bool flag;\nfloat getf() { return 1.0; } bool getb() {\n return flag;\n}\n",
+        );
+        assert!(out.contains("return flag;"), "{out}");
+        assert!(!out.contains("float(flag)"), "{out}");
+        // (9) Assignment inside a ternary branch nested in a call
+        // is not the statement assignment.
+        let out = fixup_hlsl_source(
+            "bool flag;\nbool c;\nfloat x;\nfloat a;\nvoid main() { c ? x = flag * 2.0 : a; }\n",
+        );
+        assert!(!out.contains("(float(flag) * 2.0 :"), "{out}");
+        let out = fixup_hlsl_source(
+            "bool flag;\nbool c;\nfloat x;\nfloat a;\nfloat g2(float t) { return t; }\nvoid main() { c ? x = g2(flag * 2.0) : a; }\n",
+        );
+        assert!(!out.contains(": a)"), "{out}");
+        // (11) Grouped `main` continuator without a following space.
+        let out = fixup_hlsl_source("vec2 a,main;\nvoid main() { main = a; }\n");
+        assert!(out.contains("tp_main_var"), "{out}");
+        // (16) `^=` alone converts through the integral target.
+        let out = fixup_hlsl_source("bool flag;\nint mask;\nvoid main() { mask ^= flag; }\n");
+        assert!(out.contains("int(flag)"), "{out}");
+        // (17) Scalar-var splat forms: bare scalar var and swizzle.
+        let out = fixup_hlsl_source(
+            "uniform float g_S;\nuniform vec4 g_V;\nvoid main() { vec2 d = g_S; vec2 e = g_V.y; }\n",
+        );
+        assert!(out.contains("vec2(g_S)"), "{out}");
+        assert!(out.contains("vec2(g_V.y)"), "{out}");
+        // (18) Grouped int split with the float declarator second.
+        let out = fixup_hlsl_source("void main() { int b = 2, a = step(0.5, 1.0); }\n");
+        assert!(out.contains("int b = 2;"), "{out}");
+        assert!(out.contains("float a = step(0.5, 1.0);"), "{out}");
+    }
+
+    #[test]
+    fn round24_compat_varying_join_and_labels_probes() {
+        // (8) Vertex-side wrapped varying join strips the line
+        // comment too (wider vertex type for the second declarator).
+        let out = localize_fragment_varyings(
+            "varying vec4 v_A, //note\n v_B;\n",
+            "varying vec2 v_A, v_B;\nvoid main() { v_B = y; }\n",
+        );
+        assert!(out.contains("tp_local_v_B"), "{out}");
+        assert!(out.contains("vec4 v_B;"), "{out}");
+        // (13) `>>=` written varying localizes like the other compounds.
+        let out = localize_fragment_varyings(
+            "varying vec4 v_P;\n",
+            "varying vec4 v_P;\nvoid main() { v_P >>= 1; }\n",
+        );
+        assert!(out.contains("tp_local_v_P"), "{out}");
+        // (14) Mid-line varying after `}` (and after `{`) is seen.
+        let out = localize_fragment_varyings(
+            "varying vec4 v_M;\n",
+            "void m() {} varying vec2 v_M;\nvoid main() { v_M = x; }\n",
+        );
+        assert!(out.contains("tp_local_v_M"), "{out}");
+        // (15) A declaration after a `default:` label records its
+        // width (vec4 uniform truncates into the vec2 local).
+        let out = fixup_hlsl_source(
+            "uniform vec4 g_C;\nuniform int g_I;\nvoid m() { switch (g_I) { default: vec2 d = g_C; } }\n",
+        );
+        assert!(out.contains("g_C.xy"), "{out}");
+        // (19) `#undef` for preamble-name definitions behind other
+        // qualifier spellings.
+        for src in [
+            "inline float log10(float x) { return x; }\n",
+            "float log10(float x) { return x; }\n",
+            "static const float saturate(float x) { return x; }\n",
+        ] {
+            let out = fixup_hlsl_source(src);
+            assert!(out.contains("#undef"), "{src} -> {out}");
+        }
     }
 }

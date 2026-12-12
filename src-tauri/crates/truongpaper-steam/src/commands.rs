@@ -18,27 +18,105 @@ fn s(v: impl Into<String>) -> String {
     v.into()
 }
 
+/// DepotDownloader's default Steam LogonID when `-loginid` is unspecified:
+/// every concurrent run then presents the SAME login id and Steam kicks
+/// the older session (the runs stall/fail each other). Our generated ids
+/// must never equal it (or zero).
+const DEFAULT_LOGIN_ID: u32 = 0x53_4B32;
+
+/// Per-process counter feeding [`generate_login_id`], seeded once from
+/// the clock + pid so two app processes also (with overwhelming
+/// probability) pick disjoint ranges.
+static LOGIN_ID_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn login_id_base() -> u32 {
+    static BASE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x2545_F491_4F6C_DD1D);
+        let mut x = nanos ^ ((u64::from(std::process::id())) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+        // splitmix64 finalizer: decorrelate neighbouring seeds.
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        let v = (x & 0xFFFF_FFFF) as u32;
+        if v == 0 || v == DEFAULT_LOGIN_ID {
+            v.wrapping_add(1)
+        } else {
+            v
+        }
+    })
+}
+
+/// A fresh nonzero Steam LogonID for one DepotDownloader run. Sequential
+/// per process (distinct for every concurrent run in this process,
+/// which is where the kick-each-other collision happened), never zero
+/// and never DepotDownloader's shared default. Rendered in DECIMAL:
+/// the pinned binary's `-loginid <#>` help text specifies "a unique
+/// 32-bit integer Steam LogonID in decimal".
+pub fn generate_login_id() -> u32 {
+    loop {
+        let v = LOGIN_ID_COUNTER
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(login_id_base());
+        if v != 0 && v != DEFAULT_LOGIN_ID {
+            return v;
+        }
+    }
+}
+
+/// Appends a fresh `-loginid <decimal>` pair to a builder's argument
+/// list, so concurrent runs present distinct Steam LogonIDs.
+fn with_login_id(mut args: Vec<String>) -> Vec<String> {
+    args.push(s("-loginid"));
+    args.push(generate_login_id().to_string());
+    args
+}
+
 fn validate_username(user: &str) -> Result<&str> {
     let user = user.trim();
-    if user.is_empty() || user.starts_with('-') || user.chars().any(char::is_whitespace) {
+    // Control/format characters (ESC, NUL, bidi overrides U+202A-202E, zero-width chars) can
+    // spoof DepotDownloader's prompt/log display or fail argv construction: reject them too.
+    let bad_char = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+            )
+    };
+    if user.is_empty()
+        || user.starts_with('-')
+        || user.chars().any(|c| c.is_whitespace() || bad_char(c))
+    {
         bail!("Invalid Steam account name");
     }
     Ok(user)
 }
 
-fn path_arg(p: &Path) -> String {
-    p.to_string_lossy().into_owned()
+fn path_arg(p: &Path) -> Result<String> {
+    // Lossy conversion would silently point DepotDownloader at a mangled directory; an empty
+    // or leading-dash value would be parsed as a flag by its argv scan. Reject both.
+    let text = p
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("path contains invalid UTF-8: {}", p.display()))?;
+    if text.is_empty() || text.starts_with('-') {
+        bail!("Invalid path argument: {text}");
+    }
+    Ok(text.to_string())
 }
 
 /// `-app 431960 -qr -remember-password -manifest-only`
 pub fn qr_login_args() -> Vec<String> {
-    vec![
+    with_login_id(vec![
         s("-app"),
         s(WALLPAPER_ENGINE_APP_ID.to_string()),
         s("-qr"),
         s("-remember-password"),
         s("-manifest-only"),
-    ]
+    ])
 }
 
 /// Checks a password before it is written to the child's stdin.
@@ -58,7 +136,7 @@ pub fn validate_password(password: &str) -> Result<()> {
 /// prompts for it on stdin and the sidecar runner answers.
 pub fn password_login_args(username: &str) -> Result<Vec<String>> {
     let username = validate_username(username)?;
-    Ok(vec![
+    Ok(with_login_id(vec![
         s("-app"),
         s(WALLPAPER_ENGINE_APP_ID.to_string()),
         s("-username"),
@@ -66,7 +144,7 @@ pub fn password_login_args(username: &str) -> Result<Vec<String>> {
         s("-remember-password"),
         s("-no-mobile"),
         s("-manifest-only"),
-    ])
+    ]))
 }
 
 /// `-app 431960 -pubfile <ID> -username <USER> -remember-password -dir <DIR> -max-downloads 8`
@@ -85,7 +163,7 @@ pub fn pubfile_download_args(
         );
     };
     let username = validate_username(saved_username)?;
-    Ok(vec![
+    Ok(with_login_id(vec![
         s("-app"),
         s(WALLPAPER_ENGINE_APP_ID.to_string()),
         s("-pubfile"),
@@ -94,10 +172,10 @@ pub fn pubfile_download_args(
         s(username),
         s("-remember-password"),
         s("-dir"),
-        path_arg(out_dir),
+        path_arg(out_dir)?,
         s("-max-downloads"),
         s(max_downloads.max(1).to_string()),
-    ])
+    ]))
 }
 
 /// First-run Wallpaper Engine core assets bootstrap:
@@ -108,19 +186,19 @@ pub fn core_assets_bootstrap_args(
     out_dir: &Path,
 ) -> Result<Vec<String>> {
     let username = validate_username(saved_username)?;
-    Ok(vec![
+    Ok(with_login_id(vec![
         s("-app"),
         s(WALLPAPER_ENGINE_APP_ID.to_string()),
         s("-depot"),
         s(WALLPAPER_ENGINE_CORE_DEPOT_ID.to_string()),
         s("-filelist"),
-        path_arg(filelist_path),
+        path_arg(filelist_path)?,
         s("-username"),
         s(username),
         s("-remember-password"),
         s("-dir"),
-        path_arg(out_dir),
-    ])
+        path_arg(out_dir)?,
+    ]))
 }
 
 /// Writes `assets_only.txt` into `dir` (created if missing) and returns its path.
@@ -131,9 +209,154 @@ pub fn write_core_assets_filelist(dir: &Path) -> std::io::Result<std::path::Path
     Ok(path)
 }
 
-/// True when a previous bootstrap already produced `<dir>/assets/shaders`.
+/// Subdirectories of `<dir>/assets` the bootstrap filelist downloads
+/// ([`CORE_ASSETS_FILELIST_CONTENT`]).
+const CORE_ASSETS_SUBDIRS: [&str; 4] = ["shaders", "materials", "effects", "models"];
+
+/// Completion marker for the core-assets bootstrap. A caller that runs the
+/// bootstrap sidecar to a successful finish may write it via
+/// [`mark_core_assets_bootstrapped`]; when present, [`core_assets_bootstrapped`]
+/// trusts it immediately.
+pub const CORE_ASSETS_COMPLETE_MARKER: &str = ".core-assets-bootstrap-complete";
+
+/// Writes the bootstrap completion marker into `dir` (created if missing).
+/// Callers must invoke this only after a bootstrap run has finished
+/// successfully — never before or during one.
+pub fn mark_core_assets_bootstrapped(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(CORE_ASSETS_COMPLETE_MARKER), b"complete")
+}
+
+/// Whether `path` (a regular file of length `len`) holds any nonzero byte.
+///
+/// DepotDownloader pre-allocates each file at its full length before the
+/// chunks land, so an interrupted bootstrap leaves nonzero-length files
+/// that are entirely zero-filled placeholders — length alone cannot tell
+/// them from real downloads. Sample the head (up to 1 MiB) and, for
+/// larger files, the tail: a real asset virtually always has a nonzero
+/// byte in those samples, while a never-written placeholder is all zero
+/// throughout. A file whose samples are all zero does not count (the
+/// bootstrap is retried, which is safe/idempotent); files with no read
+/// errors and any nonzero sampled byte count.
+fn file_has_nonzero_byte(path: &Path, len: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const HEAD_SAMPLE: u64 = 1024 * 1024;
+    const TAIL_SAMPLE: u64 = 64 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let head = len.min(HEAD_SAMPLE);
+    let mut buf = vec![0u8; head.min(64 * 1024) as usize];
+    let mut remaining = head;
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        match file.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf[..n].iter().any(|&b| b != 0) {
+                    return true;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => return false,
+        }
+    }
+    if len <= HEAD_SAMPLE {
+        return false;
+    }
+    // Larger file: also sample the tail before calling it a placeholder
+    // (a long leading zero run in a real file still has real data later).
+    let tail_start = len.saturating_sub(TAIL_SAMPLE);
+    if file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return false;
+    }
+    let mut remaining = len - tail_start;
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        match file.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf[..n].iter().any(|&b| b != 0) {
+                    return true;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Whether every regular file beneath `sub` is complete-looking: at
+/// least one file exists, and EVERY file found is nonzero-length with
+/// real (nonzero-sampled) content (bounded walk; symlinked dirs are not
+/// followed). A single zero-length or zero-filled pre-allocated
+/// placeholder anywhere fails the subdir: a bootstrap interrupted after
+/// landing one chunk in each subdirectory (the rest still pre-allocated
+/// zeros / not yet written) must NOT read as complete (see
+/// [`file_has_nonzero_byte`]). The expected file set is the depot
+/// manifest's, which this crate does not enumerate, so "no incomplete
+/// file present" plus the completion marker (preferred) is the
+/// strongest in-crate completeness signal available.
+fn subdir_files_complete(sub: &Path) -> bool {
+    const MAX_WALK_ENTRIES: usize = 65_536;
+    let mut stack = vec![sub.to_path_buf()];
+    let mut entries = 0usize;
+    let mut found_file = false;
+    while let Some(dir) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in read_dir {
+            // An entry that cannot even be read, or whose metadata
+            // fails, makes the walk incomplete: fail closed instead
+            // of skipping it (a skipped zero-filled placeholder would
+            // let an interrupted bootstrap read as complete).
+            let Ok(entry) = entry else {
+                return false;
+            };
+            entries += 1;
+            if entries > MAX_WALK_ENTRIES {
+                return false;
+            }
+            let Ok(meta) = entry.metadata() else {
+                return false;
+            };
+            if meta.is_dir() && !entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                if meta.len() == 0 || !file_has_nonzero_byte(&entry.path(), meta.len()) {
+                    return false;
+                }
+                found_file = true;
+            }
+        }
+    }
+    found_file
+}
+
+/// True when a previous bootstrap COMPLETED: either the completion marker
+/// written after a successful run is present, or every expected `assets/`
+/// subdirectory holds files and NONE of them is zero-length or
+/// zero-filled. Directory existence alone is not enough —
+/// DepotDownloader pre-creates the filtered directories before
+/// downloading file chunks, and pre-allocates each file at full length —
+/// so an interrupted bootstrap would otherwise leave empty dirs /
+/// zero-filled files that look like a finished sentinel and the missing
+/// assets would never be retried. At-least-one-nonzero-file per subdir
+/// (the old check) also falsely completed a run interrupted after its
+/// first landed chunk in each subdir while the rest sat
+/// zero-filled/partial; requiring every present file to look complete
+/// closes that. All-zero files are treated as the placeholders they are
+/// (see [`file_has_nonzero_byte`]).
 pub fn core_assets_bootstrapped(dir: &Path) -> bool {
-    dir.join("assets").join("shaders").is_dir()
+    if dir.join(CORE_ASSETS_COMPLETE_MARKER).is_file() {
+        return true;
+    }
+    let assets = dir.join("assets");
+    CORE_ASSETS_SUBDIRS
+        .iter()
+        .all(|sub| subdir_files_complete(&assets.join(sub)))
 }
 
 #[cfg(test)]
@@ -141,10 +364,24 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Splits the trailing `-loginid <decimal>` pair off a builder's
+    /// args, asserting it is a fresh nonzero decimal id (never zero,
+    /// never DepotDownloader's shared default), and returns the rest.
+    fn split_login_id(mut args: Vec<String>) -> Vec<String> {
+        let n = args.len();
+        assert!(n >= 2, "builder args must carry a -loginid pair: {args:?}");
+        assert_eq!(args[n - 2], "-loginid");
+        let id: u32 = args[n - 1].parse().expect("loginid is decimal");
+        assert_ne!(id, 0);
+        assert_ne!(id, DEFAULT_LOGIN_ID);
+        args.truncate(n - 2);
+        args
+    }
+
     #[test]
     fn qr_args() {
         assert_eq!(
-            qr_login_args(),
+            split_login_id(qr_login_args()),
             [
                 "-app",
                 "431960",
@@ -153,11 +390,17 @@ mod tests {
                 "-manifest-only"
             ]
         );
+        // Each run gets a UNIQUE login id: concurrent runs must not
+        // present the same LogonID and kick each other off Steam.
+        let first = qr_login_args();
+        let second = qr_login_args();
+        assert_ne!(first, second, "login ids must differ per run");
+        assert_ne!(generate_login_id(), generate_login_id());
     }
 
     #[test]
     fn password_args_and_validation() {
-        let a = password_login_args("ian").unwrap();
+        let a = split_login_id(password_login_args("ian").unwrap());
         assert_eq!(
             a,
             [
@@ -190,7 +433,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            a,
+            split_login_id(a),
             [
                 "-app",
                 "431960",
@@ -217,7 +460,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            a,
+            split_login_id(a),
             [
                 "-app",
                 "431960",
@@ -245,8 +488,48 @@ mod tests {
             std::fs::read_to_string(&p).unwrap(),
             "regex:^assets/(shaders|materials|effects|models)/.*"
         );
-        std::fs::create_dir_all(dir.join("assets").join("shaders")).unwrap();
+        // Pre-created but EMPTY directories (DepotDownloader creates these
+        // before downloading chunks) must not count as bootstrapped: an
+        // interrupted first run has to be retried.
+        for sub in ["shaders", "materials", "effects", "models"] {
+            std::fs::create_dir_all(dir.join("assets").join(sub)).unwrap();
+        }
+        assert!(!core_assets_bootstrapped(&dir));
+        // A zero-length file is a truncated download, not completion.
+        std::fs::write(dir.join("assets/shaders/empty.frag"), b"").unwrap();
+        assert!(!core_assets_bootstrapped(&dir));
+        // Zero-FILLED full-length files (DepotDownloader pre-allocates at
+        // final size before chunks land) are placeholders too: one in
+        // every subdirectory must still not count as bootstrapped.
+        for sub in ["shaders", "materials", "effects", "models"] {
+            std::fs::write(
+                dir.join(format!("assets/{sub}/placeholder.bin")),
+                vec![0u8; 4096],
+            )
+            .unwrap();
+        }
+        assert!(!core_assets_bootstrapped(&dir));
+        // One landed file per subdirectory is NOT completion while the
+        // zero-length file and the zero-filled placeholders are still
+        // present (an interrupted run looks exactly like this).
+        for sub in ["shaders", "materials", "effects", "models"] {
+            std::fs::write(dir.join(format!("assets/{sub}/sample.bin")), b"x").unwrap();
+        }
+        assert!(!core_assets_bootstrapped(&dir));
+        // With every present file complete-looking, completion counts.
+        std::fs::remove_file(dir.join("assets/shaders/empty.frag")).unwrap();
+        for sub in ["shaders", "materials", "effects", "models"] {
+            std::fs::remove_file(dir.join(format!("assets/{sub}/placeholder.bin"))).unwrap();
+        }
         assert!(core_assets_bootstrapped(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+        // The completion marker alone also counts (written only after a
+        // successful bootstrap run).
+        let dir2 =
+            std::env::temp_dir().join(format!("truongpaper-steam-test2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        mark_core_assets_bootstrapped(&dir2).unwrap();
+        assert!(core_assets_bootstrapped(&dir2));
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

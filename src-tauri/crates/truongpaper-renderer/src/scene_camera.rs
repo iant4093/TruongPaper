@@ -7,7 +7,9 @@
 //! +Y up, rotated by `angles` (radians, the same Euler order as layers). Camera paths are not
 //! applied: the packages seen so far ship empty `paths` lists.
 
-use glam::{EulerRot, Quat, Vec3};
+use std::collections::{HashMap, HashSet};
+
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3, Vec4};
 use truongpaper_we_formats::{
     parse_vec3_or, resolve_bound_bool, resolve_bound_value, resolve_json_binding, SceneObject,
     UserPropertyMap,
@@ -29,6 +31,12 @@ pub struct CameraView {
     pub center: Vec3,
     pub up: Vec3,
     pub fov_degrees: Option<f32>,
+    /// Inverse world matrix, set only when the composed ancestor chain
+    /// mirrors (`det < 0`, e.g. a negative-scale parent): an
+    /// eye/center/up look-at basis is always a proper rotation and
+    /// cannot represent the reflection, so the view must come from the
+    /// inverse world matrix itself. `None` for ordinary cameras.
+    pub view_matrix: Option<Mat4>,
 }
 
 /// Collects every object with a `camera` key from the raw scene JSON, in scene order.
@@ -49,33 +57,622 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
 
 /// Eye, look-at point and up vector for a camera at `origin` rotated by `angles`.
 pub fn camera_basis(origin: Vec3, angles: Vec3) -> (Vec3, Vec3, Vec3) {
+    // Sanitise every input up front: non-finite angles made the rotation
+    // (and with it forward/up) NaN, and the centre fallback below only ran
+    // for a finite origin, so a non-finite origin/rotation pair returned a
+    // NaN triple. Non-finite components become 0 (angles) / 0 (origin,
+    // per-component), leaving any finite components intact.
+    let sane = |v: Vec3| {
+        Vec3::new(
+            if v.x.is_finite() { v.x } else { 0.0 },
+            if v.y.is_finite() { v.y } else { 0.0 },
+            if v.z.is_finite() { v.z } else { 0.0 },
+        )
+    };
+    let origin = sane(origin);
+    let angles = sane(angles);
     let rot = Quat::from_euler(EulerRot::ZYX, angles.z, angles.y, angles.x);
-    (origin, origin + rot * Vec3::NEG_Z, rot * Vec3::Y)
+    camera_basis_from_quat(origin, rot)
+}
+
+/// Eye/look-at/up for a camera at `origin` with an already-composed world
+/// rotation (ancestor transforms applied by [`active_camera`]).
+fn camera_basis_from_quat(origin: Vec3, rot: Quat) -> (Vec3, Vec3, Vec3) {
+    camera_basis_from_axes(origin, rot * Vec3::NEG_Z, rot * Vec3::Y, rot * Vec3::X)
+}
+
+/// Eye/look-at/up from already-composed basis axes (the full ancestor 3×3
+/// applied to the camera axes by [`active_camera`]): forward/up are
+/// normalised columns of that matrix — ancestor non-uniform scale/shear
+/// genuinely rotates the axes, so a quaternion-only composition (which
+/// drops scale) pointed the camera wrong under scaled parents. `right` is
+/// the pitch-fallback up axis. Zero/non-finite columns fall back to the
+/// unrotated axes.
+fn camera_basis_from_axes(
+    origin: Vec3,
+    forward_raw: Vec3,
+    up_raw: Vec3,
+    right_raw: Vec3,
+) -> (Vec3, Vec3, Vec3) {
+    let sane_axis = |v: Vec3, fallback: Vec3| {
+        // Normalise in f64: f32 `length_squared` overflows to infinity for
+        // huge axes (normalize then yields a zero/NaN axis) and underflows
+        // to 0 for tiny-but-valid ones (wrongly falling back).
+        let len = ((v.x as f64).powi(2) + (v.y as f64).powi(2) + (v.z as f64).powi(2)).sqrt();
+        if v.is_finite() && len > 0.0 && len.is_finite() {
+            Vec3::new(
+                (v.x as f64 / len) as f32,
+                (v.y as f64 / len) as f32,
+                (v.z as f64 / len) as f32,
+            )
+        } else {
+            fallback
+        }
+    };
+    let forward = sane_axis(forward_raw, Vec3::NEG_Z);
+    let mut up = sane_axis(up_raw, Vec3::Y);
+    let right = sane_axis(right_raw, Vec3::X);
+    // Defensive: a finite rotation of finite axes is finite, but never hand
+    // a non-finite up vector to look-at construction.
+    if !up.is_finite() {
+        up = Vec3::Y;
+    }
+    // Pitching a full 90 degrees makes the up vector parallel to the view direction, which
+    // look-at matrices cannot orthonormalise (NaN). Fall back to the camera's local X axis.
+    if up.dot(forward).abs() > 0.999 {
+        up = right;
+    }
+    // The look-at point is `origin + forward` computed in f64, with the offset scaled up
+    // when `origin` is large: at |origin| ~ 1e8 an f32 unit offset rounds away entirely
+    // (`center == eye`), and even an exact f64 sum cast back to f32 loses it. look_at
+    // only uses the direction, so a longer baseline keeps that direction representable.
+    let max_abs = origin
+        .to_array()
+        .iter()
+        .map(|v| v.abs() as f64)
+        .fold(0.0f64, f64::max);
+    let mut dist = (max_abs * 1e-3).max(1.0);
+    let mut center = origin;
+    for _ in 0..8 {
+        center = Vec3::new(
+            (origin.x as f64 + forward.x as f64 * dist) as f32,
+            (origin.y as f64 + forward.y as f64 * dist) as f32,
+            (origin.z as f64 + forward.z as f64 * dist) as f32,
+        );
+        if !origin.is_finite() {
+            break;
+        }
+        if center.is_finite() && center != origin {
+            break;
+        }
+        // Non-finite result: shrink towards the origin. Result rounded back onto
+        // the origin (centre == eye after the f32 cast): escalate the baseline
+        // instead, so the look-at direction stays representable.
+        if center.is_finite() {
+            dist *= 10.0;
+        } else {
+            // Mirror `point_along` in scene_graph: near f32::MAX the
+            // finite-and-distinct window can be narrower than a 1000x
+            // shrink step, so binary-search the largest distance whose
+            // point is still finite (the predicate is monotone: the
+            // feasible set is an interval containing 0).
+            let at = |d: f64| {
+                Vec3::new(
+                    (origin.x as f64 + forward.x as f64 * d) as f32,
+                    (origin.y as f64 + forward.y as f64 * d) as f32,
+                    (origin.z as f64 + forward.z as f64 * d) as f32,
+                )
+            };
+            let (mut lo, mut hi) = (0.0f64, dist);
+            for _ in 0..80 {
+                let mid = (lo + hi) / 2.0;
+                if mid <= lo || mid >= hi {
+                    break;
+                }
+                if at(mid).is_finite() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let candidate = at(lo);
+            if candidate.is_finite() && candidate != origin {
+                center = candidate;
+            }
+            break;
+        }
+    }
+    // The escalation can oscillate (overflow -> shrink -> rounds back to the eye) and
+    // exhaust its tries with an invalid centre. Validate the result as a whole and
+    // fall back to an explicit direction step: finite and different from the eye.
+    if origin.is_finite() && !(center.is_finite() && center != origin) {
+        let step = (max_abs * 0.25).max(1.0) as f32;
+        let mut fallback = None;
+        for cand in [
+            forward * step,
+            Vec3::NEG_Z * step,
+            Vec3::X * step,
+            Vec3::Y * step,
+            Vec3::Z * step,
+            Vec3::NEG_X * step,
+            Vec3::NEG_Y * step,
+        ] {
+            let p = origin + cand;
+            if p.is_finite() && p != origin {
+                fallback = Some(p);
+                break;
+            }
+        }
+        if fallback.is_none() && origin != Vec3::ZERO {
+            // Halve the dominant component towards zero: finite and distinct.
+            let mut p = origin;
+            let idx = origin
+                .to_array()
+                .iter()
+                .enumerate()
+                .max_by(|a, b| {
+                    a.1.abs()
+                        .partial_cmp(&b.1.abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            p[idx] *= 0.5;
+            if p.is_finite() && p != origin {
+                fallback = Some(p);
+            }
+        }
+        center = fallback.unwrap_or(origin + Vec3::NEG_Z);
+    }
+    (origin, center, up)
+}
+
+/// Resolves a raw JSON binding against live user properties for a
+/// target-typed conversion (`convert`): nested `user` bindings
+/// re-resolve as a whole each round (extracting a resolved object's
+/// stale `value` directly would shrink-wrap an inner binding's
+/// default and ignore the live property), and every non-convertible
+/// resolution (Bool/Array/null/overflow/wrong-typed object) takes the
+/// *innermost* binding default seen so far — the carried default is
+/// updated every round, not only at the outermost binding, so a
+/// doubly-nested binding whose resolutions ping-pong between the
+/// outer and inner shapes still lands on the authored inner default
+/// instead of spinning to the round cap. A repeated `current` value
+/// proves a cycle (resolution is deterministic for fixed props):
+/// the innermost convertible default recorded along the way wins.
+/// Mirrors `resolve_bound_value` semantics.
+pub(crate) fn resolve_bound_with<T: Clone>(
+    raw: &serde_json::Value,
+    props: &UserPropertyMap,
+    convert: impl Fn(&serde_json::Value) -> Option<T>,
+) -> Option<T> {
+    let mut current = raw.clone();
+    let mut carried_default: Option<serde_json::Value> = None;
+    let mut innermost_default: Option<T> = None;
+    let mut seen: Vec<serde_json::Value> = Vec::new();
+    for _ in 0..32 {
+        if seen.contains(&current) {
+            return innermost_default;
+        }
+        seen.push(current.clone());
+        let had_user = current.as_object().is_some_and(|o| o.contains_key("user"));
+        let binding_default = current
+            .as_object()
+            .and_then(|o| o.get("value"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        if let Some(default) = &binding_default {
+            carried_default = Some(default.clone());
+            if let Some(converted) = convert(default) {
+                innermost_default = Some(converted);
+            }
+        }
+        // Next-round candidate for every non-convertible resolution:
+        // this round's binding default, then the carried innermost
+        // default from an earlier round.
+        let fallback = binding_default.clone().or_else(|| carried_default.clone());
+        let resolved = resolve_json_binding(&current, props);
+        if let Some(converted) = convert(&resolved) {
+            return Some(converted);
+        }
+        let next = match &resolved {
+            serde_json::Value::Object(obj) if had_user => resolved.clone(),
+            serde_json::Value::Object(obj) => match obj.get("value") {
+                Some(inner) => inner.clone(),
+                None => match fallback {
+                    Some(inner) if inner != current => inner,
+                    _ => return innermost_default,
+                },
+            },
+            _ => match fallback {
+                Some(inner) if inner != current => inner,
+                _ => return innermost_default,
+            },
+        };
+        current = next;
+    }
+    innermost_default
+}
+
+/// Numeric (`f32`) form of [`resolve_bound_with`]: finite numbers and
+/// numeric strings convert (overflow to non-finite f32 fails, taking
+/// the binding default like `resolve_bound_value`'s poison guard).
+pub(crate) fn resolve_bound_number(
+    raw: &serde_json::Value,
+    props: &UserPropertyMap,
+) -> Option<f32> {
+    resolve_bound_with(raw, props, |v| match v {
+        serde_json::Value::Number(n) => n.as_f64().map(|x| x as f32).filter(|x| x.is_finite()),
+        serde_json::Value::String(s) => s.trim().parse::<f32>().ok().filter(|x| x.is_finite()),
+        _ => None,
+    })
+}
+
+/// String form of [`resolve_bound_with`] (particle `colorn` overrides):
+/// only a JSON string converts; nested/wrong-typed resolutions take
+/// the innermost authored string default.
+pub(crate) fn resolve_bound_string(
+    raw: &serde_json::Value,
+    props: &UserPropertyMap,
+) -> Option<String> {
+    resolve_bound_with(raw, props, |v| match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        _ => None,
+    })
 }
 
 fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
     let raw: serde_json::Value = serde_json::from_str(&v.to_json_string()).ok()?;
-    match resolve_json_binding(&raw, props) {
-        serde_json::Value::Number(n) => n.as_f64().map(|n| n as f32),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
+    // Mirror the general binding unwrap (`raw_number` in scene_graph): a
+    // script-bound fov (`{"script": ..., "value": 50}`) carries its number
+    // under `value`, and `resolve_json_binding` only unwraps `user` objects,
+    // so unwrap `value` objects here (recursively, for nested bindings, with
+    // a bounded number of unwrap rounds so a cyclic nesting cannot spin).
+    resolve_bound_number(&raw, props)
 }
 
 /// The camera Wallpaper Engine uses: the last (bottom-most) visible camera object.
+/// Visibility and transform resolve through the ancestor chain: a camera under
+/// a hidden parent is not visible, and its eye/orientation compose every
+/// ancestor's origin/angles/scale (parents by id, first index wins; missing,
+/// self and cyclic parents terminate the walk, mirroring the scene graph).
 pub fn active_camera(
     refs: &[CameraObjectRef],
     objects: &[SceneObject],
     props: &UserPropertyMap,
 ) -> Option<CameraView> {
+    active_camera_with_attachments(refs, objects, props, &[])
+}
+
+/// `active_camera` with per-object puppet attachment offsets (aligned with
+/// `objects` by index; missing entries are zero): each node's local matrix
+/// is `T(attachment) * pivot`, so a camera hung off a puppet attachment
+/// point — and every ancestor between it and the root — composes with that
+/// translation included, matching the scene graph's world matrices.
+pub fn active_camera_with_attachments(
+    refs: &[CameraObjectRef],
+    objects: &[SceneObject],
+    props: &UserPropertyMap,
+    attachments: &[Vec3],
+) -> Option<CameraView> {
+    active_camera_inner(refs, objects, props, attachments, &[])
+}
+
+/// `active_camera_with_attachments` plus the graph's CURRENT per-object
+/// local transforms and own visibility (`(origin, angles, scale, visible)`
+/// aligned with `objects` by index; `None`/missing entries fall back to
+/// the authored bound values): script- and animation-written ancestor
+/// transforms move the camera exactly as they move every other
+/// descendant, instead of the composition re-deriving the chain from the
+/// authored origin/angles/scale/visible bindings.
+pub fn active_camera_with_attachments_and_current(
+    refs: &[CameraObjectRef],
+    objects: &[SceneObject],
+    props: &UserPropertyMap,
+    attachments: &[Vec3],
+    current: &[Option<(Vec3, Vec3, Vec3, bool)>],
+) -> Option<CameraView> {
+    active_camera_inner(refs, objects, props, attachments, current)
+}
+
+fn active_camera_inner(
+    refs: &[CameraObjectRef],
+    objects: &[SceneObject],
+    props: &UserPropertyMap,
+    attachments: &[Vec3],
+    current: &[Option<(Vec3, Vec3, Vec3, bool)>],
+) -> Option<CameraView> {
+    // No camera objects: skip the O(objects) id map and cycle arrays
+    // this runs on every refresh for scripted-output scenes.
+    if refs.is_empty() {
+        return None;
+    }
+    let mut id_to_index: HashMap<i32, usize> = HashMap::new();
+    for (i, obj) in objects.iter().enumerate() {
+        if let Some(id) = obj.id {
+            id_to_index.entry(id).or_insert(i);
+        }
+    }
+    // Effective parents after the scene graph's index-sequential cycle
+    // rooting (see `build_nodes` in scene_graph): replicated here so the
+    // camera chain composes exactly the ancestors the graph keeps. A
+    // per-walk truncation cannot reproduce which cycle member the
+    // index-order walks root first (it depends on processing order).
+    let eff_parents: Vec<Option<usize>> = {
+        let n = objects.len();
+        let mut parents: Vec<Option<usize>> = (0..n)
+            .map(|i| {
+                objects[i]
+                    .parent
+                    .and_then(|pid| id_to_index.get(&pid).copied())
+                    .filter(|&p| p != i)
+            })
+            .collect();
+        let mut state = vec![0u8; n];
+        let mut walk_mark = vec![0u32; n];
+        let mut walk_pos = vec![0usize; n];
+        let mut walk_id: u32 = 0;
+        for i in 0..n {
+            if state[i] == 1 {
+                continue;
+            }
+            if state[i] == 2 {
+                parents[i] = None;
+                continue;
+            }
+            walk_id += 1;
+            let mut stack: Vec<usize> = vec![i];
+            walk_mark[i] = walk_id;
+            walk_pos[i] = 0;
+            let mut cur = parents[i].filter(|&p| p < n);
+            let mut cycle_at: Option<usize> = None;
+            while let Some(c) = cur {
+                if state[c] == 1 || (state[c] == 2 && c < i) {
+                    break;
+                }
+                if walk_mark[c] == walk_id {
+                    cycle_at = Some(walk_pos[c]);
+                    break;
+                }
+                walk_mark[c] = walk_id;
+                walk_pos[c] = stack.len();
+                stack.push(c);
+                cur = parents[c].filter(|&p| p < n);
+            }
+            match cycle_at {
+                None => {
+                    for &node in &stack {
+                        state[node] = 1;
+                    }
+                }
+                Some(0) => {
+                    parents[i] = None;
+                    state[i] = 2;
+                    for &node in &stack[1..] {
+                        state[node] = 0;
+                    }
+                }
+                Some(k) => {
+                    // Mirror the graph: root only the entry member.
+                    parents[stack[k]] = None;
+                    for &node in &stack {
+                        state[node] = 1;
+                    }
+                }
+            }
+        }
+        parents
+    };
+    let sane = |v: Vec3| {
+        Vec3::new(
+            if v.x.is_finite() { v.x } else { 0.0 },
+            if v.y.is_finite() { v.y } else { 0.0 },
+            if v.z.is_finite() { v.z } else { 0.0 },
+        )
+    };
     refs.iter().rev().find_map(|r| {
-        let obj = objects.get(r.object_index)?;
-        if !resolve_bound_bool(&obj.visible, props) {
+        // Ancestor chain, camera first: walk the EFFECTIVE parents up to
+        // the root (post cycle-rooting, computed above), so composition
+        // matches the scene graph exactly. The seen-guard/truncation
+        // remains only as a safety net should a cycle survive rooting.
+        let mut chain: Vec<usize> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut cur = r.object_index;
+        let mut cycle_entry: Option<usize> = None;
+        loop {
+            if !seen.insert(cur) {
+                cycle_entry = Some(cur);
+                break;
+            }
+            if objects.get(cur).is_none() {
+                return None;
+            }
+            chain.push(cur);
+            match eff_parents.get(cur).copied().flatten() {
+                Some(p) if p != cur => cur = p,
+                _ => break,
+            }
+        }
+        if let Some(entry) = cycle_entry {
+            match chain.iter().position(|&i| i == entry) {
+                Some(k) => chain.truncate(k + 1),
+                None => chain.truncate(1),
+            }
+        }
+        // A hidden ancestor hides the camera, exactly like any other layer
+        // (current graph visibility when supplied, authored otherwise).
+        if chain
+            .iter()
+            .any(|&i| match current.get(i).copied().flatten() {
+                Some((_, _, _, visible)) => !visible,
+                None => !resolve_bound_bool(&objects[i].visible, props),
+            })
+        {
             return None;
         }
-        let origin = parse_vec3_or(&resolve_bound_value(&obj.origin, props), Vec3::ZERO);
-        let angles = parse_vec3_or(&resolve_bound_value(&obj.angles, props), Vec3::ZERO);
-        let (eye, center, up) = camera_basis(origin, angles);
+        let local_trs = |idx: usize| -> (Vec3, Quat, Vec3) {
+            // Current graph node transform (script/animation-written)
+            // wins over the authored bound values when supplied.
+            if let Some(Some((origin, angles, scale, _))) = current.get(idx).copied() {
+                let origin = sane(origin);
+                let angles = sane(angles);
+                let scale = sane(scale);
+                let quat = Quat::from_euler(EulerRot::ZYX, angles.z, angles.y, angles.x);
+                return (origin, quat, scale);
+            }
+            let obj = &objects[idx];
+            let origin = sane(parse_vec3_or(
+                &resolve_bound_value(&obj.origin, props),
+                Vec3::ZERO,
+            ));
+            let angles = sane(parse_vec3_or(
+                &resolve_bound_value(&obj.angles, props),
+                Vec3::ZERO,
+            ));
+            let scale = sane(parse_vec3_or(
+                &resolve_bound_value(&obj.scale, props),
+                Vec3::ONE,
+            ));
+            let quat = Quat::from_euler(EulerRot::ZYX, angles.z, angles.y, angles.x);
+            (origin, quat, scale)
+        };
+        // Compose nearest-parent-first: eye = T (R (S eye)) — the eye uses
+        // the full TRS at each level — and the orientation is the full
+        // composed 3x3 (R*S of every ancestor, nearest first, times the
+        // camera's own R*S), *not* a quaternion product: non-uniform
+        // ancestor scale (and the shear it induces with rotation) rotates
+        // the camera axes, which a quat-only composition drops.
+        // `camera_basis_from_axes` normalises the resulting columns.
+        // Compose in f64 with per-level clamping to the finite f32 range:
+        // huge-but-finite ancestor scales/origins multiplied in f32
+        // overflowed to inf/NaN eyes and orientations even when the true
+        // product is representable, and opposite-huge pairs cancelled only
+        // in f64. Each node's effective origin is `origin + attachment`
+        // (`T(attachment) * pivot`), the attachment itself sanitised.
+        let clamp64 = |v: f64| -> f64 {
+            if v.is_nan() {
+                0.0
+            } else {
+                v.clamp(f32::MIN as f64, f32::MAX as f64)
+            }
+        };
+        // Column-major 3x3 in f64.
+        type Mat3x3 = [[f64; 3]; 3];
+        let rot_scale = |quat: Quat, scale: Vec3| -> Mat3x3 {
+            let r = Mat3::from_quat(quat);
+            [
+                [
+                    r.x_axis.x as f64 * scale.x as f64,
+                    r.x_axis.y as f64 * scale.x as f64,
+                    r.x_axis.z as f64 * scale.x as f64,
+                ],
+                [
+                    r.y_axis.x as f64 * scale.y as f64,
+                    r.y_axis.y as f64 * scale.y as f64,
+                    r.y_axis.z as f64 * scale.y as f64,
+                ],
+                [
+                    r.z_axis.x as f64 * scale.z as f64,
+                    r.z_axis.y as f64 * scale.z as f64,
+                    r.z_axis.z as f64 * scale.z as f64,
+                ],
+            ]
+        };
+        let mul_mat3 = |a: &Mat3x3, b: &Mat3x3| -> Mat3x3 {
+            let mut out = [[0.0f64; 3]; 3];
+            for col in 0..3 {
+                for row in 0..3 {
+                    out[col][row] = clamp64(
+                        a[0][row] * b[col][0] + a[1][row] * b[col][1] + a[2][row] * b[col][2],
+                    );
+                }
+            }
+            out
+        };
+        let apply_mat3 = |m: &Mat3x3, v: [f64; 3]| -> [f64; 3] {
+            [
+                m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+                m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+                m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+            ]
+        };
+        let attachment_of =
+            |idx: usize| -> Vec3 { sane(attachments.get(idx).copied().unwrap_or(Vec3::ZERO)) };
+        let (origin0, local_quat, local_scale) = local_trs(r.object_index);
+        let att0 = attachment_of(r.object_index);
+        let mut eye64 = [
+            origin0.x as f64 + att0.x as f64,
+            origin0.y as f64 + att0.y as f64,
+            origin0.z as f64 + att0.z as f64,
+        ];
+        let mut orient = rot_scale(local_quat, local_scale);
+        for &anc in &chain[1..] {
+            let (a_origin, a_quat, a_scale) = local_trs(anc);
+            let a_att = attachment_of(anc);
+            let a_mat = rot_scale(a_quat, a_scale);
+            // `a_mat` is already R*S: apply it ONCE to the eye (scaling
+            // first and multiplying again applied S twice).
+            let rotated = apply_mat3(&a_mat, eye64);
+            eye64 = [
+                clamp64(a_origin.x as f64 + a_att.x as f64 + rotated[0]),
+                clamp64(a_origin.y as f64 + a_att.y as f64 + rotated[1]),
+                clamp64(a_origin.z as f64 + a_att.z as f64 + rotated[2]),
+            ];
+            orient = mul_mat3(&a_mat, &orient);
+        }
+        let eye = Vec3::new(
+            clamp64(eye64[0]) as f32,
+            clamp64(eye64[1]) as f32,
+            clamp64(eye64[2]) as f32,
+        );
+        let orient = Mat3::from_cols(
+            Vec3::new(
+                orient[0][0] as f32,
+                orient[0][1] as f32,
+                orient[0][2] as f32,
+            ),
+            Vec3::new(
+                orient[1][0] as f32,
+                orient[1][1] as f32,
+                orient[1][2] as f32,
+            ),
+            Vec3::new(
+                orient[2][0] as f32,
+                orient[2][1] as f32,
+                orient[2][2] as f32,
+            ),
+        );
+        let (eye, center, up) = camera_basis_from_axes(
+            eye,
+            orient * Vec3::NEG_Z,
+            orient * Vec3::Y,
+            orient * Vec3::X,
+        );
+        // Mirrored ancestor chain (`det(orient) < 0`): carry the inverse
+        // world matrix as the view instead of reducing to
+        // eye/center/up, whose look-at basis would silently un-mirror
+        // the image. Non-finite inverses fall back to the basis triple.
+        let view_matrix = {
+            // `orient` here is the f32 Mat3 of composed axis columns.
+            let cols64: [[f64; 3]; 3] = [orient.x_axis, orient.y_axis, orient.z_axis]
+                .map(|v| [v.x as f64, v.y as f64, v.z as f64]);
+            let (c0, c1, c2) = (cols64[0], cols64[1], cols64[2]);
+            let det = c0[0] * (c1[1] * c2[2] - c1[2] * c2[1])
+                - c0[1] * (c1[0] * c2[2] - c1[2] * c2[0])
+                + c0[2] * (c1[0] * c2[1] - c1[1] * c2[0]);
+            if det < 0.0 {
+                let world = Mat4::from_cols(
+                    orient.x_axis.extend(0.0),
+                    orient.y_axis.extend(0.0),
+                    orient.z_axis.extend(0.0),
+                    Vec4::new(eye.x, eye.y, eye.z, 1.0),
+                );
+                let inv = world.inverse();
+                inv.is_finite().then_some(inv)
+            } else {
+                None
+            }
+        };
         Some(CameraView {
             eye,
             center,
@@ -84,7 +681,8 @@ pub fn active_camera(
                 .fov
                 .as_ref()
                 .and_then(|f| fov_value(f, props))
-                .filter(|f| *f > 1.0 && *f < 179.0),
+                .filter(|f| *f > 0.0 && *f < 180.0),
+            view_matrix,
         })
     })
 }
@@ -152,8 +750,245 @@ mod tests {
     }
 
     #[test]
+    fn fully_pitched_camera_still_has_a_finite_up_vector() {
+        let (eye, center, up) =
+            camera_basis(Vec3::ZERO, Vec3::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0));
+        assert!(eye.is_finite() && center.is_finite() && up.is_finite());
+        let forward = (center - eye).normalize();
+        assert!(up.dot(forward).abs() < 0.01, "up {up} vs forward {forward}");
+    }
+
+    #[test]
+    fn basis_keeps_its_direction_at_huge_origins() {
+        // At |origin| = 1e8 a unit offset rounds away in f32; the scaled baseline keeps
+        // center-eye pointing along -Z.
+        let (eye, center, _) = camera_basis(Vec3::splat(1e8), Vec3::ZERO);
+        let dir = (center - eye).normalize();
+        assert!(
+            (dir - Vec3::NEG_Z).length() < 1e-3,
+            "eye {eye} center {center} dir {dir}"
+        );
+    }
+
+    #[test]
+    fn camera_basis_sanitizes_non_finite_inputs() {
+        let (eye, center, up) = camera_basis(
+            Vec3::new(f32::NAN, 2.0, f32::INFINITY),
+            Vec3::new(f32::INFINITY, 0.0, f32::NAN),
+        );
+        assert_eq!(eye, Vec3::new(0.0, 2.0, 0.0));
+        assert!(eye.is_finite() && center.is_finite() && up.is_finite());
+        assert!(center != eye);
+    }
+
+    #[test]
+    fn ancestor_scale_shears_camera_orientation() {
+        // Parent scale (2,1,1) over a yaw-45 camera: the composed 3x3
+        // S(2,1,1)*R_y(45) maps -Z to (-2 sin45, 0, -cos45), NOT the
+        // quaternion-only (-sin45, 0, -cos45).
+        let scene_json = r#"{
+            "camera": { "center": "0 0 -1", "eye": "0 0 0", "up": "0 1 0" },
+            "general": {},
+            "objects": [
+                { "id": 1, "name": "parent", "origin": "0 0 0", "scale": "2 1 1" },
+                { "id": 2, "name": "cam", "parent": 1, "camera": "default",
+                  "origin": "0 0 0", "angles": "0 0.7853981633974483 0", "fov": 40 }
+            ]
+        }"#;
+        let raw = Value::parse(scene_json).unwrap();
+        let scene = parse_scene_json(scene_json).unwrap();
+        let refs = collect_camera_objects(&raw);
+        let view = active_camera(&refs, &scene.objects, &UserPropertyMap::new()).unwrap();
+        let dir = (view.center - view.eye).normalize();
+        let expected = Vec3::new(-0.894_427_2, 0.0, -0.447_213_6);
+        assert!(
+            (dir - expected).length() < 1e-4,
+            "forward {dir} != sheared {expected}"
+        );
+    }
+
+    #[test]
+    fn round12_cycle_rooting_attachment_and_huge_axes() {
+        // Parent cycle reachable from the camera: index-sequential parity
+        // with the scene graph roots `p` (processed first; its parent is
+        // cleared there) and keeps the camera parented to it, so the
+        // rooted ancestor's origin IS composed.
+        let scene_json = r#"{"objects":[
+            { "id": 1, "name": "p", "parent": 2, "origin": "100 0 0" },
+            { "id": 2, "name": "cam", "parent": 1, "camera": "default", "origin": "1 2 3", "fov": 40 }
+        ]}"#;
+        let raw = Value::parse(scene_json).unwrap();
+        let scene = parse_scene_json(scene_json).unwrap();
+        let refs = collect_camera_objects(&raw);
+        let view = active_camera(&refs, &scene.objects, &UserPropertyMap::new()).unwrap();
+        assert_eq!(view.eye, Vec3::new(101.0, 2.0, 3.0));
+        // Self-parent ancestor: it is its own cycle member (rooted), and
+        // the camera stays parented to the rooted ancestor.
+        let scene_json = r#"{"objects":[
+            { "id": 3, "name": "p", "parent": 3, "origin": "100 0 0" },
+            { "id": 2, "name": "cam", "parent": 3, "camera": "default", "origin": "1 2 3", "fov": 40 }
+        ]}"#;
+        let raw = Value::parse(scene_json).unwrap();
+        let scene = parse_scene_json(scene_json).unwrap();
+        let refs = collect_camera_objects(&raw);
+        let view = active_camera(&refs, &scene.objects, &UserPropertyMap::new()).unwrap();
+        assert_eq!(view.eye, Vec3::new(101.0, 2.0, 3.0));
+        // Puppet attachment offsets compose as T(attachment) * pivot at
+        // both the camera and its ancestor.
+        let scene_json = r#"{"objects":[
+            { "id": 1, "name": "p", "origin": "100 0 0" },
+            { "id": 2, "name": "cam", "parent": 1, "camera": "default", "origin": "1 2 3", "fov": 40 }
+        ]}"#;
+        let raw = Value::parse(scene_json).unwrap();
+        let scene = parse_scene_json(scene_json).unwrap();
+        let refs = collect_camera_objects(&raw);
+        let attachments = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)];
+        let view = active_camera_with_attachments(
+            &refs,
+            &scene.objects,
+            &UserPropertyMap::new(),
+            &attachments,
+        )
+        .unwrap();
+        assert_eq!(view.eye, Vec3::new(106.0, 12.0, 3.0));
+        // f64 axis normalisation: huge and tiny axes keep their direction.
+        let (eye, center, _) =
+            camera_basis_from_axes(Vec3::ZERO, Vec3::new(1e30, 1e30, 0.0), Vec3::Y, Vec3::X);
+        let dir = (center - eye).normalize();
+        assert!(
+            (dir - Vec3::new(0.7071068, 0.7071068, 0.0)).length() < 1e-5,
+            "{dir}"
+        );
+        let (eye, center, _) =
+            camera_basis_from_axes(Vec3::ZERO, Vec3::new(1e-30, 0.0, 0.0), Vec3::Y, Vec3::X);
+        let dir = (center - eye).normalize();
+        assert!((dir - Vec3::X).length() < 1e-5, "{dir}");
+    }
+
+    #[test]
     fn scene_without_cameras_has_none() {
         let raw = Value::parse(r#"{"objects":[{"image":"x"}]}"#).unwrap();
         assert!(collect_camera_objects(&raw).is_empty());
+    }
+
+    #[test]
+    fn fov_re_resolves_nested_user_binding_default() {
+        // The outer binding's default is itself a user binding: resolving
+        // the outer first yields the inner object, which must resolve
+        // against live props (60), not unwrap to its stale default (50).
+        let v = Value::parse(r#"{"user":"missing","value":{"user":"camfov","value":50}}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("camfov".into(), serde_json::json!(60));
+        assert_eq!(fov_value(&v, &props), Some(60.0));
+    }
+
+    #[test]
+    fn round14_fov_bool_and_conditional_bindings_take_default() {
+        // Conditional binding resolves to a Bool under
+        // `resolve_json_binding`; numeric fov semantics
+        // (`resolve_bound_value`) take the binding default (50), not
+        // the bool-as-number and not None.
+        let v = Value::parse(r#"{"user":{"name":"mode","condition":"2"},"value":50}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("mode".into(), serde_json::json!(2));
+        assert_eq!(fov_value(&v, &props), Some(50.0));
+        // Plain bool user property likewise falls back to the default.
+        let v = Value::parse(r#"{"user":"flag","value":50}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("flag".into(), serde_json::json!(true));
+        assert_eq!(fov_value(&v, &props), Some(50.0));
+    }
+
+    #[test]
+    fn round15_fov_array_and_overflow_resolutions_take_binding_default() {
+        // An array-valued user property is non-numeric for f32: the
+        // binding default (50) wins, re-resolved, not None.
+        let v = Value::parse(r#"{"user":"camfov","value":50}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("camfov".into(), serde_json::json!([1, 2, 3]));
+        assert_eq!(fov_value(&v, &props), Some(50.0));
+        // A plain array (no binding) has no default to take.
+        let v = Value::parse(r#"[50]"#).unwrap();
+        assert_eq!(fov_value(&v, &props), None);
+        // Overflow numeric resolutions (beyond f32) likewise fall back
+        // to the binding default instead of Some(inf).
+        props.insert("camfov".into(), serde_json::json!("1e39"));
+        let v = Value::parse(r#"{"user":"camfov","value":50}"#).unwrap();
+        assert_eq!(fov_value(&v, &props), Some(50.0));
+        let v = Value::parse(r#"1e39"#).unwrap();
+        assert_eq!(fov_value(&v, &props), None);
+    }
+
+    #[test]
+    fn round18_fov_doubly_nested_ping_pong_takes_innermost_default() {
+        // Outer binding A (default B) and inner binding B (default 50)
+        // whose live properties are wrapper objects pointing at each
+        // other's binding shape: resolution ping-pongs A -> {value:B}
+        // -> B -> {value:A} -> A … The innermost authored default (50)
+        // must win instead of spinning to the round cap → None.
+        let a = r#"{"user":"a","value":{"user":"b","value":50}}"#;
+        let b = r#"{"user":"b","value":50}"#;
+        let mut props = UserPropertyMap::new();
+        props.insert(
+            "a".into(),
+            serde_json::json!({"value": serde_json::from_str::<serde_json::Value>(b).unwrap()}),
+        );
+        props.insert(
+            "b".into(),
+            serde_json::json!({"value": serde_json::from_str::<serde_json::Value>(a).unwrap()}),
+        );
+        let v = Value::parse(a).unwrap();
+        assert_eq!(fov_value(&v, &props), Some(50.0));
+        // Wrong-typed outer resolution still lands on the nested
+        // binding's live property, not its stale default.
+        let v = Value::parse(r#"{"user":"flag","value":{"user":"camfov","value":50}}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("flag".into(), serde_json::json!(true));
+        props.insert("camfov".into(), serde_json::json!(60));
+        assert_eq!(fov_value(&v, &props), Some(60.0));
+    }
+
+    #[test]
+    fn round14_camera_uses_current_ancestor_transform_and_visibility() {
+        // Authored parent origin (100,0,0); the graph's current node
+        // state moved it to (5,0,0) (script/animation write): the eye
+        // composes the current transform, and a currently-hidden
+        // ancestor hides the camera despite the authored visible=true.
+        let json = r#"{"camera":{"center":"0 0 -1","eye":"0 0 0","up":"0 1 0"},"general":{},"objects":[
+                {"id":1,"name":"parent","origin":"100 0 0"},
+                {"id":2,"name":"cam","parent":1,"camera":"default","origin":"0 0 0","fov":40}
+            ]}"#;
+        let scene = parse_scene_json(json).unwrap();
+        let raw = Value::parse(json).unwrap();
+        let refs = collect_camera_objects(&raw);
+        let props = UserPropertyMap::new();
+        let visible = vec![
+            Some((Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::ONE, true)),
+            Some((Vec3::ZERO, Vec3::ZERO, Vec3::ONE, true)),
+        ];
+        let view = active_camera_with_attachments_and_current(
+            &refs,
+            &scene.objects,
+            &props,
+            &[],
+            &visible,
+        )
+        .unwrap();
+        assert_eq!(view.eye, Vec3::new(5.0, 0.0, 0.0), "{view:?}");
+        let hidden = vec![
+            Some((Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::ONE, false)),
+            Some((Vec3::ZERO, Vec3::ZERO, Vec3::ONE, true)),
+        ];
+        assert!(active_camera_with_attachments_and_current(
+            &refs,
+            &scene.objects,
+            &props,
+            &[],
+            &hidden
+        )
+        .is_none());
+        // Without current states the authored origin (100,0,0) applies.
+        let authored = active_camera(&refs, &scene.objects, &props).unwrap();
+        assert_eq!(authored.eye, Vec3::new(100.0, 0.0, 0.0), "{authored:?}");
     }
 }

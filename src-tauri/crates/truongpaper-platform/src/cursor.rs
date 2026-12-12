@@ -64,7 +64,7 @@ pub unsafe fn poll_desktop_cursor_win32(
     desktop: &crate::win_desktop::DesktopHandles,
 ) -> Option<(f32, f32, bool)> {
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, IsChild, WindowFromPoint};
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
 
     let mut pt = POINT::default();
     GetCursorPos(&mut pt).ok()?;
@@ -79,12 +79,59 @@ pub unsafe fn poll_desktop_cursor_win32(
 
     let hovered_hwnd = WindowFromPoint(pt);
     // `WindowFromPoint` returns the deepest child: over the desktop that is the icon list view
-    // (`SysListView32`) inside `SHELLDLL_DefView`, so descendants of DefView count as desktop.
-    let is_desktop_visible_under_cursor = hovered_hwnd == desktop.shell_dll_defview
-        || hovered_hwnd == desktop.worker_w
-        || hovered_hwnd == desktop.progman
-        || (!desktop.shell_dll_defview.0.is_null()
-            && IsChild(desktop.shell_dll_defview, hovered_hwnd).as_bool());
+    // (`SysListView32`) inside *that monitor's* `SHELLDLL_DefView` (each monitor has its own
+    // under its WorkerW), or our wallpaper surface child. Walking ancestors and matching by
+    // class (plus the cached handles) recognizes every monitor's desktop, not just the
+    // primary's cached DefView.
+    let is_desktop_visible_under_cursor = {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetParent, GetWindowLongPtrW, GWL_STYLE, WS_CHILD,
+        };
+        // Walk the whole WS_CHILD ancestor chain to its root, remembering
+        // whether a desktop-class window was seen along the way. A bare
+        // `SHELLDLL_DefView`/`WorkerW` anywhere in the chain is not enough:
+        // shell-view hosts (legacy dialogs and other windows embedding a
+        // DefView) would then count as the desktop. Only a chain rooted at
+        // a desktop-owned `Progman`/`WorkerW` (by class or by the cached
+        // handles) is the desktop. Stop at the root/top-level window:
+        // `GetParent` past a top-level window returns its *owner*, and
+        // continuing into the owner chain would make owned popups of
+        // ordinary apps count as desktop-visible.
+        let mut cur = hovered_hwnd;
+        let mut saw_desktop_class = false;
+        let mut root: Option<windows::Win32::Foundation::HWND> = None;
+        for _ in 0..32 {
+            if cur.0.is_null() {
+                break;
+            }
+            if cur == desktop.shell_dll_defview
+                || cur == desktop.worker_w
+                || cur == desktop.progman
+                || crate::win_desktop::window_class_is(cur, "SHELLDLL_DefView")
+                || crate::win_desktop::window_class_is(cur, "WorkerW")
+                || crate::win_desktop::window_class_is(cur, "Progman")
+            {
+                saw_desktop_class = true;
+            }
+            // SAFETY: read-only style query on a live handle from WindowFromPoint.
+            let is_child = unsafe { GetWindowLongPtrW(cur, GWL_STYLE) as u32 & WS_CHILD.0 } != 0;
+            if !is_child {
+                root = Some(cur);
+                break;
+            }
+            match GetParent(cur) {
+                Ok(parent) if !parent.0.is_null() && parent != cur => cur = parent,
+                _ => break,
+            }
+        }
+        let root_is_desktop = root.is_some_and(|r| {
+            r == desktop.progman
+                || r == desktop.worker_w
+                || crate::win_desktop::window_class_is(r, "Progman")
+                || crate::win_desktop::window_class_is(r, "WorkerW")
+        });
+        saw_desktop_class && root_is_desktop
+    };
 
     Some((norm_x, norm_y, is_desktop_visible_under_cursor))
 }
@@ -128,6 +175,7 @@ pub fn poll_desktop_cursor_macos(
 pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
     use core_foundation::array::CFArray;
     use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::number::CFNumber;
     use core_foundation::string::CFString;
@@ -149,6 +197,8 @@ pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
     let arr: CFArray<CFDictionary<CFString, CFType>> =
         unsafe { CFArray::wrap_under_create_rule(arr_ptr as _) };
     let k_layer = CFString::from_static_string("kCGWindowLayer");
+    let k_onscreen = CFString::from_static_string("kCGWindowIsOnscreen");
+    let k_alpha = CFString::from_static_string("kCGWindowAlpha");
     let k_bounds = CFString::from_static_string("kCGWindowBounds");
     let k_x = CFString::from_static_string("X");
     let k_y = CFString::from_static_string("Y");
@@ -164,6 +214,37 @@ pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
         };
         if layer_num.to_i32() != Some(0) {
             continue;
+        }
+        // Only windows actually ordered on screen count as covers: a
+        // minimized window or one on another Space keeps stale bounds
+        // in the list, and counting it would stick Smart Pause on and
+        // suppress click forwarding at a point nothing is covering.
+        // `kCGWindowListOptionOnScreenOnly` alone does not exclude
+        // those. Per CGWindow.h the key is a CFBoolean and "if the key
+        // is not present, then the window is not ordered on screen",
+        // so an absent key filters out too; a numeric 0 is accepted
+        // as false for the same value from number-typed listings.
+        match dict.find(&k_onscreen) {
+            None => continue,
+            Some(onscreen_ref) => {
+                if let Some(onscreen) = onscreen_ref.downcast::<CFBoolean>() {
+                    if !bool::from(onscreen) {
+                        continue;
+                    }
+                } else if let Some(onscreen) = onscreen_ref.downcast::<CFNumber>() {
+                    if onscreen.to_i64() == Some(0) {
+                        continue;
+                    }
+                }
+            }
+        }
+        // Fully transparent windows (alpha 0 overlays) must not count as occluding covers.
+        if let Some(alpha_ref) = dict.find(&k_alpha) {
+            if let Some(alpha) = alpha_ref.downcast::<CFNumber>().and_then(|n| n.to_f64()) {
+                if alpha <= 0.0 {
+                    continue;
+                }
+            }
         }
         let Some(bounds_ref) = dict.find(&k_bounds) else {
             continue;

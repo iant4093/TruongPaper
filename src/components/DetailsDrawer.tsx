@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Star, Trash2, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { PresetBar } from './PresetBar';
@@ -9,6 +9,8 @@ import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
 import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, wallpaperPreviewSrc } from '../lib/format';
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
+import { ensureApplicationTrusted } from './applicationTrust';
+import { anyModalOpenInDom, beginWallpaperFavorite, beginWallpaperRemoving, endWallpaperFavorite, endWallpaperRemoving, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
 import type { WallpaperSource } from '../types/ipc';
 import type { StudioTab } from '../App';
 
@@ -17,7 +19,13 @@ export const DetailsDrawer: React.FC<{
   closeRef: React.RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   onNavigate: (tab: StudioTab) => void;
-}> = ({ closeRef, onClose, onNavigate }) => {
+  /** False while the drawer is closed (inert but still mounted): document-level
+   *  captures inside (usershortcut key capture) must disarm while closed. */
+  active?: boolean;
+  /** A playlist deleted in the drawer: lets App clear the Playlists tab's
+   *  lifted draft for that playlist. */
+  onPlaylistDeleted?: (playlistId: string) => void;
+}> = ({ closeRef, onClose, onNavigate, active = true, onPlaylistDeleted }) => {
   const photoSource = useAppStore((s) => s.selectedPhotoSource);
   const selected = useAppStore((s) => s.wallpapers.find((w) => w.wallpaperId === s.selectedWallpaperId));
   const playlist = useAppStore((s) => s.playlists.find((p) => p.playlistId === s.selectedPlaylistId));
@@ -42,37 +50,390 @@ export const DetailsDrawer: React.FC<{
   const setLocalWallpaperProperty = useAppStore((s) => s.setLocalWallpaperProperty);
   const setLocalWallpaperAdjustments = useAppStore((s) => s.setLocalWallpaperAdjustments);
   const [applying, setApplying] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const removingRef = useRef(false);
+  // Set-as-wallpaper focus recovery: applying disables (then, on success,
+  // unmounts, swapping in the "Current" span) the focused button, dropping
+  // focus to <body>. When the flight settles, hand focus to the same button
+  // (failure), the favorite button, or the drawer close button (success swap).
+  const applyBtnRef = useRef<HTMLButtonElement>(null);
+  const favoriteBtnRef = useRef<HTMLButtonElement>(null);
+  const applyHadFocusRef = useRef(false);
+  const applyingRenderRef = useRef(false);
+  applyingRenderRef.current = applying;
+  const prevApplyingRef = useRef(false);
+  // Apply away flag + modal deferral mirror the card star: a click/scroll
+  // away during the flight cancels the settle refocus, and a settle under
+  // an open modal (trust prompt) defers instead of forfeiting.
+  const applyAwayRef = useRef(false);
+  const applyModalSuppressedRef = useRef(false);
+  // Settle is keyed to the wallpaper/source/monitor captured at apply
+  // start: if the selection changed mid-flight, the settle must not drop
+  // focus on the NEW selection's button.
+  const selectionKey = photoSource ? '__photo__' : playlist ? `playlist:${playlist.playlistId}` : selected?.wallpaperId ?? '';
+  // Whether this selection is CURRENT on the selected display. Computed here
+  // (before the apply-settle effect below) so the effect can depend on it: an
+  // EXTERNAL apply (another surface) flips this while Apply is focused,
+  // swapping the button for the "Current" span with no settle of our own.
+  const current = photoSource ? monitor.sourceKind === 'photo_api'
+    : playlist ? monitor.sourcePlaylistId === playlist.playlistId
+      : monitor.sourceKind === 'workshop' && monitor.sourceWallpaperId === selected?.wallpaperId;
+  const prevCurrentRef = useRef<{ key: string; monitorId: string | undefined; current: boolean }>({ key: selectionKey, monitorId: monitor.id, current });
+  const externalCurrentRef = useRef(false);
+  const applyContextRef = useRef<{ key: string; monitorId: string | undefined } | null>(null);
+  // Remove settle is likewise keyed (captured wallpaper) + away-aware.
+  const removeAwayRef = useRef(false);
+  const removeContextRef = useRef<{ wallpaperId: string } | null>(null);
+  const modalOpenPresentApply = useAnyModalOpen();
+  useEffect(() => {
+    const wasApplying = prevApplyingRef.current;
+    prevApplyingRef.current = applying;
+    // Cycle-start reset: a stale away record must not block this cycle.
+    if (!wasApplying && applying) applyAwayRef.current = false;
+    const settled = wasApplying && !applying;
+    // External-current flip (same selection + display): Apply swaps to the
+    // Current span without any settle of our own. Record it (a modal may
+    // suppress the refocus below, like a settle) instead of missing it.
+    const prevCurrent = prevCurrentRef.current;
+    // Regardless of monitor identity: a disconnect can swap the selected
+    // monitor for the fallback display that ALREADY shows this selection,
+    // flipping current across the monitor change — the Apply unmounts
+    // either way and its focus recovery must still fire.
+    if (prevCurrent.key === selectionKey && !prevCurrent.current && current) {
+      externalCurrentRef.current = true;
+    }
+    prevCurrentRef.current = { key: selectionKey, monitorId: monitor.id, current };
+    if (modalOpenPresentApply || anyModalOpenInDom()) {
+      if (settled) applyModalSuppressedRef.current = true;
+      return;
+    }
+    // Refocus for the external flip: the focused Apply button unmounted, so
+    // land on Close (or the view heading) rather than stranding focus on
+    // <body> — only when focus was actually lost there and not moved away.
+    if (externalCurrentRef.current) {
+      externalCurrentRef.current = false;
+      if (applyHadFocusRef.current && document.activeElement === document.body && !applyAwayRef.current) {
+        applyHadFocusRef.current = false;
+        applyAwayRef.current = false;
+        (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
+        return;
+      }
+      if (applyHadFocusRef.current && document.activeElement !== document.body) applyHadFocusRef.current = false;
+    }
+    const due = settled || applyModalSuppressedRef.current;
+    applyModalSuppressedRef.current = false;
+    if (!due) return;
+    // WKWebView mouse Apply: the click never focuses Apply, so focus stays
+    // on Remove — whose disable (applying) dropped it to <body> and whose
+    // own settle effect only watches `removing`. Refocus Remove here when
+    // it held focus (leaving the record if Remove is still disabled by a
+    // favorite flight, for that settle to consume).
+    if (!applyHadFocusRef.current && removeHadFocusRef.current) {
+      // Keyed settle (mirrors the Apply branch below): a selection/monitor
+      // change mid-flight must not pair this settle with the new Remove.
+      const removeCtx = applyContextRef.current;
+      if (removeCtx && (removeCtx.key !== selectionKey || removeCtx.monitorId !== monitor.id)) {
+        removeHadFocusRef.current = false;
+        return;
+      }
+      if (document.activeElement === document.body && !applyAwayRef.current && !removeAwayRef.current) {
+        const removeBtn = removeBtnRef.current;
+        if (removeBtn && !removeBtn.disabled) {
+          removeHadFocusRef.current = false;
+          applyAwayRef.current = false;
+          removeBtn.focus();
+          return;
+        }
+        // Button still disabled by another flight: the ONE legitimate
+        // defer — that flight's settle consumes the record. Every other
+        // return path below (focus elsewhere, away recorded, button gone)
+        // must clear it, or a stale pair steals focus at a later settle.
+        if (removeBtn && removeBtn.disabled) return;
+      }
+      removeHadFocusRef.current = false;
+      return;
+    }
+    if (!applyHadFocusRef.current) return;
+    applyHadFocusRef.current = false;
+    const ctx = applyContextRef.current;
+    if (ctx && (ctx.key !== selectionKey || ctx.monitorId !== monitor.id)) { applyAwayRef.current = false; return; }
+    if (document.activeElement !== document.body) return;
+    if (applyAwayRef.current) { applyAwayRef.current = false; return; }
+    const btn = applyBtnRef.current;
+    const favBtn = favoriteBtnRef.current;
+    // Skip a disabled favorite button (a favorite write in flight at apply
+    // settle): fall through to the close button, then the view heading.
+    const target = (btn && !btn.disabled ? btn : null)
+      ?? (favBtn && !favBtn.disabled ? favBtn : null)
+      ?? closeRef.current
+      ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]');
+    target?.focus();
+  }, [applying, closeRef, modalOpenPresentApply, selectionKey, monitor.id, current, monitor.sourceKind]);
+  // Stale external-current record clearing: the settle effect above runs
+  // FIRST on a selection/monitor-change commit (consuming a genuine
+  // same-selection flip); this effect then clears any surviving
+  // applyHadFocus record from the PREVIOUS selection/monitor, so it can
+  // never pair with a later external flip on the new selection.
+  const prevApplyFocusContextRef = useRef({ key: selectionKey, monitorId: monitor.id });
+  useEffect(() => {
+    const prev = prevApplyFocusContextRef.current;
+    prevApplyFocusContextRef.current = { key: selectionKey, monitorId: monitor.id };
+    // Defer the clear while a settle is pending consumption: a settle
+    // under an open modal records applyModalSuppressed (and an external
+    // flip records externalCurrent) and the settle effect above returns
+    // WITHOUT consuming applyHadFocusRef — wiping it here on a monitor
+    // change would strand the deferred recovery when the modal closes.
+    // The settle effect clears the record itself when it finally runs
+    // (its key/monitor context check rejects cross-selection pairing).
+    if (applyModalSuppressedRef.current || externalCurrentRef.current) return;
+    if (prev.key !== selectionKey || prev.monitorId !== monitor.id) {
+      // A monitor switch reuses the same Apply button node: when it still
+      // HOLDS focus the record is live, not stale — wiping it here lost the
+      // settle/external-flip recovery for a button the user is still on.
+      // Re-derive from the element instead of blanket-clearing.
+      const btn = applyBtnRef.current;
+      applyHadFocusRef.current = !!btn && document.activeElement === btn;
+    }
+  }, [selectionKey, monitor.id]);
+  // Favorite toggle: guarded by the shared pending registry (a card star
+  // write in flight disables this toggle and vice versa).
+  const favPending = useWallpaperFavoritePending(selected?.wallpaperId ?? '');
+  const favPendingRenderRef = useRef(false);
+  favPendingRenderRef.current = favPending;
+  const favHadFocusRef = useRef(false);
+  // Keyed by wallpaperId: selection switching mid-write must not pair one
+  // wallpaper's pending transition with another's settle.
+  const prevFavPendingRef = useRef<{ id: string; pending: boolean }>({ id: '', pending: false });
+  const favAwayRef = useRef(false);
+  const favModalSuppressedRef = useRef(false);
+  const drawerRef = useRef<HTMLElement>(null);
+  const modalOpenPresent = useAnyModalOpen();
+  const inModal = (node: Node | null | undefined): boolean =>
+    anyModalOpenInDom() || (node instanceof Element && !!node.closest?.('[aria-modal="true"], .modal-backdrop'));
+  // Away tracking mirroring WallpaperCard's star: pointer/wheel/keyboard
+  // scroll/arrows away during the favorite flight, and a real focus move
+  // outside the drawer, end recovery; a modal merely suppresses it.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node) || !drawerRef.current) return;
+      if (drawerRef.current.contains(target)) { favAwayRef.current = false; applyAwayRef.current = false; removeAwayRef.current = false; return; }
+      if (!inModal(target)) {
+        favHadFocusRef.current = false; favAwayRef.current = false;
+        applyHadFocusRef.current = false; applyAwayRef.current = false;
+        removeHadFocusRef.current = false; removeAwayRef.current = false;
+      }
+    };
+    const onPointerDown = (event: Event) => {
+      const target = event.target;
+      const outside = !!(target instanceof Node && drawerRef.current && !drawerRef.current.contains(target));
+      if (outside) {
+        if (!inModal(target)) {
+          favAwayRef.current = true;
+          if (applyingRenderRef.current) applyAwayRef.current = true;
+          if (removingRenderRef.current) removeAwayRef.current = true;
+        }
+      } else {
+        favAwayRef.current = false; applyAwayRef.current = false; removeAwayRef.current = false;
+      }
+    };
+    const onWheel = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && drawerRef.current && !drawerRef.current.contains(target) && !inModal(target)) {
+        favAwayRef.current = true;
+        if (applyingRenderRef.current) applyAwayRef.current = true;
+        if (removingRenderRef.current) removeAwayRef.current = true;
+      }
+    };
+    const onKeyDown = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar'
+        && key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      if (inModal(event.target as Node)) return;
+      if (favPendingRenderRef.current) favAwayRef.current = true;
+      if (applyingRenderRef.current) applyAwayRef.current = true;
+      if (removingRenderRef.current) removeAwayRef.current = true;
+    };
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('wheel', onWheel, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('wheel', onWheel, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    const currentId = selected?.wallpaperId ?? '';
+    const prev = prevFavPendingRef.current;
+    const sameId = prev.id === currentId;
+    const cycleStart = sameId && !prev.pending && favPending;
+    const settled = sameId && prev.pending && !favPending;
+    prevFavPendingRef.current = { id: currentId, pending: favPending };
+    if (cycleStart) favAwayRef.current = false;
+    // Selection reset: the previous wallpaper's had-focus/away records must
+    // not pair with the new wallpaper's settle.
+    if (!sameId) { favModalSuppressedRef.current = false; favHadFocusRef.current = false; favAwayRef.current = false; }
+    if (modalOpenPresent || anyModalOpenInDom()) {
+      if (settled) favModalSuppressedRef.current = true;
+      return;
+    }
+    const due = settled || favModalSuppressedRef.current;
+    favModalSuppressedRef.current = false;
+    if (!due) return;
+    // WKWebView mouse Favorite: focus stayed on Remove, whose disable
+    // (favPending) dropped it to <body> — the favorite settle must hand
+    // focus back to Remove when it held focus (leaving the record if an
+    // apply flight still disables it, for that settle to consume).
+    if (!favHadFocusRef.current && removeHadFocusRef.current) {
+      if (document.activeElement === document.body && !favAwayRef.current && !removeAwayRef.current) {
+        const removeBtn = removeBtnRef.current;
+        if (removeBtn && !removeBtn.disabled) {
+          removeHadFocusRef.current = false;
+          favAwayRef.current = false;
+          removeBtn.focus();
+          return;
+        }
+        // Button still disabled by another flight: legitimately defer to
+        // that settle. Focus-elsewhere/away/button-gone clears instead,
+        // so no stale pair survives into a later settle.
+        if (removeBtn && removeBtn.disabled) return;
+      }
+      removeHadFocusRef.current = false;
+      return;
+    }
+    if (!favHadFocusRef.current) return;
+    favHadFocusRef.current = false;
+    const activeEl = document.activeElement;
+    if (activeEl !== document.body && activeEl !== favoriteBtnRef.current) { favAwayRef.current = false; return; }
+    if (favAwayRef.current) { favAwayRef.current = false; return; }
+    if (activeEl !== document.body) return;
+    const btn = favoriteBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+  }, [favPending, modalOpenPresent, selected?.wallpaperId]);
+  // Remove settle refocus: cancel/failure → the Remove button; success →
+  // the drawer close button (or view heading when the drawer is gone).
+  const removeBtnRef = useRef<HTMLButtonElement>(null);
+  const removeHadFocusRef = useRef(false);
+  const removingRenderRef = useRef(false);
+  removingRenderRef.current = removing;
+  const removeOutcomeRef = useRef<'cancel' | 'failure' | 'success' | null>(null);
+  const removeModalSuppressedRef = useRef(false);
+  const prevRemovingRef = useRef(false);
+  useEffect(() => {
+    const wasRemoving = prevRemovingRef.current;
+    prevRemovingRef.current = removing;
+    const settled = wasRemoving && !removing;
+    // Modal deferral (mirrors apply/favorite): a settle landing under an
+    // open modal is suppressed, not forfeited — outcome and had-focus
+    // survive until the modal closes and this effect re-runs.
+    if (modalOpenPresent || anyModalOpenInDom()) {
+      if (settled) removeModalSuppressedRef.current = true;
+      return;
+    }
+    const due = settled || removeModalSuppressedRef.current;
+    removeModalSuppressedRef.current = false;
+    if (!due) return;
+    const outcome = removeOutcomeRef.current;
+    removeOutcomeRef.current = null;
+    if (document.activeElement !== document.body) { removeHadFocusRef.current = false; removeAwayRef.current = false; return; }
+    // Away-aware: a click/scroll away during the remove flight cancels the
+    // refocus (success included — App's drawer-close restore owns that path).
+    if (removeAwayRef.current) { removeAwayRef.current = false; removeHadFocusRef.current = false; return; }
+    if (outcome === 'success') {
+      removeHadFocusRef.current = false;
+      (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
+      return;
+    }
+    if (!removeHadFocusRef.current) return;
+    removeHadFocusRef.current = false;
+    // Keyed settle: selection changed mid-flight — drop instead of focusing
+    // the new wallpaper's Remove button.
+    const ctx = removeContextRef.current;
+    if (ctx && ctx.wallpaperId !== (selected?.wallpaperId ?? '')) return;
+    const btn = removeBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+    else (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
+  }, [removing, closeRef, selected?.wallpaperId, modalOpenPresent]);
 
   if (!photoSource && !selected && !playlist) return null;
   const title = photoSource ? 'Ian Truong Photography' : playlist ? playlist.name : selected!.title;
   const source: WallpaperSource = photoSource ? { kind: 'photo_api' }
     : playlist ? { kind: 'playlist', playlistId: playlist.playlistId } : { kind: 'workshop', wallpaperId: selected!.wallpaperId };
-  const current = photoSource ? monitor.sourceKind === 'photo_api'
-    : playlist ? monitor.sourcePlaylistId === playlist.playlistId
-      : monitor.sourceKind === 'workshop' && monitor.sourceWallpaperId === selected!.wallpaperId;
-
   const apply = async () => {
-    if (!monitor.id || current || applying) return;
+    if (!monitor.id || current || applying || removingRef.current) return;
+    applyContextRef.current = { key: selectionKey, monitorId: monitor.id };
     setApplying(true);
     try {
+      if (selected?.type === 'application' && !await ensureApplicationTrusted(selected)) {
+        toast.info(`“${selected.title}” was not run — it needs your trust first.`);
+        return;
+      }
+      // A removal may have started while the trust prompt was up: never
+      // apply a wallpaper that is being removed (contradictory toasts).
+      if (removingRef.current) return;
       await applyMonitorSource(monitor.id, source);
       toast.success(`Now showing ${title}`);
     } catch (err) { toast.error(err, `Could not set ${title}`); }
     finally { setApplying(false); }
   };
   const remove = async () => {
-    if (!selected) return;
-    const ok = await confirmAction(`Remove “${selected.title}” from your library?`, 'Remove', 'This deletes its files from this computer.');
-    if (!ok) return;
+    if (!selected || removingRef.current || favPendingRenderRef.current || applyingRenderRef.current) return;
+    const capturedWallpaperId = selected.wallpaperId;
+    // Selection at remove start: the delete's own scrub clears
+    // selectedWallpaperId BEFORE the success check below, so the close
+    // decision must recognise "selection null because OUR delete scrubbed
+    // it" (captured selection, now empty) as still-showing-captured —
+    // otherwise onClose never fires, App's detailsOpen latch stays set,
+    // and a later selection resurrects the drawer (focus to Close).
+    const selectionAtStart = (() => {
+      const s = useAppStore.getState();
+      return { wallpaperId: s.selectedWallpaperId, playlistId: s.selectedPlaylistId, photo: s.selectedPhotoSource };
+    })();
+    // Shared removing registry: this card's star (and any other surface's
+    // remove for the same wallpaper) must see the removal in flight.
+    if (!beginWallpaperRemoving(capturedWallpaperId)) return;
+    removeContextRef.current = { wallpaperId: capturedWallpaperId };
+    removeAwayRef.current = false;
+    removingRef.current = true;
+    setRemoving(true);
+    removeOutcomeRef.current = 'cancel';
     try {
-      await deleteWallpaper(selected.wallpaperId);
+      const ok = await confirmAction(`Remove “${selected.title}” from your library?`, 'Remove', 'This deletes its files from this computer.');
+      if (!ok) return;
+      // A favorite write may have started (card star) while the confirm was open.
+      if (favPendingRenderRef.current) { removeOutcomeRef.current = 'cancel'; return; }
+      // An apply may have started while the confirm was open: removing then
+      // would race it and produce contradictory Removed/Now-showing toasts.
+      if (applyingRenderRef.current) { removeOutcomeRef.current = 'cancel'; return; }
+      removeOutcomeRef.current = 'failure';
+      await deleteWallpaper(capturedWallpaperId);
+      removeOutcomeRef.current = 'success';
       toast.success(`Removed ${selected.title}`);
-      onClose();
+      // Close if the drawer still shows the captured wallpaper — OR the
+      // selection is now null because OUR delete scrubbed it (the scrub
+      // lands before this check, so ===captured alone never fires). A
+      // mid-flight switch to a DIFFERENT selection (another wallpaper,
+      // playlist, or the photo source) must not close its drawer.
+      const now = useAppStore.getState();
+      const stillCaptured = now.selectedWallpaperId === capturedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId;
+      const ownScrub = !now.selectedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId
+        && selectionAtStart.wallpaperId === capturedWallpaperId;
+      if (stillCaptured || ownScrub) onClose();
     } catch (err) { toast.error(err, 'Could not remove'); }
+    finally {
+      endWallpaperRemoving(capturedWallpaperId);
+      removingRef.current = false;
+      setRemoving(false);
+    }
   };
 
   return (
-    <aside className="inspector-drawer" aria-label="Wallpaper details">
+    <aside ref={drawerRef} className="inspector-drawer" aria-label="Wallpaper details">
       <div className="inspector-heading">
         <span>Wallpaper details</span>
         <button type="button" ref={closeRef} className="icon-button" aria-label="Close wallpaper details" onClick={onClose}><X size={16} /></button>
@@ -89,13 +450,36 @@ export const DetailsDrawer: React.FC<{
           {current ? (
             <span className="inspector-current"><Check size={14} /> Current on this display</span>
           ) : (
-            <button type="button" className="button button-primary" disabled={!monitor.id || applying} onClick={() => void apply()}>
+            <button type="button" ref={applyBtnRef} className="button button-primary" disabled={!monitor.id || applying || removing}
+              onFocus={() => { applyHadFocusRef.current = true; favHadFocusRef.current = false; removeHadFocusRef.current = false; }}
+              onBlur={(event) => {
+                if (applyingRenderRef.current) return;
+                // Blur to <body> (relatedTarget null) is focus LOST to a
+                // swap/unmount — keep the record so the settle / external-
+                // current refocus above can still fire. A blur INTO another
+                // element is a deliberate move away and clears it.
+                if (event.relatedTarget === null) return;
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) applyHadFocusRef.current = false;
+              }}
+              onClick={() => void apply()}>
               {applying ? 'Applying…' : 'Set as wallpaper'}
             </button>
           )}
           {selected && (
-            <button type="button" className="button" aria-pressed={!!selected.isFavorite}
-              onClick={() => setWallpaperFavorite(selected.wallpaperId, !selected.isFavorite).catch((e) => toast.error(e, 'Could not update favorites'))}>
+            <button type="button" ref={favoriteBtnRef} className="button" aria-pressed={!!selected.isFavorite} disabled={favPending || removing} aria-busy={favPending || undefined}
+              onFocus={() => { favHadFocusRef.current = true; favAwayRef.current = false; applyHadFocusRef.current = false; removeHadFocusRef.current = false; }}
+              onBlur={(event) => {
+                if (favPendingRenderRef.current) return;
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) favHadFocusRef.current = false;
+              }}
+              onClick={async () => {
+                if (removingRef.current) return;
+                const wallpaperId = selected.wallpaperId;
+                if (!beginWallpaperFavorite(wallpaperId)) return;
+                try { await setWallpaperFavorite(wallpaperId, !selected.isFavorite); }
+                catch (e) { toast.error(e, 'Could not update favorites'); }
+                finally { endWallpaperFavorite(wallpaperId); }
+              }}>
               <Star size={14} fill={selected.isFavorite ? 'currentColor' : 'none'} />{selected.isFavorite ? 'Favorited' : 'Add to favorites'}
             </button>
           )}
@@ -107,20 +491,30 @@ export const DetailsDrawer: React.FC<{
           <PhotoSourceSettings onMore={() => onNavigate('photos')} />
         </div>
       ) : playlist ? (
-        <PlaylistDetails playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} />
+        <PlaylistDetails playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} onPlaylistDeleted={onPlaylistDeleted} active={active} />
       ) : selected && (
         <>
           <div className="inspector-preview"><Thumb src={wallpaperPreviewSrc(selected)} alt={selected.title} height={150} /></div>
           <SceneReport messages={diagnostics} />
           <PresetBar key={`presets:${selected.wallpaperId}`} wallpaperId={selected.wallpaperId} />
-          <PropertyInspector key={`properties:${selected.wallpaperId}`} wallpaperId={selected.wallpaperId}
-            project={selected.projectJson} values={selected.userProperties} adjustments={selected.adjustments}
-            onWriteError={(error) => void recoverFromWriteError(error)}
+          <PropertyInspector key={`properties:${selected.wallpaperId}`} active={active} wallpaperId={selected.wallpaperId}
+            project={selected.projectJson} installDir={selected.installDir} values={selected.userProperties} adjustments={selected.adjustments}
+            onWriteError={(error) => void recoverFromWriteError(error, selected.wallpaperId)}
             onPropertyChange={(k, v) => setLocalWallpaperProperty(selected.wallpaperId, k, v)}
             onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selected.wallpaperId, next)} />
           <div className="inspector-danger">
-            <button type="button" className="button button-danger-quiet" onClick={() => void remove()}>
-              <Trash2 size={14} /> Remove from library…
+            <button type="button" ref={removeBtnRef} className="button button-danger-quiet" disabled={removing || favPending || applying} aria-busy={removing}
+              onFocus={() => { removeHadFocusRef.current = true; applyHadFocusRef.current = false; favHadFocusRef.current = false; }}
+              onBlur={(event) => {
+                // Disable-blurs from ANY flight that disables Remove
+                // (removing, applying, favPending — e.g. a WKWebView mouse
+                // Apply/Fav click that left focus here) must keep the
+                // record: those settles refocus Remove above.
+                if (removingRenderRef.current || applyingRenderRef.current || favPendingRenderRef.current) return;
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) removeHadFocusRef.current = false;
+              }}
+              onClick={() => void remove()}>
+              <Trash2 size={14} /> {removing ? 'Removing…' : 'Remove from library…'}
             </button>
           </div>
         </>

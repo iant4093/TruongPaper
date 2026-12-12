@@ -8,6 +8,7 @@ import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { App } from '../src/App';
 import { TrayApp } from '../src/tray/TrayApp';
 import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
 import { OFFLINE_NOTICE } from '../src/lib/format';
 import { WriteQueue } from '../src/lib/writeQueue';
 
@@ -16,22 +17,61 @@ const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-g
 
 const initial = useAppStore.getState();
 
-beforeAll(() => {
+const NEON_REF = 'workshop:2841928371';
+
+/** Baseline of the SHARED mock backend, captured before any test in this
+ *  file runs. The mock is installed once for the whole file, so writes that
+ *  land in it (debounced slider adjustments, shortcut settings, span mode,
+ *  per-display volumes) survive across tests even though `afterEach` below
+ *  resets only the Zustand store — without this restore those leaks made
+ *  later tests order-dependent. */
+let mockBaseline: {
+  settings: unknown;
+  neonAdjustments: unknown;
+  monitorVolumes: Array<[string, number]>;
+} | null = null;
+
+beforeAll(async () => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
     () => new Proxy({}, { get: (_t, prop) => (prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {}) }) as never
   );
   installBrowserPreviewMocksIfNeeded();
+  const { invoke } = await import('@tauri-apps/api/core');
+  const wallpapers = await invoke<Array<{ wallpaperId: string; adjustments: unknown }>>('library_list_wallpapers');
+  const monitors = await invoke<Array<{ monitorId: string; volume: number }>>('monitors_list');
+  mockBaseline = {
+    settings: structuredClone(await invoke('settings_get')),
+    neonAdjustments: structuredClone(wallpapers.find((w) => w.wallpaperId === NEON_REF)!.adjustments),
+    monitorVolumes: monitors.map((m) => [m.monitorId, m.volume] as [string, number]),
+  };
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   localStorage.clear();
   useAppStore.setState(initial, true);
+  // Restore the shared mock backend, not just Zustand state (see above).
+  // Each op is guarded INDIVIDUALLY: one rejected restore must neither
+  // skip the remaining ops nor throw out of afterEach and mask the real
+  // test result (a sequential await chain would do both).
+  if (mockBaseline) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const restoreOps: Array<() => Promise<unknown>> = [
+      () => invoke('settings_update', { settings: structuredClone(mockBaseline!.settings) }),
+      () => invoke('monitor_update_adjustments', { wallpaperId: NEON_REF, adjustments: structuredClone(mockBaseline!.neonAdjustments) }),
+      ...mockBaseline.monitorVolumes.map(([monitorId, volume]) => () => invoke('monitor_set_volume', { monitorId, volume })),
+    ];
+    for (const op of restoreOps) {
+      try { await op(); } catch { /* keep restoring the rest */ }
+    }
+  }
 });
 
 const NEON = 'workshop:2841928371';
 // Playlists sit first in the grid and are not part of the wallpaper sort.
-const tileNames = () => tileEls().map((b) => b.getAttribute('aria-label')!.replace(/, current wallpaper$/, ''))
+const tileNames = () => tileEls().map((b) => b.getAttribute('aria-label')!
+    // Strip the tile's suffixes (badge, then current marker) back to the title.
+    .replace(/, current wallpaper$/, '').replace(/, Windows only$/, ''))
   .filter((name) => !useAppStore.getState().playlists.some((p) => p.name === name));
 
 describe('wallpaper load errors', () => {
@@ -47,7 +87,7 @@ describe('wallpaper load errors', () => {
     // The raw backend message sits behind "Show details".
     expect(card.closest('.load-error-card')!.querySelector('details')!.open).toBe(false);
     expect(screen.getByText('Missing scene.pkg')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Dismiss:/ }));
     expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
 
     await fail('again');
@@ -75,20 +115,153 @@ describe('wallpaper load errors', () => {
       await emit('wallpaper://changed', { monitorId: 'DISPLAY-1', source: { kind: 'photo_api' }, currentItem: null, transitionUsed: 'crossfade' });
     });
     expect(screen.getByText(/couldn.t be set as wallpaper/)).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Try again' })); });
+    // DISPLAY-2 is seeded already showing NEON, so asserting NEON after the
+    // click would pass even if Try again did nothing. Move the display off
+    // NEON first (keeping its workshop source, which is what the retry
+    // re-applies) so the post-click NEON can only come from the retry's
+    // re-apply actually landing.
+    await act(async () => {
+      useAppStore.setState((state) => ({
+        monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-2' ? { ...m, activeWallpaperId: null } : m),
+      }));
+    });
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeWallpaperId).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
     expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
     expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeWallpaperId).toBe(NEON);
   });
 
-  it('shows the same line in the tray popover', async () => {
+  it('PlaybackBar retry catch: a landed apply whose follow-up threw is suppressed (no toast) after the refreshLive re-read observes the cleared failure', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    // The apply throws WITHOUT clearing the failure locally; only the
+    // catch's refreshLive re-read observes it cleared (landed apply). If
+    // the re-read were deleted, the error would remain captured and the
+    // catch would toast — suppressed here only via the re-read.
+    // Fakes are installed BEFORE the failure is emitted: App's
+    // [pageVisible, refreshLive] effect calls refreshLive once when its
+    // identity changes, and installing first keeps that spurious call
+    // from dismissing the not-yet-emitted failure.
+    const landedApply = vi.fn(async () => { throw new Error('follow-up refresh failed after landing'); });
+    const landedRefreshLive = vi.fn(async () => {
+      // Dismiss after TWO microtask hops, not synchronously and not after
+      // just one tick: refreshLiveLanded itself is async, so a catch that
+      // awaits only the OUTER refreshLiveLanded() call (with the inner
+      // `await before.refreshLive()` deleted) would still get one
+      // microtask of slack — enough for a one-hop stub's dismissal to
+      // land before its error check, falsely passing. Two hops outrun
+      // that one-tick slack: only the genuine inner await (the check
+      // runs strictly after this stub fully resolves) sees the cleared
+      // failure and suppresses the toast. A synchronous or one-hop stub
+      // would pass with the inner await deleted.
+      await Promise.resolve();
+      await Promise.resolve();
+      useAppStore.getState().dismissWallpaperError('DISPLAY-2');
+    });
+    await act(async () => { useAppStore.setState({ applyMonitorSource: landedApply, refreshLive: landedRefreshLive }); });
+    await fail('GPU lost');
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    landedRefreshLive.mockClear();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(landedApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON }));
+    await vi.waitFor(() => expect(landedRefreshLive).toHaveBeenCalled());
+    await vi.waitFor(() => expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull());
+    // No false error toast over the landed retry, and the retrying mark cleared.
+    expect(useFeedback.getState().toasts.map((t) => t.message)).toEqual([]);
+    expect(screen.queryByText(/Could not set wallpaper/)).toBeNull();
+    expect(screen.queryByText(/follow-up refresh failed/)).toBeNull();
+  });
+
+  it('PlaybackBar retry catch: a real retry failure toasts "Could not set wallpaper" after the conclusive re-read loop and keeps the card', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const failingApply = vi.fn(async () => { throw new Error('retry backend down'); });
+    // Re-read lands nothing (monitor tuple unchanged, failure still
+    // captured): the loop retries the conclusive re-read 3 times, then
+    // toasts the real failure. (Installed before emitting, and counts
+    // cleared below, for the App identity-effect reason above.)
+    const noopRefreshLive = vi.fn(async () => {});
+    await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply, refreshLive: noopRefreshLive }); });
+    await fail('GPU lost twice');
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    noopRefreshLive.mockClear();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message))
+      .toContain('Could not set wallpaper: retry backend down'));
+    expect(noopRefreshLive).toHaveBeenCalledTimes(3);
+    expect(failingApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
+    // The card and its captured failure survive a real failure.
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    expect(useAppStore.getState().wallpaperErrors['DISPLAY-2']).toMatchObject({ message: 'GPU lost twice' });
+  });
+
+  it('shows the same line in the tray popover and its Try again retries the display source', async () => {
     await act(async () => { render(<TrayApp />); });
     await screen.findByRole('button', { name: 'Next photo' });
     await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
     await act(async () => { await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'GPU lost' }); });
     expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
     expect(screen.getByText('GPU lost')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.getByRole('button', { name: /^Try again:/ })).toBeTruthy();
+
+    // Non-vacuous retry: DISPLAY-2 is seeded already on NEON, so move it off
+    // (source stays the NEON workshop source the tray retry re-applies) and
+    // require the click to land it back on NEON and clear the card.
+    await act(async () => {
+      useAppStore.setState((state) => ({
+        monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-2' ? { ...m, activeWallpaperId: null } : m),
+      }));
+    });
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeWallpaperId).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull());
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeWallpaperId).toBe(NEON);
+
+    // Landed-check leg: the retry apply REJECTS but the failure it captured
+    // is already gone (the apply landed and only a follow-up threw). TrayApp
+    // must re-read live state and NOT surface the rejection as an error.
+    // The fake apply must NOT pre-dismiss the error locally: the dismissal
+    // happens ONLY inside the fake refreshLive re-read (simulating the
+    // fresh snapshot observing the landed/cleared failure), so deleting
+    // the `await refreshLive()` from the tray catch FAILS this leg — the
+    // captured error would still be present at the landed check and the
+    // rejection would surface as the action error.
+    await act(async () => { await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'GPU lost again' }); });
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    const landedApply = vi.fn(async () => {
+      throw new Error('follow-up refresh failed after landing');
+    });
+    const landedRefreshLive = vi.fn(async () => {
+      // Async-only dismissal (round-20 #93): deleting `await refreshLive()`
+      // from the tray catch would run the landed check while the captured
+      // error is still present and surface 'follow-up refresh failed' —
+      // only the awaited re-read suppresses it.
+      await Promise.resolve();
+      useAppStore.getState().dismissWallpaperError('DISPLAY-2');
+    });
+    await act(async () => { useAppStore.setState({ applyMonitorSource: landedApply, refreshLive: landedRefreshLive }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(landedApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON }));
+    // The re-read itself is required and must have run before suppression.
+    await vi.waitFor(() => expect(landedRefreshLive).toHaveBeenCalled());
+    await vi.waitFor(() => expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull());
+    expect(document.querySelector('.tray-wallpaper-error')?.textContent ?? '').not.toContain('follow-up refresh failed');
+    expect(screen.queryByText(/follow-up refresh failed/)).toBeNull();
+    await act(async () => { useAppStore.setState({ refreshLive: initial.refreshLive }); });
+
+    // Contrast leg: a retry that rejects WITHOUT the captured failure
+    // clearing must surface its error and keep the card. (Restore the real
+    // apply first so this leg's no-clear is the fake's doing, not residue.)
+    await act(async () => { await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'GPU lost twice' }); });
+    const failingApply = vi.fn(async () => { throw new Error('retry backend down'); });
+    await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(document.querySelector('.tray-wallpaper-error')?.textContent).toContain('retry backend down'));
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    await act(async () => { useAppStore.setState({ applyMonitorSource: initial.applyMonitorSource }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Dismiss:/ })); });
     expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
   });
 });
@@ -230,7 +403,7 @@ describe('debounced slider writes', () => {
       cleanup(); // unmount flushes the trailing write
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       saved = await realInvoke<typeof scene[]>('library_list_wallpapers');
-      expect(saved.find((w) => w.wallpaperId === NEON)!.adjustments.volume).toBe(0.3);
+      expect(saved.find((w) => w.wallpaperId === NEON)!.adjustments.volume).toBe(Math.fround(0.3));
     } finally {
       vi.useRealTimers();
     }
@@ -245,6 +418,16 @@ describe('playbackSpeed above 2', () => {
       fireEvent.click(await screen.findByRole('button', { name: 'Details for Neon Rain City' }));
     });
     expect(screen.getByText('3.00x')).toBeTruthy();
+    // The slider's own cap must follow the stored value, not clamp it to 2:
+    // max is Math.max(2, playbackSpeed), so at 3.00x the range input itself
+    // must report max=3 (and value=3) — the label alone would pass even if
+    // the slider silently capped at 2.
+    const speedLabel = [...document.querySelectorAll('label')].find((l) => l.textContent?.includes('Playback Speed'))!;
+    const speedSlider = speedLabel.querySelector<HTMLInputElement>('input[type="range"]')!;
+    expect(speedSlider).toBeTruthy();
+    expect(speedSlider.max).toBe('3');
+    expect(speedSlider.value).toBe('3');
+    expect(Number(speedSlider.max)).toBeGreaterThan(2);
   });
 });
 
@@ -257,11 +440,190 @@ describe('settings and displays additions', () => {
 
   it('saves keyboard shortcuts', async () => {
     await open('Settings');
+    // Capture the seeded pause hotkey BEFORE the edit: a save that clobbered
+    // it (or only echoed the edited field locally without persisting) must
+    // fail below — asserting nextHotkey alone would pass both.
+    const pauseBefore = useAppStore.getState().settings!.pauseHotkey;
     const next = await screen.findByPlaceholderText('CmdOrCtrl+Alt+Right');
     fireEvent.change(next, { target: { value: 'CmdOrCtrl+Alt+N' } });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save shortcuts' })); });
     expect(useAppStore.getState().settings!.nextHotkey).toBe('CmdOrCtrl+Alt+N');
-    expect(screen.getByText('Keyboard shortcuts')).toBeTruthy();
+    expect(useAppStore.getState().settings!.pauseHotkey).toBe(pauseBefore);
+    // Backend persistence (settings_get), like the span sibling below: the
+    // local store echo alone proves nothing about what was written.
+    const { invoke } = await import('@tauri-apps/api/core');
+    const saved = await invoke<{ nextHotkey: string; pauseHotkey: string }>('settings_get');
+    expect(saved.nextHotkey).toBe('CmdOrCtrl+Alt+N');
+    expect(saved.pauseHotkey).toBe(pauseBefore);
+  });
+
+  it('round-27 #16: editing the PAUSE shortcut persists locally + backend and leaves Next unchanged', async () => {
+    await open('Settings');
+    const nextBefore = useAppStore.getState().settings!.nextHotkey;
+    const pause = await screen.findByPlaceholderText('CmdOrCtrl+Alt+P');
+    fireEvent.change(pause, { target: { value: 'CmdOrCtrl+Alt+U' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save shortcuts' })); });
+    expect(useAppStore.getState().settings!.pauseHotkey).toBe('CmdOrCtrl+Alt+U');
+    expect(useAppStore.getState().settings!.nextHotkey).toBe(nextBefore);
+    const { invoke } = await import('@tauri-apps/api/core');
+    const saved = await invoke<{ nextHotkey: string; pauseHotkey: string }>('settings_get');
+    expect(saved.pauseHotkey).toBe('CmdOrCtrl+Alt+U');
+    expect(saved.nextHotkey).toBe(nextBefore);
+    expect((await screen.findAllByText('Shortcuts saved')).length).toBeGreaterThan(0); // status + toast
+  });
+
+  it('round-27 #16: empty-to-disable clears BOTH shortcut fields in the backend', async () => {
+    await open('Settings');
+    const next = await screen.findByPlaceholderText('CmdOrCtrl+Alt+Right');
+    const pause = screen.getByPlaceholderText('CmdOrCtrl+Alt+P');
+    fireEvent.change(next, { target: { value: '' } });
+    fireEvent.change(pause, { target: { value: '' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save shortcuts' })); });
+    expect(useAppStore.getState().settings!.nextHotkey).toBe('');
+    expect(useAppStore.getState().settings!.pauseHotkey).toBe('');
+    const { invoke } = await import('@tauri-apps/api/core');
+    const saved = await invoke<{ nextHotkey: string; pauseHotkey: string }>('settings_get');
+    expect(saved.nextHotkey).toBe('');
+    expect(saved.pauseHotkey).toBe('');
+  });
+
+  it('round-27 #16: a DUPLICATE shortcut save fails with the error status, retains the draft, and writes nothing', async () => {
+    await open('Settings');
+    const before = useAppStore.getState().settings!;
+    const nextBefore = before.nextHotkey;
+    const pauseBefore = before.pauseHotkey;
+    const pause = await screen.findByPlaceholderText('CmdOrCtrl+Alt+P');
+    // Duplicate: pause := the exact Next accelerator.
+    fireEvent.change(pause, { target: { value: nextBefore } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save shortcuts' })); });
+    // Error status (role=alert inside the form) carrying the backend reason…
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Next and Pause cannot use the same shortcut');
+    // …the typed draft is retained for fix-and-retry (both fields still show it)…
+    expect((screen.getByPlaceholderText('CmdOrCtrl+Alt+P') as HTMLInputElement).value).toBe(nextBefore);
+    expect((screen.getByPlaceholderText('CmdOrCtrl+Alt+Right') as HTMLInputElement).value).toBe(nextBefore);
+    // …and NOTHING was written, local or backend.
+    expect(useAppStore.getState().settings!.nextHotkey).toBe(nextBefore);
+    expect(useAppStore.getState().settings!.pauseHotkey).toBe(pauseBefore);
+    const { invoke } = await import('@tauri-apps/api/core');
+    const saved = await invoke<{ nextHotkey: string; pauseHotkey: string }>('settings_get');
+    expect(saved.nextHotkey).toBe(nextBefore);
+    expect(saved.pauseHotkey).toBe(pauseBefore);
+  });
+
+  it('round-27 #15: pause-on-fullscreen / pause-on-maximized / launch-at-login toggles persist to the backend (autostart result)', async () => {
+    await open('Settings');
+    const { invoke } = await import('@tauri-apps/api/core');
+    const before = useAppStore.getState().settings!;
+    const legs = [
+      { label: 'Pause when a fullscreen app or game is active', key: 'pauseOnFullscreen' as const, before: before.pauseOnFullscreen },
+      { label: 'Pause when a window is maximized', key: 'pauseOnMaximized' as const, before: before.pauseOnMaximized },
+      { label: 'Launch TruongPaper at login', key: 'launchAtLogin' as const, before: before.launchAtLogin },
+    ];
+    try {
+      for (const leg of legs) {
+        const toggle = screen.getByRole('checkbox', { name: leg.label }) as HTMLInputElement;
+        expect(toggle.checked).toBe(leg.before);
+        await act(async () => { fireEvent.click(toggle); });
+        const flipped = !leg.before;
+        await vi.waitFor(() => expect(useAppStore.getState().settings![leg.key]).toBe(flipped));
+        await vi.waitFor(async () => {
+          const saved = await invoke<Record<string, unknown>>('settings_get');
+          expect(saved[leg.key]).toBe(flipped);
+        });
+        // Launch-at-login leg: the autostart plugin result follows the toggle.
+        if (leg.key === 'launchAtLogin') {
+          await vi.waitFor(async () => {
+            const enabled = await invoke<boolean>('plugin:autostart|is_enabled');
+            expect(enabled).toBe(flipped);
+          });
+        }
+      }
+    } finally {
+      await act(async () => {
+        await useAppStore.getState().updateSettings({
+          pauseOnFullscreen: legs[0].before,
+          pauseOnMaximized: legs[1].before,
+          launchAtLogin: legs[2].before,
+        });
+      });
+    }
+  });
+
+  it('round-27 #15: battery segmented persists; legacy switch_to_photo DISPLAYS as Freeze before any write', async () => {
+    await open('Settings');
+    const { invoke } = await import('@tauri-apps/api/core');
+    const before = useAppStore.getState().settings!.batteryPolicy;
+    try {
+      // Legacy stored value (removed policy): the segmented control must
+      // present its effective remaining choice — Freeze the picture
+      // pressed, Keep playing not — without any write having occurred.
+      await act(async () => {
+        useAppStore.setState((s) => ({ settings: { ...s.settings!, batteryPolicy: 'switch_to_photo' as never } }));
+      });
+      const freeze = screen.getByRole('button', { name: 'Freeze the picture' });
+      const keep = screen.getByRole('button', { name: 'Keep playing' });
+      expect(freeze.getAttribute('aria-pressed')).toBe('true');
+      expect(keep.getAttribute('aria-pressed')).toBe('false');
+      // Drive the segmented control itself: Keep playing persists.
+      await act(async () => { fireEvent.click(keep); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.batteryPolicy).toBe('continue_playing'));
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ batteryPolicy: string }>('settings_get');
+        expect(saved.batteryPolicy).toBe('continue_playing');
+      });
+      // …and back to Freeze.
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Freeze the picture' })); });
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ batteryPolicy: string }>('settings_get');
+        expect(saved.batteryPolicy).toBe('pause_animations');
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ batteryPolicy: before }); });
+    }
+  });
+
+  it('round-27 #15: numeric FPS options persist as NUMBERS (parseFps), not strings', async () => {
+    await open('Settings');
+    const { invoke } = await import('@tauri-apps/api/core');
+    const before = useAppStore.getState().settings!.fpsCap;
+    const [target, label] = before === 30 ? [60, 'Smooth (60)'] as const : [30, 'Battery saver (30)'] as const;
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: label })); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.fpsCap).toBe(target));
+      expect(typeof useAppStore.getState().settings!.fpsCap).toBe('number');
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ fpsCap: unknown }>('settings_get');
+        expect(typeof saved.fpsCap).toBe('number');
+        expect(saved.fpsCap).toBe(target);
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ fpsCap: before }); });
+    }
+  });
+
+  it('round-27 #15: adjustWindowsColor toggle (Windows platform) persists to the backend', async () => {
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
+    try {
+      await open('Settings');
+      const { invoke } = await import('@tauri-apps/api/core');
+      const before = useAppStore.getState().settings!.adjustWindowsColor ?? true;
+      const toggle = await screen.findByRole('checkbox', { name: 'Match the accent color to the wallpaper' }) as HTMLInputElement;
+      expect(toggle.checked).toBe(before);
+      try {
+        await act(async () => { fireEvent.click(toggle); });
+        await vi.waitFor(() => expect(useAppStore.getState().settings!.adjustWindowsColor).toBe(!before));
+        await vi.waitFor(async () => {
+          const saved = await invoke<{ adjustWindowsColor: boolean }>('settings_get');
+          expect(saved.adjustWindowsColor).toBe(!before);
+        });
+      } finally {
+        await act(async () => { await useAppStore.getState().updateSettings({ adjustWindowsColor: before }); });
+      }
+    } finally {
+      Object.defineProperty(navigator, 'platform', { value: originalPlatform, configurable: true });
+    }
   });
 
   it('toggles span mode and writes per-display volume once after the drag', async () => {
@@ -271,8 +633,22 @@ describe('settings and displays additions', () => {
     expect(screen.getByText('Works for photos and scenes. Videos and web wallpapers show on each display.')).toBeTruthy();
     expect(useAppStore.getState().settings!.multiMonitorMode).toBe('span');
     const volume = screen.getByRole('slider', { name: /^Volume for / });
+    const { invoke: backendInvoke } = await import('@tauri-apps/api/core');
+    const backendVolumeBefore = (await backendInvoke<Array<{ monitorId: string; volume: number }>>('monitors_list'))
+      .find((m) => m.monitorId === useAppStore.getState().monitors[0].monitorId)?.volume;
     fireEvent.change(volume, { target: { value: '0.25' } });
     expect(useAppStore.getState().monitors[0].volume).toBe(0.25);
+    // Pre-flush pin (inspector twin :399-402): the drag is debounced, so the
+    // BACKEND must still hold the old volume before pointerUp flushes it.
+    const backendVolumeMidDrag = (await backendInvoke<Array<{ monitorId: string; volume: number }>>('monitors_list'))
+      .find((m) => m.monitorId === useAppStore.getState().monitors[0].monitorId)?.volume;
+    expect(backendVolumeMidDrag).toBe(backendVolumeBefore);
     await act(async () => { fireEvent.pointerUp(volume); });
+    // Pointer-up flushed the debounced write: the backend (not just local state) has both changes.
+    const { invoke } = await import('@tauri-apps/api/core');
+    const savedSettings = await invoke<{ multiMonitorMode: string }>('settings_get');
+    expect(savedSettings.multiMonitorMode).toBe('span');
+    const savedMonitors = await invoke<Array<{ monitorId: string; volume: number }>>('monitors_list');
+    expect(savedMonitors.find((m) => m.monitorId === useAppStore.getState().monitors[0].monitorId)?.volume).toBe(0.25);
   });
 });

@@ -226,6 +226,53 @@ fn transition_duration_is_clamped_to_spec_range() {
     assert_eq!(transition_progress(2.0, 1.0), 1.0);
     // Duration below the minimum is clamped before dividing.
     assert!((transition_progress(0.15, 0.01) - 0.5).abs() < 1e-6);
+    assert_eq!(transition_progress(f32::NAN, 1.0), 0.0);
+    assert_eq!(transition_progress(f32::INFINITY, 1.0), 1.0);
+}
+
+#[test]
+fn blur_dissolve_needs_blurred_textures_in_any_fit_mode() {
+    let fill = CompositorUniforms {
+        transition_mode: TransitionMode::BlurDissolve as u32,
+        from_fit_mode: FitMode::Fill as u32,
+        to_fit_mode: FitMode::Stretch as u32,
+        ..Default::default()
+    };
+    assert!(truongpaper_renderer::compositor::uniforms_need_blur(&fill));
+    let crossfade_fill = CompositorUniforms {
+        transition_mode: TransitionMode::Crossfade as u32,
+        from_fit_mode: FitMode::Fill as u32,
+        to_fit_mode: FitMode::Fill as u32,
+        ..Default::default()
+    };
+    assert!(!truongpaper_renderer::compositor::uniforms_need_blur(
+        &crossfade_fill
+    ));
+    let fit_blur = CompositorUniforms {
+        from_fit_mode: FitMode::FitBlur as u32,
+        ..Default::default()
+    };
+    assert!(truongpaper_renderer::compositor::uniforms_need_blur(
+        &fit_blur
+    ));
+}
+
+#[test]
+fn fitted_sample_survives_non_finite_uniforms() {
+    let u = CompositorUniforms {
+        monitor_aspect: f32::NAN,
+        zoom: f32::INFINITY,
+        offset_x: f32::NAN,
+        ..Default::default()
+    };
+    for mode in [FitMode::Fill, FitMode::FitBlur, FitMode::FitBlack] {
+        match fitted_layer_sample([f32::NAN, 0.5], f32::NAN, mode, &u) {
+            FittedSample::Sharp(uv) | FittedSample::Blurred(uv) => {
+                assert!(uv.iter().all(|c| c.is_finite()), "{mode:?} {uv:?}");
+            }
+            FittedSample::Black => {}
+        }
+    }
 }
 
 fn approx(a: [f32; 2], b: [f32; 2]) -> bool {
@@ -446,6 +493,70 @@ fn load_rgba_image_downscales_and_rejects_bad_files() {
     std::fs::write(&garbage, b"not an image").unwrap();
     assert!(load_rgba_image(&garbage, 64).is_err());
     assert!(load_rgba_image(&dir.0.join("missing.png"), 64).is_err());
+}
+
+#[test]
+fn load_rgba_image_rejects_oversized_png_headers() {
+    let dir = PhotoDir::new("huge");
+    let path = dir.0.join("huge.png");
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend(13u32.to_be_bytes());
+    png.extend(b"IHDR");
+    png.extend(60000u32.to_be_bytes());
+    png.extend(60000u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0]);
+    png.extend([0, 0, 0]);
+    std::fs::write(&path, png).unwrap();
+    assert!(load_rgba_image(&path, MAX_PHOTO_TEXTURE_DIMENSION).is_err());
+}
+
+#[test]
+fn load_rgba_image_charges_webp_retained_peak_before_decode() {
+    // Animated VP8X WebP header at 8000x8000: RGBA alone is 256 MiB,
+    // and the shared retained-peak probe charges animated retention
+    // (2x RGBA) on top, so the pre-decode peak (256 MiB + 512 MiB)
+    // exceeds the 512 MiB decode cap and the file is refused before
+    // any frame decode is attempted.
+    let dir = PhotoDir::new("webppeak");
+    let path = dir.0.join("anim.webp");
+    let mut webp = Vec::new();
+    webp.extend(b"RIFF");
+    webp.extend(0u32.to_le_bytes());
+    webp.extend(b"WEBP");
+    webp.extend(b"VP8X");
+    webp.extend(10u32.to_le_bytes());
+    webp.extend([0x02, 0, 0, 0]); // animated flag
+    webp.extend(&7999u32.to_le_bytes()[..3]);
+    webp.extend(&7999u32.to_le_bytes()[..3]);
+    // ANIM chunk (background color + loop count), then one ANMF
+    // frame carrying a VP8L subchunk with an 8000x8000 header, so
+    // decoder creation succeeds and the retained-peak charge is
+    // what refuses the file.
+    webp.extend(b"ANIM");
+    webp.extend(6u32.to_le_bytes());
+    webp.extend([0xFF, 0, 0, 0, 0, 0]);
+    let mut vp8l = vec![0x2f];
+    let dims_word: u32 = 7999 | (7999 << 14);
+    vp8l.extend(dims_word.to_le_bytes());
+    let mut anmf_payload = Vec::new();
+    for field in [0u32, 0, 7999, 7999, 100] {
+        anmf_payload.extend_from_slice(&field.to_le_bytes()[..3]);
+    }
+    anmf_payload.push(0); // frame flags
+    anmf_payload.extend_from_slice(b"VP8L");
+    anmf_payload.extend_from_slice(&(vp8l.len() as u32).to_le_bytes());
+    anmf_payload.extend_from_slice(&vp8l);
+    if vp8l.len() % 2 == 1 {
+        anmf_payload.push(0);
+    }
+    webp.extend(b"ANMF");
+    webp.extend((anmf_payload.len() as u32).to_le_bytes());
+    webp.extend(&anmf_payload);
+    let riff_size = (webp.len() - 8) as u32;
+    webp[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    std::fs::write(&path, &webp).unwrap();
+    let err = load_rgba_image(&path, MAX_PHOTO_TEXTURE_DIMENSION).unwrap_err();
+    assert!(err.to_string().contains("would peak"), "{err}");
 }
 
 #[test]

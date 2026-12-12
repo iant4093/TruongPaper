@@ -5,5 +5,8 @@ import { toast } from '../store/feedback';
 import { LocalImport } from './LocalImport';
 
 export const WorkshopImport: React.FC = () => (
-  <LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} />
+  <LocalImport
+    onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }}
+    onError={(m) => toast.error(m)}
+  />
 );

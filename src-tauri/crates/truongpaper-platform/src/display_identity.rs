@@ -8,8 +8,34 @@
 //!
 //! Instead, each active GDI source is mapped (through `QueryDisplayConfig`) to the monitor
 //! connected to it: its device interface path, which encodes the EDID product code and the
-//! connector, and its EDID friendly name ("DELL U2720Q"). The path without the `\\?\` prefix
-//! and the trailing interface GUID becomes the monitor id.
+//! connector, and its EDID friendly name ("DELL U2720Q"). The monitor id is
+//! `DISPLAY#<manufacturer+product>` (derived from the EDID PnP id already present in the
+//! path; no EDID serial is exposed by `DISPLAYCONFIG_TARGET_DEVICE_NAME`) plus a short
+//! hash, for *every* panel. Giving identical panels a bare id for the first enumerated
+//! and a suffixed id for the second made both ids swap whenever enumeration reordered,
+//! and change the remaining panel's id when the first was unplugged; suffixing all
+//! panels by their own tail keeps each panel's id independent of enumeration order and
+//! of which other identical panel is connected. A panel with a `UID` port subcomponent
+//! is suffixed by the stable adapter segment plus that `UID`, unconditionally
+//! (see [`uid_with_adapter_suffix`]): `UID` numbers are per-adapter, so identical
+//! panels on different adapters can share a `UID`, and suffixing by the adapter only
+//! while both are connected would rename the survivor when its sibling is unplugged.
+//! A panel with no `UID` is instead suffixed by a hash of its target id plus
+//! the stable adapter segment (the same [`adapter_device_path_segment`] the
+//! `UID` panels use) and the stable segments of its path tail beyond it
+//! (see [`no_uid_primary_discriminator`]). Omitting the adapter there made
+//! identical no-`UID` panels on different adapters (same per-adapter target
+//! id and tail) collide in their primary id, so they were only told apart
+//! while both were connected and the survivor was renamed on unplug.
+//! Tradeoff: the `UID`/adapter encode the connector/port/dock/adapter, so
+//! moving a panel to a different port/dock/adapter changes its id (no
+//! serial is exposed to do better).
+//!
+//! Migration note: older builds keyed settings by the full device path
+//! (`DISPLAY#DEL41B8#5&...&UID4352`) and a later build by the bare `DISPLAY#DEL41B8` base.
+//! Neither matches the hashed-suffix id, so each monitor's saved
+//! wallpaper/volume/playlist position is orphaned once after upgrading and then stays
+//! stable across reboots, enumeration order and identical-panel (un)plugs.
 //!
 //! On other platforms the OS display name is already stable and is used as is.
 
@@ -25,7 +51,11 @@ pub struct DisplayIdentity {
 }
 
 /// `\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}` ->
-/// `DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352`. `None` for an empty path.
+/// `DISPLAY#DEL41B8`. The `#<PnP id>` segment is the EDID manufacturer+product code
+/// (the panel), while the later `#<instance>#<UID>` segments encode the connector/port
+/// the panel is plugged into and change when it moves to another port/dock, so they
+/// are stripped here and used only as a tiebreak (see [`stable_device_path_suffix`]).
+/// `None` for an empty path.
 pub fn stable_id_from_device_path(path: &str) -> Option<String> {
     let path = path.trim();
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
@@ -34,7 +64,344 @@ pub fn stable_id_from_device_path(path: &str) -> Option<String> {
         _ => path,
     };
     let path = path.trim_matches('#').trim();
-    (!path.is_empty()).then(|| path.to_string())
+    if path.is_empty() {
+        return None;
+    }
+    // Keep only `DISPLAY#<PnP id>`; the instance/UID tail is port-volatile.
+    let mut segments = path.split('#');
+    let first = segments.next().unwrap_or_default();
+    if first.eq_ignore_ascii_case("DISPLAY") {
+        if let Some(pnp) = segments.next().filter(|s| !s.is_empty()) {
+            // Uppercase-normalize: PnP segment casing is not guaranteed by
+            // every driver, and a casing flip must not rename the monitor.
+            return Some(format!("DISPLAY#{}", pnp.to_ascii_uppercase()));
+        }
+        return None;
+    }
+    Some(path.to_string())
+}
+
+/// The instance tail of a device path (everything after
+/// `DISPLAY#<PnP id>#`, minus the trailing `#{GUID}`):
+/// `5&1d5ab3f3&0&UID4352` for the example in [`stable_id_from_device_path`].
+/// `None` when the path has no tail segment.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn device_path_instance_tail(path: &str) -> Option<String> {
+    let path = path.trim();
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let path = match path.rfind("#{") {
+        Some(i) if path.ends_with('}') => &path[..i],
+        _ => path,
+    };
+    let path = path.trim_matches('#').trim();
+    let mut segments = path.split('#');
+    segments.next()?;
+    segments.next()?;
+    let rest: Vec<&str> = segments.filter(|s| !s.is_empty()).collect();
+    let tail = rest.join("#");
+    (!tail.is_empty()).then(|| tail.to_string())
+}
+
+/// The stable subcomponent(s) of a device path's instance tail: the `UID`
+/// port segment(s) (`UID4352` for the example in
+/// [`stable_id_from_device_path`]), hashed into every panel's stable id
+/// (see [`panel_stable_id`]).
+///
+/// Everything before `&UID…` (`5&1d5ab3f3&0`) is the card part: derived
+/// from the graphics adapter's own device instance, shared by every panel
+/// on that adapter (two different monitors on one GPU carry the identical
+/// card part), and rotating with the adapter/slot/driver. Hashing it (as
+/// an earlier version did after stripping only the leading `5`) renamed
+/// every panel when the adapter changed. The `UID` port number is the
+/// stable per-connection part, so only it is hashed here. A tail with no
+/// `UID` segment yields `None` (the connector discriminator is used
+/// instead).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn stable_device_path_suffix(path: &str) -> Option<String> {
+    let tail = device_path_instance_tail(path)?;
+    let stable: Vec<&str> = tail
+        .split('&')
+        .filter(|s| {
+            !s.is_empty()
+                && s.get(..3)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UID"))
+        })
+        .collect();
+    (!stable.is_empty()).then(|| stable.join("&"))
+}
+
+/// The adapter-derived card part of a device path's instance tail
+/// (`5&1d5ab3f3` for the example in [`stable_id_from_device_path`]): every
+/// subcomponent before the `UID` segment, minus the trailing child
+/// enumerator immediately preceding it (`&0&`/`&1&` in
+/// `<card part>&0&UID<port>`). This is the monitor path's adapter instance
+/// prefix: stable across reboots and driver restarts (unlike the adapter
+/// LUID), and different for panels on different adapters, so identical
+/// panels whose per-adapter port/target numbers collide can still be
+/// told apart (see the Windows connector discriminator). `None` when the
+/// path has no usable tail.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn adapter_device_path_segment(path: &str) -> Option<String> {
+    let tail = device_path_instance_tail(path)?;
+    let mut subs: Vec<&str> = tail.split('&').filter(|s| !s.is_empty()).collect();
+    if let Some(pos) = subs.iter().position(|s| {
+        s.get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UID"))
+    }) {
+        subs.truncate(pos);
+    }
+    // Drop the child enumerator right before `UID…` (`0`/`1`) when the card
+    // part itself has at least two subcomponents: it numbers the child on
+    // the adapter, not the adapter (see the doc comment above).
+    if subs.len() >= 3 {
+        let last = subs.last().copied().unwrap_or_default();
+        if !last.is_empty() && last.len() <= 2 && last.bytes().all(|b| b.is_ascii_digit()) {
+            subs.pop();
+        }
+    }
+    (!subs.is_empty()).then(|| subs.join("&"))
+}
+
+/// The stable segments of a device path's instance tail *minus* the
+/// adapter-instance segment and the leading child enumerator (`UID4352`
+/// for the example in [`stable_id_from_device_path`]): the `UID` port
+/// that follows the adapter segment. The adapter segment itself
+/// (`5&1d5ab3f3`) is excluded here — it names the graphics adapter, not
+/// this panel's connector — and so is the child enumerator (`0`) right
+/// after it: that counter rotates on driver reinstall (the same reason
+/// [`adapter_device_path_segment`] drops it), so hashing it renamed
+/// no-`UID` panels across reinstalls (round-10 slice 60). `None` when
+/// nothing stable remains after stripping both.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn stable_tail_segments(path: &str) -> Option<String> {
+    let tail = device_path_instance_tail(path)?;
+    if let Some(adapter) = adapter_device_path_segment(path) {
+        if let Some(rest) = tail.strip_prefix(&adapter) {
+            let rest = rest.strip_prefix('&').unwrap_or(rest);
+            // Drop the leading child enumerator (short all-digit segment,
+            // same rule as the adapter segment's trailing enumerator).
+            let mut segs = rest.split('&').filter(|s| !s.is_empty());
+            if let Some(first) = segs.next() {
+                if !(first.len() <= 2 && first.bytes().all(|b| b.is_ascii_digit())) {
+                    // Not an enumerator: the whole rest is stable.
+                    return Some(rest.to_string());
+                }
+                let remaining: Vec<&str> = segs.collect();
+                if !remaining.is_empty() {
+                    return Some(remaining.join("&"));
+                }
+            }
+            // Nothing stable left beyond the adapter segment (any `UID`
+            // segment is excluded from the adapter segment itself).
+            return stable_device_path_suffix(path);
+        }
+    }
+    stable_device_path_suffix(path)
+}
+
+/// Primary suffix input for a panel with a `UID` port segment: the stable
+/// adapter segment plus the `UID`, unconditionally
+/// (`5&1d5ab3f3:UID4352`). `UID` numbers are per-adapter, so identical
+/// panels on different adapters can share one; including the adapter
+/// segment in every such panel's primary hash (not only while a collision
+/// is currently present) keeps the id deterministic per adapter and
+/// stable when a same-`UID` sibling on another adapter is unplugged.
+/// When no adapter segment parses (the `UID` is the first/only tail
+/// subcomponent the adapter parser can see), the bare `UID` must not be
+/// used either: identical panels on different adapters would collide in
+/// their primary id and the survivor would be renamed on unplug. Append
+/// a deterministic discriminator instead — a hash of the raw instance
+/// tail segment string — so any raw-tail distinction the parser dropped
+/// (segments after the `UID`, unusual orderings) still separates panels,
+/// and the suffix is never the bare per-adapter `UID` alone.
+/// `None` when the path carries no `UID` segment.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn uid_with_adapter_suffix(path: &str) -> Option<String> {
+    let uid = stable_device_path_suffix(path)?;
+    match adapter_device_path_segment(path) {
+        Some(adapter) if !adapter.is_empty() => Some(format!("{adapter}:{uid}")),
+        _ => {
+            let raw_tail = device_path_instance_tail(path)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| path.trim().to_string());
+            Some(format!("{uid}:{}", tail_hash(&raw_tail)))
+        }
+    }
+}
+
+/// Primary discriminator for a panel with no `UID` segment (or no parsable
+/// base): the QueryDisplayConfig target id plus the stable adapter segment
+/// (see [`adapter_device_path_segment`] — the adapter-instance prefix
+/// before any `UID`, minus the child enumerator, the same segment
+/// [`uid_with_adapter_suffix`] uses for `UID` panels) plus the path tail's
+/// stable segments beyond it (see [`stable_tail_segments`]). Target ids
+/// are per-adapter, so omitting the adapter made identical no-`UID`
+/// panels on different adapters collide in their primary id; they were
+/// then only separated by the full connector discriminator while both
+/// were connected, and the survivor was renamed on unplug. The full
+/// connector discriminator is still kept for the collision safety net in
+/// [`suffix_duplicate_stable_ids`].
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn no_uid_primary_discriminator(target_id: u32, path: Option<&str>) -> String {
+    let stable = path.and_then(stable_tail_segments).unwrap_or_default();
+    let adapter = path
+        .and_then(adapter_device_path_segment)
+        .unwrap_or_default();
+    if adapter.is_empty() {
+        format!("{target_id}:{stable}")
+    } else if stable.is_empty() {
+        format!("{target_id}:{adapter}")
+    } else {
+        format!("{target_id}:{adapter}:{stable}")
+    }
+}
+
+/// FNV-1a (32-bit) as 8 hex digits: a deterministic, dependency-free hash for the
+/// device-path tail (std's `DefaultHasher` would also work, but spelling the hash out
+/// keeps the ids obviously stable across Rust versions).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn tail_hash(tail: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    // Case-fold the input: device-path segment casing (e.g. hex serial
+    // segments or `uid` vs `UID`) varies between drivers/reboots and must
+    // not change the hashed discriminator.
+    for &b in tail.as_bytes() {
+        hash ^= u32::from(b.to_ascii_uppercase());
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+/// Hash seed for the `DISPLAY#CONN-…` fallback id used when no device path
+/// could be read at all: the adapter LUID plus the primary discriminator
+/// (which already carries the per-adapter target id). Target ids are
+/// per-adapter, so without the adapter two panels on different adapters
+/// whose target lookups both failed would hash to the same `CONN` id and
+/// only be told apart by the volatile GDI-name fallback. The LUID is
+/// session-scoped — normally excluded everywhere else because it is
+/// reassigned on reboot/driver restart — but with no device path there
+/// is no stable adapter segment to use instead, and this branch is
+/// already a degraded fallback.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn conn_fallback_hash_seed(adapter_low: u32, adapter_high: i32, primary: &str) -> String {
+    format!("{adapter_low:x}:{adapter_high:x}:{primary}")
+}
+
+/// Hash seed for the no-`UID`/unparsable primary (see
+/// [`no_uid_primary_discriminator`]): when the device path yielded a stable
+/// adapter segment, the primary already carries it and the session-scoped
+/// adapter LUID must NOT also be seeded (it rotates on reboot/driver
+/// restart and would rename the panel). Only when no stable adapter
+/// segment could be parsed (empty/short device-path tail) does the primary
+/// lack any cross-adapter distinction — per-adapter target ids collide
+/// there — so fall back to the LUID seed, the same degraded fallback
+/// [`conn_fallback_hash_seed`] documents for the no-device-path branch.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn luid_seeded_primary(
+    primary: &str,
+    has_stable_adapter: bool,
+    adapter_low: u32,
+    adapter_high: i32,
+) -> String {
+    if has_stable_adapter {
+        primary.to_string()
+    } else {
+        conn_fallback_hash_seed(adapter_low, adapter_high, primary)
+    }
+}
+
+/// Stable id for one panel: `base` plus a hash of its own suffix input (see
+/// [`uid_with_adapter_suffix`]), applied consistently to every panel (identical or
+/// not, first enumerated or not) whenever a suffix exists. A panel's id therefore
+/// does not depend on enumeration order or on whether an identical sibling is
+/// currently connected. Panels without a suffix (or a fallback base, e.g. the GDI
+/// name) keep the bare base.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn panel_stable_id(base: &str, tail: Option<&str>) -> String {
+    match tail.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tail) => format!("{base}-{}", tail_hash(tail)),
+        None => base.to_string(),
+    }
+}
+
+/// Suffixes *every* member of a duplicated stable id with a hash of its own
+/// enumeration-independent discriminator (`discriminators[i]` for
+/// `entries[i]`: the QueryDisplayConfig target id plus the device path's
+/// stable `UID` segment and its adapter segment, which name the connector/
+/// port and the adapter rather than the enumeration position or the
+/// volatile render-source assignment — and, unlike the adapter LUID,
+/// survive reboots/driver restarts).
+///
+/// Suffixing only the second-and-later panels (the old behaviour) made the
+/// first panel's bare id swap whenever enumeration reordered and rename the
+/// surviving panel when its identical sibling was unplugged. Suffixing all of
+/// them by a per-panel discriminator keeps each id independent of both. If two
+/// panels still collide after that (identical discriminator — pathological),
+/// all of them additionally get their GDI name, which is at least unique this
+/// session.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn suffix_duplicate_stable_ids(entries: &mut [DisplayIdentity], discriminators: &[String]) {
+    debug_assert_eq!(entries.len(), discriminators.len());
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in entries.iter() {
+        *counts.entry(e.stable_id.clone()).or_default() += 1;
+    }
+    if counts.values().all(|&n| n <= 1) {
+        return;
+    }
+    for (i, e) in entries.iter_mut().enumerate() {
+        if counts.get(e.stable_id.as_str()).copied().unwrap_or(0) > 1 {
+            e.stable_id = format!("{}-{}", e.stable_id, tail_hash(&discriminators[i]));
+        }
+    }
+    // Second pass: anything still duplicated gets its GDI name too.
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in entries.iter() {
+        *counts.entry(e.stable_id.clone()).or_default() += 1;
+    }
+    for e in entries.iter_mut() {
+        if counts.get(e.stable_id.as_str()).copied().unwrap_or(0) > 1 {
+            let base = e.stable_id.clone();
+            e.stable_id = format!("{base}#{}", e.gdi_name);
+        }
+    }
+    // Third pass: cloned displays share one GDI name across their
+    // per-target entries, so the GDI suffix above is identical for every
+    // clone target of an otherwise-colliding clone group and the ids are
+    // still duplicates. Append a per-clone ordinal (position within the
+    // still-colliding group) so each clone entry is unique this session.
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in entries.iter() {
+        *counts.entry(e.stable_id.clone()).or_default() += 1;
+    }
+    if counts.values().all(|&n| n <= 1) {
+        return;
+    }
+    // Ordinals are assigned in stable discriminator order, not enumeration
+    // order: `discriminators[i]` is the device-path-derived stable key for
+    // `entries[i]` (target id + adapter/`UID` path segments), so sorting
+    // each still-colliding group by it (then friendly/GDI name, then index
+    // for fully identical keys) maps the same path to the same ordinal when
+    // enumeration reorders the clone group, instead of swapping ordinals.
+    let mut groups: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        if counts.get(e.stable_id.as_str()).copied().unwrap_or(0) > 1 {
+            groups.entry(e.stable_id.clone()).or_default().push(i);
+        }
+    }
+    for (base, mut indices) in groups {
+        indices.sort_by(|&a, &b| {
+            discriminators[a]
+                .cmp(&discriminators[b])
+                .then_with(|| entries[a].friendly_name.cmp(&entries[b].friendly_name))
+                .then_with(|| entries[a].gdi_name.cmp(&entries[b].gdi_name))
+                .then_with(|| a.cmp(&b))
+        });
+        for (rank, idx) in indices.into_iter().enumerate() {
+            entries[idx].stable_id = format!("{}#{}", base, rank + 1);
+        }
+    }
 }
 
 /// Builds the user-facing names for a list of displays: the friendly name, `Display <n>`
@@ -51,16 +418,19 @@ pub fn display_names(friendly: &[Option<String>]) -> Vec<String> {
                 .unwrap_or_else(|| format!("Display {}", i + 1))
         })
         .collect();
-    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
     base.iter()
         .map(|name| {
-            let n = seen.entry(name.as_str()).or_insert(0);
-            *n += 1;
-            if *n > 1 {
-                format!("{name} ({n})")
-            } else {
-                name.clone()
+            // Suffix until actually unused: a literal later name may equal an earlier
+            // suffixed one (`A`, `A`, `A (2)`).
+            let mut candidate = name.clone();
+            let mut n = 1;
+            while emitted.contains(&candidate) {
+                n += 1;
+                candidate = format!("{name} ({n})");
             }
+            emitted.insert(candidate.clone());
+            candidate
         })
         .collect()
 }
@@ -77,12 +447,31 @@ pub fn display_identities() -> Vec<DisplayIdentity> {
     }
 }
 
+/// Resolves a GDI name to a stable id among `identities`.
+///
+/// Cloned displays share one GDI source, so several per-target entries
+/// (each with its own target's stable id) legitimately carry the same GDI
+/// name. A GDI name alone cannot name a specific clone target, so the
+/// resolution must at least be a deterministic function of that per-target
+/// set rather than whichever target enumeration happened to list first:
+/// pick the smallest stable id among the matches, which is independent of
+/// enumeration order (and unchanged when a clone target is added/removed
+/// unless it becomes the new minimum).
+pub fn stable_id_for_gdi_name<'a>(
+    identities: &'a [DisplayIdentity],
+    os_name: &str,
+) -> Option<&'a str> {
+    identities
+        .iter()
+        .filter(|d| d.gdi_name.eq_ignore_ascii_case(os_name))
+        .min_by(|a, b| a.stable_id.cmp(&b.stable_id))
+        .map(|d| d.stable_id.as_str())
+}
+
 /// Stable monitor id for an OS display name (the name itself when no identity is known).
 pub fn stable_monitor_id(os_name: &str) -> String {
-    display_identities()
-        .into_iter()
-        .find(|d| d.gdi_name.eq_ignore_ascii_case(os_name))
-        .map(|d| d.stable_id)
+    stable_id_for_gdi_name(&display_identities(), os_name)
+        .map(str::to_string)
         .unwrap_or_else(|| os_name.to_string())
 }
 
@@ -116,9 +505,19 @@ mod windows_impl {
                 return list.clone();
             }
         }
-        let list = query();
-        *cache = Some((Instant::now(), list.clone()));
-        list
+        // Only a complete query refreshes the cache/timestamp: a failed or partial
+        // QueryDisplayConfig must be retried on the next call instead of being
+        // cached for the whole TTL (the previous value, if any, is kept stale).
+        match query() {
+            Some(list) => {
+                *cache = Some((Instant::now(), list.clone()));
+                list
+            }
+            None => cache
+                .as_ref()
+                .map(|(_, list)| list.clone())
+                .unwrap_or_default(),
+        }
     }
 
     pub(super) fn invalidate() {
@@ -130,12 +529,58 @@ mod windows_impl {
         String::from_utf16_lossy(&buf[..len])
     }
 
-    fn query() -> Vec<DisplayIdentity> {
-        let paths = match active_paths() {
-            Some(p) => p,
-            None => return Vec::new(),
-        };
+    /// Persistent, enumeration-independent discriminator for one path: the
+    /// QueryDisplayConfig target id plus the device path's stable `UID`
+    /// segment and adapter segment (see [`super::stable_device_path_suffix`]
+    /// and [`super::adapter_device_path_segment`]). The source id is
+    /// deliberately excluded: it names the render-source (GDI) assignment,
+    /// which changes when the same panel is moved between sources/clone
+    /// groups. The adapter LUID is likewise excluded: it is reassigned on
+    /// reboot/driver restart and would rename every monitor whose id is
+    /// derived from this — the device path's adapter segment provides the
+    /// stable cross-adapter distinction instead, so identical panels on
+    /// different adapters (whose per-adapter target/`UID` numbers may
+    /// collide) still differ.
+    fn connector_discriminator(
+        path: &DISPLAYCONFIG_PATH_INFO,
+        device_path: Option<&str>,
+    ) -> String {
+        let tail = device_path
+            .and_then(super::stable_device_path_suffix)
+            .unwrap_or_default();
+        let adapter = device_path
+            .and_then(super::adapter_device_path_segment)
+            .unwrap_or_default();
+        format!("{}:{adapter}:{tail}", path.targetInfo.id)
+    }
+
+    /// Primary discriminator hashed into a no-`UID` panel's stable id:
+    /// target id plus the stable adapter segment (the same segment
+    /// [`super::adapter_device_path_segment`] gives `UID` panels) plus the
+    /// path tail's stable segments beyond it (see
+    /// [`super::no_uid_primary_discriminator`]). Including the adapter
+    /// unconditionally keeps identical no-`UID` panels on different
+    /// adapters distinct even when only one is connected, so unplugging a
+    /// sibling does not rename the survivor.
+    fn primary_discriminator(path: &DISPLAYCONFIG_PATH_INFO, device_path: Option<&str>) -> String {
+        super::no_uid_primary_discriminator(path.targetInfo.id, device_path)
+    }
+
+    /// `None` only when the topology query itself fails (`cached` keeps the
+    /// previous list then). A single monitor's source/target lookup failure
+    /// degrades only that monitor (skipped, or a discriminator-based
+    /// fallback id) — every other monitor keeps its stable id, instead of
+    /// one failure aborting the whole query.
+    fn query() -> Option<Vec<DisplayIdentity>> {
+        let paths = active_paths()?;
         let mut out: Vec<DisplayIdentity> = Vec::new();
+        // Enumeration-independent discriminator per entry (target id +
+        // device-path `UID` and adapter segments; NO source id and NO
+        // adapter LUID, both of which change without the panel moving),
+        // used when stable ids collide and to suffix no-tail panels
+        // unconditionally (see `suffix_duplicate_stable_ids` /
+        // `connector_discriminator`).
+        let mut discriminators: Vec<String> = Vec::new();
         for path in &paths {
             // SAFETY: plain-data request packets sized by their own struct.
             let gdi_name = unsafe {
@@ -149,15 +594,26 @@ mod windows_impl {
                     ..Default::default()
                 };
                 if DisplayConfigGetDeviceInfo(&mut source.header) != ERROR_SUCCESS.0 as i32 {
+                    // Degrade this monitor only: without a GDI name it cannot be
+                    // matched to an enumerated monitor anyway, so it falls back
+                    // to its OS name there; the other monitors are unaffected.
                     continue;
                 }
                 wide(&source.viewGdiDeviceName)
             };
-            if gdi_name.is_empty() || out.iter().any(|d| d.gdi_name == gdi_name) {
-                // A cloned (duplicated) display: the first target names the source.
+            if gdi_name.is_empty() {
                 continue;
             }
-            let (device_path, friendly) = unsafe {
+            // Cloned (duplicated) displays share one GDI source: paths with
+            // the same GDI name but different targets each keep their own
+            // entry/discriminator (target id + own tail) instead of the
+            // first-enumerated target silently naming the source, so the
+            // identity set does not depend on clone enumeration order.
+            // GDI-name lookups resolve deterministically over the whole
+            // per-target set (see `stable_id_for_gdi_name`): a clone is one
+            // logical GDI monitor, and its id must not depend on which
+            // target enumeration listed first.
+            let target_ok = unsafe {
                 let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
                     header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                         r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -167,32 +623,112 @@ mod windows_impl {
                     },
                     ..Default::default()
                 };
-                if DisplayConfigGetDeviceInfo(&mut target.header) == ERROR_SUCCESS.0 as i32 {
-                    (
+                if DisplayConfigGetDeviceInfo(&mut target.header) != ERROR_SUCCESS.0 as i32 {
+                    None
+                } else {
+                    Some((
                         wide(&target.monitorDevicePath),
                         wide(&target.monitorFriendlyDeviceName),
-                    )
-                } else {
-                    (String::new(), String::new())
+                    ))
                 }
             };
-            let stable_id =
-                stable_id_from_device_path(&device_path).unwrap_or_else(|| gdi_name.clone());
-            // Two identical panels on the same connector type can never share a path (the UID
-            // differs), but keep ids unique if a driver ever reports one twice.
-            let stable_id = if out.iter().any(|d| d.stable_id == stable_id) {
-                gdi_name.clone()
-            } else {
-                stable_id
+            let Some((device_path, friendly)) = target_ok else {
+                // Per-monitor degradation: this monitor alone gets a
+                // discriminator-based id (connector target id, no source
+                // id and no LUID) instead of its bare volatile GDI name,
+                // which would be renumbered on reconnect; all others keep
+                // their ids.
+                let discriminator = connector_discriminator(path, None);
+                // No device path: seed the CONN hash with the adapter
+                // LUID as well as the (per-adapter) target id, or two
+                // target-lookup failures on different adapters with the
+                // same target id collide here (see
+                // `conn_fallback_hash_seed`).
+                let adapter = path.targetInfo.adapterId;
+                let stable_id = format!(
+                    "DISPLAY#CONN-{}",
+                    super::tail_hash(&super::conn_fallback_hash_seed(
+                        adapter.LowPart,
+                        adapter.HighPart,
+                        &primary_discriminator(path, None),
+                    ))
+                );
+                discriminators.push(discriminator);
+                out.push(DisplayIdentity {
+                    stable_id,
+                    gdi_name,
+                    friendly_name: None,
+                });
+                continue;
+            };
+            // Per-monitor fallback: one unparsable device path degrades only
+            // that monitor to a discriminator-based id (below) instead of
+            // failing the whole identity query for every display.
+            let parsed_base = stable_id_from_device_path(&device_path);
+            // Enumeration-independent discriminator naming this connector:
+            // target id + stable `UID`/adapter segments from the device
+            // path, never the source id or the adapter LUID.
+            let discriminator = connector_discriminator(path, Some(&device_path));
+            // Every panel is suffixed by a hash of its own path (when present),
+            // so identical panels never swap ids across enumeration reorders and
+            // unplugging one does not rename the other. A `UID` panel's hash
+            // input is its stable adapter segment plus its `UID`,
+            // unconditionally: `UID`s are per-adapter, so identical panels on
+            // different adapters sharing a `UID` must differ by adapter even
+            // when only one of them is connected (suffixing by adapter only
+            // for a currently-present collision would rename the survivor on
+            // unplug). A panel with no `UID` gets the same always-suffixed
+            // treatment from its primary discriminator — target id plus the
+            // stable adapter segment plus the tail's stable segments beyond
+            // it (nor only when a duplicate is currently present, nor only
+            // when the path parsed) — for exactly the same reason: target
+            // ids are per-adapter, so an adapter-free primary would collide
+            // across adapters and rename the survivor on unplug. Any
+            // remaining collision is suffixed for *all* of them below (with
+            // the full connector discriminator), not just later ones.
+            let tail = super::uid_with_adapter_suffix(&device_path);
+            let stable_id = match (parsed_base.as_deref(), tail.as_deref()) {
+                (Some(base), Some(t)) => super::panel_stable_id(base, Some(t)),
+                // No-`UID` and unparsable-path primaries include the adapter
+                // LUID seed when the path gave no stable adapter segment
+                // (see `luid_seeded_primary`): the primary otherwise carries
+                // only the per-adapter target id (plus stable tail), so two
+                // panels on different adapters collided here.
+                (Some(base), None) => {
+                    let adapter = path.targetInfo.adapterId;
+                    let has_stable_adapter = super::adapter_device_path_segment(&device_path)
+                        .is_some_and(|s| !s.is_empty());
+                    let seeded = super::luid_seeded_primary(
+                        &primary_discriminator(path, Some(&device_path)),
+                        has_stable_adapter,
+                        adapter.LowPart,
+                        adapter.HighPart,
+                    );
+                    format!("{base}-{}", super::tail_hash(&seeded))
+                }
+                (None, _) => {
+                    let adapter = path.targetInfo.adapterId;
+                    let has_stable_adapter = super::adapter_device_path_segment(&device_path)
+                        .is_some_and(|s| !s.is_empty());
+                    let seeded = super::luid_seeded_primary(
+                        &primary_discriminator(path, Some(&device_path)),
+                        has_stable_adapter,
+                        adapter.LowPart,
+                        adapter.HighPart,
+                    );
+                    format!("DISPLAY#CONN-{}", super::tail_hash(&seeded))
+                }
             };
             let friendly = friendly.trim().to_string();
+            discriminators.push(discriminator);
             out.push(DisplayIdentity {
                 gdi_name,
                 stable_id,
                 friendly_name: (!friendly.is_empty()).then_some(friendly),
             });
         }
-        out
+        super::suffix_duplicate_stable_ids(&mut out, &discriminators);
+        Some(out)
     }
 
     fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
@@ -204,6 +740,13 @@ mod windows_impl {
                 GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n_paths, &mut n_modes)
             };
             if err != ERROR_SUCCESS {
+                return None;
+            }
+            // The counts come from the OS/driver: an implausible value must
+            // fail the query (callers keep the previous cache) instead of
+            // sizing an allocation from it. Real topologies are far below
+            // this bound.
+            if n_paths > 1024 || n_modes > 1024 {
                 return None;
             }
             let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
@@ -237,19 +780,363 @@ mod tests {
 
     #[test]
     fn device_path_becomes_a_short_stable_id() {
+        // Only the panel-identifying EDID PnP segment survives: the instance/UID
+        // tail encodes the port/dock and changes when the panel moves.
         assert_eq!(
             stable_id_from_device_path(
                 r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
             )
             .as_deref(),
-            Some("DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352")
+            Some("DISPLAY#DEL41B8")
         );
         assert_eq!(
             stable_id_from_device_path(r"DISPLAY#GSM5B7F#4&2b0d4c&0&UID256").as_deref(),
-            Some("DISPLAY#GSM5B7F#4&2b0d4c&0&UID256")
+            Some("DISPLAY#GSM5B7F")
+        );
+        // The same panel on a different port yields the same stable id; the volatile
+        // tail is kept separately for tiebreaking identical panels.
+        assert_eq!(
+            stable_id_from_device_path(
+                r"\\?\DISPLAY#DEL41B8#4&99&0&UID8192#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .as_deref(),
+            Some("DISPLAY#DEL41B8")
+        );
+        // Only the stable `UID` port segment is hashed: the card part
+        // (`5&1d5ab3f3&0`, derived from the adapter's device instance and
+        // shared by every panel on that adapter) rotates with the
+        // adapter/driver and is excluded, so a new adapter/card part alone
+        // does not rename the panel.
+        assert_eq!(
+            stable_device_path_suffix(
+                r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .as_deref(),
+            Some("UID4352")
+        );
+        // Same panel after an adapter/driver change (new card part, same
+        // `UID` port): the hashed tail — and so the stable id — is unchanged.
+        assert_eq!(
+            stable_device_path_suffix(
+                r"\\?\DISPLAY#DEL41B8#9&deadbeef&1&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .as_deref(),
+            Some("UID4352")
+        );
+        // A card-part-only tail (no `UID`) has no stable segment left.
+        assert_eq!(
+            stable_device_path_suffix(
+                r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            ),
+            None
+        );
+        assert_eq!(
+            stable_device_path_suffix(
+                r"\\?\DISPLAY#DEL41B8#5#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            ),
+            None
+        );
+        // The adapter segment is the card part before `&0&UID…` (child
+        // enumerator dropped): stable across reboots, different between
+        // adapters, and shared by panels on the same adapter.
+        assert_eq!(
+            adapter_device_path_segment(
+                r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .as_deref(),
+            Some("5&1d5ab3f3")
+        );
+        assert_eq!(
+            adapter_device_path_segment(
+                r"\\?\DISPLAY#GSM5B7F#5&1d5ab3f3&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .as_deref(),
+            Some("5&1d5ab3f3")
+        );
+        assert_ne!(
+            adapter_device_path_segment(r"\\?\DISPLAY#DEL41B8#7&307b5912&0&UID4352#{}"),
+            adapter_device_path_segment(r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{}")
         );
         assert_eq!(stable_id_from_device_path(""), None);
         assert_eq!(stable_id_from_device_path(r"\\?\"), None);
+        // PnP casing is normalized: a driver reporting `del41b8` must yield
+        // the same base id as `DEL41B8`.
+        assert_eq!(
+            stable_id_from_device_path(
+                r"\\?\display#del41b8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .as_deref(),
+            Some("DISPLAY#DEL41B8")
+        );
+        // Tail hashing folds case (UID segment casing varies).
+        assert_eq!(tail_hash("uid4352"), tail_hash("UID4352"));
+        // Collisions are decided by the stable `UID` segment alone:
+        // differing only in the rotating card part hashes the same,
+        // differing in the `UID` port does not.
+        let suffix_of = |p: &str| stable_device_path_suffix(p).unwrap();
+        assert_eq!(
+            suffix_of(r"\\?\DISPLAY#DEL41B8#5&AAAA&0&UID1#{}"),
+            suffix_of(r"\\?\DISPLAY#DEL41B8#9&BBBB&0&UID1#{}")
+        );
+        assert_ne!(
+            suffix_of(r"\\?\DISPLAY#DEL41B8#5&AAAA&0&UID1#{}"),
+            suffix_of(r"\\?\DISPLAY#DEL41B8#5&AAAA&0&UID2#{}")
+        );
+    }
+
+    #[test]
+    fn panel_ids_depend_only_on_the_panels_own_tail() {
+        let path_a =
+            r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let path_b = r"\\?\DISPLAY#DEL41B8#4&2&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let id_of = |p: &str| {
+            panel_stable_id(
+                &stable_id_from_device_path(p).unwrap(),
+                stable_device_path_suffix(p).as_deref(),
+            )
+        };
+        let (a, b) = (id_of(path_a), id_of(path_b));
+        // Identical panels get distinct ids from their own tails alone — neither
+        // depends on enumeration order or on the sibling being connected, so
+        // reordering cannot swap them and unplugging one cannot rename the other.
+        assert_ne!(a, b);
+        assert_eq!(a, id_of(path_a));
+        assert!(a.starts_with("DISPLAY#DEL41B8-"), "{a}");
+        assert!(b.starts_with("DISPLAY#DEL41B8-"), "{b}");
+        // No tail (or a GDI-name fallback base): the bare base is kept.
+        assert_eq!(panel_stable_id("DISPLAY#DEL41B8", None), "DISPLAY#DEL41B8");
+        assert_eq!(panel_stable_id(r"\\.\DISPLAY3", Some("")), r"\\.\DISPLAY3");
+    }
+
+    #[test]
+    fn uid_and_no_uid_panels_carry_their_adapter_unconditionally() {
+        // Identical panels on different adapters sharing a per-adapter
+        // `UID`: the primary suffix (stable adapter segment + `UID`) must
+        // already differ, so neither id changes when the sibling unplugs.
+        let path_a =
+            r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let path_b =
+            r"\\?\DISPLAY#DEL41B8#7&307b5912&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert_eq!(
+            uid_with_adapter_suffix(path_a).as_deref(),
+            Some("5&1d5ab3f3:UID4352")
+        );
+        assert_ne!(
+            uid_with_adapter_suffix(path_a),
+            uid_with_adapter_suffix(path_b)
+        );
+        let id_of = |p: &str| {
+            panel_stable_id(
+                &stable_id_from_device_path(p).unwrap(),
+                uid_with_adapter_suffix(p).as_deref(),
+            )
+        };
+        assert_ne!(id_of(path_a), id_of(path_b));
+        assert_eq!(id_of(path_a), id_of(path_a));
+        // No adapter segment parses (`UID` first in the tail): never the
+        // bare per-adapter `UID` alone, and a raw-tail distinction the
+        // adapter parser dropped (segments after the `UID`) separates
+        // panels deterministically.
+        let bare_a = r"\\?\DISPLAY#DEL41B8#UID4352&AAAA#{}";
+        let bare_b = r"\\?\DISPLAY#DEL41B8#UID4352&BBBB#{}";
+        assert_eq!(
+            adapter_device_path_segment(bare_a),
+            None,
+            "precondition: no parsed adapter segment"
+        );
+        let bare_suffix_a = uid_with_adapter_suffix(bare_a).unwrap();
+        assert_ne!(bare_suffix_a, "UID4352");
+        assert!(bare_suffix_a.starts_with("UID4352:"), "{bare_suffix_a}");
+        assert_eq!(uid_with_adapter_suffix(bare_a).unwrap(), bare_suffix_a);
+        assert_ne!(
+            uid_with_adapter_suffix(bare_a),
+            uid_with_adapter_suffix(bare_b)
+        );
+        // A `UID`-only tail is likewise never bare.
+        assert_ne!(
+            uid_with_adapter_suffix(r"\\?\DISPLAY#DEL41B8#UID4352#{}").as_deref(),
+            Some("UID4352")
+        );
+        // No-`UID` primary: stable tail segments beyond the adapter segment,
+        // plus that adapter segment (same segment `UID` panels carry).
+        // The child enumerator (`0`) after the adapter segment rotates on
+        // driver reinstall and is excluded, like in the adapter segment.
+        assert_eq!(
+            stable_tail_segments(r"\\?\DISPLAY#DEL41B8#5&AAAA&0&UID1#{}").as_deref(),
+            Some("UID1")
+        );
+        assert_eq!(
+            stable_tail_segments(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}").as_deref(),
+            None
+        );
+        // Identical no-`UID` panels on different adapters share the
+        // per-adapter target id and stable tail (`0`), so the primary must
+        // carry the stable adapter segment unconditionally — otherwise
+        // they collide while both are connected and the survivor is
+        // renamed on unplug (exactly the `UID` case above).
+        assert_eq!(
+            no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
+            "7:5&AAAA"
+        );
+        assert_ne!(
+            no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
+            no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#9&BBBB&0#{}"))
+        );
+        // Same adapter, same target, same tail: stable.
+        assert_eq!(
+            no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
+            no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}"))
+        );
+        assert_ne!(
+            no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
+            no_uid_primary_discriminator(8, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}"))
+        );
+        assert_eq!(no_uid_primary_discriminator(7, None), "7:");
+    }
+
+    #[test]
+    fn identical_no_tail_panels_are_all_suffixed_by_their_own_discriminator() {
+        let entry = |gdi: &str| DisplayIdentity {
+            gdi_name: gdi.to_string(),
+            stable_id: "DISPLAY#DEL41B8".to_string(),
+            friendly_name: None,
+        };
+        // Two identical panels with no usable tail discriminator.
+        let mut entries = vec![entry(r"\\.\DISPLAY1"), entry(r"\\.\DISPLAY2")];
+        let discs = vec!["512:5&AAAA:UID1".to_string(), "513:5&AAAA:UID2".to_string()];
+        suffix_duplicate_stable_ids(&mut entries, &discs);
+        let first_ids: Vec<String> = entries.iter().map(|e| e.stable_id.clone()).collect();
+        // BOTH are suffixed (not bare-first / suffixed-second), distinctly.
+        assert!(
+            first_ids.iter().all(|id| id != "DISPLAY#DEL41B8"),
+            "{first_ids:?}"
+        );
+        assert_ne!(first_ids[0], first_ids[1]);
+        // Enumeration-independent: reversing the enumeration (rows + their
+        // discriminators together) maps each panel to the same id.
+        let mut reversed = vec![entry(r"\\.\DISPLAY2"), entry(r"\\.\DISPLAY1")];
+        suffix_duplicate_stable_ids(&mut reversed, &[discs[1].clone(), discs[0].clone()]);
+        assert_eq!(reversed[0].stable_id, first_ids[1]);
+        assert_eq!(reversed[1].stable_id, first_ids[0]);
+        // Unique ids pass through untouched (the query already suffixes a
+        // no-tail panel by its discriminator before this safety net runs).
+        let mut single = vec![entry(r"\\.\DISPLAY1")];
+        suffix_duplicate_stable_ids(&mut single, &[discs[0].clone()]);
+        assert_eq!(single[0].stable_id, "DISPLAY#DEL41B8");
+    }
+
+    #[test]
+    fn conn_fallback_seed_distinguishes_adapters() {
+        // Same per-adapter target id, different adapter LUIDs: the CONN
+        // hash seed must differ (and be stable for the same adapter).
+        assert_ne!(
+            conn_fallback_hash_seed(0x1111, 0, "7:"),
+            conn_fallback_hash_seed(0x2222, 0, "7:")
+        );
+        assert_ne!(
+            conn_fallback_hash_seed(0x1111, 0, "7:"),
+            conn_fallback_hash_seed(0x1111, 1, "7:")
+        );
+        assert_eq!(
+            conn_fallback_hash_seed(0x1111, 0, "7:"),
+            conn_fallback_hash_seed(0x1111, 0, "7:")
+        );
+        assert_ne!(
+            tail_hash(&conn_fallback_hash_seed(0x1111, 0, "7:")),
+            tail_hash(&conn_fallback_hash_seed(0x2222, 0, "7:"))
+        );
+    }
+
+    #[test]
+    fn luid_seed_only_when_no_stable_adapter_segment() {
+        // Stable adapter segment present: primary is used unchanged (the
+        // session-scoped LUID must not rename the panel across reboots).
+        assert_eq!(luid_seeded_primary("7:5&AAAA", true, 0x1111, 0), "7:5&AAAA");
+        assert_eq!(luid_seeded_primary("7:5&AAAA", true, 0x2222, 9), "7:5&AAAA");
+        // No stable adapter segment: per-adapter target ids collide, so the
+        // LUID seed separates adapters (stable for the same adapter).
+        assert_ne!(
+            luid_seeded_primary("7:", false, 0x1111, 0),
+            luid_seeded_primary("7:", false, 0x2222, 0)
+        );
+        assert_eq!(
+            luid_seeded_primary("7:", false, 0x1111, 0),
+            luid_seeded_primary("7:", false, 0x1111, 0)
+        );
+    }
+
+    #[test]
+    fn clone_ordinals_follow_discriminator_order_not_enumeration_order() {
+        // These two discriminators collide under `tail_hash` (FNV-1a), so
+        // passes 1-2 leave the clone ids identical and pass 3 must separate
+        // them. The ordinal must follow the discriminator (device-path
+        // derived) order, not the enumeration position: reversing the
+        // enumeration swaps the positions but not the per-disc ordinals.
+        let entry = DisplayIdentity {
+            gdi_name: r"\\.\DISPLAY1".to_string(),
+            stable_id: "DISPLAY#DEL41B8".to_string(),
+            friendly_name: None,
+        };
+        let disc_a = "512:5&AAAA:UID122789".to_string();
+        let disc_b = "512:5&AAAA:UID339192".to_string();
+        assert_eq!(tail_hash(&disc_a), tail_hash(&disc_b));
+        let mut forward = vec![entry.clone(), entry.clone()];
+        suffix_duplicate_stable_ids(&mut forward, &[disc_a.clone(), disc_b.clone()]);
+        let mut reversed = vec![entry.clone(), entry.clone()];
+        suffix_duplicate_stable_ids(&mut reversed, &[disc_b, disc_a]);
+        // disc_a < disc_b lexicographically, so disc_a gets #1 in both orders.
+        assert!(forward[0].stable_id.ends_with("#1"), "{forward:?}");
+        assert!(forward[1].stable_id.ends_with("#2"), "{forward:?}");
+        assert_eq!(reversed[0].stable_id, forward[1].stable_id);
+        assert_eq!(reversed[1].stable_id, forward[0].stable_id);
+    }
+
+    #[test]
+    fn clone_group_fallback_is_unique_per_clone() {
+        // Cloned targets share one GDI name and (pathologically) one
+        // discriminator: the GDI suffix alone cannot separate them, so
+        // each clone entry must still end up with a unique id.
+        let entry = DisplayIdentity {
+            gdi_name: r"\\.\DISPLAY1".to_string(),
+            stable_id: "DISPLAY#DEL41B8".to_string(),
+            friendly_name: None,
+        };
+        let mut entries = vec![entry.clone(), entry.clone(), entry];
+        let discs = vec![
+            "512::".to_string(),
+            "512::".to_string(),
+            "512::".to_string(),
+        ];
+        suffix_duplicate_stable_ids(&mut entries, &discs);
+        let mut ids: Vec<&str> = entries.iter().map(|e| e.stable_id.as_str()).collect();
+        let total = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "clone ids not unique: {entries:?}");
+    }
+
+    #[test]
+    fn cloned_gdi_resolution_is_enumeration_independent() {
+        // A clone group shares one GDI name across per-target entries:
+        // resolution must name the same entry regardless of the order the
+        // targets were enumerated in (not silently the first-listed).
+        let entry = |stable_id: &str| DisplayIdentity {
+            gdi_name: r"\\.\DISPLAY1".to_string(),
+            stable_id: stable_id.to_string(),
+            friendly_name: None,
+        };
+        let forward = vec![entry("DISPLAY#BBB-2222"), entry("DISPLAY#AAA-1111")];
+        let mut reversed = forward.clone();
+        reversed.reverse();
+        assert_eq!(
+            stable_id_for_gdi_name(&forward, r"\\.\DISPLAY1"),
+            Some("DISPLAY#AAA-1111")
+        );
+        assert_eq!(
+            stable_id_for_gdi_name(&reversed, r"\\.\DISPLAY1"),
+            Some("DISPLAY#AAA-1111")
+        );
+        assert_eq!(stable_id_for_gdi_name(&forward, r"\\.\DISPLAY9"), None);
     }
 
     #[test]

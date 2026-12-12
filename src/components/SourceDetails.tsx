@@ -1,35 +1,157 @@
 // Details-drawer panels for the Photography source and for playlists, so their settings can be
 // changed right there instead of on another page.
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { SkipForward, Trash2 } from 'lucide-react';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural } from '../lib/format';
-import { useAppStore } from '../store/useAppStore';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural, rustTrim } from '../lib/format';
+import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
-import type { FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
+import type { AppSettings, FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
+import { bumpSavingCount, isBackupImporting, useSettingsBusy } from './settingsBusy';
 import { Dropdown } from './Dropdown';
-import { PlaylistEditor, TRANSITION_LENGTHS, playlistIsValid } from './PlaylistEditor';
+import { PlaylistEditor, TRANSITION_LENGTHS, playlistIsValid, type PlaylistModeStash } from './PlaylistEditor';
+import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
 import { ToggleRow } from './ui';
 
 const saved = (action: Promise<unknown>) => action.then(() => toast.success('Saved'), (err) => toast.error(err));
 
+/** Settings write through the backup-import gate (see settingsBusy): a
+ *  backup restore replaces settings wholesale, so a write landing
+ *  mid-restore must reject instead of reporting success and being
+ *  overwritten. Bumps the shared saving counter around the write. */
+const gatedSettingsSave = async (
+  save: (patch: Partial<AppSettings>) => Promise<void>,
+  patch: Partial<AppSettings>,
+): Promise<void> => {
+  if (isBackupImporting()) {
+    throw new Error('A backup is being restored — wait for it to finish before changing settings');
+  }
+  bumpSavingCount(1);
+  try {
+    await save(patch);
+  } finally {
+    bumpSavingCount(-1);
+  }
+};
+
+/**
+ * The persisted albums-mode "featured only" preference, independent of the
+ * current filter mode. PhotoStatus.featuredOnly cannot seed it directly:
+ * the backend derives that flag per mode (forced false in All, true in
+ * Featured), so seeding from it outside albums mode would clobber the
+ * remembered preference. Preference order: an independent store/status
+ * field if one is exposed, otherwise the albums-mode value remembered here
+ * (module state across unmounts, localStorage across restarts — the
+ * frontend mirror of the backend-persisted albums preference) whenever an
+ * albums-mode status/toggle is observed.
+ */
+const ALBUMS_FEATURED_ONLY_KEY = 'truongpaper.albumsFeaturedOnly';
+let rememberedAlbumsFeaturedOnly: boolean | null = (() => {
+  try {
+    const raw = localStorage.getItem(ALBUMS_FEATURED_ONLY_KEY);
+    return raw === '1' ? true : raw === '0' ? false : null;
+  } catch { return null; }
+})();
+export const rememberAlbumsFeaturedOnly = (value: boolean): void => {
+  rememberedAlbumsFeaturedOnly = value;
+  try { localStorage.setItem(ALBUMS_FEATURED_ONLY_KEY, value ? '1' : '0'); } catch { /* storage unavailable: module memory still applies */ }
+};
+/**
+ * The backend-persisted albums-mode preference from a photo status, when the
+ * status carries it (`featuredOnlyPersisted` camelCase, or its backend
+ * snake_case name). This mode-independent field — not the derived
+ * `featuredOnly`, which the filter mode forces — is the authority; the
+ * localStorage mirror is only a fallback before the first such status.
+ */
+export const persistedAlbumsFeaturedOnly = (status: unknown): boolean | null => {
+  if (!status || typeof status !== 'object') return null;
+  const s = status as { featuredOnlyPersisted?: unknown; featured_only_persisted?: unknown; albumsFeaturedOnly?: unknown };
+  if (typeof s.featuredOnlyPersisted === 'boolean') return s.featuredOnlyPersisted;
+  if (typeof s.featured_only_persisted === 'boolean') return s.featured_only_persisted;
+  if (typeof s.albumsFeaturedOnly === 'boolean') return s.albumsFeaturedOnly;
+  return null;
+};
+export const storedAlbumsFeaturedOnly = (): boolean | null => {
+  const persisted = persistedAlbumsFeaturedOnly(useAppStore.getState().photoStatus);
+  if (persisted !== null) return persisted;
+  return rememberedAlbumsFeaturedOnly;
+};
+
+/**
+ * Shared playback-Next pending registry, keyed by monitor id (like the
+ * playlistsBusy registry): the details drawer's Next, the PlaybackBar's
+ * Next and the context menu's Next are separate component instances with
+ * separate local pending flags, so two surfaces could each fire a
+ * `playbackNext` for the same display in flight and advance it twice.
+ * One claim per monitor: `tryBeginPlaybackNext` returns a token (or null
+ * when a Next for that monitor is already in flight), and only the token
+ * holder may release it (`endPlaybackNext`). Subscribers re-render so
+ * every surface's Next disables while another's advance is pending.
+ */
+const playbackNextPendingByMonitor = new Map<string, number>();
+let playbackNextSeq = 0;
+let playbackNextPendingSnapshot: ReadonlySet<string> = new Set();
+const playbackNextPendingListeners = new Set<() => void>();
+const notifyPlaybackNextPending = (): void => {
+  playbackNextPendingSnapshot = new Set(playbackNextPendingByMonitor.keys());
+  playbackNextPendingListeners.forEach((listener) => listener());
+};
+export const tryBeginPlaybackNext = (monitorId: string): number | null => {
+  if (!monitorId || playbackNextPendingByMonitor.has(monitorId)) return null;
+  const token = ++playbackNextSeq;
+  playbackNextPendingByMonitor.set(monitorId, token);
+  notifyPlaybackNextPending();
+  return token;
+};
+export const endPlaybackNext = (monitorId: string, token?: number | null): void => {
+  if (!monitorId) return;
+  if (token !== undefined && token !== null && playbackNextPendingByMonitor.get(monitorId) !== token) return;
+  if (!playbackNextPendingByMonitor.delete(monitorId)) return;
+  notifyPlaybackNextPending();
+};
+export const isPlaybackNextPending = (monitorId: string | null | undefined): boolean =>
+  !!monitorId && playbackNextPendingByMonitor.has(monitorId);
+const subscribePlaybackNextPending = (listener: () => void): (() => void) => {
+  playbackNextPendingListeners.add(listener);
+  return () => { playbackNextPendingListeners.delete(listener); };
+};
+const getPlaybackNextPendingSnapshot = (): ReadonlySet<string> => playbackNextPendingSnapshot;
+/** Whether a Next advance is in flight for `monitorId` (shared registry). */
+export const usePlaybackNextPending = (monitorId: string | null | undefined): boolean => {
+  const pending = useSyncExternalStore(subscribePlaybackNextPending, getPlaybackNextPendingSnapshot, getPlaybackNextPendingSnapshot);
+  return monitorId ? pending.has(monitorId) : false;
+};
+
 /** The Photography transition (playlists can pick their own). */
 export const PhotoTransitionControls: React.FC = () => {
-  const type = useAppStore((s) => s.settings?.transitionType ?? 'liquid_glass');
-  const seconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
+  const settings = useAppStore((s) => s.settings);
+  // Settings not loaded yet: show loading placeholders (values absent from
+  // the options) and disable, instead of posing as the defaults.
+  const loading = settings === null;
+  const rawType = settings?.transitionType ?? 'liquid_glass';
+  const type = (Object.keys(TRANSITION_LABEL) as TransitionType[]).includes(rawType) ? rawType : 'liquid_glass';
+  const typeOptions = (Object.keys(TRANSITION_LABEL) as Array<keyof typeof TRANSITION_LABEL>).map((k) => [k, TRANSITION_LABEL[k]] as const);
+  const seconds = settings?.transitionDurationSeconds ?? 1.2;
   const updateSettings = useAppStore((s) => s.updateSettings);
-  const nearest = TRANSITION_LENGTHS.reduce((best, [s]) => (Math.abs(s - seconds) < Math.abs(best - seconds) ? s : best), 1);
+  const saveSettings = (patch: Partial<AppSettings>): Promise<void> => gatedSettingsSave(updateSettings, patch);
+  // Show the exact current value (as a custom option) instead of snapping the picker
+  // to the nearest preset while the stored duration is something else (e.g. 1.2s).
+  const lengthOptions: ReadonlyArray<readonly [number, string]> = TRANSITION_LENGTHS.some(([s]) => s === seconds)
+    ? TRANSITION_LENGTHS
+    : [...TRANSITION_LENGTHS, [seconds, `${seconds} s (custom)`] as const];
   return (
     <div className="playlist-editor-row">
       <div className="settings-field">
         <span>Transition</span>
-        <Dropdown<TransitionType> label="Photo transition" value={type}
-          options={(Object.keys(TRANSITION_LABEL) as TransitionType[]).map((k) => [k, TRANSITION_LABEL[k]] as const)}
-          onChange={(transitionType) => void saved(updateSettings({ transitionType }))} />
+        <Dropdown<TransitionType> label="Photo transition" value={loading ? '__loading_settings__' as TransitionType : type}
+          placeholder={loading ? 'Loading settings…' : undefined} disabled={loading}
+          options={typeOptions}
+          onChange={(transitionType) => { if (!loading) void saved(saveSettings({ transitionType })); }} />
       </div>
       <div className="settings-field">
         <span>Effect length</span>
-        <Dropdown<number> label="Photo effect length" value={nearest} options={TRANSITION_LENGTHS}
-          onChange={(transitionDurationSeconds) => void saved(updateSettings({ transitionDurationSeconds }))} />
+        <Dropdown<number> label="Photo effect length" value={loading ? -1 : seconds} options={lengthOptions}
+          placeholder={loading ? 'Loading settings…' : undefined} disabled={loading}
+          onChange={(transitionDurationSeconds) => { if (!loading) void saved(saveSettings({ transitionDurationSeconds })); }} />
       </div>
     </div>
   );
@@ -37,46 +159,206 @@ export const PhotoTransitionControls: React.FC = () => {
 
 export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }) => {
   const settings = useAppStore((s) => s.settings);
+  const hasPhotoStatus = useAppStore((s) => s.photoStatus !== null && s.photoStatus !== undefined);
+  const photoRefilling = useAppStore((s) => s.photoStatus?.isRefilling ?? false);
+  // Shared settings-busy state (backup import / save in flight): the
+  // "Photos from" write is gated like every other write in this panel
+  // instead of landing ungated mid-restore / mid-refill.
+  const settingsBusy = useSettingsBusy();
+  const backupImporting = settingsBusy.backupAction === 'import';
+  const settingsSavePending = settingsBusy.savingCount > 0;
   const mode = useAppStore((s) => s.photoStatus?.filterMode ?? 'all');
   const featuredOnly = useAppStore((s) => s.photoStatus?.featuredOnly ?? false);
+  const persistedFeaturedOnly = useAppStore((s) => persistedAlbumsFeaturedOnly(s.photoStatus));
   const albumCount = useAppStore((s) => s.savedAlbums.filter((a) => a.isEnabled).length);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setPhotoFilter = useAppStore((s) => s.setPhotoFilter);
-  const fit = settings?.defaultFitMode ?? 'fill';
+  // The derived status flag is forced in All/Featured modes; remember the albums-mode
+  // preference so switching modes does not overwrite it with the derived value. Only
+  // sync while already in albums mode: entering albums from All/Featured would
+  // otherwise overwrite the remembered preference with that mode's derived flag.
+  // Seed from the persisted preference (mode-independent, see
+  // storedAlbumsFeaturedOnly above) rather than the mode-derived status flag:
+  // outside albums mode the derived flag says nothing about the albums
+  // preference, and seeding from it (or from a hardcoded false) loses a
+  // preference set in a previous session.
+  const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState<boolean>(() =>
+    storedAlbumsFeaturedOnly() ?? (mode === 'albums' ? featuredOnly : false));
+  const prevModeRef = useRef(mode);
+  const seenStatusRef = useRef(mode === 'albums');
+  useEffect(() => {
+    if (persistedFeaturedOnly !== null) {
+      // The persisted field wins over the mirror in every mode: seed from
+      // it and reconcile the mirror to it on arrival.
+      rememberAlbumsFeaturedOnly(persistedFeaturedOnly);
+      seenStatusRef.current = true;
+      setAlbumsFeaturedOnly(persistedFeaturedOnly);
+    } else if (mode === 'albums') {
+      // In albums mode the derived flag IS the persisted preference: remember it.
+      rememberAlbumsFeaturedOnly(featuredOnly);
+      // Status arriving after mount while already in albums mode seeds once.
+      if (!seenStatusRef.current) { seenStatusRef.current = true; setAlbumsFeaturedOnly(featuredOnly); }
+      if (prevModeRef.current === 'albums') { seenStatusRef.current = true; setAlbumsFeaturedOnly(featuredOnly); }
+    } else {
+      // Outside albums mode, follow only a mode-independent stored preference.
+      const stored = storedAlbumsFeaturedOnly();
+      if (stored !== null) setAlbumsFeaturedOnly(stored);
+    }
+    prevModeRef.current = mode;
+  }, [mode, featuredOnly, persistedFeaturedOnly]);
+  const saveSettings = (patch: Partial<AppSettings>): Promise<void> => gatedSettingsSave(updateSettings, patch);
+  // The photo-filter write through the same backup-import gate (like
+  // PhotosApiView's runPhotoAction): a restore replaces settings/photo
+  // state wholesale, so a filter change landing mid-restore must reject
+  // with the reason instead of reporting success over the restore.
+  const savePhotoFilter = async (next: FilterMode, featured: boolean): Promise<void> => {
+    if (isBackupImporting()) {
+      throw new Error('A backup is being restored — wait for it to finish before changing photos');
+    }
+    if (useAppStore.getState().photoStatus?.isRefilling) {
+      throw new Error('Photos are still downloading — wait for it to finish before changing photos');
+    }
+    bumpSavingCount(1);
+    try {
+      await setPhotoFilter(next, featured);
+    } finally {
+      bumpSavingCount(-1);
+    }
+  };
+  // Settings not loaded yet: show loading placeholders (values absent from
+  // the options) and disable, instead of posing as the defaults — like
+  // PhotoTransitionControls above. Fake defaults (1800s, Fill + hint,
+  // orientation checked) must not be editable while settings are null.
+  const loading = settings === null;
+  // "Photos from" settle refocus: the dropdown's own saving bump (and the
+  // backup-import / refilling gates) disable its trigger, dropping a
+  // focused trigger's focus to <body> with no recovery. Record focus on
+  // the trigger (the Dropdown refocuses it after a pick, so a keyboard
+  // pick is captured here) and hand it back when the dropdown re-enables.
+  const photosFromDisabled = !hasPhotoStatus || backupImporting || settingsSavePending || photoRefilling;
+  const photosFromWrapRef = useRef<HTMLDivElement>(null);
+  const photosFromHadFocusRef = useRef(false);
+  const photosFromDisabledRenderRef = useRef(photosFromDisabled);
+  photosFromDisabledRenderRef.current = photosFromDisabled;
+  // Away tracking (ToggleRow pattern): a pointer/wheel/touch/scroll/
+  // keyboard-scroll/focus move outside the "Photos from" field while it is
+  // disabled ends the settle refocus below — focus stranded on <body> by
+  // the disable must not be yanked back after the user scrolled/clicked
+  // away (a click on a non-focusable element fires no focusin to clear
+  // the had-focus record on its own).
+  useEffect(() => {
+    const outside = (event: Event) => {
+      const target = event.target;
+      return !(target instanceof Node && photosFromWrapRef.current?.contains(target));
+    };
+    const onAway = (event: Event) => {
+      if (!photosFromDisabledRenderRef.current) return;
+      if (outside(event)) photosFromHadFocusRef.current = false;
+    };
+    const onWheelAway = () => {
+      if (!photosFromDisabledRenderRef.current) return;
+      photosFromHadFocusRef.current = false;
+    };
+    const onKeyDown = (event: Event) => {
+      if (!photosFromDisabledRenderRef.current) return;
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (outside(event)) photosFromHadFocusRef.current = false;
+    };
+    const onFocusIn = (event: Event) => {
+      if (!photosFromDisabledRenderRef.current) return;
+      if (outside(event)) photosFromHadFocusRef.current = false;
+    };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onWheelAway, true);
+    document.addEventListener('touchmove', onWheelAway, true);
+    document.addEventListener('scroll', onWheelAway, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onWheelAway, true);
+      document.removeEventListener('touchmove', onWheelAway, true);
+      document.removeEventListener('scroll', onWheelAway, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
+  }, []);
+  const prevPhotosFromDisabledRef = useRef(photosFromDisabled);
+  useEffect(() => {
+    const wasDisabled = prevPhotosFromDisabledRef.current;
+    prevPhotosFromDisabledRef.current = photosFromDisabled;
+    if (!wasDisabled || photosFromDisabled || !photosFromHadFocusRef.current) return;
+    photosFromHadFocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    photosFromWrapRef.current?.querySelector<HTMLElement>('.dropdown-trigger:not(:disabled)')?.focus();
+  }, [photosFromDisabled]);
+  const fit = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
+  const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
+  const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
+    ? PHOTO_ROTATION_INTERVALS
+    : [...PHOTO_ROTATION_INTERVALS, { seconds: rotationSeconds, label: `${rotationSeconds}s` }];
   return (
     <div className="source-settings">
-      <div className="settings-field">
+      <div className="settings-field" ref={photosFromWrapRef}
+        onFocusCapture={(event) => {
+          if ((event.target as HTMLElement).closest?.('.dropdown-trigger')) photosFromHadFocusRef.current = true;
+        }}
+        onBlurCapture={(event) => {
+          if (photosFromDisabledRenderRef.current) return;
+          const next = event.relatedTarget as Node | null;
+          if (!(next instanceof Node && photosFromWrapRef.current?.contains(next))) photosFromHadFocusRef.current = false;
+        }}>
         <span>Photos from</span>
         {/* A dropdown: three long labels wrap unevenly as buttons in the narrow drawer. */}
-        <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS}
-          onChange={(next) => void saved(setPhotoFilter(next, next === 'featured' ? true : featuredOnly))} />
+        <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS} disabled={photosFromDisabled}
+          onChange={(next) => { if (backupImporting || photoRefilling) return; void saved(savePhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly)); }} />
         {mode === 'albums' && (
           <span className="view-subtitle">{albumCount ? plural(albumCount, 'album') + ' turned on.' : 'No albums turned on yet.'}</span>
         )}
       </div>
       <div className="settings-field">
         <span>Change photo every</span>
-        <Dropdown<number> label="Change photo every" value={settings?.rotationIntervalSeconds ?? 1800}
-          options={PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
-          onChange={(rotationIntervalSeconds) => void saved(updateSettings({ rotationIntervalSeconds }))} />
+        <Dropdown<number> label="Change photo every" value={loading ? -1 : rotationSeconds}
+          placeholder={loading ? 'Loading settings…' : undefined} disabled={loading}
+          options={rotationOptions.map((r) => [r.seconds, r.label] as const)}
+          onChange={(rotationIntervalSeconds) => { if (!loading) void saved(saveSettings({ rotationIntervalSeconds })); }} />
       </div>
       <div className="settings-field">
         <span>Photo fit</span>
-        <Dropdown<FitMode> label="Photo fit" value={fit}
+        <Dropdown<FitMode> label="Photo fit" value={loading ? '__loading_settings__' as FitMode : fit}
+          placeholder={loading ? 'Loading settings…' : undefined} disabled={loading}
           options={(Object.keys(FIT_MODE_LABEL) as FitMode[]).map((k) => [k, FIT_MODE_LABEL[k]] as const)}
-          onChange={(defaultFitMode) => void saved(updateSettings({ defaultFitMode }))} />
-        <span className="view-subtitle">{FIT_MODE_HINT[fit]}</span>
+          onChange={(defaultFitMode) => { if (!loading) void saved(saveSettings({ defaultFitMode })); }} />
+        <span className="view-subtitle">{loading ? 'Loading settings…' : FIT_MODE_HINT[fit]}</span>
       </div>
       <PhotoTransitionControls />
       <ToggleRow label="Match photo orientation to display"
         checked={settings?.skipMismatchedOrientation ?? true}
-        onChange={(skipMismatchedOrientation) => void saved(updateSettings({ skipMismatchedOrientation }))} />
+        disabled={loading}
+        onChange={(skipMismatchedOrientation) => { if (!loading) void saved(saveSettings({ skipMismatchedOrientation })); }} />
       <button type="button" className="button" onClick={onMore}>Albums, storage and history…</button>
     </div>
   );
 };
 
-export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void }> = ({ playlist, onClose, onMore }) => {
+/**
+ * Drafts parked across unmount, keyed by playlist id: this panel unmounts
+ * whenever the selection switches away (another wallpaper/photo in the
+ * drawer), and reseeding from the stored playlist on return silently
+ * discarded unsaved edits. Unmount parks the live draft (+ its edit base);
+ * remount reseeds from the park when it diverges from the stored copy, so
+ * a store change made while away still trips the changed-elsewhere save
+ * guard via the parked base. A clean park (identical to the stored copy)
+ * is consumed without seeding.
+ */
+const parkedPlaylistDrafts = new Map<string, { draft: Playlist; baseJson: string; stash?: PlaylistModeStash | null }>();
+const clonePlaylistDraft = (p: Playlist): Playlist => JSON.parse(JSON.stringify(p)) as Playlist;
+const clonePlaylistStash = (s: PlaylistModeStash | null | undefined): PlaylistModeStash | null =>
+  s ? (JSON.parse(JSON.stringify(s)) as PlaylistModeStash) : null;
+
+export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void; onPlaylistDeleted?: (playlistId: string) => void; active?: boolean }> = ({ playlist, onClose, onMore, onPlaylistDeleted, active = true }) => {
   const savePlaylist = useAppStore((s) => s.savePlaylist);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
   const playbackNext = useAppStore((s) => s.playbackNext);
@@ -85,44 +367,586 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
     return m?.activeSource.kind === 'playlist' && m.activeSource.playlistId === playlist.playlistId;
   });
-  const [draft, setDraft] = useState<Playlist>(playlist);
+  // Parked-draft seed (see parkedPlaylistDrafts above), consumed ONCE at
+  // mount: the park is deleted whatever the outcome, so a lingering park
+  // can never reseed edits that were later discarded (Undo / save /
+  // playlist switch) on a subsequent remount. A park reseeds when it is
+  // genuinely dirty against its own edit base, EVEN IF the store copy
+  // changed while away (stale base): the parked base is kept, so the
+  // changed-elsewhere save guard still blocks overwriting the new copy.
+  // Only a clean park (draft == baseJson) is just the old stored copy.
+  const parkedAtMount = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
+  const parkSeed: { draft: Playlist; baseJson: string; stash: PlaylistModeStash | null } | null = (() => {
+    if (!parkedAtMount || parkedAtMount.draft.playlistId !== playlist.playlistId) return null;
+    if (JSON.stringify(parkedAtMount.draft) === parkedAtMount.baseJson) return null;
+    return { draft: parkedAtMount.draft, baseJson: parkedAtMount.baseJson, stash: parkedAtMount.stash ?? null };
+  })();
+  // Consume the park once this mount commits (not during render, so a
+  // discarded/StrictMode-doubled render can never eat a seed it did not
+  // commit): whatever was seeded above, the park is gone afterwards.
+  useEffect(() => {
+    parkedPlaylistDrafts.delete(playlist.playlistId);
+  }, []);
+  const [draft, setDraft] = useState<Playlist>(() => (parkSeed ? clonePlaylistDraft(parkSeed.draft) : playlist));
+  // Editor mode stash (other-mode picks + explicit-zero flag), parked with
+  // the draft above: the draft alone is only the current mode's view, so
+  // without the stash a selection switch would lose the other mode's
+  // picks (reseeded on remount from the park, keyed by playlistId).
+  const [editorStash, setEditorStash] = useState<PlaylistModeStash | null>(() =>
+    parkSeed?.stash && parkSeed.stash.playlistId === playlist.playlistId ? parkSeed.stash : null);
+  const editorStashRef = useRef<PlaylistModeStash | null>(editorStash);
+  const setEditorStashBoth = (next: PlaylistModeStash | null): void => {
+    editorStashRef.current = next;
+    setEditorStash(next);
+  };
+  const handleEditorStashChange = (next: PlaylistModeStash): void => setEditorStashBoth(next);
   const [saving, setSaving] = useState(false);
-  // A different playlist, or a save from elsewhere, resets the form.
-  useEffect(() => setDraft(playlist), [playlist]);
+  const savingRef = useRef(false);
+  const [deleting, setDeleting] = useState(false);
+  const deletingRef = useRef(false);
+  // Shared Next registry (module-level, above): pending state is derived
+  // from the per-monitor claim, not instance-local state, so a Next fired
+  // from the PlaybackBar (or another surface) disables this button too
+  // and this surface cannot fire a second concurrent advance.
+  const nextPending = usePlaybackNextPending(monitorId ?? null);
+  const nextPendingRef = useRef(nextPending);
+  nextPendingRef.current = nextPending;
+  // This surface's shared Next claim, HELD until the monitor's item
+  // identity actually changes (like the PlaybackBar's snapshot): releasing
+  // at invoke settle re-enabled Next on a fast ack before the next item
+  // landed (double-advance), while a never-settling invoke would leak the
+  // registry claim forever — hence the 8s failsafe release.
+  const nextClaimRef = useRef<{ monitorId: string; token: number; itemId: string | null; timer: ReturnType<typeof setTimeout> | null } | null>(null);
+  const nextAttemptRef = useRef(0);
+  const releaseNextClaim = (expectedToken?: number): void => {
+    const claim = nextClaimRef.current;
+    if (!claim) return;
+    if (expectedToken !== undefined && claim.token !== expectedToken) return;
+    // Invalidate any still-in-flight invoke's catch: after a release
+    // (failsafe / item change / unmount) its rejection is stale.
+    nextAttemptRef.current += 1;
+    nextClaimRef.current = null;
+    if (claim.timer) clearTimeout(claim.timer);
+    endPlaybackNext(claim.monitorId, claim.token);
+    if (!isPlaybackNextPending(claim.monitorId)) nextPendingRef.current = false;
+  };
+  useEffect(() => useAppStore.subscribe((state) => {
+    const claim = nextClaimRef.current;
+    if (!claim) return;
+    const m = state.monitors.find((x) => x.monitorId === claim.monitorId);
+    if (!m) return;
+    const itemId = m.activeWallpaperId ?? currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).photo?.id ?? null;
+    if (itemId !== claim.itemId) releaseNextClaim(claim.token);
+  }), []);
+  // Release this surface's Next claim on unmount: a selection switch unmounts
+  // the panel AND this subscription, so without this the claim (and every
+  // other surface's Next for the monitor) is held until the failsafe.
+  useEffect(() => () => { releaseNextClaim(); }, []);
+  // Shared busy registry (Playlists view save/import/delete): subscribing
+  // disables this panel's editor/Save/Undo/Delete while any of them is in
+  // flight.
+  const playlistsBusy = usePlaylistsBusy();
+  const sharedBusy = playlistsBusy.savingDraft || playlistsBusy.importingPlaylists || playlistsBusy.deletingPlaylist;
+  const panelDisabled = saving || deleting || sharedBusy;
+  const panelDisabledRef = useRef(panelDisabled);
+  panelDisabledRef.current = panelDisabled;
+  // Focus recovery for controls that disabling drops to <body> (Save, Next,
+  // Delete, and any editor field): on settle, return focus to the control
+  // that had it (failure: still enabled) or to the editor's name field.
+  // Specific-control effects are declared before the generic panel one so
+  // they claim their focus first. panelHadFocus also covers WKWebView,
+  // where a mouse click on Save does not focus it — focus sits inside the
+  // panel (e.g. the name input the editor disables while saving).
+  const rootRef = useRef<HTMLDivElement>(null);
+  const saveBtnRef = useRef<HTMLButtonElement>(null);
+  const saveHadFocusRef = useRef(false);
+  const nextBtnRef = useRef<HTMLButtonElement>(null);
+  const nextHadFocusRef = useRef(false);
+  // The playlist the Next had-focus record belongs to: a selection switch
+  // must not pair the previous playlist's record with an external
+  // playingHere flip on the new one (wrong name input refocused).
+  const nextFocusPlaylistIdRef = useRef<string | null>(null);
+  const nextDisabledRenderRef = useRef(false);
+  nextDisabledRenderRef.current = nextPending || panelDisabled;
+  const deleteBtnRef = useRef<HTMLButtonElement>(null);
+  const deleteHadFocusRef = useRef(false);
+  const undoHadFocusRef = useRef(false);
+  const panelHadFocusRef = useRef(false);
+  const focusNameInput = () => {
+    rootRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)')?.focus();
+  };
+  const prevNextDisabledRef = useRef(false);
+  useEffect(() => {
+    const disabledNow = nextPending || panelDisabled;
+    const wasDisabled = prevNextDisabledRef.current;
+    prevNextDisabledRef.current = disabledNow;
+    if (!wasDisabled || disabledNow || !nextHadFocusRef.current) return;
+    nextHadFocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    const btn = nextBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+    else focusNameInput();
+  }, [nextPending, panelDisabled]);
+  // Drawer closed (scrim/close): the panel stays mounted inert, and the
+  // Next button's blur-to-<body> (relatedTarget null, kept for the flip
+  // recovery) must not survive the close — a later external flip would
+  // otherwise steal body-parked focus into the inert drawer / heading.
+  useEffect(() => {
+    if (!active) { nextHadFocusRef.current = false; nextFocusPlaylistIdRef.current = null; }
+  }, [active]);
+  // External playingHere flip: the Next button unmounts (another surface
+  // rotated this playlist off the display) dropping its focus to <body> —
+  // no disable/settle transition fires. Refocus the editor's name field /
+  // view heading when the flip takes the button away from under focus.
+  // Gated on drawer-active and playlist identity: an inert (closed)
+  // drawer or a record from a previous playlist must never reclaim.
+  const prevPlayingHereRef = useRef(playingHere);
+  useEffect(() => {
+    const wasPlaying = prevPlayingHereRef.current;
+    prevPlayingHereRef.current = playingHere;
+    if (!wasPlaying || playingHere || !nextHadFocusRef.current) return;
+    const forId = nextFocusPlaylistIdRef.current;
+    nextHadFocusRef.current = false;
+    nextFocusPlaylistIdRef.current = null;
+    if (!active || !forId || forId !== playlist.playlistId) return;
+    if (document.activeElement !== document.body) return;
+    focusNameInput();
+    if (document.activeElement === document.body) {
+      document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+    }
+  }, [playingHere, active, playlist.playlistId]);
+  const prevDeleteDisabledRef = useRef(false);
+  useEffect(() => {
+    const wasDisabled = prevDeleteDisabledRef.current;
+    prevDeleteDisabledRef.current = panelDisabled;
+    if (!wasDisabled || panelDisabled || !deleteHadFocusRef.current) return;
+    deleteHadFocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    const btn = deleteBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+    else focusNameInput();
+  }, [panelDisabled]);
+  const prevPanelDisabledRef = useRef(false);
+  useEffect(() => {
+    const wasDisabled = prevPanelDisabledRef.current;
+    prevPanelDisabledRef.current = panelDisabled;
+    if (!wasDisabled || panelDisabled) return;
+    const hadSave = saveHadFocusRef.current;
+    const hadPanel = panelHadFocusRef.current;
+    saveHadFocusRef.current = false;
+    panelHadFocusRef.current = false;
+    if ((!hadSave && !hadPanel) || document.activeElement !== document.body) return;
+    if (hadSave) {
+      const btn = saveBtnRef.current;
+      if (btn && !btn.disabled) { btn.focus(); return; }
+    }
+    focusNameInput();
+  }, [panelDisabled]);
+  const playlistRef = useRef(playlist);
+  playlistRef.current = playlist;
+  // Mounted flag for the delete settle: a mid-delete switch UNMOUNTS this
+  // panel (selection moves to a wallpaper/photo), freezing playlistRef at
+  // the deleted id — the ref check alone would then call onClose over the
+  // NEW selection's drawer and steal its focus.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  // The playlist id the deferred reset belongs to: a bare boolean would pair
+  // a reset captured for one playlist with settling for another.
+  const pendingResetRef = useRef<string | null>(null);
+  const lastPlaylistJsonRef = useRef(JSON.stringify(playlist));
+  const lastPlaylistRef = useRef(playlist);
+  // Edit-base token: the store JSON this draft was seeded/synced from.
+  // save() rechecks it against the live store copy so a playlist changed
+  // elsewhere since editing began is never silently overwritten.
+  const baseJsonRef = useRef(parkSeed?.baseJson ?? JSON.stringify(playlist));
+  // Park the live draft on unmount (selection switch unmounts this panel):
+  // switching back reseeds it instead of silently discarding the edits.
+  // Keyed to the playlist the draft belongs to, so a switch that already
+  // warned-and-discarded (the playlist-change effect below deletes that
+  // park) is never resurrected.
+  useEffect(() => () => {
+    const current = draftRef.current;
+    if (current && current.playlistId === playlistRef.current.playlistId) {
+      const stash = editorStashRef.current;
+      parkedPlaylistDrafts.set(current.playlistId, {
+        draft: clonePlaylistDraft(current),
+        baseJson: baseJsonRef.current,
+        stash: stash && stash.playlistId === current.playlistId ? clonePlaylistStash(stash) : null,
+      });
+    }
+  }, []);
+  // A different playlist, or a save from elsewhere, resets the form — but never while a
+  // save is in flight: the store publishing the saved copy mid-flight would discard
+  // edits made after the save started. Suppressing the reset outright would lose that
+  // publish entirely, so it is deferred and applied once the save settles. The reset
+  // is keyed on playlist CONTENT (JSON), not object identity: a recreated but equal
+  // playlist object must not discard a dirty draft. A genuine same-playlist change
+  // while dirty preserves the draft and warns instead of silently discarding it.
+  useEffect(() => {
+    const json = JSON.stringify(playlist);
+    if (json === lastPlaylistJsonRef.current) return;
+    const prevPlaylist = lastPlaylistRef.current;
+    const prevJson = lastPlaylistJsonRef.current;
+    lastPlaylistJsonRef.current = json;
+    lastPlaylistRef.current = playlist;
+    // Deferral also while DELETING: a publish landing mid-delete must not
+    // reset the form (the delete's own completion owns what happens next).
+    if (savingRef.current || deletingRef.current) { pendingResetRef.current = playlist.playlistId; return; }
+    const currentDraft = draftRef.current;
+    const draftJson = JSON.stringify(currentDraft);
+    // Own normalized publish counts as a reset: the landing EQUALS the draft
+    // (e.g. the backend-normalized copy of our own save arriving after the
+    // save settled), so syncing to it loses nothing and must not warn.
+    if (draftJson === json) {
+      pendingResetRef.current = null;
+      baseJsonRef.current = json;
+      setDraft(playlist);
+      return;
+    }
+    // Dirty is judged against BOTH bases: the draft must actually diverge
+    // from what it was seeded from (prevJson — else it is just a stale copy
+    // a reset harmlessly refreshes) AND from the INCOMING playlist (else
+    // resetting would discard the user's edits).
+    const dirtyVsPrev = draftJson !== prevJson;
+    const dirtyVsIncoming = draftJson !== json;
+    const samePlaylist = prevPlaylist.playlistId === playlist.playlistId && currentDraft.playlistId === playlist.playlistId;
+    if (samePlaylist && dirtyVsPrev && dirtyVsIncoming) {
+      toast.error(new Error('This playlist was changed elsewhere. Your unsaved edits are kept — compare before saving, or use Undo changes to discard them.'), 'Playlist changed elsewhere');
+      return;
+    }
+    if (dirtyVsPrev && dirtyVsIncoming) {
+      toast.error(new Error(`Your unsaved edits to “${currentDraft.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
+      // The discard was warned about: never resurrect these edits from a
+      // park on a later remount.
+      parkedPlaylistDrafts.delete(currentDraft.playlistId);
+    }
+    pendingResetRef.current = null;
+    baseJsonRef.current = json;
+    // The draft was reset to the incoming copy (different playlist, or a
+    // clean draft refreshed from a changed-elsewhere copy): the editor
+    // stash must reseed from THAT copy, not resurrect the old picks.
+    setEditorStashBoth(null);
+    setDraft(playlist);
+  }, [playlist]);
+  // Edit-base resync when the draft REACHES the store copy: editing back to
+  // exactly the store copy (after a changed-elsewhere publish left the base
+  // stale) makes that copy the new base, so a FURTHER edit saves against it
+  // instead of being falsely blocked as "changed elsewhere" — the save-time
+  // resync in save() alone only fires when the draft still equals the store
+  // copy at save time, not when it passed through it and edited on.
+  useEffect(() => {
+    if (draft.playlistId === playlist.playlistId && JSON.stringify(draft) === JSON.stringify(playlist)) {
+      baseJsonRef.current = JSON.stringify(playlist);
+    }
+  }, [draft, playlist]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(playlist);
 
   const save = async () => {
+    // Shared registry, like remove(): a view save/import/delete in flight
+    // blocks this save (and this save registers while it runs, so the view's
+    // writes wait it out); never save while this panel is deleting.
+    if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+    // Recheck the edit-base token against the live store copy: changed (or
+    // deleted) elsewhere since this draft was seeded — warn and don't
+    // overwrite (the Playlists view's save reconciliation, mirrored here).
+    const storeCopy = useAppStore.getState().playlists.find((p) => p.playlistId === draft.playlistId);
+    // Edit-base resync (revert/exact-publish paths): if the draft has become
+    // IDENTICAL to the current store copy (the user reverted every edit, or
+    // an exact publish landed), the base is simply stale — resync it to the
+    // current copy instead of warning "changed elsewhere" over a draft that
+    // no longer diverges from anything.
+    if (storeCopy && JSON.stringify(draftRef.current) === JSON.stringify(storeCopy)) {
+      baseJsonRef.current = JSON.stringify(storeCopy);
+    }
+    if (!storeCopy || JSON.stringify(storeCopy) !== baseJsonRef.current) {
+      toast.error(new Error(storeCopy
+        ? 'This playlist was changed elsewhere. Your unsaved edits are kept — compare before saving, or use Undo changes to discard them.'
+        : 'This playlist was deleted elsewhere, so these edits were not saved.'), storeCopy ? 'Playlist changed elsewhere' : 'Playlist deleted elsewhere');
+      return;
+    }
+    savingRef.current = true;
     setSaving(true);
-    try { await savePlaylist(draft); toast.success(`Saved “${draft.name}”`); }
+    setPlaylistsBusy({ savingDraft: true });
+    const savingFor = draft.playlistId;
+    const submittedDraft = draft;
+    let succeeded = false;
+    try {
+      // Trimmed only at SAVE time (the draft keeps raw typed text while
+      // editing); the returned playlist carries the trimmed name.
+      const returned = await savePlaylist({ ...submittedDraft, name: rustTrim(submittedDraft.name) });
+      succeeded = true;
+      // Consume the normalized returned playlist: the edit-base token moves
+      // to the RETURNED copy, so the post-settle exact-match (draft equals
+      // the incoming publish) includes the backend-normalized form instead
+      // of warning "changed elsewhere" over our own save; an untouched
+      // draft adopts it outright (trimmed name, normalized items).
+      baseJsonRef.current = JSON.stringify(returned);
+      // Mid-save unmount park (see the unmount effect): it still holds the
+      // PRE-save draft, and the setDraft below only reaches this (possibly
+      // unmounted) instance's refs — a remount would reseed the submitted
+      // draft over the returned copy. Move an existing park to the
+      // returned copy/base (keeping any edits made after the save started
+      // as the parked draft, now based on the returned copy).
+      const existingPark = parkedPlaylistDrafts.get(savingFor);
+      if (existingPark) {
+        const untouched = JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft);
+        parkedPlaylistDrafts.set(savingFor, {
+          draft: untouched ? clonePlaylistDraft(returned) : clonePlaylistDraft(draftRef.current),
+          baseJson: JSON.stringify(returned),
+          stash: clonePlaylistStash(editorStashRef.current) ?? existingPark.stash ?? null,
+        });
+      }
+      if (JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft)) setDraft(returned);
+      toast.success(`Saved “${returned.name}”`);
+    }
     catch (err) { toast.error(err, 'Could not save the playlist'); }
-    finally { setSaving(false); }
+    finally {
+      savingRef.current = false;
+      setSaving(false);
+      setPlaylistsBusy({ savingDraft: false });
+      // Apply the deferred reset on success, and on failure too when the
+      // pending reset belongs to a DIFFERENT playlist than the one this save
+      // was for (the user switched playlists mid-save: the form must show
+      // that playlist, not the failed save's stale draft — clearing its
+      // reset without applying it would strand the wrong draft under it).
+      // Only a same-playlist failure keeps both the draft and the pending
+      // reset: recreated playlist objects from a mid-flight publish must not
+      // silently discard the edits they were trying (and failing) to save.
+      // The pending reset is cleared only together with applying it.
+      const pendingFor = pendingResetRef.current;
+      if (pendingFor !== null && pendingFor === playlistRef.current.playlistId
+        && (succeeded || pendingFor !== savingFor)) {
+        // Failed save after a mid-flight switch: applying the reset throws
+        // the failed save's edits away, so warn instead of discarding silently.
+        if (!succeeded && JSON.stringify(draftRef.current) !== JSON.stringify(playlistRef.current)) {
+          toast.error(new Error(`Your unsaved edits to “${draftRef.current.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
+        }
+        pendingResetRef.current = null;
+        baseJsonRef.current = JSON.stringify(playlistRef.current);
+        if (pendingFor !== savingFor) setEditorStashBoth(null);
+        setDraft(playlistRef.current);
+      }
+    }
   };
   const remove = async () => {
+    // Shared with the Playlists view's module busy registry: a save/import/
+    // delete in flight there blocks this delete (and this delete registers in
+    // the same registry while it runs, so the view's writes wait it out).
+    if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+    // Capture identity + selection at remove() ENTRY, before the confirm
+    // await: capturing after the await read whatever selection the user
+    // had switched to (and back) while the confirm was up, and the
+    // own-scrub clause below could then fire for a selection this delete
+    // never owned.
+    const deletingFor = playlist.playlistId;
+    // Snapshot of the DELETED playlist as shown at delete time: the
+    // failed-delete-after-switch warning below compares the draft against
+    // THIS (what would actually be discarded), not against the playlist the
+    // user switched TO.
+    const deletingSnapshot = playlist;
+    // Selection at delete start + close decision captured by identity:
+    // the delete scrub clears selectedPlaylistId and UNMOUNTS this panel
+    // (mountedRef goes false) before the success path below — gating
+    // onClose on mountedRef skipped it and left App's detailsOpen latch
+    // set. The parent owns the latch, so close is decided from the
+    // captured identity against the LIVE selection regardless of mount:
+    // still showing the deleted playlist, or selection cleared by our
+    // own scrub with no different selection in its place. The own-scrub
+    // clause REQUIRES the start selection to have been this playlist
+    // (selectionAtStart.playlistId === deletingFor, cf. DetailsDrawer's
+    // captured-wallpaper check): a null selection after a switch AWAY
+    // during the flight is not our scrub.
+    const selectionAtStart = (() => {
+      const s = useAppStore.getState();
+      return { playlistId: s.selectedPlaylistId, wallpaperId: s.selectedWallpaperId, photo: s.selectedPhotoSource };
+    })();
+    const shouldCloseAfterDelete = (): boolean => {
+      const now = useAppStore.getState();
+      const stillShowing = now.selectedPlaylistId === deletingFor
+        && !now.selectedWallpaperId && !now.selectedPhotoSource;
+      const ownScrub = selectionAtStart.playlistId === deletingFor
+        && !now.selectedPlaylistId && !now.selectedWallpaperId && !now.selectedPhotoSource
+        && now.selectedWallpaperId === selectionAtStart.wallpaperId
+        && now.selectedPhotoSource === selectionAtStart.photo;
+      return stillShowing || ownScrub;
+    };
     if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist'))) return;
+    if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+    let deletedOk = false;
+    deletingRef.current = true;
+    setDeleting(true);
+    setPlaylistsBusy({ deletingPlaylist: true });
+    // Undo holds the busy registry for the whole save and refuses to
+    // overwrite a playlist recreated under the same id since the delete
+    // (mirrors the Playlists view).
+    const undoDelete = async () => {
+      if (isAnyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
+      setPlaylistsBusy({ deletingPlaylist: true });
+      try {
+        if (useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(playlist.playlistId))) {
+          throw new Error(`“${playlist.name}” already exists again, so undo did not overwrite it.`);
+        }
+        await savePlaylist(playlist);
+      } finally { setPlaylistsBusy({ deletingPlaylist: false }); }
+    };
     try {
       await deletePlaylist(playlist.playlistId);
-      onClose();
-      toast.info(`Deleted “${playlist.name}”`, async () => { await savePlaylist(playlist); });
-    } catch (err) { toast.error(err, 'Could not delete'); }
+      deletedOk = true;
+      parkedPlaylistDrafts.delete(deletingFor);
+      onPlaylistDeleted?.(playlist.playlistId);
+      // Close only if the panel still shows the deleted playlist: switching
+      // selection mid-delete must not close the drawer on the new playlist.
+      // The mounted check matters when the switch unmounted this panel
+      // (playlistRef is then frozen at the deleted id and would pass alone).
+      if (shouldCloseAfterDelete()) onClose();
+      toast.info(`Deleted “${playlist.name}”`, undoDelete);
+    } catch (err) {
+      // Post-row backend failure ("Playlist deleted, but …" — the row is
+      // gone and the store already repaired local state before rethrowing):
+      // the playlist WAS deleted, so close and offer Undo like the success
+      // path instead of a plain "Could not delete" error.
+      const message = err instanceof Error ? err.message : String(err);
+      const rowGone = !useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(playlist.playlistId));
+      if (message.startsWith('Playlist deleted, but') && rowGone) {
+        deletedOk = true;
+        parkedPlaylistDrafts.delete(deletingFor);
+        onPlaylistDeleted?.(playlist.playlistId);
+        if (shouldCloseAfterDelete()) onClose();
+        toast.info(message, undoDelete);
+      } else {
+        toast.error(err, 'Could not delete');
+      }
+    }
+    finally {
+      deletingRef.current = false;
+      setDeleting(false);
+      setPlaylistsBusy({ deletingPlaylist: false });
+      // Apply the deferred reset like save()'s finally: a publish/selection
+      // change deferred while deleting must land now (success, or failure
+      // after a switch), with the same discarded-edits warning on failure.
+      const pendingFor = pendingResetRef.current;
+      // A CLEAN draft (identical to the edit base) on a same-playlist
+      // failure also resyncs: apply the deferred reset and move the base to
+      // the current playlist instead of stranding a stale draft/base pair
+      // that every later save would recheck and reject.
+      const draftClean = JSON.stringify(draftRef.current) === baseJsonRef.current;
+      if (pendingFor !== null && pendingFor === playlistRef.current.playlistId
+        && (deletedOk || pendingFor !== deletingFor || draftClean)) {
+        if (!deletedOk && pendingFor !== deletingFor && JSON.stringify(draftRef.current) !== JSON.stringify(deletingSnapshot)) {
+          toast.error(new Error(`Your unsaved edits to “${draftRef.current.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
+        }
+        pendingResetRef.current = null;
+        baseJsonRef.current = JSON.stringify(playlistRef.current);
+        if (pendingFor !== deletingFor || draftClean) setEditorStashBoth(null);
+        setDraft(playlistRef.current);
+      }
+    }
   };
 
   return (
-    <div className="source-settings">
+    <div className="source-settings" ref={rootRef}
+      onFocusCapture={() => { panelHadFocusRef.current = true; }}
+      onBlurCapture={(event) => {
+        if (panelDisabledRef.current) return;
+        const next = event.relatedTarget as Node | null;
+        if (!(next instanceof Node && rootRef.current?.contains(next))) panelHadFocusRef.current = false;
+      }}>
       {playingHere && monitorId && (
-        <button type="button" className="button" onClick={() => playbackNext(monitorId).catch((e) => toast.error(e, 'Could not go to the next one'))}>
+        <button type="button" ref={nextBtnRef} className="button" disabled={nextPending || saving || deleting || sharedBusy} aria-busy={nextPending}
+          onFocus={() => { nextHadFocusRef.current = true; nextFocusPlaylistIdRef.current = playlist.playlistId; }}
+          onBlur={(event) => {
+            if (nextDisabledRenderRef.current) return;
+            // Blur to <body> (relatedTarget null) is focus LOST to the
+            // playingHere-flip unmount — keep the record so the flip
+            // effect above can refocus; a blur INTO another element is a
+            // deliberate move away and clears it. (A scrim close's
+            // blur-to-body is cleared by the active gate above instead.)
+            if (event.relatedTarget === null) return;
+            if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) {
+              nextHadFocusRef.current = false;
+              nextFocusPlaylistIdRef.current = null;
+            }
+          }}
+          onClick={() => {
+            if (nextPendingRef.current || savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+            // Shared per-monitor claim (see tryBeginPlaybackNext): a Next
+            // already in flight from another surface (PlaybackBar, context
+            // menu) refuses this click instead of double-advancing.
+            const claim = tryBeginPlaybackNext(monitorId);
+            if (claim === null) return;
+            nextPendingRef.current = true;
+            const stateAtClaim = useAppStore.getState();
+            const claimMonitor = stateAtClaim.monitors.find((x) => x.monitorId === monitorId);
+            const claimInfo: { monitorId: string; token: number; itemId: string | null; timer: ReturnType<typeof setTimeout> | null } = {
+              monitorId,
+              token: claim,
+              itemId: claimMonitor ? (claimMonitor.activeWallpaperId ?? currentWallpaperForMonitor(claimMonitor, stateAtClaim.wallpapers, stateAtClaim.photoStatus).photo?.id ?? null) : null,
+              timer: null,
+            };
+            nextClaimRef.current = claimInfo;
+            claimInfo.timer = setTimeout(() => releaseNextClaim(claim), 8000);
+            const attempt = ++nextAttemptRef.current;
+            playbackNext(monitorId)
+              .catch((e) => {
+                // Stale-reject guard (PlaybackBar parity): the failsafe or a
+                // newer Next superseded this attempt — never toast over it.
+                if (attempt !== nextAttemptRef.current) return;
+                if (nextClaimRef.current?.token !== claim) return;
+                toast.error(e, 'Could not go to the next one');
+                // A rejected advance will not change the item: release now
+                // instead of holding the claim until the failsafe.
+                releaseNextClaim(claim);
+              });
+          }}>
           Next in playlist<SkipForward size={14} />
         </button>
       )}
-      <PlaylistEditor value={draft} onChange={setDraft} compact />
+      <PlaylistEditor value={draft} onChange={setDraft} compact disabled={saving || deleting || sharedBusy}
+        stash={editorStash && editorStash.playlistId === draft.playlistId ? editorStash : null}
+        onStashChange={handleEditorStashChange} />
       <div className="inspector-buttons">
-        <button type="button" className="button button-primary" disabled={!dirty || saving || !playlistIsValid(draft)} onClick={() => void save()}>
+        <button type="button" ref={saveBtnRef} className="button button-primary" disabled={!dirty || saving || deleting || sharedBusy || !playlistIsValid(draft)}
+          onFocus={() => { saveHadFocusRef.current = true; }}
+          onBlur={(event) => {
+            if (panelDisabledRef.current) return;
+            if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) saveHadFocusRef.current = false;
+          }}
+          onClick={() => void save()}>
           {saving ? 'Saving…' : 'Save changes'}
         </button>
-        {dirty && <button type="button" className="button" onClick={() => setDraft(playlist)}>Undo changes</button>}
+        {dirty && <button type="button" className="button" disabled={saving || deleting || sharedBusy}
+          onFocus={() => { undoHadFocusRef.current = true; }}
+          onBlur={(event) => {
+            if (panelDisabledRef.current) return;
+            if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) undoHadFocusRef.current = false;
+          }}
+          onClick={(event) => {
+            const hadUndoFocus = undoHadFocusRef.current || document.activeElement === event.currentTarget;
+            undoHadFocusRef.current = false;
+            baseJsonRef.current = JSON.stringify(playlist);
+            setEditorStashBoth(null);
+            setDraft(playlist);
+            // Undo unmounts itself (no longer dirty): land focus on the
+            // editor's name field instead of <body>.
+            if (hadUndoFocus) requestAnimationFrame(() => {
+              if (document.activeElement === document.body) focusNameInput();
+            });
+          }}>Undo changes</button>}
       </div>
       <button type="button" className="button" onClick={onMore}>All playlists…</button>
       <div className="inspector-danger">
-        <button type="button" className="button button-danger-quiet" onClick={() => void remove()}>
+        <button type="button" className="button button-danger-quiet" ref={deleteBtnRef} disabled={saving || deleting || sharedBusy}
+          onFocus={() => { deleteHadFocusRef.current = true; }}
+          onBlur={(event) => {
+            if (panelDisabledRef.current) return;
+            if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) deleteHadFocusRef.current = false;
+          }}
+          onClick={() => void remove()}>
           <Trash2 size={14} /> Delete playlist…
         </button>
       </div>

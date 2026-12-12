@@ -47,7 +47,14 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 println!("downloading {id} {:?}", item.preview.title);
-                match download_guest_workshop(id, &dir, |_| {}).await {
+                match download_guest_workshop(
+                    id,
+                    &dir,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    |_| {},
+                )
+                .await
+                {
                     Ok(()) => {
                         done += 1;
                         if let Ok(resp) = client.get(&item.preview.preview_url).send().await {

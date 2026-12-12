@@ -8,11 +8,22 @@
 //! replace it with one taken from its own (hidden) wallpaper.
 
 use crate::accent::{abgr, accent_palette, accent_palette_bytes, argb};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WPARAM};
-use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY, REG_DWORD};
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{
+    GetLastError, SetLastError, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HWND, LPARAM,
+    WPARAM,
+};
+use windows::Win32::System::Registry::{
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY, REG_DWORD,
+    REG_VALUE_TYPE, RRF_RT_ANY,
+};
+
+/// Serializes the whole snapshot/write/rollback sequence: concurrent callers
+/// must not interleave (one caller's rollback could restore over another
+/// caller's fresh writes).
+static SET_ACCENT_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    EnumWindows, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
 
 const ACCENT_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
@@ -40,13 +51,17 @@ fn set_dword(key: PCWSTR, name: PCWSTR, value: u32) -> Result<(), String> {
 }
 
 fn set_binary(key: PCWSTR, name: PCWSTR, value: &[u8]) -> Result<(), String> {
+    set_binary_typed(key, name, value, REG_BINARY.0)
+}
+
+fn set_binary_typed(key: PCWSTR, name: PCWSTR, value: &[u8], reg_type: u32) -> Result<(), String> {
     // SAFETY: `value` outlives the call and its length is passed.
     let status = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
             key,
             name,
-            REG_BINARY.0,
+            reg_type,
             Some(value.as_ptr().cast()),
             value.len() as u32,
         )
@@ -58,31 +73,341 @@ fn set_binary(key: PCWSTR, name: PCWSTR, value: &[u8]) -> Result<(), String> {
     }
 }
 
-/// Makes `rgb` the Windows accent color. Blocks for up to about a second while windows
-/// handle the broadcast; call it off the UI thread.
-pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
-    let palette = accent_palette(rgb);
-    set_binary(ACCENT_KEY, w!("AccentPalette"), &accent_palette_bytes(rgb))?;
-    set_dword(ACCENT_KEY, w!("AccentColorMenu"), abgr(rgb))?;
-    set_dword(ACCENT_KEY, w!("StartColorMenu"), abgr(palette[5]))?;
-    set_dword(DWM_KEY, w!("AccentColor"), abgr(rgb))?;
-    set_dword(DWM_KEY, w!("ColorizationColor"), argb(rgb, 0xC4))?;
-    set_dword(DWM_KEY, w!("ColorizationAfterglow"), argb(rgb, 0xC4))?;
-    if let Err(err) = set_dword(DESKTOP_KEY, w!("AutoColorization"), 0) {
-        tracing::debug!("AutoColorization: {err}");
+/// Previous raw value of one registry entry, snapshotted before any write so a
+/// failed `set_accent_color` can be rolled back best-effort. The registry type
+/// is captured alongside the bytes so rollback restores the exact original
+/// type (a 512-byte cap that silently truncated or retyped values could not).
+enum PrevValue {
+    Bytes { reg_type: u32, bytes: Vec<u8> },
+    Missing,
+    Unreadable,
+}
+
+/// Snapshot buffer size: accent values are a few dozen bytes; 4 KiB covers any
+/// plausible multi-string a future value might hold without an unbounded read.
+const SNAPSHOT_CAP: usize = 4096;
+
+fn snapshot_value(key: PCWSTR, name: PCWSTR) -> PrevValue {
+    let mut buf = vec![0u8; SNAPSHOT_CAP];
+    let mut len = buf.len() as u32;
+    let mut value_type = REG_VALUE_TYPE(0);
+    // SAFETY: `buf`/`len`/`value_type` outlive the call; sizes are passed alongside.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            RRF_RT_ANY,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    if status == ERROR_SUCCESS {
+        buf.truncate((len as usize).min(buf.len()));
+        PrevValue::Bytes {
+            reg_type: value_type.0,
+            bytes: buf,
+        }
+    } else if status == ERROR_FILE_NOT_FOUND {
+        PrevValue::Missing
+    } else if status == ERROR_MORE_DATA {
+        // Value larger than the snapshot cap: the previous value is unknown,
+        // so it must not be overwritten unrestored.
+        PrevValue::Unreadable
+    } else {
+        PrevValue::Unreadable
     }
+}
+
+enum NewValue {
+    Dword(u32),
+    Binary(Vec<u8>),
+}
+
+struct AccentEntry {
+    key: PCWSTR,
+    name: PCWSTR,
+    value: NewValue,
+}
+
+impl AccentEntry {
+    fn write_new(&self) -> Result<(), String> {
+        match &self.value {
+            NewValue::Dword(v) => set_dword(self.key, self.name, *v),
+            NewValue::Binary(b) => set_binary(self.key, self.name, b),
+        }
+    }
+
+    /// Best-effort restore of this entry's previous value (errors logged, not fatal).
+    fn rollback(&self, prev: &PrevValue) {
+        let result = match prev {
+            PrevValue::Bytes { reg_type, bytes } => match &self.value {
+                // OS-returned bytes: only a REG_DWORD of exactly 4 bytes is
+                // restored as a DWORD (pattern-matched, no fallible
+                // conversion on the registry value's length).
+                NewValue::Dword(_) if *reg_type == REG_DWORD.0 => match bytes.as_slice() {
+                    [b0, b1, b2, b3] => set_dword(
+                        self.key,
+                        self.name,
+                        u32::from_le_bytes([*b0, *b1, *b2, *b3]),
+                    ),
+                    _ => set_binary_typed(self.key, self.name, bytes, *reg_type),
+                },
+                _ => set_binary_typed(self.key, self.name, bytes, *reg_type),
+            },
+            PrevValue::Missing => {
+                // SAFETY: plain registry value deletion by key/name constants.
+                let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, self.key, self.name) };
+                if status == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(format!("registry delete failed ({})", status.0))
+                }
+            }
+            PrevValue::Unreadable => {
+                tracing::warn!(
+                    "accent rollback: previous value could not be read; leaving new value"
+                );
+                return;
+            }
+        };
+        if let Err(err) = result {
+            tracing::warn!("accent rollback failed for one registry value: {err}");
+        }
+    }
+}
+
+/// Total budget for one `WM_SETTINGCHANGE` broadcast in a
+/// `set_accent_color` call (the apply broadcast; a rollback re-broadcast
+/// gets a fresh window of the same size — reusing the apply deadline there
+/// would usually already be exhausted, silently skipping the reload of the
+/// restored accent). `SendMessageTimeoutW`'s timeout is per receiving
+/// window, so a fixed 500 ms per broadcast stacked without bound across all
+/// top-level windows. Passing each window only the time remaining in this
+/// shared budget caps the caller-visible wait at ~1 s per broadcast instead
+/// of 500 ms × windows.
+const BROADCAST_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+/// Per-broadcast timeout ceiling (a single recipient never waits longer).
+const BROADCAST_PER_CALL_CAP_MS: u32 = 500;
+
+/// Sends `WM_SETTINGCHANGE("ImmersiveColorSet")` to one window with its own
+/// timeout. `SetLastError(ERROR_SUCCESS)` precedes the call so a zero return
+/// is reported with *this* call's error, not a stale thread error.
+fn send_setting_change(hwnd: HWND, timeout_ms: u32) -> Result<(), String> {
     let topic = w!("ImmersiveColorSet");
-    // SAFETY: broadcast with a static, NUL-terminated string; hung windows are skipped.
-    unsafe {
+    let mut result: usize = 0;
+    // SAFETY: static NUL-terminated string; hung windows are skipped.
+    let ret = unsafe {
+        SetLastError(ERROR_SUCCESS);
         SendMessageTimeoutW(
-            HWND_BROADCAST,
+            hwnd,
             WM_SETTINGCHANGE,
             WPARAM(0),
             LPARAM(topic.as_ptr() as isize),
             SMTO_ABORTIFHUNG,
-            500,
-            None,
+            timeout_ms,
+            Some(&mut result as *mut usize),
+        )
+    };
+    if ret.0 == 0 {
+        // SAFETY: reads the error set by the failed call above.
+        let error = unsafe { GetLastError() }.0;
+        Err(format!(
+            "WM_SETTINGCHANGE to {hwnd:?} failed (result {result}, GetLastError {error})"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Broadcasts `WM_SETTINGCHANGE("ImmersiveColorSet")` within `deadline`.
+///
+/// `SendMessageTimeoutW`'s timeout applies per receiving window, so a single
+/// `HWND_BROADCAST` call can stack `timeout × windows`. Instead, enumerate
+/// the top-level windows and send per window, recomputing the remaining
+/// budget before *each* window: the total is capped by the shared deadline
+/// (≈1s), never by a fixed per-window timeout times the window count.
+/// Partial success counts as success: once any window has accepted, budget
+/// exhaustion (or later per-window failures) is reported as success with
+/// the accepted count logged — every live window reads the same registry
+/// values, so a broadcast some windows accepted has applied the change,
+/// and failing here would roll back a successfully applied accent.
+fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> {
+    fn remaining_ms(deadline: std::time::Instant) -> Result<u32, String> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("WM_SETTINGCHANGE broadcast budget exhausted".to_string());
+        }
+        Ok((remaining.as_millis() as u32).clamp(1, BROADCAST_PER_CALL_CAP_MS))
+    }
+
+    struct EnumCtx {
+        windows: Vec<HWND>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
+        ctx.windows.push(hwnd);
+        BOOL(1)
+    }
+    let mut ctx = EnumCtx {
+        windows: Vec::new(),
+    };
+    // SAFETY: `ctx` outlives the synchronous enumeration. Enumeration
+    // failure is a failure, not an empty desktop: the `HWND_BROADCAST`
+    // fallback's per-window timeouts are applied by the system inside that
+    // one call and stack without bound across windows, defeating the
+    // shared budget — so a failed enumeration must not fall back to it.
+    // (A successful enumeration that found no windows keeps the fallback,
+    // with its timeout clamped to the remaining budget below.)
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    if let Err(err) =
+        unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize)) }
+    {
+        // SAFETY: reads the error set by the failed call above.
+        let error = unsafe { GetLastError() }.0;
+        return Err(format!(
+            "EnumWindows failed ({err}; GetLastError {error}); \
+             refusing HWND_BROADCAST fallback"
+        ));
+    }
+
+    if ctx.windows.is_empty() {
+        // Successful enumeration found no top-level windows: fall back to
+        // one broadcast call with whatever budget remains.
+        return send_setting_change(HWND_BROADCAST, remaining_ms(deadline)?);
+    }
+
+    let total = ctx.windows.len();
+    let mut first_error: Option<String> = None;
+    let mut accepted = 0usize;
+    for hwnd in ctx.windows {
+        // Recompute the remaining shared budget per window.
+        let timeout_ms = match remaining_ms(deadline) {
+            Ok(ms) => ms,
+            Err(err) => {
+                if accepted > 0 {
+                    // Partial success counts as success (see doc comment):
+                    // windows that already accepted have the new values.
+                    tracing::warn!(
+                        "accent broadcast: budget exhausted after {accepted}/{total} \
+                         windows accepted; treating partial delivery as success"
+                    );
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
+        match send_setting_change(hwnd, timeout_ms) {
+            Ok(()) => accepted += 1,
+            Err(err) => {
+                tracing::debug!("accent broadcast: {err}");
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if accepted > 0 {
+        if accepted < total {
+            tracing::warn!(
+                "accent broadcast: {accepted}/{total} windows accepted; \
+                 treating partial delivery as success"
+            );
+        }
+        Ok(())
+    } else {
+        Err(first_error.unwrap_or_else(|| "no window accepted WM_SETTINGCHANGE".to_string()))
+    }
+}
+
+/// Makes `rgb` the Windows accent color. Blocks for up to about a second while windows
+/// handle the broadcast; call it off the UI thread.
+///
+/// All previous registry values are snapshotted first; if any write (or the
+/// broadcast) fails, the touched values are rolled back best-effort before the
+/// error is returned, so the user's accent is never left half-updated.
+pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
+    // Serialize snapshot/write/rollback as one unit (see SET_ACCENT_LOCK).
+    let _guard = SET_ACCENT_LOCK.lock();
+    let palette = accent_palette(rgb);
+    // Disable "pick accent from my background automatically" FIRST and propagate failure:
+    // if it stays on, Windows may overwrite the accent below from its own wallpaper, so a
+    // partial color write would be a lie about what is pinned.
+    let entries = vec![
+        AccentEntry {
+            key: DESKTOP_KEY,
+            name: w!("AutoColorization"),
+            value: NewValue::Dword(0),
+        },
+        AccentEntry {
+            key: ACCENT_KEY,
+            name: w!("AccentPalette"),
+            value: NewValue::Binary(accent_palette_bytes(rgb).to_vec()),
+        },
+        AccentEntry {
+            key: ACCENT_KEY,
+            name: w!("AccentColorMenu"),
+            value: NewValue::Dword(abgr(rgb)),
+        },
+        AccentEntry {
+            key: ACCENT_KEY,
+            name: w!("StartColorMenu"),
+            value: NewValue::Dword(abgr(palette[4])),
+        },
+        AccentEntry {
+            key: DWM_KEY,
+            name: w!("AccentColor"),
+            value: NewValue::Dword(abgr(rgb)),
+        },
+        AccentEntry {
+            key: DWM_KEY,
+            name: w!("ColorizationColor"),
+            value: NewValue::Dword(argb(rgb, 0xC4)),
+        },
+        AccentEntry {
+            key: DWM_KEY,
+            name: w!("ColorizationAfterglow"),
+            value: NewValue::Dword(argb(rgb, 0xC4)),
+        },
+    ];
+    let previous: Vec<PrevValue> = entries
+        .iter()
+        .map(|e| snapshot_value(e.key, e.name))
+        .collect();
+    // An unreadable previous value (including one larger than the snapshot
+    // cap) could not be restored on rollback, so fail before any write
+    // instead of overwriting it unrestored.
+    if previous.iter().any(|p| matches!(p, PrevValue::Unreadable)) {
+        return Err(
+            "could not snapshot a current accent value; refusing to overwrite it".to_string(),
         );
+    }
+    // One shared deadline across every window of the apply broadcast (see
+    // BROADCAST_BUDGET). A rollback re-broadcast gets a fresh budget window
+    // below: the apply attempt may already have exhausted this deadline, and
+    // reusing it would skip reloading the restored accent.
+    let broadcast_deadline = std::time::Instant::now() + BROADCAST_BUDGET;
+    let attempt = || -> Result<(), String> {
+        for entry in &entries {
+            entry.write_new()?;
+        }
+        broadcast_setting_change(broadcast_deadline)
+    };
+    if let Err(err) = attempt() {
+        for (entry, prev) in entries.iter().zip(&previous) {
+            entry.rollback(prev);
+        }
+        // Rollback changed the values back: tell Explorer/apps to reload the
+        // restored accent (best-effort; the original error is returned). The
+        // re-broadcast gets a fresh budget window: the apply deadline may
+        // already be exhausted (often why the attempt failed), and reusing
+        // it would silently skip the reload.
+        let rollback_deadline = std::time::Instant::now() + BROADCAST_BUDGET;
+        if let Err(rb_err) = broadcast_setting_change(rollback_deadline) {
+            tracing::warn!("accent rollback rebroadcast failed: {rb_err}");
+        }
+        return Err(err);
     }
     Ok(())
 }

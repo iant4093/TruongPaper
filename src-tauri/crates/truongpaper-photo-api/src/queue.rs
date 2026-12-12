@@ -18,7 +18,7 @@ use rusqlite::Connection;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Photos whose image download was rejected (403/404): id, last rejection, count. The first
 /// rejection refreshes the photo list (signed image links expire); a photo rejected again
@@ -26,11 +26,398 @@ use std::time::{Duration, Instant};
 /// download the whole list again.
 static REJECTED: Mutex<Vec<(String, Instant, u32)>> = parking_lot::const_mutex(Vec::new());
 const REJECTED_HOLD: Duration = Duration::from_secs(6 * 60 * 60);
+/// Age bound for kept files with NO cache row: a just-secured kept copy whose
+/// insert failed is reused by a later attempt, so young orphans are kept; one
+/// older than this (and not on screen — with no row it cannot be a favorite)
+/// is reconciled away instead of squatting outside every budget forever.
+const KEPT_ORPHAN_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Cap on local promotion/filesystem failures per refill (skip-set bound, like
+/// the attempts cap): enough to ride out a few locked files, finite enough
+/// that a wedged photos dir cannot make a refill churn candidates forever.
+const MAX_LOCAL_FAILURES: usize = 12;
 const MAX_REJECTED: usize = 512;
+
+/// Downloads charged against today's budget whose `record_photo_download`
+/// persistence FAILED in this process: `(day, count)`. The in-memory charge
+/// is authoritative for the rest of the day — refill entry points subtract
+/// it from the caller's DB-derived remaining budget, and the next
+/// successful persistence flushes the backlog best-effort — so a transient
+/// DB failure can never silently refund spent download budget.
+static UNPERSISTED_DOWNLOADS: Mutex<(String, u32)> = parking_lot::const_mutex((String::new(), 0));
+
+fn unpersisted_downloads_for(day: &str) -> u32 {
+    let (pending_day, count) = &*UNPERSISTED_DOWNLOADS.lock();
+    if pending_day == day {
+        *count
+    } else {
+        0
+    }
+}
+
+/// Minimum cached-photo floor the caller's budget carries: the app-level
+/// budget is `max(daily remaining, MIN_CACHED_PHOTOS - cached)`, so the
+/// floor portion (`3 - cached`, when any) must survive backlog subtraction.
+const MIN_CACHED_PHOTOS: usize = 3;
+
+/// The caller's DB-derived remaining budget minus this process's
+/// authoritative unpersisted charges for today, exempting the caller's
+/// minimum-cached floor portion: when fewer than [`MIN_CACHED_PHOTOS`]
+/// photos are cached, up to that many downloads of the caller's budget
+/// are preserved regardless of the backlog. Without the exemption, >= 3
+/// unpersisted charges on a capped day zeroed the whole budget — and the
+/// backlog only flushes on a successful fetch, which the zeroed budget
+/// gate then blocked until midnight. A successful floor download still
+/// flushes the backlog via `charge_photo_download`.
+fn effective_max_downloads_with_floor(max_downloads: usize, cached_photos: usize) -> usize {
+    let floor_portion = MIN_CACHED_PHOTOS
+        .saturating_sub(cached_photos)
+        .min(max_downloads);
+    max_downloads
+        .saturating_sub(unpersisted_downloads_for(&local_day()) as usize)
+        .max(floor_portion)
+}
+
+/// Cached-photo count for the floor exemption (0 on a count failure: the
+/// floor portion then still preserves up to [`MIN_CACHED_PHOTOS`] of the
+/// caller's budget so a wedged DB cannot deadlock the backlog flush).
+fn cached_photos_for_floor(db: &Arc<Mutex<Connection>>, filter: &PhotoFilter) -> usize {
+    count_cached_for_filter(&db.lock(), filter).unwrap_or(0)
+}
+
+fn note_unpersisted_download(day: &str) {
+    let (pending_day, count) = &mut *UNPERSISTED_DOWNLOADS.lock();
+    if pending_day != day {
+        *pending_day = day.to_string();
+        *count = 0;
+    }
+    *count = count.saturating_add(1);
+}
+
+/// Charges one successful network fetch against the daily budget: persists
+/// via [`record_photo_download`] (one retry), and on persistent failure
+/// records the charge in [`UNPERSISTED_DOWNLOADS`] instead of dropping it.
+/// A later success flushes any unpersisted backlog best-effort.
+fn charge_photo_download(db: &Arc<Mutex<Connection>>) {
+    let day = local_day();
+    let mut last_err: Option<truongpaper_core::CoreError> = None;
+    let mut persisted = false;
+    for _ in 0..2 {
+        match record_photo_download(&db.lock(), &day) {
+            Ok(()) => {
+                persisted = true;
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if !persisted {
+        tracing::warn!("could not count the photo download ({last_err:?}); charging it in-memory");
+        note_unpersisted_download(&day);
+        return;
+    }
+    // Flush charges an earlier failure left unpersisted (best-effort: any
+    // remainder goes back to the in-memory ledger).
+    let pending = {
+        let (pending_day, count) = &mut *UNPERSISTED_DOWNLOADS.lock();
+        if pending_day == &day {
+            let n = *count;
+            *count = 0;
+            n
+        } else {
+            0
+        }
+    };
+    let mut flushed = 0u32;
+    while flushed < pending {
+        match record_photo_download(&db.lock(), &day) {
+            Ok(()) => flushed += 1,
+            Err(err) => {
+                tracing::warn!("could not flush unpersisted photo download charges: {err}");
+                break;
+            }
+        }
+    }
+    for _ in flushed..pending {
+        note_unpersisted_download(&day);
+    }
+}
 
 /// Entries are keyed by data folder and photo id (one data folder per app; tests use many).
 fn rejection_key(app_data_dir: &Path, id: &str) -> String {
     format!("{}|{id}", app_data_dir.display())
+}
+
+/// Filename of a secured replacement kept when the final path could not be cleared
+/// mid-download (`{id}.jpg.kept`, next to the final file). Deliberately NOT a `.jpg.part`
+/// name: the refill-start sweep removes `.part` files, and a kept replacement is the only
+/// copy of that photo until it can be promoted onto the final path.
+fn kept_part_path(photos_dir: &Path, id: &str) -> std::path::PathBuf {
+    photos_dir.join(format!("{id}.jpg.kept"))
+}
+
+/// Alternate kept names for a secured replacement whose canonical kept slot could not
+/// be cleared/renamed onto (e.g. a prior kept file locked on Windows): the canonical
+/// `{id}.jpg.kept` plus `{id}.jpg.kept-<pid>-<counter>` siblings, all discoverable by
+/// the reuse check and the sweep via [`kept_candidate_paths`]/[`kept_id_from_name`].
+async fn kept_candidate_paths(photos_dir: &Path, id: &str) -> Vec<std::path::PathBuf> {
+    let mut out = vec![kept_part_path(photos_dir, id)];
+    if let Ok(mut entries) = tokio::fs::read_dir(photos_dir).await {
+        let prefix = format!("{id}.jpg.kept-");
+        let mut alternates = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(prefix.as_str())
+            {
+                alternates.push(entry.path());
+            }
+        }
+        alternates.sort();
+        out.extend(alternates);
+    }
+    out
+}
+
+/// Whether `id` already has a verified free copy on disk — a usable final
+/// file (`{id}.jpg`, non-empty and within the size cap) or a verified kept
+/// replacement (same bounds, plus exactly `expected_bytes` when the API
+/// reported a nonzero size) — mirroring the reuse checks inside
+/// `download_and_cache_photo`, which promote such copies before any
+/// fresh-fetch gate. Used to defer the refill retry caps until kept
+/// promotions have been tried.
+async fn candidate_has_free_copy(photos_dir: &Path, id: &str, expected_bytes: u64) -> bool {
+    let usable = |len: u64| len > 0 && len <= MAX_IMAGE_BYTES as u64;
+    let final_path = photos_dir.join(format!("{id}.jpg"));
+    if let Ok(m) = tokio::fs::metadata(&final_path).await {
+        if m.is_file() && usable(m.len()) {
+            return true;
+        }
+    }
+    for candidate in kept_candidate_paths(photos_dir, id).await {
+        if let Ok(m) = tokio::fs::metadata(&candidate).await {
+            if m.is_file() && usable(m.len()) && (expected_bytes == 0 || m.len() == expected_bytes)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Photo id for a kept file name (`{id}.jpg.kept` / `{id}.jpg.kept-<suffix>`), if the
+/// id portion is one this crate would accept as a photo id.
+fn kept_id_from_name(name: &str) -> Option<String> {
+    let idx = name.find(".jpg.kept")?;
+    let rest = &name[idx + ".jpg.kept".len()..];
+    if !rest.is_empty() && !rest.starts_with('-') {
+        return None;
+    }
+    let id = &name[..idx];
+    is_safe_photo_id(id).then(|| id.to_string())
+}
+
+/// Moves a secured copy at `source` onto a kept name (canonical first, then unique
+/// alternates), returning the destination it landed at, or `source` itself when every
+/// rename failed (the caller must then NOT disarm its `.part` guard before retrying:
+/// the guard stays armed so the copy is never silently orphaned at the `.part` name
+/// where the next refill sweep would delete the only copy).
+async fn secure_kept_copy(source: &Path, photos_dir: &Path, id: &str) -> std::path::PathBuf {
+    static KEPT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let kept_path = kept_part_path(photos_dir, id);
+    let _ = tokio::fs::remove_file(&kept_path).await;
+    if tokio::fs::rename(source, &kept_path).await.is_ok() {
+        return kept_path;
+    }
+    for _ in 0..8 {
+        let alt = photos_dir.join(format!(
+            "{id}.jpg.kept-{}-{}",
+            std::process::id(),
+            KEPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if tokio::fs::rename(source, &alt).await.is_ok() {
+            return alt;
+        }
+    }
+    source.to_path_buf()
+}
+
+/// Removes leftover `*.jpg.part` files from cancelled/failed downloads. Runs at refill start;
+/// refills are serialized by the caller, so no live download can own one of these files.
+/// `*.jpg.kept` replacements are NOT swept here: they are reused (size-verified against the
+/// photo's API byte count when known, then renamed onto the final path) by the next
+/// download attempt for that photo, which deletes a kept file only after that reuse check
+/// fails.
+async fn sweep_stale_parts(photos_dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(photos_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".jpg.part"))
+        {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+/// Reconciles kept replacements at refill start. A kept file is only worth keeping
+/// while it is the ONLY copy of a photo a later attempt may still need: it is deleted
+/// when the photo is blacklisted, when a cached row exists and the photo no longer
+/// matches the active filter (album/featured/orientation), when a usable final file
+/// already sits on disk (the kept copy is a duplicate), or when the kept file itself
+/// is unusable (empty/oversized — per-FILE: only the bad sibling goes, never its
+/// usable kept siblings; a metadata error is not "empty" and deletes nothing by
+/// itself). Kept files with no cache row are kept while young (the file may be
+/// the only copy of its download, awaiting the retry that inserts its row), but
+/// reconciled once older than [`KEPT_ORPHAN_MAX_AGE`] when the photo is not on
+/// screen (with no row it cannot be a favorite either). Their bytes are
+/// additionally counted toward the cache budget in core's eviction planning, and
+/// eviction/clear-cache remove the kept siblings of every file they delete.
+async fn sweep_kept_files(
+    photos_dir: &Path,
+    db: &Arc<Mutex<Connection>>,
+    filter: &PhotoFilter,
+    currently_displayed_ids: &[String],
+) {
+    // Collect candidates first (no DB lock during directory IO).
+    // Length/modified are `Option`: a metadata error is UNKNOWN, not empty —
+    // conflating the two deleted every kept sibling of the photo.
+    let mut candidates: Vec<(String, std::path::PathBuf, Option<u64>, Option<SystemTime>)> =
+        Vec::new();
+    let Ok(mut entries) = tokio::fs::read_dir(photos_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Some(id) = entry
+            .file_name()
+            .to_string_lossy()
+            .rsplit('/')
+            .next()
+            .and_then(kept_id_from_name)
+        else {
+            continue;
+        };
+        let (len, modified) = match entry.metadata().await {
+            Ok(m) => (Some(m.len()), m.modified().ok()),
+            Err(_) => (None, None),
+        };
+        candidates.push((id, entry.path(), len, modified));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let valid_slugs: Vec<String> = filter
+        .album_slugs
+        .iter()
+        .filter_map(|s| parse_album_slug(s))
+        .collect();
+    let (delete_ids, delete_paths): (HashSet<String>, HashSet<std::path::PathBuf>) = {
+        let conn = db.lock();
+        let mut delete = HashSet::new();
+        let mut delete_paths = HashSet::new();
+        for (id, path, len, modified) in &candidates {
+            // Unusable kept copy (empty/oversized): can never be promoted.
+            // Per-FILE: only this bad sibling goes — a usable alternate kept
+            // copy of the same photo must survive. A metadata error (`None`)
+            // is unknown, not empty: it deletes nothing by itself.
+            if let Some(len) = len {
+                if *len == 0 || *len > MAX_IMAGE_BYTES as u64 {
+                    delete_paths.insert(path.clone());
+                    continue;
+                }
+            }
+            if delete.contains(id) {
+                continue;
+            }
+            // A DB error is not "no row": keep the file (the per-file rule
+            // above already handled provably unusable copies).
+            let row = match get_cached_photo(&conn, id) {
+                Ok(row) => row,
+                Err(_) => continue,
+            };
+            let blacklisted = classify_candidate(
+                &conn,
+                id,
+                row.as_ref().map(|r| r.width),
+                row.as_ref().map(|r| r.height),
+                filter.required_orientation.as_deref(),
+                currently_displayed_ids,
+            )
+            .map(|status| status == CandidateStatus::Blacklisted)
+            .unwrap_or(false);
+            if blacklisted {
+                delete.insert(id.clone());
+                continue;
+            }
+            // A usable final already on disk makes every kept copy a duplicate.
+            let final_path = photos_dir.join(format!("{id}.jpg"));
+            let final_usable = std::fs::metadata(&final_path)
+                .map(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64)
+                .unwrap_or(false);
+            if final_usable {
+                delete.insert(id.clone());
+                continue;
+            }
+            let aged_out = modified
+                .and_then(|m| SystemTime::now().duration_since(m).ok())
+                .is_some_and(|age| age > KEPT_ORPHAN_MAX_AGE);
+            match &row {
+                // Filtered out: only decidable when a cached row carries the metadata.
+                Some(row) => {
+                    let filtered_out = (filter.featured_only && !row.featured)
+                        // Canonical orientation (`portrait` only maps to
+                        // Portrait; anything else is Landscape) — compare
+                        // typed values, not the raw filter string against
+                        // the stored one (`PORTRAIT`/`bogus` spellings).
+                        || filter
+                            .orientation()
+                            .is_some_and(|req| Orientation::parse(&row.orientation) != Some(req))
+                        || (!filter.album_slugs.is_empty()
+                            && !valid_slugs.iter().any(|s| s == &row.album_slug));
+                    if currently_displayed_ids.contains(id) || row.is_favorite {
+                        // Displayed/favorite guard (mirrors the no-row arm
+                        // below): a currently-displayed or favorited photo's
+                        // kept copies are never swept, however aged or
+                        // filtered-out its row is — favorites are pinned and
+                        // must survive filter changes.
+                    } else if filtered_out {
+                        delete.insert(id.clone());
+                    } else if aged_out {
+                        // Aged kept copies are reconciled. A young kept copy
+                        // of an evicted row (`file_present = 0`) is NOT
+                        // deleted for that alone: it may be the sole copy
+                        // awaiting its promotion chance on a later attempt,
+                        // exactly like the no-row arm's young-orphan guard
+                        // below. Per-FILE: only this aged sibling goes, so a
+                        // young kept copy of the same photo survives.
+                        delete_paths.insert(path.clone());
+                    }
+                }
+                // No row: nothing can match the filter and no favorite flag
+                // exists to protect (favorites live on the row). Reconcile
+                // only past the age bound and only off-screen: a young kept
+                // copy may still be the sole copy awaiting its retry, and an
+                // on-screen photo's kept copy backs what is displayed.
+                // Per-FILE: only aged siblings are deleted; young or
+                // unknown-age (`modified` unavailable) siblings are kept.
+                None => {
+                    if aged_out && !currently_displayed_ids.contains(id) {
+                        delete_paths.insert(path.clone());
+                    }
+                }
+            }
+        }
+        (delete, delete_paths)
+    };
+    for (id, path, _, _) in &candidates {
+        if delete_ids.contains(id) || delete_paths.contains(path) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
 }
 
 /// Ids (in `app_data_dir`) rejected at least twice within [`REJECTED_HOLD`].
@@ -62,12 +449,13 @@ fn note_rejection(app_data_dir: &Path, id: &str) -> bool {
     true
 }
 use truongpaper_core::{
-    classify_candidate, count_eligible_in_deck, count_unused_in_queue,
-    evict_old_cached_files_preserving_history_unlocked, invalidate_photo_deck, local_day,
-    next_deck_candidates, now_ms, parse_album_slug, photo_deck_count, photo_deck_refreshed_at,
-    prune_other_width_decks, record_photo_download, reset_exhausted_filter_history,
-    set_cached_photo_shuffle_order, sync_photo_deck, update_deck_photo_dimensions,
-    upsert_cached_photo, CandidateStatus, DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
+    classify_candidate, count_cached_for_filter, count_eligible_in_deck, count_unused_in_queue,
+    evict_old_cached_files_preserving_history_unlocked, get_cached_photo, invalidate_photo_deck,
+    local_day, next_deck_candidates, now_ms, parse_album_slug, photo_deck_count,
+    photo_deck_refreshed_at, prune_other_width_decks, record_photo_download,
+    refresh_cached_photo_metadata, reset_exhausted_filter_history, set_cached_photo_shuffle_order,
+    sync_photo_deck, update_deck_photo_dimensions, upsert_cached_photo, CandidateStatus,
+    DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
 };
 
 /// Largest image the refill loop will accept. The API serves display-sized JPEGs (quality 92,
@@ -150,12 +538,12 @@ fn classify(
     displayed: &[String],
 ) -> PhotoApiResult<CandidateStatus> {
     let conn = db.lock();
-    classify_candidate_photo_with_displayed(
-        &conn,
-        meta,
-        filter.required_orientation.as_deref(),
-        displayed,
-    )
+    // Canonical orientation string (`filter.orientation()` maps anything but
+    // exactly `"portrait"` to landscape): the core classifier compares
+    // against the stored `"landscape"`/`"portrait"` spellings, so the raw
+    // filter string (`PORTRAIT`, garbled values) would never match.
+    let required = filter.orientation().map(|o| o.as_str());
+    classify_candidate_photo_with_displayed(&conn, meta, required, displayed)
 }
 
 fn reset_history(
@@ -290,31 +678,59 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     max_downloads: usize,
     force_deck_refresh: bool,
 ) -> PhotoApiResult<RefillOutcome> {
+    // Albums mode with no enabled albums (sentinel slugs) matches nothing: never fetch the
+    // whole portfolio and never burn the daily budget on arbitrary albums.
+    if filter.matches_nothing() {
+        return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+    }
     let slugs: Vec<String> = filter
         .album_slugs
         .iter()
         .filter_map(|s| parse_album_slug(s))
         .collect();
-    if !filter.album_slugs.is_empty() && slugs.is_empty() {
-        return Err(PhotoApiError::InvalidFilter(
-            "no valid album slug in filter".into(),
-        ));
-    }
 
     let photos_dir = app_data_dir.join("wallpapers").join("photos");
     tokio::fs::create_dir_all(&photos_dir).await?;
+    sweep_stale_parts(&photos_dir).await;
+    sweep_kept_files(&photos_dir, db, filter, currently_displayed_ids).await;
 
+    // Effective fresh-download budget for THIS deck loop: the caller's
+    // DB-derived remaining budget minus authoritative in-memory charges
+    // whose persistence failed earlier today. (The random-path fallback
+    // below receives the caller's original budget and applies the same
+    // reduction itself, so it is not subtracted twice.)
+    let budget =
+        effective_max_downloads_with_floor(max_downloads, cached_photos_for_floor(db, filter));
     let deck_key = filter.deck_key();
-    let needs_refresh = {
+    let (deck_count, needs_refresh) = {
         let conn = db.lock();
         let count = photo_deck_count(&conn, &deck_key)?;
         let refreshed_at = photo_deck_refreshed_at(&conn, &deck_key)?;
-        force_deck_refresh
-            || count == 0
-            || refreshed_at.is_none_or(|ts| now_ms().saturating_sub(ts) >= DECK_REFRESH_INTERVAL_MS)
+        (
+            count,
+            force_deck_refresh
+                || count == 0
+                || refreshed_at
+                    .is_none_or(|ts| now_ms().saturating_sub(ts) >= DECK_REFRESH_INTERVAL_MS),
+        )
     };
+    // A spent daily budget must not be burned on list pages: reuse the existing deck, and
+    // report the limit at once when there is no deck to reuse. Both gates use the
+    // EFFECTIVE budget (raw minus this process's unpersisted charges): the raw
+    // budget alone would fetch list pages for a budget already spent in-memory.
+    if budget == 0 && deck_count == 0 {
+        return Ok(RefillOutcome::DailyLimitReached {
+            unused_count: unused_count(db, filter)?,
+        });
+    }
 
-    if needs_refresh {
+    // Deferred fresh-download outcomes (see the scan loop below): a
+    // throttled/offline deck refresh defers its outcome and scans the
+    // EXISTING deck instead of returning at once — kept promotions there
+    // cost no network and may still fill the queue.
+    let mut pending_network_outcome: Option<RefillOutcome> = None;
+    let mut pending_daily_limit = false;
+    if needs_refresh && budget > 0 {
         match fetch_deck_entries(
             client,
             limiter,
@@ -337,8 +753,16 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 )
                 .await;
             }
-            DeckFetch::RateLimited => return Ok(RefillOutcome::RateLimitedOrBackedOff),
-            DeckFetch::Offline => return Ok(RefillOutcome::Offline),
+            DeckFetch::RateLimited => {
+                if pending_network_outcome.is_none() {
+                    pending_network_outcome = Some(RefillOutcome::RateLimitedOrBackedOff);
+                }
+            }
+            DeckFetch::Offline => {
+                if pending_network_outcome.is_none() {
+                    pending_network_outcome = Some(RefillOutcome::Offline);
+                }
+            }
             DeckFetch::Entries(entries) => {
                 let mut conn = db.lock();
                 sync_photo_deck(&mut conn, &deck_key, &entries, now_ms())?;
@@ -350,7 +774,21 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
 
     let mut downloads = 0_usize;
     let mut api_rejections = 0_usize;
+    let mut local_failures = 0_usize;
     let mut did_reset = false;
+    // Deferred retry-cap outcome (see the cap check in the scan loop): a
+    // candidate that would need a fresh fetch past the rejection/local
+    // caps is skipped (kept promotions later in the deck still run); the
+    // cap is reported only once the scan can make no more progress.
+    let mut pending_retry_cap = false;
+    // Deferred terminal outcomes from fresh-download failures: a throttled /
+    // offline / over-budget fresh candidate abandons only ITSELF (it joins
+    // `skipped_ids` so the window scans beyond it) while kept promotions
+    // later in the deck — which cost no network — still run. The deferred
+    // outcome is reported only when the scan can make no more progress, so
+    // a refill that fills the queue from kept copies never misreports.
+    // (`pending_network_outcome`/`pending_daily_limit` are declared above,
+    // before the deck refresh, so a deferred refresh outcome lands here.)
     let mut skipped_ids: HashSet<String> = held_rejections(app_data_dir).into_iter().collect();
 
     for _round in 0..(MAX_REFILL_ATTEMPTS * 2) {
@@ -364,23 +802,102 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
 
         if candidates.is_empty() {
             let unused = unused_count(db, filter)?;
-            if unused > 0 {
+            // Actual-count verdicts first: at/over target is TargetReached
+            // (or the reset outcome when history was reset this refill)
+            // regardless of which path deferred an outcome on the way.
+            if unused >= QUEUE_TARGET_UNUSED {
                 return Ok(if did_reset {
                     RefillOutcome::FilterExhaustedAndReset {
                         unused_count: unused,
                     }
                 } else {
-                    RefillOutcome::SmallPoolFullyQueued {
+                    RefillOutcome::TargetReached {
                         unused_count: unused,
                     }
                 });
             }
             let eligible = {
                 let conn = db.lock();
-                count_eligible_in_deck(&conn, filter, currently_displayed_ids)?
+                // Held/rejected photos are excluded too: they are not exhaustion, and resetting
+                // history for them only reshuffles the same broken links.
+                count_eligible_in_deck(&conn, filter, &excluded)?
             };
-            if eligible == 0 {
-                return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+            // Deferred outcomes must not bypass the history-reset path
+            // below: with nothing unused, eligible photos excluded only by
+            // history (and this refill's skip set), and auto-reset on, the
+            // reset runs instead of reporting the deferred outcome.
+            // A retry-cap outcome (rejections/local failures exhausted
+            // the deck, possibly below the caps) is NOT filter
+            // exhaustion: resetting history for it would reshuffle shown
+            // photos on a transient link failure, so it outranks the
+            // reset exactly like it outranks the small-pool verdicts
+            // below.
+            let reset_pending = unused == 0
+                && filter.auto_reset_history_on_exhaustion
+                && !did_reset
+                && !pending_retry_cap;
+            if !reset_pending {
+                // A deferred fresh-download outcome (budget spent /
+                // throttled / offline) is reported once the scan is
+                // exhausted — unless kept promotions already filled the
+                // queue to target in the meantime (handled above).
+                if pending_daily_limit || pending_network_outcome.is_some() || pending_retry_cap {
+                    if pending_daily_limit {
+                        if did_reset {
+                            return Ok(RefillOutcome::FilterExhaustedAndReset {
+                                unused_count: unused,
+                            });
+                        }
+                        return Ok(RefillOutcome::DailyLimitReached {
+                            unused_count: unused,
+                        });
+                    }
+                    if let Some(outcome) = pending_network_outcome.clone() {
+                        // Only the two network outcomes are ever deferred.
+                        return Ok(match outcome {
+                            RefillOutcome::Offline => RefillOutcome::Offline,
+                            _ => RefillOutcome::RateLimitedOrBackedOff,
+                        });
+                    }
+                    if pending_retry_cap {
+                        return Ok(if did_reset {
+                            RefillOutcome::FilterExhaustedAndReset {
+                                unused_count: unused,
+                            }
+                        } else {
+                            RefillOutcome::RetryCapReached {
+                                unused_count: unused,
+                            }
+                        });
+                    }
+                }
+                // The eligible==0 shortcut lands only here, AFTER the
+                // deferred-outcome and history-reset checks above: with a
+                // reset pending it must not short-circuit the reset (the
+                // reset is what makes photos eligible again), and a deferred
+                // throttled/offline/over-budget outcome outranks it.
+                if eligible == 0 {
+                    return Ok(if did_reset {
+                        RefillOutcome::FilterExhaustedAndReset {
+                            unused_count: unused,
+                        }
+                    } else {
+                        RefillOutcome::SmallPoolFullyQueued {
+                            unused_count: unused,
+                        }
+                    });
+                }
+                if unused > 0 {
+                    return Ok(if did_reset {
+                        RefillOutcome::FilterExhaustedAndReset {
+                            unused_count: unused,
+                        }
+                    } else {
+                        RefillOutcome::SmallPoolFullyQueued {
+                            unused_count: unused,
+                        }
+                    });
+                }
             }
             if !filter.auto_reset_history_on_exhaustion {
                 return Ok(RefillOutcome::FilterExhaustedHoldingLast);
@@ -390,35 +907,125 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     unused_count: unused,
                 });
             }
-            reset_history(db, filter, currently_displayed_ids)?;
-            skipped_ids = held_rejections(app_data_dir).into_iter().collect();
+            let requeued = reset_history(db, filter, currently_displayed_ids)?;
+            // Nothing requeued by the reset: there is nothing to show, and
+            // mapping this to `FilterExhaustedAndReset { 0 }` would skip
+            // the quiet period — the caller would sweep and re-run this
+            // reset on every rotation forever. This covers the empty /
+            // all-excluded deck (`eligible == 0`) AND the case where
+            // eligible photos exist only via the `monitor_assignments`
+            // union inside the reset (history preserved for an assigned
+            // photo absent from the caller's displayed snapshot), which
+            // also requeues nothing. Report the exhausted small pool.
+            if requeued == 0 {
+                // The requeue count is ON-DISK unused photos only: the
+                // history clear also makes evicted/no-row DECK entries
+                // newly eligible, and those cost a fresh download the
+                // scan below can still make. Peek the next candidate
+                // window — if anything is now eligible, keep scanning
+                // (deferred outcomes still outrank the final verdict
+                // when the scan exhausts) instead of conflating
+                // zero-on-disk-requeue with exhaustion.
+                let peek_excluded: Vec<String> = currently_displayed_ids
+                    .iter()
+                    .cloned()
+                    .chain(skipped_ids.iter().cloned())
+                    .collect();
+                let has_candidates = {
+                    let conn = db.lock();
+                    !next_deck_candidates(
+                        &conn,
+                        app_data_dir,
+                        filter,
+                        &peek_excluded,
+                        QUEUE_TARGET_UNUSED,
+                    )?
+                    .is_empty()
+                };
+                if has_candidates {
+                    skipped_ids.extend(held_rejections(app_data_dir));
+                    // NOT `did_reset`: the reset requeued nothing
+                    // on-disk (`requeued == 0` above), so the
+                    // `FilterExhaustedAndReset` verdict mapping —
+                    // which is reserved for a reset that actually
+                    // requeued on-disk photos — must not fire when
+                    // this peeked candidate window later exhausts.
+                    // Those verdicts then report the deferred
+                    // DailyLimit/RetryCap/SmallPool outcomes instead
+                    // of a spurious reset verdict the caller would
+                    // sweep-and-rerun on every rotation.
+                    continue;
+                }
+                // A deferred throttled/offline/over-budget outcome outranks
+                // the small-pool verdict (same priority as the checks above
+                // the reset path): reporting SmallPool here would put the
+                // caller into its long quiet period and suppress refills
+                // well past the deferred outcome's cooldown.
+                if pending_daily_limit {
+                    return Ok(RefillOutcome::DailyLimitReached { unused_count: 0 });
+                }
+                if let Some(outcome) = pending_network_outcome.clone() {
+                    // Only the two network outcomes are ever deferred.
+                    return Ok(match outcome {
+                        RefillOutcome::Offline => RefillOutcome::Offline,
+                        _ => RefillOutcome::RateLimitedOrBackedOff,
+                    });
+                }
+                if pending_retry_cap {
+                    return Ok(RefillOutcome::RetryCapReached { unused_count: 0 });
+                }
+                return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+            }
+            // Union, don't replace: photos rejected during this same call stay skipped.
+            skipped_ids.extend(held_rejections(app_data_dir));
             did_reset = true;
             continue;
         }
 
         let mut progressed = false;
         let mut all_ready = true;
+        let mut hit_daily_limit = false;
         for cand in &candidates {
             if cand.already_on_disk {
+                // No download needed, but the cached row's album/featured metadata must
+                // still follow the freshly synced deck entry.
+                let conn = db.lock();
+                refresh_cached_photo_metadata(
+                    &conn,
+                    &cand.entry.id,
+                    &cand.entry.album_slug,
+                    &cand.entry.album_url,
+                    cand.entry.featured,
+                )?;
                 continue;
             }
-            if downloads >= max_downloads {
-                let unused = unused_count(db, filter)?;
-                return Ok(if did_reset {
-                    RefillOutcome::FilterExhaustedAndReset {
-                        unused_count: unused,
-                    }
-                } else {
-                    RefillOutcome::DailyLimitReached {
-                        unused_count: unused,
-                    }
-                });
-            }
-            if api_rejections >= MAX_API_REJECTIONS {
-                let unused = unused_count(db, filter)?;
-                return Ok(RefillOutcome::RetryCapReached {
-                    unused_count: unused,
-                });
+            // No daily-budget gate here: kept/reusable candidates are
+            // checked BEFORE the budget gate inside
+            // `download_and_cache_photo` (a verified kept copy or a usable
+            // final on disk costs no download), and only a FRESH network
+            // fetch is gated by `downloads >= budget` there. Returning on
+            // the budget here would skip free promotions later in the deck
+            // and report the limit even when the queue could still fill.
+            // Retry caps are checked only AFTER the kept-copy check: a
+            // candidate with a verified free copy (usable final or kept
+            // replacement) promotes at zero network cost inside
+            // `download_and_cache_photo` even at the cap, so the caps
+            // return only for a candidate that would need a fresh fetch.
+            if api_rejections >= MAX_API_REJECTIONS || local_failures >= MAX_LOCAL_FAILURES {
+                let has_free_copy =
+                    candidate_has_free_copy(&photos_dir, &cand.entry.id, cand.entry.bytes).await;
+                if !has_free_copy {
+                    // Skip only THIS candidate: a later candidate may still
+                    // resolve from a free copy (checked above per candidate),
+                    // beyond the current window (it joins `skipped_ids`), or
+                    // already on disk. The cap outcome is deferred until the
+                    // scan exhausts (see `pending_retry_cap`).
+                    pending_retry_cap = true;
+                    skipped_ids.insert(cand.entry.id.clone());
+                    all_ready = false;
+                    progressed = true;
+                    continue;
+                }
             }
 
             let meta = ApiPhotoResponse {
@@ -443,6 +1050,7 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 max_cache_bytes,
                 currently_displayed_ids,
                 &mut downloads,
+                budget,
             )
             .await?
             {
@@ -462,8 +1070,30 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                         break;
                     }
                 }
-                DownloadStep::RateLimited => return Ok(RefillOutcome::RateLimitedOrBackedOff),
-                DownloadStep::Offline => return Ok(RefillOutcome::Offline),
+                DownloadStep::RateLimited => {
+                    // Abandon only this fresh candidate: it joins the skip
+                    // set (the window scans beyond it next round) and the
+                    // batch CONTINUES — a later candidate may still resolve
+                    // from a kept copy at zero network cost. The outcome is
+                    // deferred (see `pending_network_outcome`) and reported
+                    // only when no further progress is possible.
+                    skipped_ids.insert(meta.id.clone());
+                    if pending_network_outcome.is_none() {
+                        pending_network_outcome = Some(RefillOutcome::RateLimitedOrBackedOff);
+                    }
+                    all_ready = false;
+                    progressed = true;
+                }
+                DownloadStep::Offline => {
+                    // Same fresh-candidate abandonment as the throttled arm:
+                    // kept promotions later in the batch still run.
+                    skipped_ids.insert(meta.id.clone());
+                    if pending_network_outcome.is_none() {
+                        pending_network_outcome = Some(RefillOutcome::Offline);
+                    }
+                    all_ready = false;
+                    progressed = true;
+                }
                 DownloadStep::Rejected { stale_url } => {
                     // Refresh the list once per photo; a photo rejected again is held back.
                     if note_rejection(app_data_dir, &meta.id) && stale_url {
@@ -471,25 +1101,117 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     }
                     skipped_ids.insert(meta.id.clone());
                     api_rejections += 1;
+                    // Even below the cap, this rejection may exhaust a
+                    // finite deck: arm the deferred retry-cap outcome so
+                    // exhaustion reports `RetryCapReached` (short
+                    // re-ask delay) instead of `SmallPoolFullyQueued`
+                    // (the 6h quiet period) or a spurious history reset.
+                    // It only surfaces if the scan ends below target —
+                    // kept promotions that fill the queue outrank it.
+                    pending_retry_cap = true;
                     all_ready = false;
                     progressed = true;
                     break;
+                }
+                DownloadStep::BudgetExhausted => {
+                    // Fresh download needed but the daily budget is spent:
+                    // record it and keep scanning — a later candidate may
+                    // still be reusable/kept at zero download cost. The
+                    // candidate joins `skipped_ids` so the NEXT round's
+                    // window scans BEYOND it (a kept copy may sit past the
+                    // current window); that window advance is progress, and
+                    // the daily limit is reported (deferred) only once the
+                    // scan exhausts with nothing promoted for free.
+                    hit_daily_limit = true;
+                    pending_daily_limit = true;
+                    skipped_ids.insert(meta.id.clone());
+                    all_ready = false;
+                    progressed = true;
+                }
+                DownloadStep::LocalFailure => {
+                    // Local promotion/filesystem failure for this candidate only:
+                    // skip it for the rest of this refill and try the next deck
+                    // candidate instead of aborting the whole refill.
+                    local_failures += 1;
+                    tracing::warn!(
+                        id = %meta.id,
+                        local_failures,
+                        "skipping photo after local promotion failure; continuing refill"
+                    );
+                    skipped_ids.insert(meta.id.clone());
+                    // Same below-cap exhaustion reasoning as the
+                    // rejection arm: a local failure that exhausts the
+                    // deck reports the retry cap, not the small-pool
+                    // verdict or a history reset.
+                    pending_retry_cap = true;
+                    all_ready = false;
+                    progressed = true;
                 }
             }
         }
 
         if all_ready {
             let unused = unused_count(db, filter)?;
+            // Deferred fresh-download outcomes outrank the generic small-pool
+            // verdict below: this batch was clean, but an earlier candidate
+            // was throttled/offline (or over budget / over the retry caps)
+            // and the queue is still below target.
+            if unused < QUEUE_TARGET_UNUSED {
+                if pending_daily_limit {
+                    return Ok(if did_reset {
+                        RefillOutcome::FilterExhaustedAndReset {
+                            unused_count: unused,
+                        }
+                    } else {
+                        RefillOutcome::DailyLimitReached {
+                            unused_count: unused,
+                        }
+                    });
+                }
+                if let Some(outcome) = pending_network_outcome.clone() {
+                    return Ok(match outcome {
+                        RefillOutcome::Offline => RefillOutcome::Offline,
+                        _ => RefillOutcome::RateLimitedOrBackedOff,
+                    });
+                }
+                if pending_retry_cap {
+                    return Ok(if did_reset {
+                        RefillOutcome::FilterExhaustedAndReset {
+                            unused_count: unused,
+                        }
+                    } else {
+                        RefillOutcome::RetryCapReached {
+                            unused_count: unused,
+                        }
+                    });
+                }
+            }
             return Ok(if did_reset {
                 RefillOutcome::FilterExhaustedAndReset {
                     unused_count: unused,
                 }
-            } else if candidates.len() < QUEUE_TARGET_UNUSED {
+            } else if unused < QUEUE_TARGET_UNUSED {
+                // Actual unused count decides, not the candidate window
+                // size (already-on-disk candidates may not have moved it).
                 RefillOutcome::SmallPoolFullyQueued {
                     unused_count: unused,
                 }
             } else {
                 RefillOutcome::TargetReached {
+                    unused_count: unused,
+                }
+            });
+        }
+        if hit_daily_limit && !progressed {
+            // Nothing could be promoted for free and every fresh fetch is
+            // over budget: report the limit (not the generic retry cap).
+            let unused = unused_count(db, filter)?;
+            return Ok(if did_reset {
+                RefillOutcome::FilterExhaustedAndReset {
+                    unused_count: unused,
+                }
+            } else {
+                RefillOutcome::DailyLimitReached {
                     unused_count: unused,
                 }
             });
@@ -500,8 +1222,35 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     }
 
     let unused = unused_count(db, filter)?;
+    // Rounds exhausted with a deferred fresh-download outcome still owing:
+    // report it over the generic retry cap (unless the queue filled).
+    if unused < QUEUE_TARGET_UNUSED {
+        if pending_daily_limit {
+            if did_reset {
+                return Ok(RefillOutcome::FilterExhaustedAndReset {
+                    unused_count: unused,
+                });
+            }
+            return Ok(RefillOutcome::DailyLimitReached {
+                unused_count: unused,
+            });
+        }
+        if let Some(outcome) = pending_network_outcome.clone() {
+            return Ok(match outcome {
+                RefillOutcome::Offline => RefillOutcome::Offline,
+                _ => RefillOutcome::RateLimitedOrBackedOff,
+            });
+        }
+    }
     Ok(if did_reset {
         RefillOutcome::FilterExhaustedAndReset {
+            unused_count: unused,
+        }
+    } else if unused >= QUEUE_TARGET_UNUSED {
+        // Rounds exhausted but the queue is actually at target (kept
+        // promotions landed after the last verdict): report the target,
+        // not the generic retry cap.
+        RefillOutcome::TargetReached {
             unused_count: unused,
         }
     } else {
@@ -545,7 +1294,9 @@ async fn fetch_deck_entries<T: PhotoTransport>(
     let mut entries = Vec::new();
     for query in &queries {
         let mut cursor: Option<String> = None;
-        for _ in 0..MAX_PHOTO_LIST_PAGES {
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut finished = false;
+        for _page in 0..MAX_PHOTO_LIST_PAGES {
             if !limiter.try_acquire() {
                 return Ok(DeckFetch::RateLimited);
             }
@@ -569,12 +1320,35 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                         });
                     }
                     match page.next_cursor {
-                        Some(next) if !next.is_empty() => cursor = Some(next),
-                        _ => break,
+                        Some(next) if !next.is_empty() => {
+                            // Any repeated cursor (not just the immediately previous one)
+                            // means the server is cycling; bail instead of looping.
+                            if !seen_cursors.insert(next.clone()) {
+                                return Err(PhotoApiError::Rejected(
+                                    "photo list pagination did not progress".into(),
+                                ));
+                            }
+                            cursor = Some(next);
+                        }
+                        _ => {
+                            finished = true;
+                            break;
+                        }
                     }
                 }
                 Err(PhotoApiError::EndpointNotFound) => return Ok(DeckFetch::Unsupported),
-                Err(PhotoApiError::NoPhotos) => break,
+                Err(PhotoApiError::NoPhotos) => {
+                    // NoPhotos is only a legitimate finish on the first page (empty pool).
+                    // On a later page the sync is incomplete: syncing the partial entries
+                    // would delete the un-fetched tail and stamp the deck fresh.
+                    if cursor.is_some() {
+                        return Err(PhotoApiError::Rejected(
+                            "photo list pagination ended early (incomplete sync)".into(),
+                        ));
+                    }
+                    finished = true;
+                    break;
+                }
                 Err(e) if e.is_throttle() => {
                     limiter.note_throttled_with(e.retry_after());
                     return Ok(DeckFetch::RateLimited);
@@ -587,15 +1361,37 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                 Err(e) => return Err(e),
             }
         }
+        // The page cap was exhausted with a cursor still pending: the list is truncated, and
+        // syncing it as complete would permanently drop the un-fetched tail.
+        if !finished {
+            return Err(PhotoApiError::Rejected(
+                "photo list pagination truncated".into(),
+            ));
+        }
     }
     Ok(DeckFetch::Entries(entries))
 }
 
 enum DownloadStep {
-    Cached { width: u32, height: u32 },
+    Cached {
+        width: u32,
+        height: u32,
+    },
     RateLimited,
     Offline,
-    Rejected { stale_url: bool },
+    Rejected {
+        stale_url: bool,
+    },
+    /// Local filesystem failure promoting/securing this candidate (final path could
+    /// not be cleared, kept-copy promotion rename failed, …): the candidate is
+    /// skipped for this refill instead of aborting the whole refill, and the secured
+    /// copy (if any) stays on disk for a later attempt.
+    LocalFailure,
+    /// A fresh network fetch would be needed but the daily download budget
+    /// is spent (`downloads >= max_downloads` at the fetch gate). Kept /
+    /// reusable candidates never reach this (they cost no download and are
+    /// resolved before the gate).
+    BudgetExhausted,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -609,12 +1405,163 @@ async fn download_and_cache_photo<T: PhotoTransport>(
     max_cache_bytes: u64,
     currently_displayed_ids: &[String],
     downloads: &mut usize,
+    max_downloads: usize,
 ) -> PhotoApiResult<DownloadStep> {
     let rel_path = format!("wallpapers/photos/{}.jpg", meta.id);
     let final_path = app_data_dir.join(&rel_path);
-    let part_path = photos_dir.join(format!("{}.jpg.part", meta.id));
+    static PART_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let part_path = photos_dir.join(format!(
+        "{}-{}-{}.jpg.part",
+        meta.id,
+        std::process::id(),
+        PART_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    // Drop guard: cancelling this future mid-download (timeout/shutdown) must not leak the
+    // .part file. After a successful rename the path no longer exists, so removal is a no-op.
+    struct PartGuard(std::path::PathBuf);
+    impl PartGuard {
+        /// Keeps the secured replacement file instead of deleting it on drop (used when the
+        /// final path cannot be cleared and the `.part` is the only copy of the download).
+        fn keep(&mut self) {
+            self.0 = std::path::PathBuf::new();
+        }
+    }
+    impl Drop for PartGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let mut part_guard = PartGuard(part_path.clone());
 
-    if !final_path.exists() {
+    // Reuse an existing final file only when it looks intact; a zero-byte or oversized
+    // leftover (interrupted earlier attempt) is discarded and downloaded again.
+    let reusable = match tokio::fs::metadata(&final_path).await {
+        Ok(m) => m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64,
+        Err(_) => false,
+    };
+    // A non-reusable leftover (zero-byte/oversized) is NOT deleted yet: it is only removed
+    // once a replacement download has been secured (just before the rename below), so a
+    // throttled/offline/rejected attempt leaves the previous file untouched.
+    let mut skip_rename = false;
+    // Reuse a secured replacement kept by an earlier attempt whose final-path removal
+    // failed: verify it (non-empty, within the size cap, and exactly the API byte count
+    // when the API reported one) and promote it onto the final path BEFORE spending a
+    // re-download. A kept file that FAILS verification is not deleted yet: like the
+    // non-reusable final leftover above, it is only removed once a replacement has
+    // been secured, so a throttled/offline/rejected re-download leaves it untouched.
+    let mut stale_kept: Vec<std::path::PathBuf> = Vec::new();
+    let mut reused_kept = false;
+    // Whether THIS call promoted a file onto the final path (kept-candidate
+    // rename, or the fresh-download rename below): a kept promotion spends
+    // no network bytes, and a
+    // pre-existing reusable/usable final was NOT promoted by this call — the
+    // insert-failure restoration gate must cover the former without moving
+    // or deleting the latter.
+    let mut promoted_final = false;
+    // A verified kept candidate whose promotion rename failed: alternate
+    // verified candidates are tried next, and if none promotes, the candidate
+    // is skipped (LocalFailure) instead of falling through to a re-download
+    // of bytes already secured on disk.
+    let mut kept_promotion_failed = false;
+    if !reusable {
+        let candidates = kept_candidate_paths(photos_dir, &meta.id).await;
+        for (idx, candidate) in candidates.iter().enumerate() {
+            let Ok(m) = tokio::fs::metadata(candidate).await else {
+                continue;
+            };
+            let verified = m.is_file()
+                && m.len() > 0
+                && m.len() <= MAX_IMAGE_BYTES as u64
+                && (meta.bytes == 0 || m.len() == meta.bytes);
+            if !verified {
+                stale_kept.push(candidate.clone());
+                continue;
+            }
+            let remove_final = if final_path.exists() {
+                tokio::fs::remove_file(&final_path).await
+            } else {
+                Ok(())
+            };
+            if let Err(e) = remove_final {
+                let existing_usable = match tokio::fs::metadata(&final_path).await {
+                    Ok(m) => m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64,
+                    Err(_) => false,
+                };
+                if existing_usable {
+                    // The kept file appeared while a usable final landed: drop the
+                    // duplicate kept copies (the replacement — the existing final —
+                    // is already secured on disk) and cache that final as before.
+                    let _ = tokio::fs::remove_file(candidate).await;
+                    for stale in stale_kept.drain(..) {
+                        let _ = tokio::fs::remove_file(&stale).await;
+                    }
+                    skip_rename = true;
+                    break;
+                }
+                // Final still cannot be cleared: the secured replacement stays at
+                // its kept name for the next attempt; skip this candidate instead
+                // of aborting the whole refill.
+                tracing::warn!(
+                    id = %meta.id,
+                    final_path = %final_path.display(),
+                    kept = %candidate.display(),
+                    err = %e,
+                    "could not remove leftover photo; secured replacement kept, skipping candidate"
+                );
+                return Ok(DownloadStep::LocalFailure);
+            }
+            if skip_rename {
+                break;
+            }
+            match tokio::fs::rename(candidate, &final_path).await {
+                Ok(()) => {
+                    reused_kept = true;
+                    promoted_final = true;
+                    // Kept-reuse is not a network fetch: it is never charged
+                    // (charging happens only at a successful network fetch,
+                    // below).
+                    // Replacement secured at the final path: unverified/duplicate
+                    // kept copies may now go (the promoted copy is the final).
+                    for stale in stale_kept.drain(..) {
+                        let _ = tokio::fs::remove_file(&stale).await;
+                    }
+                    for rest in &candidates[idx + 1..] {
+                        let _ = tokio::fs::remove_file(rest).await;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    // Promotion failed: the kept file is still the only copy of
+                    // the download; leave it in place and try the NEXT verified
+                    // candidate (an alternate kept copy may promote cleanly).
+                    // Only if no verified candidate promotes is this candidate
+                    // skipped for this refill (see the post-loop gate below).
+                    tracing::warn!(
+                        id = %meta.id,
+                        kept = %candidate.display(),
+                        err = %e,
+                        "could not promote kept photo replacement; keeping it and trying alternates"
+                    );
+                    kept_promotion_failed = true;
+                }
+            }
+        }
+        if kept_promotion_failed && !reused_kept && !skip_rename {
+            // Every verified kept candidate failed to promote: the secured
+            // bytes stay at their kept names for a later attempt. Skip this
+            // candidate instead of spending a re-download on bytes already
+            // on disk (they would charge at fetch and likely fail to promote
+            // the same way).
+            return Ok(DownloadStep::LocalFailure);
+        }
+    }
+    if !reusable && !reused_kept && !skip_rename {
+        // Daily-budget gate, AFTER the kept/reusable checks above: only a
+        // fresh network fetch is gated, so a spent budget never blocks a
+        // free kept-copy promotion or a usable final already on disk.
+        if *downloads >= max_downloads {
+            return Ok(DownloadStep::BudgetExhausted);
+        }
         // Take the token right before the request.
         if !limiter.try_acquire() {
             return Ok(DownloadStep::RateLimited);
@@ -622,13 +1569,17 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         let downloaded = client
             .download_image_to(&meta.image_url, &part_path, MAX_IMAGE_BYTES as u64)
             .await;
-        let downloaded_bytes = match downloaded {
+        let _downloaded_bytes = match downloaded {
             Ok(bytes) => {
                 limiter.note_success();
+                // Charge the download ONCE, here at the successful network
+                // fetch: the bytes are spent whatever local step fails next
+                // (final-path removal, promotion rename, DB insert). Later
+                // reuse of the secured kept copy charges 0, so the download
+                // is counted exactly once across attempts — never double-
+                // charged on reuse, never free on an insert failure.
                 *downloads += 1;
-                if let Err(err) = record_photo_download(&db.lock(), &local_day()) {
-                    tracing::warn!("could not count the photo download: {err}");
-                }
+                charge_photo_download(db);
                 bytes
             }
             Err(e) if e.is_throttle() => {
@@ -661,21 +1612,116 @@ async fn download_and_cache_photo<T: PhotoTransport>(
             }
         };
 
-        // Evict only now that the download succeeded, so a failed download never costs
-        // the user cached photos.
-        if let Err(e) = evict_old_cached_files_preserving_history_unlocked(
-            db,
-            app_data_dir,
-            downloaded_bytes,
-            max_cache_bytes,
-            currently_displayed_ids,
-        ) {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(e.into());
+        // Replacement secured: now the non-reusable leftover may go (rename would replace
+        // it on Unix, but remove first so Windows rename semantics match too).
+        if !reusable && final_path.exists() {
+            if let Err(e) = tokio::fs::remove_file(&final_path).await {
+                // The remove failed (e.g. the leftover is locked on Windows, where the
+                // rename below would then fail the whole refill). If the existing file is
+                // in fact usable, keep it and drop the duplicate download; otherwise
+                // propagate a distinct error and KEEP the secured replacement at
+                // `part_path` for the next attempt instead of discarding it silently.
+                let existing_usable = match tokio::fs::metadata(&final_path).await {
+                    Ok(m) => m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64,
+                    Err(_) => false,
+                };
+                if existing_usable {
+                    tracing::warn!(
+                        id = %meta.id,
+                        path = %final_path.display(),
+                        err = %e,
+                        "could not remove leftover photo file; keeping the existing usable file"
+                    );
+                    skip_rename = true;
+                    // The existing final was already on disk and was NOT
+                    // promoted by this call (`promoted_final` stays false), so
+                    // a later insert failure leaves it untouched. The dropped
+                    // duplicate download was already charged at fetch time.
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    // The existing usable final is the secured replacement: stale
+                    // kept copies are duplicates now and may go.
+                    for stale in stale_kept.drain(..) {
+                        let _ = tokio::fs::remove_file(&stale).await;
+                    }
+                } else {
+                    // Move the secured replacement to a sweep-exempt `.jpg.kept` name:
+                    // a leftover `.jpg.part` would be deleted by the next refill's
+                    // sweep before it could be reused. `secure_kept_copy` tries the
+                    // canonical kept name, then unique alternate kept names when a
+                    // prior kept file cannot be removed/renamed onto. The `.part`
+                    // guard is disarmed ONLY once the copy is secured at a kept
+                    // name; if every rename fails the guard stays armed (its drop
+                    // removes the stranded `.part`) rather than disarming first and
+                    // leaking the only copy at a sweep-deleted name.
+                    let kept_dest = secure_kept_copy(&part_path, photos_dir, &meta.id).await;
+                    let secured = kept_dest != part_path;
+                    tracing::warn!(
+                        id = %meta.id,
+                        path = %final_path.display(),
+                        replacement = %kept_dest.display(),
+                        secured,
+                        err = %e,
+                        "could not remove leftover photo file; keeping secured replacement"
+                    );
+                    if secured {
+                        part_guard.keep();
+                        // Replacement secured at its kept name: stale/unverified
+                        // kept copies from earlier attempts may now go.
+                        for stale in stale_kept.drain(..) {
+                            if stale != kept_dest {
+                                let _ = tokio::fs::remove_file(&stale).await;
+                            }
+                        }
+                    }
+                    // Fresh-download failure: already charged once at fetch
+                    // (the network bytes are spent regardless of this local
+                    // failure); do not charge again here.
+                    return Ok(DownloadStep::LocalFailure);
+                }
+            }
         }
-        if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(e.into());
+        // Commit order: rename into place first, insert the DB row next, and only then evict
+        // — a failed rename/insert must not cost the user already-cached photos
+        // (no eviction before commit). The download budget was already charged
+        // once at fetch time above: the bytes were spent regardless of any
+        // local failure that follows.
+        if !skip_rename {
+            match tokio::fs::rename(&part_path, &final_path).await {
+                Ok(()) => {
+                    promoted_final = true;
+                    // Replacement secured at the final path: unverified kept
+                    // copies from earlier attempts are duplicates now.
+                    for stale in stale_kept.drain(..) {
+                        let _ = tokio::fs::remove_file(&stale).await;
+                    }
+                }
+                Err(e) => {
+                    // Promotion rename failed: secure the download at a kept name
+                    // (guard disarmed only once secured there) and skip this
+                    // candidate instead of aborting the refill. Stale kept copies
+                    // stay: no replacement was secured at the final path.
+                    let kept_dest = secure_kept_copy(&part_path, photos_dir, &meta.id).await;
+                    let secured = kept_dest != part_path;
+                    tracing::warn!(
+                        id = %meta.id,
+                        final_path = %final_path.display(),
+                        replacement = %kept_dest.display(),
+                        secured,
+                        err = %e,
+                        "could not promote downloaded photo; keeping secured replacement and skipping candidate"
+                    );
+                    if secured {
+                        part_guard.keep();
+                    }
+                    // Fresh-download failure: already charged once at fetch
+                    // (see the fetch site) — the network bytes are gone
+                    // either way, and charging here again would double-count
+                    // the same download on its eventual kept-reuse success.
+                    // Kept-reuse spends no network bytes and charges nothing,
+                    // on failure or on the eventual reuse success.
+                    return Ok(DownloadStep::LocalFailure);
+                }
+            }
         }
     }
 
@@ -703,7 +1749,7 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         .map(|m| m.len())
         .unwrap_or(meta.bytes);
 
-    insert_cached(
+    if let Err(err) = insert_cached(
         db,
         &NewCachedPhoto {
             id: meta.id.clone(),
@@ -717,7 +1763,47 @@ async fn download_and_cache_photo<T: PhotoTransport>(
             bytes: on_disk_bytes,
             downloaded_at: now_ms(),
         },
-    )?;
+    ) {
+        if promoted_final {
+            // Not committed: restore the final THIS call promoted (a fresh
+            // download's rename, or a kept candidate promoted onto the final
+            // path) to its kept name instead of deleting the only copy, so
+            // the next attempt can re-promote it without a re-download. The
+            // download was already charged once at fetch time (a kept
+            // promotion charged nothing and its reuse stays free), so the
+            // restored copy is never double-charged. A pre-existing final
+            // (reusable, or the usable final kept when removal failed) was
+            // not promoted by this call and is left untouched. Only when no
+            // kept name could be secured at all does the file go (an
+            // orphaned final with no DB row would burn cache budget forever).
+            let kept_dest = secure_kept_copy(&final_path, photos_dir, &meta.id).await;
+            if kept_dest == final_path {
+                let _ = tokio::fs::remove_file(&final_path).await;
+            }
+        }
+        return Err(err);
+    }
+    // Committed: any kept copies of this photo are duplicates of the final file
+    // (e.g. left beside a reusable final). The replacement is secured at the final
+    // path, so they may go rather than squatting outside the cache budget.
+    for kept in kept_candidate_paths(photos_dir, &meta.id).await {
+        let _ = tokio::fs::remove_file(&kept).await;
+    }
+    // No charge here: a fresh download was charged once at fetch time, and
+    // kept/reusable reuse charges 0.
+    // Evict after the commit: the new row is in place (and not itself evictable), and a
+    // failed eviction only leaves the cache temporarily over its limit. Incoming bytes are
+    // 0 here: the row just inserted already counts toward the current total, so passing
+    // `on_disk_bytes` again would double-count it and evict one photo too many.
+    if let Err(e) = evict_old_cached_files_preserving_history_unlocked(
+        db,
+        app_data_dir,
+        0,
+        max_cache_bytes,
+        currently_displayed_ids,
+    ) {
+        tracing::warn!("photo cache eviction failed: {e}");
+    }
 
     Ok(DownloadStep::Cached { width, height })
 }
@@ -733,26 +1819,39 @@ async fn refill_queue_limited<T: PhotoTransport>(
     currently_displayed_ids: &[String],
     max_downloads: usize,
 ) -> PhotoApiResult<RefillOutcome> {
+    if filter.matches_nothing() {
+        return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+    }
+    // In-memory charges whose persistence failed earlier today are
+    // authoritative: spend the caller's DB-derived budget only after them.
+    let max_downloads =
+        effective_max_downloads_with_floor(max_downloads, cached_photos_for_floor(db, filter));
     let slugs: Vec<String> = filter
         .album_slugs
         .iter()
         .filter_map(|s| parse_album_slug(s))
         .collect();
-    if !filter.album_slugs.is_empty() && slugs.is_empty() {
-        return Err(PhotoApiError::InvalidFilter(
-            "no valid album slug in filter".into(),
-        ));
-    }
 
     let photos_dir = app_data_dir.join("wallpapers").join("photos");
     tokio::fs::create_dir_all(&photos_dir).await?;
+    sweep_stale_parts(&photos_dir).await;
+    sweep_kept_files(&photos_dir, db, filter, currently_displayed_ids).await;
 
     let mut attempts = 0_usize;
+    // One fetch-retry after a zero-requeue history reset (see Case B
+    // below): the reset clears history even when no on-disk file is
+    // requeued (evicted/no-row photos), making API photos newly
+    // eligible — that outcome is not pool exhaustion.
+    let mut did_zero_reset_retry = false;
     let mut consecutive_queue_dups = 0_usize;
     let mut queue_dups_total = 0_usize;
     let mut history_dups = 0_usize;
     let mut api_rejections = 0_usize;
+    let mut local_failures = 0_usize;
     let mut downloads = 0_usize;
+    // Held rejections (recorded by the deck path and by this path) must also keep the
+    // random fallback from re-downloading a photo whose signed link keeps failing.
+    let mut skipped_ids: HashSet<String> = held_rejections(app_data_dir).into_iter().collect();
 
     loop {
         let unused = unused_count(db, filter)?;
@@ -761,17 +1860,38 @@ async fn refill_queue_limited<T: PhotoTransport>(
                 unused_count: unused,
             });
         }
-        // Checked before any request: a spent budget costs no API call at all.
-        if downloads >= max_downloads {
-            return Ok(RefillOutcome::DailyLimitReached {
-                unused_count: unused,
-            });
-        }
+        // No pre-fetch budget gate here: a spent budget must not block a
+        // candidate that resolves from a kept copy inside
+        // `download_and_cache_photo` at zero download cost (the kept checks
+        // run BEFORE its budget gate). A candidate that does need a fresh
+        // fetch hits that inner gate and reports the limit; the attempts
+        // cap bounds the wasted fetches.
         if attempts >= MAX_REFILL_ATTEMPTS {
             // Case B: everything eligible was already shown.
             if history_dups > 0 && unused == 0 {
                 if filter.auto_reset_history_on_exhaustion {
                     let after = reset_history(db, filter, currently_displayed_ids)?;
+                    // `after` counts ON-DISK unused photos only. A reset
+                    // that requeued nothing may still have cleared the
+                    // history of evicted/no-row photos, making them
+                    // newly eligible API photos: fetch again (once, with
+                    // a fresh attempt budget) instead of conflating
+                    // zero-on-disk-requeue with an exhausted pool. Only
+                    // a second zero-requeue reset in the same refill is
+                    // the exhausted small pool (see the deck path): keep
+                    // the caller's quiet period instead of re-sweeping
+                    // every rotation.
+                    if after == 0 {
+                        if !did_zero_reset_retry {
+                            did_zero_reset_retry = true;
+                            attempts = 0;
+                            history_dups = 0;
+                            consecutive_queue_dups = 0;
+                            queue_dups_total = 0;
+                            continue;
+                        }
+                        return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+                    }
                     return Ok(RefillOutcome::FilterExhaustedAndReset {
                         unused_count: after,
                     });
@@ -789,6 +1909,14 @@ async fn refill_queue_limited<T: PhotoTransport>(
             });
         }
         if api_rejections >= MAX_API_REJECTIONS {
+            return Ok(RefillOutcome::RetryCapReached {
+                unused_count: unused,
+            });
+        }
+        // Same explicit bound as the deck path (attempts already bound this
+        // loop, but the local-failure skip-set gets its own cap value rather
+        // than depending on attempt accounting staying aligned).
+        if local_failures >= MAX_LOCAL_FAILURES {
             return Ok(RefillOutcome::RetryCapReached {
                 unused_count: unused,
             });
@@ -826,8 +1954,11 @@ async fn refill_queue_limited<T: PhotoTransport>(
                 PhotoApiError::NoPhotos
                 | PhotoApiError::InvalidParameters
                 | PhotoApiError::UnexpectedStatus(_)
-                | PhotoApiError::Json(_),
+                | PhotoApiError::Json(_)
+                | PhotoApiError::Rejected(_),
             ) => {
+                // A rejected photo/URL (including unsafe id/URL validation at the client
+                // boundary): this photo is unusable, the API itself is fine.
                 api_rejections += 1;
                 continue;
             }
@@ -840,8 +1971,38 @@ async fn refill_queue_limited<T: PhotoTransport>(
             continue;
         }
 
+        if skipped_ids.contains(&meta.id) {
+            // Held (or rejected earlier in this refill): do not download it again. A held
+            // skip is NOT an API rejection: the API answered fine with a photo we already
+            // know is unusable, so it must not count toward MAX_API_REJECTIONS (that cap
+            // exists for API-side rejections). The refill is still bounded by
+            // MAX_REFILL_ATTEMPTS above (`attempts` was already incremented for this
+            // request), so held skips cannot spin forever either.
+            continue;
+        }
+
+        // Every non-unique classification below is a duplicate of a cached
+        // photo (by id): its album/featured metadata must still follow the
+        // freshly fetched response, exactly like the deck path's
+        // already-on-disk arm (`refresh_cached_photo_metadata` above).
+        // Without this, a reclassified cached photo keeps its stale
+        // album/featured forever: it never counts as new under the filter
+        // it actually belongs to now. The UPDATE is a no-op when no cache
+        // row exists (blacklist/orientation decided from the response).
+        let refresh_dup_metadata = |meta: &ApiPhotoResponse| -> PhotoApiResult<()> {
+            let conn = db.lock();
+            refresh_cached_photo_metadata(
+                &conn,
+                &meta.id,
+                &meta.album_slug,
+                &meta.album_url,
+                meta.featured,
+            )?;
+            Ok(())
+        };
         match classify(db, &meta, filter, currently_displayed_ids)? {
             CandidateStatus::AlreadyInUnusedQueue => {
+                refresh_dup_metadata(&meta)?;
                 consecutive_queue_dups += 1;
                 queue_dups_total += 1;
                 // Small album (< 5 photos): every unseen photo is already queued on disk.
@@ -855,11 +2016,13 @@ async fn refill_queue_limited<T: PhotoTransport>(
                 continue;
             }
             CandidateStatus::AlreadyInHistory => {
+                refresh_dup_metadata(&meta)?;
                 consecutive_queue_dups = 0;
                 history_dups += 1;
                 continue;
             }
             CandidateStatus::Blacklisted | CandidateStatus::OrientationMismatch => {
+                refresh_dup_metadata(&meta)?;
                 consecutive_queue_dups = 0;
                 continue;
             }
@@ -878,6 +2041,7 @@ async fn refill_queue_limited<T: PhotoTransport>(
             max_cache_bytes,
             currently_displayed_ids,
             &mut downloads,
+            max_downloads,
         )
         .await?
         {
@@ -885,7 +2049,29 @@ async fn refill_queue_limited<T: PhotoTransport>(
             DownloadStep::RateLimited => return Ok(RefillOutcome::RateLimitedOrBackedOff),
             DownloadStep::Offline => return Ok(RefillOutcome::Offline),
             DownloadStep::Rejected { .. } => {
+                // Record like the deck path so a twice-rejected photo is held back from
+                // later refills (both paths), and skip it for the rest of this refill.
+                let _ = note_rejection(app_data_dir, &meta.id);
+                skipped_ids.insert(meta.id.clone());
                 api_rejections += 1;
+                continue;
+            }
+            DownloadStep::BudgetExhausted => {
+                return Ok(RefillOutcome::DailyLimitReached {
+                    unused_count: unused,
+                });
+            }
+            DownloadStep::LocalFailure => {
+                // Local promotion/filesystem failure for this candidate only: skip
+                // it for the rest of this refill and keep refilling others instead
+                // of aborting via `?`. Attempts already counted bound the loop.
+                local_failures += 1;
+                tracing::warn!(
+                    id = %meta.id,
+                    local_failures,
+                    "skipping photo after local promotion failure; continuing refill"
+                );
+                skipped_ids.insert(meta.id.clone());
                 continue;
             }
         }
@@ -1073,6 +2259,69 @@ mod tests {
         assert!(row.file_present && row.last_shown_at.is_none());
         assert!(dir.0.join("wallpapers/photos/p0.jpg").exists());
         assert!(!dir.0.join("wallpapers/photos/p0.jpg.part").exists());
+    }
+
+    #[tokio::test]
+    async fn kept_replacement_is_reused_instead_of_redownloading() {
+        let dir = TempDir::new();
+        let db = new_db();
+        let photos_dir = dir.0.join("wallpapers/photos");
+        std::fs::create_dir_all(&photos_dir).unwrap();
+        let jpeg = make_jpeg(64, 48);
+        // Non-reusable zero-byte final leftover + a secured kept replacement whose size
+        // matches the API byte count exactly.
+        std::fs::write(photos_dir.join("kept1.jpg"), b"").unwrap();
+        std::fs::write(kept_part_path(&photos_dir, "kept1"), &jpeg).unwrap();
+        // Any image download at all would fail the test (the transport returns JSON).
+        let (t, counters) = fake(
+            |_| HttpResponse::json(500, "{}"),
+            b"should-not-be-downloaded".to_vec(),
+        );
+        let client = PhotoApiClient::new(&t);
+        let limiter = SlidingRateLimiter::new();
+        let meta = ApiPhotoResponse {
+            id: "kept1".into(),
+            album_slug: "alpha".into(),
+            album_url: "https://iantruongphotography.com/album/alpha".into(),
+            image_url: "https://photos-api.iantruongphotography.com/v1/images/kept1".into(),
+            width: Some(64),
+            height: Some(48),
+            bytes: jpeg.len() as u64,
+            featured: false,
+            fallback_used: false,
+        };
+        let mut downloads = 0usize;
+        let step = download_and_cache_photo(
+            &client,
+            &limiter,
+            &db,
+            &dir.0,
+            &photos_dir,
+            &meta,
+            1 << 30,
+            &[],
+            &mut downloads,
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(step, DownloadStep::Cached { .. }));
+        assert_eq!(
+            counters.images.load(Ordering::SeqCst),
+            0,
+            "kept replacement must be promoted, not re-downloaded"
+        );
+        assert_eq!(
+            downloads, 0,
+            "kept reuse spends no network fetch and must not charge the download budget"
+        );
+        assert_eq!(std::fs::read(photos_dir.join("kept1.jpg")).unwrap(), jpeg);
+        assert!(!kept_part_path(&photos_dir, "kept1").exists());
+        // The sweep must not delete a kept replacement either (other-photo case covered
+        // by the .kept suffix never matching the `.jpg.part` sweep).
+        std::fs::write(kept_part_path(&photos_dir, "other"), &jpeg).unwrap();
+        sweep_stale_parts(&photos_dir).await;
+        assert!(kept_part_path(&photos_dir, "other").exists());
     }
 
     #[tokio::test]
@@ -1638,17 +2887,48 @@ mod tests {
     }
 
     #[test]
+    fn effective_budget_preserves_cached_floor_over_backlog() {
+        // The caller's budget carries the floor `max(remaining,
+        // 3 - cached)`; backlog subtraction must exempt the floor
+        // portion or >= 3 unpersisted charges on a capped day would
+        // zero the budget and deadlock the backlog flush (which only
+        // runs on a successful fetch the zeroed gate blocks).
+        let saved = UNPERSISTED_DOWNLOADS.lock().clone();
+        let set_backlog = |n: u32| {
+            let (day, count) = &mut *UNPERSISTED_DOWNLOADS.lock();
+            *day = local_day();
+            *count = n;
+        };
+        set_backlog(5);
+        // Capped day, nothing cached: budget is exactly the floor (3).
+        assert_eq!(effective_max_downloads_with_floor(3, 0), 3);
+        // Larger budget: ordinary subtraction wins above the floor.
+        assert_eq!(effective_max_downloads_with_floor(10, 0), 5);
+        // Floor portion is capped by the caller's budget.
+        assert_eq!(effective_max_downloads_with_floor(2, 1), 2);
+        assert_eq!(effective_max_downloads_with_floor(0, 0), 0);
+        // With >= 3 cached there is no floor to preserve.
+        assert_eq!(effective_max_downloads_with_floor(10, 3), 5);
+        set_backlog(20);
+        assert_eq!(effective_max_downloads_with_floor(10, 5), 0);
+        assert_eq!(effective_max_downloads_with_floor(3, 0), 3);
+        *UNPERSISTED_DOWNLOADS.lock() = saved;
+    }
+
+    #[test]
     fn refill_threshold_is_two() {
         assert!(needs_refill(0) && needs_refill(2));
         assert!(!needs_refill(3));
     }
 
     #[tokio::test]
-    async fn invalid_filter_slugs_are_an_error() {
+    async fn invalid_filter_slugs_match_nothing_without_fetching() {
         let dir = TempDir::new();
         let db = new_db();
         let (t, counters) = fake(|_| HttpResponse::json(500, ""), vec![]);
-        let err = refill_queue(
+        // Supplied-but-invalid slugs (incl. the Albums-with-none-enabled sentinel) match
+        // nothing: no fetch, no widening to all photos, no error.
+        let out = refill_queue(
             &t,
             &SlidingRateLimiter::new(),
             &db,
@@ -1658,8 +2938,8 @@ mod tests {
             &[],
         )
         .await
-        .unwrap_err();
-        assert!(matches!(err, PhotoApiError::InvalidFilter(_)));
+        .unwrap();
+        assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
         assert_eq!(counters.json.load(Ordering::SeqCst), 0);
     }
 
@@ -1838,6 +3118,110 @@ mod tests {
         }
         assert_eq!(pass2.len(), 6);
         assert!(!pass2.contains(&displayed[0]));
+    }
+
+    #[tokio::test]
+    async fn empty_deck_with_reset_requeueing_nothing_is_small_pool_not_reset() {
+        // eligible == 0, unused == 0, auto-reset on: the reset requeues
+        // nothing, so the outcome is the exhausted small pool (quiet
+        // period), not FilterExhaustedAndReset { 0 } (which re-sweeps and
+        // re-resets on every rotation forever).
+        let dir = TempDir::new();
+        let db = new_db();
+        let transport = FnTransport(|url: &str, _q: &[(&str, &str)]| {
+            if url == crate::API_PHOTOS_URL {
+                Ok(HttpResponse::json(
+                    200,
+                    r#"{"items":[],"fallbackUsed":false,"nextCursor":null}"#,
+                ))
+            } else {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: make_jpeg(8, 8),
+                    retry_after: None,
+                })
+            }
+        });
+        let out = refill_queue_with_deck(
+            &transport,
+            &SlidingRateLimiter::new(),
+            &db,
+            &dir.0,
+            &filter(&[]),
+            1 << 30,
+            &[],
+            usize::MAX,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+    }
+
+    #[tokio::test]
+    async fn reset_requeueing_nothing_with_assignment_only_eligible_is_small_pool_not_reset() {
+        // Eligible > 0 (the deck photo counts as eligible: the caller's
+        // displayed snapshot is empty), but the history reset requeues
+        // nothing because `monitor_assignments` preserves the assigned
+        // photo's history inside the reset. That zero-requeue reset is
+        // the exhausted small pool (quiet period), not
+        // FilterExhaustedAndReset { 0 } (which would re-sweep/re-reset
+        // every rotation) — exactly like the eligible == 0 guard.
+        let dir = TempDir::new();
+        let db = new_db();
+        let (t, _) = deck_api(|_| 1);
+        let f = filter(&[]);
+        let _ = deck_refill(&t, &db, &dir.0, &f, &[]).await;
+        mark_photo_shown(&mut db.lock(), "d0").unwrap();
+        db.lock()
+            .execute(
+                "INSERT INTO monitor_assignments (monitor_id, source_json, current_photo_id, updated_at) \
+                 VALUES (?1, ?2, ?3, 0)",
+                rusqlite::params!["m1", "{}", "d0"],
+            )
+            .unwrap();
+        let out = deck_refill(&t, &db, &dir.0, &f, &[]).await;
+        assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+    }
+
+    #[tokio::test]
+    async fn random_refill_zero_requeue_reset_retries_fetching_api_photos() {
+        // History holds only an EVICTED photo (cache row gone): every
+        // random fetch classifies AlreadyInHistory until attempts run
+        // out, the reset clears that history but requeues zero ON-DISK
+        // photos. That zero-requeue reset must not be conflated with an
+        // exhausted pool: the same photo is now newly eligible from the
+        // API and the retry fetches/downloads it.
+        let dir = TempDir::new();
+        let db = new_db();
+        seed_shown(&db, &dir.0, &["old1"], "a", 100);
+        {
+            let conn = db.lock();
+            conn.execute("DELETE FROM photos_cache WHERE id = 'old1'", [])
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(dir.0.join("wallpapers/photos/old1.jpg"));
+        let img = make_jpeg(64, 48);
+        let (t, _counters) = fake(
+            |_| HttpResponse::json(200, &meta_json("old1", "a", 64, 48, 100)),
+            img,
+        );
+        let out = refill_queue(
+            &t,
+            &SlidingRateLimiter::new(),
+            &db,
+            &dir.0,
+            &filter(&[]),
+            1 << 30,
+            &[],
+        )
+        .await
+        .unwrap();
+        // The retry downloaded old1 (now the single unused photo; every
+        // further fetch is a queue dup of it) instead of reporting the
+        // exhausted small pool at zero.
+        assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 1 });
+        assert_eq!(unused_count(&db, &filter(&[])).unwrap(), 1);
     }
 
     #[tokio::test]

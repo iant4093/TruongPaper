@@ -43,9 +43,18 @@ use truongpaper_renderer::{
 use truongpaper_scenescript::CursorEventKind;
 use truongpaper_we_formats::WeVirtualFileSystem;
 
-/// Frame interval used for `fps_cap = "display_native"` (Tauri reports no refresh rate) and
+/// Fallback frame rate for `fps_cap = "display_native"` when the display rate is unknown and
 /// for invalid values.
 pub const DEFAULT_FPS: u32 = 60;
+/// Sane range for a display-native rate: below 24 Hz is not a display mode worth pacing to,
+/// above 480 Hz no panel reports one.
+pub const MIN_NATIVE_FPS: u32 = 24;
+pub const MAX_NATIVE_FPS: u32 = 480;
+/// Stack for the render thread and the scene-load worker: scene loading and SceneScript run
+/// deep recursion there, and the default 8 MiB (2 MiB on Windows) stack overflows on scenes
+/// whose scripts recurse, killing the process. The photo decode worker runs no scripts and
+/// keeps the default.
+pub const SCRIPT_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// Longest sleep while nothing animates. The render thread blocks on the host's change signal
 /// ([`WallpaperHost::wait_for_change`]); this timeout only covers state that has no signal
 /// (display sleep, platform window notifications).
@@ -55,6 +64,30 @@ const RETRY_WAIT: Duration = Duration::from_millis(50);
 /// Safety-net refresh of the shared monitor geometry; real changes arrive as display
 /// notifications (`take_changed`) which invalidate the cache immediately.
 const GEOMETRY_REFRESH: Duration = Duration::from_secs(15);
+/// First retry delay for displays whose surface creation failed during a rebuild; doubled
+/// on each still-partial retry up to [`PARTIAL_RETRY_MAX`].
+const PARTIAL_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const PARTIAL_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Next partial-rebuild retry delay: double the current one, capped.
+fn next_partial_retry_delay(current: Duration) -> Duration {
+    (current * 2).min(PARTIAL_RETRY_MAX)
+}
+
+/// Photo-decode retry delay for the `attempt`-th consecutive failure (0-based):
+/// the same 2 s doubling-to-30 s schedule as [`next_partial_retry_delay`], so a
+/// permanently corrupt photo backs off (2, 4, 8, 16, 30, 30...) instead of
+/// re-decoding and warning every [`PARTIAL_RETRY_INITIAL`] forever. The attempt
+/// counter resets on a successful decode (see `finish_photo`).
+fn photo_retry_delay(attempt: u32) -> Duration {
+    let mut delay = PARTIAL_RETRY_INITIAL;
+    // Four doublings reach the cap (2 -> 4 -> 8 -> 16 -> 30); further attempts
+    // stay capped, so never iterate more than that.
+    for _ in 0..attempt.min(4) {
+        delay = next_partial_retry_delay(delay);
+    }
+    delay
+}
 /// Age after which other threads re-query the shared monitor list.
 const LIVE_MONITORS_TTL: Duration = Duration::from_secs(5);
 /// Largest offscreen scene target edge.
@@ -122,6 +155,35 @@ pub fn span_unsupported(active: &ActiveRuntime) -> bool {
     )
 }
 
+/// The runtime one display renders in span mode: the span source's runtime when span mode is
+/// on, the source runtime is span-eligible (photo / scene) and this display's own runtime does
+/// not keep it per-display (Web / Video / Application stay on their own display); otherwise
+/// the display's own runtime.
+pub fn spanned_runtime<'a>(
+    span_on: bool,
+    own: Option<&'a MonitorRuntime>,
+    span_rt: Option<&'a MonitorRuntime>,
+) -> Option<&'a MonitorRuntime> {
+    if display_is_spanned(span_on, own, span_rt) {
+        span_rt
+    } else {
+        own
+    }
+}
+
+/// `true` when `own`'s display draws the span source's runtime (see [`spanned_runtime`]): span
+/// mode on, the span source eligible, and this display not pinned to its own window. A display
+/// with no runtime yet spans once the source is eligible.
+pub fn display_is_spanned(
+    span_on: bool,
+    own: Option<&MonitorRuntime>,
+    span_rt: Option<&MonitorRuntime>,
+) -> bool {
+    span_on
+        && span_rt.is_some_and(|rt| rt.active.span_eligible())
+        && !own.is_some_and(|rt| span_unsupported(&rt.active))
+}
+
 /// Emits [`EVENT_WALLPAPER_LOADED`] (also used by the webview manager once a page is up).
 pub fn emit_loaded(app: &AppHandle, monitor_id: &str, wallpaper_id: Option<String>) {
     emit_json(
@@ -144,6 +206,23 @@ pub fn hotplug_restore_ids(old: &[String], new: &[String]) -> Vec<String> {
     out
 }
 
+/// Size of the union of `geoms` in logical points (one consistent space on every
+/// platform: macOS lays displays out in points, so a per-monitor-scaled physical
+/// rect mixes spaces — each origin is points × its own scale — and unions wrongly).
+fn logical_union_size(geoms: &[MonitorGeometry]) -> (f64, f64) {
+    let min_x = geoms.iter().map(|g| g.logical.x).fold(f64::MAX, f64::min);
+    let min_y = geoms.iter().map(|g| g.logical.y).fold(f64::MAX, f64::min);
+    let max_x = geoms
+        .iter()
+        .map(|g| g.logical.x + g.logical.width)
+        .fold(f64::MIN, f64::max);
+    let max_y = geoms
+        .iter()
+        .map(|g| g.logical.y + g.logical.height)
+        .fold(f64::MIN, f64::max);
+    ((max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+}
+
 /// Largest pixel size a photo may be displayed at: the biggest display, or the union canvas
 /// in span mode. Photos are decoded no larger than this (plus headroom).
 pub fn photo_display_cap(geoms: &[MonitorGeometry], span: bool) -> (u32, u32) {
@@ -151,34 +230,102 @@ pub fn photo_display_cap(geoms: &[MonitorGeometry], span: bool) -> (u32, u32) {
         return (1920, 1080);
     }
     if span && geoms.len() > 1 {
-        let min_x = geoms
+        if cfg!(target_os = "windows") {
+            // Windows lays displays out in physical pixels (one virtual-screen
+            // space), so the physical union is already one consistent space.
+            let min_x = geoms
+                .iter()
+                .map(|g| i64::from(g.physical.0))
+                .min()
+                .unwrap_or(0);
+            let min_y = geoms
+                .iter()
+                .map(|g| i64::from(g.physical.1))
+                .min()
+                .unwrap_or(0);
+            let max_x = geoms
+                .iter()
+                .map(|g| i64::from(g.physical.0) + i64::from(g.physical.2))
+                .max()
+                .unwrap_or(0);
+            let max_y = geoms
+                .iter()
+                .map(|g| i64::from(g.physical.1) + i64::from(g.physical.3))
+                .max()
+                .unwrap_or(0);
+            return (
+                u32::try_from(max_x - min_x).unwrap_or(u32::MAX).max(1),
+                u32::try_from(max_y - min_y).unwrap_or(u32::MAX).max(1),
+            );
+        }
+        // Everywhere else (macOS in particular) the span canvas lives in logical
+        // points (see `span_transform`): union those rects, then scale the canvas
+        // by the sharpest display's own scale so no spanned slice is decoded
+        // below its native resolution. Unioning the per-monitor-scaled physical
+        // rects instead mixed spaces and under-capped the decode.
+        let (w, h) = logical_union_size(geoms);
+        let scale_of = |physical: u32, logical: f64| {
+            if logical > 0.0 {
+                let s = f64::from(physical) / logical;
+                if s.is_finite() && s > 0.0 {
+                    return s;
+                }
+            }
+            1.0
+        };
+        let sx = geoms
             .iter()
-            .map(|g| i64::from(g.physical.0))
-            .min()
-            .unwrap_or(0);
-        let min_y = geoms
+            .map(|g| scale_of(g.physical.2, g.logical.width))
+            .fold(1.0f64, f64::max);
+        let sy = geoms
             .iter()
-            .map(|g| i64::from(g.physical.1))
-            .min()
-            .unwrap_or(0);
-        let max_x = geoms
-            .iter()
-            .map(|g| i64::from(g.physical.0) + i64::from(g.physical.2))
-            .max()
-            .unwrap_or(0);
-        let max_y = geoms
-            .iter()
-            .map(|g| i64::from(g.physical.1) + i64::from(g.physical.3))
-            .max()
-            .unwrap_or(0);
-        return (
-            u32::try_from(max_x - min_x).unwrap_or(u32::MAX).max(1),
-            u32::try_from(max_y - min_y).unwrap_or(u32::MAX).max(1),
-        );
+            .map(|g| scale_of(g.physical.3, g.logical.height))
+            .fold(1.0f64, f64::max);
+        let cap = |v: f64| (v.round().clamp(1.0, f64::from(u32::MAX)) as u32).max(1);
+        return (cap(w * sx), cap(h * sy));
     }
     geoms.iter().fold((1, 1), |acc, g| {
         (acc.0.max(g.physical.2), acc.1.max(g.physical.3))
     })
+}
+
+/// The span canvas size scenes see as `engine.screenResolution`: the union of the
+/// displays in the one consistent span space (logical points off Windows, where
+/// the physical union is divided by the span source's scale as before).
+pub fn span_canvas_size(geoms: &[MonitorGeometry]) -> Option<[f32; 2]> {
+    if geoms.len() <= 1 {
+        return None;
+    }
+    if cfg!(target_os = "windows") {
+        let (w, h) = photo_display_cap(geoms, true);
+        let scale = span_source_monitor(geoms)
+            .and_then(|id| geoms.iter().find(|g| g.id == id))
+            .and_then(|g| {
+                (g.logical.width > 0.0)
+                    .then_some((f64::from(g.physical.2) / g.logical.width) as f32)
+            })
+            .unwrap_or(1.0);
+        return Some(scene_monitor_size(w, h, scale));
+    }
+    let (w, h) = logical_union_size(geoms);
+    Some([w.round() as f32, h.round() as f32])
+}
+
+/// The span canvas size a display's own scene job must load against: the union
+/// canvas only when this display actually draws spanned (the same
+/// [`display_is_spanned`] gate the frame draw uses). A display drawn unspanned
+/// (its own pinned runtime, or no eligible span source) loads its scene at its
+/// own size, so scripts sizing from `screenResolution` never lay out against a
+/// union canvas they are not drawn on.
+pub fn display_span_size(
+    span_on: bool,
+    own: Option<&MonitorRuntime>,
+    span_rt: Option<&MonitorRuntime>,
+    geoms: &[MonitorGeometry],
+) -> Option<[f32; 2]> {
+    display_is_spanned(span_on, own, span_rt)
+        .then(|| span_canvas_size(geoms))
+        .flatten()
 }
 
 /// What the render loop has seen since its last full pass, to decide whether it can go back to
@@ -196,6 +343,23 @@ pub struct IdleState {
     /// The minute turned while a photo caption shows the clock: it must be redrawn, paused or
     /// not.
     pub clock_ticked: bool,
+    /// Scene diagnostics are still pending (a deferred clear, or a scene whose
+    /// settle snapshot has not been emitted): skipping would strand them
+    /// until the next unrelated host change.
+    pub diagnostics_pending: bool,
+    /// A scene was newly blocked by the fault ledger since the last pass:
+    /// skipping would strand the blocked scene (its `fail_scene` never runs)
+    /// until the next unrelated host change.
+    pub fault_blocked: bool,
+    /// A webview preview decode is deferred until its reveal window opens
+    /// (`sync_content` saw `can_show_preview` false and did not submit):
+    /// skipping would strand it — the reveal expiry is wall-clock only, no
+    /// host change ever reopens the gate for it.
+    pub preview_retry_pending: bool,
+    /// A failed photo decode's paced retry came due: skipping would strand
+    /// the retry (its due time is wall-clock only, no host change reopens
+    /// the gate for it).
+    pub photo_retry_due: bool,
 }
 
 /// `true` when the pass can be skipped entirely (no snapshot clone, no settings lookups).
@@ -207,6 +371,10 @@ pub fn can_skip_idle_pass(s: IdleState) -> bool {
         && !s.platform_event
         && !s.photo_ready
         && !s.clock_ticked
+        && !s.diagnostics_pending
+        && !s.fault_blocked
+        && !s.preview_retry_pending
+        && !s.photo_retry_due
 }
 
 /// The current minute while some display's caption shows the clock (`None` otherwise); the
@@ -267,9 +435,11 @@ pub fn pick_present_mode(
     wgpu::PresentMode::Fifo
 }
 
-/// `Some(current)` when there are diagnostics and they differ from what was last emitted.
+/// `Some(current)` when diagnostics differ from what was last emitted — including an
+/// empty `current` when `last_sent` was non-empty: the empty list is the clear signal,
+/// and suppressing it stranded the previous scene's messages in the UI forever.
 pub fn diagnostics_to_emit(current: &[String], last_sent: &[String]) -> Option<Vec<String>> {
-    (!current.is_empty() && current != last_sent).then(|| current.to_vec())
+    (current != last_sent).then(|| current.to_vec())
 }
 
 /// Next restart delay: 1s, 2s, 4s ... capped at [`MAX_BACKOFF`].
@@ -363,9 +533,39 @@ impl FaultLedger {
     pub fn take_newly_blocked(&mut self) -> Vec<String> {
         std::mem::take(&mut self.fresh)
     }
+
+    /// Scene keys whose block expired since the last call (entries
+    /// removed): the render loop reloads a monitor still showing the
+    /// blocked failure for such a key instead of leaving the failure
+    /// card up until the next generation change. `blocked_at` already
+    /// reads expired blocks as unblocked; this only *reports* the
+    /// transition once (and prunes the stale entry).
+    pub fn take_expired_blocks(&mut self) -> Vec<String> {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .blocked
+            .iter()
+            .filter(|(_, t)| now.saturating_duration_since(**t) >= FAULT_BLOCK_FOR)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &expired {
+            self.blocked.remove(key);
+        }
+        expired
+    }
 }
 
 static SCENE_FAULTS: Mutex<Option<FaultLedger>> = Mutex::new(None);
+
+/// Renderer-live diagnostics snapshot for the panic path: per monitor, its
+/// pending `diag_clear` wallpaper and its live scene's wallpaper, refreshed
+/// by `MonitorRenderer::mark_current` every pass. When the render thread
+/// panics, the monitors (and their pending clears / still-live previous
+/// scenes) are dropped by the unwind before the supervisor can read them;
+/// the host snapshot alone knows only the *current* host runtime, so the
+/// supervisor merges this snapshot's clears into its panic emits.
+static RENDERER_DIAG_SNAPSHOT: Mutex<Vec<(String, Option<Option<String>>, Option<String>)>> =
+    Mutex::new(Vec::new());
 
 fn with_faults<R>(f: impl FnOnce(&mut FaultLedger) -> R) -> R {
     f(SCENE_FAULTS.lock().get_or_insert_with(FaultLedger::default))
@@ -373,6 +573,17 @@ fn with_faults<R>(f: impl FnOnce(&mut FaultLedger) -> R) -> R {
 
 fn scene_blocked(desc: &SceneDescriptor) -> bool {
     with_faults(|l| l.is_blocked(&scene_key(desc)))
+}
+
+/// Drops a removed monitor incarnation's panic-path snapshot entry (see
+/// [`RENDERER_DIAG_SNAPSHOT`]): a kept/carried monitor's entry is refreshed
+/// by `mark_current` every pass, but a dropped monitor never marks again,
+/// so its stale pending-clear/live-scene pair would otherwise linger until
+/// the next panic consumed it (emitting a clear for a gone display).
+fn prune_renderer_diag_snapshot(monitor_id: &str) {
+    RENDERER_DIAG_SNAPSHOT
+        .lock()
+        .retain(|(id, _, _)| id != monitor_id);
 }
 
 /// Pixel size of the host scene target: finite, within `1..=MAX_SCENE_TARGET_DIMENSION`.
@@ -491,17 +702,47 @@ pub fn is_span_mode(mode: &str) -> bool {
 // Pure helpers (unit tested)
 // ---------------------------------------------------------------------------------------------
 
-/// Frames per second for `AppSettings::fps_cap` (`30 | 60 | 120 | "display_native"`).
-pub fn fps_for_cap(fps_cap: &serde_json::Value) -> u32 {
-    match fps_cap.as_u64() {
-        Some(v @ (30 | 60 | 120)) => v as u32,
+/// Display-native frame rate for a measured refresh rate: rounded and clamped to
+/// [`MIN_NATIVE_FPS`]..=[`MAX_NATIVE_FPS`]. Unknown or invalid rates fall back to
+/// [`DEFAULT_FPS`].
+pub fn native_fps(refresh_rate_hz: Option<f64>) -> u32 {
+    match refresh_rate_hz {
+        Some(rate) if rate.is_finite() && rate > 0.0 => {
+            (rate.round() as u32).clamp(MIN_NATIVE_FPS, MAX_NATIVE_FPS)
+        }
         _ => DEFAULT_FPS,
     }
 }
 
+/// Frames per second for `AppSettings::fps_cap` (`30 | 60 | 120 | "display_native"`), with an
+/// optional measured display refresh rate for the native cap. Tauri's monitor API reports no
+/// refresh rate, so the render loop passes the OS-reported rate of the primary display;
+/// explicit numeric caps always win over it.
+pub fn fps_for_cap_with_rate(fps_cap: &serde_json::Value, refresh_rate_hz: Option<f64>) -> u32 {
+    match fps_cap.as_u64() {
+        Some(v @ (30 | 60 | 120)) => v as u32,
+        _ if fps_cap.as_str() == Some("display_native") => native_fps(refresh_rate_hz),
+        _ => DEFAULT_FPS,
+    }
+}
+
+/// Frames per second for `AppSettings::fps_cap` without a display rate (native falls back to
+/// [`DEFAULT_FPS`]).
+pub fn fps_for_cap(fps_cap: &serde_json::Value) -> u32 {
+    fps_for_cap_with_rate(fps_cap, None)
+}
+
+/// Frame interval for `AppSettings::fps_cap` with an optional display refresh rate.
+pub fn frame_interval_with_rate(
+    fps_cap: &serde_json::Value,
+    refresh_rate_hz: Option<f64>,
+) -> Duration {
+    Duration::from_secs_f64(1.0 / f64::from(fps_for_cap_with_rate(fps_cap, refresh_rate_hz)))
+}
+
 /// Frame interval for `AppSettings::fps_cap`.
 pub fn frame_interval(fps_cap: &serde_json::Value) -> Duration {
-    Duration::from_secs_f64(1.0 / f64::from(fps_for_cap(fps_cap)))
+    frame_interval_with_rate(fps_cap, None)
 }
 
 /// A connected monitor in the coordinate spaces the desktop host needs.
@@ -516,30 +757,125 @@ pub struct MonitorGeometry {
 
 /// Display notifications can be emitted without any drawable geometry change. Recreating
 /// windows in response to those notifications exposes the blank AppKit backing between frames.
+/// A known surface set shrinking to empty is a real change, though: every display left, so
+/// the surfaces must be torn down (an empty next must not short-circuit to "unchanged" or
+/// the dead renderer/window is retained and an identical reconnect reuses it). Display
+/// sleep re-enumerates on wake, and the rebuild path restores from there.
 pub fn surface_geometry_changed(current: &[MonitorGeometry], next: &[MonitorGeometry]) -> bool {
-    !next.is_empty()
-        && (current.len() != next.len()
-            || current.iter().any(|old| !next.iter().any(|new| old == new)))
+    (next.is_empty() && !current.is_empty())
+        || (!next.is_empty()
+            && (current.len() != next.len()
+                || current.iter().any(|old| !next.iter().any(|new| old == new))))
 }
 
-static LIVE_CACHE: Mutex<Option<(Instant, Vec<crate::commands::monitor::LiveMonitor>)>> =
-    parking_lot::const_mutex(None);
+/// `(stored-at, list, generation, store-seq)` — the generation stamp is what a TTL
+/// hit must match: an entry stored before the last invalidation must never
+/// be trusted on TTL alone, because the invalidation that bumped the
+/// generation clears the cache under the lock *after* bumping, so a reader
+/// that loaded the new generation and then locked the cache before the
+/// clearer did would otherwise resurrect the pre-change list. The store-seq
+/// bumps once per fresh query store, so a TTL hit provably returns the
+/// *same* enumeration (Smart Pause confirmations must key on it: two reads
+/// of one cached snapshot are not two enumerations).
+static LIVE_CACHE: Mutex<
+    Option<(
+        Instant,
+        Vec<crate::commands::monitor::LiveMonitor>,
+        u64,
+        u64,
+    )>,
+> = parking_lot::const_mutex(None);
+static LIVE_CACHE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Generation of the shared monitor list, bumped by every invalidation. A
+/// query captures it at start: if it changed while the query ran, the query
+/// straddles a display notification, so its list (and its store) must not
+/// resurrect the pre-invalidation state the invalidation just cleared.
+static LIVE_CACHE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The monitor list, queried at most once per [`LIVE_MONITORS_TTL`] and shared by the render
 /// loop, the webview manager and Smart Pause (each query hops to the main thread).
 pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::LiveMonitor> {
-    if let Some((at, list)) = LIVE_CACHE.lock().as_ref() {
-        if at.elapsed() < LIVE_MONITORS_TTL {
-            return list.clone();
+    live_monitors_cached_stamped(app).0
+}
+
+/// [`live_monitors_cached`] with the cache entry's store sequence: TTL hits
+/// return the same sequence, a fresh query store bumps it. Callers needing
+/// *distinct enumerations* (Smart Pause's partial-list confirmation) key on
+/// the sequence changing, never on two reads agreeing.
+pub fn live_monitors_cached_stamped(
+    app: &AppHandle,
+) -> (Vec<crate::commands::monitor::LiveMonitor>, u64) {
+    use std::sync::atomic::Ordering;
+    'outer: loop {
+        let mut generation;
+        {
+            let cache = LIVE_CACHE.lock();
+            // Re-read the generation under the cache lock: an invalidation
+            // bumps it before taking this lock to clear, so the generation
+            // read here orders against the clear — a stamp mismatch means
+            // the entry predates the last display change and must not be
+            // TTL-trusted (fall through and re-query instead).
+            generation = LIVE_CACHE_GENERATION.load(Ordering::Acquire);
+            if let Some((at, list, stamp, seq)) = cache.as_ref() {
+                if *stamp == generation && at.elapsed() < LIVE_MONITORS_TTL {
+                    return (list.clone(), *seq);
+                }
+            }
         }
+        // Timestamped by query *start*, stored only when no newer-started
+        // query has landed meanwhile: two concurrent queries could otherwise
+        // store out of order (the slower, older query overwriting the fresher
+        // list with a later timestamp and extending its TTL).
+        let started = Instant::now();
+        let list = live_monitors(app);
+        let mut cache = LIVE_CACHE.lock();
+        let current = LIVE_CACHE_GENERATION.load(Ordering::Acquire);
+        if current != generation {
+            // Invalidated while this query ran: its list may predate the
+            // display change. Return a newer cached list if one landed
+            // under the *current* generation; otherwise re-query under the
+            // new generation instead of returning (or storing) this stale
+            // one.
+            if let Some((_at, cached, _stamp, seq)) = cache
+                .as_ref()
+                .filter(|(at, _, stamp, _)| *stamp == current && at.elapsed() < LIVE_MONITORS_TTL)
+            {
+                let cached = (cached.clone(), *seq);
+                drop(cache);
+                return cached;
+            }
+            drop(cache);
+            continue 'outer;
+        }
+        if cache.as_ref().is_none_or(|(at, ..)| *at <= started) {
+            let seq = LIVE_CACHE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            *cache = Some((started, list.clone(), generation, seq));
+            return (list, seq);
+        }
+        // A newer-started query already landed: return ITS list, never the
+        // older list this call just queried — unless an invalidation since
+        // that store bumped the generation (its stamp is now stale) or the
+        // entry's TTL has since elapsed (its query start may be arbitrarily
+        // old by the time this call returns), in which case re-query under
+        // the new generation / fresh TTL window. Generation and TTL are
+        // rechecked here, at return time, not just at store time above.
+        {
+            let (at, _, stamp, _) = cache.as_ref().expect("newer cache entry");
+            if *stamp != LIVE_CACHE_GENERATION.load(Ordering::Acquire)
+                || at.elapsed() >= LIVE_MONITORS_TTL
+            {
+                drop(cache);
+                continue 'outer;
+            }
+        }
+        let entry = cache.as_ref().expect("newer cache entry");
+        return (entry.1.clone(), entry.3);
     }
-    let list = live_monitors(app);
-    *LIVE_CACHE.lock() = Some((Instant::now(), list.clone()));
-    list
 }
 
 /// Forgets the shared monitor list (a display notification arrived).
 pub fn invalidate_live_monitors() {
+    LIVE_CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     *LIVE_CACHE.lock() = None;
 }
 
@@ -556,6 +892,15 @@ pub fn monitor_geometries(app: &AppHandle) -> Vec<MonitorGeometry> {
             }
         })
         .collect()
+}
+
+/// The primary display's measured refresh rate in Hz, when the OS reports one
+/// (`NSScreen::maximumFramesPerSecond` on macOS, `EnumDisplaySettingsW` on Windows).
+/// Tauri's monitor API carries no refresh rate, so `monitors_list` uses this for its
+/// `refresh_rate_hz` field instead of a hardcoded guess. Blocks briefly (the macOS query
+/// hops to the main thread) — callers on async threads should use `spawn_blocking`.
+pub fn primary_refresh_hz(app: &AppHandle, geoms: &[MonitorGeometry]) -> Option<f64> {
+    platform::DesktopSurfaces::primary_refresh_hz(app, geoms)
 }
 
 /// Height of the primary display in logical points (the monitor at the Quartz origin), needed
@@ -935,6 +1280,20 @@ mod platform {
         static WINDOWS: RefCell<Vec<(String, Retained<NSWindow>)>> = const { RefCell::new(Vec::new()) };
     }
     static OBSERVER_STARTED: AtomicBool = AtomicBool::new(false);
+    /// Bumped on every `create_except` dispatch and again when its caller times out
+    /// waiting: a dispatched-but-unrun closure whose token no longer matches
+    /// no-ops instead of creating desktop windows nobody owns (the caller already
+    /// returned empty surfaces and may have torn down / retried without them).
+    static CREATE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// The dispatch generation currently armed as "abandoned unless the
+    /// caller receives": set to the generation before the caller waits,
+    /// cleared back to 0 only when the caller actually receives the
+    /// surfaces. A closure that already sent therefore decides ownership
+    /// deterministically in the wake window instead of racing the
+    /// timeout path's store, and a timeout (token left set) is
+    /// distinguished from a newer dispatch's generation bump.
+    static CREATE_ABANDONED_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
     static SCREENS_CHANGED: AtomicBool = AtomicBool::new(false);
     static SPACE_CHANGED: AtomicBool = AtomicBool::new(false);
 
@@ -999,11 +1358,33 @@ mod platform {
             instance: &Arc<wgpu::Instance>,
             geoms: &[MonitorGeometry],
         ) -> Vec<SurfaceTarget> {
+            self.create_except(app, instance, geoms, &[])
+        }
+
+        /// Creates windows/surfaces for every display except those in `keep`, whose
+        /// existing windows stay untouched (their surfaces stay valid in the caller's
+        /// kept renderers, exactly like the Windows layer). Returns surfaces for the
+        /// new windows only.
+        fn create_except(
+            &mut self,
+            app: &AppHandle,
+            instance: &Arc<wgpu::Instance>,
+            geoms: &[MonitorGeometry],
+            keep: &[String],
+        ) -> Vec<SurfaceTarget> {
             let (tx, rx) = mpsc::channel();
             let instance = Arc::clone(instance);
+            let keep_ids: Vec<String> = keep.to_vec();
             let monitors: Vec<(String, ScreenRect)> =
                 geoms.iter().map(|g| (g.id.clone(), g.logical)).collect();
+            let generation = CREATE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
             let dispatched = app.run_on_main_thread(move || {
+                // Timed out (or superseded by a newer dispatch) before running:
+                // create nothing — unstaged windows would leak on the desktop.
+                if CREATE_GENERATION.load(Ordering::SeqCst) != generation {
+                    let _ = tx.send(Vec::new());
+                    return;
+                }
                 let Some(mtm) = MainThreadMarker::new() else {
                     let _ = tx.send(Vec::new());
                     return;
@@ -1018,7 +1399,21 @@ mod platform {
                         }
                     });
                 }
-                close_all_windows();
+                // Windows of kept displays stay open (their surfaces live on in the
+                // caller's kept renderers); every other existing window closes, as
+                // `create` has always done. A kept id with no matching screen below
+                // is closed here too instead of leaking in `WINDOWS`.
+                let existing: Vec<(String, Retained<NSWindow>)> =
+                    WINDOWS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+                let mut retained: Vec<(String, Retained<NSWindow>)> = Vec::new();
+                for (id, window) in existing {
+                    if keep_ids.contains(&id) && monitors.iter().any(|(mid, _)| mid == &id) {
+                        retained.push((id, window));
+                    } else {
+                        window.orderOut(None);
+                        window.close();
+                    }
+                }
                 let primary_h = NSScreen::screens(mtm)
                     .iter()
                     .next()
@@ -1036,7 +1431,7 @@ mod platform {
                     .collect();
                 let ids = match_screens_to_monitors(&quartz, &monitors);
                 let mut out = Vec::new();
-                let mut keep = Vec::new();
+                let mut created: Vec<(String, Retained<NSWindow>)> = Vec::new();
                 for ((display_id, window), id) in windows.into_iter().zip(ids) {
                     let Some(monitor_id) = id else {
                         tracing::warn!("display {display_id} has no matching monitor id; skipped");
@@ -1044,31 +1439,170 @@ mod platform {
                         window.close();
                         continue;
                     };
+                    // Kept display: the existing window (in `retained`) keeps drawing
+                    // through its existing surface; discard the duplicate window
+                    // created for this screen and return no surface for it.
+                    if keep_ids.contains(&monitor_id)
+                        && retained.iter().any(|(rid, _)| rid == &monitor_id)
+                    {
+                        window.orderOut(None);
+                        window.close();
+                        continue;
+                    }
                     let scale = window.backingScaleFactor().max(1.0);
                     let f = window.frame();
                     let width = (f.size.width * scale).round().max(1.0) as u32;
                     let height = (f.size.height * scale).round().max(1.0) as u32;
                     let keep_id = monitor_id.clone();
                     match surface_for_window(&instance, &window) {
-                        Ok(surface) => out.push(SurfaceTarget {
-                            monitor_id,
-                            surface,
-                            width,
-                            height,
-                            scale_factor: scale as f32,
-                        }),
-                        Err(err) => tracing::warn!("desktop surface for {monitor_id}: {err}"),
+                        Ok(surface) => {
+                            out.push(SurfaceTarget {
+                                monitor_id,
+                                surface,
+                                width,
+                                height,
+                                scale_factor: scale as f32,
+                            });
+                            created.push((keep_id, window));
+                        }
+                        Err(err) => {
+                            // No surface, no renderer: close the window instead of keeping an
+                            // orphaned blank desktop window with no owner.
+                            tracing::warn!("desktop surface for {monitor_id}: {err}");
+                            window.orderOut(None);
+                            window.close();
+                        }
                     }
-                    keep.push((keep_id, window));
                 }
-                WINDOWS.with(|w| w.borrow_mut().extend(keep));
-                let _ = tx.send(out);
+                if CREATE_GENERATION.load(Ordering::SeqCst) != generation {
+                    // Superseded while creating: close what was made and put the
+                    // retained (kept) windows back, instead of staging surfaces
+                    // for a caller that already timed out and moved on.
+                    for (_, window) in created {
+                        window.orderOut(None);
+                        window.close();
+                    }
+                    WINDOWS.with(|w| {
+                        let mut slot = w.borrow_mut();
+                        slot.extend(retained);
+                    });
+                    let _ = tx.send(Vec::new());
+                    return;
+                }
+                WINDOWS.with(|w| {
+                    let mut slot = w.borrow_mut();
+                    slot.extend(retained);
+                    slot.extend(created);
+                });
+                // Recheck after staging: a timeout/supersede landing between
+                // the check above and this send must not hand surfaces to a
+                // caller that already moved on — close the staged windows
+                // immediately and report nothing (kept windows stay staged).
+                if CREATE_GENERATION.load(Ordering::SeqCst) != generation {
+                    WINDOWS.with(|w| {
+                        let mut slot = w.borrow_mut();
+                        let mut kept = Vec::new();
+                        for (id, window) in slot.drain(..) {
+                            if out.iter().any(|t| t.monitor_id == id) {
+                                window.orderOut(None);
+                                window.close();
+                            } else {
+                                kept.push((id, window));
+                            }
+                        }
+                        *slot = kept;
+                    });
+                    let _ = tx.send(Vec::new());
+                    return;
+                }
+                // Track the created windows by monitor id (they are staged in
+                // the WINDOWS registry above, generation-tagged by this
+                // closure's token) so a stale-after-send can recover and
+                // close exactly them.
+                let staged_ids: Vec<String> = out.iter().map(|t| t.monitor_id.clone()).collect();
+                let send_failed = tx.send(out).is_err();
+                // Close the staged windows only when nobody took the
+                // surfaces: the send failed (receiver gone), or this
+                // dispatch's own caller timed out and abandoned them.
+                // The abandonment token is armed *before* the caller waits
+                // (`CREATE_ABANDONED_GENERATION` = this generation, set
+                // pre-wait below) and cleared by the caller only when it
+                // actually receives the surfaces, so the wake window
+                // between this send and the caller's timeout is decided
+                // deterministically: poll the token until the caller
+                // either takes the surfaces (token cleared) or times out
+                // (generation bumped by the timeout path, token left set).
+                // A *newer dispatch's* generation bump alone must not close
+                // them: the send succeeded and the waiting caller takes
+                // them (clearing the token) before any newer dispatch can
+                // run on the same (render) thread.
+                let abandoned = if send_failed {
+                    true
+                } else {
+                    let poll_deadline = std::time::Instant::now() + Duration::from_secs(12);
+                    loop {
+                        if CREATE_ABANDONED_GENERATION.load(Ordering::SeqCst) != generation {
+                            break false; // caller received and cleared it
+                        }
+                        if CREATE_GENERATION.load(Ordering::SeqCst) != generation {
+                            break true; // caller timed out (past the 10 s wait)
+                        }
+                        if std::time::Instant::now() >= poll_deadline {
+                            break true; // caller never took them
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                if abandoned {
+                    WINDOWS.with(|w| {
+                        let mut slot = w.borrow_mut();
+                        let mut kept = Vec::new();
+                        for (id, window) in slot.drain(..) {
+                            if staged_ids.contains(&id) {
+                                window.orderOut(None);
+                                window.close();
+                            } else {
+                                kept.push((id, window));
+                            }
+                        }
+                        *slot = kept;
+                    });
+                }
             });
             if let Err(err) = dispatched {
                 tracing::warn!("could not reach the main thread for desktop windows: {err}");
                 return Vec::new();
             }
-            rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default()
+            // Arm the abandonment token *before* waiting: the closure's
+            // post-send check polls it (see above), so it must already
+            // name this generation while the send is in flight. Receiving
+            // clears it; timing out leaves it set.
+            CREATE_ABANDONED_GENERATION.store(generation, Ordering::SeqCst);
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(out) => {
+                    // Took the surfaces: disarm the token for this
+                    // generation so the closure's wake-window poll sees
+                    // ownership transferred and keeps the windows.
+                    let _ = CREATE_ABANDONED_GENERATION.compare_exchange(
+                        generation,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                    out
+                }
+                Err(_) => {
+                    // Invalidate the still-queued closure (generation token above):
+                    // it must not create desktop windows after this timeout.
+                    // The abandonment token stays armed (set pre-wait) so a
+                    // closure that already sent its surfaces (into the channel
+                    // buffer) knows this caller never took them — unlike a
+                    // newer dispatch's bump, which leaves ownership with the
+                    // render thread.
+                    CREATE_GENERATION.fetch_add(1, Ordering::SeqCst);
+                    Vec::new()
+                }
+            }
         }
 
         /// `true` once after display hotplug / resolution / scale changes.
@@ -1076,8 +1610,11 @@ mod platform {
             SCREENS_CHANGED.swap(false, Ordering::SeqCst)
         }
 
-        /// macOS recreates every window on a geometry change.
-        pub const KEEPS_UNCHANGED_WINDOWS: bool = false;
+        /// macOS keeps the window of a display whose geometry did not change (like
+        /// Windows): `create_except` leaves kept windows (and their surfaces) alone
+        /// and only recreates the rest, so a partial retry never tears down the
+        /// displays that did come up.
+        pub const KEEPS_UNCHANGED_WINDOWS: bool = true;
 
         /// Notifications alone never require new windows on macOS.
         pub fn take_rebuild_required(&mut self) -> bool {
@@ -1089,10 +1626,9 @@ mod platform {
             app: &AppHandle,
             instance: &Arc<wgpu::Instance>,
             geoms: &[MonitorGeometry],
-            _keep: &[String],
+            keep: &[String],
         ) -> Vec<SurfaceTarget> {
-            self.teardown(app);
-            self.create(app, instance, geoms)
+            self.create_except(app, instance, geoms, keep)
         }
 
         pub fn pump(&mut self) {}
@@ -1120,6 +1656,73 @@ mod platform {
         pub fn teardown(&mut self, app: &AppHandle) {
             let _ = app.run_on_main_thread(close_all_windows);
         }
+
+        /// Releases the desktop window of one display (call after dropping its surface, e.g.
+        /// when its renderer setup failed: no orphan blank window may survive).
+        pub fn teardown_monitor(&mut self, app: &AppHandle, monitor_id: &str) {
+            let monitor_id = monitor_id.to_string();
+            let _ = app.run_on_main_thread(move || {
+                WINDOWS.with(|w| {
+                    let mut w = w.borrow_mut();
+                    if let Some(pos) = w.iter().position(|(id, _)| *id == monitor_id) {
+                        let (_, window) = w.remove(pos);
+                        window.orderOut(None);
+                        window.close();
+                    }
+                });
+            });
+        }
+
+        /// The primary display's maximum frame rate (`NSScreen::maximumFramesPerSecond`),
+        /// matched by rect when possible. Queried on the main thread, like `create`.
+        pub fn primary_refresh_hz(app: &AppHandle, geoms: &[MonitorGeometry]) -> Option<f64> {
+            let (tx, rx) = mpsc::channel();
+            let target = geoms
+                .iter()
+                .find(|g| g.logical.x.abs() < 0.5 && g.logical.y.abs() < 0.5)
+                .or_else(|| geoms.first())
+                .map(|g| g.logical);
+            let dispatched = app.run_on_main_thread(move || {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    let _ = tx.send(None);
+                    return;
+                };
+                let screens = NSScreen::screens(mtm);
+                // Screen frames are Cocoa (bottom-left); the target rect is Quartz
+                // (top-left), so match on the converted rect — origin.y included, or a
+                // display stacked above/below the primary could match the wrong screen.
+                let primary_h = screens.iter().next().map_or(0.0, |s| s.frame().size.height);
+                let picked = target
+                    .and_then(|t| {
+                        screens.iter().find(|s| {
+                            let f = s.frame();
+                            let q = truongpaper_platform::cursor::cocoa_rect_to_quartz(
+                                ScreenRect::new(
+                                    f.origin.x,
+                                    f.origin.y,
+                                    f.size.width,
+                                    f.size.height,
+                                ),
+                                primary_h,
+                            );
+                            (q.x - t.x).abs() <= 2.0
+                                && (q.y - t.y).abs() <= 2.0
+                                && (q.width - t.width).abs() <= 2.0
+                                && (q.height - t.height).abs() <= 2.0
+                        })
+                    })
+                    .or_else(|| screens.iter().next());
+                let hz = picked.and_then(|s| {
+                    let hz = s.maximumFramesPerSecond() as f64;
+                    (hz > 0.0).then_some(hz)
+                });
+                let _ = tx.send(hz);
+            });
+            if dispatched.is_err() {
+                return None;
+            }
+            rx.recv_timeout(Duration::from_secs(10)).ok().flatten()
+        }
     }
 }
 
@@ -1127,7 +1730,7 @@ mod platform {
 mod platform {
     use super::{MonitorGeometry, SurfaceTarget};
     use std::num::NonZeroIsize;
-    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::mpsc::{channel, Receiver, TryRecvError};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tauri::AppHandle;
@@ -1135,21 +1738,78 @@ mod platform {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     /// How often the surface windows are checked against their display's rectangle.
     const POSITION_CHECK_EVERY: Duration = Duration::from_secs(1);
 
+    /// A watcher thread alive at least this long counts as stable: only its
+    /// death resets the respawn backoff (see `watcher_started_at`).
+    const WATCHER_STABLE_RUN: Duration = Duration::from_secs(30);
+
+    /// Whether `hwnd` is a live window owned by this process. `IsWindow` alone is not
+    /// enough before destroying or reparenting a handle: a destroyed surface window's
+    /// handle can be recycled by an unrelated window (another app's, or a later window
+    /// of ours), and acting on the recycled handle would destroy/reparent a foreign
+    /// window. The owning pid plus the surface class name (`GetClassNameW` must match
+    /// the class surfaces are created with) separate our surfaces from recycled
+    /// handles: a same-process foreign window (another window of ours reusing the
+    /// handle) has a different class, and another process's window fails the pid.
+    fn window_is_ours(hwnd: HWND) -> bool {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        // SAFETY: read-only handle queries; any handle value is accepted.
+        unsafe {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid != GetCurrentProcessId() {
+                return false;
+            }
+            let mut class_buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut class_buf);
+            if len <= 0 {
+                return false;
+            }
+            let len = (len as usize).min(class_buf.len());
+            let expected: Vec<u16> = "TruongPaperWallpaperSurface".encode_utf16().collect();
+            &class_buf[..len] == expected.as_slice()
+        }
+    }
+
     pub struct DesktopSurfaces {
-        /// Monitor id, window, and the display rectangle (virtual screen) it must cover.
-        hwnds: Vec<(String, HWND, RECT)>,
-        events: Receiver<DesktopLifecycleEvent>,
+        /// Monitor id, window, the display rectangle (virtual screen) it must cover, and
+        /// whether it is intentionally hidden (the drift repair in `pump` re-attaches with
+        /// `WS_VISIBLE`, so hidden windows must be re-hidden after a repair).
+        hwnds: Vec<(String, HWND, RECT, bool)>,
+        /// Lifecycle-event receiver; `None` while the watcher thread is dead (spawn
+        /// failed or it exited) and a supervised respawn is pending (see
+        /// `watcher_retry_at`).
+        events: Option<Receiver<DesktopLifecycleEvent>>,
+        /// Owner token for the running watcher: dropping it (with this struct)
+        /// stops the watcher promptly even at a stable topology.
+        watcher_owner: Option<win_desktop::DesktopLifecycleWatcher>,
+        /// When the next watcher respawn is due; the backoff doubles up to 30 s.
+        watcher_retry_at: Option<Instant>,
+        watcher_backoff: Duration,
+        /// When the currently running watcher was spawned: the backoff only
+        /// resets after a watcher that stayed alive for
+        /// [`WATCHER_STABLE_RUN`] dies — an early death keeps growing the
+        /// backoff toward the 30 s cap instead of respawn-looping at 1 s.
+        watcher_started_at: Option<Instant>,
         /// `TaskbarCreated` arrived: every window must be attached to the new desktop.
         explorer_restarted: bool,
         last_position_check: Instant,
         /// A surface window was found destroyed or detached by the periodic check: report a
         /// change so the render loop rebuilds (see [`Self::take_rebuild_required`]).
         lost_found: bool,
+        /// Handles from the last successful `setup_desktop_layer`, for drift repair in `pump`
+        /// (parent/layered/order checks need them; a fresh lookup costs a window message).
+        desktop: Option<win_desktop::DesktopHandles>,
+        /// When the cached handles were last refreshed after going stale (throttles the
+        /// re-lookup `pump` does when a repair fails against dead handles).
+        last_handle_refresh: Option<Instant>,
     }
 
     unsafe extern "system" fn surface_wndproc(
@@ -1164,15 +1824,32 @@ mod platform {
     impl DesktopSurfaces {
         pub fn new() -> Self {
             let (tx, rx) = channel();
-            if let Err(error) = win_desktop::spawn_desktop_lifecycle_watcher(tx) {
-                tracing::warn!("desktop lifecycle watcher not started: {error}");
-            }
+            // A failed spawn must not strand the (now sender-less) receiver: supervision
+            // in `take_changed` respawns the watcher with backoff instead of leaving
+            // Explorer/display-change detection dead for the whole session.
+            let (events, watcher_owner, watcher_retry_at) =
+                match win_desktop::spawn_desktop_lifecycle_watcher_owned(tx) {
+                    Ok(owner) => (Some(rx), Some(owner), None),
+                    Err(error) => {
+                        tracing::warn!(
+                            "desktop lifecycle watcher not started ({error}); will retry"
+                        );
+                        (None, None, Some(Instant::now() + Duration::from_secs(1)))
+                    }
+                };
+            let watcher_started_at = watcher_owner.as_ref().map(|_| Instant::now());
             Self {
                 hwnds: Vec::new(),
-                events: rx,
+                events,
+                watcher_owner,
+                watcher_retry_at,
+                watcher_backoff: Duration::from_secs(1),
+                watcher_started_at,
                 explorer_restarted: false,
                 last_position_check: Instant::now(),
                 lost_found: false,
+                desktop: None,
+                last_handle_refresh: None,
             }
         }
 
@@ -1200,13 +1877,18 @@ mod platform {
             geoms: &[MonitorGeometry],
             keep: &[String],
         ) -> Vec<SurfaceTarget> {
-            self.hwnds.retain(|(id, hwnd, _)| {
+            self.hwnds.retain(|(id, hwnd, _, _)| {
                 if keep.contains(id) {
                     return true;
                 }
-                // SAFETY: windows created by this thread in `create`.
-                unsafe {
-                    let _ = DestroyWindow(*hwnd);
+                // SAFETY: windows created by this thread in `create` — but a handle
+                // whose window died behind our back may have been recycled by a
+                // foreign window; only ever destroy handles still owned by this
+                // process (the entry is dropped either way).
+                if window_is_ours(*hwnd) {
+                    unsafe {
+                        let _ = DestroyWindow(*hwnd);
+                    }
                 }
                 false
             });
@@ -1217,22 +1899,116 @@ mod platform {
         /// back (its desktop layer went away): every window must be created again.
         pub fn take_rebuild_required(&mut self) -> bool {
             let restarted = std::mem::take(&mut self.explorer_restarted);
-            // SAFETY: read-only checks of window handles.
-            let lost = self.hwnds.iter().any(|(_, hwnd, _)| unsafe {
+            // The pid+class gate first: a recycled foreign HWND is still a live
+            // window for raw `IsWindow`, so without the gate it would read as
+            // present and only be reparented/destroyed by later repairs. A
+            // foreign handle must force the full rebuild (whose recreation drops
+            // the entry without touching the foreign window).
+            let foreign = self
+                .hwnds
+                .iter()
+                .any(|(_, hwnd, _, _)| !window_is_ours(*hwnd));
+            if foreign {
+                self.lost_found = true;
+            }
+            // SAFETY: read-only checks of window handles. A `GetParent`
+            // Err (no parent / dead handle) is detached, i.e. lost — our
+            // windows are always parented to the desktop layer, so
+            // treating Err as fine left a detached window unrebuilt.
+            let lost = self.hwnds.iter().any(|(_, hwnd, _, _)| unsafe {
                 !IsWindow(Some(*hwnd)).as_bool()
-                    || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
+                    || GetParent(*hwnd).map_or(true, |p| !IsWindow(Some(p)).as_bool())
             });
-            restarted || lost
+            let rebuild = restarted || lost || foreign;
+            if rebuild {
+                // Consumed: the caller recreates every window from this verdict, so
+                // a sticky `lost_found` must not fire a second spurious rebuild on
+                // the next pass. Losses found *during* that recreation (`create_except`
+                // sets it again for kept windows it could not attach) still surface.
+                self.lost_found = false;
+            }
+            rebuild
+        }
+
+        /// Whether the handles cached at creation no longer name live windows (Explorer
+        /// recreated its desktop layer — on 24H2 a fresh `WorkerW` — under our windows).
+        /// `IsWindow` alone is not enough: a destroyed desktop handle can be recycled
+        /// by an unrelated window, which reads as live while naming the wrong window.
+        /// Each non-null handle must still be a window of its expected class
+        /// (`Progman` / `WorkerW` / `SHELLDLL_DefView`) owned by the same process as
+        /// the others (Explorer's pid — the three desktop windows are siblings there,
+        /// never ours), so a recycled foreign handle and a mixed-generation set both
+        /// read as stale instead of verifying repairs against the wrong windows.
+        fn desktop_handles_stale(&self) -> bool {
+            let Some(d) = self.desktop.as_ref() else {
+                return false;
+            };
+            // SAFETY: read-only handle queries; any handle value is accepted.
+            unsafe {
+                let handles: [(HWND, &str); 3] = [
+                    (d.progman, "Progman"),
+                    (d.worker_w, "WorkerW"),
+                    (d.shell_dll_defview, "SHELLDLL_DefView"),
+                ];
+                let mut owner_pid: u32 = 0;
+                for (hwnd, class) in handles {
+                    if hwnd.0.is_null() {
+                        continue;
+                    }
+                    if !IsWindow(Some(hwnd)).as_bool() {
+                        return true;
+                    }
+                    let mut pid: u32 = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid == 0 || (owner_pid != 0 && pid != owner_pid) {
+                        return true;
+                    }
+                    owner_pid = pid;
+                    let mut class_buf = [0u16; 64];
+                    let len = GetClassNameW(hwnd, &mut class_buf);
+                    if len <= 0 {
+                        return true;
+                    }
+                    let len = (len as usize).min(class_buf.len());
+                    let expected: Vec<u16> = class.encode_utf16().collect();
+                    if &class_buf[..len] != expected.as_slice() {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+
+        /// Re-looks-up Explorer's desktop handles (throttled): repairs in `pump` verify
+        /// against the cached handles, so a recreated desktop layer must replace them or
+        /// every later repair keeps failing against the dead set.
+        fn refresh_desktop_handles(&mut self) {
+            if self
+                .last_handle_refresh
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            {
+                return;
+            }
+            self.last_handle_refresh = Some(Instant::now());
+            // SAFETY: plain Win32 window lookups on this (render) thread.
+            if let Some(fresh) = unsafe { win_desktop::setup_desktop_layer() } {
+                self.desktop = Some(fresh);
+            }
         }
 
         fn create_except(
             &mut self,
             _app: &AppHandle,
             instance: &Arc<wgpu::Instance>,
-            _geoms: &[MonitorGeometry],
+            geoms: &[MonitorGeometry],
             keep: &[String],
         ) -> Vec<SurfaceTarget> {
             let mut out = Vec::new();
+            // Whether every kept window re-attached and every new window
+            // was created+attached in this call: only then are pre-existing
+            // lost verdicts superseded (cleared at the end). Any failure
+            // below clears this, so a real loss still surfaces.
+            let mut reattach_clean = true;
             // SAFETY: Win32 window creation on this (render) thread, which also pumps its
             // messages in `pump`; handles are destroyed in `teardown`.
             unsafe {
@@ -1240,6 +2016,7 @@ mod platform {
                     tracing::warn!("Progman/WorkerW not found; desktop renderer not attached");
                     return out;
                 };
+                self.desktop = Some(desktop);
                 let hinstance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
                 let class_name = w!("TruongPaperWallpaperSurface");
                 let wc = WNDCLASSEXW {
@@ -1251,15 +2028,88 @@ mod platform {
                 };
                 // Fails harmlessly when the class is already registered (re-creation).
                 RegisterClassExW(&wc);
-                for m in win_desktop::enumerate_monitors_win32() {
-                    let r = m.monitor_rect;
-                    if keep.contains(&m.monitor_id) {
+                // Caller geoms are authoritative (ids + rects): enumerate
+                // only to reconcile each caller display with its GDI
+                // device (by stable id, else by physical rect — the
+                // enumerated `monitor_id` is the GDI device name, which
+                // renumbers on reconnect). Re-enumerating as the source
+                // of truth created surfaces for displays the caller did
+                // not ask for (and missed ones it did).
+                let enumerated = win_desktop::enumerate_monitors_win32();
+                for geom in geoms {
+                    let r = RECT {
+                        left: geom.physical.0,
+                        top: geom.physical.1,
+                        right: geom.physical.0 + geom.physical.2 as i32,
+                        bottom: geom.physical.1 + geom.physical.3 as i32,
+                    };
+                    let Some(m) = enumerated.iter().find(|m| {
+                        m.monitor_id == geom.id
+                            || (m.monitor_rect.left == r.left
+                                && m.monitor_rect.top == r.top
+                                && m.monitor_rect.right == r.right
+                                && m.monitor_rect.bottom == r.bottom)
+                    }) else {
+                        reattach_clean = false;
+                        continue;
+                    };
+                    let m_id = &geom.id;
+                    if keep.contains(m_id) {
                         // Still drawing: only follow the desktop layer if it moved.
-                        if let Some((_, hwnd, rect)) =
-                            self.hwnds.iter_mut().find(|(id, _, _)| *id == m.monitor_id)
+                        if let Some(index) =
+                            self.hwnds.iter().position(|(id, _, _, _)| *id == *m_id)
                         {
-                            win_desktop::attach_hwnd_to_desktop(*hwnd, &desktop, r);
-                            *rect = r;
+                            let hwnd = self.hwnds[index].1;
+                            let hidden = self.hwnds[index].3;
+                            // Pid+class (`window_is_ours`) cannot tell a kept
+                            // window from a just-created surface window of this
+                            // same loop reusing its handle value: a kept HWND
+                            // colliding with another monitor's live surface
+                            // entry is not this monitor's window to reparent.
+                            let collides_with_surface = self
+                                .hwnds
+                                .iter()
+                                .any(|(id, h, _, _)| id != m_id && h.0 == hwnd.0);
+                            if !window_is_ours(hwnd) || collides_with_surface {
+                                // Dead (or recycled/colliding) handle: never reparent
+                                // it. Force a full rebuild, whose recreation drops
+                                // the entry without touching the foreign window.
+                                self.lost_found = true;
+                                self.explorer_restarted = true;
+                                reattach_clean = false;
+                                continue;
+                            }
+                            if win_desktop::attach_hwnd_to_desktop(hwnd, &desktop, r) {
+                                // Only a verified attach may record the new rect / re-hide:
+                                // recording a failed one left the window elsewhere while the
+                                // drift repair believed it in place.
+                                self.hwnds[index].2 = r;
+                                // Attach forces WS_VISIBLE: re-hide windows that are hidden on
+                                // purpose (macOS's own wallpaper showing through).
+                                if hidden {
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
+                                }
+                            } else {
+                                tracing::warn!(
+                                    "keeping window of {} failed to attach to the desktop",
+                                    m.monitor_id
+                                );
+                                // Surface the failure so the render loop rebuilds instead of
+                                // trusting this window again (`lost_found` wakes it,
+                                // `explorer_restarted` makes the rebuild a full one).
+                                self.lost_found = true;
+                                self.explorer_restarted = true;
+                                reattach_clean = false;
+                            }
+                        } else {
+                            // A kept display with no retained window was not
+                            // re-attached by this recreation. Like the other
+                            // kept-window failures above, surface it as a lost
+                            // surface (full rebuild) instead of trusting the
+                            // missing window again next pass.
+                            self.lost_found = true;
+                            self.explorer_restarted = true;
+                            reattach_clean = false;
                         }
                         continue;
                     }
@@ -1278,14 +2128,17 @@ mod platform {
                         Some(hinstance.into()),
                         None,
                     ) else {
+                        reattach_clean = false;
                         continue;
                     };
                     if !win_desktop::attach_hwnd_to_desktop(hwnd, &desktop, r) {
                         let _ = DestroyWindow(hwnd);
+                        reattach_clean = false;
                         continue;
                     }
-                    self.hwnds.push((m.monitor_id.clone(), hwnd, r));
                     let Some(raw) = NonZeroIsize::new(hwnd.0 as isize) else {
+                        let _ = DestroyWindow(hwnd);
+                        reattach_clean = false;
                         continue;
                     };
                     let mut handle = wgpu::rwh::Win32WindowHandle::new(raw);
@@ -1314,29 +2167,126 @@ mod platform {
                         }
                     };
                     match instance.create_surface_unsafe(target) {
-                        Ok(surface) => out.push(SurfaceTarget {
-                            monitor_id: m.monitor_id.clone(),
-                            surface,
-                            width: width as u32,
-                            height: height as u32,
-                            scale_factor,
-                        }),
+                        Ok(surface) => {
+                            // Duplicate-HWND guard for newly created surfaces
+                            // too (the kept path checks its retained handle
+                            // against the surfaces; this side was unchecked):
+                            // a recycled handle value equal to a retained
+                            // entry's would leave two entries owning one HWND.
+                            // Drop this surface/window and force a rebuild,
+                            // whose recreation drops the stale entry without
+                            // touching this window again.
+                            if self.hwnds.iter().any(|(_, h, _, _)| h.0 == hwnd.0) {
+                                drop(surface);
+                                let _ = DestroyWindow(hwnd);
+                                self.lost_found = true;
+                                self.explorer_restarted = true;
+                                reattach_clean = false;
+                                continue;
+                            }
+                            // Only windows with a live surface are retained: an orphaned
+                            // visible desktop window with no owner must never survive.
+                            self.hwnds.push((m_id.clone(), hwnd, r, false));
+                            out.push(SurfaceTarget {
+                                monitor_id: m_id.clone(),
+                                surface,
+                                width: width as u32,
+                                height: height as u32,
+                                scale_factor,
+                            });
+                        }
                         Err(err) => {
-                            tracing::warn!("desktop surface for {}: {err}", m.device_name)
+                            tracing::warn!("desktop surface for {}: {err}", m.device_name);
+                            let _ = DestroyWindow(hwnd);
+                            reattach_clean = false;
                         }
                     }
                 }
+            }
+            // A fully clean recreation (every kept window re-attached, every
+            // new window created and attached) supersedes lost verdicts
+            // recorded before it: clear them so the next pass does not
+            // rebuild pointlessly. Failures above set the flags and clear
+            // `reattach_clean`, so they still surface.
+            if reattach_clean {
+                self.lost_found = false;
+                self.explorer_restarted = false;
             }
             out
         }
 
         /// `true` after explorer.exe restarted (TaskbarCreated) or the display topology changed.
+        ///
+        /// Also supervises the lifecycle watcher thread: if it exited (or its spawn
+        /// failed in `new`), the disconnected receiver is dropped here and a respawn
+        /// is attempted with exponential backoff (1 s doubling to 30 s), so a watcher
+        /// death at login does not disable display/Explorer detection for the session.
+        /// `run_renderer` calls this every loop iteration, which is the supervision
+        /// cadence.
         pub fn take_changed(&mut self) -> bool {
             let mut changed = std::mem::take(&mut self.lost_found);
-            while let Ok(event) = self.events.try_recv() {
-                changed = true;
-                if matches!(event, DesktopLifecycleEvent::ExplorerRestarted) {
-                    self.explorer_restarted = true;
+            let mut watcher_dead = false;
+            loop {
+                let received = match self.events.as_ref() {
+                    Some(rx) => rx.try_recv(),
+                    None => break,
+                };
+                match received {
+                    Ok(event) => {
+                        changed = true;
+                        if matches!(event, DesktopLifecycleEvent::ExplorerRestarted) {
+                            self.explorer_restarted = true;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        // Watcher thread gone (its sender was dropped with it).
+                        watcher_dead = true;
+                        break;
+                    }
+                }
+            }
+            if watcher_dead {
+                self.events = None;
+                self.watcher_owner = None;
+                // Reset the backoff only after a stable run: a watcher that
+                // died young keeps growing it (to the 30 s cap), so a
+                // crash-looping watcher respawns ever more slowly instead
+                // of spinning at the 1 s floor.
+                let stable_run = self
+                    .watcher_started_at
+                    .is_some_and(|at| at.elapsed() >= WATCHER_STABLE_RUN);
+                self.watcher_started_at = None;
+                if stable_run {
+                    self.watcher_backoff = Duration::from_secs(1);
+                } else {
+                    self.watcher_backoff = (self.watcher_backoff * 2).min(Duration::from_secs(30));
+                }
+                self.watcher_retry_at = Some(Instant::now() + self.watcher_backoff);
+            }
+            if self.events.is_none() && self.watcher_retry_at.is_some_and(|at| Instant::now() >= at)
+            {
+                let (tx, rx) = channel();
+                match win_desktop::spawn_desktop_lifecycle_watcher_owned(tx) {
+                    Ok(owner) => {
+                        tracing::info!("desktop lifecycle watcher respawned");
+                        self.watcher_owner = Some(owner);
+                        self.events = Some(rx);
+                        self.watcher_retry_at = None;
+                        self.watcher_started_at = Some(Instant::now());
+                        // No backoff reset here: it resets only once this
+                        // incarnation proves stable (see `watcher_dead`).
+                    }
+                    Err(error) => {
+                        self.watcher_backoff =
+                            (self.watcher_backoff * 2).min(Duration::from_secs(30));
+                        self.watcher_retry_at = Some(Instant::now() + self.watcher_backoff);
+                        tracing::warn!(
+                            "desktop lifecycle watcher respawn failed ({error}); \
+                             retrying in {:?}",
+                            self.watcher_backoff
+                        );
+                    }
                 }
             }
             changed
@@ -1360,10 +2310,16 @@ mod platform {
             self.last_position_check = Instant::now();
             // Something else (a Windows wallpaper or slideshow change on 24H2) can destroy the
             // desktop layer under the windows without any display or Explorer event.
-            // SAFETY: read-only checks of window handles.
-            let lost = self.hwnds.iter().any(|(_, hwnd, _)| unsafe {
-                !IsWindow(Some(*hwnd)).as_bool()
-                    || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
+            // SAFETY: read-only checks of window handles. Ownership by this process is
+            // part of "lost": a recycled handle passes `IsWindow` but is foreign now.
+            let lost = self.hwnds.iter().any(|(_, hwnd, _, _)| {
+                !window_is_ours(*hwnd)
+                    || unsafe {
+                        !IsWindow(Some(*hwnd)).as_bool()
+                            // GetParent Err (detached / dead handle) is lost
+                            // too — see `take_rebuild_required`.
+                            || GetParent(*hwnd).map_or(true, |p| !IsWindow(Some(p)).as_bool())
+                    }
             });
             if lost {
                 // While Explorer is down (crash or restart) there is nothing to rebuild into:
@@ -1378,21 +2334,139 @@ mod platform {
                 }
                 return;
             }
-            for (id, hwnd, rect) in &self.hwnds {
+            // Explorer may have recreated its desktop layer (a new `WorkerW` on 24H2) since
+            // creation: the handles cached then are dead, and every repair below would
+            // verify (and fail) against them forever. Refresh them when stale.
+            if self.desktop_handles_stale() {
+                self.refresh_desktop_handles();
+            }
+            // Raised-layer (24H2) sibling order under Progman must be
+            // DefView -> ... -> hwnd -> ... -> WorkerW (mirrors the platform
+            // crate's verify in `attach_hwnd_to_desktop`, which is crate-private).
+            unsafe fn raised_order_ok(defview: HWND, hwnd: HWND, worker_w: HWND) -> bool {
+                let mut seen_self = false;
+                let mut cur = GetWindow(defview, GW_HWNDNEXT).ok();
+                let mut hops = 0;
+                while let Some(h) = cur {
+                    if h.0.is_null() || hops > 64 {
+                        return false;
+                    }
+                    if h == hwnd {
+                        seen_self = true;
+                    } else if h == worker_w {
+                        return seen_self;
+                    }
+                    hops += 1;
+                    cur = GetWindow(h, GW_HWNDNEXT).ok();
+                }
+                false
+            }
+            let mut repair_failed = false;
+            for (id, hwnd, rect, hidden) in &self.hwnds {
+                // Never reparent/move a handle that is no longer ours (dead, or
+                // recycled by a foreign window): the lost check above rebuilds.
+                if !window_is_ours(*hwnd) {
+                    continue;
+                }
                 // SAFETY: windows created by this thread in `create`.
-                if unsafe { win_desktop::keep_over_monitor(*hwnd, *rect) } {
+                let moved =
+                    unsafe { win_desktop::keep_over_monitor(*hwnd, self.desktop.as_ref(), *rect) };
+                if moved {
                     tracing::info!(
                         "wallpaper window of {id} had moved off its display; moved back"
                     );
+                    // The repair re-attaches with WS_VISIBLE: a window hidden on purpose
+                    // (system wallpaper showing through) must stay hidden, or it would
+                    // repaint its stale surface over Explorer's desktop until the loop's
+                    // next visibility pass. A re-hide that does not take (the window is
+                    // still visible afterwards) is a repair failure, not a success to
+                    // trust: flag it so the loop rebuilds instead.
+                    if *hidden {
+                        let _ = ShowWindow(*hwnd, SW_HIDE);
+                        // SAFETY: read-only query of our own window.
+                        let still_visible = unsafe { IsWindowVisible(*hwnd).as_bool() };
+                        if still_visible {
+                            repair_failed = true;
+                        }
+                    }
                 }
+                // Verify the final state against the expected rect/parent/
+                // order, whichever way the repair returned: a rollback that
+                // restored the parent but left the wrong rect (or wrong
+                // sibling order on the raised layer) previously read as
+                // "already in place" and drifted forever with no rebuild.
+                // SAFETY: read-only queries of our own window.
+                let mismatch = unsafe {
+                    use windows::Win32::Graphics::Gdi::GetWindowRect;
+                    let mut now = RECT::default();
+                    let rect_bad = GetWindowRect(*hwnd, &mut now).is_err() || now != *rect;
+                    let parent_bad = self.desktop.as_ref().is_some_and(|d| {
+                        let target = if d.is_raised_layered_desktop {
+                            d.progman
+                        } else {
+                            d.worker_w
+                        };
+                        // An Err (no parent / dead handle) is a mismatch too:
+                        // treating it as fine left the window unparented forever.
+                        GetParent(*hwnd).map_or(true, |p| p != target)
+                    });
+                    let order_bad = self.desktop.as_ref().is_some_and(|d| {
+                        d.is_raised_layered_desktop
+                            && !raised_order_ok(d.shell_dll_defview, *hwnd, d.worker_w)
+                    });
+                    // Raised-layered (24H2) windows must also still carry
+                    // WS_EX_LAYERED with alpha 255 (set by the attach before
+                    // parenting): parent/order/rect alone accepted a window
+                    // whose layered style was stripped — or whose alpha was
+                    // lowered — leaving it drawn wrong-or-not-at-all with no
+                    // rebuild ever firing.
+                    let layered_bad = self.desktop.as_ref().is_some_and(|d| {
+                        if !d.is_raised_layered_desktop {
+                            return false;
+                        }
+                        if GetWindowLongPtrW(*hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0 {
+                            return true;
+                        }
+                        let mut alpha: u8 = 0;
+                        GetLayeredWindowAttributes(*hwnd, None, Some(&mut alpha), None).is_err()
+                            || alpha != 255
+                    });
+                    // Visibility must match the recorded hidden state: a
+                    // window shown although it should stay hidden (or hidden
+                    // although it should show) drifted from the render loop's
+                    // last visibility decision — a mismatch like any other.
+                    let visible_bad = {
+                        let vis = GetWindowLongPtrW(*hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+                        vis == *hidden
+                    };
+                    rect_bad || parent_bad || order_bad || layered_bad || visible_bad
+                };
+                if mismatch {
+                    repair_failed = true;
+                }
+            }
+            if repair_failed {
+                // Failed repair against (possibly) stale handles: re-look them up so the
+                // next check repairs against the live desktop layer. The
+                // mismatch is also a loss: flag it so the render loop's
+                // rebuild verdict fires (lost_found wakes the loop,
+                // explorer_restarted makes the rebuild a full one) instead
+                // of re-verifying the same drift every pump forever.
+                self.lost_found = true;
+                self.explorer_restarted = true;
+                self.refresh_desktop_handles();
             }
         }
 
         /// Shows or hides the surface window of one display. Hidden, Explorer's desktop
         /// window behind it paints the Windows wallpaper.
         pub fn set_visible(&mut self, _app: &AppHandle, monitor_id: &str, visible: bool) {
-            for (id, hwnd, _) in &self.hwnds {
+            for (id, hwnd, _, hidden) in &mut self.hwnds {
                 if id != monitor_id {
+                    continue;
+                }
+                *hidden = !visible;
+                if !window_is_ours(*hwnd) {
                     continue;
                 }
                 // SAFETY: a window created by this thread in `create`.
@@ -1416,12 +2490,62 @@ mod platform {
         }
 
         pub fn teardown(&mut self, _app: &AppHandle) {
-            for (_, hwnd, _) in self.hwnds.drain(..) {
-                // SAFETY: windows created by this thread in `create`.
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
+            for (_, hwnd, _, _) in self.hwnds.drain(..) {
+                // SAFETY: windows created by this thread in `create` — unless the
+                // handle died and was recycled by a foreign window, which must never
+                // be destroyed (the entry is dropped either way).
+                if window_is_ours(hwnd) {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
                 }
             }
+        }
+
+        /// Destroys the surface window of one display (call after dropping its surface, e.g.
+        /// when its renderer setup failed: no orphan blank window may survive).
+        pub fn teardown_monitor(&mut self, _app: &AppHandle, monitor_id: &str) {
+            self.hwnds.retain(|(id, hwnd, _, _)| {
+                if id != monitor_id {
+                    return true;
+                }
+                // SAFETY: windows created by this thread in `create`, still ours.
+                if window_is_ours(*hwnd) {
+                    unsafe {
+                        let _ = DestroyWindow(*hwnd);
+                    }
+                }
+                false
+            });
+        }
+
+        /// The primary display's current refresh rate (`EnumDisplaySettingsW`).
+        pub fn primary_refresh_hz(_app: &AppHandle, _geoms: &[MonitorGeometry]) -> Option<f64> {
+            use windows::Win32::Graphics::Gdi::{
+                EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+            };
+            let monitors = win_desktop::enumerate_monitors_win32();
+            let monitor = monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .or_else(|| monitors.first())?;
+            let wide: Vec<u16> = monitor
+                .device_name
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut devmode = DEVMODEW::default();
+            // SAFETY: `wide` is a NUL-terminated GDI device name from `enumerate_monitors_win32`
+            // and `devmode` is a valid output struct.
+            let ok = unsafe {
+                EnumDisplaySettingsW(
+                    windows::core::PCWSTR::from_raw(wide.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut devmode,
+                )
+            }
+            .as_bool();
+            (ok && devmode.dmDisplayFrequency > 0).then_some(f64::from(devmode.dmDisplayFrequency))
         }
     }
 }
@@ -1475,12 +2599,33 @@ mod platform {
         pub fn set_visible(&mut self, _app: &AppHandle, _monitor_id: &str, _visible: bool) {}
 
         pub fn teardown(&mut self, _app: &AppHandle) {}
+
+        pub fn teardown_monitor(&mut self, _app: &AppHandle, _monitor_id: &str) {}
+
+        pub fn primary_refresh_hz(_app: &AppHandle, _geoms: &[MonitorGeometry]) -> Option<f64> {
+            None
+        }
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Embedded `.tex` MP4 decoders
 // ---------------------------------------------------------------------------------------------
+
+/// An embedded-video source whose settings/pause dispatch can fail without
+/// taking effect. [`VideoFrameSource::apply_settings`] / `set_paused` return
+/// `()`, so a timed-out dispatch would be indistinguishable from an applied
+/// one and the caller's cache (`SceneState::video_settings` / its paused
+/// state) would never retry it. These tracked variants report whether the
+/// dispatch actually ran; the caller caches only on `true` and retries on
+/// the next sync. (The Windows decoder's calls cannot fail this way and
+/// always report `true`.)
+trait TrackedVideoSource {
+    fn latest_frame(&mut self) -> Option<truongpaper_renderer::VideoFrame>;
+    fn apply_settings_tracked(&mut self, settings: VideoPlaybackSettings) -> bool;
+    fn set_paused_tracked(&mut self, paused: bool) -> bool;
+    fn recycle_frame(&mut self, frame: truongpaper_renderer::VideoFrame);
+}
 
 /// `MacVideoDecoder` as a [`VideoFrameSource`] (BGRA frames, row stride may be padded).
 #[cfg(target_os = "macos")]
@@ -1509,22 +2654,45 @@ impl VideoFrameSource for MacVideoSource {
     }
 
     fn apply_settings(&mut self, settings: VideoPlaybackSettings) {
-        let s = settings.clamped();
-        self.decoder.set_rate(s.speed);
-        self.decoder.set_volume(s.effective_volume());
-        self.decoder.set_muted(s.is_effectively_muted());
+        let _ = self.apply_settings_tracked(settings);
     }
 
     fn set_paused(&mut self, paused: bool) {
-        if paused {
-            self.decoder.pause();
-        } else {
-            self.decoder.play();
-        }
+        let _ = self.set_paused_tracked(paused);
     }
 
     fn recycle_frame(&mut self, frame: truongpaper_renderer::VideoFrame) {
         self.pool = frame.data;
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl TrackedVideoSource for MacVideoSource {
+    fn latest_frame(&mut self) -> Option<truongpaper_renderer::VideoFrame> {
+        <Self as VideoFrameSource>::latest_frame(self)
+    }
+
+    fn apply_settings_tracked(&mut self, settings: VideoPlaybackSettings) -> bool {
+        let s = settings.clamped();
+        // Every call is attempted (a timeout restores the decoder's previous
+        // value for that one, so a retry re-asserts all three); applied only
+        // when all three main-queue dispatches actually ran.
+        let rate = self.decoder.set_rate(s.speed);
+        let volume = self.decoder.set_volume(s.effective_volume());
+        let muted = self.decoder.set_muted(s.is_effectively_muted());
+        rate & volume & muted
+    }
+
+    fn set_paused_tracked(&mut self, paused: bool) -> bool {
+        if paused {
+            self.decoder.pause()
+        } else {
+            self.decoder.play()
+        }
+    }
+
+    fn recycle_frame(&mut self, frame: truongpaper_renderer::VideoFrame) {
+        <Self as VideoFrameSource>::recycle_frame(self, frame)
     }
 }
 
@@ -1575,9 +2743,30 @@ impl VideoFrameSource for WinVideoSource {
     }
 }
 
+#[cfg(target_os = "windows")]
+impl TrackedVideoSource for WinVideoSource {
+    fn latest_frame(&mut self) -> Option<truongpaper_renderer::VideoFrame> {
+        <Self as VideoFrameSource>::latest_frame(self)
+    }
+
+    fn apply_settings_tracked(&mut self, settings: VideoPlaybackSettings) -> bool {
+        <Self as VideoFrameSource>::apply_settings(self, settings);
+        true
+    }
+
+    fn set_paused_tracked(&mut self, paused: bool) -> bool {
+        <Self as VideoFrameSource>::set_paused(self, paused);
+        true
+    }
+
+    fn recycle_frame(&mut self, frame: truongpaper_renderer::VideoFrame) {
+        <Self as VideoFrameSource>::recycle_frame(self, frame)
+    }
+}
+
 struct EmbeddedVideo {
     path: String,
-    source: Box<dyn VideoFrameSource>,
+    source: Box<dyn TrackedVideoSource>,
 }
 
 /// Opens a platform decoder for every embedded MP4 `.tex` of the loaded scene.
@@ -1621,11 +2810,11 @@ fn open_embedded_videos(
                     pool: Vec::new(),
                 };
                 // Muted until the render loop makes this monitor the scene's sound owner.
-                source.apply_settings(VideoPlaybackSettings {
+                source.apply_settings_tracked(VideoPlaybackSettings {
                     muted: true,
                     ..video_settings(adj)
                 });
-                source.set_paused(false);
+                source.set_paused_tracked(false);
                 out.push(EmbeddedVideo {
                     path,
                     source: Box::new(source),
@@ -1643,11 +2832,11 @@ fn open_embedded_videos(
                     pool: Vec::new(),
                 };
                 // Muted until the render loop makes this monitor the scene's sound owner.
-                source.apply_settings(VideoPlaybackSettings {
+                source.apply_settings_tracked(VideoPlaybackSettings {
                     muted: true,
                     ..video_settings(adj)
                 });
-                source.set_paused(false);
+                source.set_paused_tracked(false);
                 out.push(EmbeddedVideo {
                     path,
                     source: Box::new(source),
@@ -1705,6 +2894,10 @@ struct PhotoDone {
     monitor_id: String,
     generation: u64,
     preview: bool,
+    /// The display cap this decode ran against, captured at submit: a decode
+    /// still in flight across a resize rebuild must not install at the
+    /// pre-resize cap (see `MonitorRenderer::finish_photo`).
+    max_display: (u32, u32),
     result: Result<Arc<RgbaImageData>, String>,
 }
 
@@ -1730,6 +2923,7 @@ fn run_photo_job(job: PhotoJob) -> PhotoDone {
         monitor_id,
         generation,
         preview,
+        max_display,
         result,
     }
 }
@@ -1788,7 +2982,25 @@ impl PhotoWorker {
                     let mut batch = vec![first];
                     batch.extend(job_rx.try_iter());
                     for job in coalesce_jobs(batch) {
-                        if done_tx.send(run_photo_job(job)).is_err() {
+                        // Mirror the scene load worker: a panicking decode (a corrupt image
+                        // reaching a decoder edge) must neither kill this thread for good
+                        // nor strand the monitor's `awaiting_photo` — deliver an error done
+                        // for the job so the render thread clears its load-pending marker.
+                        let (monitor_id, generation, preview, max_display) = (
+                            job.monitor_id.clone(),
+                            job.generation,
+                            job.preview,
+                            job.max_display,
+                        );
+                        let done = catch_unwind(AssertUnwindSafe(|| run_photo_job(job)))
+                            .unwrap_or_else(|_| PhotoDone {
+                                monitor_id: monitor_id.clone(),
+                                generation,
+                                preview,
+                                max_display,
+                                result: Err("photo decode panicked".into()),
+                            });
+                        if done_tx.send(done).is_err() {
                             return;
                         }
                         host.wake();
@@ -1885,6 +3097,10 @@ struct SceneDone {
     monitor_id: String,
     generation: u64,
     desc: SceneDescriptor,
+    /// The monitor size this load ran against, captured at submit: a load
+    /// still in flight across a resize rebuild must not install its
+    /// pre-resize graph (see `MonitorRenderer::finish_scene`).
+    monitor_size: [f32; 2],
     result: Result<SceneCpu, String>,
 }
 
@@ -1943,6 +3159,7 @@ fn run_scene_job(job: SceneJob, is_current: &(dyn Fn() -> bool + Sync)) -> Optio
         monitor_id,
         generation,
         desc,
+        monitor_size,
         result,
     })
 }
@@ -1973,6 +3190,7 @@ impl SceneLoadWorker {
         let worker_latest = latest.clone();
         std::thread::Builder::new()
             .name("truongpaper-scene-load".into())
+            .stack_size(SCRIPT_STACK_SIZE)
             .spawn(move || {
                 let mut pending: Vec<SceneJob> = Vec::new();
                 loop {
@@ -1992,8 +3210,12 @@ impl SceneLoadWorker {
                     }
                     let job = pending_now.remove(0);
                     pending = pending_now;
-                    let (monitor_id, generation, desc) =
-                        (job.monitor_id.clone(), job.generation, job.desc.clone());
+                    let (monitor_id, generation, desc, monitor_size) = (
+                        job.monitor_id.clone(),
+                        job.generation,
+                        job.desc.clone(),
+                        job.monitor_size,
+                    );
                     let is_current = || worker_latest.is_current(&monitor_id, generation);
                     let done = catch_unwind(AssertUnwindSafe(|| run_scene_job(job, &is_current)))
                         .unwrap_or_else(|_| {
@@ -2001,6 +3223,7 @@ impl SceneLoadWorker {
                                 monitor_id: monitor_id.clone(),
                                 generation,
                                 desc,
+                                monitor_size,
                                 result: Err("scene loader panicked".into()),
                             })
                         });
@@ -2059,9 +3282,34 @@ struct SceneState {
     sounds: Option<truongpaper_audio::SceneSoundPlayer>,
     sound_owner: bool,
     sound_unavailable: bool,
+    /// When the audio-output construction last failed (the retry clock for a
+    /// permanent owner, whose ownership never lapses to clear the latch).
+    sound_unavailable_at: Option<Instant>,
     sound_volume: Option<f32>,
+    /// Plans the player is currently playing (last `play_plans` argument), so a
+    /// reload replays only when the new plans actually differ instead of
+    /// restarting every layer from its first sample on every GPU reload.
+    sound_plans: Vec<truongpaper_audio::SoundLayerPlan>,
+    /// A property change may have altered sound-layer visibility/volume since
+    /// the last plan check. Such changes bump neither GPU epoch, so the flush
+    /// below cannot key off the epochs alone.
+    sound_dirty: bool,
+    /// Sound-layer visibility/volume signature at the last plan build
+    /// (`SceneRuntime::sound_layer_signature`): script visibility writes
+    /// during `render_scene`'s step move it without any epoch or
+    /// property event, so the flush gate compares it directly.
+    sound_vis_snapshot: Vec<(usize, bool, u32)>,
     videos: Vec<EmbeddedVideo>,
+    /// Settings the embedded videos are known to have applied: recorded only
+    /// when every source's tracked dispatch ran (see
+    /// [`TrackedVideoSource`]), so a timed-out dispatch is retried on the
+    /// next `apply_adjustments` instead of being cached as applied.
     video_settings: Option<VideoPlaybackSettings>,
+    /// Paused state the embedded videos are known to have applied (`None` =
+    /// not yet confirmed): like `video_settings`, recorded only on a
+    /// successful tracked dispatch, and `set_paused` retries the videos
+    /// (only) while it disagrees with `paused`.
+    video_paused: Option<bool>,
     /// Details panel playback speed: scales scene time (animations, particles, scripts).
     speed: f32,
     rng: SoundRng,
@@ -2072,6 +3320,9 @@ struct SceneState {
     diag: DiagState,
     /// `SceneGraph::render_epoch` at the last `SceneRenderer::load`.
     loaded_epoch: u64,
+    /// `SceneRuntime::effect_render_epoch` at the last `SceneRenderer::load` (script-driven
+    /// `effectvisible.*` changes ride the same debounced reload).
+    loaded_effect_epoch: u64,
     /// When the last property-triggered reload ran (for the debounce).
     last_reload: Option<Instant>,
     /// An epoch change is waiting for the debounce to elapse.
@@ -2080,6 +3331,70 @@ struct SceneState {
 
 /// Minimum gap between property-triggered scene reloads.
 const PROPERTY_RELOAD_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// How long a failed audio-output construction stays latched for a scene that
+/// keeps ownership: a permanent owner (sole display, always the owner) never
+/// lapses ownership to clear the latch, so without a timed retry a transient
+/// failure (output unplugged at scene load, device busy) silenced the scene
+/// for its whole life.
+const SOUND_UNAVAILABLE_RETRY: Duration = Duration::from_secs(30);
+
+/// Whether two sound-plan sets would play identically: same layers in order,
+/// same files, modes, volumes and delays. Candidate bytes compare by content
+/// (a replan re-reads the VFS, so the `Arc`s are fresh even when unchanged).
+/// Random-mode layers shuffle their candidate play order (and with it the
+/// initially selected file) on every replan: that shuffle is inaudible, so
+/// for `Random` the candidate *sets* compare sorted (plus the audible
+/// volumes/delays above) and the initial pick is ignored — otherwise every
+/// property reload restarted random layers from a fresh first sample.
+fn sound_plans_equal(
+    a: &[truongpaper_audio::SoundLayerPlan],
+    b: &[truongpaper_audio::SoundLayerPlan],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            let random = x.mode == truongpaper_audio::SoundPlaybackMode::Random;
+            x.object_name == y.object_name
+                && (random || (x.path == y.path && x.bytes == y.bytes))
+                && x.mode == y.mode
+                && x.volume.to_bits() == y.volume.to_bits()
+                && x.layer_volume.to_bits() == y.layer_volume.to_bits()
+                && x.master_volume.to_bits() == y.master_volume.to_bits()
+                && x.min_delay_s.to_bits() == y.min_delay_s.to_bits()
+                && x.max_delay_s.to_bits() == y.max_delay_s.to_bits()
+                && candidates_equal(x, y, random)
+        })
+}
+
+/// Candidate comparison for [`sound_plans_equal`]: ordered for ordered modes,
+/// as a sorted multiset (path, then bytes) for `Random` shuffles.
+fn candidates_equal(
+    x: &truongpaper_audio::SoundLayerPlan,
+    y: &truongpaper_audio::SoundLayerPlan,
+    unordered: bool,
+) -> bool {
+    if x.candidates.len() != y.candidates.len() {
+        return false;
+    }
+    if !unordered {
+        return x
+            .candidates
+            .iter()
+            .zip(&y.candidates)
+            .all(|((px, bx), (py, by))| px == py && bx == by);
+    }
+    let mut left: Vec<&(String, std::sync::Arc<[u8]>)> = x.candidates.iter().collect();
+    let mut right: Vec<&(String, std::sync::Arc<[u8]>)> = y.candidates.iter().collect();
+    let by_path_then_bytes = |a: &&(String, std::sync::Arc<[u8]>),
+                              b: &&(String, std::sync::Arc<[u8]>)| {
+        a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+    };
+    left.sort_by(by_path_then_bytes);
+    right.sort_by(by_path_then_bytes);
+    left.iter()
+        .zip(&right)
+        .all(|((px, bx), (py, by))| px == py && bx == by)
+}
 
 /// True when a property reload may run now.
 fn reload_due(last: Option<Instant>, now: Instant) -> bool {
@@ -2095,6 +3410,12 @@ struct DiagState {
     last_sent: Vec<String>,
     /// 0 = nothing emitted yet, 1 = waiting for the settle time, 2 = done.
     stage: u8,
+    /// Wall-clock moment stage 1 began: the settle gate also accepts
+    /// wall-clock elapsed, because the engine elapsed behind
+    /// `runtime.elapsed()` freezes while the scene is paused (a paused
+    /// scene's settle — and the idle-skip release that keys off the stage
+    /// — would otherwise never happen).
+    stage_started: Option<Instant>,
 }
 
 impl SceneState {
@@ -2105,8 +3426,29 @@ impl SceneState {
     fn apply_properties(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, json: &str) {
         if let Err(err) = self.runtime.apply_user_properties(json) {
             tracing::warn!("scene {}: property update: {err}", self.desc.scene_file);
+            // A failed apply may still have partially landed sound-bound
+            // state before the trap (graph re-resolution and handler
+            // writes precede the surfacing error): flag + flush so the
+            // plans replan from whatever state actually landed instead
+            // of leaving the pre-apply plans playing.
+            self.sound_dirty = true;
+            self.flush_pending_reload(device, queue);
             return;
         }
+        // Only sound-bound keys (a sound layer's visibility/volume binding)
+        // dirty the sound flush: other property changes cannot move the
+        // plans (script writes the apply pulled are caught by the flush
+        // gate's visibility-signature comparison instead).
+        self.sound_dirty =
+            match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json) {
+                Ok(changed) => {
+                    let bound = self.runtime.sound_bound_property_keys();
+                    changed.keys().any(|key| bound.contains(key))
+                }
+                // Unparseable here (the runtime already accepted it): stay
+                // conservative and replan.
+                Err(_) => true,
+            };
         self.flush_pending_reload(device, queue);
     }
 
@@ -2114,7 +3456,13 @@ impl SceneState {
     /// `true` while a reload is still waiting (the host keeps ticking until it ran).
     fn flush_pending_reload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let epoch = self.runtime.graph().render_epoch();
-        if epoch == self.loaded_epoch {
+        let effect_epoch = self.runtime.effect_render_epoch();
+        let gpu_changed = epoch != self.loaded_epoch || effect_epoch != self.loaded_effect_epoch;
+        // Script visibility writes during `render_scene`'s step bump no
+        // epoch and set no flag: compare the sound-layer visibility
+        // signature against the last plan build so they replan too.
+        let vis_changed = self.runtime.sound_layer_signature() != self.sound_vis_snapshot;
+        if !gpu_changed && !self.sound_dirty && !vis_changed {
             self.reload_pending = false;
             return false;
         }
@@ -2124,20 +3472,65 @@ impl SceneState {
             return true;
         }
         self.reload_pending = false;
-        self.loaded_epoch = epoch;
-        self.last_reload = Some(now);
-        let warnings = self
-            .renderer
-            .reload(device, queue, &self.vfs, self.runtime.graph());
-        if std::env::var_os("TRUONGPAPER_PROBE_RELOAD").is_some() {
-            tracing::info!(
-                "scene {}: property reload took {:?}",
-                self.desc.scene_file,
-                now.elapsed()
-            );
+        if gpu_changed {
+            self.loaded_epoch = epoch;
+            self.loaded_effect_epoch = effect_epoch;
+            self.last_reload = Some(now);
+            let warnings = self
+                .renderer
+                .reload(device, queue, &self.vfs, self.runtime.graph());
+            if std::env::var_os("TRUONGPAPER_PROBE_RELOAD").is_some() {
+                tracing::info!(
+                    "scene {}: property reload took {:?}",
+                    self.desc.scene_file,
+                    now.elapsed()
+                );
+            }
+            // Replace (not append) the renderer's load-time notes: the reload
+            // supersedes the previous load's set, and appending left stale
+            // notes from earlier loads in the report forever.
+            self.runtime
+                .replace_diagnostics(self.renderer.diagnostics());
+            self.diag.load_warnings = warnings;
+        } else {
+            // Sound-only flush: stamp the debounce clock too, so rapid
+            // property changes cannot replan sounds on every pass.
+            self.last_reload = Some(now);
         }
-        self.runtime.add_diagnostics(self.renderer.diagnostics());
-        self.diag.load_warnings = warnings;
+        // Sound layers may have changed even when the GPU epochs did not
+        // (visibility/volume bound to the changed properties), and a GPU reload
+        // may have changed them too: rebuild the plans on the same path as the
+        // first-volume build instead of leaving the old plans playing — but
+        // replay only when they actually differ, or every property reload
+        // restarted every layer from its first sample. The caller syncs
+        // paused/owner/volume into this state *before* the flush (render loop
+        // does so ahead of the property events), so the plans are computed and
+        // started with fresh state, paused first.
+        let mut replanned = false;
+        if self.sound_owner {
+            if let (Some(sounds), Some(volume)) = (&mut self.sounds, self.sound_volume) {
+                sounds.set_paused(self.paused);
+                let plans = self.runtime.sound_plans(&self.vfs, volume, &mut self.rng);
+                if !sound_plans_equal(&plans, &self.sound_plans) {
+                    self.sound_plans = plans.clone();
+                    sounds.play_plans(plans);
+                }
+                replanned = true;
+            }
+        }
+        // The signature the plans (or the next owner gain's first build)
+        // now reflect: record it so the gate above stays quiet until a
+        // script write moves visibility/volume again. Recorded ONLY when
+        // the replan actually ran: a non-owner flush builds no plans, and
+        // recording the signature then would silence the gate while the
+        // kept plans replay stale on the next ownership gain. `sound_dirty`
+        // clears on that same condition only — a non-owner flush consumed
+        // nothing, and clearing it would drop the pending replan while the
+        // kept plans stay stale until some unrelated change re-dirties it.
+        if replanned {
+            self.sound_dirty = false;
+            self.sound_vis_snapshot = self.runtime.sound_layer_signature();
+        }
         false
     }
 
@@ -2153,19 +3546,33 @@ impl SceneState {
     }
 
     fn set_paused(&mut self, paused: bool) {
-        if self.paused == paused {
+        // A video dispatch that timed out (see `TrackedVideoSource`) must be
+        // retried on the next sync even though the scene's own paused state
+        // already matches: only the videos are re-driven in that case.
+        let video_needs_sync = self.video_paused != Some(paused);
+        if self.paused == paused && !video_needs_sync {
             return;
         }
+        let changed = self.paused != paused;
         self.paused = paused;
-        self.runtime.set_paused(paused);
-        if let Some(sounds) = &mut self.sounds {
-            sounds.set_paused(paused);
+        if changed {
+            self.runtime.set_paused(paused);
+            if let Some(sounds) = &mut self.sounds {
+                sounds.set_paused(paused);
+            }
+            // No catch-up step after a pause.
+            self.last_frame = Instant::now();
         }
-        for v in &mut self.videos {
-            v.source.set_paused(paused);
+        if video_needs_sync {
+            let mut applied = true;
+            for v in &mut self.videos {
+                let ok = v.source.set_paused_tracked(paused);
+                applied &= ok;
+            }
+            if applied {
+                self.video_paused = Some(paused);
+            }
         }
-        // No catch-up step after a pause.
-        self.last_frame = Instant::now();
     }
 
     /// Opens (owner) or releases (non-owner) the scene's audio output. The next
@@ -2173,9 +3580,43 @@ impl SceneState {
     /// mute state.
     fn set_sound_owner(&mut self, owner: bool) {
         if self.sound_owner == owner {
+            // Permanent owner whose construction failed keeps ownership forever,
+            // so the loss-clearing below never runs: retry construction once the
+            // latch has aged out instead of staying silent for the scene's life.
+            let retry_due = owner
+                && self.sound_unavailable
+                && self.sounds.is_none()
+                && self
+                    .sound_unavailable_at
+                    .is_some_and(|at| at.elapsed() >= SOUND_UNAVAILABLE_RETRY);
+            if !retry_due {
+                return;
+            }
+            self.sound_unavailable = false;
+            self.sound_unavailable_at = None;
+            match truongpaper_audio::SceneSoundPlayer::new() {
+                Ok(player) => {
+                    self.sounds = Some(player);
+                    self.sound_plans.clear();
+                    // Force the following `apply_adjustments` down its first-volume
+                    // path so the recovered player actually starts the plans.
+                    self.sound_volume = None;
+                    self.video_settings = None;
+                }
+                Err(err) => {
+                    tracing::warn!("scene sounds disabled (audio output unavailable): {err}");
+                    self.sound_unavailable = true;
+                    self.sound_unavailable_at = Some(Instant::now());
+                }
+            }
             return;
         }
         self.sound_owner = owner;
+        // Resuming a kept player with its kept plans (below) must not go
+        // down the first-volume path, which would replan/restarts every
+        // layer from its first sample on every ownership flap. Loss keeps
+        // the volume too, so the regain compares against the same level.
+        let mut keep_volume = !owner;
         if owner {
             if self.sounds.is_none() && !self.sound_unavailable {
                 match truongpaper_audio::SceneSoundPlayer::new() {
@@ -2183,13 +3624,62 @@ impl SceneState {
                     Err(err) => {
                         tracing::warn!("scene sounds disabled (audio output unavailable): {err}");
                         self.sound_unavailable = true;
+                        self.sound_unavailable_at = Some(Instant::now());
                     }
                 }
+            } else if self.sounds.is_some() && !self.sound_plans.is_empty() {
+                // Resume the kept player/plans: pause first (a paused scene
+                // must not blip), then replay the stored plans. The plans'
+                // master volume is zeroed for the replay and `sound_volume`
+                // reset to match: the stored plans can carry a stale
+                // pre-loss volume (adjustments that changed while this
+                // monitor was a non-owner — e.g. muted while hidden, when
+                // the flush/frame loops skip `apply_adjustments` — never
+                // retuned them), and `play_plans` adopts the first plan's
+                // master volume, so replaying as stored could briefly
+                // unmute before the following `apply_adjustments` retunes.
+                // Every caller applies adjustments right after gaining
+                // ownership, which retunes the player and the stored plans
+                // to the current volume (or stays at 0 when muted).
+                if let Some(sounds) = &mut self.sounds {
+                    sounds.set_paused(self.paused);
+                    let plans: Vec<truongpaper_audio::SoundLayerPlan> = self
+                        .sound_plans
+                        .iter()
+                        .map(|plan| {
+                            let mut plan = plan.clone();
+                            plan.master_volume = 0.0;
+                            plan.volume =
+                                truongpaper_audio::effective_volume(plan.layer_volume, 0.0);
+                            plan
+                        })
+                        .collect();
+                    sounds.play_plans(plans);
+                    self.sound_volume = Some(0.0);
+                }
+                keep_volume = true;
             }
-        } else if let Some(mut sounds) = self.sounds.take() {
-            sounds.stop_all();
+        } else if let Some(sounds) = &mut self.sounds {
+            // Ownership loss suspends playback but keeps the player, its
+            // plans, each layer's current candidate and the finished-Single
+            // records: construction can fail or stall, and a resume (the
+            // same scene regaining ownership next pass) should replay what
+            // was playing instead of rebuilding from scratch. `stop_all`
+            // would clear the layers and finished records, restarting every
+            // layer (finished Singles included) on the next gain.
+            sounds.suspend_all_preserving();
         }
-        self.sound_volume = None;
+        if !owner {
+            // Ownership loss clears the construction-failure latch: the next
+            // ownership gain retries player construction instead of staying
+            // silent for the rest of the scene's life (recoverable device
+            // failures — output unplugged/replugged — must not latch forever).
+            self.sound_unavailable = false;
+            self.sound_unavailable_at = None;
+        }
+        if !keep_volume {
+            self.sound_volume = None;
+        }
         self.video_settings = None;
     }
 
@@ -2201,21 +3691,51 @@ impl SceneState {
             0.0
         };
         if self.sound_volume != Some(volume) {
+            // First volume for this player (owner just gained): start the plans. Later
+            // changes only retune the master volume live — stopping and re-playing every
+            // layer on a volume drag restarted looped sounds from their first sample.
+            let first = self.sound_volume.is_none();
             self.sound_volume = Some(volume);
             if let Some(sounds) = &mut self.sounds {
-                sounds.stop_all();
-                let plans = self.runtime.sound_plans(&self.vfs, volume, &mut self.rng);
-                sounds.play_plans(plans);
-                sounds.set_paused(self.paused);
+                if first {
+                    // Pause before the first play: playing first and pausing
+                    // after let a paused scene blip audibly until `set_paused`.
+                    sounds.set_paused(self.paused);
+                    let plans = self.runtime.sound_plans(&self.vfs, volume, &mut self.rng);
+                    self.sound_plans = plans.clone();
+                    sounds.play_plans(plans);
+                    self.sound_vis_snapshot = self.runtime.sound_layer_signature();
+                } else {
+                    sounds.set_master_volume(volume);
+                }
+            }
+            // Keep the stored plans' master/volume in step with the live
+            // volume change: a later replan compares against these, and a
+            // stale master would read as a plan change and restart every
+            // layer on the next property flush.
+            if !first {
+                for plan in &mut self.sound_plans {
+                    plan.master_volume = volume;
+                    plan.volume = truongpaper_audio::effective_volume(plan.layer_volume, volume);
+                }
             }
         }
         self.speed = truongpaper_renderer::clamp_playback_speed(adj.playback_speed);
         let mut settings = video_settings(adj);
         settings.muted |= !self.sound_owner;
         if self.video_settings != Some(settings) {
-            self.video_settings = Some(settings);
+            // Cache only when every source's dispatch actually ran: a
+            // timed-out dispatch (see `TrackedVideoSource`) leaves the
+            // previous settings in effect, so record nothing and retry on
+            // the next sync instead of stranding the video muted/audible
+            // at the old volume.
+            let mut applied = true;
             for v in &mut self.videos {
-                v.source.apply_settings(settings);
+                let ok = v.source.apply_settings_tracked(settings);
+                applied &= ok;
+            }
+            if applied {
+                self.video_settings = Some(settings);
             }
         }
     }
@@ -2236,6 +3756,19 @@ struct MonitorRenderer {
     scale_factor: f32,
     compositor: CompositorPipeline,
     generation: Option<u64>,
+    /// The span size `generation` was synced (submitted/kept) against: the
+    /// span canvas a scene load was laid out for (`None` = unspanned, its own
+    /// size). A span toggle/hotplug changes this with no host generation
+    /// change, so `sync_content` keys on it alongside the generation or
+    /// spanned scene copies stay on the old union canvas. `None` is also the
+    /// never-synced value, but the `generation: None` check keeps the first
+    /// sync from ever reading as a keep.
+    synced_span_size: Option<[f32; 2]>,
+    /// The photo-display cap (`max_display`) `generation` was synced against
+    /// (`None` = never synced): a span toggle grows the cap (the union
+    /// canvas), and a content kept at the pre-span cap would stay decoded
+    /// blurry, so `sync_content` resubmits when it changes too.
+    synced_photo_cap: Option<(u32, u32)>,
     content: Content,
     from: Option<LayerTexture>,
     to: Option<LayerTexture>,
@@ -2250,6 +3783,16 @@ struct MonitorRenderer {
     pending_error: Option<WallpaperErrorPayload>,
     /// A photo for this generation is being decoded on the worker; the previous frame stays.
     awaiting_photo: Option<u64>,
+    /// The monitor size the in-flight scene load was submitted against
+    /// (see `awaiting_photo`): a generation match alone is not enough
+    /// across a resize rebuild at the same host generation, which
+    /// resubmits at the new size — a done result at any other size is
+    /// stale and must not clear the await (see `finish_scene`).
+    awaiting_scene_size: Option<[f32; 2]>,
+    /// The display cap the in-flight photo decode was submitted against:
+    /// same stale-size hazard as `awaiting_scene_size` on the photo path
+    /// (see `finish_photo`).
+    awaiting_photo_cap: Option<(u32, u32)>,
     /// The CPU half of the scene for this generation is loading on the worker; the previous
     /// content stays on screen (shares `awaiting_photo` as the "load pending" marker).
     ready_scene: Option<SceneDone>,
@@ -2263,11 +3806,30 @@ struct MonitorRenderer {
     overlay: Option<truongpaper_renderer::PhotoOverlay>,
     /// Caption text wanted for the next photo frame.
     overlay_text: Option<truongpaper_renderer::OverlayText>,
+    /// A webview-preview generation whose decode was deferred by the reveal
+    /// window (see `IdleState::preview_retry_pending`): keeps the loop
+    /// retrying until `sync_content` can submit it.
+    preview_retry_pending: bool,
+    /// A photo decode failed for the current generation (`finish_photo`):
+    /// when this comes due the sync pass forgets the synced generation so
+    /// `sync_content` re-submits the decode (paced, with exponential backoff
+    /// per [`photo_retry_delay`]) instead of stranding the failure forever.
+    photo_retry_at: Option<Instant>,
+    /// Consecutive photo-decode failures for the current decode chain: the
+    /// next failure's delay is `photo_retry_delay(photo_retry_attempt)`.
+    /// Reset on a successful decode and on a genuinely new generation (not on
+    /// a backoff retry, which forgets the synced generation as `None`).
+    photo_retry_attempt: u32,
 }
 
 /// Renderer state that survives a surface rebuild of an unchanged display.
 struct Carry {
     generation: Option<u64>,
+    /// The span size / photo cap the carried generation was synced against
+    /// (see `MonitorRenderer::synced_span_size`): carried so a rebuild does
+    /// not read as a keep at a size/cap the content was never submitted at.
+    synced_span_size: Option<[f32; 2]>,
+    synced_photo_cap: Option<(u32, u32)>,
     content: Content,
     from: Option<LayerTexture>,
     to: Option<LayerTexture>,
@@ -2275,6 +3837,30 @@ struct Carry {
     last_uniforms: Option<CompositorUniforms>,
     started: Instant,
     awaiting_photo: Option<u64>,
+    /// The size/cap the carried in-flight load was submitted against (see
+    /// `MonitorRenderer::awaiting_scene_size`): carried with the await so a
+    /// load finishing after an unchanged-display rebuild is still
+    /// size-keyed against the resubmit it races.
+    awaiting_scene_size: Option<[f32; 2]>,
+    awaiting_photo_cap: Option<(u32, u32)>,
+    /// A pending diagnostics-clear must survive the rebuild or the UI keeps the old scene's
+    /// messages forever.
+    diag_clear: Option<Option<String>>,
+    /// Whether the (new) surface window must stay hidden (system wallpaper showing through).
+    hidden: bool,
+    /// The carried content is a failed scene load: keep showing the failure state instead
+    /// of retrying the load on the rebuilt surface.
+    load_failed: bool,
+    /// A deferred webview-preview decode (see `MonitorRenderer`): a surface
+    /// rebuild must not drop the retry or the preview strands idle-skipped.
+    preview_retry_pending: bool,
+    /// A failed photo decode's paced retry (see `MonitorRenderer`): a
+    /// rebuild must not drop it or the failure strands until a generation
+    /// change.
+    photo_retry_at: Option<Instant>,
+    /// Consecutive photo-decode failures carried across the rebuild (see
+    /// `MonitorRenderer::photo_retry_attempt`).
+    photo_retry_attempt: u32,
 }
 
 /// Prefers an sRGB swapchain format (photos are uploaded as `Rgba8UnormSrgb`).
@@ -2284,6 +3870,51 @@ fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> Option<wgpu::Texture
         .copied()
         .find(|f| f.is_srgb())
         .or_else(|| caps.formats.first().copied())
+}
+
+/// Cross-monitor empty-diagnostics suppression inputs for one
+/// [`MonitorRenderer::take_diagnostics`] call, computed once per render pass
+/// after the mutable frame pass (post-step diagnostics): per-wallpaper
+/// running-copy counts and,
+/// per wallpaper, whether any running copy's *current* diagnostics are
+/// non-empty. Current (not last-sent) is the signal: a copy whose current
+/// list is non-empty has already sent it or sends it at its next emission
+/// point, so it owns the UI's list for that wallpaper; a copy whose current
+/// list has emptied owns nothing, and keying suppression on its stale
+/// last-sent list suppressed every copy's clear in turn (each copy's
+/// `last_sent` advanced past the pending clear without emitting it),
+/// stranding the previous scene's messages in the UI forever.
+struct DiagnosticsSuppression<'a> {
+    counts: &'a HashMap<String, usize>,
+    any_nonempty_current: &'a HashMap<String, bool>,
+}
+
+/// The one empty-suppression rule: an empty payload/clear for a wallpaper is
+/// suppressed only while *another* running copy of the same wallpaper has
+/// non-empty current diagnostics (the UI keys diagnostics by wallpaper
+/// alone, so the empty replace would wipe that copy's live list with no
+/// re-emit coming). `own_copies` is how many of the counted copies are this
+/// monitor's own (1 for its scene payload, 1 when its replacement scene
+/// itself carries the cleared key). With no such other copy — including
+/// when this monitor is the only/last copy — the empty payload emits: it
+/// is the clear the UI needs.
+fn suppress_empty_diagnostics(
+    suppression: &DiagnosticsSuppression<'_>,
+    wallpaper_id: &str,
+    own_copies: usize,
+) -> bool {
+    suppression
+        .counts
+        .get(wallpaper_id)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(own_copies)
+        > 0
+        && suppression
+            .any_nonempty_current
+            .get(wallpaper_id)
+            .copied()
+            .unwrap_or(false)
 }
 
 impl MonitorRenderer {
@@ -2329,6 +3960,8 @@ impl MonitorRenderer {
             config,
             compositor,
             generation: None,
+            synced_span_size: None,
+            synced_photo_cap: None,
             content: Content::None,
             from: None,
             to: None,
@@ -2340,12 +3973,17 @@ impl MonitorRenderer {
             load_failed: false,
             pending_error: None,
             awaiting_photo: None,
+            awaiting_scene_size: None,
+            awaiting_photo_cap: None,
             ready_scene: None,
             stalled: false,
             diag_clear: None,
             hidden: false,
             overlay: None,
             overlay_text: None,
+            preview_retry_pending: false,
+            photo_retry_at: None,
+            photo_retry_attempt: 0,
         })
     }
 
@@ -2354,6 +3992,8 @@ impl MonitorRenderer {
     fn into_carry(self) -> Carry {
         let Self {
             generation,
+            synced_span_size,
+            synced_photo_cap,
             content,
             from,
             to,
@@ -2361,10 +4001,20 @@ impl MonitorRenderer {
             last_uniforms,
             started,
             awaiting_photo,
+            awaiting_scene_size,
+            awaiting_photo_cap,
+            diag_clear,
+            hidden,
+            load_failed,
+            preview_retry_pending,
+            photo_retry_at,
+            photo_retry_attempt,
             ..
         } = self;
         Carry {
             generation,
+            synced_span_size,
+            synced_photo_cap,
             content,
             from,
             to,
@@ -2372,11 +4022,21 @@ impl MonitorRenderer {
             last_uniforms,
             started,
             awaiting_photo,
+            awaiting_scene_size,
+            awaiting_photo_cap,
+            diag_clear,
+            hidden,
+            load_failed,
+            preview_retry_pending,
+            photo_retry_at,
+            photo_retry_attempt,
         }
     }
 
     fn restore(&mut self, carry: Carry) {
         self.generation = carry.generation;
+        self.synced_span_size = carry.synced_span_size;
+        self.synced_photo_cap = carry.synced_photo_cap;
         self.content = carry.content;
         self.from = carry.from;
         self.to = carry.to;
@@ -2384,47 +4044,203 @@ impl MonitorRenderer {
         self.last_uniforms = carry.last_uniforms;
         self.started = carry.started;
         self.awaiting_photo = carry.awaiting_photo;
+        self.awaiting_scene_size = carry.awaiting_scene_size;
+        self.awaiting_photo_cap = carry.awaiting_photo_cap;
+        self.diag_clear = carry.diag_clear;
+        self.hidden = carry.hidden;
+        self.load_failed = carry.load_failed;
+        self.preview_retry_pending = carry.preview_retry_pending;
+        self.photo_retry_at = carry.photo_retry_at;
+        self.photo_retry_attempt = carry.photo_retry_attempt;
         self.dirty = true;
     }
 
     /// Scene diagnostics to emit now: once after load and once after the first seconds of frames,
-    /// each only when non-empty and changed.
-    fn take_diagnostics(&mut self) -> Option<WallpaperDiagnosticsPayload> {
-        if let Some(wallpaper_id) = self.diag_clear.take() {
-            return Some(WallpaperDiagnosticsPayload {
-                monitor_id: self.monitor_id.clone(),
-                wallpaper_id,
-                messages: Vec::new(),
-            });
+    /// each only when non-empty and changed (plus the empty clears below).
+    /// Cross-monitor empty suppression is per [`DiagnosticsSuppression`]
+    /// (the rule itself lives in [`suppress_empty_diagnostics`]): an empty
+    /// payload is suppressed only while another copy runs the same
+    /// wallpaper with non-empty *current* diagnostics; when no other copy
+    /// has a live list, this copy emits the empty clear. The UI keys
+    /// diagnostics by wallpaper alone, so an *empty* emission (a clear, or
+    /// a stage-0 load with no messages) for a wallpaper another monitor
+    /// still runs with a live list would wipe that list from the UI with
+    /// no re-emit coming (its stage is unchanged). The suppressed clear is
+    /// still consumed (below) at this monitor's next emission point so it
+    /// cannot wedge the idle-skip gate. Non-empty payloads always emit —
+    /// they replace the shared key with fresher messages. A clear is also
+    /// suppressed when this monitor's own replacement scene carries the
+    /// same wallpaper (its payload below is authoritative).
+    ///
+    /// A pending clear is emitted *together with* the replacement scene's
+    /// first diagnostics (clear first), never ahead of them: returning the
+    /// clear alone consumed it on the pass the new scene loaded, and the
+    /// new scene's first emit then depended on a later pass that an idle
+    /// loop could skip. While a scene is present but its emit is not ready
+    /// this pass (pre-settle, or nothing new post-settle) the clear stays
+    /// pending; with no scene installed it emits alone.
+    fn take_diagnostics(
+        &mut self,
+        suppression: &DiagnosticsSuppression<'_>,
+    ) -> Vec<WallpaperDiagnosticsPayload> {
+        // Peek first, consume only when actually emitting: taking it up front
+        // lost the clear when suppression applied, so no later pass ever
+        // emitted it.
+        let clear_id = self.diag_clear.clone().filter(|wallpaper_id| {
+            !wallpaper_id.as_ref().is_some_and(|id| {
+                let own_runs = matches!(&self.content, Content::Scene(scene) if scene.wallpaper_id.as_ref() == Some(id));
+                own_runs || suppress_empty_diagnostics(suppression, id, 0)
+            })
+        });
+        // A suppressed clear (this monitor's own replacement scene carries
+        // the key's list) must not stay pending forever: it would wedge
+        // the idle-skip gate (`diag_clear.is_some()` keeps every pass
+        // awake). Consume it — silently — at the next emission point below
+        // (this monitor's replacement scene payload, its no-scene clear,
+        // or its settle), by which time this monitor's own payload has
+        // superseded the cleared list.
+        let clear_suppressed = self.diag_clear.is_some() && clear_id.is_none();
+        // Settle reached this call (stage 0 emits immediately; stage 1
+        // settles by engine elapsed *or* wall-clock since stage 1 began —
+        // the engine clock freezes while paused, the wall clock does not).
+        let mut settle_reached = false;
+        let scene_payload = match &mut self.content {
+            Content::Scene(scene) => {
+                let current = scene.diagnostics();
+                match scene.diag.stage {
+                    0 => {
+                        scene.diag.stage = 1;
+                        scene.diag.stage_started = Some(Instant::now());
+                        settle_reached = true;
+                        // Every new load replaces the UI's list (an empty list
+                        // clears the previous scene's messages) — unless the
+                        // payload is empty AND another monitor still runs this
+                        // wallpaper: the UI keys by wallpaper alone, so the
+                        // empty replace would wipe that monitor's live list
+                        // with no re-emit coming. Stage/last_sent still
+                        // advance so later diffs stay correct.
+                        scene.diag.last_sent = current.clone();
+                        let suppress_empty_payload = scene
+                            .wallpaper_id
+                            .as_ref()
+                            .is_some_and(|id| suppress_empty_diagnostics(suppression, id, 1));
+                        if current.is_empty() && suppress_empty_payload {
+                            None
+                        } else {
+                            Some(WallpaperDiagnosticsPayload {
+                                monitor_id: self.monitor_id.clone(),
+                                wallpaper_id: scene.wallpaper_id.clone(),
+                                messages: current,
+                            })
+                        }
+                    }
+                    1 if scene.runtime.elapsed() >= DIAGNOSTICS_SETTLE_SECS
+                        || scene.diag.stage_started.is_some_and(|at| {
+                            at.elapsed().as_secs_f32() >= DIAGNOSTICS_SETTLE_SECS
+                        }) =>
+                    {
+                        scene.diag.stage = 2;
+                        settle_reached = true;
+                        // The settle snapshot only adds when something new showed up.
+                        // An empty payload is suppressed cross-monitor like
+                        // stage 0 (the UI keys by wallpaper alone, so an
+                        // empty replace would wipe another monitor's live
+                        // list); `last_sent` still advances.
+                        let suppress_empty_payload = scene
+                            .wallpaper_id
+                            .as_ref()
+                            .is_some_and(|id| suppress_empty_diagnostics(suppression, id, 1));
+                        diagnostics_to_emit(&current, &scene.diag.last_sent).and_then(|messages| {
+                            scene.diag.last_sent = messages.clone();
+                            if messages.is_empty() && suppress_empty_payload {
+                                None
+                            } else {
+                                Some(WallpaperDiagnosticsPayload {
+                                    monitor_id: self.monitor_id.clone(),
+                                    wallpaper_id: scene.wallpaper_id.clone(),
+                                    messages,
+                                })
+                            }
+                        })
+                    }
+                    1 => {
+                        // Arm the wall-clock settle timer for scenes that
+                        // entered stage 1 before it existed (carried state).
+                        scene.diag.stage_started.get_or_insert_with(Instant::now);
+                        None
+                    }
+                    // Post-settle: a later property reload (`flush_pending_reload`)
+                    // replaces the load warnings, and new runtime diagnostics can
+                    // appear — emit when something new showed up instead of stranding
+                    // the reload warnings (returning nothing forever after stage 2
+                    // kept them from ever reaching the UI).
+                    _ => {
+                        settle_reached = true;
+                        // Empty payloads suppressed cross-monitor like stage
+                        // 0/stage 1 (see above); `last_sent` still advances.
+                        let suppress_empty_payload = scene
+                            .wallpaper_id
+                            .as_ref()
+                            .is_some_and(|id| suppress_empty_diagnostics(suppression, id, 1));
+                        diagnostics_to_emit(&current, &scene.diag.last_sent).and_then(|messages| {
+                            scene.diag.last_sent = messages.clone();
+                            if messages.is_empty() && suppress_empty_payload {
+                                None
+                            } else {
+                                Some(WallpaperDiagnosticsPayload {
+                                    monitor_id: self.monitor_id.clone(),
+                                    wallpaper_id: scene.wallpaper_id.clone(),
+                                    messages,
+                                })
+                            }
+                        })
+                    }
+                }
+            }
+            _ => None,
+        };
+        let mut out = Vec::new();
+        if let Some(payload) = scene_payload {
+            if let Some(wallpaper_id) = clear_id {
+                self.diag_clear.take();
+                out.push(WallpaperDiagnosticsPayload {
+                    monitor_id: self.monitor_id.clone(),
+                    wallpaper_id,
+                    messages: Vec::new(),
+                });
+            } else if clear_suppressed {
+                self.diag_clear.take();
+            }
+            out.push(payload);
+        } else if !matches!(self.content, Content::Scene(_)) {
+            // No scene installed: the clear emits alone and is consumed.
+            if let Some(wallpaper_id) = clear_id {
+                self.diag_clear.take();
+                out.push(WallpaperDiagnosticsPayload {
+                    monitor_id: self.monitor_id.clone(),
+                    wallpaper_id,
+                    messages: Vec::new(),
+                });
+            } else if clear_suppressed {
+                self.diag_clear.take();
+            }
+        } else if settle_reached {
+            // The replacement settled unchanged (no new messages to emit):
+            // consume the deferred clear with this emission anyway —
+            // waiting for a *changed* payload stranded the previous
+            // scene's diagnostics in the UI forever.
+            if let Some(wallpaper_id) = clear_id {
+                self.diag_clear.take();
+                out.push(WallpaperDiagnosticsPayload {
+                    monitor_id: self.monitor_id.clone(),
+                    wallpaper_id,
+                    messages: Vec::new(),
+                });
+            } else if clear_suppressed {
+                self.diag_clear.take();
+            }
         }
-        let Content::Scene(scene) = &mut self.content else {
-            return None;
-        };
-        let first = match scene.diag.stage {
-            0 => {
-                scene.diag.stage = 1;
-                true
-            }
-            1 if scene.runtime.elapsed() >= DIAGNOSTICS_SETTLE_SECS => {
-                scene.diag.stage = 2;
-                false
-            }
-            _ => return None,
-        };
-        let current = scene.diagnostics();
-        // Every new load replaces the UI's list (an empty list clears the previous scene's
-        // messages); the settle snapshot only adds when something new showed up.
-        let messages = if first {
-            current
-        } else {
-            diagnostics_to_emit(&current, &scene.diag.last_sent)?
-        };
-        scene.diag.last_sent = messages.clone();
-        Some(WallpaperDiagnosticsPayload {
-            monitor_id: self.monitor_id.clone(),
-            wallpaper_id: scene.wallpaper_id.clone(),
-            messages,
-        })
+        out
     }
 
     fn monitor_aspect(&self) -> f32 {
@@ -2437,12 +4253,26 @@ impl MonitorRenderer {
             Content::Scene(scene) => l.set_current(Some(&scene_key(&scene.desc))),
             _ => l.set_current(None),
         });
+        // Refresh the panic-path snapshot for this monitor (see
+        // `RENDERER_DIAG_SNAPSHOT`): pending clear + live scene wallpaper.
+        let live_scene = match &self.content {
+            Content::Scene(scene) => scene.wallpaper_id.clone(),
+            _ => None,
+        };
+        let pending_clear = self.diag_clear.clone();
+        let mut snapshot = RENDERER_DIAG_SNAPSHOT.lock();
+        snapshot.retain(|(id, _, _)| id != &self.monitor_id);
+        snapshot.push((self.monitor_id.clone(), pending_clear, live_scene));
     }
 
     /// Drops the scene and shows the failure state (black surface plus the error card), as for
     /// a scene that failed to load. The scene is not restored again.
     fn fail_scene(&mut self, device: &wgpu::Device, rt: Option<&MonitorRuntime>, message: String) {
         let had_scene = matches!(self.content, Content::Scene(_));
+        if let Content::Scene(old) = &self.content {
+            // Dropping the scene strands its UI diagnostics unless cleared.
+            self.diag_clear = Some(old.wallpaper_id.clone());
+        }
         self.content = Content::None;
         self.load_failed = true;
         self.dirty = true;
@@ -2465,10 +4295,27 @@ impl MonitorRenderer {
         workers: (&PhotoWorker, &SceneLoadWorker),
         max_display: (u32, u32),
         rt: Option<&MonitorRuntime>,
+        span_size: Option<[f32; 2]>,
+        // This pass's paused / sound-owner state, synced into a kept scene
+        // *before* its property flush below (the flush replans sounds with
+        // that fresh state, not last frame's).
+        scene_paused: bool,
+        scene_sound_owner: bool,
     ) {
         let (worker, scene_worker) = workers;
         let generation = rt.map_or(0, |r| r.generation);
-        if self.generation == Some(generation) {
+        // The generation alone is not the keep key: a span toggle/hotplug
+        // changes the union canvas (`span_size`) and grows the photo-display
+        // cap (`max_display`) with no host generation change. Keeping on the
+        // generation alone left spanned scene copies laid out on the old
+        // union canvas and a span-source photo decoded at the pre-span cap
+        // (blurry), so both keys must match the last sync to keep. Captured
+        // before the preview-deferral return below (which must not record
+        // them: the retry then re-derives the change) and recorded with the
+        // generation assignment after that gate.
+        let span_size_changed = self.synced_span_size != span_size;
+        let cap_changed = self.synced_photo_cap != Some(max_display);
+        if self.generation == Some(generation) && !span_size_changed && !cap_changed {
             return;
         }
         if let Some(ActiveRuntime::Webview {
@@ -2478,14 +4325,49 @@ impl MonitorRenderer {
         }) = rt.map(|runtime| &runtime.active)
         {
             if !crate::wallpaper_webview::can_show_preview(label) {
+                // Deferred until the reveal window opens: flag it so the loop
+                // retries in a retry wait instead of idle-skipping (the reveal
+                // expiry posts no host change, so an idle skip here would
+                // strand the preview until some unrelated change). Only while
+                // the reveal is actually pending — a vanished label can never
+                // become ready, and retrying for it would spin the loop.
+                self.preview_retry_pending =
+                    crate::wallpaper_webview::preview_reveal_pending(label);
+                if !self.preview_retry_pending {
+                    // The reveal window is gone for good (the label can never
+                    // become ready): clear the failure/retry state here too.
+                    // The clears below this early return are unreachable on
+                    // this path, and a stale `photo_retry_at` would keep the
+                    // `photo_retry_due` idle term true on every 250 ms pass
+                    // forever — spinning the loop the pending flag exists to
+                    // avoid.
+                    self.load_failed = false;
+                    self.photo_retry_at = None;
+                    self.photo_retry_attempt = 0;
+                }
                 return;
             }
         }
+        self.preview_retry_pending = false;
+        // A genuinely new generation (a previous synced generation is being
+        // replaced, as opposed to a backoff retry, which forgot it as `None`)
+        // starts a fresh decode chain: reset the failure counter. A retry
+        // forgets the generation, so it must keep the counter escalating.
+        if self.generation.is_some() {
+            self.photo_retry_attempt = 0;
+        }
         self.generation = Some(generation);
+        self.synced_span_size = span_size;
+        self.synced_photo_cap = Some(max_display);
         self.dirty = true;
         self.load_failed = false;
+        // A fresh submission supersedes any paced decode retry armed by the
+        // previous attempt's failure.
+        self.photo_retry_at = None;
         let active = rt.map(|r| r.active.clone()).unwrap_or_default();
         self.awaiting_photo = None;
+        self.awaiting_scene_size = None;
+        self.awaiting_photo_cap = None;
         if let Some(stale) = self.ready_scene.take() {
             discard(stale);
         }
@@ -2520,6 +4402,8 @@ impl MonitorRenderer {
                 };
                 // The previous frame stays on screen until the worker delivers this one.
                 self.awaiting_photo = Some(generation);
+                self.awaiting_photo_cap = Some(max_display);
+                self.awaiting_scene_size = None;
                 worker.submit(PhotoJob {
                     monitor_id: self.monitor_id.clone(),
                     generation,
@@ -2533,11 +4417,32 @@ impl MonitorRenderer {
                 self.to = None;
                 self.transition_started = None;
                 // Re-applying / restoring the scene already on screen keeps it running; only
-                // changed user properties are pushed to it.
+                // changed user properties are pushed to it. A changed span size
+                // is not a keep, though: the running copy was laid out for the
+                // old union canvas, so it must reload at the new one below
+                // (a cap-only change does not affect a scene and still keeps).
                 if let Content::Scene(scene) = &mut self.content {
-                    if same_scene(&scene.desc, &desc) {
+                    if same_scene(&scene.desc, &desc) && !span_size_changed {
                         if scene.desc.user_properties_json != desc.user_properties_json {
+                            // Fresh paused/owner first (the render loop
+                            // re-syncs idempotently later in the pass): the
+                            // property flush replans sounds, and it must see
+                            // this pass's paused/owner, not the previous
+                            // frame's. Adjustments come *after* the property
+                            // flush: applied first (first-volume path) it
+                            // would start the pre-property sound plans and
+                            // the flush would immediately restart them replanned;
+                            // after, it only retunes the master volume live
+                            // (or starts the post-property plans on a fresh
+                            // player, whose flush replan is skipped for want
+                            // of a stored volume).
+                            scene.set_paused(scene_paused);
+                            scene.set_sound_owner(scene_sound_owner);
                             scene.apply_properties(device, queue, &desc.user_properties_json);
+                            scene.apply_adjustments(
+                                &rt.map(MonitorRuntime::effective_adjustments)
+                                    .unwrap_or_default(),
+                            );
                         }
                         scene.wallpaper_id = rt.and_then(|r| r.wallpaper_id.clone());
                         scene.desc = desc;
@@ -2550,15 +4455,16 @@ impl MonitorRenderer {
                 }
                 // The CPU stage runs on the worker; the old scene keeps rendering until the
                 // new one is ready (`finish_scene` swaps them).
+                let monitor_size = span_size.unwrap_or_else(|| {
+                    scene_monitor_size(self.config.width, self.config.height, self.scale_factor)
+                });
                 self.awaiting_photo = Some(generation);
+                self.awaiting_scene_size = Some(monitor_size);
+                self.awaiting_photo_cap = None;
                 scene_worker.submit(SceneJob {
                     monitor_id: self.monitor_id.clone(),
                     generation,
-                    monitor_size: scene_monitor_size(
-                        self.config.width,
-                        self.config.height,
-                        self.scale_factor,
-                    ),
+                    monitor_size,
                     desc,
                 });
             }
@@ -2572,6 +4478,8 @@ impl MonitorRenderer {
                 self.transition_started = None;
                 self.compositor.invalidate_caches();
                 self.awaiting_photo = Some(generation);
+                self.awaiting_photo_cap = Some(max_display);
+                self.awaiting_scene_size = None;
                 worker.submit(PhotoJob {
                     monitor_id: self.monitor_id.clone(),
                     generation,
@@ -2612,7 +4520,23 @@ impl MonitorRenderer {
             discard(done);
             return;
         }
+        // Size-keyed acceptance: a resize rebuild resubmits this same host
+        // generation at the new size (the fresh renderer has no synced
+        // generation, so `sync_content` submits again), and the pre-resize
+        // load then finishes against the resubmit's generation/await
+        // markers. Installing it would swap in a graph laid out for the old
+        // screen (stale screenResolution/camera/cursor) and clear the await,
+        // discarding the correctly-sized resubmit when it lands. Discard
+        // the stale result and keep the await for the resubmit.
+        if self
+            .awaiting_scene_size
+            .is_some_and(|size| size != done.monitor_size)
+        {
+            discard(done);
+            return;
+        }
         self.awaiting_photo = None;
+        self.awaiting_scene_size = None;
         self.dirty = true;
         if scene_blocked(&done.desc) {
             discard(done);
@@ -2621,6 +4545,10 @@ impl MonitorRenderer {
         }
         // Free the old scene before the GPU stage: keeping both held well over 1 GB for large
         // 4K scenes. The poll lets wgpu actually destroy its textures before the heap is trimmed.
+        let mut dropped_wallpaper_id: Option<Option<String>> = None;
+        if let Content::Scene(old) = &self.content {
+            dropped_wallpaper_id = Some(old.wallpaper_id.clone());
+        }
         if matches!(self.content, Content::Scene(_)) {
             self.content = Content::None;
             release_gpu_and_heap(device);
@@ -2631,7 +4559,27 @@ impl MonitorRenderer {
             finish_scene_gpu(device, queue, cpu, &desc, rt).map_err(|err| err.to_string())
         });
         match loaded {
-            Ok(state) => {
+            Ok(mut state) => {
+                // Property changes that arrived while this scene was loading were not
+                // delivered to it (the render-event pass only reaches loaded scenes), and
+                // the worker loaded the descriptor snapshot from submit time. The host
+                // descriptor carries every merged change, so replay it onto the fresh scene
+                // when it moved on since submit.
+                if let Some(ActiveRuntime::Scene(fresh)) = rt.map(|r| &r.active) {
+                    if fresh.user_properties_json != desc.user_properties_json {
+                        state.apply_properties(device, queue, &fresh.user_properties_json);
+                    }
+                }
+                // Success path clears the dropped scene's diagnostics too
+                // (previously only the failure arm did): when the dropped
+                // wallpaper differs from the new scene's, its UI list would
+                // otherwise stay stale forever — the new scene's own first
+                // emission only replaces its own wallpaper's list.
+                if let Some(dropped_id) = dropped_wallpaper_id.clone() {
+                    if dropped_id != state.wallpaper_id {
+                        self.diag_clear = Some(dropped_id);
+                    }
+                }
                 self.content = Content::Scene(Box::new(state));
                 release_free_memory();
                 tracing::debug!(
@@ -2642,7 +4590,12 @@ impl MonitorRenderer {
             }
             Err(err) => {
                 tracing::warn!("scene {} failed to load: {err}", desc.scene_file);
-                // A black surface instead of a stale frame.
+                // A black surface instead of a stale frame. The dropped old
+                // scene's diagnostics must clear (no new scene will replace
+                // them on this monitor).
+                if let Some(wallpaper_id) = dropped_wallpaper_id {
+                    self.diag_clear = Some(wallpaper_id);
+                }
                 self.content = Content::None;
                 self.load_failed = true;
                 self.pending_error = Some(WallpaperErrorPayload {
@@ -2661,16 +4614,42 @@ impl MonitorRenderer {
         {
             return;
         }
+        // Cap-keyed acceptance, like `finish_scene`'s size check: a decode
+        // in flight across a resize rebuild finishes against the
+        // correctly-sized resubmit's generation/await markers. Installing
+        // it would clear the await at the pre-resize cap (blurry after a
+        // grow, oversized after a shrink) and discard the resubmit.
+        // Discard it and keep the await for the resubmit.
+        if self
+            .awaiting_photo_cap
+            .is_some_and(|cap| cap != done.max_display)
+        {
+            return;
+        }
         self.awaiting_photo = None;
+        self.awaiting_photo_cap = None;
         let image = match done.result {
             Ok(image) => image,
             Err(err) => {
                 tracing::warn!("{err}");
                 // Lets the outgoing Web/Video window go instead of covering the desktop.
                 self.load_failed = true;
+                // Arm the paced decode retry with exponential backoff (2 s
+                // doubling to the 30 s cap, like the partial-rebuild and
+                // supervisor schedules): the sync pass forgets the synced
+                // generation when it comes due so `sync_content` re-submits
+                // this decode (a transient read/decode failure must not
+                // strand the generation failed forever), while a permanently
+                // corrupt photo backs off instead of re-decoding and warning
+                // every 2 s forever. The counter resets on success below.
+                let delay = photo_retry_delay(self.photo_retry_attempt);
+                self.photo_retry_attempt = self.photo_retry_attempt.saturating_add(1);
+                self.photo_retry_at = Some(Instant::now() + delay);
                 return;
             }
         };
+        self.photo_retry_at = None;
+        self.photo_retry_attempt = 0;
         let label = if done.preview {
             "webview_preview"
         } else {
@@ -2740,6 +4719,10 @@ impl MonitorRenderer {
             self.dirty = true;
         }
         self.was_rendering = should_render;
+        // Recompute `stalled` every pass: it is only rewritten by `acquire`, and a monitor
+        // that skips acquire while hidden/paused would otherwise keep a stale `true` and
+        // hold the loop in its fast retry wait (50 ms full passes) indefinitely.
+        self.stalled = false;
         let mut base = rt.map(|r| r.uniforms).unwrap_or_default();
         if let Some(span) = span {
             base.span_offset_x = span.offset[0];
@@ -2763,6 +4746,41 @@ impl MonitorRenderer {
         if matches!(self.content, Content::Photo) && self.overlay_text.as_ref() != overlay {
             self.overlay_text = overlay.cloned();
             self.dirty = true;
+        } else if !matches!(self.content, Content::Photo) && self.overlay_text.is_some() {
+            // Content switched away from Photo: drop the stale caption so returning to a
+            // photo with the same text still refreshes (and scenes never draw it).
+            self.overlay_text = None;
+            self.dirty = true;
+        }
+        // Paused photo/preview: the same uniforms-change dirty the scene branch
+        // above sets, but on the frame uniforms this pass would draw. The
+        // paused early return below precedes the photo branch's own check, so
+        // without this a brightness/fit/zoom edit on a paused still (or a
+        // paused webview preview) would never repaint until resume.
+        if matches!(self.content, Content::Photo | Content::WebviewPreview) {
+            if let Some(to) = &self.to {
+                let progress = match (should_render, self.transition_started) {
+                    (true, Some(t)) => transition_progress(
+                        t.elapsed().as_secs_f32(),
+                        clamp_transition_duration(transition_secs),
+                    ),
+                    _ => 1.0,
+                };
+                let monitor_aspect = span.map_or_else(|| self.monitor_aspect(), |s| s.aspect);
+                let from_aspect = self.from.as_ref().map_or(to.aspect, |f| f.aspect);
+                let uniforms = frame_uniforms(
+                    &base,
+                    progress,
+                    monitor_aspect,
+                    from_aspect,
+                    to.aspect,
+                    self.started.elapsed().as_secs_f32(),
+                );
+                self.dirty |= self
+                    .last_uniforms
+                    .as_ref()
+                    .is_none_or(|u| !same_uniforms(u, &uniforms));
+            }
         }
         let needs_still = self.dirty
             && !matches!(self.content, Content::None)
@@ -2882,8 +4900,8 @@ impl MonitorRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("desktop_photo"),
         });
-        let blur = uniforms.from_fit_mode == FitMode::FitBlur as u32
-            || uniforms.to_fit_mode == FitMode::FitBlur as u32;
+        // Blur-Dissolve samples the blurred textures in any fit mode, not just FitBlur.
+        let blur = truongpaper_renderer::uniforms_need_blur(uniforms);
         // The backdrop is blurred once per source texture; without a transition source
         // (`from` is `to`) one blur serves both slots.
         let shared_blur = self.from.is_none();
@@ -2980,9 +4998,18 @@ impl MonitorRenderer {
                 left_down: false,
             });
             scene.runtime.step(dt, c.pos, c.left_down, &left, &right);
+            // Advance sound layers (loop/random/single sequencing between files) once per
+            // stepped frame; paused scenes skip this block, matching their frozen runtime.
+            if let Some(sounds) = &mut scene.sounds {
+                sounds.tick();
+            }
             for v in &mut scene.videos {
                 if let Some(frame) = v.source.latest_frame() {
                     scene.renderer.upload_video_frame(queue, &v.path, &frame);
+                    // Hand the uploaded buffer back so the source's pool
+                    // rotation engages instead of allocating a fresh buffer
+                    // every frame (both platform sources reuse it).
+                    v.source.recycle_frame(frame);
                 }
             }
 
@@ -2997,14 +5024,17 @@ impl MonitorRenderer {
                     time: scene.runtime.elapsed(),
                     pointer: c.pos.into(),
                     audio_64: [left, right],
+                    // None: the renderer falls back to the system local
+                    // timezone for g_Daytime (chrono::Local).
+                    local_offset_secs: None,
                 },
             );
             scene.has_frame = true;
             scene.content_serial = next_view_id();
         }
         // `from` and `to` are the same scene texture: blur it once, and only when the scene
-        // actually drew new pixels this frame.
-        if uniforms.to_fit_mode == FitMode::FitBlur as u32 {
+        // actually drew new pixels this frame. Blur-Dissolve needs the blur in any fit mode.
+        if truongpaper_renderer::uniforms_need_blur(&uniforms) {
             self.compositor.precompute_kawase_blur_keyed(
                 device,
                 &mut encoder,
@@ -3141,8 +5171,10 @@ fn finish_scene_gpu(
         videos_started.elapsed()
     );
     let loaded_epoch = runtime.graph().render_epoch();
+    let loaded_effect_epoch = runtime.effect_render_epoch();
     let mut state = SceneState {
         loaded_epoch,
+        loaded_effect_epoch,
         last_reload: None,
         reload_pending: false,
         wallpaper_id: rt.and_then(|r| r.wallpaper_id.clone()),
@@ -3159,9 +5191,14 @@ fn finish_scene_gpu(
         sounds: None,
         sound_owner: false,
         sound_unavailable: false,
+        sound_unavailable_at: None,
         sound_volume: None,
+        sound_plans: Vec::new(),
+        sound_dirty: false,
+        sound_vis_snapshot: Vec::new(),
         videos,
         video_settings: None,
+        video_paused: None,
         speed: 1.0,
         rng: SoundRng::from_time(),
         last_cursor: None,
@@ -3187,6 +5224,7 @@ fn finish_scene_gpu(
 pub fn start(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<AppSettings>>) {
     let spawned = std::thread::Builder::new()
         .name("truongpaper-render".into())
+        .stack_size(SCRIPT_STACK_SIZE)
         .spawn(move || render_main(app, host, settings));
     if let Err(err) = spawned {
         tracing::error!("failed to start the desktop render thread: {err}");
@@ -3195,7 +5233,9 @@ pub fn start(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<AppSe
 
 struct Gpu {
     adapter: wgpu::Adapter,
-    device: wgpu::Device,
+    /// `Arc` so [`PollOnDrop`] can hold its own handle and poll during unwinding
+    /// (this wgpu version's `Device` is not `Clone`).
+    device: Arc<wgpu::Device>,
     queue: wgpu::Queue,
 }
 
@@ -3289,7 +5329,7 @@ fn open_device(adapter: wgpu::Adapter) -> Option<Gpu> {
             }));
             Some(Gpu {
                 adapter,
-                device,
+                device: Arc::new(device),
                 queue,
             })
         }
@@ -3314,6 +5354,19 @@ enum RunEnd {
     DeviceLost,
     /// The GPU setting changed; rebuild at once on the newly chosen adapter.
     GpuChanged,
+}
+
+/// Polls the device on drop. Declared in `run_renderer` after `monitors` (so reverse
+/// drop order polls *before* the monitors/surfaces drop): a panic unwinding through the
+/// renderer then still waits for queued work and presents before its surfaces and device
+/// are dropped — and before the supervisor tears the platform windows down — instead of
+/// destroying swapchains with work in flight (the NVIDIA Vulkan shutdown crash).
+struct PollOnDrop(Arc<wgpu::Device>);
+
+impl Drop for PollOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.poll(wgpu::Maintain::Wait);
+    }
 }
 
 /// Sleeps `total` in short slices, returning early on shutdown.
@@ -3365,6 +5418,50 @@ fn render_main(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<App
                 if let Some(key) = with_faults(FaultLedger::note_panic) {
                     tracing::error!("scene {key} panicked the render thread twice; disabling it");
                 }
+                // The unwind dropped every monitor without the teardown
+                // clears above: emit them from the host snapshot (live
+                // scenes by wallpaper id) so the UI does not keep the dead
+                // scenes' messages until the restarted renderer reloads.
+                // The renderer-live snapshot adds what the host snapshot
+                // cannot see: the previous scene still drawn by the
+                // renderer (host active already moved on) and each
+                // monitor's pending diag_clear queue. Deduped per
+                // (monitor, wallpaper) — both sources can name the same
+                // live scene.
+                let mut clears: Vec<(String, Option<String>)> = Vec::new();
+                let mut push_clear = |monitor_id: String, wallpaper_id: Option<String>| {
+                    if !clears.contains(&(monitor_id.clone(), wallpaper_id.clone())) {
+                        clears.push((monitor_id, wallpaper_id));
+                    }
+                };
+                for (monitor_id, rt) in host.monitors_snapshot() {
+                    if rt.active.is_scene() {
+                        if let Some(wallpaper_id) = &rt.wallpaper_id {
+                            push_clear(monitor_id, Some(wallpaper_id.clone()));
+                        }
+                    }
+                }
+                for (monitor_id, pending_clear, live_scene) in
+                    std::mem::take(&mut *RENDERER_DIAG_SNAPSHOT.lock())
+                {
+                    if let Some(wallpaper_id) = pending_clear {
+                        push_clear(monitor_id.clone(), wallpaper_id);
+                    }
+                    if let Some(wallpaper_id) = live_scene {
+                        push_clear(monitor_id, Some(wallpaper_id));
+                    }
+                }
+                for (monitor_id, wallpaper_id) in clears {
+                    emit_json(
+                        &app,
+                        EVENT_WALLPAPER_DIAGNOSTICS,
+                        WallpaperDiagnosticsPayload {
+                            monitor_id,
+                            wallpaper_id,
+                            messages: Vec::new(),
+                        },
+                    );
+                }
             }
         }
         if started.elapsed() >= MAX_BACKOFF {
@@ -3390,9 +5487,25 @@ fn run_renderer(
     instance: &Arc<wgpu::Instance>,
     desktop: &mut platform::DesktopSurfaces,
 ) -> RunEnd {
+    // Pin the photos cache root for EXIF-caption confinement from the state's
+    // real app-data dir (first pin wins; the preview server pins the same root).
+    {
+        use tauri::Manager as _;
+        if let Some(state) = app.try_state::<crate::state::AppState>() {
+            crate::photo_caption::pin_photos_root(&crate::data_dir::photos_root(
+                &state.app_data_dir,
+            ));
+        }
+    }
     let mut geoms = monitor_geometries(app);
     let mut geoms_at = Instant::now();
-    let mut surface_geoms = geoms.clone();
+    // Actual primary-display refresh rate for the `display_native` fps cap (refreshed with the
+    // geometry; `None` falls back to `DEFAULT_FPS`).
+    let mut refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
+    // Only geometries whose surface was *successfully* created are recorded here (set from
+    // the monitors that came up below): preset from `geoms`, a display whose first creation
+    // failed looked identical to the target set and was never retried.
+    let mut surface_geoms: Vec<MonitorGeometry>;
     let mut targets = desktop.create(app, instance, &geoms);
     let Some(first) = targets.first() else {
         tracing::warn!("no desktop surfaces were created; desktop renderer not attached");
@@ -3420,13 +5533,37 @@ fn run_renderer(
         });
     }
     let multi_display = targets.len() > 1;
-    let mut monitors: Vec<MonitorRenderer> = targets
-        .drain(..)
-        .filter_map(|t| MonitorRenderer::new(&gpu.adapter, &gpu.device, t, multi_display))
-        .collect();
+    let mut monitors: Vec<MonitorRenderer> = Vec::new();
+    for target in targets.drain(..) {
+        let monitor_id = target.monitor_id.clone();
+        match MonitorRenderer::new(&gpu.adapter, &gpu.device, target, multi_display) {
+            Some(renderer) => monitors.push(renderer),
+            // The surface is already dropped; take its desktop window with it.
+            None => desktop.teardown_monitor(app, &monitor_id),
+        }
+    }
     if monitors.is_empty() {
         drop(monitors);
         return RunEnd::SetupFailed;
+    }
+    // Polls the device when this scope is left by unwinding. Declared *after* `monitors`
+    // so reverse-declaration drop order runs the poll while the surfaces are still alive:
+    // surfaces never die with work still in flight, and the supervisor's window teardown
+    // only runs after the poll.
+    let _poll_on_drop = PollOnDrop(gpu.device.clone());
+    // Record only the geometries that actually came up; a display missing here differs
+    // from the next refresh's target set and is retried by the rebuild below.
+    surface_geoms = geoms
+        .iter()
+        .filter(|g| monitors.iter().any(|m| m.monitor_id == g.id))
+        .cloned()
+        .collect();
+    // Partial initial setup: `geoms_at` still marks `run_renderer` entry (before the
+    // potentially slow first creation); reset it at the subset record so the periodic
+    // refresh does not fire every iteration until the partial-retry schedule (below)
+    // brings the missing displays up.
+    if surface_geoms.len() < geoms.len() {
+        geoms_at = Instant::now();
     }
     host.set_live_renderer_attached(true);
     // A restarted renderer (GPU change, lost device, recovery) attaches its surfaces on top:
@@ -3442,14 +5579,32 @@ fn run_renderer(
     let mut cursor = CursorPoller::new();
     let Some(worker) = PhotoWorker::spawn(Arc::clone(host)) else {
         tracing::error!("could not start the photo decode worker");
+        // Poll explicitly before clearing: dropping the surfaces first would
+        // run `_poll_on_drop` only afterwards, with the surfaces already dead.
+        let _ = gpu.device.poll(wgpu::Maintain::Wait);
         monitors.clear();
         return RunEnd::SetupFailed;
     };
     let Some(scene_worker) = SceneLoadWorker::spawn(Arc::clone(host)) else {
         tracing::error!("could not start the scene load worker");
+        let _ = gpu.device.poll(wgpu::Maintain::Wait);
         monitors.clear();
         return RunEnd::SetupFailed;
     };
+    // Prime the connected-monitor set for *every* target monitor before the
+    // first frame/apply: `retain_monitors` otherwise runs only on a later
+    // hotplug rebuild, so until then `connected_monitors` is empty and
+    // span routing, stash materialization and aggregate queries
+    // (`audio_demand`) pair installed entries with a set that excludes
+    // entry-less displays — and a missing span source is indistinguishable
+    // from a connected-but-entry-less one. The full target set (not the
+    // `surface_geoms` subset that came up) is the connected set: a display
+    // whose surface failed is still connected.
+    if !geoms.is_empty() {
+        let ids: Vec<String> = geoms.iter().map(|g| g.id.clone()).collect();
+        host.retain_monitors(&ids);
+        scene_worker.retain_monitors(&ids);
+    }
     let mut last_epoch = u64::MAX;
     let mut was_idle = false;
     let mut last_suspended = false;
@@ -3457,6 +5612,17 @@ fn run_renderer(
     let mut last_clock_minute: Option<i64> = None;
     let mut next_frame_at = Instant::now();
     let mut span_notified: HashSet<(String, u64)> = HashSet::new();
+    // Last generation each display itself presented (for `wallpaper://loaded`): the host
+    // dedupes by the *span source's* generation, so spanned displays need their own record
+    // or only the first of them would ever emit.
+    let mut presented_per_display: HashMap<String, u64> = HashMap::new();
+    // Partial initial setup (some displays' surfaces failed to come up) retries on the
+    // same backoff schedule as a partial rebuild below, instead of waiting out a full
+    // geometry-refresh interval from launch.
+    let mut partial_retry_at: Option<Instant> = (!geoms.is_empty()
+        && surface_geoms.len() < geoms.len())
+    .then(|| Instant::now() + PARTIAL_RETRY_INITIAL);
+    let mut partial_retry_delay = PARTIAL_RETRY_INITIAL;
 
     let end = loop {
         with_faults(|l| l.set_current(None));
@@ -3469,25 +5635,96 @@ fn run_renderer(
         if host.take_renderer_restart() {
             break RunEnd::GpuChanged;
         }
-        let loop_start = Instant::now();
         desktop.pump();
         let mut platform_event = false;
+        // Geometry to consider rebuilding for: a platform display event, or the periodic
+        // safety-net refresh finding a change the event path missed. Both go through the
+        // same rebuild below; a refresh that only swaps rects under live surfaces (the old
+        // behavior) left added displays black and removed ones drawing to dead surfaces.
+        let mut pending_geoms: Option<Vec<MonitorGeometry>> = None;
+        // A periodic refresh landing while a partial retry is still backing
+        // off only *records* the queried geoms: it must not preempt the
+        // backoff by recreating the missing displays early (the subset
+        // comparison would otherwise always differ and rebuild now).
+        let mut refresh_only = false;
         if desktop.take_changed() {
             platform_event = true;
             invalidate_live_monitors();
-            let next = monitor_geometries(app);
+            pending_geoms = Some(monitor_geometries(app));
+        } else if geoms_at.elapsed() >= GEOMETRY_REFRESH
+            || partial_retry_at.is_some_and(|at| Instant::now() >= at)
+        {
+            refresh_only = partial_retry_at.is_some_and(|at| Instant::now() < at);
+            invalidate_live_monitors();
+            pending_geoms = Some(monitor_geometries(app));
+        }
+        if let Some(next) = pending_geoms {
             // Windows must rebuild on Explorer restart (or lost windows) even when geometry is
             // unchanged. Other notifications (a fullscreen game changing display mode on
             // Alt+Tab, work area updates) must not tear down live windows: that showed the
             // system wallpaper for a moment.
-            let rebuild_all = desktop.take_rebuild_required();
-            if rebuild_all || surface_geometry_changed(&surface_geoms, &next) {
+            // Short-circuits on a refresh-only pass: the rebuild-required
+            // flag must not be consumed by a pass that only records geoms.
+            let rebuild_all = !refresh_only && desktop.take_rebuild_required();
+            // Present-mode class change between the previous *target* set and the
+            // new one (e.g. shrinking 2 -> 1 where the sole survivor's surface
+            // already equals the target because the removed display never came
+            // up): the target-only branch below would clear the partial retry and
+            // keep the survivor's multi-display present mode (`Mailbox` /
+            // `Immediate`) forever on a single display — force the rebuild path,
+            // which recreates it in the correct (`Fifo`) mode.
+            // Shrinking to empty is also a class change (1 -> 0 stays in the
+            // not->1 class above): force the rebuild path so the last display's
+            // renderer/window are torn down below instead of the else-branch
+            // recording the empty target over a stale live surface.
+            let present_class_changed = !surface_geoms.is_empty()
+                && ((geoms.len() > 1) != (next.len() > 1)
+                    || (next.is_empty() && !geoms.is_empty()));
+            if !refresh_only
+                && (rebuild_all
+                    || present_class_changed
+                    || (next.is_empty() && !monitors.is_empty())
+                    || surface_geometry_changed(&surface_geoms, &next))
+            {
+                platform_event = true;
                 let diff = GeometryDiff::between(&surface_geoms, &next);
-                let keep = windows_to_keep(
-                    platform::DesktopSurfaces::KEEPS_UNCHANGED_WINDOWS,
-                    rebuild_all,
-                    &diff,
-                );
+                // Did the *target* geometry change (vs the last target set), or is this a
+                // retry of displays whose surface creation failed last time at unchanged
+                // geometry? Only the former is a real hotplug: it emits `monitors://changed`
+                // and re-restores appeared/vanished displays below. A partial retry keeps
+                // the windows that did come up (per-monitor rebuild of just the missing
+                // displays) instead of tearing everything down on every attempt.
+                let geometry_differs = surface_geometry_changed(&geoms, &next)
+                    || (next.is_empty() && !geoms.is_empty());
+                let partial_retry =
+                    !rebuild_all && !geometry_differs && surface_geoms.len() < next.len();
+                // A partial retry keeps the displays that came up only on platforms
+                // whose windows can actually survive (`KEEPS_UNCHANGED_WINDOWS`):
+                // elsewhere keeping their renderers would point their surfaces at
+                // windows the recreation just tore down. The keep must also not
+                // bypass the added/removed full rebuild when the present mode
+                // class changes with the display count (single-display `Fifo` vs
+                // multi-display `Mailbox`/`Immediate`): a kept surface would keep
+                // the old mode. Keep only when the target count stays in the same
+                // single/multi class as the surfaces already up.
+                let present_mode_class_unchanged =
+                    !present_class_changed && (surface_geoms.len() > 1) == (next.len() > 1);
+                let keep = if present_class_changed {
+                    // Recreate every surface in the new present-mode class (the
+                    // survivor's content still carries over below when unchanged).
+                    Vec::new()
+                } else if partial_retry
+                    && present_mode_class_unchanged
+                    && platform::DesktopSurfaces::KEEPS_UNCHANGED_WINDOWS
+                {
+                    diff.unchanged.clone()
+                } else {
+                    windows_to_keep(
+                        platform::DesktopSurfaces::KEEPS_UNCHANGED_WINDOWS,
+                        rebuild_all,
+                        &diff,
+                    )
+                };
                 tracing::info!(
                     "display geometry changed (added {:?}, removed {:?}, changed {:?}, kept {:?}, full rebuild {rebuild_all}); recreating desktop surfaces",
                     diff.added,
@@ -3496,27 +5733,73 @@ fn run_renderer(
                     keep
                 );
                 // Unchanged displays keep their loaded scene / photo; only their surface is new.
+                // Diffed against the last *target* set (`geoms`), not the success subset
+                // (`surface_geoms`): a perpetually failing display is in both target sets,
+                // so it is not re-restored (scheduler re-apply churn) on every retry.
                 let restore_ids = hotplug_restore_ids(
-                    &surface_geoms
-                        .iter()
-                        .map(|g| g.id.clone())
-                        .collect::<Vec<_>>(),
+                    &geoms.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
                     &next.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
                 );
+                // Monitors known before this rebuild (target set, surface
+                // subset, or live surfaces): an empty new geometry (the last
+                // display removed) must still retain with the empty set
+                // below, or the removed display's host runtime / worker
+                // generation / connected set are never pruned.
+                let monitors_previously_known =
+                    !geoms.is_empty() || !surface_geoms.is_empty() || !monitors.is_empty();
+                // Let queued work finish before any surface is dropped, as at shutdown:
+                // destroying a swapchain with a present in flight is what the shutdown
+                // poll protects against, and the drain/`into_carry` below drops surfaces.
+                // (Polling after the drain, as before, waited on an already-destroyed
+                // swapchain.)
+                let _ = gpu.device.poll(wgpu::Maintain::Wait);
                 let mut carried: HashMap<String, Carry> = HashMap::new();
                 let mut kept: Vec<MonitorRenderer> = Vec::new();
+                // Diagnostics clears for renderers this rebuild drops: they
+                // never reach `take_diagnostics` again, so without queueing
+                // them here their scene's UI list stays stale forever.
+                let mut removed_diag_clears: Vec<(String, Option<String>)> = Vec::new();
+                // Monitors whose queued clears are not emitted yet: their
+                // panic-snapshot entries stay until the clears below
+                // actually emit (pruning here dropped the pending clear
+                // from the panic path before emission, so a panic between
+                // the prune and the emit lost it for good).
+                let mut removed_with_clears: Vec<String> = Vec::new();
                 for m in monitors.drain(..) {
                     if keep.contains(&m.monitor_id) {
                         kept.push(m);
                     } else if diff.unchanged.contains(&m.monitor_id) {
                         carried.insert(m.monitor_id.clone(), m.into_carry());
+                    } else {
+                        // Both, independently: a monitor can hold a pending
+                        // clear for the *previous* scene and a live scene
+                        // whose own diagnostics are showing — dropping it
+                        // must queue clears for both, not just the first an
+                        // else-if chain sees.
+                        let queued_before = removed_diag_clears.len();
+                        if let Some(wallpaper_id) = m.diag_clear.clone() {
+                            removed_diag_clears.push((m.monitor_id.clone(), wallpaper_id));
+                        }
+                        if let Content::Scene(scene) = &m.content {
+                            removed_diag_clears
+                                .push((m.monitor_id.clone(), scene.wallpaper_id.clone()));
+                        }
+                        if removed_diag_clears.len() > queued_before {
+                            removed_with_clears.push(m.monitor_id.clone());
+                        } else {
+                            prune_renderer_diag_snapshot(&m.monitor_id);
+                        }
                     }
                 }
                 // Only displays that still had a renderer keep their window.
                 let keep: Vec<String> = kept.iter().map(|m| m.monitor_id.clone()).collect();
                 geoms = next;
-                surface_geoms = geoms.clone();
-                geoms_at = Instant::now();
+                // `geoms_at` (last *successful* geometry refresh) is only reset after the
+                // recreation below covers every display: resetting it before creating made
+                // a transient/partial failure look just-refreshed, delaying the retry by a
+                // full refresh interval. `surface_geoms` likewise only records per-monitor
+                // successes below, so a partial rebuild — even at unchanged geometry —
+                // differs from the target set and is retried (on the backoff schedule).
                 let targets = if keep.is_empty() {
                     desktop.teardown(app);
                     desktop.create(app, instance, &geoms)
@@ -3525,19 +5808,83 @@ fn run_renderer(
                 };
                 let multi_display = targets.len() + kept.len() > 1;
                 monitors = kept;
-                monitors.extend(
-                    targets
-                        .into_iter()
-                        .filter_map(|t| {
-                            MonitorRenderer::new(&gpu.adapter, &gpu.device, t, multi_display)
-                        })
-                        .map(|mut m| {
-                            if let Some(carry) = carried.remove(&m.monitor_id) {
+                for target in targets {
+                    let monitor_id = target.monitor_id.clone();
+                    match MonitorRenderer::new(&gpu.adapter, &gpu.device, target, multi_display) {
+                        Some(mut m) => {
+                            if let Some(carry) = carried.remove(&monitor_id) {
                                 m.restore(carry);
                             }
-                            m
-                        }),
-                );
+                            monitors.push(m);
+                        }
+                        // The surface is already dropped; take its desktop window with it.
+                        None => desktop.teardown_monitor(app, &monitor_id),
+                    }
+                }
+                // Carried content whose surface recreation failed is dropped
+                // with its Carry: queue its diagnostics clear the same way.
+                for (monitor_id, carry) in carried {
+                    let queued_before = removed_diag_clears.len();
+                    if let Some(wallpaper_id) = carry.diag_clear.clone() {
+                        removed_diag_clears.push((monitor_id.clone(), wallpaper_id));
+                    }
+                    if let Content::Scene(scene) = &carry.content {
+                        removed_diag_clears.push((monitor_id.clone(), scene.wallpaper_id.clone()));
+                    }
+                    if removed_diag_clears.len() > queued_before {
+                        removed_with_clears.push(monitor_id.clone());
+                    } else {
+                        prune_renderer_diag_snapshot(&monitor_id);
+                    }
+                }
+                // Emit the rebuild-drain clears, suppressed only for a wallpaper
+                // a surviving monitor still runs with non-empty *current*
+                // diagnostics (its own list is authoritative, mirroring
+                // `take_diagnostics`). A surviving copy whose current list is
+                // empty owns no UI list: suppressing on mere survival
+                // stranded the dropped scene's messages whenever that copy's
+                // own stage had already passed its empty emission.
+                if !removed_diag_clears.is_empty() {
+                    let running_nonempty: std::collections::HashSet<String> = monitors
+                        .iter()
+                        .filter_map(|m| match &m.content {
+                            Content::Scene(scene) if !scene.diagnostics().is_empty() => {
+                                scene.wallpaper_id.clone()
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let mut emitted_monitors: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for (monitor_id, wallpaper_id) in removed_diag_clears {
+                        let still_running_nonempty = wallpaper_id
+                            .as_ref()
+                            .is_some_and(|id| running_nonempty.contains(id));
+                        if !still_running_nonempty {
+                            emit_json(
+                                app,
+                                EVENT_WALLPAPER_DIAGNOSTICS,
+                                WallpaperDiagnosticsPayload {
+                                    monitor_id: monitor_id.clone(),
+                                    wallpaper_id,
+                                    messages: Vec::new(),
+                                },
+                            );
+                            emitted_monitors.insert(monitor_id);
+                        }
+                    }
+                    // Only now — the clears actually emitted — may the
+                    // panic-snapshot entries go. Suppressed monitors keep
+                    // theirs: the panic path is then the remaining emitter
+                    // for their still-pending clear (and a surviving
+                    // monitor's own snapshot supersedes it by key).
+                    for monitor_id in &removed_with_clears {
+                        if emitted_monitors.contains(monitor_id) {
+                            prune_renderer_diag_snapshot(monitor_id);
+                        }
+                    }
+                }
+                refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
                 // The order the system lists displays in (kept windows would come first).
                 monitors.sort_by_key(|m| {
                     geoms
@@ -3545,7 +5892,48 @@ fn run_renderer(
                         .position(|g| g.id == m.monitor_id)
                         .unwrap_or(usize::MAX)
                 });
-                if !geoms.is_empty() {
+                let rebuilt_all = geoms
+                    .iter()
+                    .all(|g| monitors.iter().any(|m| m.monitor_id == g.id));
+                // Record exactly the geometries that came up this time. On a partial
+                // rebuild at unchanged geometry this *subset* (not the previous full set)
+                // is what makes the next refresh see a difference and retry the missing
+                // displays, even though `geoms` itself did not change.
+                surface_geoms = geoms
+                    .iter()
+                    .filter(|g| monitors.iter().any(|m| m.monitor_id == g.id))
+                    .cloned()
+                    .collect();
+                // New surfaces start visible: re-hide the ones carried over as hidden, or
+                // they would paint over the system wallpaper until the visibility pass
+                // (which only fires on a change) noticed.
+                for m in &monitors {
+                    if m.hidden {
+                        desktop.set_visible(app, &m.monitor_id, false);
+                    }
+                }
+                if rebuilt_all {
+                    geoms_at = Instant::now();
+                    partial_retry_at = None;
+                    partial_retry_delay = PARTIAL_RETRY_INITIAL;
+                } else {
+                    // Reset the refresh clock at the subset record above: otherwise
+                    // the periodic-refresh condition stays true forever after the
+                    // first 15 s and every loop iteration retries immediately,
+                    // ignoring the partial-retry backoff that owns the cadence here.
+                    geoms_at = Instant::now();
+                    tracing::warn!(
+                        "desktop surfaces cover only {}/{} displays after recreation; \
+                         retrying the missing displays in {partial_retry_delay:?}",
+                        monitors.len(),
+                        geoms.len()
+                    );
+                    // Retry the missing displays on a backoff (2 s doubling to 30 s),
+                    // not a fixed fast loop against a display that may never come up.
+                    partial_retry_at = Some(Instant::now() + partial_retry_delay);
+                    partial_retry_delay = next_partial_retry_delay(partial_retry_delay);
+                }
+                if !geoms.is_empty() || monitors_previously_known {
                     let ids: Vec<String> = geoms.iter().map(|g| g.id.clone()).collect();
                     host.retain_monitors(&ids);
                     scene_worker.retain_monitors(&ids);
@@ -3555,7 +5943,11 @@ fn run_renderer(
                 for id in &restore_ids {
                     crate::scheduler::note_monitor_disconnected(id);
                 }
-                let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+                // Only a real geometry change is a monitors change for the frontend: a
+                // partial-retry recreation at unchanged geometry must not flicker it.
+                if geometry_differs {
+                    let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+                }
                 host.set_live_renderer_attached(!monitors.is_empty());
                 crate::wallpaper_webview::reattach_all();
                 #[cfg(target_os = "windows")]
@@ -3568,6 +5960,65 @@ fn run_renderer(
                 }
             } else {
                 tracing::debug!("ignored display notification with unchanged geometry");
+                // The live surfaces already match `next`, but the *target* set may
+                // still have changed (a display that never came up was removed, or a
+                // geometry-only change the surface subset already reflected): the
+                // frontend, the scheduler and the host must still learn of it, or a
+                // vanished display is never announced and never restored on replug.
+                let target_restore_ids = hotplug_restore_ids(
+                    &geoms.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
+                    &next.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
+                );
+                let target_changed =
+                    !target_restore_ids.is_empty() || surface_geometry_changed(&geoms, &next);
+                // Known before `geoms` is overwritten with `next`: an empty
+                // new target (the last display removed, its surface never
+                // came up this session) must still retain with the empty
+                // set below so its host runtime is pruned.
+                let monitors_previously_known = !geoms.is_empty();
+                // Refresh-only pass (partial retry still backing off): do
+                // NOT overwrite the target geoms. Recording `next` here
+                // without emitting its diff stranded the change — the
+                // retry-due pass then compared against the already-updated
+                // target set and the vanished/appeared display was never
+                // announced or restored. Preserving the old target set lets
+                // the retry-due pass re-query, recompute this diff, and emit
+                // it then; the backoff due time stays intact below.
+                if !refresh_only {
+                    geoms = next;
+                }
+                // The refresh clock still resets: the retry-due query is
+                // driven by `partial_retry_at`, not this timer.
+                geoms_at = Instant::now();
+                if target_changed && !refresh_only {
+                    // A target-only change (a display that never came up vanished,
+                    // or appeared displays the surface subset already reflected)
+                    // is still a platform event: without it the idle-pass skip
+                    // below can step over the new target set entirely.
+                    platform_event = true;
+                    for id in &target_restore_ids {
+                        crate::scheduler::note_monitor_disconnected(id);
+                    }
+                    if !geoms.is_empty() || monitors_previously_known {
+                        let ids: Vec<String> = geoms.iter().map(|g| g.id.clone()).collect();
+                        host.retain_monitors(&ids);
+                        scene_worker.retain_monitors(&ids);
+                    }
+                    let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+                }
+                if !geoms.is_empty() && !refresh_only {
+                    // Surfaces cover the target set: no partial retry pending.
+                    partial_retry_at = None;
+                    partial_retry_delay = PARTIAL_RETRY_INITIAL;
+                } else if partial_retry_at.is_some() && !refresh_only {
+                    // Empty target with a partial retry pending: the due time
+                    // that triggered this query stays in the past, so leaving
+                    // it re-queries on every pass. Respect the backoff instead:
+                    // push the next retry out and advance the delay.
+                    partial_retry_at = Some(Instant::now() + partial_retry_delay);
+                    partial_retry_delay = next_partial_retry_delay(partial_retry_delay);
+                }
+                refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
             }
         }
         #[cfg(target_os = "macos")]
@@ -3576,11 +6027,6 @@ fn run_renderer(
             for monitor in &mut monitors {
                 monitor.dirty = true;
             }
-        }
-        if geoms_at.elapsed() >= GEOMETRY_REFRESH {
-            invalidate_live_monitors();
-            geoms = monitor_geometries(app);
-            geoms_at = Instant::now();
         }
 
         // Decoded photos delivered by the worker.
@@ -3598,13 +6044,18 @@ fn run_renderer(
         let scenes = scene_worker.drain();
         let photo_ready = photo_ready || !scenes.is_empty();
         for done in scenes {
-            if let Some(m) = monitors
+            match monitors
                 .iter_mut()
                 .find(|m| m.monitor_id == done.monitor_id)
             {
-                if let Some(old) = m.ready_scene.replace(done) {
-                    discard(old);
+                Some(m) => {
+                    if let Some(old) = m.ready_scene.replace(done) {
+                        discard(old);
+                    }
                 }
+                // No surface for this display (removed / never came up): freeing the
+                // decoded scene on the render thread stalls it — reaper thread instead.
+                None => discard(done),
             }
         }
 
@@ -3612,7 +6063,7 @@ fn run_renderer(
         let (interval, transition_secs, span_mode) = {
             let s = settings.lock();
             (
-                frame_interval(&s.fps_cap),
+                frame_interval_with_rate(&s.fps_cap, refresh_hz),
                 s.transition_duration_seconds,
                 is_span_mode(&s.multi_monitor_mode),
             )
@@ -3620,6 +6071,17 @@ fn run_renderer(
         let suspended = crate::power::rendering_suspended();
         let clock_minute =
             caption_clock_minute(host.overlay_prefs().time_anywhere(), chrono::Local::now());
+        // Taken before the idle gate: a scene newly blocked since the last
+        // pass must fail_scene this pass, not be skipped until some
+        // unrelated host change (the gate opens on `fault_blocked` below,
+        // so the taken list is always consumed here).
+        let newly_blocked = with_faults(FaultLedger::take_newly_blocked);
+        // Blocks expiring this pass likewise open the gate: a monitor
+        // showing a blocked scene's failure card reloads it below now
+        // that the block has lapsed, instead of waiting for an unrelated
+        // generation change (the 250 ms idle timeout alone would only
+        // re-check on a skipped pass).
+        let newly_unblocked = with_faults(FaultLedger::take_expired_blocks);
         if can_skip_idle_pass(IdleState {
             was_idle,
             host_changed: epoch != last_epoch,
@@ -3628,6 +6090,25 @@ fn run_renderer(
             platform_event,
             photo_ready,
             clock_ticked: clock_minute != last_clock_minute,
+            // A deferred diagnostics clear or an un-emitted scene settle must
+            // not be stranded by the idle skip (see `take_diagnostics`):
+            // the settle releases on wall-clock time there (`stage_started`),
+            // not the paused-frozen engine elapsed, so a paused scene's
+            // pending stage still completes and this gate opens.
+            diagnostics_pending: monitors.iter().any(|m| {
+                m.diag_clear.is_some()
+                    || matches!(&m.content, Content::Scene(scene) if scene.diag.stage < 2)
+            }),
+            fault_blocked: !newly_blocked.is_empty() || !newly_unblocked.is_empty(),
+            // A deferred webview preview (reveal window still closed when
+            // `sync_content` last ran) retries here: its expiry is wall-clock
+            // only, so nothing else would ever reopen the gate for it.
+            preview_retry_pending: monitors.iter().any(|m| m.preview_retry_pending),
+            // A failed photo decode's paced retry coming due likewise only
+            // ever becomes actionable with wall-clock time passing.
+            photo_retry_due: monitors
+                .iter()
+                .any(|m| m.load_failed && m.photo_retry_at.is_some_and(|at| Instant::now() >= at)),
         }) {
             host.wait_for_change(epoch, IDLE_WAIT);
             continue;
@@ -3645,11 +6126,16 @@ fn run_renderer(
         let mut animating = false;
         // Span mode: every display shows the source of the span source monitor.
         let span_on = span_mode && geoms.len() > 1;
+        let span_epoch_before = host.span_epoch();
         host.set_span_source(
             span_on
                 .then(|| span_source_monitor(&geoms).map(str::to_string))
                 .flatten(),
         );
+        if host.span_epoch() != span_epoch_before {
+            crate::accent::span_source_changed(app);
+        }
+        crate::accent::topology_changed(app);
         if span_on {
             for (id, rt) in &snapshot {
                 if span_unsupported(&rt.active) && span_notified.insert((id.clone(), rt.generation))
@@ -3667,7 +6153,16 @@ fn run_renderer(
             }
         }
         if span_notified.len() > 64 {
-            span_notified.clear();
+            // Prune only stale entries (monitors/generations no longer in
+            // the current snapshot): clearing all dropped the
+            // per-generation dedupe for still-current monitors too, so a
+            // still-unsupported span wallpaper re-emitted roughly every
+            // 64 generations instead of once per generation.
+            let current: std::collections::HashSet<(String, u64)> = snapshot
+                .iter()
+                .map(|(id, rt)| (id.clone(), rt.generation))
+                .collect();
+            span_notified.retain(|entry| current.contains(entry));
         }
         let max_display = photo_display_cap(&geoms, span_on);
         host.set_photo_decode_cap(max_display);
@@ -3675,52 +6170,31 @@ fn run_renderer(
             .then(|| span_source_monitor(&geoms))
             .flatten()
             .and_then(|id| snapshot.iter().find(|(m, _)| m == id).map(|(_, rt)| rt));
+        // Per display: Web / Video / Application runtimes (and a span source that cannot span)
+        // stay on their own display; eligible displays draw the span source's runtime.
         let rt_of = |id: &str| {
-            if span_on {
-                span_rt
-            } else {
-                snapshot.iter().find(|(m, _)| m == id).map(|(_, rt)| rt)
-            }
+            spanned_runtime(
+                span_on,
+                snapshot.iter().find(|(m, _)| m == id).map(|(_, rt)| rt),
+                span_rt,
+            )
         };
+        // Scene jobs load against the union canvas (in logical points off
+        // Windows) only on displays that actually draw spanned: scripts
+        // sizing from the screen resolution must see the whole spanned scene
+        // whose slice each such display draws, while a display drawn
+        // unspanned must lay out against its own size (see
+        // `display_span_size`, computed per display below).
         let playing = |id: &str| !suspended && host.monitor_should_render(id);
-        let newly_blocked = with_faults(FaultLedger::take_newly_blocked);
-        for m in &mut monitors {
-            let rt = rt_of(&m.monitor_id);
-            if let Content::Scene(scene) = &m.content {
-                if newly_blocked.contains(&scene_key(&scene.desc)) {
-                    m.fail_scene(&gpu.device, rt, SCENE_BLOCKED_MESSAGE.into());
-                }
-            }
-            m.mark_current();
-            m.sync_content(
-                &gpu.device,
-                &gpu.queue,
-                host,
-                (&worker, &scene_worker),
-                max_display,
-                rt,
-            );
-            m.finish_scene(&gpu.device, &gpu.queue, rt);
-            if let Content::Scene(scene) = &mut m.content {
-                for RenderEvent::SceneProperties {
-                    wallpaper_id,
-                    changed_json,
-                } in &events
-                {
-                    if scene.wallpaper_id.as_deref() == Some(wallpaper_id.as_str()) {
-                        scene.apply_properties(&gpu.device, &gpu.queue, changed_json);
-                    }
-                }
-                // A debounced property reload still waiting: keep ticking until it ran.
-                animating |= scene.flush_pending_reload(&gpu.device, &gpu.queue);
-            }
-        }
-        let overlay_prefs = host.overlay_prefs();
-        let span_source_id = span_on
-            .then(|| span_source_monitor(&geoms).map(str::to_string))
-            .flatten();
-        let overlay_now = chrono::Local::now();
-        // One monitor per scene plays its sounds.
+        // `newly_blocked` was taken before the idle gate above.
+        // One monitor per scene plays its sounds. Computed before the per-monitor
+        // pass so paused/owner/volume can be synced into each scene *before* its
+        // property flush below (the flush replans sounds with that fresh state,
+        // not last frame's), and so ownership transitions run two-phase: every
+        // old owner stops in the pre-pass before any new owner starts, whatever
+        // the monitor iteration order — starting the new owner first left two
+        // copies of the same scene audible until the old owner's monitor came
+        // up in the same pass.
         let owners = sound_owners(
             &monitors
                 .iter()
@@ -3730,6 +6204,169 @@ fn run_renderer(
                 })
                 .collect::<Vec<_>>(),
         );
+        for (m, owner) in monitors.iter_mut().zip(&owners) {
+            if let Content::Scene(scene) = &mut m.content {
+                if scene.sound_owner && !*owner {
+                    scene.set_sound_owner(false);
+                }
+            }
+        }
+        for (index, m) in monitors.iter_mut().enumerate() {
+            let rt = rt_of(&m.monitor_id);
+            // Attribute this monitor's scene *before* `fail_scene`'s GPU
+            // poll below: a panic in that poll must blame this scene in
+            // the crash-loop guard and find its panic-snapshot entry,
+            // not the previous monitor's (the post-fail `mark_current`
+            // further down still refreshes the snapshot to the failed
+            // state afterwards).
+            m.mark_current();
+            if let Content::Scene(scene) = &m.content {
+                if newly_blocked.contains(&scene_key(&scene.desc)) {
+                    m.fail_scene(&gpu.device, rt, SCENE_BLOCKED_MESSAGE.into());
+                }
+            }
+            // A block that expired this pass retriggers the load: forget
+            // the synced generation for a monitor still showing that
+            // scene's failure, so `sync_content` below reloads it instead
+            // of early-returning on the unchanged generation forever.
+            // (Guarded on `load_failed`: other load failures are not
+            // block expiries and must not reload-loop.)
+            if m.load_failed {
+                if let Some(ActiveRuntime::Scene(desc)) = rt.map(|runtime| &runtime.active) {
+                    if newly_unblocked.contains(&scene_key(desc)) {
+                        m.generation = None;
+                    }
+                }
+            }
+            // A paced photo-decode retry coming due retriggers the decode
+            // the same way: forget the synced generation so `sync_content`
+            // below re-submits instead of early-returning on it forever.
+            // (Photo and webview-preview decodes share `finish_photo`.)
+            if m.load_failed
+                && m.photo_retry_at.is_some_and(|at| Instant::now() >= at)
+                && matches!(
+                    rt.map(|runtime| &runtime.active),
+                    Some(ActiveRuntime::Photo { .. })
+                        | Some(ActiveRuntime::Webview {
+                            preview_path: Some(_),
+                            ..
+                        })
+                )
+            {
+                m.generation = None;
+            }
+            m.mark_current();
+            let own_rt = snapshot
+                .iter()
+                .find(|(id, _)| id == &m.monitor_id)
+                .map(|(_, rt)| rt);
+            let span_size = display_span_size(span_on, own_rt, span_rt, &geoms);
+            m.sync_content(
+                &gpu.device,
+                &gpu.queue,
+                host,
+                (&worker, &scene_worker),
+                max_display,
+                rt,
+                span_size,
+                !playing(&m.monitor_id),
+                owners[index],
+            );
+            m.finish_scene(&gpu.device, &gpu.queue, rt);
+        }
+        // Recompute sound owners AFTER the `finish_scene` installs above and
+        // BEFORE the property-flush loop below: the pre-pass snapshot predates
+        // those installs, so flushing with it gave a newly installed scene
+        // the previous content's ownership (or none) for a whole pass.
+        // Two-phase again: every loser stops before any gainer starts, then
+        // the fresh owner/volume is synced into each scene before the flush
+        // and the frame pass.
+        let owners = sound_owners(
+            &monitors
+                .iter()
+                .map(|m| match &m.content {
+                    Content::Scene(scene) => Some((scene_key(&scene.desc), playing(&m.monitor_id))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        );
+        for (m, owner) in monitors.iter_mut().zip(&owners) {
+            if let Content::Scene(scene) = &mut m.content {
+                if scene.sound_owner && !*owner {
+                    scene.set_sound_owner(false);
+                }
+            }
+        }
+        // Flush loop, under the recomputed owners: paused/owner sync from
+        // this pass's runtime first (so a property-triggered sound replan
+        // starts/stops for the right owner), then the property events,
+        // then adjustments — mirroring `sync_content`'s load order, where
+        // properties land before adjustments first-build/retune sounds:
+        // applying adjustments first built/retuned the plans from the
+        // pre-property visibility/volume, then the flush replanned and
+        // restarted every layer. Hidden monitors skip `frame()` and its
+        // sync too, so they are skipped here as well; ownership loss was
+        // already applied in the pre-passes above regardless. `frame()`
+        // re-syncs idempotently later.
+        for (index, m) in monitors.iter_mut().enumerate() {
+            // Attribute any fault this monitor's property flush/reload
+            // attributes to the crash-loop guard to *this* monitor's scene:
+            // the earlier `mark_current` pass left the guard pointing at
+            // the last monitor synced in that pass.
+            m.mark_current();
+            let rt = rt_of(&m.monitor_id);
+            if let Content::Scene(scene) = &mut m.content {
+                if !shows_system_wallpaper(rt) {
+                    scene.set_paused(!playing(&m.monitor_id));
+                    scene.set_sound_owner(owners[index]);
+                }
+                for RenderEvent::SceneProperties {
+                    wallpaper_id,
+                    changed_json,
+                } in &events
+                {
+                    if scene.wallpaper_id.as_deref() == Some(wallpaper_id.as_str()) {
+                        scene.apply_properties(&gpu.device, &gpu.queue, changed_json);
+                    }
+                }
+                if !shows_system_wallpaper(rt) {
+                    scene.apply_adjustments(
+                        &rt.map(MonitorRuntime::effective_adjustments)
+                            .unwrap_or_default(),
+                    );
+                }
+                // A debounced property reload still waiting: keep ticking until it ran.
+                animating |= scene.flush_pending_reload(&gpu.device, &gpu.queue);
+            }
+        }
+        for (index, m) in monitors.iter_mut().enumerate() {
+            if let Content::Scene(scene) = &mut m.content {
+                if !shows_system_wallpaper(rt_of(&m.monitor_id)) {
+                    scene.set_sound_owner(owners[index]);
+                    scene.apply_adjustments(
+                        &rt_of(&m.monitor_id)
+                            .map(MonitorRuntime::effective_adjustments)
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        let overlay_prefs = host.overlay_prefs();
+        let span_source_id = span_on
+            .then(|| span_source_monitor(&geoms).map(str::to_string))
+            .flatten();
+        let overlay_now = chrono::Local::now();
+        // A display absent from the live surfaces left (or failed to come up): forget its
+        // presented generation so a return re-announces `wallpaper://loaded` even when the
+        // generation is unchanged, instead of matching the stale record forever.
+        presented_per_display.retain(|id, _| monitors.iter().any(|m| &m.monitor_id == id));
+        // Diagnostics are drained after the mutable frame pass below, with
+        // the suppression snapshot computed from post-step state there: a
+        // script adding diagnostics during its step must be visible to a
+        // later copy's empty-payload suppression in this same pass, or the
+        // empty payload emits unsuppressed, wipes the earlier copy's list,
+        // and that copy's stage/last-sent have already advanced so it never
+        // re-emits. (See the post-pass emission after the loop.)
         for (m, sound_owner) in monitors.iter_mut().zip(owners) {
             let rt = rt_of(&m.monitor_id);
             let hide = shows_system_wallpaper(rt);
@@ -3739,15 +6376,32 @@ fn run_renderer(
                 m.dirty = true;
             }
             if hide {
+                // Hidden monitors skip `frame` (which recomputes `stalled`): clear it here
+                // too, or a stall from before hiding holds the loop in its fast retry wait
+                // and blocks idling for every other display.
+                m.stalled = false;
+                // Drain queued errors before skipping: hidden for a long
+                // stretch must not strand them. Diagnostics drain in the
+                // post-pass emission below (hidden monitors included: a
+                // pending diag-clear would otherwise keep the old scene's
+                // messages in the UI indefinitely).
+                if let Some(err) = m.pending_error.take() {
+                    emit_json(app, EVENT_WALLPAPER_ERROR, err);
+                }
                 continue;
             }
             let should_render = playing(&m.monitor_id);
-            let span = span_on
+            let own_rt = snapshot
+                .iter()
+                .find(|(id, _)| id == &m.monitor_id)
+                .map(|(_, rt)| rt);
+            let spanned = display_is_spanned(span_on, own_rt, span_rt);
+            let span = spanned
                 .then(|| span_transform(&geoms, &m.monitor_id))
                 .flatten();
             m.mark_current();
             // A spanned photo gets one caption, on the display the span is drawn from.
-            let caption_here = !span_on || span_source_id.as_deref() == Some(m.monitor_id.as_str());
+            let caption_here = !spanned || span_source_id.as_deref() == Some(m.monitor_id.as_str());
             let overlay = caption_here
                 .then(|| {
                     photo_overlay_text(
@@ -3772,35 +6426,101 @@ fn run_renderer(
                 overlay.as_ref(),
             );
             if let Some(rt) = rt {
+                // A spanned display presents the span source's generation, which the host
+                // only ever records (and accepts) under the span source's own identity:
+                // presenting under this display's id matched no runtime generation there.
+                let presented_id = if spanned {
+                    span_source_id.as_deref().unwrap_or(&m.monitor_id)
+                } else {
+                    &m.monitor_id
+                };
+                // `!load_failed` gates this: a failed photo decode clears
+                // `awaiting_photo` and retains the previous photo, so
+                // without it this branch emitted `loaded` (clearing the
+                // error card) for a generation that never decoded — and
+                // nothing retried it. Failed generations take the
+                // release-only branch below.
                 if m.generation == Some(rt.generation)
-                    && rt.presented_generation != rt.generation
+                    && !m.load_failed
                     && !m.dirty
                     && m.awaiting_photo.is_none()
                     && (matches!(m.content, Content::Scene(_))
                         || matches!(m.content, Content::Photo) && m.to.is_some())
-                    && host.note_presented(&m.monitor_id, rt.generation)
                 {
-                    emit_loaded(app, &m.monitor_id, rt.wallpaper_id.clone());
+                    // Record with the host (deduped by the source generation, wakes the
+                    // webview bridge), then emit per display: every spanned display
+                    // presents the same source generation, and each must announce its own
+                    // load exactly once — the host-deduped boolean alone let only the
+                    // first spanned display through.
+                    host.note_presented(presented_id, rt.generation);
+                    if presented_per_display.get(&m.monitor_id) != Some(&rt.generation) {
+                        presented_per_display.insert(m.monitor_id.clone(), rt.generation);
+                        emit_loaded(app, &m.monitor_id, rt.wallpaper_id.clone());
+                    }
                 } else if m.load_failed && m.generation == Some(rt.generation) {
                     // Nothing will be presented; release the outgoing Web/Video window so the
                     // error card is not hidden behind the old wallpaper.
-                    host.note_presented(&m.monitor_id, rt.generation);
+                    host.note_presented(presented_id, rt.generation);
                 }
             }
             if let Some(err) = m.pending_error.take() {
                 emit_json(app, EVENT_WALLPAPER_ERROR, err);
             }
-            if let Some(diagnostics) = m.take_diagnostics() {
+        }
+        // Post-frame-pass diagnostics emission (hidden monitors included):
+        // the suppression snapshot is computed now, from current
+        // diagnostics after every copy stepped this pass. A copy counts
+        // only when its *current* diagnostics are non-empty (see
+        // `DiagnosticsSuppression`: keying on last-sent suppressed every
+        // copy's pending clear in turn and stranded the UI list). No
+        // last-copy marking: with no other copy holding a live list, this
+        // copy's own empty payload is the clear, wherever it sits in
+        // iteration order.
+        let running_wallpapers: HashMap<String, usize> = monitors
+            .iter()
+            .filter_map(|m| match &m.content {
+                Content::Scene(scene) => scene.wallpaper_id.clone(),
+                _ => None,
+            })
+            .fold(HashMap::new(), |mut counts, id| {
+                *counts.entry(id).or_insert(0) += 1;
+                counts
+            });
+        let mut any_nonempty_current: HashMap<String, bool> = HashMap::new();
+        for m in monitors.iter() {
+            let Content::Scene(scene) = &m.content else {
+                continue;
+            };
+            let Some(id) = &scene.wallpaper_id else {
+                continue;
+            };
+            let nonempty = !scene.diagnostics().is_empty();
+            *any_nonempty_current.entry(id.clone()).or_insert(false) |= nonempty;
+        }
+        for m in monitors.iter_mut() {
+            for diagnostics in m.take_diagnostics(&DiagnosticsSuppression {
+                counts: &running_wallpapers,
+                any_nonempty_current: &any_nonempty_current,
+            }) {
                 emit_json(app, EVENT_WALLPAPER_DIAGNOSTICS, diagnostics);
             }
         }
 
         let stalled = monitors.iter().any(|m| m.stalled);
-        was_idle = !animating && !stalled;
-        match loop_wait(animating, stalled) {
+        // A deferred webview preview retries soon like a stall: neither idle
+        // (its gate term above would reopen anyway, but the long idle wait
+        // would delay the submit past the reveal window) nor frame-paced.
+        let preview_pending = monitors.iter().any(|m| m.preview_retry_pending);
+        let retry = stalled || preview_pending;
+        was_idle = !animating && !retry;
+        // Pass-end, not `loop_start`: a hitch inside the pass must re-anchor
+        // against when the pass actually finished, or the grid deadline is
+        // already past and the loop bursts catch-up frames to reach it.
+        let pass_end = Instant::now();
+        match loop_wait(animating, retry) {
             LoopWait::Frame => {
                 // Monotonic frame grid: no drift, and no display's vsync paces the others.
-                next_frame_at = next_frame_deadline(next_frame_at, loop_start, interval);
+                next_frame_at = next_frame_deadline(next_frame_at, pass_end, interval);
                 if let Some(rest) = next_frame_at.checked_duration_since(Instant::now()) {
                     std::thread::sleep(rest);
                 }
@@ -3821,6 +6541,44 @@ fn run_renderer(
     // flight crashed the NVIDIA Vulkan driver when switching GPUs.
     if end != RunEnd::DeviceLost {
         let _ = gpu.device.poll(wgpu::Maintain::Wait);
+    }
+    if matches!(
+        end,
+        RunEnd::DeviceLost | RunEnd::GpuChanged | RunEnd::SetupFailed
+    ) {
+        // Every non-shutdown drop path (device lost, GPU rebuilt, setup
+        // failure with live monitors): the monitors are dropped without a
+        // carry (a rebuilt device starts from fresh renderers), so queue
+        // diagnostics clears for every dropped monitor first, or the UI
+        // keeps the dead scenes' messages forever. Both a pending clear
+        // and a live scene's list are cleared. (Shutdown is excluded:
+        // the UI is going away with the process.)
+        let mut clears: Vec<(String, Option<String>)> = Vec::new();
+        for m in &monitors {
+            if let Some(wallpaper_id) = &m.diag_clear {
+                clears.push((m.monitor_id.clone(), wallpaper_id.clone()));
+            }
+            if let Content::Scene(scene) = &m.content {
+                clears.push((m.monitor_id.clone(), scene.wallpaper_id.clone()));
+            }
+        }
+        for (monitor_id, wallpaper_id) in &clears {
+            emit_json(
+                app,
+                EVENT_WALLPAPER_DIAGNOSTICS,
+                WallpaperDiagnosticsPayload {
+                    monitor_id: monitor_id.clone(),
+                    wallpaper_id: wallpaper_id.clone(),
+                    messages: Vec::new(),
+                },
+            );
+        }
+        // Prune the panic-snapshot entries only after their clears were
+        // actually emitted above (a prune-first order lost the pending
+        // clear from the panic path if anything panicked in between).
+        for (monitor_id, _) in &clears {
+            prune_renderer_diag_snapshot(monitor_id);
+        }
     }
     monitors.clear();
     let _ = gpu.device.poll(wgpu::Maintain::Wait);
@@ -3933,9 +6691,10 @@ mod tests {
         let displays = [display.clone()];
         assert!(!surface_geometry_changed(&displays, &displays));
         assert!(
-            !surface_geometry_changed(&displays, &[]),
-            "sleep must not discard the last frame"
+            surface_geometry_changed(&displays, &[]),
+            "losing every display is a change: the live surfaces must be torn down"
         );
+        assert!(!surface_geometry_changed(&[], &[]));
         let mut resized = display.clone();
         resized.physical.2 = 3024;
         assert!(surface_geometry_changed(&displays, &[resized]));
@@ -4008,6 +6767,31 @@ mod tests {
         assert!((i60.as_secs_f64() - 1.0 / 60.0).abs() < 1e-9);
         assert!(frame_interval(&json!(120)) < frame_interval(&json!(30)));
         assert!(IDLE_WAIT >= RETRY_WAIT);
+    }
+
+    #[test]
+    fn display_native_fps_follows_the_measured_refresh_rate() {
+        let native = json!("display_native");
+        assert_eq!(fps_for_cap_with_rate(&native, Some(144.0)), 144);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(59.94)), 60);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(240.4)), 240);
+        // Clamped to the sane native range; unknown/invalid rates fall back to 60.
+        assert_eq!(fps_for_cap_with_rate(&native, Some(1000.0)), MAX_NATIVE_FPS);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(10.0)), MIN_NATIVE_FPS);
+        assert_eq!(fps_for_cap_with_rate(&native, None), DEFAULT_FPS);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(f64::NAN)), DEFAULT_FPS);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(0.0)), DEFAULT_FPS);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(-75.0)), DEFAULT_FPS);
+        // Explicit caps and invalid values ignore the measured rate.
+        assert_eq!(fps_for_cap_with_rate(&json!(30), Some(144.0)), 30);
+        assert_eq!(
+            fps_for_cap_with_rate(&json!("bogus"), Some(144.0)),
+            DEFAULT_FPS
+        );
+        assert_eq!(native_fps(Some(165.0)), 165);
+        let i120 = frame_interval_with_rate(&native, Some(120.0));
+        assert!((i120.as_secs_f64() - 1.0 / 120.0).abs() < 1e-9);
+        assert!(frame_interval_with_rate(&native, Some(144.0)) < frame_interval(&native));
     }
 
     #[test]
@@ -4251,6 +7035,27 @@ mod tests {
     }
 
     #[test]
+    fn expired_blocks_are_reported_once_and_pruned() {
+        let mut l = FaultLedger::default();
+        l.set_current(Some("bad"));
+        let t0 = Instant::now();
+        for _ in 0..FAULT_ERROR_LIMIT {
+            l.note_error(t0);
+        }
+        assert!(l.is_blocked("bad"));
+        assert!(
+            l.take_expired_blocks().is_empty(),
+            "fresh block has not expired"
+        );
+        // Backdate the block past the expiry: reported once, then pruned.
+        l.blocked
+            .insert("bad".to_string(), Instant::now() - FAULT_BLOCK_FOR);
+        assert_eq!(l.take_expired_blocks(), ["bad"]);
+        assert!(!l.is_blocked("bad"));
+        assert!(l.take_expired_blocks().is_empty());
+    }
+
+    #[test]
     fn spread_out_gpu_errors_do_not_block() {
         let mut l = FaultLedger::default();
         l.set_current(Some("s"));
@@ -4293,6 +7098,17 @@ mod tests {
     }
 
     #[test]
+    fn photo_retry_delay_escalates_and_caps_like_the_partial_schedule() {
+        let seen: Vec<u64> = (0..7).map(|a| photo_retry_delay(a).as_secs()).collect();
+        assert_eq!(seen, vec![2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(
+            photo_retry_delay(u32::MAX),
+            PARTIAL_RETRY_MAX,
+            "huge attempt counts stay capped without iterating"
+        );
+    }
+
+    #[test]
     fn diagnostics_emit_only_when_non_empty_and_changed() {
         let a = vec!["x".to_string()];
         assert_eq!(diagnostics_to_emit(&[], &[]), None);
@@ -4300,6 +7116,39 @@ mod tests {
         assert_eq!(diagnostics_to_emit(&a, &a), None);
         let b = vec!["x".to_string(), "y".to_string()];
         assert_eq!(diagnostics_to_emit(&b, &a), Some(b.clone()));
+    }
+
+    #[test]
+    fn empty_diagnostics_suppressed_only_for_another_nonempty_copy() {
+        let counts: HashMap<String, usize> = [("w".to_string(), 2)].into_iter().collect();
+        let nonempty: HashMap<String, bool> = [("w".to_string(), true)].into_iter().collect();
+        let suppression = DiagnosticsSuppression {
+            counts: &counts,
+            any_nonempty_current: &nonempty,
+        };
+        // Another copy runs "w" with a live list: suppress (payload site,
+        // own_copies = 1, and clear site, own_copies = 0).
+        assert!(suppress_empty_diagnostics(&suppression, "w", 1));
+        assert!(suppress_empty_diagnostics(&suppression, "w", 0));
+        // No copy has current diagnostics: nobody suppresses, so the
+        // empty clear emits instead of stranding the previous list.
+        let empty: HashMap<String, bool> = [("w".to_string(), false)].into_iter().collect();
+        let suppression = DiagnosticsSuppression {
+            counts: &counts,
+            any_nonempty_current: &empty,
+        };
+        assert!(!suppress_empty_diagnostics(&suppression, "w", 1));
+        assert!(!suppress_empty_diagnostics(&suppression, "w", 0));
+        // Sole/last copy: elsewhere == 0, so its empty payload always
+        // emits even when its own (stale) entry says non-empty.
+        let one: HashMap<String, usize> = [("w".to_string(), 1)].into_iter().collect();
+        let suppression = DiagnosticsSuppression {
+            counts: &one,
+            any_nonempty_current: &nonempty,
+        };
+        assert!(!suppress_empty_diagnostics(&suppression, "w", 1));
+        // Unknown wallpaper: nothing running elsewhere.
+        assert!(!suppress_empty_diagnostics(&suppression, "other", 0));
     }
 
     #[test]
@@ -4402,6 +7251,11 @@ mod tests {
             .unwrap()
             .expect("current job finishes");
         assert_eq!((done.monitor_id.as_str(), done.generation), ("m", 9));
+        assert_eq!(
+            done.monitor_size,
+            [1920.0, 1080.0],
+            "the submit size travels to the done result for size-keyed acceptance"
+        );
         assert!(done.result.is_err());
     }
 
@@ -4472,6 +7326,11 @@ mod tests {
             max_display: (100, 50),
             preview: false,
         });
+        assert_eq!(
+            done.max_display,
+            (100, 50),
+            "the submit cap travels to the done result for cap-keyed acceptance"
+        );
         let img = done.result.unwrap();
         assert_eq!((done.generation, img.width, img.height), (7, 126, 63));
         let missing = run_photo_job(job("A", 1, false));
@@ -4486,8 +7345,38 @@ mod tests {
         b.physical = (1920, 0, 3840, 2160);
         let geoms = [a, b];
         assert_eq!(photo_display_cap(&geoms, false), (3840, 2160));
-        assert_eq!(photo_display_cap(&geoms, true), (5760, 2160));
+        // Windows unions physical pixels; elsewhere the logical union (3840 wide)
+        // scaled by the sharpest display (2x) is the decode cap.
+        let span_cap = if cfg!(target_os = "windows") {
+            (5760, 2160)
+        } else {
+            (7680, 2160)
+        };
+        assert_eq!(photo_display_cap(&geoms, true), span_cap);
         assert_eq!(photo_display_cap(&[], false), (1920, 1080));
+    }
+
+    #[test]
+    fn span_canvas_is_one_logical_space_on_mixed_scale_displays() {
+        // macOS mixed scale as `geom` builds it: each physical rect is its logical
+        // rect times its *own* scale (Retina 2x beside a 1x panel).
+        let geoms = [
+            geom("A", 0.0, 0.0, 1716.0, 982.0, 2.0),
+            geom("B", 1716.0, 0.0, 1716.0, 1080.0, 1.0),
+        ];
+        if cfg!(target_os = "windows") {
+            // Windows keeps the physical-union canvas divided by the source scale.
+            assert_eq!(span_canvas_size(&geoms), Some([1716.0, 982.0]));
+        } else {
+            // Logical union is 3432x1080 (not the 1716x982 the mixed physical
+            // union divided by the source scale produced), and the photo decode
+            // cap covers it at the sharpest (2x) display's resolution.
+            assert_eq!(span_canvas_size(&geoms), Some([3432.0, 1080.0]));
+            assert_eq!(photo_display_cap(&geoms, true), (6864, 2160));
+        }
+        // Single-monitor paths are unchanged on every platform.
+        assert_eq!(photo_display_cap(&geoms[..1], true), (3432, 1964));
+        assert_eq!(span_canvas_size(&geoms[..1]), None);
     }
 
     #[test]
@@ -4500,6 +7389,10 @@ mod tests {
             platform_event: false,
             photo_ready: false,
             clock_ticked: false,
+            diagnostics_pending: false,
+            fault_blocked: false,
+            preview_retry_pending: false,
+            photo_retry_due: false,
         };
         assert!(can_skip_idle_pass(idle));
         for changed in [
@@ -4529,6 +7422,22 @@ mod tests {
             },
             IdleState {
                 clock_ticked: true,
+                ..idle
+            },
+            IdleState {
+                diagnostics_pending: true,
+                ..idle
+            },
+            IdleState {
+                fault_blocked: true,
+                ..idle
+            },
+            IdleState {
+                preview_retry_pending: true,
+                ..idle
+            },
+            IdleState {
+                photo_retry_due: true,
                 ..idle
             },
         ] {
@@ -4618,9 +7527,124 @@ mod tests {
     fn only_web_video_and_application_wallpapers_cannot_span() {
         assert!(!span_unsupported(&ActiveRuntime::Photo { path: None }));
         assert!(!span_unsupported(&ActiveRuntime::None));
+        assert!(span_unsupported(&ActiveRuntime::Webview {
+            kind: crate::host::WebviewKind::Web,
+            label: "wallpaper-A".into(),
+            preview_path: None,
+        }));
+        assert!(span_unsupported(&ActiveRuntime::Webview {
+            kind: crate::host::WebviewKind::Video,
+            label: "wallpaper-A".into(),
+            preview_path: None,
+        }));
         assert!(span_unsupported(&ActiveRuntime::Application {
             exe_path: PathBuf::from("a.exe")
         }));
+    }
+
+    #[test]
+    fn span_resolution_keeps_native_wallpapers_per_display() {
+        use crate::host::{MonitorRuntime, WebviewKind};
+        let rt = |active: ActiveRuntime| MonitorRuntime {
+            active,
+            ..MonitorRuntime::default()
+        };
+        let web = rt(ActiveRuntime::Webview {
+            kind: WebviewKind::Video,
+            label: "wallpaper-B".into(),
+            preview_path: None,
+        });
+        let span_photo = rt(ActiveRuntime::Photo {
+            path: Some("/p.jpg".into()),
+        });
+        let own_photo = rt(ActiveRuntime::Photo { path: None });
+        // A Web/Video display draws its own runtime in span mode; others draw the source's.
+        assert!(std::ptr::eq(
+            spanned_runtime(true, Some(&web), Some(&span_photo)).unwrap(),
+            &web
+        ));
+        assert!(!display_is_spanned(true, Some(&web), Some(&span_photo)));
+        assert!(std::ptr::eq(
+            spanned_runtime(true, Some(&own_photo), Some(&span_photo)).unwrap(),
+            &span_photo
+        ));
+        assert!(display_is_spanned(
+            true,
+            Some(&own_photo),
+            Some(&span_photo)
+        ));
+        // A runtime-less display follows the (eligible) span source.
+        assert!(std::ptr::eq(
+            spanned_runtime(true, None, Some(&span_photo)).unwrap(),
+            &span_photo
+        ));
+        // Span off, or a span source that cannot span: every display keeps its own runtime.
+        assert!(std::ptr::eq(
+            spanned_runtime(false, Some(&own_photo), Some(&span_photo)).unwrap(),
+            &own_photo
+        ));
+        assert!(std::ptr::eq(
+            spanned_runtime(true, Some(&own_photo), Some(&web)).unwrap(),
+            &own_photo
+        ));
+        assert!(spanned_runtime(true, Some(&own_photo), None)
+            .is_some_and(|r| std::ptr::eq(r, &own_photo)));
+    }
+
+    #[test]
+    fn span_size_is_gated_per_display_on_actual_spanned_draw() {
+        use crate::host::{MonitorRuntime, WebviewKind};
+        let geoms = [
+            geom("L", 0.0, 0.0, 1920.0, 1080.0, 1.0),
+            geom("R", 1920.0, 0.0, 1280.0, 1024.0, 1.0),
+        ];
+        let rt = |active: ActiveRuntime| MonitorRuntime {
+            active,
+            ..MonitorRuntime::default()
+        };
+        let span_photo = rt(ActiveRuntime::Photo {
+            path: Some("/p.jpg".into()),
+        });
+        let web = rt(ActiveRuntime::Webview {
+            kind: WebviewKind::Web,
+            label: "wallpaper-B".into(),
+            preview_path: None,
+        });
+        let own_photo = rt(ActiveRuntime::Photo { path: None });
+        // A pinned own runtime draws unspanned: no union canvas for its job.
+        assert_eq!(
+            display_span_size(true, Some(&web), Some(&span_photo), &geoms),
+            None
+        );
+        // No eligible span source: the display's own scene loads at its own size.
+        assert_eq!(
+            display_span_size(true, Some(&own_photo), None, &geoms),
+            None
+        );
+        assert_eq!(
+            display_span_size(true, Some(&own_photo), Some(&web), &geoms),
+            None
+        );
+        // Span off: no union canvas either.
+        assert_eq!(
+            display_span_size(false, Some(&own_photo), Some(&span_photo), &geoms),
+            None
+        );
+        // Actually spanned (and the span source itself): the union canvas.
+        let union = span_canvas_size(&geoms);
+        assert!(union.is_some());
+        assert_eq!(
+            display_span_size(true, Some(&own_photo), Some(&span_photo), &geoms),
+            union
+        );
+        assert_eq!(
+            display_span_size(true, Some(&span_photo), Some(&span_photo), &geoms),
+            union
+        );
+        assert_eq!(
+            display_span_size(true, None, Some(&span_photo), &geoms),
+            union
+        );
     }
 
     #[test]

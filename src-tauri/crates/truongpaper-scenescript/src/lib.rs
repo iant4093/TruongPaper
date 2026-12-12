@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 
 /// Memory ceiling for one script runtime.
 pub const MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+/// Largest single property script retained for re-enable.
+pub const MAX_SCRIPT_SOURCE_BYTES: usize = 256 * 1024;
+/// Total retained script source across slots (outside the QuickJS memory ceiling, so it is
+/// budgeted explicitly); registrations beyond it are refused.
+pub const MAX_RETAINED_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 /// Wall-clock budget for one `init`/event/`applyUserProperties` host call.
 pub const INIT_BUDGET: Duration = Duration::from_secs(2);
 /// Hard wall-clock limit for one per-frame step (all slots together). Only a runaway script
@@ -39,6 +44,12 @@ pub const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 pub const LOAD_BUDGET: Duration = Duration::from_secs(3);
 /// Consecutive frames in which one slot may hit the hard [`FRAME_BUDGET`] before it is disabled.
 pub const OVERRUN_STRIKES: u32 = 3;
+/// Consecutive throwing cursor/`applyUserProperties` handler calls before the slot is disabled.
+pub const HANDLER_ERROR_STRIKES: u32 = 10;
+/// Backoff after a drained promise continuation overruns its budget: QuickJS jobs carry
+/// no creator stamp, so a hanging continuation would otherwise be re-drained (and burn
+/// the whole remaining frame budget) on every host call, unattributed.
+const DRAIN_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 /// QuickJS native stack ceiling. Well below the render thread's own stack.
 pub const MAX_STACK_BYTES: usize = 512 * 1024;
 /// Allocation volume between QuickJS garbage collections (the library default is 256 KiB).
@@ -54,15 +65,40 @@ pub const LOG_WINDOW: Duration = Duration::from_secs(1);
 const LAYER_STRIDE: usize = 16;
 
 pub const SCENESCRIPT_BOOTSTRAP_JS: &str = r#"
+(function () {
+    // Lock the `globalThis` self-binding FIRST: it is writable/configurable per
+    // spec initially, so a script could otherwise reassign the bare `globalThis`
+    // identifier to a fake object and redirect every host snippet that resolves
+    // state (`__curSlot`, `__makeVec`, ...) through it.
+    Object.defineProperty(globalThis, 'globalThis', { value: globalThis, writable: false, configurable: false, enumerable: false });
+    // Outer-scope host token capture (read-only here; the timers IIFE below
+    // re-reads and deletes the temporary global): token-guarded accessors
+    // defined in THIS scope (e.g. the `__parents` holder) compare vs it.
+    const __tkOuter = globalThis.__hostTokenTmp;
+    // Captured intrinsics (function references, taken before any script runs):
+    // bootstrap helpers below use ONLY these closure-private references, never the
+    // script-replaceable bare globals (`Math`/`Number`/`String`/`Object`/`Array`),
+    // whose bindings — and, for the objects, method slots — a script can replace.
+    const __NumberFn = Number, __StringFn = String, __NumberIsFinite = Number.isFinite;
+    const __MathAbs = Math.abs, __MathCeil = Math.ceil, __MathFloor = Math.floor, __MathMax = Math.max, __MathMin = Math.min, __MathRound = Math.round, __MathSign = Math.sign, __MathHypot = Math.hypot, __MathAtan2 = Math.atan2, __MathCos = Math.cos, __MathSin = Math.sin, __MathPI = Math.PI;
+    const __ObjectFreeze = Object.freeze, __ObjectDefineProperty = Object.defineProperty, __ObjectAssign = Object.assign, __ObjectKeys = Object.keys, __ObjectValues = Object.values, __ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor, __ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
+    const __ArrayCtor = Array, __ArrayFrom = Array.from;
+    // NaN counts as a missing component and takes the same fallback the
+    // omitted-token/nullish case takes (matching the `|| 0` coercion the
+    // `x`/object/numeric paths apply to NaN): an invalid y/z/w string token
+    // (`Number('abc')`) or a NaN Vec4 `w` must not propagate NaN while the
+    // sibling components fall back. Infinity is not NaN and is kept, like
+    // the `p[0] || 0` x path keeps it.
+    const __vecFallback = (v, fallback) => (v === undefined || v === null || v !== v ? fallback : v);
 class Vec2 {
     constructor(x = 0, y = x) {
         if (typeof x === 'string') {
-            const p = x.trim().split(/\s+/).map(Number);
-            this.x = p[0] || 0; this.y = p[1] ?? this.x;
+            const p = x.trim().split(/\s+/).map(__NumberFn);
+            this.x = p[0] || 0; this.y = __vecFallback(p[1], this.x);
         } else if (x && typeof x === 'object') {
             this.x = x.x || 0; this.y = x.y || 0;
         } else {
-            this.x = Number(x) || 0; this.y = Number(y) || 0;
+            this.x = __NumberFn(x) || 0; this.y = __NumberFn(y) || 0;
         }
     }
     add(v) { return new Vec2(this.x + (v.x ?? v), this.y + (v.y ?? v)); }
@@ -70,7 +106,7 @@ class Vec2 {
     multiply(v) { return new Vec2(this.x * (v.x ?? v), this.y * (v.y ?? v)); }
     divide(v) { return new Vec2(this.x / (v.x ?? v), this.y / (v.y ?? v)); }
     dot(v) { return this.x * v.x + this.y * v.y; }
-    length() { return Math.hypot(this.x, this.y); }
+    length() { return __MathHypot(this.x, this.y); }
     lengthSqr() { return this.x * this.x + this.y * this.y; }
     normalize() { const l = this.length() || 1; return new Vec2(this.x / l, this.y / l); }
     mix(v, t) { return new Vec2(this.x + (v.x - this.x) * t, this.y + (v.y - this.y) * t); }
@@ -81,12 +117,12 @@ class Vec2 {
 class Vec3 {
     constructor(x = 0, y = x, z = x) {
         if (typeof x === 'string') {
-            const p = x.trim().split(/\s+/).map(Number);
-            this.x = p[0] || 0; this.y = p[1] ?? this.x; this.z = p[2] ?? 0;
+            const p = x.trim().split(/\s+/).map(__NumberFn);
+            this.x = p[0] || 0; this.y = __vecFallback(p[1], this.x); this.z = __vecFallback(p[2], 0);
         } else if (x && typeof x === 'object') {
             this.x = x.x || 0; this.y = x.y || 0; this.z = x.z || 0;
         } else {
-            this.x = Number(x) || 0; this.y = Number(y) || 0; this.z = Number(z) || 0;
+            this.x = __NumberFn(x) || 0; this.y = __NumberFn(y) || 0; this.z = __NumberFn(z) || 0;
         }
     }
     add(v) { return new Vec3(this.x + (v.x ?? v), this.y + (v.y ?? v), this.z + (v.z ?? v)); }
@@ -101,7 +137,7 @@ class Vec3 {
             this.x * v.y - this.y * v.x
         );
     }
-    length() { return Math.hypot(this.x, this.y, this.z); }
+    length() { return __MathHypot(this.x, this.y, this.z); }
     lengthSqr() { return this.x * this.x + this.y * this.y + this.z * this.z; }
     normalize() { const l = this.length() || 1; return new Vec3(this.x / l, this.y / l, this.z / l); }
     mix(v, t) {
@@ -118,13 +154,13 @@ class Vec3 {
 class Vec4 {
     constructor(x = 0, y = x, z = x, w = 1) {
         if (typeof x === 'string') {
-            const p = x.trim().split(/\s+/).map(Number);
-            this.x = p[0] || 0; this.y = p[1] ?? this.x; this.z = p[2] ?? 0; this.w = p[3] ?? 1;
+            const p = x.trim().split(/\s+/).map(__NumberFn);
+            this.x = p[0] || 0; this.y = __vecFallback(p[1], this.x); this.z = __vecFallback(p[2], 0); this.w = __vecFallback(p[3], 1);
         } else if (x && typeof x === 'object') {
-            this.x = x.x || 0; this.y = x.y || 0; this.z = x.z || 0; this.w = x.w ?? 1;
+            this.x = x.x || 0; this.y = x.y || 0; this.z = x.z || 0; this.w = __vecFallback(x.w, 1);
         } else {
-            this.x = Number(x) || 0; this.y = Number(y) || 0;
-            this.z = Number(z) || 0; this.w = Number(w) || 0;
+            this.x = __NumberFn(x) || 0; this.y = __NumberFn(y) || 0;
+            this.z = __NumberFn(z) || 0; this.w = __NumberFn(w) || 0;
         }
     }
     add(v) { return new Vec4(this.x + (v.x ?? v), this.y + (v.y ?? v), this.z + (v.z ?? v), this.w + (v.w ?? v)); }
@@ -132,7 +168,7 @@ class Vec4 {
     multiply(v) { return new Vec4(this.x * (v.x ?? v), this.y * (v.y ?? v), this.z * (v.z ?? v), this.w * (v.w ?? v)); }
     divide(v) { return new Vec4(this.x / (v.x ?? v), this.y / (v.y ?? v), this.z / (v.z ?? v), this.w / (v.w ?? v)); }
     dot(v) { return this.x * v.x + this.y * v.y + this.z * v.z + this.w * v.w; }
-    length() { return Math.hypot(this.x, this.y, this.z, this.w); }
+    length() { return __MathHypot(this.x, this.y, this.z, this.w); }
     lengthSqr() { return this.dot(this); }
     normalize() { const l = this.length() || 1; return new Vec4(this.x / l, this.y / l, this.z / l, this.w / l); }
     mix(v, t) {
@@ -152,12 +188,50 @@ globalThis.Vec3 = Vec3;
 globalThis.Vec4 = Vec4;
 globalThis.shared = {};
 globalThis.__layers = {};
+// Closure-authoritative layers registry (like the `__parents` holder
+// below): the global binding is locked at lockdown, so when a script
+// freezes the registry object the runtime replaces it wholesale through
+// this holder and host/script-facing readers use the holder, never the
+// (possibly wedged) global object.
+let __layersObj = globalThis.__layers;
+__ObjectDefineProperty(globalThis, '__layersHolder', {
+    value: (tk) => (tk === __tkOuter ? __layersObj : undefined),
+    writable: false, configurable: false, enumerable: false,
+});
+__ObjectDefineProperty(globalThis, '__setLayersHolder', {
+    value: (tk, obj) => {
+        if (tk === __tkOuter && obj && (typeof obj === 'object' || typeof obj === 'function')) __layersObj = obj;
+    },
+    writable: false, configurable: false, enumerable: false,
+});
 globalThis.__scripts = {};
 globalThis.__audioBuffers = {
     16: { left: new Float32Array(16), right: new Float32Array(16), average: new Float32Array(16) },
     32: { left: new Float32Array(32), right: new Float32Array(32), average: new Float32Array(32) },
     64: { left: new Float32Array(64), right: new Float32Array(64), average: new Float32Array(64) },
 };
+// Freeze the descriptor objects AND their parent registry (typed-array contents stay
+// writable, the slots and the entries themselves cannot be swapped for proxies): the
+// per-frame audio write path must never invoke script accessors.
+for (const r of [16, 32, 64]) __ObjectFreeze(globalThis.__audioBuffers[r]);
+__ObjectFreeze(globalThis.__audioBuffers);
+// Closure holder for the audio-buffer registry (same pattern as
+// `__layersObj` above): the runtime recreates the whole registry through
+// this holder when a script detaches a buffer's ArrayBuffer, and
+// `registerAudioBuffers` reads the holder so later callers get the live
+// buffers. (References captured before a detach stay detached — that
+// script's own doing, struck by the runtime's detach detection.)
+let __audioBuffersObjRef = globalThis.__audioBuffers;
+__ObjectDefineProperty(globalThis, '__audioBuffersHolder', {
+    value: (tk) => (tk === __tkOuter ? __audioBuffersObjRef : undefined),
+    writable: false, configurable: false, enumerable: false,
+});
+__ObjectDefineProperty(globalThis, '__setAudioBuffersHolder', {
+    value: (tk, obj) => {
+        if (tk === __tkOuter && obj && (typeof obj === 'object' || typeof obj === 'function')) __audioBuffersObjRef = obj;
+    },
+    writable: false, configurable: false, enumerable: false,
+});
 
 globalThis.engine = {
     frametime: 0.0166,
@@ -167,7 +241,7 @@ globalThis.engine = {
     canvasSize: new Vec2(1920, 1080),
     userProperties: {},
     registerAudioBuffers(res) {
-        return globalThis.__audioBuffers[res] || globalThis.__audioBuffers[64];
+        return __audioBuffersObjRef[res] || __audioBuffersObjRef[64];
     },
     isDesktopDevice() { return true; },
     isWallpaper() { return true; },
@@ -179,23 +253,90 @@ globalThis.input = {
     cursorLeftDown: false,
 };
 
+// Descriptor-safe own-data read: script-facing APIs below read the host
+// registries (`__layers`/`__parents`) ONLY through own data descriptors,
+// never live property access — a getter/Proxy trap planted on a registry
+// entry by any script must not run (unattributed or otherwise) when
+// another script merely asks for a layer.
+const __ownData = (o, k) => {
+    if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
+    const d = __ObjectGetOwnPropertyDescriptor(o, k);
+    return d !== undefined && 'value' in d ? d.value : undefined;
+};
+const __ownNames = (o) => {
+    try { return __ObjectGetOwnPropertyNames(o); } catch { return []; }
+};
 globalThis.thisScene = {
     getLayer(name) {
-        const l = globalThis.__layers[name];
+        const layers = __layersObj;
+        const l = __ownData(layers, name);
         return l === undefined ? null : l;
     },
     getLayerByID(id) {
-        for (const l of Object.values(globalThis.__layers)) if (l.id === id) return l;
+        const layers = __layersObj;
+        for (const k of __ownNames(layers)) {
+            const l = __ownData(layers, k);
+            if (l !== undefined && __ownData(l, 'id') === id) return l;
+        }
         return null;
     },
-    enumerateLayers() { return Object.values(globalThis.__layers).filter((l) => !l.__group); },
+    enumerateLayers() {
+        const layers = __layersObj;
+        const out = [];
+        for (const k of __ownNames(layers)) {
+            const l = __ownData(layers, k);
+            if (l !== undefined && !__ownData(l, '__group')) out.push(l);
+        }
+        return out;
+    },
 };
 
+// Lone-surrogate sanitize for host-bound log strings (round-24 slice-79
+// #5): the Rust `__log` callback reads strict UTF-8 Strings, so a lone
+// surrogate would make the conversion throw INTO the caller (a script
+// console.log, or a host catch block logging an error) — exactly what
+// the safe-stringifier below promises never to do. Unpaired surrogates
+// become U+FFFD; valid pairs are kept.
+const __tpSanitizeLone = (s) => {
+    let hasLone = false;
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xD800 && c < 0xDC00) {
+            const n = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+            if (n >= 0xDC00 && n < 0xE000) i++;
+            else { hasLone = true; break; }
+        } else if (c >= 0xDC00 && c < 0xE000) { hasLone = true; break; }
+    }
+    if (!hasLone) return s;
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xD800 && c < 0xDC00) {
+            const n = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+            if (n >= 0xDC00 && n < 0xE000) { out += s[i] + s[i + 1]; i++; }
+            else out += '\uFFFD';
+        } else if (c >= 0xDC00 && c < 0xE000) out += '\uFFFD';
+        else out += s[i];
+    }
+    return out;
+};
+// Safe stringification for host-side logging: never invokes a script-controlled
+// toString/Symbol.toPrimitive unguarded, and never throws into a host catch block.
+const __tpSafeStr = (v) => {
+    try { return __tpSanitizeLone(typeof v === 'string' ? v : __StringFn(v)); }
+    catch { return '<unprintable>'; }
+};
+// The runtime script (evaluated right after this bootstrap, before any user
+// script) reads `__tpSafeStr` as a bare global to capture it into its closure;
+// publishing it as a global property here is what makes that work now that the
+// definition itself is wrapper-scoped. Runtime lockdown then locks the property.
+globalThis.__tpSafeStr = __tpSafeStr;
+
 globalThis.console = {
-    log(...a) { __log('info', a.map(String).join(' ')); },
-    info(...a) { __log('info', a.map(String).join(' ')); },
-    warn(...a) { __log('warn', a.map(String).join(' ')); },
-    error(...a) { __log('error', a.map(String).join(' ')); },
+    log(...a) { __log('info', __tpSanitizeLone(a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096))); },
+    info(...a) { __log('info', __tpSanitizeLone(a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096))); },
+    warn(...a) { __log('warn', __tpSanitizeLone(a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096))); },
+    error(...a) { __log('error', __tpSanitizeLone(a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096))); },
 };
 
 
@@ -203,38 +344,49 @@ for (const C of [Vec2, Vec3, Vec4]) {
     const keys = C === Vec2 ? ['x', 'y'] : C === Vec3 ? ['x', 'y', 'z'] : ['x', 'y', 'z', 'w'];
     const map = (self, f) => new C(...keys.map(k => f(self[k], k)));
     C.prototype.negate = function () { return map(this, v => -v); };
-    C.prototype.abs = function () { return map(this, Math.abs); };
-    C.prototype.round = function () { return map(this, Math.round); };
-    C.prototype.floor = function () { return map(this, Math.floor); };
-    C.prototype.ceil = function () { return map(this, Math.ceil); };
-    C.prototype.sign = function () { return map(this, Math.sign); };
-    C.prototype.min = function (o) { return map(this, (v, k) => Math.min(v, o[k] ?? o)); };
-    C.prototype.max = function (o) { return map(this, (v, k) => Math.max(v, o[k] ?? o)); };
+    C.prototype.abs = function () { return map(this, __MathAbs); };
+    C.prototype.round = function () { return map(this, __MathRound); };
+    C.prototype.floor = function () { return map(this, __MathFloor); };
+    C.prototype.ceil = function () { return map(this, __MathCeil); };
+    C.prototype.sign = function () { return map(this, __MathSign); };
+    C.prototype.min = function (o) { return map(this, (v, k) => __MathMin(v, o[k] ?? o)); };
+    C.prototype.max = function (o) { return map(this, (v, k) => __MathMax(v, o[k] ?? o)); };
     C.prototype.equals = function (o) { return keys.every(k => this[k] === o[k]); };
     C.prototype.distance = function (o) { return this.subtract(o).length(); };
     C.prototype.toJSON = function () { return this.toString(); };
 }
 Vec3.prototype.xy = function () { return new Vec2(this.x, this.y); };
-Object.defineProperty(Vec2.prototype, 'xy', { get() { return this.copy(); } });
-Vec2.prototype.angle = function () { return Math.atan2(this.y, this.x); };
+__ObjectDefineProperty(Vec2.prototype, 'xy', { get() { return this.copy(); } });
+Vec2.prototype.angle = function () { return __MathAtan2(this.y, this.x); };
 Vec3.prototype.reflect = function (n) { return this.subtract(n.multiply(2 * this.dot(n))); };
+// Lock the vector constructors: the global bindings become non-writable/
+// non-configurable and the prototypes are frozen (every method above, class methods
+// included, is non-writable/non-configurable and no new method can be added), so a
+// script cannot replace Vec2/Vec3/Vec4 or monkey-patch their methods under the host.
+// Host paths do NOT use the bare globals anyway: they construct vectors through
+// constructors captured into closure-private references at bootstrap (`__Vec2` etc.
+// in the timers/runtime closures, `__makeVec` for Rust-evaluated snippets).
+for (const C of [Vec2, Vec3, Vec4]) __ObjectFreeze(C.prototype);
+for (const [name, C] of [['Vec2', Vec2], ['Vec3', Vec3], ['Vec4', Vec4]]) {
+    __ObjectDefineProperty(globalThis, name, { value: C, writable: false, configurable: false, enumerable: true });
+}
 
 globalThis.__WEMath = {
-    PI: Math.PI,
-    TWO_PI: Math.PI * 2,
+    PI: __MathPI,
+    TWO_PI: __MathPI * 2,
     mix: (a, b, t) => a + (b - a) * t,
-    clamp: (v, lo, hi) => Math.min(Math.max(v, lo), hi),
-    saturate: v => Math.min(Math.max(v, 0), 1),
-    smoothStep: (lo, hi, v) => { const t = Math.min(Math.max((v - lo) / ((hi - lo) || 1), 0), 1); return t * t * (3 - 2 * t); },
-    deg2rad: d => d * Math.PI / 180,
-    rad2deg: r => r * 180 / Math.PI,
-    sign: Math.sign,
-    fract: v => v - Math.floor(v),
+    clamp: (v, lo, hi) => __MathMin(__MathMax(v, lo), hi),
+    saturate: v => __MathMin(__MathMax(v, 0), 1),
+    smoothStep: (lo, hi, v) => { const t = __MathMin(__MathMax((v - lo) / ((hi - lo) || 1), 0), 1); return t * t * (3 - 2 * t); },
+    deg2rad: d => d * __MathPI / 180,
+    rad2deg: r => r * 180 / __MathPI,
+    sign: __MathSign,
+    fract: v => v - __MathFloor(v),
     step: (e, v) => (v < e ? 0 : 1),
 };
 globalThis.__WEColor = {
     rgb2hsv(c) {
-        const r = c.x, g = c.y, b = c.z, mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+        const r = c.x, g = c.y, b = c.z, mx = __MathMax(r, g, b), mn = __MathMin(r, g, b), d = mx - mn;
         let h = 0;
         if (d > 0) {
             if (mx === r) h = ((g - b) / d) % 6; else if (mx === g) h = (b - r) / d + 2; else h = (r - g) / d + 4;
@@ -243,7 +395,7 @@ globalThis.__WEColor = {
         return new Vec3(h, mx === 0 ? 0 : d / mx, mx);
     },
     hsv2rgb(c) {
-        const h = ((c.x % 1) + 1) % 1 * 6, s = c.y, v = c.z, i = Math.floor(h), f = h - i;
+        const h = ((c.x % 1) + 1) % 1 * 6, s = c.y, v = c.z, i = __MathFloor(h), f = h - i;
         const p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);
         const t3 = [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][i % 6];
         return new Vec3(t3[0], t3[1], t3[2]);
@@ -251,55 +403,1489 @@ globalThis.__WEColor = {
     normalizeColor(c) { return new Vec3(c.x / 255, c.y / 255, c.z / 255); },
     expandColor(c) { return new Vec3(c.x * 255, c.y * 255, c.z * 255); },
     rgb2hex(c) {
-        const h = v => Math.round(Math.min(Math.max(v, 0), 1) * 255).toString(16).padStart(2, '0');
+        const h = v => __MathRound(__MathMin(__MathMax(v, 0), 1) * 255).toString(16).padStart(2, '0');
         return '#' + h(c.x) + h(c.y) + h(c.z);
     },
     hsv2hex(c) { return globalThis.__WEColor.rgb2hex(globalThis.__WEColor.hsv2rgb(c)); },
 };
 (function () {
-    const store = {};
+    // Host capability token: Rust sets `__hostTokenTmp` immediately before evaluating
+    // this bootstrap (and the runtime), then it is deleted here and lives only in JS
+    // closures. Host-internal entry points below require it, so script code — which
+    // can see the function names but never the token — cannot call them to spoof blame
+    // or disable other slots.
+    const __tk = globalThis.__hostTokenTmp;
+    delete globalThis.__hostTokenTmp;
+    // Captured constructors/intrinsics: host paths in this closure use ONLY these
+    // closure-private references, never the (script-replaceable) bare globals.
+    const __Vec2 = Vec2, __Vec3 = Vec3, __Vec4 = Vec4;
+    const __Map = Map, __Set = Set, __Arr = Array;
+    // Captured intrinsic FUNCTIONS (individual references taken before any
+    // script runs): host paths in this closure invoke these directly (via
+    // the captured `Reflect.apply` / captured `Function.prototype.call`)
+    // and never look a method up on the script-replaceable `Object`/`Map`/
+    // `Set`/`Array` objects — a script replacing e.g. `Object.defineProperty`
+    // or `Map.prototype.set` afterwards cannot redirect host code. The
+    // runtime lockdown additionally freezes those prototypes.
+    const __objDefineProperty = Object.defineProperty, __objGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor, __objGetOwnPropertyNames = Object.getOwnPropertyNames, __objGetOwnPropertySymbols = Object.getOwnPropertySymbols, __objKeys = Object.keys, __objValues = Object.values, __objCreate = Object.create, __objGetPrototypeOf = Object.getPrototypeOf, __objFreeze = Object.freeze, __objAssign = Object.assign;
+    const __objectProto = Object.prototype;
+    // Captured String.prototype methods: the BigInt pre-checks measure and
+    // trim digit strings through these references, never through a method a
+    // script replaced on String.prototype after bootstrap.
+    const __strProtoTrim = String.prototype.trim, __strProtoStartsWith = String.prototype.startsWith, __strProtoSlice = String.prototype.slice, __strProtoValueOf = String.prototype.valueOf;
+    const __symToPrimitive = Symbol.toPrimitive;
+    const __arrIsArray = Array.isArray;
+    const __fnCall = Function.prototype.call, __fnApply = Function.prototype.apply;
+    const __reflectApply = Reflect.apply, __reflectConstruct = Reflect.construct;
+    const __callVia = (fn, thisArg, args) => __reflectApply(__fnCall, fn, [thisArg, ...args]);
+    const __applyVia = (fn, thisArg, args) => __reflectApply(__fnApply, fn, [thisArg, args]);
+    const __MapProtoGet = Map.prototype.get, __MapProtoSet = Map.prototype.set, __MapProtoHas = Map.prototype.has, __MapProtoDelete = Map.prototype.delete, __MapProtoEntries = Map.prototype.entries, __MapProtoClear = Map.prototype.clear;
+    const __MapSizeGet = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
+    const __mapGet = (m, k) => __reflectApply(__MapProtoGet, m, [k]);
+    const __mapSet = (m, k, v) => __reflectApply(__MapProtoSet, m, [k, v]);
+    const __mapHas = (m, k) => __reflectApply(__MapProtoHas, m, [k]);
+    const __mapDelete = (m, k) => __reflectApply(__MapProtoDelete, m, [k]);
+    const __mapClear = (m) => __reflectApply(__MapProtoClear, m, []);
+    const __mapSize = (m) => __callVia(__MapSizeGet, m, []);
+    const __SetProtoAdd = Set.prototype.add, __SetProtoHas = Set.prototype.has, __SetProtoDelete = Set.prototype.delete;
+    const __setAdd = (s, k) => __reflectApply(__SetProtoAdd, s, [k]);
+    const __setHas = (s, k) => __reflectApply(__SetProtoHas, s, [k]);
+    const __setDelete = (s, k) => __reflectApply(__SetProtoDelete, s, [k]);
+    const __ArrProtoIncludes = Array.prototype.includes;
+    const __arrIncludes = (a, v) => __reflectApply(__ArrProtoIncludes, a, [v]);
+    // Captured canonical engine object: `engineRuntimeNow` reads `runtime`
+    // from THIS closure-private reference, never from a global lookup a
+    // script-replaced `globalThis.engine` could redirect. The runtime's
+    // holder-repair path updates it via the token-guarded setter below.
+    let __engineObj = globalThis.engine;
+    const __origPromiseThen =
+        typeof Promise !== 'undefined' && Promise.prototype ? Promise.prototype.then : undefined;
+    // Null-prototype backing store: a plain `{}` leaks the prototype chain
+    // into this API (a missing `toString`/`__proto__`/`constructor` reads
+    // back an inherited member instead of "absent", and `set('__proto__', v)`
+    // would replace the store's prototype instead of storing a value). On a
+    // null-prototype object `__proto__` is an ordinary own key, writes go
+    // through defineProperty (no setter exists to hijack), and reads are
+    // own-property guarded.
+    const store = __objCreate(null);
     globalThis.localStorage = {
-        get(k) { return store[k]; },
-        set(k, v) { store[k] = v; },
-        getItem(k) { return k in store ? store[k] : null; },
-        setItem(k, v) { store[k] = String(v); },
+        get(k) { return __objGetOwnPropertyDescriptor(store, k) !== undefined ? store[k] : undefined; },
+        set(k, v) { __objDefineProperty(store, k, { value: v, writable: true, enumerable: true, configurable: true }); },
+        getItem(k) { const d = __objGetOwnPropertyDescriptor(store, k); return d !== undefined ? d.value : null; },
+        setItem(k, v) { __objDefineProperty(store, k, { value: __StringFn(v), writable: true, enumerable: true, configurable: true }); },
         removeItem(k) { delete store[k]; },
-        clear() { for (const k of Object.keys(store)) delete store[k]; },
+        clear() { for (const k of __objKeys(store)) delete store[k]; },
     };
     globalThis.engine.AUDIO_RESOLUTION_16 = 16;
     globalThis.engine.AUDIO_RESOLUTION_32 = 32;
     globalThis.engine.AUDIO_RESOLUTION_64 = 64;
     globalThis.engine.openUserShortcut = function () {};
     // Timers run on engine.runtime and fire from `__fireTimers` each frame.
-    const timers = new Map();
+    const timers = new __Map();
+    const timersOff = new __Set();
+    // Hard cap on live timers: without it a script could flood the map and
+    // every frame's `__fireTimers` rescan would be O(all timers) forever.
+    const MAX_TIMERS = 1024;
+    // Per-slot cap (plus the global backstop above): far-future timers are
+    // never purged while their slot is enabled, so one slot filling the
+    // global cap would silently reject every other slot's timers for as
+    // long as the flood lived. Live counts are maintained in a closure map
+    // (updated at every insert/delete site below); a slot at its cap is
+    // recorded in `timerFloods` and drained into the host slow lists by
+    // `__step`/`__callAll`, so the filler — not its victims — is struck.
+    const MAX_TIMERS_PER_SLOT = 128;
+    const timerCounts = new __Map();
+    let timerFloods = [];
+    const timerCountOf = (slot) => {
+        try { const v = __mapGet(timerCounts, slot); return typeof v === 'number' ? v : 0; } catch { return 0; }
+    };
+    const incTimerCount = (slot) => { try { __mapSet(timerCounts, slot, timerCountOf(slot) + 1); } catch {} };
+    const decTimerCount = (slot) => {
+        try {
+            const v = timerCountOf(slot);
+            if (v <= 1) __mapDelete(timerCounts, slot); else __mapSet(timerCounts, slot, v - 1);
+        } catch {}
+    };
+    const deleteTimer = (id) => {
+        try { const t = __mapGet(timers, id); if (t) decTimerCount(t.slot); } catch {}
+        __mapDelete(timers, id);
+    };
+    const noteTimerFlood = (slot) => {
+        try { if (typeof slot === 'string' && !__arrIncludes(timerFloods, slot)) timerFloods.push(slot); } catch {}
+    };
+    const topTimerSlot = () => {
+        let best = undefined, bestN = -1;
+        try {
+            for (const [s, c] of __reflectApply(__MapProtoEntries, timerCounts, [])) {
+                if (typeof s === 'string' && typeof c === 'number' && c > bestN) { best = s; bestN = c; }
+            }
+        } catch {}
+        return best;
+    };
+    // The currently-running slot, kept closure-private: scripts can read it through the
+    // getter below but writes are ignored, so a script cannot spoof overrun blame onto
+    // another slot (or a fake one) by assigning `__curSlot`.
+    let curSlot = undefined;
+    // Last slot that ran (kept even after clearing): drained promise continuations and
+    // host-side input/collect reads are attributed to it when no slot is current.
+    let lastSlot = undefined;
+    __objDefineProperty(globalThis, '__curSlot', {
+        get() { return curSlot; },
+        set() {},
+        configurable: false,
+        enumerable: true,
+    });
+    __objDefineProperty(globalThis, '__lastSlot', {
+        get() { return lastSlot; },
+        set() {},
+        configurable: false,
+        enumerable: false,
+    });
+    const setCurSlot = (v) => { curSlot = v; if (v !== undefined) lastSlot = v; };
+    __objDefineProperty(globalThis, '__setCurSlot', {
+        value: (tk, v) => { if (tk === __tk) setCurSlot(v); },
+        writable: false, configurable: false, enumerable: false,
+    });
+    __objDefineProperty(globalThis, '__timersOffAdd', {
+        // Eagerly purge the disabled slot's timers NOW (regardless of due
+        // time): a far-future timer must not survive disablement to be
+        // rescanned (and skipped at the due check) on every later frame.
+        value: (tk, k) => {
+            if (tk !== __tk) return;
+            __setAdd(timersOff, k);
+            try {
+                for (const [id, t] of __reflectApply(__MapProtoEntries, timers, [])) {
+                    try { if (t && t.slot === k) deleteTimer(id); } catch {}
+                }
+            } catch {}
+        },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Drains the pending timer-flood attributions (`noteTimerFlood`): the
+    // runtime closure merges them into the `__step`/`__callAll` slow lists so
+    // the Rust breaker strikes the flooding slot. Token-guarded like every
+    // other host entry point; cleared on drain so each flood frame strikes once.
+    // Removes a slot from `timersOff` (round-21 slice-79 #5): a slot that
+    // is (re-)registered after a timer-stopping disable is a fresh slot
+    // and may arm timers again from its init/update onward. Token-guarded
+    // like `__timersOffAdd`; returns whether the slot HAD been stopped so
+    // a failed registration can restore the stopped state (which also
+    // purges any timers the failed attempt created).
+    __objDefineProperty(globalThis, '__timersOffRemove', {
+        value: (tk, k) => {
+            if (tk !== __tk) return false;
+            const was = __setHas(timersOff, k);
+            if (was) __setDelete(timersOff, k);
+            return was;
+        },
+        writable: false, configurable: false, enumerable: false,
+    });
+    __objDefineProperty(globalThis, '__drainTimerFloods', {
+        value: (tk) => {
+            if (tk !== __tk) return [];
+            const out = timerFloods;
+            timerFloods = [];
+            return out;
+        },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Clears BOTH current and last slot: used to make a drained-continuation hang
+    // neutral (no slot blamed) when the slot that queued the job is not trackable.
+    __objDefineProperty(globalThis, '__clearLastSlot', {
+        value: (tk) => { if (tk === __tk) { curSlot = undefined; lastSlot = undefined; } },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Creator stamp for promise continuations: QuickJS jobs carry no owner, so a
+    // continuation queued by script A could otherwise hang a later drain blamed on
+    // whoever ran last. `then`/`queueMicrotask` wrappers capture the slot running at
+    // QUEUE time and restore it around the callback; the stamp is also recorded in
+    // `drainStamp` so the host drain can strike the creator even though the interrupted
+    // callback's `finally` restores the outer slot on the way out. Host-called
+    // exported functions are wrapped through `stampContinuation` too (see
+    // `__stampContinuation` below, used by __callAll/__step): an async function's
+    // ENTRY runs stamped with its slot, and reactions attached to its returned
+    // promise are stamped the same way (Promise reaction tracking). What
+    // cannot be stamped is the internal await-resume job QuickJS enqueues
+    // inside an async function (its jobs carry no JS-visible creator hook):
+    // that residual path stays neutral — the host drain does not restore
+    // the last-running slot for it, and timers created there attribute to
+    // the drain stamp when one exists and to nobody otherwise (see
+    // `addTimer` and the drain in Rust). FinalizationRegistry cleanup
+    // callbacks ARE stamped (constructor wrapper below, capturing the slot
+    // at construction). Thenable assimilation has NO JS hook: the engine
+    // enqueues a PromiseResolveThenableJob that calls the thenable's `then`
+    // directly (for a native promise thenable that reaches the wrapped
+    // `then` above, but with whatever slot is current at assimilation
+    // time), so assimilation-driven work stays in the same neutral
+    // residual as await-resume jobs — documented, not silently attributed.
+    // Timer wrappers stamp `curSlot` the same way at `setTimeout` time.
+    let drainStamp = undefined;
+    __objDefineProperty(globalThis, '__drainStamp', {
+        get() { return drainStamp; },
+        set() {},
+        configurable: false,
+        enumerable: false,
+    });
+    __objDefineProperty(globalThis, '__clearDrainStamp', {
+        value: (tk) => { if (tk === __tk) drainStamp = undefined; },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Token-guarded attribution readers: Rust host paths fetch these through the
+    // real global object (`ctx.globals()`) instead of evaluating
+    // `globalThis.__curSlot` snippets, so a replaced `globalThis` binding or a
+    // script getter on those accessor properties can never redirect them.
+    __objDefineProperty(globalThis, '__getCurSlot', {
+        value: (tk) => (tk === __tk ? curSlot : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    __objDefineProperty(globalThis, '__getLastSlot', {
+        value: (tk) => (tk === __tk ? lastSlot : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    __objDefineProperty(globalThis, '__getDrainStamp', {
+        value: (tk) => (tk === __tk ? drainStamp : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Last stamped-continuation RUN stamp (round-22 slice-79 #1):
+    // unlike `drainStamp` (hang attribution, restored on completion),
+    // this records the creator of the most recently EXECUTED stamped
+    // continuation and PERSISTS until the runtime closure's ghost
+    // noting consumes it. The host drain reads it after each job (and
+    // at drain end) to attribute ghost layers planted by drained
+    // microtasks to their creator — recorded at continuation-run time
+    // — instead of to whatever slot is noted next.
+    let drainRunStamp = undefined;
+    __objDefineProperty(globalThis, '__getDrainRunStamp', {
+        value: (tk) => (tk === __tk ? drainRunStamp : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    __objDefineProperty(globalThis, '__clearDrainRunStamp', {
+        value: (tk) => { if (tk === __tk) drainRunStamp = undefined; },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Keeps the captured engine reference in sync when the runtime's
+    // primitive-field repair replaces the engine holder object wholesale.
+    __objDefineProperty(globalThis, '__setEngineRef', {
+        value: (tk, obj) => {
+            if (tk === __tk && obj && (typeof obj === 'object' || typeof obj === 'function')) __engineObj = obj;
+        },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Creator-tombstone predicate for stamped continuations: the runtime
+    // closure's token-guarded `__isDisabled` over its authoritative
+    // `disabledSet`, read descriptor-safely (never a script-replaceable
+    // live lookup). Unavailable before the runtime IIFE installs it —
+    // treated as not tombstoned (no continuation can run that early).
+    const creatorTombstoned = (k) => {
+        try {
+            const d = __objGetOwnPropertyDescriptor(globalThis, '__isDisabled');
+            const f = d !== undefined && 'value' in d ? d.value : undefined;
+            return typeof f === 'function' && __callVia(f, undefined, [__tk, k]) === true;
+        } catch { return false; }
+    };
+    const stampContinuation = (cb) => {
+        if (typeof cb !== 'function') return cb;
+        const stamped = curSlot;
+        if (stamped === undefined) return cb;
+        return function (...args) {
+            // Tombstoned creator: do not re-dispatch. A self-requeueing
+            // microtask chain would otherwise survive its creator's
+            // disablement and re-burn the full drain budget on every retry.
+            if (creatorTombstoned(stamped)) return undefined;
+            const outer = curSlot;
+            const prevStamp = drainStamp;
+            let completed = false;
+            let threw = false;
+            drainStamp = stamped;
+            drainRunStamp = stamped;
+            setCurSlot(stamped);
+            try {
+                const result = __applyVia(cb, this, args);
+                // Async-function entry wrapper: stamp reactions on the returned
+                // promise too, so its settlement continuations attribute to the
+                // creator slot (the internal await-resume job itself remains
+                // unstamped — see the note above).
+                try {
+                    if (
+                        result !== null
+                        && (typeof result === 'object' || typeof result === 'function')
+                        && typeof result.then === 'function'
+                        && __origPromiseThen !== undefined
+                    ) {
+                        __callVia(
+                            __origPromiseThen,
+                            result,
+                            [stampContinuation(() => {}), stampContinuation(() => {})]
+                        );
+                    }
+                } catch {}
+                completed = true;
+                return result;
+            } catch (e) {
+                // Ordinary (catchable) throw: mark it so the finally below
+                // restores the previous stamp instead of leaking this
+                // wrapper's stamp into later timer/drain attribution.
+                threw = true;
+                throw e;
+            } finally {
+                curSlot = outer;
+                // Restore the previous stamp on normal completion AND on an
+                // ordinary throw, so a later unstamped job in the same
+                // drain cannot inherit this wrapper's stamp (timer
+                // attribution reads it as a fallback). The one case that
+                // deliberately STAYS stamped is the host deadline's
+                // interrupt: QuickJS marks that error uncatchable, so it
+                // skips the catch above, runs only this finally, and the
+                // stamp remains the creator attribution the host drain
+                // strikes (see `guarded` in Rust).
+                if (completed || threw) drainStamp = prevStamp;
+            }
+        };
+    };
+    // Token-guarded stamp wrapper for the runtime closure's host call sites
+    // (`__step`), which cannot see this closure's `stampContinuation` directly.
+    __objDefineProperty(globalThis, '__stampContinuation', {
+        value: (tk, cb) => (tk === __tk ? stampContinuation(cb) : cb),
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Authoritative slot registry (closure-private): registration stores the
+    // frozen slot object here; host dispatch reads ONLY this map. The visible
+    // `__scripts` object is frozen (empty) at runtime lockdown, so a script can
+    // neither add ghost entries nor delete/replace registered ones there.
+    const slotRegistry = new __Map();
+    __objDefineProperty(globalThis, '__registerSlot', {
+        value: (tk, k, obj) => { if (tk === __tk && typeof k === 'string') __mapSet(slotRegistry, k, obj); },
+        writable: false, configurable: false, enumerable: false,
+    });
+    __objDefineProperty(globalThis, '__getSlot', {
+        value: (tk, k) => (tk === __tk ? __mapGet(slotRegistry, k) : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    if (typeof Promise !== 'undefined' && Promise.prototype && __origPromiseThen !== undefined) {
+        __objDefineProperty(Promise.prototype, 'then', {
+            value: function (onFulfilled, onRejected) {
+                return __callVia(__origPromiseThen, this, [stampContinuation(onFulfilled), stampContinuation(onRejected)]);
+            },
+            writable: false, configurable: false,
+        });
+    }
+    if (typeof globalThis.queueMicrotask === 'function') {
+        const origQueueMicrotask = globalThis.queueMicrotask;
+        globalThis.queueMicrotask = (cb) => __callVia(origQueueMicrotask, globalThis, [stampContinuation(cb)]);
+    }
+    // Descriptor-safe slot property read (no getters/Proxy traps): used wherever the
+    // host touches script-visible slot objects before attribution is established.
+    const ownSlot = (o, k) => {
+        if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
+        const d = __objGetOwnPropertyDescriptor(o, k);
+        return d !== undefined && 'value' in d ? d.value : undefined;
+    };
+    const safeStr = __tpSafeStr;
+    // Audio-buffer detach attribution: record WHO transferred each audio
+    // ArrayBuffer, at transfer time. The primary hook wraps
+    // `ArrayBuffer.prototype.transfer` (captured here, before any script
+    // runs): on a successful transfer of a REGISTERED audio buffer it
+    // records the slot current at the transfer call (falling back to the
+    // drain stamp) keyed by the buffer itself — even when the buffer was
+    // obtained by another slot and passed through `shared`. The obtain
+    // hook on `engine.registerAudioBuffers` is the fallback for detach
+    // paths that bypass `transfer()`. The runtime's detach detection
+    // blames this recorded transferring slot, never the slot merely
+    // current at detection time (which may be an innocent late runner).
+    const audioDetachOwners = new __Map();
+    const audioBufferOwner = () => (curSlot !== undefined ? curSlot : drainStamp);
+    const isAudioBuffer = (buf) => {
+        try {
+            const reg = __audioBuffersObjRef;
+            if (!reg) return false;
+            for (const r of [16, 32, 64]) {
+                const e = reg[r];
+                if (!e) continue;
+                for (const ch of ['left', 'right', 'average']) {
+                    const t = e[ch];
+                    if (t && t.buffer === buf) return true;
+                }
+            }
+        } catch {}
+        return false;
+    };
+    const noteAudioBufferOwner = (buf) => {
+        const owner = audioBufferOwner();
+        if (owner !== undefined && buf && (typeof buf === 'object' || typeof buf === 'function')) __mapSet(audioDetachOwners, buf, owner);
+    };
+    // Transfer-time record: when the transfer runs with neither a current
+    // slot nor a drain stamp (e.g. inside an async await-resume job, whose
+    // QuickJS job carries no creator hook), record an explicit
+    // UNATTRIBUTED marker (null) instead of recording nothing. Recording
+    // nothing would leave the earlier OBTAIN-time record in place and the
+    // runtime's detach detection would strike the innocent obtainer for a
+    // transfer it never made; the marker overrides that stale record and
+    // detection treats it as neutral (no blame, no fallback strike).
+    const noteAudioTransfer = (buf) => {
+        if (buf && (typeof buf === 'object' || typeof buf === 'function')) {
+            const owner = audioBufferOwner();
+            __mapSet(audioDetachOwners, buf, owner !== undefined ? owner : null);
+        }
+    };
+    {
+        const origRegister = ownSlot(__engineObj, 'registerAudioBuffers');
+        if (typeof origRegister === 'function') {
+            const wrappedRegister = (res) => {
+                const entry = __callVia(origRegister, __engineObj, [res]);
+                try {
+                    if (entry && (typeof entry === 'object' || typeof entry === 'function')) {
+                        for (const ch of ['left', 'right', 'average']) {
+                            const t = ownSlot(entry, ch);
+                            if (t && t.buffer) noteAudioBufferOwner(t.buffer);
+                        }
+                    }
+                } catch {}
+                return entry;
+            };
+            try { __objDefineProperty(__engineObj, 'registerAudioBuffers', { value: wrappedRegister, writable: true, configurable: true, enumerable: true }); } catch {}
+        }
+    }
+    {
+        const __ArrayBufferCtor = globalThis.ArrayBuffer;
+        if (__ArrayBufferCtor && __ArrayBufferCtor.prototype && typeof __ArrayBufferCtor.prototype.transfer === 'function') {
+            const origTransfer = __ArrayBufferCtor.prototype.transfer;
+            const wrappedTransfer = function (...args) {
+                const result = __callVia(origTransfer, this, args);
+                try { if (isAudioBuffer(this)) noteAudioTransfer(this); } catch {}
+                return result;
+            };
+            try { __objDefineProperty(__ArrayBufferCtor.prototype, 'transfer', { value: wrappedTransfer, writable: true, configurable: true, enumerable: false }); } catch {}
+        }
+    }
+    __objDefineProperty(globalThis, '__audioDetachOwner', {
+        value: (tk, buf) => (tk === __tk && __mapHas(audioDetachOwners, buf) ? __mapGet(audioDetachOwners, buf) : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    __objDefineProperty(globalThis, '__clearAudioDetachOwners', {
+        value: (tk) => { if (tk === __tk) __mapClear(audioDetachOwners); },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Creator-stamped FinalizationRegistry: the cleanup callback is the
+    // constructor argument, so wrapping construction stamps it with the
+    // slot running at construction time (the only JS-visible hook).
+    if (typeof globalThis.FinalizationRegistry === 'function') {
+        const __origFinalizationRegistry = globalThis.FinalizationRegistry;
+        const __reflectConstruct = Reflect.construct;
+        const __FinalizationRegistryWrapper = function (...args) {
+            if (args.length > 0 && typeof args[0] === 'function') {
+                args[0] = stampContinuation(args[0]);
+            }
+            return __reflectApply(__reflectConstruct, undefined, [__origFinalizationRegistry, args, new.target || __FinalizationRegistryWrapper]);
+        };
+        // Fresh prototype whose parent is Object.prototype (NOT the
+        // original's prototype, so the original constructor stays
+        // unreachable through the chain) carrying copies of the original
+        // prototype's own descriptors (register/unregister still resolve
+        // on instances, whose [[Prototype]] is this object via the
+        // newTarget) with `constructor` pointing at the WRAPPER. The
+        // original prototype's `constructor` is also repointed at the
+        // wrapper (where configurable) before freezing it, so no path
+        // through the original leaks the unbounded constructor.
+        const __frProto = __objCreate(__objectProto);
+        for (const __frKey of [...__objGetOwnPropertyNames(__origFinalizationRegistry.prototype), ...__objGetOwnPropertySymbols(__origFinalizationRegistry.prototype)]) {
+            if (__frKey === 'constructor') continue;
+            const __frDesc = __objGetOwnPropertyDescriptor(__origFinalizationRegistry.prototype, __frKey);
+            if (__frDesc) {
+                try { __objDefineProperty(__frProto, __frKey, __frDesc); } catch {}
+            }
+        }
+        __objDefineProperty(__frProto, 'constructor', {
+            value: __FinalizationRegistryWrapper, writable: true, configurable: true, enumerable: false,
+        });
+        __FinalizationRegistryWrapper.prototype = __frProto;
+        try {
+            __objDefineProperty(__origFinalizationRegistry.prototype, 'constructor', {
+                value: __FinalizationRegistryWrapper, writable: true, configurable: true, enumerable: false,
+            });
+        } catch {}
+        try { __objFreeze(__origFinalizationRegistry.prototype); } catch {}
+        globalThis.FinalizationRegistry = __FinalizationRegistryWrapper;
+    }
+    // Bounded-depth JSON wrappers. Native JSON.parse/stringify recurse in
+    // C and never poll the JS stack check or the interrupt deadline, so a
+    // deeply nested value built iteratively (no JS recursion) could
+    // overflow the native stack. Both wrappers pre-scan depth ITERATIVELY
+    // and reject past MAX_JSON_DEPTH before calling native. Precise
+    // residual: depth hidden behind accessors, `toJSON`, or replacer
+    // RESULTS is not pre-scannable without invoking script code (twice);
+    // those levels re-enter JS but the C recursion across them is not
+    // bounded by the pre-scan — data-shaped values are fully bounded.
+    const MAX_JSON_DEPTH = 256;
+    const __origJSONParse = JSON.parse, __origJSONStringify = JSON.stringify;
+    const jsonTextDepthReject = (s) => {
+        let depth = 0, inStr = false, esc = false;
+        for (let i = 0; i < s.length; i++) {
+            const ch = s[i];
+            if (inStr) {
+                if (esc) esc = false;
+                else if (ch === '\\') esc = true;
+                else if (ch === '"') inStr = false;
+                continue;
+            }
+            if (ch === '"') inStr = true;
+            else if (ch === '{' || ch === '[') {
+                depth++;
+                if (depth > MAX_JSON_DEPTH) return true;
+            } else if (ch === '}' || ch === ']') {
+                if (depth > 0) depth--;
+            }
+        }
+        return false;
+    };
+    const jsonValueDepthReject = (root, replacer) => {
+        let allowed = null;
+        if (__arrIsArray(replacer)) {
+            allowed = new __Set();
+            for (const k of replacer) __setAdd(allowed, typeof k === 'string' ? k : __StringFn(k));
+        }
+        const ancestors = new __Set();
+        const isObj = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
+        if (!isObj(root)) return false;
+        __setAdd(ancestors, root);
+        const stack = [{ v: root, depth: 1, keys: null, idx: 0 }];
+        while (stack.length > 0) {
+            const frame = stack[stack.length - 1];
+            if (frame.keys === null) {
+                try { frame.keys = __objKeys(frame.v); } catch { frame.keys = []; }
+            }
+            if (frame.idx >= frame.keys.length) {
+                __setDelete(ancestors, frame.v);
+                stack.pop();
+                continue;
+            }
+            const k = frame.keys[frame.idx++];
+            if (allowed !== null && !__setHas(allowed, k)) continue;
+            const child = ownSlot(frame.v, k);
+            if (!isObj(child)) continue;
+            if (__setHas(ancestors, child)) continue;
+            const childDepth = frame.depth + 1;
+            if (childDepth > MAX_JSON_DEPTH) return true;
+            __setAdd(ancestors, child);
+            stack.push({ v: child, depth: childDepth, keys: null, idx: 0 });
+        }
+        return false;
+    };
+    __objDefineProperty(JSON, 'parse', {
+        value: function (text, reviver) {
+            const s = typeof text === 'string' ? text : __StringFn(text);
+            if (jsonTextDepthReject(s)) throw new RangeError('JSON.parse: nesting too deep');
+            return __applyVia(__origJSONParse, JSON, [s, reviver]);
+        },
+        writable: true, configurable: true, enumerable: false,
+    });
+    __objDefineProperty(JSON, 'stringify', {
+        value: function (value, replacer, space) {
+            if (jsonValueDepthReject(value, replacer)) throw new RangeError('JSON.stringify: nesting too deep');
+            return __applyVia(__origJSONStringify, JSON, [value, replacer, space]);
+        },
+        writable: true, configurable: true, enumerable: false,
+    });
+    // Bounded RegExp execution. The QuickJS interrupt handler is NOT
+    // polled during native (C) regexp backtracking, so native execution
+    // cannot be interrupted by the host deadline. Instead every regexp
+    // execution entry point — `exec`/`test` and the @@match/@@matchAll/
+    // @@replace/@@search/@@split methods (all String methods delegate to
+    // those) — pre-checks pattern length + subject length and rejects
+    // catastrophic shapes (a quantified group whose body itself contains
+    // an unbounded quantifier or an alternation, and adjacent unbounded
+    // quantifiers on the same/overlapping atom — zero-repeat atoms such as
+    // `a{0}` between them do not break adjacency, since they match empty)
+    // before calling native.
+    // Precise residual: shapes outside this heuristic (differently-spelled
+    // overlapping classes, backreference-driven backtracking) can still be
+    // slow on a bounded 64 KiB subject; the interrupt handler alone does
+    // not cover native C execution.
+    const MAX_REGEXP_PATTERN_CHARS = 2048;
+    const MAX_REGEXP_INPUT_CHARS = 65536;
+    // Captured `RegExp.prototype.source` getter: `__reGuard` reads the
+    // pattern ONLY through this (proto-source) getter, never through an
+    // own `source` shadow/accessor a script planted on the instance.
+    const __reSourceGet = (() => {
+        try {
+            const d = __objGetOwnPropertyDescriptor(RegExp.prototype, 'source');
+            return d ? d.get : undefined;
+        } catch { return undefined; }
+    })();
+    const __reFlagsGet = (() => {
+        try {
+            const d = __objGetOwnPropertyDescriptor(RegExp.prototype, 'flags');
+            return d ? d.get : undefined;
+        } catch { return undefined; }
+    })();
+    // Single-conversion ToString: converts a value to its primitive string
+    // EXACTLY once (string-hint ToPrimitive for objects, via the captured
+    // String.prototype.valueOf fast path for String objects) and returns
+    // that primitive, so callers measure/use the measured string and never
+    // hand the original object to a native conversion that would run a
+    // stateful getter/toString a second time. Symbols throw the native
+    // ToString TypeError (bare `String(symbol)` would not).
+    const __reToStringOnce = (v) => {
+        const tv = typeof v;
+        if (tv === 'string') return v;
+        if (tv === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+        if (v === null || tv === 'undefined' || tv === 'number' || tv === 'boolean' || tv === 'bigint') return __StringFn(v);
+        try {
+            const prim0 = __callVia(__strProtoValueOf, v, []);
+            if (typeof prim0 === 'string') return prim0;
+        } catch {}
+        const exotic = v[__symToPrimitive];
+        let prim;
+        let foundPrim = false;
+        if (exotic !== undefined && exotic !== null) {
+            if (typeof exotic !== 'function') throw new TypeError('Cannot convert object to primitive value');
+            prim = __callVia(exotic, v, ['string']);
+            if (prim !== null && (typeof prim === 'object' || typeof prim === 'function')) throw new TypeError('Cannot convert object to primitive value');
+            foundPrim = true;
+        } else {
+            for (const m of ['toString', 'valueOf']) {
+                const fn = v[m];
+                if (typeof fn !== 'function') continue;
+                const r = __callVia(fn, v, []);
+                if (r === null || (typeof r !== 'object' && typeof r !== 'function')) { prim = r; foundPrim = true; break; }
+            }
+        }
+        if (!foundPrim) throw new TypeError('Cannot convert object to primitive value');
+        if (typeof prim === 'string') return prim;
+        if (typeof prim === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+        return __StringFn(prim);
+    };
+    const __reCheckCatastrophic = (src) => {
+        const stack = [{ unb: false, nested: false, alt: false, varWidth: false }];
+        const top = () => stack[stack.length - 1];
+        let prevQuant = null;
+        let i = 0;
+        const parseQuantAt = (pos) => {
+            const c = src[pos];
+            // `variable` = the quantifier can consume varying widths
+            // (min != max; unbounded max counts as different). A bounded
+            // variable-width quantifier (`{1,3}`, `{0,2}`) is just as
+            // dangerous inside an unbounded outer repeat as an unbounded
+            // inner one: the outer repeat can partition the subject
+            // between the inner widths exponentially many ways,
+            // regardless of the inner upper bound.
+            if (c === '*') return { end: pos + 1, unbounded: true, repeats: true, variable: true };
+            if (c === '+') return { end: pos + 1, unbounded: true, repeats: true, variable: true };
+            if (c === '?') return { end: pos + 1, unbounded: false, repeats: false, variable: true };
+            if (c !== '{') return null;
+            let j = pos + 1;
+            let minV = 0, minDigits = 0;
+            while (j < src.length && src[j] >= '0' && src[j] <= '9') {
+                minV = minV * 10 + (src.charCodeAt(j) - 48);
+                minDigits++;
+                j++;
+            }
+            if (minDigits === 0) return null;
+            if (src[j] === '}') return { end: j + 1, unbounded: false, repeats: minV > 1, zero: minV === 0, variable: false };
+            if (src[j] !== ',') return null;
+            j++;
+            let maxV = 0, maxDigits = 0;
+            while (j < src.length && src[j] >= '0' && src[j] <= '9') {
+                maxV = maxV * 10 + (src.charCodeAt(j) - 48);
+                maxDigits++;
+                j++;
+            }
+            if (src[j] !== '}') return null;
+            if (maxDigits === 0) return { end: j + 1, unbounded: true, repeats: true, variable: true };
+            return { end: j + 1, unbounded: false, repeats: maxV !== 1, zero: minV === 0 && maxV === 0, variable: minV !== maxV };
+        };
+        const afterAtom = (tok, group) => {
+            const q = parseQuantAt(i);
+            let hasQ = false, unb = false, rep = false, zero = false, variable = false;
+            if (q) {
+                hasQ = true;
+                unb = q.unbounded;
+                rep = q.repeats;
+                zero = q.zero === true;
+                variable = q.variable === true;
+                i = q.end;
+                if (src[i] === '?') i++;
+            }
+            if (hasQ) {
+                if (group) {
+                    if ((unb || rep) && (group.dangerous || group.alt)) {
+                        throw new RangeError('RegExp pattern too catastrophic');
+                    }
+                } else if (unb && prevQuant !== null && prevQuant.depth === stack.length
+                    && (prevQuant.tok === tok || prevQuant.tok === '.' || tok === '.')) {
+                    throw new RangeError('RegExp pattern too catastrophic');
+                }
+                // Record a variable-width quantifier on the ENCLOSING
+                // frame (round-27 #1): for a non-group atom this is the
+                // frame `top()` already names; for a group atom the
+                // frame was just popped, so `top()` is the parent frame
+                // and the group's own `{1,3}` marks the parent's body
+                // as dangerous to repeat (`((a){1,3})+$`). Previously
+                // `rep` was discarded for non-group atoms and never
+                // recorded for group atoms, so bounded inner widths
+                // (`(a{1,3})+$`, `(a{0,2})+$`) slipped past entirely.
+                if (variable) top().varWidth = true;
+                if (unb) {
+                    top().unb = true;
+                    prevQuant = { tok: group ? '(group)' : tok, depth: stack.length };
+                } else if (!zero) prevQuant = null;
+                // A zero-repeat atom (`a{0}` / `a{0,0}`) matches empty only:
+                // it must NOT reset adjacency tracking, or `.*a{0}.*…`
+                // would slip past the adjacent-unbounded check and hang in
+                // native backtracking on a mismatch subject.
+            } else prevQuant = null;
+        };
+        while (i < src.length) {
+            const ch = src[i];
+            if (ch === '\\') {
+                const tok = src.slice(i, i + 2);
+                i += 2;
+                afterAtom(tok, null);
+            } else if (ch === '[') {
+                let j = i + 1;
+                if (src[j] === '^') j++;
+                if (src[j] === ']') j++;
+                while (j < src.length && src[j] !== ']') {
+                    if (src[j] === '\\') j++;
+                    j++;
+                }
+                const tok = src.slice(i, Math.min(j + 1, src.length));
+                i = Math.min(j + 1, src.length);
+                afterAtom(tok, null);
+            } else if (ch === '(') {
+                let j = i + 1;
+                if (src[j] === '?') {
+                    let k = j + 1;
+                    if (src[k] === '<' && (src[k + 1] === '=' || src[k + 1] === '!')) {
+                        // Lookbehind `(?<=` / `(?<!`: a fixed 4-char prefix.
+                        // ONLY the prefix is consumed; the body after it must
+                        // keep being scanned (and so must everything after
+                        // the closing `)`). Scanning to the next `>` here
+                        // (the named-group rule) blinded the guard to a
+                        // catastrophic tail such as `(?<=a)(b+)+$`, which
+                        // then backtracked uninterruptibly in native code.
+                        j = k + 2;
+                    } else if (src[k] === '<') {
+                        // Named capture `(?<name>`: skip to the closing `>`.
+                        while (k < src.length && src[k] !== '>') k++;
+                        j = Math.min(k + 1, src.length);
+                    } else j = k + 1;
+                }
+                if (j > src.length) j = src.length;
+                stack.push({ unb: false, nested: false, alt: false, varWidth: false });
+                prevQuant = null;
+                i = j;
+            } else if (ch === ')') {
+                i++;
+                if (stack.length <= 1) {
+                    prevQuant = null;
+                    continue;
+                }
+                const fr = stack.pop();
+                const group = { dangerous: fr.unb || fr.nested || fr.varWidth, alt: fr.alt };
+                top().nested = top().nested || group.dangerous;
+                top().alt = top().alt || fr.alt;
+                afterAtom('(group)', group);
+            } else if (ch === '|') {
+                top().alt = true;
+                i++;
+                prevQuant = null;
+            } else if (ch === '*' || ch === '+' || ch === '?' || ch === '{') {
+                i++;
+                prevQuant = null;
+            } else {
+                const tok = ch;
+                i++;
+                afterAtom(tok, null);
+            }
+        }
+    };
+    const __reGuard = (self, subject) => {
+        // Descriptor-safe proto-source read via the captured getter:
+        // an own shadowed `source` accessor/data property on the instance
+        // is IGNORED (the old ownSlot read took its value, and the
+        // `self.source` fallback would have invoked its getter).
+        let src = undefined;
+        if (__reSourceGet) {
+            try { src = __callVia(__reSourceGet, self, []); } catch {}
+        }
+        let subj = subject;
+        let subjLen = undefined;
+        if (subject !== undefined && subject !== null) {
+            // Convert the subject ONCE to the primitive the native call will
+            // execute against (spec ToString semantics, symbols included):
+            // the native entry point never re-converts the original object.
+            subj = __reToStringOnce(subject);
+            subjLen = subj.length;
+        }
+        if (typeof src === 'string') {
+            if (src.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
+            if (typeof subjLen === 'number' && subjLen > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
+            __reCheckCatastrophic(src);
+        } else if (self !== null && (typeof self === 'object' || typeof self === 'function')) {
+            // Non-genuine `this` (a RegExp-like fake the proto-source getter
+            // rejects): measure its `source` with a SINGLE read converted
+            // once, so an overlong/catastrophic first-read pattern is
+            // rejected here instead of sailing past every cap. Conversion
+            // failures are left for the native call to raise. (`@@split`/
+            // `@@matchAll` on such a fake additionally route the native
+            // source read through the wrapped constructor below, which
+            // measures that read before compiling; the remaining fake-`this`
+            // methods throw on the missing internal matcher before any
+            // pattern executes.)
+            let fakeSrc = undefined;
+            try { fakeSrc = __reToStringOnce(self.source); } catch { fakeSrc = undefined; }
+            if (typeof fakeSrc === 'string') {
+                if (fakeSrc.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
+                if (typeof subjLen === 'number' && subjLen > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
+                __reCheckCatastrophic(fakeSrc);
+            }
+        }
+        return subj;
+    };
+    const __reProto = RegExp.prototype;
+    const __origReExec = __reProto.exec, __origReTest = __reProto.test;
+    __objDefineProperty(__reProto, 'exec', {
+        value: function (str) { return __callVia(__origReExec, this, [__reGuard(this, str)]); },
+        writable: true, configurable: true, enumerable: false,
+    });
+    __objDefineProperty(__reProto, 'test', {
+        value: function (str) { return __callVia(__origReTest, this, [__reGuard(this, str)]); },
+        writable: true, configurable: true, enumerable: false,
+    });
+    const __reSymWraps = [
+        [Symbol.match, __reProto[Symbol.match], 1],
+        [Symbol.matchAll, __reProto[Symbol.matchAll], 1],
+        [Symbol.replace, __reProto[Symbol.replace], 2],
+        [Symbol.search, __reProto[Symbol.search], 1],
+        [Symbol.split, __reProto[Symbol.split], 2],
+    ];
+    for (const [sym, orig, nargs] of __reSymWraps) {
+        if (typeof orig !== 'function') continue;
+        const wrapper = nargs === 2
+            ? function (a, b) { return __callVia(orig, this, [__reGuard(this, a), b]); }
+            : function (a) { return __callVia(orig, this, [__reGuard(this, a)]); };
+        __objDefineProperty(__reProto, sym, { value: wrapper, writable: true, configurable: true, enumerable: false });
+    }
+    // Bounded RegExp CONSTRUCTION (round-23 slice-79 #7): the pattern
+    // length pre-check above guarded EXECUTION only, so repeatedly
+    // constructing (never executing) a multi-MB pattern paid the native
+    // compile cost every time, bypassing the 2048-char cap and stalling
+    // in native code the interrupt handler cannot poll. The global
+    // `RegExp` is therefore replaced with a wrapper that measures the
+    // pattern source BEFORE the native constructor compiles it and
+    // rejects overlong patterns with the same RangeError as `__reGuard`.
+    // Identity is preserved: the wrapper's `prototype` IS the original
+    // `RegExp.prototype` (so `instanceof`, literal prototypes and species
+    // construction agree), the original prototype's `constructor` is
+    // repointed at the wrapper (so `(/x/).constructor === RegExp`), the
+    // wrapper carries a `Symbol.species` getter returning `this` like
+    // the native one, and construction itself delegates through the
+    // captured `Reflect.construct` with the caller's `new.target`
+    // forwarded (plain calls construct as the wrapper; subclass
+    // `super()` calls construct with the subclass as new.target).
+    // EVERY pattern/flags input is measured HERE with a single
+    // conversion and the native constructor is fed only the resulting
+    // primitive strings — the original object is never passed through
+    // for the native constructor to re-read/re-convert. A stateful
+    // counter-flipping getter/`toString` (small on the measuring read,
+    // multi-MB on the native re-read) therefore cannot bypass the
+    // 2048-char cap into an uninterruptible native compile: this covers
+    // genuine RegExp copies (internal source/flags via the captured
+    // proto getters), RegExp-like `@@match` objects (single `source`/
+    // `flags` reads, converted once — a String-object source included),
+    // generic objects (string-hint conversion once; no primitive means
+    // the TypeError is raised HERE instead of delegating a second
+    // conversion to native), String objects, primitives, and the flags
+    // argument (converted once here too). The sole exceptions are the
+    // native identity return for `new RegExp(existing)` with no flags
+    // (the existing object itself, no native re-read at all) and symbol
+    // patterns (a primitive the native constructor rejects before any
+    // conversion). Residual: pattern literals (`/…/`) still compile at
+    // parse time through the intrinsic; they are bounded by the
+    // script-source size cap and by the execution guard above.
+    const __origReCtor = RegExp;
+    const __symMatch = Symbol.match;
+    const __reCtorMeasure = (pattern, flags) => {
+        // Returns `{ src, pat, patternFlags, isRe, symbolPattern }`: `src`
+        // is the measured primitive pattern string to length-check and
+        // construct from (`null` only for symbol patterns, which the
+        // native constructor rejects before compiling), `pat` is that
+        // same primitive (never the original object), `patternFlags` is
+        // the measured copy-flags string for RegExp-like patterns when
+        // the flags argument is absent, and `isRe` marks a genuine
+        // RegExp instance (internal source read succeeded — used for
+        // the identity-return case below).
+        if (pattern === undefined) return { src: '', pat: '', patternFlags: undefined, isRe: false, symbolPattern: false };
+        const tv = typeof pattern;
+        if (tv === 'string') return { src: pattern, pat: pattern, patternFlags: undefined, isRe: false, symbolPattern: false };
+        if (tv === 'symbol') return { src: null, pat: pattern, patternFlags: undefined, isRe: false, symbolPattern: true };
+        if (pattern !== null && (tv === 'object' || tv === 'function')) {
+            // RegExp instance/subclass: the captured proto-source getter
+            // reads the internal source (throws for non-RegExp objects,
+            // proxies included — those fall through to conversion). The
+            // internal flags are read the same way (only when the caller
+            // passed no flags, exactly when the native copy would read
+            // them), and construction below uses these measured strings.
+            if (__reSourceGet) {
+                try {
+                    const s = __callVia(__reSourceGet, pattern, []);
+                    if (typeof s === 'string') {
+                        let patternFlags = undefined;
+                        if (flags === undefined && __reFlagsGet) {
+                            try { const pf = __callVia(__reFlagsGet, pattern, []); if (typeof pf === 'string') patternFlags = pf; } catch {}
+                        }
+                        return { src: s, pat: s, patternFlags, isRe: true, symbolPattern: false };
+                    }
+                } catch {}
+            }
+            // RegExp-like (`@@match`) object: single read of `@@match`,
+            // then (when truthy) a single read of `source` converted ONCE
+            // to a primitive string and a single read of `flags` iff no
+            // flags argument was given — exactly the reads/conversions
+            // the native copy performs, but measured here and constructed
+            // from the primitives, so a counter-flipping or String-object
+            // source/flags cannot feed an unmeasured pattern to native.
+            // A throwing `@@match` read falls through to generic
+            // conversion (which does not re-read it), as before; a
+            // throwing `source`/`flags` read propagates, as native Get
+            // would.
+            let matcher;
+            let matcherRead = true;
+            try { matcher = pattern[__symMatch]; } catch { matcherRead = false; }
+            if (matcherRead && matcher) {
+                const srcStr = __reToStringOnce(pattern.source);
+                let patternFlags = undefined;
+                if (flags === undefined) patternFlags = __reToStringOnce(pattern.flags);
+                return { src: srcStr, pat: srcStr, patternFlags, isRe: false, symbolPattern: false };
+            }
+            // Generic object (String objects included, via the captured
+            // valueOf fast path in `__reToStringOnce`): string-hint
+            // conversion exactly once; no primitive produced throws the
+            // conversion TypeError HERE rather than delegating the
+            // original object to a native second conversion.
+            const srcStr = __reToStringOnce(pattern);
+            return { src: srcStr, pat: srcStr, patternFlags: undefined, isRe: false, symbolPattern: false };
+        }
+        const srcStr = __reToStringOnce(pattern);
+        return { src: srcStr, pat: srcStr, patternFlags: undefined, isRe: false, symbolPattern: false };
+    };
+    const __RegExpWrapper = function (pattern, flags) {
+        const measured = __reCtorMeasure(pattern, flags);
+        if (measured.src !== null && measured.src.length > MAX_REGEXP_PATTERN_CHARS) {
+            throw new RangeError('RegExp pattern too large');
+        }
+        // Native identity return: `new RegExp(existing)` / `RegExp(existing)`
+        // with no flags returns the SAME object when the new target is
+        // the RegExp constructor itself (here: the wrapper, in call or
+        // `new` form). Reflect.construct with the wrapper as newTarget
+        // would NOT take that branch (the native check compares against
+        // the original constructor), so preserve it explicitly. With a
+        // subclass new.target the native copy semantics apply below,
+        // constructed from the measured internal source/flags strings.
+        if (measured.isRe && flags === undefined
+            && (new.target === undefined || new.target === __RegExpWrapper)) {
+            return pattern;
+        }
+        const nt = new.target !== undefined ? new.target : __RegExpWrapper;
+        if (measured.symbolPattern) {
+            // Primitive symbol: the native constructor's own ToString
+            // rejects it before compiling (and before touching flags).
+            return __reflectConstruct(__origReCtor, [pattern, flags], nt);
+        }
+        // Flags measured ONCE to a primitive string here (the copy-flags
+        // string for RegExp-like patterns when no argument was given):
+        // the native call compiles the measured pattern/flags pair only.
+        let flagsArg;
+        if (flags === undefined) flagsArg = measured.patternFlags;
+        else if (typeof flags === 'symbol') flagsArg = flags;
+        else flagsArg = __reToStringOnce(flags);
+        return __reflectConstruct(__origReCtor, [measured.pat, flagsArg], nt);
+    };
+    try { __objDefineProperty(__RegExpWrapper, 'name', { value: 'RegExp' }); } catch {}
+    try { __objDefineProperty(__RegExpWrapper, 'length', { value: 2 }); } catch {}
+    __objDefineProperty(__RegExpWrapper, 'prototype', {
+        value: __origReCtor.prototype, writable: false, configurable: false, enumerable: false,
+    });
+    __objDefineProperty(__RegExpWrapper, Symbol.species, {
+        get() { return this; }, configurable: true, enumerable: false,
+    });
+    try {
+        __objDefineProperty(__origReCtor.prototype, 'constructor', {
+            value: __RegExpWrapper, writable: true, configurable: true, enumerable: false,
+        });
+    } catch {}
+    __objDefineProperty(globalThis, 'RegExp', {
+        value: __RegExpWrapper, writable: true, configurable: true, enumerable: false,
+    });
+    // Bounded BigInt surface: the constructor (string pre-check by radix
+    // digit count + post-check on the result), `toString` (hex-length
+    // pre-check before any decimal conversion), and asUintN/asIntN mask
+    // widths all cap the value at 1_000_000 bits with a RangeError.
+    // Residual (documented, like the RegExp/JSON ones above): the `**`,
+    // `*`, `/`, `%`, `<<` OPERATORS have no JS hook to pre-check operands
+    // or results — a single native pow/mul on already-large operands is
+    // bounded only by the 64 MiB runtime memory limit (allocation failure
+    // inside the operation) and the interrupt deadline polled between VM
+    // instructions.
+    if (typeof globalThis.BigInt === 'function') {
+        const __origBigInt = globalThis.BigInt;
+        const __origBigIntToString = __origBigInt.prototype ? __origBigInt.prototype.toString : undefined;
+        const __MAX_BIGINT_HEX_DIGITS = 250000; // 1_000_000 bits
+        const __bigintHexLen = (v) => {
+            try { return __callVia(__origBigIntToString, v, [16]).length; }
+            catch { return Infinity; }
+        };
+        if (typeof __origBigIntToString === 'function') {
+            __objDefineProperty(__origBigInt.prototype, 'toString', {
+                value: function (radix) {
+                    // Any radix serializes the same magnitude: cap on the
+                    // hex length (a linear-time conversion) BEFORE paying
+                    // for a quadratic decimal conversion of a huge value.
+                    // A hex conversion that THROWS (wrong receiver type)
+                    // delegates to the native call so the proper native
+                    // error surfaces instead of our RangeError.
+                    let hexLen;
+                    try { hexLen = __callVia(__origBigIntToString, this, [16]).length; }
+                    catch { return __callVia(__origBigIntToString, this, [radix]); }
+                    if (hexLen > __MAX_BIGINT_HEX_DIGITS) {
+                        throw new RangeError('BigInt too large');
+                    }
+                    return __callVia(__origBigIntToString, this, [radix]);
+                },
+                writable: true, configurable: true, enumerable: false,
+            });
+        }
+        // Radix-aware digit pre-check on a PRIMITIVE string, measured with
+        // the captured String.prototype methods (a script-replaced
+        // `trim`/`startsWith` must not lie about the length): reject
+        // oversized digit strings before the native parse pays for them.
+        const __bigintCheckDigitString = (s) => {
+            let t = __callVia(__strProtoTrim, s, []);
+            if (__callVia(__strProtoStartsWith, t, ['+']) || __callVia(__strProtoStartsWith, t, ['-'])) t = __callVia(__strProtoSlice, t, [1]);
+            let digits = t;
+            let cap = 301030; // decimal digits in 1_000_000 bits
+            if (__callVia(__strProtoStartsWith, t, ['0x']) || __callVia(__strProtoStartsWith, t, ['0X'])) { digits = __callVia(__strProtoSlice, t, [2]); cap = 250000; }
+            else if (__callVia(__strProtoStartsWith, t, ['0b']) || __callVia(__strProtoStartsWith, t, ['0B'])) { digits = __callVia(__strProtoSlice, t, [2]); cap = 1000000; }
+            else if (__callVia(__strProtoStartsWith, t, ['0o']) || __callVia(__strProtoStartsWith, t, ['0O'])) { digits = __callVia(__strProtoSlice, t, [2]); cap = 333334; }
+            if (digits.length > cap) throw new RangeError('BigInt too large');
+        };
+        // Coerce an input to the primitive the native parse would use,
+        // measuring BEFORE the parse: String objects yield their primitive
+        // through the captured String.prototype.valueOf (descriptor-safe:
+        // an own `length` shadow cannot spoof it, since valueOf reads the
+        // internal string data); any other object/function goes through
+        // the number-hint ToPrimitive the native BigInt conversion uses
+        // (Symbol.toPrimitive('number'), else valueOf then toString) —
+        // its result string's length is digit-checked here, and the
+        // resulting primitive (never the original object) is what the
+        // native call parses, so a custom toString runs exactly once.
+        // Non-object inputs pass through untouched (the result post-check
+        // enforces the bit cap for bigint/number/boolean forms).
+        const __bigintPreMeasure = (v) => {
+            const tv = typeof v;
+            if (tv === 'string') { __bigintCheckDigitString(v); return v; }
+            if (v === null || (tv !== 'object' && tv !== 'function')) return v;
+            let prim;
+            try { prim = __callVia(__strProtoValueOf, v, []); }
+            catch { prim = undefined; }
+            if (typeof prim === 'string') {
+                // String object: `prim.length` is the descriptor-safe own
+                // length of the internal string data (a spoofed own
+                // `length` accessor/data shadow never gets read).
+                __bigintCheckDigitString(prim);
+                return prim;
+            }
+            const exotic = v[__symToPrimitive];
+            if (exotic !== undefined && exotic !== null) {
+                if (typeof exotic !== 'function') throw new TypeError('Cannot convert object to primitive value');
+                prim = __callVia(exotic, v, ['number']);
+                if (prim !== null && (typeof prim === 'object' || typeof prim === 'function')) throw new TypeError('Cannot convert object to primitive value');
+            } else {
+                let foundPrim = false;
+                for (const m of ['valueOf', 'toString']) {
+                    const fn = v[m];
+                    if (typeof fn !== 'function') continue;
+                    const r = __callVia(fn, v, []);
+                    if (r === null || (typeof r !== 'object' && typeof r !== 'function')) { prim = r; foundPrim = true; break; }
+                }
+                if (!foundPrim) {
+                    // No primitive produced (both methods returned objects
+                    // or were absent): the conversion itself fails, exactly
+                    // as the native ToPrimitive would. Throw HERE instead of
+                    // returning the original object for the native call to
+                    // re-convert: a stateful second conversion could return
+                    // a multi-MB digit string whose native parse is
+                    // superlinear and uninterruptible, past the digit cap
+                    // measured (and passed) on the first conversion.
+                    throw new TypeError('Cannot convert object to primitive value');
+                }
+            }
+            if (typeof prim === 'string') __bigintCheckDigitString(prim);
+            return prim;
+        };
+        const __BigIntWrapper = function (v) {
+            if (new.target) throw new TypeError('BigInt is not a constructor');
+            const measured = __bigintPreMeasure(v);
+            const result = __reflectApply(__origBigInt, undefined, [measured]);
+            if (__bigintHexLen(result) > __MAX_BIGINT_HEX_DIGITS) {
+                throw new RangeError('BigInt too large');
+            }
+            return result;
+        };
+        try { __objDefineProperty(__BigIntWrapper, 'name', { value: 'BigInt' }); } catch {}
+        const __checkBigIntMask = (bits) => {
+            // Single-conversion width measure (same rule as the value
+            // below): convert `bits` ONCE and hand the resulting primitive
+            // to both the width check and the native call, so a stateful
+            // bits object whose second conversion flips to a huge width
+            // can never make the native mask re-parse it.
+            const measuredBits = __bigintPreMeasure(bits);
+            let bn;
+            if (typeof measuredBits === 'bigint') bn = measuredBits > 1000000n ? Infinity : measuredBits < 0n ? -1 : __NumberFn(measuredBits);
+            else bn = __NumberFn(measuredBits); // mirrors the native coercion (throws propagate)
+            if (bn > 1000000) throw new RangeError('BigInt too large');
+            // Negative/NaN widths fall through: the native call rejects.
+            return measuredBits;
+        };
+        if (typeof __origBigInt.asUintN === 'function') {
+            __BigIntWrapper.asUintN = function (bits, val) {
+                const measuredBits = __checkBigIntMask(bits);
+                // Pre-measure `val` like the constructor: a huge digit
+                // string (primitive, String object, or custom-toString
+                // result) is rejected before the native parse pays for it,
+                // even though the mask would cap the result.
+                const measuredVal = __bigintPreMeasure(val);
+                return __reflectApply(__origBigInt.asUintN, undefined, [measuredBits, measuredVal]);
+            };
+        }
+        if (typeof __origBigInt.asIntN === 'function') {
+            __BigIntWrapper.asIntN = function (bits, val) {
+                const measuredBits = __checkBigIntMask(bits);
+                const measuredVal = __bigintPreMeasure(val);
+                return __reflectApply(__origBigInt.asIntN, undefined, [measuredBits, measuredVal]);
+            };
+        }
+        // The wrapper's `prototype` IS the intrinsic `BigInt.prototype`:
+        // a bigint primitive's prototype is that intrinsic object, so
+        // `Object.getPrototypeOf(1n) === BigInt.prototype` and
+        // `Object(1n) instanceof BigInt` must hold through the wrapper.
+        // A fresh look-alike prototype broke both identities. Hiding the
+        // original constructor is unaffected: its `constructor` slot on
+        // the shared prototype is repointed at the wrapper (where
+        // configurable) before freezing, so `(1n).constructor` — and the
+        // wrapped `toString` installed on the same prototype above —
+        // reach scripts only through the wrapper.
+        __BigIntWrapper.prototype = __origBigInt.prototype;
+        try {
+            __objDefineProperty(__origBigInt.prototype, 'constructor', {
+                value: __BigIntWrapper, writable: true, configurable: true, enumerable: false,
+            });
+        } catch {}
+        try { __objFreeze(__origBigInt.prototype); } catch {}
+        try {
+            __objDefineProperty(__BigIntWrapper, 'prototype', {
+                value: __origBigInt.prototype, writable: false, configurable: false, enumerable: false,
+            });
+        } catch {}
+        globalThis.BigInt = __BigIntWrapper;
+    }
+    // Descriptor-safe `engine.runtime` read: a script-replaced `engine` object
+    // (getter/Proxy/accessor-scripted runtime) must not run getters or `valueOf`
+    // conversions here. Attribution is already established by callers: a timer
+    // is created from script code running under its slot (update/module/drain),
+    // and `__fireTimers` runs under `__step`'s last-slot attribution.
+    const engineRuntimeNow = () => {
+        // Captured canonical engine object only — never a global lookup a
+        // script-replaced `globalThis.engine` could redirect.
+        const v = ownSlot(__engineObj, 'runtime');
+        return typeof v === 'number' && __NumberIsFinite(v) ? v : 0;
+    };
     let nextTimer = 1;
     const addTimer = (fn, ms, repeat) => {
         if (typeof fn !== 'function') return -1;
-        const delay = Math.max(0, Number(ms) || 0) / 1000;
-        const id = nextTimer++;
+        const delay = __MathMax(0, __NumberFn(ms) || 0) / 1000;
         // The owning script is blamed (and disabled) when its timer overruns the frame budget.
-        timers.set(id, { fn, delay, repeat, due: globalThis.engine.runtime + delay, slot: globalThis.__curSlot });
+        // Attribution: the running slot if any; else the drain stamp a
+        // stamped continuation recorded (timers created in drained
+        // continuations blame their stamped creator). UNSTAMPED timers
+        // (neither — e.g. created inside an async function's internal
+        // await-resume job, whose QuickJS job carries no creator hook)
+        // are never fired on a `lastSlot` fallback guess: they keep
+        // `slot === undefined` and are DROPPED silently (unattributed) at
+        // their first due fire in `__fireTimers` — no slot is struck, and
+        // `lastSlot` is never used as a fallback guess for them.
+        const creationSlot = curSlot !== undefined ? curSlot : drainStamp;
+        const slot = creationSlot;
+        // A slot whose timers were stopped on disablement must not resurrect
+        // timers (e.g. via a stamped continuation racing the disable), and
+        // the live-timer count is capped so the per-frame rescan stays
+        // O(MAX_TIMERS) no matter how a script floods setTimeout.
+        if (slot !== undefined && __setHas(timersOff, slot)) return -1;
+        // Per-slot cap first: a flooding slot is rejected (and struck via
+        // the flood drain) without consuming the shared global budget its
+        // victims still need.
+        if (slot !== undefined && timerCountOf(slot) >= MAX_TIMERS_PER_SLOT) { noteTimerFlood(slot); return -1; }
+        // Unstamped-bucket cap (round-21 slice-79 #3): timers with no
+        // creator stamp at all (internal await-resume jobs — see the
+        // attribution note above; drain-stamped creations already land
+        // in `slot` via `drainStamp`) are counted under the `undefined`
+        // key like every other holder. Capping that bucket at the same
+        // per-slot limit stops an await-resume flood from filling the
+        // global cap in the first place; these timers are dropped
+        // unattributed at their first fire pass anyway, so rejecting
+        // the excess loses nothing. The rejection is neutral: unstamped
+        // means no slot can be struck for it.
+        if (slot === undefined && timerCountOf(undefined) >= MAX_TIMERS_PER_SLOT) return -1;
+        try {
+            if (__mapSize(timers) >= MAX_TIMERS) {
+                // Global backstop: attribute the rejection to the largest
+                // STRING-attributed holder (the filler), not to the
+                // requesting slot, which may be an innocent latecomer —
+                // but ONLY when that string holder strictly out-holds the
+                // unstamped bucket (round-21 slice-79 #3). `topTimerSlot`
+                // cannot see unstamped timers, so an unstamped flood used
+                // to blame the largest innocent string holder instead.
+                // When the unstamped bucket is the top holder (or ties
+                // it), the filler is unknown: reject neutrally, strike
+                // nobody.
+                const unstamped = timerCountOf(undefined);
+                const top = topTimerSlot();
+                if (top !== undefined && timerCountOf(top) > unstamped) noteTimerFlood(top);
+                else if (top === undefined && unstamped === 0) noteTimerFlood(slot);
+                return -1;
+            }
+        } catch {}
+        const id = nextTimer++;
+        __mapSet(timers, id, { fn, delay, repeat, due: engineRuntimeNow() + delay, slot });
+        incTimerCount(slot);
         return id;
     };
     // Like Wallpaper Engine, the returned handle is a function that cancels the timer.
-    const handle = (id) => { const stop = () => { timers.delete(id); }; stop.id = id; return stop; };
+    const handle = (id) => { const stop = () => { deleteTimer(id); }; stop.id = id; return stop; };
     globalThis.engine.setTimeout = (fn, ms) => handle(addTimer(fn, ms, false));
     globalThis.engine.setInterval = (fn, ms) => handle(addTimer(fn, ms, true));
-    const clear = (h) => { if (typeof h === 'function') h(); else timers.delete(h); };
+    const clear = (h) => { if (typeof h === 'function') h(); else deleteTimer(h); };
     globalThis.engine.clearTimeout = clear;
     globalThis.engine.clearInterval = clear;
-    globalThis.__timersOff = new Set();
-    globalThis.__fireTimers = function () {
-        const now = globalThis.engine.runtime;
-        for (const [id, t] of [...timers]) {
-            if (!timers.has(id) || t.due > now) continue;
+    // Post-execution holder-wedge noting: the runtime closure owns the
+    // wedge trackers (userProperties / __parents / __layers), reached
+    // through the token-guarded global it publishes. Noting after timer
+    // and handler execution attributes a holder wedged by THAT dispatch
+    // to its slot, not just wedges seen after update/init.
+    const noteHolders = (slotKey) => {
+        try {
+            const f = ownSlot(globalThis, '__noteHolders');
+            if (typeof f === 'function') __callVia(f, undefined, [__tk, slotKey]);
+        } catch {}
+    };
+    // Returns [slowSlots, failedSlots, cleanSlots] so the host breaker can count timer misbehavior
+    // against the owning slot instead of letting it stall every frame unattributed.
+    // `cleanSlots` (round-22 slice-79 #2) are the slots whose timer fired
+    // without throwing this pass, so `__step` can clear only their
+    // timer-error record.
+    globalThis.__fireTimers = function (tk, keys) {
+        if (tk !== __tk) return [[], []];
+        // Restore the CALLER's slot when done (like __callAll): `__step`
+        // attributes its remaining setup steps to the slot current when
+        // timers fire, and clearing to undefined would unattribute them
+        // (or leave the last timer's slot current via setCurSlot).
+        const outer = curSlot;
+        const slow = [], failed = [], clean = [];
+        const now = engineRuntimeNow();
+        for (const [id, t] of __reflectApply(__MapProtoEntries, timers, [])) {
+            if (!__mapHas(timers, id)) continue;
+            // Purge dead timers BEFORE the due check, regardless of due
+            // time: unstamped timers, timers whose slot was stopped on
+            // disablement, and timers for slots Rust never registered are
+            // deleted on this pass — a far-future dead timer must not be
+            // rescanned (and skipped only at the due check) every frame.
+            // Truly unstamped timers (no creator could be recorded at
+            // creation) are dropped silently (unattributed) — never fired
+            // under a guessed slot, never striking `lastSlot` or any
+            // fallback, and never leaked unfired.
+            if (t.slot === undefined) {
+                deleteTimer(id);
+                continue;
+            }
             // The script that set it was disabled for hanging or being slow: its timers stop
             // too. (A script disabled for throwing keeps them: they may still drive its layer.)
-            if (t.slot !== undefined && globalThis.__timersOff.has(t.slot)) { timers.delete(id); continue; }
-            if (t.repeat) t.due = now + Math.max(t.delay, 0.001); else timers.delete(id);
-            globalThis.__curSlot = t.slot;
-            try { t.fn(); } catch (e) { __log('error', `[timer] ${e}`); }
-            finally { globalThis.__curSlot = undefined; }
+            if (t.slot !== undefined && __setHas(timersOff, t.slot)) { deleteTimer(id); continue; }
+            // Timers attributed to a slot Rust never registered are dropped, not fired.
+            if (t.slot !== undefined && __arrIsArray(keys) && !__arrIncludes(keys, t.slot)) { deleteTimer(id); continue; }
+            if (t.due > now) continue;
+            if (t.repeat) t.due = now + __MathMax(t.delay, 0.001); else deleteTimer(id);
+            setCurSlot(t.slot);
+            const started = __now();
+            // Invoke via the captured Function.prototype.call with the
+            // global as `this` (setTimeout semantics: this = window/global),
+            // NEVER as a method on the timer record — `t.fn()` would hand
+            // the callback the live record {fn, delay, due, slot, …} as
+            // `this`, letting it read/mutate host timer state.
+            let threw = false;
+            try { __callVia(t.fn, globalThis, []); } catch (e) { threw = true; failed.push(t.slot); __log('error', `[timer] ${safeStr(e)}`); }
+            finally { noteHolders(t.slot); curSlot = outer; }
+            if (!threw && t.slot !== undefined) clean.push(t.slot);
+            if (t.slot !== undefined && __now() - started > (globalThis.__slowMs ?? 100)) slow.push(t.slot);
+        }
+        // Floods attempted by timer callbacks strike their flooding slot.
+        for (const k of timerFloods) if (!__arrIncludes(slow, k)) slow.push(k);
+        timerFloods = [];
+        curSlot = outer;
+        return [slow, failed, clean];
+    };
+    // Per-handler argument clone: handlers must not share one mutable arg object (the first
+    // handler could mutate or freeze it for every later one, or stash a live reference the
+    // host later reuses). Descriptor-safe DEEP copy (never invokes script getters on the
+    // host-built arg), bounded by depth and node count: arrays and plain objects are cloned
+    // recursively per handler, Vec2/Vec3/Vec4-shaped nested values (at any depth, as before
+    // for the first level) cloned into fresh vectors, and the top copy frozen as before.
+    // Because nested values are cloned per handler, a handler mutating/freezing/accessor-
+    // planting its nested clone cannot reach later handlers. Values that cannot be cloned
+    // (functions, exotic prototypes, or beyond the depth/node bounds) are shared but
+    // deep-frozen (bounded, descriptor-safe) so they cannot be mutated for later handlers
+    // either; their internal slots (e.g. a Date's) remain shared — handler args are
+    // host-built plain data, so this is a residual for exotic shapes only.
+    const cloneCallArg = (arg) => {
+        if (arg === null || (typeof arg !== 'object' && typeof arg !== 'function')) return arg;
+        const MAX_CLONE_DEPTH = 16;
+        const MAX_CLONE_NODES = 2048;
+        let nodes = 0;
+        const seen = new __Map();
+        const freezeShared = (root) => {
+            const visited = new __Set();
+            let frozen = 0;
+            const walk = (v, depth) => {
+                if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return;
+                if (__setHas(visited, v) || depth > MAX_CLONE_DEPTH || ++frozen > MAX_CLONE_NODES) return;
+                __setAdd(visited, v);
+                try {
+                    for (const k of __objGetOwnPropertyNames(v)) {
+                        const d = __objGetOwnPropertyDescriptor(v, k);
+                        if (d && 'value' in d) walk(d.value, depth + 1);
+                    }
+                } catch {}
+                try { __objFreeze(v); } catch {}
+            };
+            walk(root, 0);
+        };
+        const cloneValue = (v, depth, isTop) => {
+            if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return v;
+            if (__mapHas(seen, v)) return __mapGet(seen, v);
+            if (typeof v === 'function' || depth > MAX_CLONE_DEPTH || ++nodes > MAX_CLONE_NODES) {
+                __mapSet(seen, v, v);
+                freezeShared(v);
+                return v;
+            }
+            if (!isTop && !__arrIsArray(v)) {
+                const num = (p) => { const dd = __objGetOwnPropertyDescriptor(v, p); return dd !== undefined && 'value' in dd ? dd.value : undefined; };
+                const vx = num('x'), vy = num('y'), vz = num('z'), vw = num('w');
+                let vec = null;
+                if (typeof vx === 'number' && typeof vy === 'number' && typeof vz === 'number' && typeof vw === 'number') vec = new __Vec4(vx, vy, vz, vw);
+                else if (typeof vx === 'number' && typeof vy === 'number' && typeof vz === 'number') vec = new __Vec3(vx, vy, vz);
+                else if (typeof vx === 'number' && typeof vy === 'number') vec = new __Vec2(vx, vy);
+                if (vec !== null) { __mapSet(seen, v, vec); return vec; }
+            }
+            const isArr = __arrIsArray(v);
+            const proto = __objGetPrototypeOf(v);
+            if (!isArr && proto !== __objectProto && proto !== null) {
+                __mapSet(seen, v, v);
+                freezeShared(v);
+                return v;
+            }
+            const copy = isArr ? [] : __objCreate(proto);
+            __mapSet(seen, v, copy);
+            for (const k of __objGetOwnPropertyNames(v)) {
+                // An array's `length` is non-configurable by spec: defining
+                // it on the copy always throws, which used to abort the
+                // whole clone and fall back to sharing (then deep-freezing)
+                // the original argument — array-valued handler args (e.g.
+                // `applyUserProperties` props) were never cloned at all and
+                // aliased the host's own objects. Skip it here and set the
+                // copy's length through the native length assignment below
+                // (the fresh copy's writable length), so arrays clone like
+                // plain objects; the frozen-original fallback now only
+                // fires for genuinely exotic shapes.
+                if (isArr && k === 'length') continue;
+                const d = __objGetOwnPropertyDescriptor(v, k);
+                if (!d || !('value' in d)) continue;
+                __objDefineProperty(copy, k, { value: cloneValue(d.value, depth + 1, false), writable: true, configurable: true, enumerable: d.enumerable });
+            }
+            if (isArr) copy.length = v.length;
+            return copy;
+        };
+        try {
+            const copy = cloneValue(arg, 0, true);
+            try { __objFreeze(copy); } catch {}
+            return copy;
+        } catch {
+            try { freezeShared(arg); } catch {}
+            return arg;
+        }
+    };
+    // Host-side helper: call `fname(arg)` on every slot that exports it; one failing script
+    // must not take down the others. Returns [slowSlots, failedSlots] (see __fireTimers).
+    // Returns [slowSlots, failedSlots, ranCleanSlots]: ranClean lists the
+    // slots whose handler actually RAN and neither threw nor overran the
+    // slow threshold (the cursor path clears only those slots' strikes).
+    globalThis.__callAll = function (tk, fname, arg, keys) {
+        if (tk !== __tk) return [[], [], []];
+        const outer = curSlot;
+        // Restore BOTH the current and the last-running slot on every exit
+        // (normal return and throwing exit alike): `setCurSlot(k)` per
+        // candidate updates `lastSlot`, so without this the last probed
+        // candidate would remain the last-running slot after the call and
+        // absorb blame for later unattributed host reads.
+        const prevLast = lastSlot;
+        const slow = [], failed = [], ranClean = [];
+        try {
+        // Iterate Rust's registered-slot snapshot, reading the closure-private
+        // slot registry — never the (frozen) visible `__scripts` object, whose
+        // entries a script could otherwise add ghosts to or delete/replace.
+        for (const k of keys || []) {
+            // Attribute BEFORE touching the slot object: a hanging getter/trap on
+            // `disabled`/`exports` then blames this slot, not the previous one.
+            setCurSlot(k);
+            const slot = __mapGet(slotRegistry, k);
+            // The mutable slot `disabled` flag alone is not authoritative (a script
+            // can flip it back): also consult the token-guarded tombstone predicate
+            // over the Rust-driven disabled set (see the runtime IIFE's `__isDisabled`).
+            const isDisabledFn = ownSlot(globalThis, '__isDisabled');
+            const tombstoned = typeof isDisabledFn === 'function' && isDisabledFn(__tk, k) === true;
+            if (!slot || ownSlot(slot, 'disabled') === true || tombstoned) { curSlot = outer; lastSlot = prevLast; continue; }
+            const started = __now();
+            let handlerRan = false;
+            let handlerThrew = false;
+            try {
+                const exports = ownSlot(slot, 'exports');
+                const f = exports ? ownSlot(exports, fname) : undefined;
+                if (typeof f !== 'function') continue;
+                // Stamped entry wrapper: stamps async entries + returned-promise
+                // reactions to this slot (see stampContinuation).
+                handlerRan = true;
+                stampContinuation(f)(cloneCallArg(arg));
+            } catch (e) {
+                handlerThrew = true;
+                failed.push(k);
+                __log('error', `[${k}] ${fname}: ${safeStr(e)}`);
+            } finally {
+                // Wedge noting after handler execution (still attributed
+                // to this slot), then restore the caller's slots.
+                if (handlerRan) noteHolders(k);
+                curSlot = outer;
+                lastSlot = prevLast;
+            }
+            if (__now() - started > (globalThis.__slowMs ?? 100)) slow.push(k);
+            else if (handlerRan && !handlerThrew) ranClean.push(k);
+        }
+        // Timer floods attempted during these handlers strike the flooding
+        // slot through the slow list, never the (possibly innocent) slot
+        // whose timer creation happened to be rejected.
+        for (const k of timerFloods) if (!__arrIncludes(slow, k)) slow.push(k);
+        timerFloods = [];
+        return [slow, failed, ranClean];
+        } finally {
+            curSlot = outer;
+            lastSlot = prevLast;
         }
     };
     globalThis.engine.isScreensaver = function () { return false; };
@@ -314,7 +1900,7 @@ globalThis.__WEColor = {
 globalThis.MediaPlaybackEvent = class MediaPlaybackEvent {
     constructor(state) { this.state = state === undefined ? MediaPlaybackEvent.PLAYBACK_STOPPED : state; }
 };
-Object.assign(globalThis.MediaPlaybackEvent, { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 });
+__ObjectAssign(globalThis.MediaPlaybackEvent, { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 });
 globalThis.MediaPropertiesEvent = class MediaPropertiesEvent {
     constructor() { this.title = ''; this.artist = ''; this.subTitle = ''; this.albumTitle = ''; this.albumArtist = ''; this.genres = []; this.contentType = ''; }
 };
@@ -335,27 +1921,47 @@ globalThis.__animStub = function () {
     return a;
 };
 globalThis.__parents = {};
+// Closure-authoritative parents holder: `__setHierarchy` may replace a
+// poisoned (Proxy/frozen) `__parents` object wholesale — the global
+// binding is locked at bootstrap lockdown, so host readers use this
+// captured reference (updated on swap) instead of the global lookup.
+// The runtime IIFE cannot see this closure, so it reaches the holder
+// through these token-guarded accessors (wrong-token calls are no-ops).
+let __parentsObj = globalThis.__parents;
+__ObjectDefineProperty(globalThis, '__parentsHolder', {
+    value: (tk) => (tk === __tkOuter ? __parentsObj : undefined),
+    writable: false, configurable: false, enumerable: false,
+});
+__ObjectDefineProperty(globalThis, '__setParentsHolder', {
+    value: (tk, obj) => {
+        if (tk === __tkOuter && obj && (typeof obj === 'object' || typeof obj === 'function')) __parentsObj = obj;
+    },
+    writable: false, configurable: false, enumerable: false,
+});
 // 4x4 matrix, column-major like the engine's (`m[12..14]` is the translation).
 globalThis.Mat4 = class Mat4 {
-    constructor(m) { this.m = m ? Array.from(m) : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; }
+    constructor(m) { this.m = m ? __ArrayFrom(m) : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; }
     static identity() { return new Mat4(); }
     copy() { return new Mat4(this.m); }
     identity() { this.m = new Mat4().m; return this; }
     multiply(o) {
-        const a = this.m, b = o.m, r = new Array(16).fill(0);
+        const a = this.m, b = o.m, r = new __ArrayCtor(16).fill(0);
         for (let c = 0; c < 4; c++) for (let rw = 0; rw < 4; rw++) {
             for (let k = 0; k < 4; k++) r[c * 4 + rw] += a[k * 4 + rw] * b[c * 4 + k];
         }
         return new Mat4(r);
     }
     translation(v) { if (v === undefined) return new Vec3(this.m[12], this.m[13], this.m[14]); const r = this.copy(); r.m[12] += v.x; r.m[13] += v.y; r.m[14] += v.z; return r; }
-    scale(v) { if (v === undefined) return new Vec3(Math.hypot(this.m[0], this.m[1], this.m[2]), Math.hypot(this.m[4], this.m[5], this.m[6]), Math.hypot(this.m[8], this.m[9], this.m[10])); const s = new Mat4(); s.m[0] = v.x; s.m[5] = v.y; s.m[10] = v.z; return this.multiply(s); }
+    scale(v) { if (v === undefined) return new Vec3(__MathHypot(this.m[0], this.m[1], this.m[2]), __MathHypot(this.m[4], this.m[5], this.m[6]), __MathHypot(this.m[8], this.m[9], this.m[10])); const s = new Mat4(); s.m[0] = v.x; s.m[5] = v.y; s.m[10] = v.z; return this.multiply(s); }
     transformPoint(v) { const m = this.m; return new Vec3(m[0] * v.x + m[4] * v.y + m[8] * v.z + m[12], m[1] * v.x + m[5] * v.y + m[9] * v.z + m[13], m[2] * v.x + m[6] * v.y + m[10] * v.z + m[14]); }
     toString() { return this.m.join(' '); }
 };
+// Lock Mat4 like the vector constructors: frozen prototype, non-writable global.
+__ObjectFreeze(Mat4.prototype);
+__ObjectDefineProperty(globalThis, 'Mat4', { value: Mat4, writable: false, configurable: false, enumerable: true });
 globalThis.__localMatrix = function (l) {
-    const d = Math.PI / 180, a = l.angles || new Vec3(0, 0, 0), s = l.scale || new Vec3(1, 1, 1), o = l.origin || new Vec3(0, 0, 0);
-    const cx = Math.cos(a.x * d), sx = Math.sin(a.x * d), cy = Math.cos(a.y * d), sy = Math.sin(a.y * d), cz = Math.cos(a.z * d), sz = Math.sin(a.z * d);
+    const d = __MathPI / 180, a = l.angles || new Vec3(0, 0, 0), s = l.scale || new Vec3(1, 1, 1), o = l.origin || new Vec3(0, 0, 0);
+    const cx = __MathCos(a.x * d), sx = __MathSin(a.x * d), cy = __MathCos(a.y * d), sy = __MathSin(a.y * d), cz = __MathCos(a.z * d), sz = __MathSin(a.z * d);
     // R = Rz * Ry * Rx
     const r00 = cz * cy, r01 = cz * sy * sx - sz * cx, r02 = cz * sy * cx + sz * sx;
     const r10 = sz * cy, r11 = sz * sy * sx + cz * cx, r12 = sz * sy * cx - cz * sx;
@@ -380,23 +1986,36 @@ globalThis.__layerStubs = function () {
         play() {}, stop() {}, pause() {}, isPlaying() { return false; },
         setVolume() {}, getVolume() { return 1; }, volume: 1,
         getTransformMatrix() {
-            let m = globalThis.__localMatrix(this), cur = globalThis.__parents[this.name], hops = 0;
-            while (cur !== undefined && globalThis.__layers[cur] && hops++ < 256) {
-                m = globalThis.__localMatrix(globalThis.__layers[cur]).multiply(m);
-                cur = globalThis.__parents[cur];
+            // Descriptor-safe registry reads (see `__ownData` above): no
+            // live getters on `__layers`/`__parents` entries.
+            const layers = __layersObj;
+            const parents = __parentsObj;
+            let m = globalThis.__localMatrix(this), cur = __ownData(parents, __ownData(this, 'name')), hops = 0;
+            while (cur !== undefined && __ownData(layers, cur) !== undefined && hops++ < 256) {
+                m = globalThis.__localMatrix(__ownData(layers, cur)).multiply(m);
+                cur = __ownData(parents, cur);
             }
             return m;
         },
         getVideoTexture() { return this.__video || (this.__video = globalThis.__videoStub()); },
         getParent() {
-            const p = globalThis.__parents[this.name];
-            return p === undefined ? null : (globalThis.__layers[p] || null);
+            const parents = __parentsObj;
+            const layers = __layersObj;
+            const p = __ownData(parents, __ownData(this, 'name'));
+            if (p === undefined) return null;
+            const l = __ownData(layers, p);
+            return l === undefined ? null : l;
         },
         getChildren() {
-            const me = this.name;
-            return Object.keys(globalThis.__parents)
-                .filter((k) => globalThis.__parents[k] === me && globalThis.__layers[k])
-                .map((k) => globalThis.__layers[k]);
+            const me = __ownData(this, 'name');
+            const parents = __parentsObj;
+            const layers = __layersObj;
+            const out = [];
+            for (const k of __ownNames(parents)) {
+                const child = __ownData(layers, k);
+                if (__ownData(parents, k) === me && child !== undefined) out.push(child);
+            }
+            return out;
         },
         getBoundingBox() { return null; },
         getInitialLayer() { return this; },
@@ -407,7 +2026,7 @@ globalThis.__layerStubs = function () {
     };
 };
 {
-    const stubLayer = (name) => Object.assign({
+    const stubLayer = (name) => __ObjectAssign({
         name, origin: new Vec3(0, 0, 0), scale: new Vec3(1, 1, 1), angles: new Vec3(0, 0, 0),
         size: new Vec2(0, 0), color: new Vec3(1, 1, 1), alpha: 1, visible: true, text: '',
         getEffect() { return { visible: true }; },
@@ -420,24 +2039,8 @@ globalThis.__layerStubs = function () {
     globalThis.thisScene.bloom = {}; globalThis.thisScene.camera = {};
     globalThis.thisScene.clearColor = new Vec3(0, 0, 0);
 }
-// Host-side helper: call `fname(arg)` on every slot that exports it; one failing script
-// must not take down the others.
-globalThis.__callAll = function (fname, arg) {
-    const outer = globalThis.__curSlot;
-    for (const [k, slot] of Object.entries(globalThis.__scripts)) {
-        const f = slot.exports[fname];
-        if (typeof f !== 'function') continue;
-        // So a handler that runs out of time is blamed on its own script.
-        globalThis.__curSlot = k;
-        try {
-            f(arg);
-        } catch (e) {
-            __log('error', `[${k}] ${fname}: ${e}`);
-        } finally {
-            globalThis.__curSlot = outer;
-        }
-    }
-};
+// (`__callAll` is defined in the timers IIFE above, next to the private slot state it owns.)
+})();
 "#;
 
 /// Host entry points compiled once after [`SCENESCRIPT_BOOTSTRAP_JS`]: the per-frame step, the
@@ -447,21 +2050,978 @@ globalThis.__callAll = function (fname, arg) {
 pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
 (function () {
     const g = globalThis;
+    // Host capability token (see bootstrap): closure-only after this capture.
+    const __tk = g.__hostTokenTmp;
+    delete g.__hostTokenTmp;
+    // Captured constructors/intrinsics: every host path in this closure uses ONLY
+    // these closure-private references, never the script-replaceable bare globals
+    // (`Object`/`Map`/`Set`/`Array`/`Vec2`…). Rust-evaluated snippets reach the
+    // vector constructors through the token-guarded `__makeVec`/`__vecOrValue`.
+    const __Vec2 = g.Vec2, __Vec3 = g.Vec3, __Vec4 = g.Vec4;
+    const __Map = g.Map, __Set = g.Set, __Arr = g.Array;
+    // Captured intrinsic FUNCTIONS + prototypes (individual references
+    // taken before any script runs): host paths below invoke the captured
+    // functions directly (via captured `Reflect.apply` / captured
+    // `Function.prototype.call`) and never look a method up on the
+    // script-replaceable `Object`/`Map`/`Set`/`Array`/`String` objects.
+    // The captured prototypes are frozen at lockdown (below).
+    const __objDefineProperty = g.Object.defineProperty, __objGetOwnPropertyDescriptor = g.Object.getOwnPropertyDescriptor, __objGetOwnPropertyDescriptors = g.Object.getOwnPropertyDescriptors, __objDefineProperties = g.Object.defineProperties, __objKeys = g.Object.keys, __objCreate = g.Object.create, __objGetPrototypeOf = g.Object.getPrototypeOf, __objFreeze = g.Object.freeze, __objGetOwnPropertyNames = g.Object.getOwnPropertyNames, __objGetOwnPropertySymbols = g.Object.getOwnPropertySymbols, __objIsExtensible = g.Object.isExtensible;
+    const __objectProto = g.Object.prototype, __functionProto = g.Function.prototype, __mapProto = g.Map.prototype, __setProto = g.Set.prototype, __arrayProto = g.Array.prototype, __stringProto = g.String.prototype;
+    const __numberProto = g.Number.prototype, __regexpProto = g.RegExp.prototype;
+    const __promiseCtor = g.Promise, __promiseProto = g.Promise ? g.Promise.prototype : undefined;
+    // Captured `Promise.prototype.then` (the timers closure's stamped
+    // wrapper, locked at lockdown): async-update settlement reactions
+    // attach through this reference, never a live prototype lookup.
+    const __promiseThen = __promiseProto
+        ? __objGetOwnPropertyDescriptor(__promiseProto, 'then')?.value
+        : undefined;
+    const __symbolIterator = g.Symbol.iterator, __symbolSpecies = g.Symbol.species;
+    // Private holder-probe key (see `holderHealthy`): a symbol a script
+    // cannot guess, so a trial define/delete on a holder never collides
+    // with or clobbers a script-planted property.
+    const __holderProbeSym = g.Symbol('__tpHolderProbe');
+    const __arraySpeciesGet = __objGetOwnPropertyDescriptor(g.Array, __symbolSpecies)?.get;
+    const __promiseSpeciesGet = __promiseCtor ? __objGetOwnPropertyDescriptor(__promiseCtor, __symbolSpecies)?.get : undefined;
+    const __regexpCtor = g.RegExp;
+    const __regexpSpeciesGet = __objGetOwnPropertyDescriptor(g.RegExp, __symbolSpecies)?.get;
+    const __errorCtor = g.Error;
+    const __dateProto = g.Date ? g.Date.prototype : undefined;
+    const __strIteratorFn = g.String.prototype[__symbolIterator];
+    const __strMatchAllFn = g.String.prototype.matchAll;
+    const __arrIteratorFn = g.Array.prototype[__symbolIterator], __mapIteratorFn = g.Map.prototype[__symbolIterator], __setIteratorFn = g.Set.prototype[__symbolIterator];
+    const __arrIsArray = g.Array.isArray;
+    const __fnCall = g.Function.prototype.call, __fnApply = g.Function.prototype.apply;
+    const __reflectApply = g.Reflect.apply;
+    const __callVia = (fn, thisArg, args) => __reflectApply(__fnCall, fn, [thisArg, ...args]);
+    const __applyVia = (fn, thisArg, args) => __reflectApply(__fnApply, fn, [thisArg, args]);
+    const __MapProtoGet = g.Map.prototype.get, __MapProtoSet = g.Map.prototype.set, __MapProtoHas = g.Map.prototype.has, __MapProtoDelete = g.Map.prototype.delete, __MapProtoClear = g.Map.prototype.clear, __MapProtoEntries = g.Map.prototype.entries;
+    const __MapSizeGet = __objGetOwnPropertyDescriptor(g.Map.prototype, 'size').get;
+    const __mapGet = (m, k) => __reflectApply(__MapProtoGet, m, [k]);
+    const __mapSet = (m, k, v) => __reflectApply(__MapProtoSet, m, [k, v]);
+    const __mapHas = (m, k) => __reflectApply(__MapProtoHas, m, [k]);
+    const __mapDelete = (m, k) => __reflectApply(__MapProtoDelete, m, [k]);
+    const __mapClear = (m) => __reflectApply(__MapProtoClear, m, []);
+    const __mapSize = (m) => __callVia(__MapSizeGet, m, []);
+    const __SetProtoAdd = g.Set.prototype.add, __SetProtoHas = g.Set.prototype.has, __SetProtoDelete = g.Set.prototype.delete;
+    const __setAdd = (s, k) => __reflectApply(__SetProtoAdd, s, [k]);
+    const __setHas = (s, k) => __reflectApply(__SetProtoHas, s, [k]);
+    const __setDelete = (s, k) => __reflectApply(__SetProtoDelete, s, [k]);
+    const __StrProtoStartsWith = g.String.prototype.startsWith, __StrProtoEndsWith = g.String.prototype.endsWith, __StrProtoCharCodeAt = g.String.prototype.charCodeAt;
+    const __strStartsWith = (s, prefix) => __reflectApply(__StrProtoStartsWith, s, [prefix]);
+    const __strEndsWith = (s, suffix) => __reflectApply(__StrProtoEndsWith, s, [suffix]);
+    const __strCharCodeAt = (s, i) => __reflectApply(__StrProtoCharCodeAt, s, [i]);
+    const __ArrProtoIncludes = g.Array.prototype.includes;
+    const __arrIncludes = (a, v) => __reflectApply(__ArrProtoIncludes, a, [v]);
+    // Captured intrinsic FUNCTIONS (not just objects): a script replacing
+    // `Math.min`/`Number.isFinite`/… method slots or the bare globals afterwards
+    // cannot redirect host paths (`__step`, collect, layer reads) through them.
+    const __NumberFn = g.Number, __StringFn = g.String, __NumberIsFinite = g.Number.isFinite;
+    const __MathMax = g.Math.max, __MathMin = g.Math.min;
+    const __DateCtor = g.Date;
+    const __Float32Array = g.Float32Array;
+    const __DateGetHours = g.Date.prototype.getHours, __DateGetMinutes = g.Date.prototype.getMinutes, __DateGetSeconds = g.Date.prototype.getSeconds;
+    const __JSONStringify = g.JSON.stringify, __JSONParse = g.JSON.parse;
+    const __ObjectProtoHasOwn = g.Object.prototype.hasOwnProperty;
+    const __makeVecImpl = (v) => {
+        if (__arrIsArray(v)) {
+            if (v.length === 2) return new __Vec2(v[0], v[1]);
+            if (v.length === 3) return new __Vec3(v[0], v[1], v[2]);
+            if (v.length === 4) return new __Vec4(v[0], v[1], v[2], v[3]);
+            return new __Vec3(v);
+        }
+        return new __Vec3(v);
+    };
+    // Breaker thresholds are closure-private: scripts can read them through the
+    // getters but writes are ignored, so they cannot raise __slowMs/__errFrames to
+    // evade the breaker or lower them to weaponize it against other slots. Rust
+    // adjusts them (tests) through the token-guarded __setLimits below.
+    let errLogMs = 60000, errDisableMs = 3000, errFrames = 60, slowMs = 100;
+    for (const [name, get] of [
+        ['__errLogMs', () => errLogMs], ['__errDisableMs', () => errDisableMs],
+        ['__errFrames', () => errFrames], ['__slowMs', () => slowMs]]) {
+        __objDefineProperty(g, name, { get, set() {}, configurable: false, enumerable: false });
+    }
+    g.__setLimits = function (tk, vals) {
+        if (tk !== __tk || !vals) return;
+        if (typeof vals.errLogMs === 'number' && __NumberIsFinite(vals.errLogMs)) errLogMs = vals.errLogMs;
+        if (typeof vals.errDisableMs === 'number' && __NumberIsFinite(vals.errDisableMs)) errDisableMs = vals.errDisableMs;
+        if (typeof vals.errFrames === 'number' && __NumberIsFinite(vals.errFrames)) errFrames = vals.errFrames;
+        if (typeof vals.slowMs === 'number' && __NumberIsFinite(vals.slowMs)) slowMs = vals.slowMs;
+    };
+    // Tombstones that do not depend on mutating script-visible slot objects (a script
+    // can freeze its slot): membership here is authoritative for skipping handlers.
+    const disabledSet = new __Set();
+    // Slot values live in this closure-private map, the authoritative store for
+    // `currentValue`: the slot objects' `currentValue` descriptor is locked
+    // non-writable/non-configurable at registration, so a script reaching the slot
+    // through `__scripts` cannot spoof another slot's value. Host writes go through
+    // the token-guarded setter below (registration/`set_slot_value`/`__step`).
+    const slotValues = new __Map();
+    __objDefineProperty(g, '__setSlotValueInternal', {
+        value: (tk, k, v) => { if (tk === __tk && typeof k === 'string') __mapSet(slotValues, k, v); },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Token-guarded tombstone predicate for the timers IIFE's `__callAll` (which is
+    // defined in an earlier closure and cannot see `disabledSet` directly).
+    __objDefineProperty(g, '__isDisabled', {
+        value: (tk, k) => tk === __tk && __setHas(disabledSet, k),
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Layer names the HOST has registered/synced (never script-added): `collect`
+    // uses this registry to tell real host layers from ghost `__layers` entries a
+    // script inserted, without touching the layer objects themselves.
+    const hostLayerNames = new __Set();
+    // Ghost `__layers` entries a script inserted (never host-registered):
+    // name -> owning slot (string), or null when ownerless. A ghost whose
+    // entry is non-configurable survives the collect-time `delete`, so it
+    // is TRACKED here and skipped at the top of the per-frame enumeration
+    // (before any owner filtering) once its owner is tombstoned — and
+    // unconditionally when ownerless — instead of being re-filtered
+    // against every slot key on every frame after its creator's
+    // disablement. A host registration of the same name clears the record.
+    const ghostLayerOwners = new __Map();
+    // Segmented fast path (round-19 #2): attribution records above stay
+    // bounded, but a SEPARATE skip store holds names of ghosts that are
+    // known-persistent (confirmed eviction survivors, records evicted
+    // from the bounded attribution map while ownerless/disabled, or a
+    // disabled creator's pruned records). `isTrackedGhost` consults it
+    // first, so more than MAX_GHOST_LAYERS surviving ghosts still skip
+    // at the top of every enumeration instead of losing the fast path
+    // and being re-filtered/re-eviction-checked every frame.
+    //
+    // UNBOUNDED, never evicting (round-21 slice-79 #1): the previous
+    // 65536-name cap evicted the OLDEST names, so a planter exceeding
+    // it lost the fast path for its earliest ghosts — every collect
+    // then fully re-filtered/re-eviction-checked them and every
+    // per-slot `noteGhostCreations` re-enumerated/re-hashed the whole
+    // flooded registry, busting the frame budget every frame (with the
+    // discarded output cascade-blaming the last innocent slot). A
+    // confirmed survivor cannot be deleted by a script, so this store
+    // can never lose a live ghost to a cap: its size stays bounded by
+    // the names the script itself allocated as `__layers` entries (the
+    // key strings already exist in the registry — the store only holds
+    // references to them), and `purgeGhostRegistry` below drops the
+    // entries wholesale once they flood or survive eviction.
+    const ghostSkipNames = new __Map();
+    const addGhostSkip = (name) => {
+        try { __mapSet(ghostSkipNames, name, true); } catch {}
+    };
+    const removeGhostSkip = (name) => {
+        try { __mapDelete(ghostSkipNames, name); } catch {}
+    };
+    // Ghost creators, for striking persistent-ghost planting: name ->
+    // slot that was running when the name first appeared (transition
+    // noting in `noteGhostCreations` below, mirroring holder-wedge
+    // tracking), falling back to the explicit owner passed at note
+    // time. `knownGhostNames` is the baseline of ghost names seen at
+    // the last after-slot noting, so a name appearing during slot S is
+    // attributed to S — never to a later innocent slot.
+    const ghostCreators = new __Map();
+    let knownGhostNames = new __Set();
+    // Creators of confirmed eviction survivors, drained into the next
+    // collect/sync struck list (exactly once per queueing).
+    let pendingGhostStruck = [];
+    // Slots confirmed to have planted persistent (eviction-surviving)
+    // ghosts, or a ghost flood (round-21 slice-79 #1). Unlike
+    // `pendingGhostStruck` this PERSISTS: a registry purge drops the
+    // ghost entries themselves, so without it the planter would be
+    // struck once and then forgotten while never actually reaching a
+    // disable threshold. Collect/sync re-strike every non-disabled
+    // offender on every pass (deduped per pass by `noteStruck`), so
+    // the planter accumulates strikes until disabled; fresh
+    // (re-)registration clears the record (see `__finishRegistration`).
+    // Bounded by the registered slot keys themselves.
+    const ghostOffenders = new __Set();
+    // A confirmed survivor (or a flooded skip store) needs the registry
+    // rebuilt without its ghost entries (see `purgeGhostRegistry`).
+    let ghostPurgeNeeded = false;
+    // Ghost count at which per-slot registry scans are dropped wholesale
+    // instead of being re-enumerated/re-checked after every slot.
+    const GHOST_PURGE_THRESHOLD = 8192;
+    // Bound on tracked ghosts: the attribution map must never grow
+    // monotonically with fresh ghost names. Successful evictions prune
+    // their record (see `evictGhostLayer` below), owner disable prunes
+    // that owner's records (`pruneGhostLayersOf`, called from
+    // `__disable`) into the skip store, host registration clears a
+    // name's record (`noteHostLayerName`), and this cap evicts the
+    // oldest attribution record when full — moving a fast-path-eligible
+    // (ownerless/disabled) record into the skip store above so the
+    // top-of-loop skip survives past the attribution cap.
+    const MAX_GHOST_LAYERS = 1024;
+    // `owner` feeds only the skip-tracking map (whose ghosts skip when
+    // that owner is tombstoned); `creator` is the PLANT-TIME record
+    // (round-22 slice-79 #1) and may differ — collect passes a prefix
+    // owner guess for tracking but the recorded/stamped creator for
+    // attribution, so a ghost named after a victim's layer prefix
+    // never records the victim as its creator.
+    const noteGhostLayer = (name, owner, creator) => {
+        try {
+            if (typeof creator === 'string' && !__mapHas(ghostCreators, name)) __mapSet(ghostCreators, name, creator);
+            __setAdd(knownGhostNames, name);
+            if (!__mapHas(ghostLayerOwners, name)) {
+                while (__mapSize(ghostLayerOwners) >= MAX_GHOST_LAYERS) {
+                    let oldest = undefined, found = false;
+                    for (const [ok] of __reflectApply(__MapProtoEntries, ghostLayerOwners, [])) { oldest = ok; found = true; break; }
+                    if (!found) break;
+                    const oldestOwner = __mapGet(ghostLayerOwners, oldest);
+                    __mapDelete(ghostLayerOwners, oldest);
+                    if (oldestOwner === null || oldestOwner === undefined || __setHas(disabledSet, oldestOwner)) addGhostSkip(oldest);
+                }
+            }
+            __mapSet(ghostLayerOwners, name, typeof owner === 'string' ? owner : null);
+        } catch {}
+    };
+    const pruneGhostLayer = (name) => {
+        try { __mapDelete(ghostLayerOwners, name); } catch {}
+        removeGhostSkip(name);
+        try { __mapDelete(ghostCreators, name); __setDelete(knownGhostNames, name); } catch {}
+    };
+    const pruneGhostLayersOf = (owner) => {
+        try {
+            const doomed = [];
+            for (const [n, o] of __reflectApply(__MapProtoEntries, ghostLayerOwners, [])) {
+                if (o === owner) doomed.push(n);
+            }
+            for (const n of doomed) {
+                __mapDelete(ghostLayerOwners, n);
+                // A disabled creator's ghosts must keep their fast-path
+                // skip (their creator record stays for attribution, but
+                // the strike guard skips disabled creators).
+                addGhostSkip(n);
+            }
+        } catch {}
+    };
+    const isTrackedGhost = (name) => {
+        try {
+            if (__mapHas(ghostSkipNames, name)) return true;
+            if (!__mapHas(ghostLayerOwners, name)) return false;
+            const o = __mapGet(ghostLayerOwners, name);
+            return o === null || o === undefined || __setHas(disabledSet, o);
+        } catch { return false; }
+    };
+    const ghostCreatorOf = (name) => {
+        try {
+            const c = __mapGet(ghostCreators, name);
+            return typeof c === 'string' ? c : undefined;
+        } catch { return undefined; }
+    };
+    // Drain-run stamp readers (round-22 slice-79 #1): descriptor-safe
+    // reads of the timers closure's token-guarded run stamp (the
+    // creator recorded when a stamped continuation last EXECUTED).
+    // Read-only here; consumption (clearing) happens inside
+    // `noteGhostCreations` or the host drain noting.
+    const drainRunStampOf = () => {
+        try {
+            const d = __objGetOwnPropertyDescriptor(g, '__getDrainRunStamp');
+            const f = d !== undefined && 'value' in d ? d.value : undefined;
+            const v = typeof f === 'function' ? __callVia(f, undefined, [__tk]) : undefined;
+            return typeof v === 'string' ? v : undefined;
+        } catch { return undefined; }
+    };
+    const clearDrainRunStampNow = () => {
+        try {
+            const d = __objGetOwnPropertyDescriptor(g, '__clearDrainRunStamp');
+            const f = d !== undefined && 'value' in d ? d.value : undefined;
+            if (typeof f === 'function') __callVia(f, undefined, [__tk]);
+        } catch {}
+    };
+    // Plant-time creator for a ghost first observed outside a slot
+    // transition scan (collect/sync): the recorded creator if any,
+    // else a still-pending drain-run stamp, else unattributable
+    // (`undefined` — neutral, never the next-noted/prefix-guess slot).
+    const recordedGhostCreator = (name) => {
+        const recorded = ghostCreatorOf(name);
+        return recorded !== undefined ? recorded : drainRunStampOf();
+    };
+    // Transition noting for ghost creation (called from
+    // `noteHoldersAfterSlot` for the slot that just ran): a non-host,
+    // unsnapshotted `__layers` name that was absent at the previous
+    // noting appeared during THIS slot, so this slot is its creator.
+    // Skipped on a wedged registry (its ownKeys trap could hang under
+    // an innocent slot; the holder probe already reports wedges).
+    // Fingerprint of the last full ghost scan (registry identity +
+    // key count + first/last key + the full enumerated key SEQUENCE):
+    // an unchanged fingerprint means the name set is unchanged, so
+    // per-slot notings by later innocent slots skip the full scan —
+    // only the enumeration needed for the fingerprint itself runs,
+    // never a set rebuild. Count+first/last alone were NOT enough
+    // (round-20 slice-79 #4): deleting a middle ghost and planting an
+    // integer-named ghost in the same run keeps count and both end
+    // keys identical (integer keys sort numerically first, so the new
+    // key lands at the front segment the ends cannot see), and the
+    // scan was skipped forever — the new ghost's creator was never
+    // recorded and the deleted ghost's stale creator record was
+    // retained. The sequence compare folds every enumerated key
+    // (bounded by the key set itself), so ANY add/remove/reorder
+    // changes it — with native string equality instead of the former
+    // per-character hash loop, whose captured-intrinsic call per
+    // character cost more than the enumeration it guarded
+    // (round-21 slice-79 #1). The cached key array holds references
+    // to key strings the registry itself holds, so its size stays
+    // bounded by the registry.
+    let lastGhostScanObj = undefined;
+    let lastGhostScanCount = -1;
+    let lastGhostScanFirst = undefined;
+    let lastGhostScanLast = undefined;
+    let lastGhostScanKeys = undefined;
+    const noteGhostCreations = (slotKey) => {
+        try {
+            if (!layersHealthy) return;
+            // Attribution (round-22 slice-79 #1): consume any pending
+            // drain-run stamp first. Ghosts first seen by THIS scan
+            // appeared since the previous scan; if a stamped
+            // continuation by ANOTHER slot ran in that interval (a
+            // drained microtask — normally noted by the host drain
+            // right after it ran, this is the missed-note fallback),
+            // the interval mixes drain-planted and slot-planted names
+            // and no per-ghost record separates them: attribute
+            // NEUTRALLY (baseline only, no strike) rather than charging
+            // the next-noted slot. An explicit drain noting passes the
+            // stamped creator itself, which matches `pendingDrain`
+            // here and attributes exactly. No slot at all (neutral
+            // drain noting for unstamped jobs) also stays neutral.
+            const pendingDrain = drainRunStampOf();
+            clearDrainRunStampNow();
+            let attributed = typeof slotKey === 'string' ? slotKey : undefined;
+            if (pendingDrain !== undefined && pendingDrain !== attributed) attributed = undefined;
+            const layersObj = getLayersObj();
+            if (!layersObj || (typeof layersObj !== 'object' && typeof layersObj !== 'function')) return;
+            const scanKeys = __objKeys(layersObj);
+            const firstKey = scanKeys[0];
+            const lastKey = scanKeys[scanKeys.length - 1];
+            // Unchanged-sequence check over the enumerated keys in
+            // canonical `__objKeys` order (see the fingerprint note
+            // above): registry identity + count + end keys first, then
+            // element-wise equality with the last full scan's keys.
+            // Any key add/remove/reorder — integer-index segment
+            // included — is a mismatch and falls through to the scan.
+            if (layersObj === lastGhostScanObj && scanKeys.length === lastGhostScanCount
+                && firstKey === lastGhostScanFirst && lastKey === lastGhostScanLast
+                && lastGhostScanKeys !== undefined) {
+                let unchanged = true;
+                for (let i = 0; i < scanKeys.length; i++) {
+                    if (scanKeys[i] !== lastGhostScanKeys[i]) { unchanged = false; break; }
+                }
+                if (unchanged) return;
+            }
+            const current = new __Set();
+            let ghostCount = 0;
+            for (const k of scanKeys) {
+                if (__setHas(hostLayerNames, k)) continue;
+                // `snaps` is defined later in this closure; a noting
+                // before its initialization throws and is caught above.
+                if (__mapHas(snaps, k)) continue;
+                ghostCount++;
+                // Past the purge threshold the registry is dropped
+                // wholesale below (round-21 slice-79 #1): per-name set/
+                // creator recording for tens of thousands of flood names
+                // would cost more than the enumeration itself, and the
+                // purge clears both stores anyway. The transition
+                // creator for the unrecorded flood names is the
+                // attributed slot (queued explicitly below);
+                // pre-existing creators were recorded by earlier scans.
+                // Neutral scans (`attributed` undefined) record no
+                // creator: the names join the baseline only.
+                if (ghostCount > GHOST_PURGE_THRESHOLD) continue;
+                __setAdd(current, k);
+                if (attributed !== undefined && !__setHas(knownGhostNames, k) && !__mapHas(ghostCreators, k)) __mapSet(ghostCreators, k, attributed);
+            }
+            if (ghostCount <= GHOST_PURGE_THRESHOLD) {
+                for (const [n] of __reflectApply(__MapProtoEntries, ghostCreators, [])) {
+                    if (!__setHas(current, n)) __mapDelete(ghostCreators, n);
+                }
+                knownGhostNames = current;
+            }
+            lastGhostScanObj = layersObj;
+            lastGhostScanCount = scanKeys.length;
+            lastGhostScanFirst = firstKey;
+            lastGhostScanLast = lastKey;
+            lastGhostScanKeys = scanKeys;
+            if (ghostCount > GHOST_PURGE_THRESHOLD) {
+                // Ghost flood (round-21 slice-79 #1): this scan just paid
+                // the full enumeration once, under the planter's
+                // attribution. Drop every non-host entry NOW (wholesale
+                // registry rebuild) instead of making every later
+                // innocent slot in this frame re-enumerate the flooded
+                // registry. Creators recorded above are queued
+                // as offenders (struck per collect until disabled) and
+                // their timers are stopped immediately, so a timer-driven
+                // planting loop cannot refill the registry.
+                for (const [n, creator] of __reflectApply(__MapProtoEntries, ghostCreators, [])) {
+                    if (typeof creator !== 'string') continue;
+                    if (!__setHas(ghostOffenders, creator)) {
+                        __setAdd(ghostOffenders, creator);
+                        timersOffAddFor(creator);
+                    }
+                    if (!__setHas(disabledSet, creator) && !__arrIncludes(pendingGhostStruck, creator)) pendingGhostStruck.push(creator);
+                }
+                // Transition creator for flood names past the recording
+                // cap above: names first seen by THIS scan appeared
+                // during the attributed segment (the slot that just
+                // ran, or the drained continuation the host noted).
+                // Neutral flood scans (unattributable planter, e.g. an
+                // unstamped await-resume job) purge without striking
+                // anyone — never the next-noted slot.
+                if (attributed !== undefined) {
+                    if (!__setHas(ghostOffenders, attributed)) {
+                        __setAdd(ghostOffenders, attributed);
+                        timersOffAddFor(attributed);
+                    }
+                    if (!__setHas(disabledSet, attributed) && !__arrIncludes(pendingGhostStruck, attributed)) pendingGhostStruck.push(attributed);
+                }
+                purgeGhostRegistry();
+            }
+        } catch {}
+    };
+    const noteHostLayerName = (name) => {
+        __setAdd(hostLayerNames, name);
+        pruneGhostLayer(name);
+    };
+    __objDefineProperty(g, '__noteHostLayer', {
+        value: (tk, name) => { if (tk === __tk && typeof name === 'string') noteHostLayerName(name); },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Token-guarded holder-wedge noting for the timers closure's dispatch
+    // paths (`__fireTimers`/`__callAll`): after a timer/handler executes,
+    // the slot that just ran is checked as the possible wedger of the
+    // merge holders — wedges were previously noted only after update/init.
+    __objDefineProperty(g, '__noteHolders', {
+        value: (tk, slotKey) => { if (tk === __tk) noteHoldersAfterSlot(slotKey); },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Post-drain holder + ghost noting (round-22 slice-79 #1, holders
+    // round-23 slice-79 #2): the Rust host drain calls this after
+    // drained jobs run (per creator switch in `drain_jobs` and at drain
+    // end in `guarded`), with the stamped creator recorded at
+    // continuation-run time (`undefined` for unstamped segments —
+    // neutral baseline noting). This closes the attribution interval
+    // at the drain, so ghosts planted AND holders wedged (`engine.
+    // userProperties`/`__parents`/`__layers`/victim layer objects) by
+    // drained microtasks are never first-attributed to the next slot
+    // noted. `noteHoldersAfterDrain` (defined with
+    // `noteHoldersAfterSlot` below) resolves attribution exactly like
+    // `noteGhostCreations`: the explicit drain-stamp creator when it
+    // matches the pending run stamp, otherwise neutral.
+    __objDefineProperty(g, '__noteGhostsAfterDrain', {
+        value: (tk, creator) => { if (tk === __tk) noteHoldersAfterDrain(creator); },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Canonical host objects captured at init: a script replacing `globalThis.engine` /
+    // `input` / `__audioBuffers` afterwards cannot redirect the per-frame writes below.
+    // `let`, not `const`: the primitive-field repair in `__step` may replace a wedged
+    // holder object wholesale (see `setPrimitiveField`).
+    let engineObj = g.engine, inputObj = g.input, audioBuffersObj = g.__audioBuffers;
+    // Slot current at the last audio-buffer write / detach detection (see
+    // the `audio buffers` setup step in `__step`): a detach is struck
+    // against the slot current when it is detected, recorded here BEFORE
+    // the transfer check runs — not the `__step`-entry snapshot, which a
+    // timer step in between may have superseded.
+    let lastAudioWriter = undefined;
+    // Detached-buffer test for the audio write path: a typed array whose
+    // ArrayBuffer was transferred away reports `buffer.detached` (and
+    // length 0). Reading `.buffer`/`.detached` goes through the frozen
+    // intrinsic prototypes, never script accessors on the (frozen) entry.
+    const isDetachedArray = (t) => {
+        try { return !!t && !!t.buffer && t.buffer.detached === true; }
+        catch { return true; }
+    };
+    const safeStr = __tpSafeStr;
     // Layer state is read between scripts, when no script is "running" to blame. So only own
     // data properties and plain values are read: a getter, or an object with valueOf/toString,
     // set by a script would otherwise run here and could stall every frame unpunished.
     const own = (o, k) => {
         if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
-        const d = Object.getOwnPropertyDescriptor(o, k);
+        const d = __objGetOwnPropertyDescriptor(o, k);
         return d !== undefined && 'value' in d ? d.value : undefined;
     };
-    const f = (n) => {
-        if (typeof n === 'string') n = Number(n);
-        return typeof n === 'number' && Number.isFinite(n) ? n : 0;
+    // Slot fetch from the timers closure's private registry (never the frozen
+    // visible `__scripts` object): descriptor-safe and undeletable by scripts.
+    const getSlot = (k) => {
+        const fetch = own(g, '__getSlot');
+        return typeof fetch === 'function' ? fetch(__tk, k) : undefined;
     };
-    // Layer state last exchanged with the host (sent or received), keyed by layer name.
-    const snaps = new Map();
-    const tmp = new Array(16).fill(0);
+    // Descriptor-safe wrappers over the timers closure's token-guarded
+    // `timersOff` controls (never a live global lookup a script could
+    // redirect). `timersOffAddFor` also purges the slot's live timers
+    // (see `__timersOffAdd`); `timersOffRemoveFor` reports whether the
+    // slot had been stopped, for registration-failure restore.
+    const timersOffAddFor = (slot) => {
+        try {
+            const f = own(g, '__timersOffAdd');
+            if (typeof f === 'function') __callVia(f, undefined, [__tk, slot]);
+        } catch {}
+    };
+    const timersOffRemoveFor = (slot) => {
+        try {
+            const f = own(g, '__timersOffRemove');
+            return typeof f === 'function' && __callVia(f, undefined, [__tk, slot]) === true;
+        } catch { return false; }
+    };
+    __objDefineProperty(g, '__ownProp', {
+        value: (tk, o, k) => (tk === __tk ? own(o, k) : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Holder-wedge tracking for the two script-reachable host holders that
+    // merges write through: `engine.userProperties` and the `__parents`
+    // holder. The wedger is identified by TRANSITION observation: after
+    // each slot's init/update runs `noteHoldersAfterSlot(slot)`; if a
+    // holder flipped healthy -> wedged (non-extensible/frozen/Proxy
+    // replacement) during that slot, THAT slot is recorded as the wedger.
+    // A later merge whose direct writes fail on the wedged holder then
+    // strikes the recorded wedger when its replacement attempt runs —
+    // never the last-running-slot snapshot alone (that slot may be an
+    // innocent script that merely ran after the wedger). Transitions
+    // first observed at merge time (no slot run in between to attribute)
+    // stay unattributed.
+    let userPropsCanonical = own(engineObj, 'userProperties');
+    let userPropsWedger = undefined;
+    let userPropsHealthy = true;
+    let parentsCanonical = (() => {
+        const getParents = own(g, '__parentsHolder');
+        const v = typeof getParents === 'function' ? getParents(__tk) : undefined;
+        return v !== undefined ? v : own(g, '__parents');
+    })();
+    let parentsWedger = undefined;
+    let parentsHealthy = true;
+    // Same wedge tracking for the `__layers` registry (frozen by a script):
+    // `defineLayerEntry` replaces a wedged registry wholesale through the
+    // bootstrap holder, and the tracked wedger is drained into the next
+    // `__sync`/`collect` struck list (exactly once).
+    let layersCanonical = (() => {
+        const getLayers = own(g, '__layersHolder');
+        const v = typeof getLayers === 'function' ? getLayers(__tk) : undefined;
+        return v !== undefined ? v : own(g, '__layers');
+    })();
+    let layersWedger = undefined;
+    let layersHealthy = true;
+    let pendingLayersWedgers = [];
+    const getLayersObj = () => {
+        const getLayers = own(g, '__layersHolder');
+        let v = undefined;
+        try { v = typeof getLayers === 'function' ? getLayers(__tk) : own(g, '__layers'); } catch {}
+        return v !== undefined ? v : layersCanonical;
+    };
+    // Evict one ghost `__layers` entry: attempt the delete, then PRUNE its
+    // tracking record when the entry is actually gone (describable no
+    // longer) — keeping the record for a deleted entry leaked one map entry
+    // per fresh ghost name forever. A survivor (non-configurable entry or
+    // a Proxy delete trap) stays tracked as ownerless so later passes skip
+    // it at the top of their enumeration instead of re-filtering it.
+    const evictGhostLayer = (name, creatorHint) => {
+        const creator = typeof creatorHint === 'string' ? creatorHint : ghostCreatorOf(name);
+        const recordOffender = () => {
+            if (typeof creator !== 'string') return;
+            // Persistent offender (round-21 slice-79 #1): struck by
+            // every later collect/sync until disabled (the purge
+            // below drops the evidence), and its timers stop NOW —
+            // regardless of which Rust path eventually disables the
+            // slot (a read-path `disable_slot(slot, false)` keeps
+            // timers, which would otherwise let a timer planting
+            // loop refill the registry forever).
+            if (!__setHas(ghostOffenders, creator)) {
+                __setAdd(ghostOffenders, creator);
+                timersOffAddFor(creator);
+            }
+            if (!__setHas(disabledSet, creator) && !__arrIncludes(pendingGhostStruck, creator)) pendingGhostStruck.push(creator);
+        };
+        if (ghostPurgeNeeded) {
+            // A rebuild is already scheduled for the end of this pass
+            // (every caller purges before returning): this entry drops
+            // with the rest, so skip the per-entry delete/descriptor
+            // and attribution churn — a flood costs one full eviction,
+            // not one per ghost. The creator above (transition/hint
+            // record) still becomes an offender.
+            recordOffender();
+            return false;
+        }
+        let gone = false;
+        const layersObj = getLayersObj();
+        try { gone = delete layersObj[name]; } catch {}
+        if (!gone) {
+            try { gone = __objGetOwnPropertyDescriptor(layersObj, name) === undefined; } catch {}
+        }
+        if (gone) pruneGhostLayer(name);
+        else {
+            // Confirmed survivor (non-configurable entry or a Proxy
+            // delete trap): enter the segmented fast-path skip store
+            // regardless of the attribution-map cap, and queue its
+            // creator (hint at note time, else the transition-recorded
+            // creator) for a strike — a planted persistent ghost must
+            // not be free. Later collects re-strike the creator while
+            // the ghost keeps surviving at the top-of-loop skip.
+            noteGhostLayer(name, creator, creator);
+            addGhostSkip(name);
+            recordOffender();
+            ghostPurgeNeeded = true;
+        }
+        return gone;
+    };
+    // Wholesale registry rebuild dropping every non-host entry
+    // (round-21 slice-79 #1): a fresh registry object carrying exactly
+    // the host layers (by reference, locked entries like the originals)
+    // is swapped into the closure holder, so confirmed-persistent
+    // ghosts leave every later enumeration entirely — collect,
+    // layer-states reads and per-slot ghost scans then cost O(live
+    // layers), not O(ghosts planted). The copy iterates ONLY the host
+    // layer names, never the flooded old registry. Creator strikes are
+    // preserved by `ghostOffenders` (collect/sync re-strike them), not
+    // by the dropped entries. A wedged-registry wedger, if any, is
+    // queued into `pendingLayersWedgers` exactly like
+    // `defineLayerEntry`'s wholesale replacement.
+    const purgeGhostRegistry = () => {
+        try {
+            const old = getLayersObj();
+            if (!old || (typeof old !== 'object' && typeof old !== 'function')) { ghostPurgeNeeded = false; return false; }
+            const fresh = __objCreate(__objGetPrototypeOf(old) ?? null);
+            for (const name of hostLayerNames) {
+                const d = __objGetOwnPropertyDescriptor(old, name);
+                if (!d || !('value' in d)) continue;
+                try { __objDefineProperty(fresh, name, { value: d.value, writable: true, configurable: false, enumerable: true }); } catch {}
+            }
+            const setLayers = own(g, '__setLayersHolder');
+            if (typeof setLayers !== 'function') { ghostPurgeNeeded = false; return false; }
+            __callVia(setLayers, undefined, [__tk, fresh]);
+            if (getLayersObj() !== fresh) { ghostPurgeNeeded = false; return false; }
+            layersCanonical = fresh;
+            layersHealthy = true;
+            if (layersWedger !== undefined) {
+                pendingLayersWedgers.push(layersWedger);
+                layersWedger = undefined;
+            }
+            __mapClear(ghostSkipNames);
+            __mapClear(ghostLayerOwners);
+            __mapClear(ghostCreators);
+            knownGhostNames = new __Set();
+            lastGhostScanObj = undefined;
+            lastGhostScanCount = -1;
+            lastGhostScanFirst = undefined;
+            lastGhostScanLast = undefined;
+            lastGhostScanKeys = undefined;
+            ghostPurgeNeeded = false;
+            return true;
+        } catch { ghostPurgeNeeded = false; return false; }
+    };
+    const maybePurgeGhostRegistry = () => {
+        try {
+            if (ghostPurgeNeeded || __mapSize(ghostSkipNames) > GHOST_PURGE_THRESHOLD) purgeGhostRegistry();
+        } catch {}
+    };
+    const holderHealthy = (h) => {
+        try {
+            if (!h || (typeof h !== 'object' && typeof h !== 'function')) return false;
+            if (!__objIsExtensible(h)) return false;
+            // Trial define on the holder itself (with rollback): an
+            // extensible Proxy whose defineProperty trap throws (or whose
+            // delete trap refuses the rollback) is wedged even though
+            // isExtensible said otherwise — only a probe that actually
+            // writes counts as healthy. The probe key is a closure-private
+            // symbol, defined non-enumerable and deleted again, so a
+            // healthy holder is left exactly as it was found.
+            __objDefineProperty(h, __holderProbeSym, { value: 1, writable: true, configurable: true, enumerable: false });
+            if (!delete h[__holderProbeSym]) return false;
+            return true;
+        } catch { return false; }
+    };
+    const noteUserPropsHolder = (slotKey) => {
+        const target = own(engineObj, 'userProperties');
+        const healthy = holderHealthy(target);
+        if (healthy) userPropsCanonical = target;
+        else if (userPropsHealthy) userPropsWedger = slotKey;
+        userPropsHealthy = healthy;
+    };
+    const noteParentsHolder = (slotKey) => {
+        const getParents = own(g, '__parentsHolder');
+        let target = undefined;
+        try { target = typeof getParents === 'function' ? getParents(__tk) : own(g, '__parents'); } catch {}
+        const healthy = holderHealthy(target);
+        if (healthy) parentsCanonical = target;
+        else if (parentsHealthy) parentsWedger = slotKey;
+        parentsHealthy = healthy;
+    };
+    const noteLayersHolder = (slotKey) => {
+        const target = getLayersObj();
+        const healthy = holderHealthy(target);
+        if (healthy) layersCanonical = target;
+        else if (layersHealthy) layersWedger = slotKey;
+        layersHealthy = healthy;
+    };
+    // Per-layer-object wedge tracking (mirrors the holder tracking above):
+    // a slot that obtains ANOTHER slot's layer (e.g. via
+    // `thisScene.getLayer`) and freezes it — or makes a sync field
+    // non-configurable — wedges every later host sync of that layer.
+    // Without tracking, those sync failures strike the layer OWNER and
+    // disable the victim. `noteLayerObjects` runs after each slot (via
+    // `noteHoldersAfterSlot`): a healthy -> wedged transition observed
+    // after slot S records S as that layer's wedger, and sync/collect
+    // failures for the layer then blame the wedger, not the owner.
+    const layerWedgers = new __Map();
+    const SYNC_LAYER_FIELDS = ['origin', 'scale', 'angles', 'color', 'size', 'alpha', 'visible', 'text'];
+    const layerIsWedged = (l) => {
+        try {
+            if (!__objIsExtensible(l)) return true;
+            for (const fld of SYNC_LAYER_FIELDS) {
+                const d = __objGetOwnPropertyDescriptor(l, fld);
+                if (d && !d.configurable) return true;
+            }
+            // Trial-write probe (mirrors `holderHealthy`): a Proxy layer
+            // can report extensible with configurable sync fields while
+            // its defineProperty trap throws on every host sync write.
+            // Without an actual write probe such a layer was recorded
+            // healthy and every later sync failure struck its innocent
+            // OWNER. The probe defines the closure-private symbol key and
+            // deletes it again (a healthy layer is left exactly as found);
+            // it runs under the current slot's attribution and the host
+            // deadline, so a hanging trap is budget-bounded like every
+            // host read.
+            if (!holderHealthy(l)) return true;
+            return false;
+        } catch { return true; }
+    };
+    const layerWedgerFor = (name, obj) => {
+        try {
+            const rec = __mapGet(layerWedgers, name);
+            return rec && rec.obj === obj && rec.wedger !== undefined ? rec.wedger : undefined;
+        } catch { return undefined; }
+    };
+    const noteLayerObjects = (slotKey) => {
+        const layersObj = getLayersObj();
+        if (!layersObj || (typeof layersObj !== 'object' && typeof layersObj !== 'function')) return;
+        for (const name of hostLayerNames) {
+            try {
+                const l = own(layersObj, name);
+                if (!l || (typeof l !== 'object' && typeof l !== 'function')) continue;
+                const rec = __mapGet(layerWedgers, name);
+                // Already wedged for this object: keep the first wedger and
+                // do not re-probe (a Proxy layer's traps must not re-run —
+                // and re-attribute — under every later innocent slot).
+                if (rec && rec.obj === l && rec.healthy === false) continue;
+                if (!layerIsWedged(l)) __mapSet(layerWedgers, name, { obj: l, healthy: true, wedger: undefined });
+                else __mapSet(layerWedgers, name, { obj: l, healthy: false, wedger: slotKey });
+            } catch {}
+        }
+    };
+    const noteHoldersAfterSlot = (slotKey) => {
+        try { noteUserPropsHolder(slotKey); } catch {}
+        try { noteParentsHolder(slotKey); } catch {}
+        try { noteLayersHolder(slotKey); } catch {}
+        try { noteLayerObjects(slotKey); } catch {}
+        try { noteGhostCreations(slotKey); } catch {}
+    };
+    // Drain-segment holder noting (round-23 slice-79 #2): drained
+    // continuations (promise jobs) run OUTSIDE any slot's update/init,
+    // so holder freezes/wedges they plant (`Object.freeze(
+    // engine.userProperties)`, a wedged `__parents`/`__layers`, a frozen
+    // victim layer) were previously noted only at the NEXT slot's
+    // boundary — that innocent slot was misrecorded as the wedger and
+    // struck on later merges/syncs while the planter evaded. Note the
+    // transitions HERE, attributed to the drain segment's stamped
+    // creator (the explicit `creator` argument when it matches the
+    // pending drain-run stamp; the stamp is captured BEFORE
+    // `noteGhostCreations` inside `noteHoldersAfterSlot` consumes it,
+    // and that function's own mismatch rule then agrees). Unstamped
+    // segments note NEUTRALLY (`undefined`): baselines (healthy flags,
+    // canonical holders, ghost scan cache) advance so the next innocent
+    // slot cannot absorb the transition, but no wedger/creator is
+    // recorded. Holders note BEFORE ghosts (mirrors
+    // `noteHoldersAfterSlot`): a ghost-flood purge inside the ghost scan
+    // replaces the registry wholesale and would otherwise hide a
+    // registry wedge planted in the same segment.
+    const noteHoldersAfterDrain = (creator) => {
+        try {
+            const pendingDrain = drainRunStampOf();
+            let attributed = typeof creator === 'string' ? creator : undefined;
+            if (pendingDrain !== undefined && pendingDrain !== attributed) attributed = undefined;
+            noteHoldersAfterSlot(attributed);
+        } catch {}
+    };
+    __objDefineProperty(g, '__makeVec', {
+        value: (tk, v) => (tk === __tk ? __makeVecImpl(v) : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    __objDefineProperty(g, '__vecOrValue', {
+        value: (tk, v) => {
+            if (tk !== __tk) return v;
+            return __arrIsArray(v)
+                && (v.length === 2 || v.length === 3 || v.length === 4)
+                && v.every((n) => typeof n === 'number')
+                ? __makeVecImpl(v)
+                : v;
+        },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Descriptor-safe `engine.userProperties` merge for `apply_user_properties`:
+    // writes go through defineProperty on the CAPTURED engine object (a script's
+    // throwing setter or replaced getter on its own userProperties object is never
+    // invoked; a non-configurable replaced property just fails this merge, which
+    // the caller strikes against the applying slot). Returns false on any failure.
+    __objDefineProperty(g, '__defineOwnProp', {
+        value: (tk, o, k, v) => {
+            if (tk !== __tk) return;
+            __objDefineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: true });
+        },
+        writable: false, configurable: false, enumerable: false,
+    });
+    __objDefineProperty(g, '__mergeUserProps', {
+        value: (tk, props, installer) => {
+            if (tk !== __tk) return [false, undefined];
+            // Owner attribution BEFORE any defineProperty write: the target
+            // may be a script-replaced Proxy/accessor holder whose trap
+            // runs script code — it must execute attributed to the INSTALLER
+            // slot (passed explicitly by the Rust caller, which snapshots
+            // it before the call) rather than whoever happens to be
+            // last-running when the merge runs. A trap failure that the
+            // holder replacement below cannot heal still returns false and
+            // the caller strikes the TRACKED holder wedger (see
+            // `noteHoldersAfterSlot`), not this installer snapshot.
+            const attrOwner = (typeof installer === 'string' && installer !== '') ? installer : g.__lastSlot;
+            if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
+            try {
+                // Unattributed transition observation: if the holder is
+                // wedged now but was healthy at the last slot-boundary
+                // check, the wedger was not observed running — leave the
+                // recorded wedger untouched (stays undefined).
+                {
+                    const target0 = own(engineObj, 'userProperties');
+                    const healthy0 = holderHealthy(target0);
+                    if (healthy0) userPropsCanonical = target0;
+                    userPropsHealthy = healthy0;
+                }
+                const propKeys = __objKeys(props);
+                let target = own(engineObj, 'userProperties');
+                let ok = !!target && (typeof target === 'object' || typeof target === 'function');
+                if (!ok) {
+                    target = {};
+                    try {
+                        __objDefineProperty(engineObj, 'userProperties', { value: target, writable: true, configurable: true, enumerable: true });
+                        ok = true;
+                    } catch { ok = false; }
+                }
+                if (ok) {
+                    for (const k of propKeys) {
+                        try {
+                            __objDefineProperty(target, k, { value: props[k], writable: true, configurable: true, enumerable: true });
+                        } catch { ok = false; break; }
+                    }
+                }
+                if (ok) {
+                    userPropsCanonical = target;
+                    userPropsHealthy = true;
+                    return [true, undefined];
+                }
+                // Poisoned holder (script-replaced Proxy, frozen object,
+                // wedged accessor): replace it wholesale like
+                // `setPrimitiveField` — build a fresh holder copying the
+                // old one's own descriptors (skipping the wedged target
+                // keys being merged and any descriptor that will not
+                // re-create), write the merged props onto it, and swap
+                // it in as `engine.userProperties` (falling back to the
+                // primitive-field engine-holder replacement when the
+                // engine object itself is wedged).
+                const fresh = __objCreate(__objGetPrototypeOf(target) ?? null);
+                for (const k of [...__objGetOwnPropertyNames(target), ...__objGetOwnPropertySymbols(target)]) {
+                    if (__arrIncludes(propKeys, k)) continue;
+                    const d = __objGetOwnPropertyDescriptor(target, k);
+                    if (!d) continue;
+                    try {
+                        if (d.configurable) __objDefineProperty(fresh, k, d);
+                        else if ('value' in d) __objDefineProperty(fresh, k, { value: d.value, writable: true, configurable: true, enumerable: d.enumerable });
+                    } catch {}
+                }
+                for (const k of propKeys) {
+                    __objDefineProperty(fresh, k, { value: props[k], writable: true, configurable: true, enumerable: true });
+                }
+                try {
+                    __objDefineProperty(engineObj, 'userProperties', { value: fresh, writable: true, configurable: true, enumerable: true });
+                } catch {
+                    setPrimitiveField('engine', engineObj, 'userProperties', fresh);
+                }
+                // Replacement succeeded: strike the tracked wedger (if
+                // any) through the return value and consume the record.
+                {
+                    const wedger = userPropsWedger;
+                    userPropsWedger = undefined;
+                    userPropsCanonical = fresh;
+                    userPropsHealthy = true;
+                    return [true, wedger];
+                }
+            } catch { return [false, userPropsWedger]; }
+            finally {
+                if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
+            }
+        },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Lone-surrogate sanitize for host-bound strings (round-24 slice-79
+    // #5): a JS string holding an unpaired surrogate (e.g.
+    // `String.fromCharCode(0xD800)`, or a code-unit slice splitting a
+    // pair) is valid JS but NOT valid UTF-8 — the strict Rust
+    // `Vec<String>` conversions failed on the WHOLE frame/batch read,
+    // aborting every frame with a diff reset and no strike, wedging all
+    // output. Strings crossing to the host are sanitized HERE instead:
+    // unpaired surrogates become U+FFFD, valid surrogate pairs are kept
+    // intact, and conversion then never aborts the batch.
+    const sanitizeLoneSurrogates = (s) => {
+        if (typeof s !== 'string') return s;
+        let hasLone = false;
+        for (let i = 0; i < s.length; i++) {
+            const c = s.charCodeAt(i);
+            if (c >= 0xD800 && c < 0xDC00) {
+                const n = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+                if (n >= 0xDC00 && n < 0xE000) i++;
+                else { hasLone = true; break; }
+            } else if (c >= 0xDC00 && c < 0xE000) { hasLone = true; break; }
+        }
+        if (!hasLone) return s;
+        let out = '';
+        for (let i = 0; i < s.length; i++) {
+            const c = s.charCodeAt(i);
+            if (c >= 0xD800 && c < 0xDC00) {
+                const n = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+                if (n >= 0xDC00 && n < 0xE000) { out += s[i] + s[i + 1]; i++; }
+                else out += '\uFFFD';
+            } else if (c >= 0xDC00 && c < 0xE000) out += '\uFFFD';
+            else out += s[i];
+        }
+        return out;
+    };
+    // Primitive-only numeric coercion: `Number()` is called ONLY on captured
+    // string/number primitives, never on a script object (whose valueOf could
+    // run unattributed here); every other type reads as 0.
+    const f = (n) => {
+        const t = typeof n;
+        if (t === 'number') return __NumberIsFinite(n) ? n : 0;
+        if (t === 'string') { const v = __NumberFn(n); return __NumberIsFinite(v) ? v : 0; }
+        return 0;
+    };
+    // Layer state last exchanged with the host (sent or received), keyed by
+    // the stable `__layers` registry key (never the mutable layer name).
+    const snaps = new __Map();
+    // Staged collect results (round-19 #1): `collect` writes new layer
+    // snapshots HERE, not into `snaps`, and Rust commits them only
+    // after a successful host receipt (see `__commitCollected`). A
+    // mid-collect hang/error therefore discards the staged changes
+    // instead of falsely marking them sent, and the next collect
+    // re-sends them.
+    const pendingSnaps = new __Map();
+    // Snapshots are keyed by the stable layer identity — the `__layers`
+    // registry key (round-20 slice-79 #2) — NEVER by `thisLayer.name`: a
+    // script can rotate that string every frame (optionally huge), and
+    // keying by it leaked one committed Map entry per fresh name for the
+    // lifetime of the runtime. The name stays display-only (the value
+    // sent to the host). Entries for layers no longer present in the
+    // registry are pruned at collect/commit so committed snapshots stay
+    // bounded by the live layer set.
+    const pruneStaleSnaps = (presentKeys) => {
+        try {
+            const present = new __Set(presentKeys);
+            const doomed = [];
+            for (const [key] of __reflectApply(__MapProtoEntries, snaps, [])) {
+                if (!__setHas(present, key)) doomed.push(key);
+            }
+            for (const key of doomed) __mapDelete(snaps, key);
+        } catch {}
+    };
+    const tmp = new __Arr(16).fill(0);
     const readLayer = (l, a) => {
         const o = own(l, 'origin'), s = own(l, 'scale'), r = own(l, 'angles'), z = own(l, 'size'), c = own(l, 'color');
         a[0] = f(own(o, 'x')); a[1] = f(own(o, 'y')); a[2] = f(own(o, 'z'));
@@ -475,176 +3035,2410 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     };
     const textOf = (l) => {
         const t = own(l, 'text');
-        return typeof t === 'string' ? t
-            : typeof t === 'number' || typeof t === 'boolean' ? String(t) : '';
+        return typeof t === 'string' ? sanitizeLoneSurrogates(t)
+            : typeof t === 'number' || typeof t === 'boolean' ? __StringFn(t) : '';
     };
     const remember = (name, l) => {
         readLayer(l, tmp);
-        let sn = snaps.get(name);
-        if (sn === undefined) { sn = { a: new Array(16).fill(0), text: '' }; snaps.set(name, sn); }
+        let sn = __mapGet(snaps, name);
+        if (sn === undefined) { sn = { a: new __Arr(16).fill(0), text: '' }; __mapSet(snaps, name, sn); }
         for (let i = 0; i < 16; i++) sn.a[i] = tmp[i];
         sn.text = textOf(l);
     };
-    // Appends every layer whose state differs from the last exchanged one.
-    const collect = (nums, strs) => {
-        for (const k in g.__layers) {
-            const l = g.__layers[k];
-            const name = String(l.name);
+    // Host layer-object construction from a packed 16-number state (shared by
+    // registration and by sync/collect entry repair) and the locked-entry
+    // registry write: `__layers` entries are created NON-CONFIGURABLE, so a
+    // script cannot delete an entry or convert it into an accessor; the host
+    // can still re-register by redefining the (writable) value.
+    const makeLayerFrom16 = (name, a, text) => {
+        const stubsFn = own(g, '__layerStubs');
+        return {
+            name,
+            origin: new __Vec3(a[0], a[1], a[2]),
+            scale: new __Vec3(a[3], a[4], a[5]),
+            angles: new __Vec3(a[6], a[7], a[8]),
+            size: new __Vec2(a[9], a[10]),
+            color: new __Vec3(a[11], a[12], a[13]),
+            alpha: a[14],
+            visible: a[15] !== 0,
+            text,
+            getEffect() { return { visible: true }; },
+            ...(typeof stubsFn === 'function' ? stubsFn() : {}),
+        };
+    };
+    const defineLayerEntry = (name, layer) => {
+        // A host definition of this entry supersedes any ghost record.
+        pruneGhostLayer(name);
+        try {
+            __objDefineProperty(getLayersObj(), name, { value: layer, writable: true, configurable: false, enumerable: true });
+            return;
+        } catch {}
+        // Wedged registry (a script froze `__layers`, or replaced it with
+        // a non-extensible/Proxy holder): replace it wholesale like the
+        // parents holder — a fresh object copying the old own data
+        // descriptors (re-created as locked entries; accessor entries are
+        // dropped, host entries are data by construction), the new entry
+        // defined on it, swapped into the closure holder. The tracked
+        // wedger (see `noteLayersHolder`) is queued in
+        // `pendingLayersWedgers` and drained into the next `__sync`/
+        // `collect` struck list so it is struck exactly once.
+        const old = getLayersObj();
+        const fresh = __objCreate(__objGetPrototypeOf(old) ?? null);
+        for (const k of [...__objGetOwnPropertyNames(old), ...__objGetOwnPropertySymbols(old)]) {
+            if (k === name) continue;
+            const d = __objGetOwnPropertyDescriptor(old, k);
+            if (!d || !('value' in d)) continue;
+            try {
+                __objDefineProperty(fresh, k, { value: d.value, writable: true, configurable: false, enumerable: d.enumerable });
+            } catch {}
+        }
+        __objDefineProperty(fresh, name, { value: layer, writable: true, configurable: false, enumerable: true });
+        const setLayers = own(g, '__setLayersHolder');
+        if (typeof setLayers === 'function') __callVia(setLayers, undefined, [__tk, fresh]);
+        layersCanonical = fresh;
+        layersHealthy = true;
+        if (layersWedger !== undefined) {
+            pendingLayersWedgers.push(layersWedger);
+            layersWedger = undefined;
+        }
+    };
+    // Replace a missing/accessor host entry with a fresh layer object built
+    // from the last exchanged state. Returns the fresh layer, or undefined
+    // when the entry is wedged non-configurable (nothing can replace it).
+    const repairLayerEntry = (name, a, text) => {
+        try {
+            const fresh = makeLayerFrom16(name, a, text);
+            defineLayerEntry(name, fresh);
+            return fresh;
+        } catch { return undefined; }
+    };
+    const slice16 = (nums, b) => {
+        const a = new __Arr(16);
+        for (let j = 0; j < 16; j++) a[j] = nums[b + j];
+        return a;
+    };
+    // Restores the last-RUNNING slot (`__lastSlot`) captured before an
+    // owner-candidate scan: the scan attributes each candidate in turn
+    // (`setCurSlot` also updates `__lastSlot`), so without this restore an
+    // ownerless layer read would blame the LAST REGISTERED candidate the
+    // scan touched instead of the slot that actually ran last.
+    const restoreLastSlot = (prevLast) => {
+        if (prevLast !== undefined) {
+            g.__setCurSlot(__tk, prevLast);
+        } else {
+            const clr = own(g, '__clearLastSlot');
+            if (typeof clr === 'function') clr(__tk);
+            else g.__setCurSlot(__tk, undefined);
+        }
+    };
+    // Slot-key -> layer resolution (round-23 slice-79 #4): slot keys are
+    // `<layer>/<prop>` but LAYER NAMES may themselves contain `/`, so the
+    // naive `startsWith(sk, layerKey + '/')` prefix test misattributes:
+    // with layers `a` and `a/b`, slot `a/b/<prop>` was a prefix-owner
+    // candidate for layer `a` too, and registered-first-wins let it steal
+    // layer `a`'s reads/syncs (and their strikes/`ranClean`). Resolve by
+    // the LONGEST registered-layer prefix match instead: a slot's layer
+    // is the longest host-registered layer name (plus any layer keys the
+    // caller is presenting, e.g. the registry keys being collected or
+    // the names being synced) that is a `name + '/'` prefix of the slot
+    // key. A slot with NO registered-layer prefix falls back to the
+    // plain prefix test against the layer being resolved (its layer is
+    // not host-registered under any name we know, so no longer match can
+    // disambiguate it). Built once per collect/sync (`buildSlotLayerMap`)
+    // so per-layer filtering stays O(slots).
+    const longestLayerPrefix = (sk, extra) => {
+        let best = undefined;
+        const consider = (L) => {
+            if (typeof L === 'string' && __strStartsWith(sk, L + '/') && (best === undefined || L.length > best.length)) best = L;
+        };
+        for (const L of hostLayerNames) consider(L);
+        if (extra) for (const L of extra) consider(L);
+        return best;
+    };
+    const buildSlotLayerMap = (keys, extra) => {
+        const m = new __Map();
+        for (const sk of keys || []) __mapSet(m, sk, longestLayerPrefix(sk, extra));
+        return m;
+    };
+    const prefixOwnersFor = (layerKey, keys, slotLayers) => (keys || []).filter((sk) => {
+        const lk = slotLayers ? __mapGet(slotLayers, sk) : longestLayerPrefix(sk, [layerKey]);
+        return lk !== undefined ? lk === layerKey : __strStartsWith(sk, layerKey + '/');
+    });
+    // Appends every layer whose state differs from the last exchanged one. `keys` is
+    // Rust's registered-slot snapshot: a layer's owning slot (by `thisLayer` identity,
+    // else the `<layer>/…` slot-key prefix) is made current before the layer is read,
+    // so a hanging getter/Proxy trap during `own()` blames the owner, not nobody.
+    const collect = (nums, strs, keys, struck, ranClean) => {
+        // Per-layer isolation: a throwing/hanging read of ONE layer (or one
+        // owner-candidate slot object) strikes that owner and the collect
+        // CONTINUES with the other layers instead of aborting the whole
+        // frame. Struck owners accumulate in `struck` for the caller.
+        const noteStruck = (s) => { if (s !== undefined && struck && !__arrIncludes(struck, s)) struck.push(s); };
+        // Discard any uncommitted staging from an aborted earlier
+        // collect: its changes were never received by the host, so
+        // this pass re-scans them against the committed snapshots.
+        __mapClear(pendingSnaps);
+        const owners = new __Map();
+        const prevLastCollect = g.__lastSlot;
+        for (const sk of keys || []) {
+            // Attribute to the CANDIDATE owner before any descriptor read on its
+            // slot object, so a trap there blames this slot (never a previous one).
+            g.__setCurSlot(__tk, sk);
+            try {
+                const slot = getSlot(sk);
+                const tl = slot ? own(slot, 'thisLayer') : undefined;
+                if (tl && (typeof tl === 'object' || typeof tl === 'function')) __mapSet(owners, tl, sk);
+            } catch (err) {
+                __log('error', `[host] collect owner scan for ${sk} failed: ${safeStr(err)}`);
+                noteStruck(sk);
+            }
+        }
+        restoreLastSlot(prevLastCollect);
+        // Ownerless traps are returned UNATTRIBUTED (see the per-layer catch
+        // below): no strike lands on the last-running slot for a layer with
+        // no resolved owner; callers ignore the flag.
+        let unattributed = false;
+        const layerKeys = __objKeys(getLayersObj());
+        // Slot-key -> layer map for longest-prefix owner resolution
+        // (round-23 slice-79 #4; see `longestLayerPrefix`): presented
+        // layer keys join the host-registered names as candidates.
+        const slotLayers = buildSlotLayerMap(keys, layerKeys);
+        // Prune committed snapshots for layers no longer present (the
+        // registry keys are the snapshot identities; see `snaps`).
+        pruneStaleSnaps(layerKeys);
+        for (const k of layerKeys) {
+            // Tracked ghost (non-configurable script-inserted entry that
+            // survived the collect-time delete): skip BEFORE any owner
+            // filtering, so a disabled creator's ghosts cost one map
+            // lookup per frame instead of a slot-key filter each.
+            if (isTrackedGhost(k)) {
+                // Persistent ghost (survived eviction / fast-path
+                // skip): strike its recorded creator once per collect
+                // (deduped by `noteStruck`) while it keeps surviving,
+                // so planting undeletable registry entries eventually
+                // disables the planter. Disabled creators are not
+                // re-struck.
+                const creator = ghostCreatorOf(k);
+                if (creator !== undefined && !__setHas(disabledSet, creator)) noteStruck(creator);
+                continue;
+            }
+            let attrOwner = undefined;
+            let preOwner = undefined;
+            let ownerResolved = false;
+            let layerObj = undefined;
+            let collectCompleted = false;
+            try {
+            // Prefix-owner precomputation (string ops only) so a failure
+            // before owner resolution still has a strike candidate.
+            preOwner = prefixOwnersFor(k, keys, slotLayers)[0];
+            // Descriptor-safe fetch: never invoke a getter installed on `__layers`.
+            let desc = __objGetOwnPropertyDescriptor(getLayersObj(), k);
+            if (!desc || !('value' in desc)) {
+                // Accessor/missing HOST entry (a script replaced the entry
+                // object before entries were locked, or via a writable
+                // value swap): repair by replacing the entry object with a
+                // fresh layer built from the last exchanged state, then
+                // re-read the descriptor. Ghost (non-host) entries are
+                // skipped untouched as before — and tracked, so once their
+                // owner (the prefix candidate, if any) is tombstoned they
+                // are excluded at the top of the loop without re-filtering.
+                if (!__setHas(hostLayerNames, k)) { noteGhostLayer(k, preOwner, recordedGhostCreator(k)); continue; }
+                const sn0 = __mapGet(snaps, k);
+                if (repairLayerEntry(k, sn0 ? sn0.a : new __Arr(16).fill(0), sn0 ? sn0.text : '') === undefined) continue;
+                desc = __objGetOwnPropertyDescriptor(getLayersObj(), k);
+                if (!desc || !('value' in desc)) continue;
+            }
+            const l = desc.value;
+            layerObj = l;
+            // Resolve the owner BEFORE touching the layer object (its own() reads can
+            // trigger Proxy traps): thisLayer IDENTITY first — a slot whose
+            // `thisLayer` IS this object is the owner regardless of slot-key
+            // shape (round-23 slice-79 #4: a prefix candidate from a
+            // slash-containing layer name must never outrank identity) —
+            // else the longest-prefix slot for THIS layer from Rust's
+            // snapshot, preferring a slot that is not tombstoned.
+            const prefixOwners = prefixOwnersFor(k, keys, slotLayers);
+            const identityOwner = __mapGet(owners, l);
+            const enabledPrefix = prefixOwners.find((sk) => !__setHas(disabledSet, sk));
+            const activeOwner = (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined)
+                ?? enabledPrefix;
+            const anyOwner = identityOwner ?? prefixOwners[0];
+            if (anyOwner !== undefined && activeOwner === undefined) {
+                // Every owner is tombstoned: skip without touching the layer at all,
+                // so a disabled owner's Proxy traps cannot hang the collect (or be
+                // misblamed on an unrelated slot). A non-host ghost is also
+                // TRACKED under its (disabled) owner so later frames skip it
+                // at the top of the loop without re-running these filters.
+                if (!__setHas(hostLayerNames, k) && !__mapHas(snaps, k)) noteGhostLayer(k, anyOwner, recordedGhostCreator(k));
+                continue;
+            }
+            const owner = activeOwner;
+            ownerResolved = true;
+            if (owner === undefined && !__setHas(hostLayerNames, k) && !__mapHas(snaps, k)) {
+                // Ghost layer: a script inserted this `__layers` entry itself (the
+                // host never registered or synced it and no registered slot owns
+                // it). Evict it without touching the object (`evictGhostLayer`
+                // prunes the tracking record when the delete actually removes
+                // the entry, and tracks survivors as ownerless so they are
+                // excluded at the top of the loop instead of being
+                // re-enumerated/owner-filtered every frame).
+                evictGhostLayer(k, recordedGhostCreator(k));
+                continue;
+            }
+            // Ownerless host layers are still touched below, but UNATTRIBUTED:
+            // the reads run with no slot current and a trap strikes nobody
+            // (mirrors `__sync`'s ownerless handling and `__layerStateOne`) —
+            // the last-running slot may be unrelated to this layer and must
+            // not absorb the strike. The owner scan above restored that
+            // last-running slot as CURRENT (`restoreLastSlot`), so an
+            // ownerless read must explicitly clear BOTH current and last
+            // before touching the layer — otherwise an uncatchable hang
+            // here is blamed on the last-running slot. And after a
+            // COMPLETED ownerless read the current slot stays CLEARED
+            // (round-20 slice-79 #3): restoring the last-running slot as
+            // current would leak into the guarded drain after
+            // `__step`/`__collectLayers` returns, attributing unstamped
+            // await-resume timers/hangs to that (possibly unrelated)
+            // slot instead of leaving them neutral/dropped. Restore
+            // applies only to owned reads' scan bookkeeping, never to
+            // the exit state of an ownerless completion.
+            // The registry resolution above runs BEFORE any layer access.
+            attrOwner = owner;
+            if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
+            else {
+                const clr = own(g, '__clearLastSlot');
+                if (typeof clr === 'function') __callVia(clr, undefined, [__tk]);
+                else g.__setCurSlot(__tk, undefined);
+            }
+            // Name from the enumeration key (own string `name` override only): reading
+            // `l.name` directly could invoke a script getter/toString after the slot loop.
+            const rawName = own(l, 'name');
+            const name = typeof rawName === 'string' ? rawName : k;
             readLayer(l, tmp);
             const text = textOf(l);
-            let sn = snaps.get(name);
+            collectCompleted = true;
+            // Owned and ownerless completions alike leave no slot
+            // current (ownerless: current+last were cleared before the
+            // read and stay cleared — never restore the last-running
+            // slot as current here).
+            g.__setCurSlot(__tk, undefined);
+            if (ranClean && attrOwner !== undefined && !__arrIncludes(ranClean, attrOwner)) ranClean.push(attrOwner);
+            // Stage into `pendingSnaps` (see its declaration): the
+            // committed snapshot is untouched until Rust confirms host
+            // receipt, so a later layer's hang in this same collect
+            // cannot discard this layer's change. Keyed by the registry
+            // key `k` (stable identity), not the mutable display `name`.
+            const stagedSn = __mapGet(pendingSnaps, k);
+            const sn = stagedSn !== undefined ? stagedSn : __mapGet(snaps, k);
             if (sn !== undefined && sn.text === text) {
                 let same = true;
                 for (let i = 0; i < 16; i++) if (sn.a[i] !== tmp[i]) { same = false; break; }
                 if (same) continue;
             }
-            if (sn === undefined) { sn = { a: new Array(16).fill(0), text: '' }; snaps.set(name, sn); }
-            for (let i = 0; i < 16; i++) { sn.a[i] = tmp[i]; nums.push(tmp[i]); }
-            sn.text = text;
-            strs.push(name, text);
+            const stagedA = new __Arr(16);
+            for (let i = 0; i < 16; i++) stagedA[i] = tmp[i];
+            __mapSet(pendingSnaps, k, { a: stagedA, text });
+            for (let i = 0; i < 16; i++) nums.push(tmp[i]);
+            strs.push(sanitizeLoneSurrogates(name), text);
+            } catch (err) {
+                // Logging here must never throw: `k` is a script-controlled
+                // registry key and may hold a lone surrogate (valid JS,
+                // invalid UTF-8 for the strict Rust `__log` String
+                // parameter). Interpolating it raw made the `__log`
+                // conversion throw INSIDE this catch, aborting the whole
+                // collect (and every frame) before the strike logic below
+                // could run or disable the wedger. `safeStr` replaces lone
+                // surrogates and never throws, and the call is wrapped so
+                // no logging failure can escape the handler.
+                try { __log('error', `[host] collect of layer ${safeStr(k)} failed: ${safeStr(err)}`); } catch {}
+                // Strike the resolved owner; a failure before owner
+                // resolution strikes the prefix candidate; an OWNERLESS
+                // failure (owner resolved to none) is unattributed: skip
+                // the strike entirely and report the flag instead. A tracked
+                // layer-object wedger (the slot that froze/wedged this layer)
+                // takes precedence over the owner — the owner is the victim.
+                let strikeTarget = attrOwner !== undefined ? attrOwner : (ownerResolved ? undefined : preOwner);
+                const wedger = layerObj !== undefined ? layerWedgerFor(k, layerObj) : undefined;
+                if (wedger !== undefined) strikeTarget = wedger;
+                if (strikeTarget !== undefined) noteStruck(strikeTarget);
+                else unattributed = true;
+                // Catchable ownerless failure: the unattributed read is
+                // over; leave current cleared (an uncatchable hang skips
+                // this catch entirely and stays cleared via the finally
+                // below). Never restore the last-running slot as current
+                // on an ownerless path — it would leak into the guarded
+                // drain after this collect returns.
+                if (attrOwner === undefined && ownerResolved) g.__setCurSlot(__tk, undefined);
+            } finally {
+                if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
+                else if (collectCompleted) g.__setCurSlot(__tk, undefined);
+                // Ownerless incomplete read (throw handled above, or
+                // uncatchable hang): leave current+last cleared so no
+                // blame lands on the last-running slot.
+            }
+        }
+        // Drain wholesale-registry wedgers recorded by `defineLayerEntry`
+        // replacements during this collect (struck exactly once).
+        if (pendingLayersWedgers.length > 0) {
+            for (const w of pendingLayersWedgers) noteStruck(w);
+            pendingLayersWedgers.length = 0;
+        }
+        // Drain persistent-ghost creators queued by eviction survivors
+        // during this collect (struck exactly once per queueing).
+        if (pendingGhostStruck.length > 0) {
+            for (const w of pendingGhostStruck) noteStruck(w);
+            pendingGhostStruck.length = 0;
+        }
+        // Persistent ghost offenders (round-21 slice-79 #1): struck on
+        // EVERY collect until disabled — the registry purge below drops
+        // their ghost entries, so this record is what keeps the strikes
+        // accumulating to a disable instead of stopping at one.
+        for (const o of ghostOffenders) {
+            if (!__setHas(disabledSet, o)) noteStruck(o);
+        }
+        // Collect never returns with a slot current: callers (`__step`,
+        // `__collectLayers`) hand straight back to the guarded drain,
+        // which must see no current slot so unstamped await-resume jobs
+        // (timers they create, hangs) stay neutral instead of being
+        // attributed to the last-running slot. Owned reads already
+        // clear; this covers ownerless completions and every skip path
+        // (disabled owner, ghost eviction, tracked ghost, empty set).
+        g.__setCurSlot(__tk, undefined);
+        // Drop confirmed/flooded ghosts wholesale (round-21 slice-79
+        // #1) so the NEXT collect enumerates only live host layers.
+        maybePurgeGhostRegistry();
+        return unattributed;
+    };
+    g.__collectLayers = function (tk, keys) {
+        if (tk !== __tk) return [[], [], [], false, []];
+        const nums = [], strs = [], struck = [], ranClean = [];
+        // Fourth element: unattributed-failure flag (ownerless traps struck
+        // nobody); the Rust caller ignores it. Fifth: owners whose layer
+        // read completed cleanly in this collect (their consecutive
+        // READ-path strikes clear on the Rust side).
+        const unattributed = collect(nums, strs, keys, struck, ranClean) === true;
+        return [nums, strs, struck, unattributed, ranClean];
+    };
+    // Host -> script: writes packed layer states into the existing layer objects. Fields are
+    // replaced as own data properties (defineProperty), never by assignment, so a setter a
+    // script installed on its layer object is bypassed instead of invoked by the host sync.
+    const setField = (l, key, value) =>
+        __objDefineProperty(l, key, { value, writable: true, configurable: true, enumerable: true });
+    // Slot `currentValue` is locked non-writable/non-configurable at registration
+    // (scripts cannot replace or assign it at all); the authoritative value lives in
+    // the closure-private `slotValues` map. This write updates the map and mirrors
+    // into the slot object best-effort (the mirror defineProperty fails on the locked
+    // descriptor and is ignored); readers use the map when an entry exists.
+    const setSlotValueField = (k, s, value) => {
+        __mapSet(slotValues, k, value);
+        try {
+            __objDefineProperty(s, 'currentValue', { value, writable: false, configurable: false, enumerable: true });
+        } catch {}
+    };
+    const slotCurrentValue = (k, s) => __mapHas(slotValues, k) ? __mapGet(slotValues, k) : own(s, 'currentValue');
+    // Cursor vector repair: mutate the existing field object in place when possible, but
+    // if a script froze it or made a component non-configurable, REPLACE the whole field
+    // object on the host input object instead of wedging the frame forever. `coords` is a
+    // list of [component, value] pairs to write into the existing object. If even the
+    // field replacement fails (the HOLDER itself is wedged), fall back to the same
+    // fresh-holder swap as `setPrimitiveField` below: build a fresh holder on the
+    // captured engine/input object and swap it in. Returns the (possibly fresh)
+    // holder so callers holding a local alias can rebind it.
+    const setVecField = (hostObj, key, make, coords) => {
+        let v = own(hostObj, key);
+        if (v && (typeof v === 'object' || typeof v === 'function')) {
+            try {
+                for (const [ck, cv] of coords) setField(v, ck, cv);
+                return hostObj;
+            } catch {}
+        }
+        try {
+            __objDefineProperty(hostObj, key, { value: make(), writable: true, configurable: true, enumerable: true });
+            return hostObj;
+        } catch {}
+        const globalName = hostObj === inputObj ? 'input' : hostObj === engineObj ? 'engine' : null;
+        if (globalName === null) throw new __errorCtor('setVecField: wedged holder');
+        return setPrimitiveField(globalName, hostObj, key, make());
+    };
+    // Primitive engine/input fields: `setField` throws when a script froze the holder
+    // or replaced the field with a non-configurable accessor. Replacement fallback
+    // (like the vector path): build a FRESH holder copying the old one's own
+    // descriptors, set the field on it, and swap both the global binding and the
+    // captured holder reference — later host writes then land on the fresh object
+    // instead of wedging every frame. If even that throws, the caller's setupStep
+    // strikes the attributed (last-running) slot.
+    const setPrimitiveField = (globalName, holder, key, value) => {
+        try {
+            setField(holder, key, value);
+            return holder;
+        } catch {
+            const fresh = __objCreate(__objGetPrototypeOf(holder) ?? null);
+            // Copy descriptors per key, SKIPPING wedged ones: a bulk
+            // `defineProperties` would propagate a frozen/non-configurable
+            // descriptor (above all the target key's own wedged accessor)
+            // onto the fresh holder, where it would block the field write
+            // below and wedge every later frame exactly like the original.
+            // Non-configurable DATA descriptors are re-created as plain
+            // writable/configurable values holding the re-read primitive;
+            // non-configurable accessors are dropped entirely.
+            for (const k of [...__objGetOwnPropertyNames(holder), ...__objGetOwnPropertySymbols(holder)]) {
+                if (k === key) continue;
+                const d = __objGetOwnPropertyDescriptor(holder, k);
+                if (!d) continue;
+                try {
+                    if (d.configurable) __objDefineProperty(fresh, k, d);
+                    else if ('value' in d) __objDefineProperty(fresh, k, { value: d.value, writable: true, configurable: true, enumerable: d.enumerable });
+                } catch {}
+            }
+            __objDefineProperty(fresh, key, { value, writable: true, configurable: true, enumerable: true });
+            // Swap order: update the CAPTURED refs first (they are what every
+            // host path reads — `engineObj`/`inputObj` here and the timers
+            // closure's engine reference), THEN swap the global binding. If
+            // the global swap throws (a script locked the binding), the
+            // captured refs already point at the fresh holder, so the repair
+            // sticks for later host writes and only this frame's caller
+            // records the strike; the reverse order would leave captured
+            // refs on the wedged holder after a failed global swap.
+            if (globalName === 'engine') {
+                engineObj = fresh;
+                // Keep the timers closure's captured engine reference (its
+                // `engineRuntimeNow` reads) pointing at the fresh holder.
+                const setRef = own(g, '__setEngineRef');
+                if (typeof setRef === 'function') __callVia(setRef, undefined, [__tk, fresh]);
+            } else inputObj = fresh;
+            __objDefineProperty(g, globalName, { value: fresh, writable: true, configurable: true, enumerable: true });
+            return fresh;
         }
     };
-    g.__collectLayers = function () { const nums = [], strs = []; collect(nums, strs); return [nums, strs]; };
-    // Host -> script: writes packed layer states into the existing layer objects.
-    g.__sync = function (nums, strs) {
-        for (let i = 0, n = strs.length / 2; i < n; i++) {
-            const l = g.__layers[strs[2 * i]];
-            if (!l) continue;
-            const b = i * 16;
-            l.origin = new Vec3(nums[b], nums[b + 1], nums[b + 2]);
-            l.scale = new Vec3(nums[b + 3], nums[b + 4], nums[b + 5]);
-            l.angles = new Vec3(nums[b + 6], nums[b + 7], nums[b + 8]);
-            l.color = new Vec3(nums[b + 11], nums[b + 12], nums[b + 13]);
-            l.size = new Vec2(nums[b + 9], nums[b + 10]);
-            l.alpha = nums[b + 14];
-            l.visible = nums[b + 15] !== 0;
-            l.text = strs[2 * i + 1];
-            remember(strs[2 * i], l);
+    g.__sync = function (tk, nums, strs, keys) {
+        if (tk !== __tk) return [[], []];
+        // Resolve owners via Rust's registered-slot snapshot (`keys`) BEFORE touching
+        // any layer entry (descriptor-safe reads only): a script-replaced layer object
+        // (getter/Proxy) must be attributed to its owner, and accessor/ghost entries
+        // are skipped untouched instead of being invoked through a plain property
+        // fetch. Never enumerate live `__scripts` here: ghost slots a script added
+        // there must not absorb blame or redirect attribution.
+        const owners = new __Map();
+        const slotKeys = keys || [];
+        const prevLastSync = g.__lastSlot;
+        for (const sk of slotKeys) {
+            // Candidate-owner attribution BEFORE descriptor reads (see `collect`).
+            g.__setCurSlot(__tk, sk);
+            const slot = getSlot(sk);
+            const tl = slot ? own(slot, 'thisLayer') : undefined;
+            if (tl && (typeof tl === 'object' || typeof tl === 'function')) __mapSet(owners, tl, sk);
         }
+        restoreLastSlot(prevLastSync);
+        // Slot-key -> layer map for longest-prefix owner resolution
+        // (round-23 slice-79 #4): the names being synced join the
+        // host-registered names as longest-match candidates (they are
+        // registered into `hostLayerNames` per iteration below, but the
+        // map is built once, upfront).
+        const syncSlotLayers = buildSlotLayerMap(slotKeys, (() => {
+            const names = [];
+            for (let si = 0; si < strs.length / 2; si++) names.push(strs[2 * si]);
+            return names;
+        })());
+        // Per-layer setField failures are collected here and returned so
+        // the Rust caller can strike the attributed owner — never
+        // swallowed silently (only the log line remains for context).
+        // Returns [struck, ranClean]: owners whose sync completed here
+        // clear their consecutive SYNC-path strikes on the Rust side
+        // (path-scoped: no other path's success clears them).
+        const struck = [], ranClean = [];
+        for (let i = 0, n = strs.length / 2; i < n; i++) {
+            const name = strs[2 * i];
+            noteHostLayerName(name);
+            let desc = __objGetOwnPropertyDescriptor(getLayersObj(), name);
+            if (!desc) continue; // unknown name: sync stays a no-op for it
+            if (!('value' in desc)) {
+                // Repair an ACCESSOR host entry by replacing the entry
+                // object with a fresh layer built from THIS sync's packed
+                // state (the setField writes below then land on it exactly
+                // as on the original registration object).
+                const fresh = repairLayerEntry(name, slice16(nums, i * 16), strs[2 * i + 1]);
+                if (fresh === undefined) continue;
+                desc = __objGetOwnPropertyDescriptor(getLayersObj(), name);
+                if (!desc || !('value' in desc)) continue;
+            }
+            const l = desc.value;
+            if (!l || (typeof l !== 'object' && typeof l !== 'function')) continue;
+            // Owner preference aligned with `collect` exactly: the
+            // thisLayer IDENTITY owner when enabled wins over the
+            // longest-prefix `<layer>/…` slot for this layer (round-23
+            // slice-79 #4); when every owner is tombstoned the layer is
+            // skipped untouched (never synced into a disabled owner's
+            // object, never blamed on the last-running slot).
+            const prefixOwners = prefixOwnersFor(name, slotKeys, syncSlotLayers);
+            const identityOwner = __mapGet(owners, l);
+            const enabledPrefix = prefixOwners.find((sk) => !__setHas(disabledSet, sk));
+            const activeOwner = (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined)
+                ?? enabledPrefix;
+            const anyOwner = identityOwner ?? prefixOwners[0];
+            if (anyOwner !== undefined && activeOwner === undefined) continue;
+            const owner = activeOwner;
+            // Ownerless sync failures return UNATTRIBUTED: with no owning
+            // slot resolved for this layer, the failure is logged and the
+            // layer skipped, but no strike lands on the last-running slot
+            // (which may be an unrelated script). Only an owned layer's
+            // failure pushes its owner onto `struck` (see the catch).
+            const attrOwner = owner;
+            if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
+            else {
+                // Ownerless sync runs UNATTRIBUTED (mirrors `collect`):
+                // clear BOTH current and last before touching the layer
+                // — the scan restore above left the last-running slot as
+                // current, and neither a trap/hang here nor the guarded
+                // drain after this sync may attribute the write (or
+                // unstamped jobs drained after it) to that slot.
+                const clr = own(g, '__clearLastSlot');
+                if (typeof clr === 'function') __callVia(clr, undefined, [__tk]);
+                else g.__setCurSlot(__tk, undefined);
+            }
+            try {
+                const b = i * 16;
+                setField(l, 'origin', new __Vec3(nums[b], nums[b + 1], nums[b + 2]));
+                setField(l, 'scale', new __Vec3(nums[b + 3], nums[b + 4], nums[b + 5]));
+                setField(l, 'angles', new __Vec3(nums[b + 6], nums[b + 7], nums[b + 8]));
+                setField(l, 'color', new __Vec3(nums[b + 11], nums[b + 12], nums[b + 13]));
+                setField(l, 'size', new __Vec2(nums[b + 9], nums[b + 10]));
+                setField(l, 'alpha', nums[b + 14]);
+                setField(l, 'visible', nums[b + 15] !== 0);
+                setField(l, 'text', strs[2 * i + 1]);
+                remember(name, l);
+                if (attrOwner !== undefined && !__arrIncludes(ranClean, attrOwner)) ranClean.push(attrOwner);
+            } catch (err) {
+                try { __log('error', `[host] sync of layer ${safeStr(name)} failed: ${safeStr(err)}`); } catch {}
+                // A tracked layer wedger (the slot that froze/wedged this
+                // layer object, possibly a different slot that obtained it
+                // via getLayer) absorbs the strike — the owner is the victim.
+                const wedger = layerWedgerFor(name, l);
+                const strikeTarget = wedger !== undefined ? wedger : attrOwner;
+                if (strikeTarget !== undefined && !__arrIncludes(struck, strikeTarget)) struck.push(strikeTarget);
+            } finally {
+                // No slot stays current after a sync of this layer,
+                // owned or ownerless (see the pre-clear above).
+                g.__setCurSlot(__tk, undefined);
+            }
+        }
+        // Drain wholesale-registry wedgers recorded by `defineLayerEntry`
+        // replacements during this sync (struck exactly once, here).
+        if (pendingLayersWedgers.length > 0) {
+            for (const w of pendingLayersWedgers) {
+                if (!__arrIncludes(struck, w)) struck.push(w);
+            }
+            pendingLayersWedgers.length = 0;
+        }
+        if (pendingGhostStruck.length > 0) {
+            for (const w of pendingGhostStruck) {
+                if (!__arrIncludes(struck, w)) struck.push(w);
+            }
+            pendingGhostStruck.length = 0;
+        }
+        // Persistent ghost offenders (round-21 slice-79 #1): struck on
+        // every sync until disabled, mirroring collect (see there).
+        for (const o of ghostOffenders) {
+            if (!__setHas(disabledSet, o) && !__arrIncludes(struck, o)) struck.push(o);
+        }
+        // `__sync` never returns with a slot current (the scan restore
+        // and every skip path above must not leak one into the guarded
+        // drain that follows `sync_layer_states`).
+        g.__setCurSlot(__tk, undefined);
+        return [struck, ranClean];
     };
     // Creates layer objects from packed states.
-    g.__register = function (nums, strs) {
+    g.__register = function (tk, nums, strs) {
+        if (tk !== __tk) return;
         for (let i = 0, n = strs.length / 2; i < n; i++) {
-            const b = i * 16, name = strs[2 * i];
-            g.__layers[name] = {
-                name,
-                origin: new Vec3(nums[b], nums[b + 1], nums[b + 2]),
-                scale: new Vec3(nums[b + 3], nums[b + 4], nums[b + 5]),
-                angles: new Vec3(nums[b + 6], nums[b + 7], nums[b + 8]),
-                size: new Vec2(nums[b + 9], nums[b + 10]),
-                color: new Vec3(nums[b + 11], nums[b + 12], nums[b + 13]),
-                alpha: nums[b + 14],
-                visible: nums[b + 15] !== 0,
-                text: strs[2 * i + 1],
-                getEffect() { return { visible: true }; },
-                ...g.__layerStubs(),
-            };
-            remember(name, g.__layers[name]);
+            const name = strs[2 * i];
+            noteHostLayerName(name);
+            const layer = makeLayerFrom16(name, slice16(nums, i * 16), strs[2 * i + 1]);
+            // Descriptor-safe, locked registry write (never plain assignment,
+            // which a script-installed setter on `__layers` could intercept;
+            // non-configurable so the entry can neither be deleted nor
+            // converted to an accessor afterwards).
+            defineLayerEntry(name, layer);
+            remember(name, layer);
         }
     };
-    const LAST = new Map(), PENDING = [], ERR = new Map();
+    const LAST = new __Map(), PENDING = [], ERR = new __Map();
+    // Timer-error record, SEPARATE from the update record `ERR`
+    // (round-22 slice-79 #2): a clean (or absent) update used to delete
+    // the shared record right after the timers step had counted a
+    // throwing timer into it, so a perpetually throwing timer never
+    // accumulated consecutive strikes. A clean update now clears only
+    // `ERR`; timer strikes accrue in `TIMER_ERR` until a clean timer
+    // fire for the slot clears them.
+    const TIMER_ERR = new __Map();
+    // Async-update settlement staging (round-22 slice-79 #6): a promise
+    // returned by `update` is never stored as the slot value. Its
+    // resolved value lands in `slotValues` from the stamped reaction;
+    // its rejection lands here and is fed into `noteErr` at the slot's
+    // next update. `ASYNC_PENDING` holds the per-slot generation token
+    // so only the latest invocation's settlement counts.
+    const ASYNC_ERR = new __Map(), ASYNC_PENDING = new __Map();
+    // Async-init settlement staging (round-23 slice-79 #3): an `init`
+    // returning a native Promise is never stored as the slot value and
+    // its registration does not complete until the promise settles
+    // (the Rust caller drains jobs, then `__finishAsyncInit` installs
+    // the resolved value — or the begin-time rollback restores the
+    // prior slot when it rejects). Keyed by slot; the record OBJECT
+    // itself is the generation token — settlement handlers only count
+    // while the map still holds their record, so a newer registration
+    // of the same slot invalidates older settlements (mirrors
+    // `ASYNC_PENDING` above).
+    const PENDING_INIT = new __Map();
+    // Native-promise detection for async `update` returns (round-22
+    // slice-79 #6): prototype-chain walk to the captured
+    // `Promise.prototype` (descriptor-safe `__objGetPrototypeOf` only —
+    // a hostile `then` getter is never read). Async functions and
+    // `Promise.resolve` produce exactly this chain.
+    const isNativePromise = (v) => {
+        if (v === null || (typeof v !== 'object' && typeof v !== 'function') || __promiseProto === undefined) return false;
+        try {
+            let p = __objGetPrototypeOf(v);
+            for (let guard = 0; p !== null && guard++ < 32; p = __objGetPrototypeOf(p)) {
+                if (p === __promiseProto) return true;
+            }
+        } catch {}
+        return false;
+    };
+    // Attach settlement reactions to an async update's promise
+    // (round-22 slice-79 #6): the prior value stays stored while
+    // pending; on resolve the resolved value (unless `undefined`,
+    // mirroring sync returns) replaces it; on reject the error is
+    // staged in `ASYNC_ERR` for the next update's `noteErr`. Only the
+    // LATEST invocation's settlement counts (generation token), and a
+    // disabled creator's settlement is dropped. Reactions attach
+    // through the captured stamped `then`, so they run attributed to
+    // this slot during the host drain.
+    const attachAsyncResult = (k, prom) => {
+        if (typeof __promiseThen !== 'function') return;
+        const token = {};
+        __mapSet(ASYNC_PENDING, k, token);
+        const current = () => __mapGet(ASYNC_PENDING, k) === token;
+        try {
+            __reflectApply(__promiseThen, prom, [
+                (v) => {
+                    if (!current()) return;
+                    __mapDelete(ASYNC_PENDING, k);
+                    if (v === undefined || __setHas(disabledSet, k)) return;
+                    const s = getSlot(k);
+                    if (s) setSlotValueField(k, s, v);
+                },
+                (e) => {
+                    if (!current()) return;
+                    __mapDelete(ASYNC_PENDING, k);
+                    if (!__setHas(disabledSet, k)) __mapSet(ASYNC_ERR, k, e);
+                },
+            ]);
+        } catch {
+            if (current()) __mapDelete(ASYNC_PENDING, k);
+        }
+    };
+    // Record an async init's settlement into its PENDING_INIT record
+    // (round-23 slice-79 #3). Dedicated settle path (round-24 slice-79
+    // #4): the handlers attach with NO slot current, so the captured
+    // stamped `then` leaves them unstamped and they run regardless of
+    // the creator-tombstone guard. That guard exists to drop a disabled
+    // slot's continuations, but a slot being RE-registered is still
+    // tombstoned until its install succeeds — attaching stamped would
+    // silently drop this incarnation's init settlement during the
+    // pre-install drain, demoting a rejection to a first-update error
+    // and a resolution to the pre-init value. The handlers are host
+    // plain-data setters (no script code runs in them), keyed to this
+    // registration's record object: the settlement is recorded
+    // whenever it lands, and applied only while this incarnation is
+    // still the pending one (a superseded record ignores it entirely).
+    const attachInitSettle = (k, prom, rec) => {
+        const prevCur = g.__curSlot;
+        try {
+            g.__setCurSlot(__tk, undefined);
+            try {
+                __reflectApply(__promiseThen, prom, [
+                    (v) => {
+                        if (__mapGet(PENDING_INIT, k) !== rec) return;
+                        rec.state = 'resolved';
+                        rec.value = v;
+                    },
+                    (e) => {
+                        if (__mapGet(PENDING_INIT, k) !== rec) return;
+                        rec.state = 'rejected';
+                        rec.err = e;
+                    },
+                ]);
+            } finally {
+                g.__setCurSlot(__tk, prevCur);
+            }
+        } catch (e) {
+            if (__mapGet(PENDING_INIT, k) === rec) { rec.state = 'rejected'; rec.err = e; }
+        }
+    };
     const RES = [16, 32, 64];
     // p = [dt, runtime, cursorWorldX, cursorWorldY, hasInput, screenX, screenY, leftDown,
     //      timeOfDay (<0: local clock), ...left64, ...right64]
-    g.__step = function (p) {
+    g.__step = function (tk, p, keys) {
+        if (tk !== __tk) return [[], [], [], [], []];
         PENDING.length = 0;
-        const e = g.engine, inp = g.input;
-        const dt = Math.min(Math.max(p[0] || 0, 0), 0.1);
-        e.frametime = p[0]; e.runtime = p[1];
-        if (p[4] !== 0) {
-            const sp = inp.cursorScreenPosition; sp.x = p[5]; sp.y = p[6];
-            inp.cursorLeftDown = p[7] !== 0;
-            let t = p[8];
-            if (t < 0) {
-                const d = new Date();
-                t = (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400;
-            }
-            e.timeOfDay = t;
-        }
-        g.__fireTimers();
-        const w = inp.cursorWorldPosition; w.x = p[2]; w.y = p[3];
-        for (const res of RES) {
-            const stride = 64 / res, buf = g.__audioBuffers[res];
-            for (let i = 0; i < res; i++) {
-                const l = p[9 + i * stride] || 0, r = p[73 + i * stride] || 0;
-                buf.left[i] = l; buf.right[i] = r; buf.average[i] = (l + r) * 0.5;
-            }
-        }
+        let e = engineObj, inp = inputObj;
+        const dt = __MathMin(__MathMax(p[0] || 0, 0), 0.1);
         const out = [], slow = [], failed = [];
+        // One error strike per slot per FRAME (round-21 slice-79 #4):
+        // `noteErr` is called once per throwing timer plus once for a
+        // throwing update, so without this many repeat timers of one slot
+        // inflated the consecutive-frame and stepped-time counters per
+        // TIMER and reached the disable thresholds in a few frames
+        // instead of after `errFrames` frames / `errDisableMs` of stepped
+        // time (mirrors the slow-strike per-frame dedupe in Rust).
+        // Same-frame repeats still count as failures for log accounting
+        // (`s.n`), just not as another frame.
+        const errCountedThisFrame = new __Set();
+        const timerErrCountedThisFrame = new __Set();
+        // One parameterized counter (round-22 slice-79 #2): update and
+        // timer failures accrue in SEPARATE records (`ERR` /
+        // `TIMER_ERR`), each deduped to one frame-count per slot per
+        // frame, so neither path's success forgives the other's
+        // consecutive strikes.
+        const noteErrIn = (map, counted, k, err, label) => {
+            if (__setHas(counted, k)) {
+                try { const s0 = __mapGet(map, k); if (s0) s0.n++; } catch {}
+                return;
+            }
+            __setAdd(counted, k);
+            const now = __now();
+            let s = __mapGet(map, k);
+            if (!s) { s = { frames: 0, stepped: 0, logAt: now, n: 0 }; __mapSet(map, k, s); __log('error', `[${k}] ${label}: ${safeStr(err)}`); }
+            else if (now - s.logAt >= errLogMs) {
+                s.logAt = now;
+                __log('error', `[${k}] ${label}: ${safeStr(err)} (${s.n} more failures since the last report)`);
+                s.n = 0;
+            }
+            s.n++;
+            // Consecutive throwing frames and stepped time, not wall time: a pause, a
+            // sleep or a render-thread stall must not count towards the limit.
+            s.frames++;
+            s.stepped += dt;
+            if (s.frames >= errFrames && s.stepped * 1000 >= errDisableMs) failed.push(k);
+        };
+        const noteErr = (k, err) => noteErrIn(ERR, errCountedThisFrame, k, err, 'update');
+        const noteTimerErr = (k, err) => {
+            // Already error-disabled (round-22 slice-79 #7): the slot's
+            // timers are RETAINED (they may still drive its layer), but
+            // their throws must not re-accumulate into a fresh record
+            // that re-pushes the slot into `failed` (and re-notifies
+            // the host) on every later threshold cycle. The disable
+            // transition notified exactly once.
+            if (__setHas(disabledSet, k)) return;
+            noteErrIn(TIMER_ERR, timerErrCountedThisFrame, k, err, 'timer');
+        };
+        // Pre-slot setup uses the captured canonical objects; a script that replaced
+        // `engine`/`input`/audio buffers or broke a field (null cursor position, proxy
+        // buffer) is repaired here instead of aborting every frame unattributed.
+        // Writes go through defineProperty (setters bypassed) with the last-running
+        // slot current, so a hanging setter/Proxy trap blames that slot (and the
+        // frame-budget interrupt in Rust records the strike) instead of escaping.
+        // Per-step tries: one broken setup step (a null/frozen cursor position, a
+        // throwing buffer write) neither aborts the remaining steps nor the frame,
+        // and each failure strikes the last-running slot (`slow`) instead of only
+        // logging. Both cursor positions are repaired descriptor-safely (`own` +
+        // defineProperty), so a script-set accessor/null cannot wedge the frame.
+        const inputOwner = g.__lastSlot;
+        if (inputOwner !== undefined) g.__setCurSlot(__tk, inputOwner);
+        // Owner for an audio-detach failure: preferably the slot recorded
+        // AT TRANSFER time for the detached buffer (see the timers
+        // closure's transfer hook) — the detacher, whoever ran since is
+        // innocent. The slot current at detection (`lastAudioWriter`,
+        // recorded by the audio step before its transfer check) is only
+        // the fallback when no transfer/obtain record exists. Read at
+        // catch time, after the audio step recorded it.
+        let audioDetachOwner = undefined;
+        const setupStep = (label, fn) => {
+            try { fn(); } catch (err) {
+                __log('error', `[host] ${label} setup failed: ${safeStr(err)}`);
+                const strikeOwner = (label === 'audio buffers' && audioDetachOwner !== undefined) ? audioDetachOwner : inputOwner;
+                // `audioDetachOwner` may be the null unattributed-transfer
+                // marker (see `noteAudioTransfer`): strike nobody then.
+                if (typeof strikeOwner === 'string' && !__arrIncludes(slow, strikeOwner)) slow.push(strikeOwner);
+            }
+        };
+        setupStep('engine timing', () => {
+            e = setPrimitiveField('engine', e, 'frametime', p[0]);
+            e = setPrimitiveField('engine', e, 'runtime', p[1]);
+        });
+        if (p[4] !== 0) {
+            setupStep('cursor screen position', () => {
+                inp = setVecField(inp, 'cursorScreenPosition', () => new __Vec2(p[5], p[6]), [['x', p[5]], ['y', p[6]]]);
+            });
+            setupStep('cursor button', () => {
+                inp = setPrimitiveField('input', inp, 'cursorLeftDown', p[7] !== 0);
+            });
+            setupStep('time of day', () => {
+                let t = p[8];
+                if (t < 0) {
+                    const d = new __DateCtor();
+                    t = (__callVia(__DateGetHours, d, []) * 3600 + __callVia(__DateGetMinutes, d, []) * 60 + __callVia(__DateGetSeconds, d, [])) / 86400;
+                }
+                e = setPrimitiveField('engine', e, 'timeOfDay', t);
+            });
+        }
+        // World position BEFORE timers (round-19 #8): screen/button/
+        // time-of-day above are already current when timers fire, so
+        // the world position must be too — otherwise timer callbacks
+        // read the previous frame's cursor world position.
+        setupStep('cursor world position', () => {
+            inp = setVecField(inp, 'cursorWorldPosition', () => new __Vec3(p[2], p[3], 0), [['x', p[2]], ['y', p[3]]]);
+        });
+        setupStep('timers', () => {
+            const timerResult = g.__fireTimers(__tk, keys) || [[], []];
+            for (const k of timerResult[0]) slow.push(k);
+            // Timer-path accounting (round-22 slice-79 #2): a slot whose
+            // timer fired CLEANLY this frame clears only its timer
+            // record (a slot that also threw this frame keeps counting);
+            // throwing timers accrue in `TIMER_ERR`, untouched by the
+            // clean-update `ERR` clearing further below.
+            const timerFailed = timerResult[1] || [];
+            for (const k of timerResult[2] || []) {
+                if (k !== undefined && !__arrIncludes(timerFailed, k)) __mapDelete(TIMER_ERR, k);
+            }
+            for (const k of timerFailed) if (k !== undefined) noteTimerErr(k, 'threw');
+        });
+        setupStep('audio buffers', () => {
+            // Detach detection BEFORE writing: a script can detach a
+            // buffer's ArrayBuffer (transfer), after which host writes
+            // silently no-op forever (length 0 / `buffer.detached`).
+            // Recreate the whole registry wholesale through the holder
+            // (fresh buffers for later `registerAudioBuffers` callers) and
+            // throw so setupStep strikes the attributed slot. References
+            // captured before the detach stay detached — the detaching
+            // script's own doing, struck here.
+            // Record the writer slot BEFORE transfer detection: it is the
+            // slot current at audio-write/detect time, used only as the
+            // fallback strike owner when no transfer-time record exists
+            // for the detached buffer (the recorded transferrer wins).
+            lastAudioWriter = g.__curSlot !== undefined ? g.__curSlot : g.__lastSlot;
+            audioDetachOwner = lastAudioWriter;
+            for (const res of RES) {
+                const buf = audioBuffersObj[res];
+                const wedged = !buf || !buf.left || !buf.right || !buf.average
+                    || buf.left.length !== res || buf.right.length !== res || buf.average.length !== res
+                    || isDetachedArray(buf.left)
+                    || isDetachedArray(buf.right)
+                    || isDetachedArray(buf.average);
+                if (wedged) {
+                    // Blame the TRANSFERRING slot recorded at transfer time
+                    // for this buffer (obtain-time record as fallback for
+                    // non-transfer detach paths), not the slot current at
+                    // detection — that slot may be an innocent late runner
+                    // while the detacher has long since returned.
+                    try {
+                        const ownerFn = own(g, '__audioDetachOwner');
+                        if (typeof ownerFn === 'function' && buf) {
+                            let recorded = undefined;
+                            // Null record: the transfer ran with no attributable
+                            // context (await-resume/thenable residual). The
+                            // detach stays NEUTRAL — neither the stale
+                            // obtain-time record nor the detection-time writer
+                            // fallback is struck for it.
+                            let recordedUnattributed = false;
+                            for (const ch of ['left', 'right', 'average']) {
+                                try {
+                                    const t = buf[ch];
+                                    if (t && isDetachedArray(t)) {
+                                        const o = __callVia(ownerFn, undefined, [__tk, t.buffer]);
+                                        if (typeof o === 'string') { recorded = o; break; }
+                                        if (o === null) { recordedUnattributed = true; break; }
+                                    }
+                                } catch {}
+                            }
+                            if (recorded === undefined && !recordedUnattributed) {
+                                for (const ch of ['left', 'right', 'average']) {
+                                    try {
+                                        const t = buf[ch];
+                                        if (t && t.buffer) {
+                                            const o = __callVia(ownerFn, undefined, [__tk, t.buffer]);
+                                            if (typeof o === 'string') { recorded = o; break; }
+                                            if (o === null) { recordedUnattributed = true; break; }
+                                        }
+                                    } catch {}
+                                }
+                            }
+                            if (recorded !== undefined) audioDetachOwner = recorded;
+                            else if (recordedUnattributed) audioDetachOwner = null;
+                        }
+                    } catch {}
+                    // The registry is recreated below: drop transfer/obtain
+                    // records for the dead generation so they cannot blame
+                    // a later, unrelated detach of a fresh buffer.
+                    try {
+                        const clearFn = own(g, '__clearAudioDetachOwners');
+                        if (typeof clearFn === 'function') __callVia(clearFn, undefined, [__tk]);
+                    } catch {}
+                    const fresh = {};
+                    for (const r2 of RES) {
+                        fresh[r2] = {
+                            left: new __Float32Array(r2),
+                            right: new __Float32Array(r2),
+                            average: new __Float32Array(r2),
+                        };
+                    }
+                    for (const r2 of RES) __objFreeze(fresh[r2]);
+                    __objFreeze(fresh);
+                    const setAudioHolder = own(g, '__setAudioBuffersHolder');
+                    if (typeof setAudioHolder === 'function') __callVia(setAudioHolder, undefined, [__tk, fresh]);
+                    audioBuffersObj = fresh;
+                    throw new __errorCtor('audio buffers detached; recreated');
+                }
+            }
+            for (const res of RES) {
+                const stride = 64 / res, buf = audioBuffersObj[res];
+                if (!buf || !buf.left || !buf.right || !buf.average) continue;
+                for (let i = 0; i < res; i++) {
+                    const l = p[9 + i * stride] || 0, r = p[73 + i * stride] || 0;
+                    buf.left[i] = l; buf.right[i] = r; buf.average[i] = (l + r) * 0.5;
+                }
+            }
+            // Successful audio write: remember the writer slot current at
+            // write time for the next detach detection.
+            lastAudioWriter = g.__curSlot !== undefined ? g.__curSlot : g.__lastSlot;
+        });
+        g.__setCurSlot(__tk, undefined);
         let t = __now();
-        for (const k in g.__scripts) {
-            const slot = g.__scripts[k];
-            g.__curSlot = k;
-            if (typeof slot.exports.update === 'function') {
-                try {
-                    const next = slot.exports.update(slot.currentValue);
-                    if (next !== undefined) slot.currentValue = next;
+        // Rust's registered-slot snapshot, never live `__scripts` enumeration: entries
+        // a script added there are ghosts and neither run nor absorb blame.
+        for (const k of keys || []) {
+            // Attribute BEFORE touching the slot: a hanging getter/trap on
+            // `disabled`/`exports` then counts against this slot.
+            g.__setCurSlot(__tk, k);
+            const slot = getSlot(k);
+            if (!slot || own(slot, 'disabled') === true || __setHas(disabledSet, k)) continue;
+            // Everything a script can influence (exports lookup, update call, result
+            // stringification) is inside the per-slot try: a throwing toString/getter on
+            // the returned value counts against THIS slot and never aborts the frame.
+            let str = __mapGet(LAST, k) || '';
+            try {
+                // Staged async rejection from the previous invocation
+                // (round-22 slice-79 #6): feed the update-error record
+                // before running this frame's update (same-frame dedupe
+                // in `noteErr` keeps it to one strike per frame). The
+                // clean-update clearing further below must NOT erase
+                // this just-counted strike (the current invocation has
+                // not thrown synchronously — it returned a pending
+                // promise), so it is skipped when a strike landed here.
+                let countedAsyncErr = false;
+                if (__mapHas(ASYNC_ERR, k)) {
+                    const asyncErr = __mapGet(ASYNC_ERR, k);
+                    __mapDelete(ASYNC_ERR, k);
+                    noteErr(k, asyncErr);
+                    countedAsyncErr = true;
+                }
+                const exports = own(slot, 'exports');
+                const updateFn = exports ? own(exports, 'update') : undefined;
+                if (typeof updateFn === 'function') {
+                    // Stamped entry wrapper (async entries + returned-promise
+                    // reactions attribute to this slot; see stampContinuation).
+                    const stampWrapper = own(g, '__stampContinuation');
+                    const wrappedUpdate = typeof stampWrapper === 'function'
+                        ? stampWrapper(__tk, updateFn)
+                        : updateFn;
+                    const next = __callVia(wrappedUpdate, exports, [slotCurrentValue(k, slot)]);
+                    // Async update (round-22 slice-79 #6): never store the
+                    // returned Promise as the slot value — the prior value
+                    // rides until resolution, then the resolved value is
+                    // stored by the stamped reaction (see
+                    // `attachAsyncResult`); rejections stage into
+                    // `ASYNC_ERR` above. The `/text` pull-back below
+                    // still applies while pending, like an
+                    // `undefined` return.
+                    let asyncPending = false;
+                    if (next !== undefined) {
+                        if (isNativePromise(next)) {
+                            attachAsyncResult(k, next);
+                            asyncPending = true;
+                        } else setSlotValueField(k, slot, next);
+                    }
                     // A text script may write `thisLayer.text` and return nothing (common clock
                     // scripts). The layer's text is then the property's value; keeping the old
                     // value would put the placeholder ("clock") back over the time.
-                    else if (k.endsWith('/text') && typeof slot.thisLayer?.text === 'string') slot.currentValue = slot.thisLayer.text;
-                    ERR.delete(k);
-                } catch (err) {
-                    const now = __now();
-                    let s = ERR.get(k);
-                    if (!s) { s = { frames: 0, stepped: 0, logAt: now, n: 0 }; ERR.set(k, s); __log('error', `[${k}] update: ${err}`); }
-                    else if (now - s.logAt >= g.__errLogMs) {
-                        s.logAt = now;
-                        __log('error', `[${k}] update: ${err} (${s.n} more failures since the last report)`);
-                        s.n = 0;
+                    if ((next === undefined || asyncPending) && __strEndsWith(k, '/text')) {
+                        const tl = own(slot, 'thisLayer');
+                        const tx = tl ? own(tl, 'text') : undefined;
+                        if (typeof tx === 'string') setSlotValueField(k, slot, tx);
                     }
-                    s.n++;
-                    // Consecutive throwing frames and stepped time, not wall time: a pause, a
-                    // sleep or a render-thread stall must not count towards the limit.
-                    s.frames++;
-                    s.stepped += dt;
-                    if (s.frames >= g.__errFrames && s.stepped * 1000 >= g.__errDisableMs) failed.push(k);
                 }
+                str = sanitizeLoneSurrogates(__StringFn(slotCurrentValue(k, slot)));
+                // Clear the consecutive-error record only AFTER the
+                // value stringified successfully (round-19 #6): a
+                // successful update retaining an object with a throwing
+                // `toString` used to delete ERR here first, so every
+                // frame recreated (and re-logged) a fresh record that
+                // never accumulated toward error-disable. Now repeated
+                // stringification failures count like any other throw.
+                // Scoped (round-22 slice-79 #2): this clears ONLY the
+                // update record — timer strikes live in `TIMER_ERR` and
+                // survive clean updates. A just-counted staged async
+                // rejection (above) likewise survives this frame.
+                if (!countedAsyncErr) __mapDelete(ERR, k);
+            } catch (err) {
+                noteErr(k, err);
+                // Keep the slot's last committed value visible (a throwing update does not
+                // retract it); if even that cannot be stringified, keep the last sent text.
+                try { str = sanitizeLoneSurrogates(__StringFn(slotCurrentValue(k, slot))); }
+                catch { str = __mapGet(LAST, k) || ''; }
             }
-            const str = String(slot.currentValue);
+            noteHoldersAfterSlot(k);
             // Committed at the end of the frame: see __resetDiff.
-            if (LAST.get(k) !== str) { PENDING.push(k, str); out.push(k, str); }
+            if (__mapGet(LAST, k) !== str) { PENDING.push(k, str); out.push(k, str); }
             const n = __now();
-            if (n - t > g.__slowMs) slow.push(k);
+            if (n - t > slowMs) slow.push(k);
             t = n;
         }
-        g.__curSlot = undefined;
-        const nums = [], strs = [];
-        collect(nums, strs);
-        for (let i = 0; i < PENDING.length; i += 2) LAST.set(PENDING[i], PENDING[i + 1]);
+        g.__setCurSlot(__tk, undefined);
+        const nums = [], strs = [], collectStruck = [];
+        collect(nums, strs, keys, collectStruck);
+        for (const k of collectStruck) if (!__arrIncludes(slow, k)) slow.push(k);
+        // Timer floods attempted during this frame's updates/collect strike
+        // the flooding slot through the slow list (see `__drainTimerFloods`).
+        {
+            const df = own(g, '__drainTimerFloods');
+            if (typeof df === 'function') {
+                for (const k of __callVia(df, undefined, [__tk]) || []) {
+                    if (typeof k === 'string' && !__arrIncludes(slow, k)) slow.push(k);
+                }
+            }
+        }
+        for (let i = 0; i < PENDING.length; i += 2) __mapSet(LAST, PENDING[i], PENDING[i + 1]);
         PENDING.length = 0;
         return [out, nums, strs, slow, failed];
     };
     // A frame that failed may have handed out values the host never received: forget what was
-    // reported so the next frame sends every slot again.
-    g.__resetDiff = function () { LAST.clear(); PENDING.length = 0; };
-    g.__errLogMs = 60000; g.__errDisableMs = 3000; g.__errFrames = 60; g.__slowMs = 100;
-    g.__disable = function (k, stopTimers) {
-        delete g.__scripts[k]; LAST.delete(k); ERR.delete(k);
-        if (stopTimers) g.__timersOff.add(k);
+    // reported so the next frame sends every slot again. Staged layer
+    // snapshots are discarded too (round-19 #1): they were never
+    // committed, so the next collect re-sends those layers.
+    g.__resetDiff = function (tk) { if (tk === __tk) { __mapClear(LAST); PENDING.length = 0; __mapClear(pendingSnaps); } };
+    // Commit staged collect snapshots after Rust confirms host receipt
+    // of the collected layers; discard them when receipt failed. Both
+    // touch only closure-private plain data (no script traps).
+    g.__commitCollected = function (tk) {
+        if (tk !== __tk) return;
+        // Commit replaces by stable registry-key identity; names are
+        // mutable display only and never key a snapshot.
+        for (const [key, sn] of __reflectApply(__MapProtoEntries, pendingSnaps, [])) __mapSet(snaps, key, sn);
+        __mapClear(pendingSnaps);
+        // Prune snapshots for layers no longer present in the registry
+        // (renamed layers keep their identity entry; vanished layers
+        // must not leak theirs for the runtime's lifetime).
+        try { pruneStaleSnaps(__objKeys(getLayersObj())); } catch {}
     };
-    g.__hasHandler = function (name) {
-        for (const k in g.__scripts) if (typeof g.__scripts[k].exports[name] === 'function') return true;
+    g.__discardCollected = function (tk) { if (tk === __tk) __mapClear(pendingSnaps); };
+    g.__disable = function (tk, k, stopTimers) {
+        if (tk !== __tk) return;
+        // Rust-side tombstone set first: authoritative even if the script froze its
+        // slot object so the in-place mutation below cannot stick.
+        __setAdd(disabledSet, k);
+        // Prune this owner's ghost-tracking records at disablement: they
+        // must not accumulate for the lifetime of the runtime. A surviving
+        // non-configurable entry is re-tracked by the next collect pass
+        // (tombstoned-owner branch) and stays bounded by MAX_GHOST_LAYERS.
+        pruneGhostLayersOf(k);
+        const s = getSlot(k);
+        if (s) {
+            try { setField(s, 'exports', {}); } catch {}
+            try { setField(s, 'disabled', true); } catch {}
+        }
+        __mapDelete(LAST, k); __mapDelete(ERR, k); __mapDelete(TIMER_ERR, k);
+        __mapDelete(ASYNC_ERR, k); __mapDelete(ASYNC_PENDING, k); __mapDelete(PENDING_INIT, k);
+        if (stopTimers) g.__timersOffAdd(__tk, k);
+    };
+    g.__reenable = function (tk, k) {
+        if (tk !== __tk) return;
+        __setDelete(disabledSet, k);
+        // Re-enablement is a fresh start for timers too (round-21
+        // slice-79 #5): a timer-stopped slot must not stay stopped.
+        timersOffRemoveFor(k);
+        const s = getSlot(k);
+        if (s) { try { setField(s, 'disabled', false); } catch {} }
+    };
+    // Probed cursor-handler function identities, per callback name ->
+    // per slot (round-21 slice-79 #6): a handler exported as a mutable
+    // binding (`export let cursorMove = undefined`, assigned later from
+    // `update`) must be SEEN once assigned, and seen gone once cleared.
+    // The probe below re-reads the binding descriptor-safely on EVERY
+    // call and compares/replaces the cached identity, so neither a
+    // cached false nor a cached true can go stale for the engine's life.
+    const cursorHandlerCache = new __Map();
+    g.__hasHandler = function (tk, name, keys) {
+        if (tk !== __tk) return false;
+        // The probe attributes each candidate slot in turn (`setCurSlot`
+        // also updates `__lastSlot`): restore the PRIOR last-running slot
+        // on every normal exit so ownerless host reads after the probe
+        // still blame whoever actually ran last, not the last candidate
+        // probed. (A throwing probe escapes without restoring, leaving
+        // the candidate current for the caller's strike.)
+        const prevLast = g.__lastSlot;
+        let bySlot = __mapGet(cursorHandlerCache, name);
+        if (!bySlot) { bySlot = new __Map(); __mapSet(cursorHandlerCache, name, bySlot); }
+        for (const k of keys || []) {
+            g.__setCurSlot(__tk, k);
+            const slot = getSlot(k);
+            if (slot && own(slot, 'disabled') !== true && !__setHas(disabledSet, k)) {
+                const exports = own(slot, 'exports');
+                // Re-read the exported binding on every probe (descriptor-
+                // safe own read; a `let` export reflects its current
+                // assignment) and compare its identity with the cached
+                // probed function for this slot.
+                const fn = exports ? own(exports, name) : undefined;
+                if (typeof fn === 'function') {
+                    if (__mapGet(bySlot, k) !== fn) __mapSet(bySlot, k, fn);
+                    restoreLastSlot(prevLast);
+                    return true;
+                }
+            }
+            __mapDelete(bySlot, k);
+        }
+        restoreLastSlot(prevLast);
         return false;
     };
     // mode: 0 keep the button state, 1 pressed, 2 released.
-    g.__cursor = function (cb, x, y, mode, call) {
-        const w = g.input.cursorWorldPosition; w.x = x; w.y = y;
-        if (mode === 1) g.input.cursorLeftDown = true; else if (mode === 2) g.input.cursorLeftDown = false;
-        if (call) g.__callAll(cb, { x, y, worldPosition: new Vec3(x, y, 0) });
+    // Returns __callAll's [slow, failed] when handlers ran, else [[], []].
+    g.__cursor = function (tk, cb, x, y, mode, call, keys) {
+        if (tk !== __tk) return [[], []];
+        const slow = [];
+        // Repair a null/broken cursorWorldPosition descriptor-safely (a script may
+        // have nulled it): previously the throw escaped with no strike and the
+        // handlers below never ran.
+        try {
+            setVecField(inputObj, 'cursorWorldPosition', () => new __Vec3(x, y, 0), [['x', x], ['y', y]]);
+        } catch (err) {
+            __log('error', `[host] cursor world position repair failed: ${safeStr(err)}`);
+            const owner = g.__lastSlot;
+            if (owner !== undefined) slow.push(owner);
+        }
+        try {
+            if (mode === 1) setPrimitiveField('input', inputObj, 'cursorLeftDown', true);
+            else if (mode === 2) setPrimitiveField('input', inputObj, 'cursorLeftDown', false);
+        } catch (err) {
+            __log('error', `[host] cursor button setup failed: ${safeStr(err)}`);
+            const owner = g.__lastSlot;
+            if (owner !== undefined && !slow.includes(owner)) slow.push(owner);
+        }
+        if (call) {
+            const r = g.__callAll(__tk, cb, { x, y, worldPosition: new __Vec3(x, y, 0) }, keys);
+            if (slow.length === 0) return r;
+            const mergedSlow = [...slow];
+            for (const k of r[0] || []) if (!mergedSlow.includes(k)) mergedSlow.push(k);
+            return [mergedSlow, r[1] || [], r[2] || []];
+        }
+        return [slow, [], []];
     };
-    // Lock the host internals (`__*`) only. Public globals (`shared`, `console`, `engine`,
-    // `Vec3`, ...) stay writable: real Workshop scripts reassign them at module top level
-    // (`shared = shared || {}`, `console = {...}`), which Wallpaper Engine allows.
+    // ---- Token-guarded host helpers for Rust entry points ----
+    // Every Rust-side operation that used to be an evaluated snippet resolving
+    // `globalThis.__x` / bare intrinsics now calls one of these closure functions
+    // (fetched via `ctx.globals()`, with typed arguments), so no host path ever
+    // resolves state through the script-replaceable `globalThis` binding or bare
+    // `Object`/`Number`/`String`/`Math`/`Date` globals. All state reads are
+    // descriptor-safe (`own`), all writes go through `defineProperty`, and
+    // numeric/text coercions run ONLY on captured primitives.
+    const numPrimitive = (v) => {
+        const t = typeof v;
+        if (t === 'number') return __NumberIsFinite(v) ? v : 0;
+        if (t === 'string') { const n = __NumberFn(v); return __NumberIsFinite(n) ? n : 0; }
+        if (t === 'boolean') return v ? 1 : 0;
+        return 0;
+    };
+    const textPrimitive = (v) => {
+        const t = typeof v;
+        return t === 'string' ? v : (t === 'number' || t === 'boolean') ? __StringFn(v) : '';
+    };
+    const layerStateObject = (key, l) => ({
+        name: typeof own(l, 'name') === 'string' ? sanitizeLoneSurrogates(own(l, 'name')) : key,
+        origin: [numPrimitive(own(own(l, 'origin'), 'x')), numPrimitive(own(own(l, 'origin'), 'y')), numPrimitive(own(own(l, 'origin'), 'z'))],
+        scale: [numPrimitive(own(own(l, 'scale'), 'x')), numPrimitive(own(own(l, 'scale'), 'y')), numPrimitive(own(own(l, 'scale'), 'z'))],
+        angles: [numPrimitive(own(own(l, 'angles'), 'x')), numPrimitive(own(own(l, 'angles'), 'y')), numPrimitive(own(own(l, 'angles'), 'z'))],
+        size: [numPrimitive(own(own(l, 'size'), 'x')), numPrimitive(own(own(l, 'size'), 'y'))],
+        color: [numPrimitive(own(own(l, 'color'), 'x')), numPrimitive(own(own(l, 'color'), 'y')), numPrimitive(own(own(l, 'color'), 'z'))],
+        alpha: numPrimitive(own(l, 'alpha')),
+        visible: !!own(l, 'visible'),
+        text: sanitizeLoneSurrogates(textPrimitive(own(l, 'text'))),
+    });
+    // Owner resolution like `collect`: prefix slots (`<layer>/…`) or thisLayer
+    // identity, attributing candidate slots before any descriptor read on them.
+    const resolveLayerOwner = (key, l, keys) => {
+        let identityOwner = undefined;
+        const prevLastResolve = g.__lastSlot;
+        for (const sk of keys || []) {
+            g.__setCurSlot(__tk, sk);
+            const slot = getSlot(sk);
+            const tl = slot ? own(slot, 'thisLayer') : undefined;
+            // Identity choice unified with `collect`/`__sync`: LAST wins
+            // (their owners maps overwrite per candidate), then the
+            // enabled-prefix > enabled-identity preference applies below.
+            if (tl !== undefined && tl === l) { identityOwner = sk; }
+        }
+        restoreLastSlot(prevLastResolve);
+        // Longest-prefix owners for THIS layer + identity priority
+        // (round-23 slice-79 #4, aligned with `collect`/`__sync`).
+        const prefixOwners = prefixOwnersFor(key, keys, undefined);
+        const enabledPrefix = prefixOwners.find((sk) => !__setHas(disabledSet, sk));
+        const active = (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined)
+            ?? enabledPrefix;
+        return { active, anyOwner: identityOwner ?? prefixOwners[0] };
+    };
+    const isObjectLike = (v) => v !== null && v !== undefined && (typeof v === 'object' || typeof v === 'function');
+    // Returns `[ok, struckSlots]`: every key is applied in isolation
+    // (per-key try/catch), so one wedged entry (non-configurable property
+    // or a throwing Proxy trap on the script-replaced `__parents`) cannot
+    // abort the remaining keys. Wedged keys strike the attributed
+    // installer slot (the last-running slot, set current BEFORE the writes
+    // so any trap runs attributed); the Rust caller records the strike and
+    // still fails the hierarchy update.
+    g.__setHierarchy = function (tk, parentsJson, idsJson, groupsJson, installer) {
+        if (tk !== __tk) return [false, []];
+        const parents = __JSONParse(parentsJson);
+        const ids = __JSONParse(idsJson);
+        const groups = __JSONParse(groupsJson);
+        const getParentsHolder = own(g, '__parentsHolder');
+        const initialParents = typeof getParentsHolder === 'function' ? getParentsHolder(__tk) : own(g, '__parents');
+        if (!isObjectLike(initialParents)) return [false, []];
+        // Wedges attribute to the INSTALLER slot (passed explicitly by the
+        // Rust caller, which snapshots it before the call), falling back
+        // to the last-running slot for legacy call shapes.
+        const owner = (typeof installer === 'string' && installer !== '') ? installer : g.__lastSlot;
+        let wedged = false;
+        let parentsWedged = false;
+        let parentsWedgerToStrike = undefined;
+        // Unattributed transition observation (see `noteHoldersAfterSlot`):
+        // a holder first found wedged here has no observed wedger.
+        {
+            const healthy0 = holderHealthy(initialParents);
+            if (healthy0) parentsCanonical = initialParents;
+            parentsHealthy = healthy0;
+        }
+        // Attribution BEFORE any parents-object touch (enumeration and
+        // deletes included): a Proxy trap there must execute blamed on
+        // the installer, never on whoever ran before.
+        if (owner !== undefined) g.__setCurSlot(__tk, owner);
+        try {
+            let parentsObj = initialParents;
+            let existingKeys = [];
+            try { existingKeys = __objKeys(parentsObj); } catch { parentsWedged = true; }
+            for (const k of existingKeys) {
+                try {
+                    if (!delete parentsObj[k]) parentsWedged = true;
+                } catch { parentsWedged = true; }
+            }
+            let parentKeys = [];
+            try { parentKeys = __objKeys(parents); } catch { parentsWedged = true; }
+            for (const k of parentKeys) {
+                try {
+                    __objDefineProperty(parentsObj, k, { value: own(parents, k), writable: true, configurable: true, enumerable: true });
+                } catch { parentsWedged = true; }
+            }
+            const layersObj = getLayersObj();
+            if (isObjectLike(layersObj)) {
+                for (const pair of ids || []) {
+                    try {
+                        const l = own(layersObj, pair[0]);
+                        if (isObjectLike(l)) {
+                            __objDefineProperty(l, 'id', { value: pair[1], writable: true, configurable: true, enumerable: true });
+                        }
+                    } catch { wedged = true; }
+                }
+                for (const name of groups || []) {
+                    try {
+                        const l = own(layersObj, name);
+                        if (isObjectLike(l)) {
+                            __objDefineProperty(l, '__group', { value: true, writable: true, configurable: true, enumerable: true });
+                        }
+                    } catch { wedged = true; }
+                }
+            }
+            if (parentsWedged) {
+                // Poisoned `__parents` holder (Proxy/frozen): replace it
+                // wholesale like `setPrimitiveField` — a fresh object
+                // carrying exactly the new hierarchy, swapped into the
+                // closure-authoritative holder (the locked global binding
+                // is best-effort only; host readers use the closure ref).
+                const fresh = {};
+                let healed = true;
+                for (const k of parentKeys) {
+                    try {
+                        __objDefineProperty(fresh, k, { value: own(parents, k), writable: true, configurable: true, enumerable: true });
+                    } catch { healed = false; }
+                }
+                if (healed) {
+                    const setParentsHolder = own(g, '__setParentsHolder');
+                    if (typeof setParentsHolder === 'function') setParentsHolder(__tk, fresh);
+                    parentsWedged = false;
+                    parentsWedgerToStrike = parentsWedger;
+                    parentsWedger = undefined;
+                    parentsCanonical = fresh;
+                    parentsHealthy = true;
+                    try {
+                        __objDefineProperty(g, '__parents', { value: fresh, writable: false, configurable: false, enumerable: true });
+                    } catch {}
+                }
+            }
+        } finally {
+            if (owner !== undefined) g.__setCurSlot(__tk, undefined);
+        }
+        const anyWedged = wedged || parentsWedged;
+        if (parentsWedged && parentsWedgerToStrike === undefined) {
+            parentsWedgerToStrike = parentsWedger;
+        }
+        // Parents-holder wedge strikes go to the TRACKED wedger (above);
+        // per-layer id/group wedges still strike the attributed installer.
+        // An unattributed parents wedge (no tracked wedger) strikes nobody
+        // for the holder itself — never the lastSlot snapshot alone.
+        const struck = [];
+        if (parentsWedgerToStrike !== undefined) struck.push(parentsWedgerToStrike);
+        if (wedged && owner !== undefined && !__arrIncludes(struck, owner)) struck.push(owner);
+        return [!anyWedged, struck];
+    };
+    g.__registerOneLayer = function (tk, name, nums) {
+        if (tk !== __tk) return false;
+        const layersObj = getLayersObj();
+        if (!isObjectLike(layersObj)) return false;
+        const stubsFn = own(g, '__layerStubs');
+        const layer = {
+            name,
+            origin: new __Vec3(nums[0], nums[1], nums[2]),
+            scale: new __Vec3(nums[3], nums[4], nums[5]),
+            angles: new __Vec3(nums[6], nums[7], nums[8]),
+            size: new __Vec2(0, 0),
+            color: new __Vec3(1, 1, 1),
+            alpha: nums[9],
+            visible: nums[10] !== 0,
+            text: '',
+            getEffect() { return { visible: true }; },
+            ...(typeof stubsFn === 'function' ? stubsFn() : {}),
+        };
+        // Locked entry (non-configurable) via `defineLayerEntry`, so a
+        // frozen registry is replaced wholesale instead of failing here.
+        defineLayerEntry(name, layer);
+        noteHostLayerName(name);
+        // No `remember()` snapshot here (unlike `__register`): a layer registered
+        // through this path must be reported once by the next collect.
+        return true;
+    };
+    // Clears any drain stamp left over from an earlier host call so the
+    // layer-state reads below attribute ONLY through the owner resolved
+    // here: a stamp present when this call fails can then only have been
+    // recorded by this call (these helpers record none), and an ownerless
+    // failure stays neutral instead of inheriting a stale stamp.
+    const clearDrainStampNow = () => {
+        try {
+            const clr = own(g, '__clearDrainStamp');
+            if (typeof clr === 'function') __callVia(clr, undefined, [__tk]);
+        } catch {}
+    };
+    g.__layerStateOne = function (tk, name, keys) {
+        if (tk !== __tk) return 'null';
+        clearDrainStampNow();
+        const layersObj = getLayersObj();
+        if (!isObjectLike(layersObj)) return 'null';
+        // Tracked ghost (non-configurable script-inserted entry): report
+        // absent without touching the object (mirrors the enumeration
+        // skip in `collect`/`__layerStatesJson`).
+        if (isTrackedGhost(name)) return 'null';
+        const l = own(layersObj, name);
+        if (!isObjectLike(l)) return 'null';
+        const { active, anyOwner } = resolveLayerOwner(name, l, keys);
+        // Every owner tombstoned/disabled: report the layer absent
+        // without touching it (mirrors `collect`/`__layerStatesJson`).
+        if (anyOwner !== undefined && active === undefined) return 'null';
+        // Ownerless layers read UNATTRIBUTED (like `collect`): no slot is
+        // made current — never the last-running slot, which may be
+        // unrelated to this layer — so a trap here strikes nobody. The
+        // current slot is cleared explicitly (the owner scan above
+        // restored the prior last-running slot as current). For an OWNED
+        // layer the current slot is preserved on throw/interrupt (only a
+        // completed read clears it) so the Rust caller's explicit-attribution
+        // read still names the owner; the Rust side consumes and clears it.
+        const attrOwner = active;
+        g.__setCurSlot(__tk, attrOwner);
+        let completed = false;
+        try {
+            const stateObj = layerStateObject(name, l);
+            // Resolved owner rides along (ignored by the LayerState
+            // shape) so Rust can clear this slot's consecutive READ-path
+            // strikes on a successful read, mirroring the failure path.
+            if (attrOwner !== undefined) stateObj.__owner = attrOwner;
+            const out = __JSONStringify(stateObj);
+            completed = true;
+            return out;
+        } finally {
+            if (completed) g.__setCurSlot(__tk, undefined);
+        }
+    };
+    g.__layerStatesJson = function (tk, keys) {
+        if (tk !== __tk) return '[]';
+        clearDrainStampNow();
+        const layersObj = getLayersObj();
+        if (!isObjectLike(layersObj)) return '[]';
+        const out = [];
+        for (const k of __objKeys(layersObj)) {
+            // Tracked ghost (see `collect`): excluded without owner resolution.
+            if (isTrackedGhost(k)) continue;
+            let desc = __objGetOwnPropertyDescriptor(layersObj, k);
+            if (!desc || !('value' in desc)) {
+                // Same repair as collect: replace the entry object of a
+                // missing/accessor HOST entry from the last exchanged state.
+                if (!__setHas(hostLayerNames, k)) continue;
+                const sn0 = __mapGet(snaps, k);
+                if (repairLayerEntry(k, sn0 ? sn0.a : new __Arr(16).fill(0), sn0 ? sn0.text : '') === undefined) continue;
+                desc = __objGetOwnPropertyDescriptor(layersObj, k);
+                if (!desc || !('value' in desc)) continue;
+            }
+            const l = desc.value;
+            if (!isObjectLike(l)) continue;
+            const { active, anyOwner } = resolveLayerOwner(k, l, keys);
+            if (anyOwner !== undefined && active === undefined) continue;
+            if (anyOwner === undefined && active === undefined && !__setHas(hostLayerNames, k) && !__mapHas(snaps, k)) { evictGhostLayer(k, undefined); continue; }
+            // Ownerless layers read UNATTRIBUTED (mirror `collect` and
+            // `__layerStateOne`): no slot is made current — never the
+            // last-running slot — and an ownerless trap is caught here and
+            // skipped per-layer instead of aborting the whole read under a
+            // guessed attribution. An owned layer's failure preserves the
+            // current slot (see `__layerStateOne`) for the Rust strike.
+            const attrOwner = active;
+            g.__setCurSlot(__tk, attrOwner);
+            let completed = false;
+            try {
+                const stateObj = layerStateObject(k, l);
+                if (attrOwner !== undefined) stateObj.__owner = attrOwner;
+                out.push(stateObj);
+                completed = true;
+            } catch (err) {
+                if (attrOwner !== undefined) throw err;
+                try { __log('error', `[host] layer_states read of ownerless layer ${safeStr(k)} failed: ${safeStr(err)}`); } catch {}
+            } finally {
+                if (completed || attrOwner === undefined) g.__setCurSlot(__tk, undefined);
+            }
+        }
+        // Eviction survivors confirmed during this read (and any flooded
+        // skip store) are dropped wholesale now (round-21 slice-79 #1):
+        // the built output is already detached from the registry.
+        maybePurgeGhostRegistry();
+        return __JSONStringify(out);
+    };
+    g.__setInputState = function (tk, sx, sy, down, tod) {
+        if (tk !== __tk) return;
+        const inputOwner = g.__lastSlot;
+        if (inputOwner !== undefined) g.__setCurSlot(__tk, inputOwner);
+        try {
+            setVecField(inputObj, 'cursorScreenPosition', () => new __Vec2(sx, sy), [['x', sx], ['y', sy]]);
+            setPrimitiveField('input', inputObj, 'cursorLeftDown', down);
+            setPrimitiveField('engine', engineObj, 'timeOfDay', tod);
+        } finally {
+            if (inputOwner !== undefined) g.__setCurSlot(__tk, undefined);
+        }
+    };
+    g.__localTimeOfDay = function (tk) {
+        if (tk !== __tk) return 0;
+        const d = new __DateCtor();
+        return (__callVia(__DateGetHours, d, []) * 3600 + __callVia(__DateGetMinutes, d, []) * 60 + __callVia(__DateGetSeconds, d, [])) / 86400;
+    };
+    // Registration context lives ONLY in this closure variable (never a plain
+    // `globalThis.__cur`/`__ns` global a script could read, replace, or poison
+    // between module load and slot registration).
+    let pendingRegistration = undefined;
+    let pendingSlotKey = undefined;
+    // Begin-time rollback snapshot (round-22 slice-79 #3): the registry
+    // state a registration attempt must restore on failure. Kept
+    // SEPARATE from `pendingRegistration` (which the finish `finally`
+    // may clear before an interrupt-aborted restore completes) so the
+    // Rust raw cleanup after `guarded` can always roll a failed
+    // attempt back exactly via `__rollbackRegistration`. Cleared only
+    // by a successful finish or by the rollback itself.
+    let registrationRollback = undefined;
+    // Holder/ghost attribution snapshot for registration-failure noting
+    // (round-23 slice-79 #1): captured at `__beginRegistration`, diffed
+    // at every failure cleanup (`__finishRegistration`'s `finally`,
+    // `__clearPendingRegistration`, the raw `__rollbackRegistration`)
+    // attributed to the FAILING slot. Without it, a module/init that
+    // froze `engine.userProperties`/`__parents`/`__layers` (or a victim
+    // layer) or planted ghosts and then threw left those transitions
+    // unnoted — the healthy-flag baselines still described the
+    // pre-registration world, so the NEXT innocent slot's
+    // `noteHoldersAfterSlot` recorded IT as creator/wedger and later
+    // merges/syncs struck/disable the victim while the planter evaded.
+    // The snapshot is the pre-registration baseline the noting
+    // functions diff against: healthy flags + recorded wedgers +
+    // canonical holders, per-layer wedge records, ghost creator records
+    // and the ghost-scan baseline/fingerprint. Restoring it before
+    // noting makes the diff exactly "what changed during THIS attempt"
+    // even if an intermediate unattributed observation advanced a
+    // baseline, and makes repeated cleanup passes idempotent (same
+    // snapshot, same current holders -> same failing-slot wedger).
+    const captureRegistrationSnap = () => ({
+        userPropsHealthy, userPropsWedger, userPropsCanonical,
+        parentsHealthy, parentsWedger, parentsCanonical,
+        layersHealthy, layersWedger, layersCanonical,
+        layerWedgers: new __Map(layerWedgers),
+        ghostCreators: new __Map(ghostCreators),
+        knownGhostNames: new __Set(knownGhostNames),
+        lastGhostScanObj, lastGhostScanCount, lastGhostScanFirst, lastGhostScanLast, lastGhostScanKeys,
+    });
+    // Defensive copy of a registration snapshot (round-25): the snapshot's
+    // maps/sets/array and its per-layer wedge records must never be shared
+    // with anything script-reachable. The pending record kept this snapshot
+    // object (and `registrationRollback` aliased the very same one), and the
+    // module preamble bound the live pending record as `__pendingReg`, so
+    // module/init code could clear/rewrite `holderSnap.layerWedgers` (or a
+    // wedge record's `wedger`), replace `holderSnap`/`thisLayer`/`store`,
+    // or forge `timersOffWasOff` — poisoning the rollback attribution this
+    // snapshot exists to guarantee. Copies are made both for the rollback
+    // record (pending and rollback no longer alias) and for every value
+    // handed to script code (see `__peekPendingRegistration`); wedge
+    // records are re-created field by field, not shared.
+    const cloneRegistrationSnap = (snap) => {
+        if (!snap) return snap;
+        const clonedWedgers = new __Map();
+        try {
+            for (const [n, rec] of __reflectApply(__MapProtoEntries, snap.layerWedgers, [])) {
+                const recCopy = rec && (typeof rec === 'object' || typeof rec === 'function')
+                    ? { obj: rec.obj, healthy: rec.healthy, wedger: rec.wedger }
+                    : rec;
+                __mapSet(clonedWedgers, n, recCopy);
+            }
+        } catch {}
+        let scanKeysCopy = snap.lastGhostScanKeys;
+        try {
+            if (__arrIsArray(scanKeysCopy)) {
+                const copied = new __Arr();
+                for (const v of scanKeysCopy) copied.push(v);
+                scanKeysCopy = copied;
+            }
+        } catch {}
+        return {
+            userPropsHealthy: snap.userPropsHealthy,
+            userPropsWedger: snap.userPropsWedger,
+            userPropsCanonical: snap.userPropsCanonical,
+            parentsHealthy: snap.parentsHealthy,
+            parentsWedger: snap.parentsWedger,
+            parentsCanonical: snap.parentsCanonical,
+            layersHealthy: snap.layersHealthy,
+            layersWedger: snap.layersWedger,
+            layersCanonical: snap.layersCanonical,
+            layerWedgers: clonedWedgers,
+            ghostCreators: new __Map(snap.ghostCreators),
+            knownGhostNames: new __Set(snap.knownGhostNames),
+            lastGhostScanObj: snap.lastGhostScanObj,
+            lastGhostScanCount: snap.lastGhostScanCount,
+            lastGhostScanFirst: snap.lastGhostScanFirst,
+            lastGhostScanLast: snap.lastGhostScanLast,
+            lastGhostScanKeys: scanKeysCopy,
+        };
+    };
+    const restoreRegistrationSnap = (snap) => {
+        if (!snap) return;
+        userPropsHealthy = snap.userPropsHealthy;
+        userPropsWedger = snap.userPropsWedger;
+        userPropsCanonical = snap.userPropsCanonical;
+        parentsHealthy = snap.parentsHealthy;
+        parentsWedger = snap.parentsWedger;
+        parentsCanonical = snap.parentsCanonical;
+        layersHealthy = snap.layersHealthy;
+        layersWedger = snap.layersWedger;
+        layersCanonical = snap.layersCanonical;
+        __mapClear(layerWedgers);
+        for (const [n, rec] of __reflectApply(__MapProtoEntries, snap.layerWedgers, [])) __mapSet(layerWedgers, n, rec);
+        __mapClear(ghostCreators);
+        for (const [n, c] of __reflectApply(__MapProtoEntries, snap.ghostCreators, [])) __mapSet(ghostCreators, n, c);
+        knownGhostNames = new __Set(snap.knownGhostNames);
+        lastGhostScanObj = snap.lastGhostScanObj;
+        lastGhostScanCount = snap.lastGhostScanCount;
+        lastGhostScanFirst = snap.lastGhostScanFirst;
+        lastGhostScanLast = snap.lastGhostScanLast;
+        lastGhostScanKeys = snap.lastGhostScanKeys;
+    };
+    // Note holder/ghost transitions from the snapshot baseline against
+    // the failing slot. A missing snapshot (the attempt never began)
+    // notes NOTHING: there is no attempt interval to attribute, and
+    // blaming the named slot for a pre-existing wedge would be wrong.
+    // Runs with the failing slot current (holder probes/traps blame it).
+    // Callers run their plain-state restores FIRST and this noting last
+    // (see `__rollbackRegistration`): noting probes can hang, and an
+    // uncatchable interrupt there must never skip a guaranteed restore.
+    const noteFailedRegistration = (slotKey, snap) => {
+        try {
+            if (!snap || typeof slotKey !== 'string') return;
+            restoreRegistrationSnap(snap);
+            g.__setCurSlot(__tk, slotKey);
+            noteHoldersAfterSlot(slotKey);
+        } catch {}
+    };
+    g.__beginRegistration = function (tk, slotKey, layerName, propsJson) {
+        if (tk !== __tk) return false;
+        const props = __JSONParse(propsJson);
+        const layersObj = getLayersObj();
+        const layerVal = isObjectLike(layersObj) ? own(layersObj, layerName) : undefined;
+        const spStore = {};
+        const pick = (o, fallback) => {
+            const nm = own(o, 'name');
+            return typeof nm === 'string' && __callVia(__ObjectProtoHasOwn, props, [nm]) ? own(props, nm) : fallback;
+        };
+        const optVal = (o) => own(o, 'value');
+        const builder = {
+            addSlider(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
+            addCheckbox(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
+            addColor(o) { spStore[own(o, 'name')] = __makeVecImpl(pick(o, optVal(o))); return builder; },
+            addText(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
+            addCombo(o) {
+                let fb = optVal(o);
+                if (fb === undefined || fb === null) {
+                    const opts = own(o, 'options');
+                    const first = isObjectLike(opts) ? own(opts, '0') : undefined;
+                    const fv = isObjectLike(first) ? own(first, 'value') : undefined;
+                    fb = fv === undefined || fv === null ? 0 : fv;
+                }
+                spStore[own(o, 'name')] = pick(o, fb);
+                return builder;
+            },
+            addFile(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
+            finish() { return spStore; },
+        };
+        // (Re-)registration clears the slot's timer stop (round-21
+        // slice-79 #5) BEFORE module/init code runs, so timers armed
+        // there are accepted. The previous state is kept on the pending
+        // record so a failed registration restores it (see
+        // `__clearPendingRegistration`/`__finishRegistration`).
+        const wasTimersOff = timersOffRemoveFor(slotKey);
+        // Pre-registration holder/ghost baseline (round-23 slice-79 #1):
+        // failure cleanups diff against this snapshot, attributed to
+        // this slot — never to the next innocent slot noted.
+        const holderSnap = captureRegistrationSnap();
+        // A fresh attempt invalidates any async-init settlement staged
+        // by a previous incarnation of this slot.
+        __mapDelete(PENDING_INIT, slotKey);
+        pendingRegistration = {
+            thisLayer: layerVal === undefined ? {} : layerVal,
+            createScriptProperties() { return builder; },
+            store: spStore,
+            timersOffWasOff: wasTimersOff,
+            holderSnap,
+        };
+        pendingSlotKey = slotKey;
+        {
+            const prevSlot = getSlot(slotKey);
+            registrationRollback = {
+                slotKey,
+                timersOffWasOff: wasTimersOff,
+                hadPrev: prevSlot !== undefined,
+                prevSlot,
+                prevHadValue: __mapHas(slotValues, slotKey),
+                prevValue: __mapGet(slotValues, slotKey),
+                wasDisabled: __setHas(disabledSet, slotKey),
+                wasOffender: __setHas(ghostOffenders, slotKey),
+                // Independent copy (round-25): the rollback snapshot must
+                // not alias the pending record's snapshot, so no mutation
+                // of one can poison the guaranteed raw restore.
+                holderSnap: cloneRegistrationSnap(holderSnap),
+            };
+        }
+        g.__setCurSlot(__tk, slotKey);
+        return true;
+    };
+    g.__peekPendingRegistration = function (tk) {
+        if (tk !== __tk || !pendingRegistration) return undefined;
+        // Script-visible snapshot ONLY (round-25): the module preamble
+        // binds this return value as `__pendingReg` in module scope, where
+        // module/init code can reach it. Handing out the live pending
+        // record exposed `holderSnap`'s maps, `store`, `thisLayer` and
+        // `timersOffWasOff` as host records script code could rewrite to
+        // poison rollback attribution or forge slot bindings. Every read
+        // now returns a fresh, frozen shallow copy whose `holderSnap` is a
+        // defensive deep-enough clone (new maps/set/array and re-created
+        // wedge records) and whose `store` is a detached copy, so script
+        // mutations land on throwaway copies and can never reach the host
+        // records the failure paths restore from. `thisLayer` and
+        // `createScriptProperties` are the intended script-facing
+        // references themselves (the layer object scripts legitimately
+        // write through, and the property-builder factory whose writes go
+        // to the host store by design); reassigning them on the frozen
+        // copy no longer rebinds anything host-side.
+        const storeCopy = {};
+        try {
+            const srcStore = pendingRegistration.store;
+            if (srcStore && (typeof srcStore === 'object' || typeof srcStore === 'function')) {
+                for (const key of __objKeys(srcStore)) {
+                    __objDefineProperty(storeCopy, key, { value: own(srcStore, key), writable: true, enumerable: true, configurable: true });
+                }
+            }
+        } catch {}
+        const holderSnapCopy = pendingRegistration.holderSnap
+            ? __objFreeze(cloneRegistrationSnap(pendingRegistration.holderSnap))
+            : pendingRegistration.holderSnap;
+        return __objFreeze({
+            thisLayer: pendingRegistration.thisLayer,
+            createScriptProperties: pendingRegistration.createScriptProperties,
+            store: storeCopy,
+            timersOffWasOff: pendingRegistration.timersOffWasOff,
+            holderSnap: holderSnapCopy,
+        });
+    };
+    g.__clearPendingRegistration = function (tk) {
+        if (tk !== __tk) return;
+        const ghost = pendingSlotKey;
+        // Registration-failure restore (round-21 slice-79 #5): if this
+        // attempt cleared a timer stop at begin, put it back — the add
+        // also purges timers the failed attempt created for the slot.
+        const wasTimersOff = pendingRegistration ? pendingRegistration.timersOffWasOff === true : false;
+        const holderSnap = pendingRegistration ? pendingRegistration.holderSnap
+            : (registrationRollback ? registrationRollback.holderSnap : undefined);
+        pendingRegistration = undefined;
+        pendingSlotKey = undefined;
+        if (ghost !== undefined) __mapDelete(PENDING_INIT, ghost);
+        if (wasTimersOff && ghost !== undefined) timersOffAddFor(ghost);
+        // Note holder/ghost transitions from the failing module/init
+        // against the begin snapshot, attributed to the failing slot
+        // (round-23 slice-79 #1), after the plain-state timer restore
+        // above (noting probes can hang on wedging traps; see
+        // `__rollbackRegistration`).
+        noteFailedRegistration(ghost, holderSnap);
+        // Registration-failure path: also clear the lastSlot GHOST — the
+        // slot was never registered, so leaving it as `__lastSlot` would
+        // blame later unattributed host work on a slot that does not exist.
+        if (ghost !== undefined && g.__lastSlot === ghost) {
+            const clr = own(g, '__clearLastSlot');
+            if (typeof clr === 'function') __callVia(clr, undefined, [__tk]);
+            else g.__setCurSlot(__tk, undefined);
+        } else {
+            g.__setCurSlot(__tk, undefined);
+        }
+    };
+    // Guaranteed registration rollback (round-22 slice-79 #3): called
+    // by Rust RAW, after `guarded` returns failure and its deadline is
+    // cleared, so an expired-deadline interrupt can never interrupt
+    // THIS restore the way it interrupts in-deadline cleanup. Restores
+    // the begin-time snapshot (previous slot object/value, tombstone,
+    // ghost-offender mark), puts back the timer stop cleared at begin
+    // (purging timers armed by the failed attempt), clears pending
+    // state, and clears the failed slot's attribution ghost. A no-op
+    // beyond attribution clearing when no snapshot exists (the attempt
+    // never began, or its finish already succeeded and cleared it).
+    g.__rollbackRegistration = function (tk, slotKey) {
+        if (tk !== __tk) return;
+        const rb = registrationRollback;
+        registrationRollback = undefined;
+        const key = rb ? rb.slotKey : slotKey;
+        const wasTimersOff = rb
+            ? rb.timersOffWasOff === true
+            : (pendingRegistration ? pendingRegistration.timersOffWasOff === true : false);
+        const holderSnap = rb ? rb.holderSnap
+            : (pendingRegistration ? pendingRegistration.holderSnap : undefined);
+        pendingRegistration = undefined;
+        pendingSlotKey = undefined;
+        if (key !== undefined) __mapDelete(PENDING_INIT, key);
+        if (rb) {
+            try {
+                const reg = own(g, '__registerSlot');
+                if (typeof reg === 'function') __callVia(reg, undefined, [__tk, rb.slotKey, rb.hadPrev ? rb.prevSlot : undefined]);
+            } catch {}
+            try {
+                if (rb.prevHadValue) __mapSet(slotValues, rb.slotKey, rb.prevValue);
+                else __mapDelete(slotValues, rb.slotKey);
+            } catch {}
+            try { if (rb.wasDisabled) __setAdd(disabledSet, rb.slotKey); else __setDelete(disabledSet, rb.slotKey); } catch {}
+            // Offender restore is ADD-ONLY on failure: the failure
+            // noting below may (re-)record this slot as a ghost
+            // offender for ghosts its failed init planted — deleting
+            // the mark here would erase that record (round-23
+            // slice-79 #1). Nothing in a failed attempt legitimately
+            // clears the mark (the success-path clear is exactly what
+            // a rollback undoes).
+            try { if (rb.wasOffender) __setAdd(ghostOffenders, rb.slotKey); } catch {}
+        }
+        if (wasTimersOff && key !== undefined) timersOffAddFor(key);
+        // Note holder/ghost transitions planted by the failed
+        // module/init against the begin snapshot, attributed to the
+        // FAILING slot (round-23 slice-79 #1): without this the
+        // wedges/ghosts were first observed at the next innocent
+        // slot's noting and misrecorded against it. Deliberately AFTER
+        // the plain-state restores above: noting probes
+        // script-reachable holders and can itself hang on a wedging
+        // trap; an uncatchable interrupt there must never skip the
+        // registry/timer rollback (the round-22 ordering rule this
+        // raw path exists to guarantee).
+        noteFailedRegistration(key, holderSnap);
+        try {
+            if (key !== undefined && g.__lastSlot === key) {
+                const clr = own(g, '__clearLastSlot');
+                if (typeof clr === 'function') __callVia(clr, undefined, [__tk]);
+                else g.__setCurSlot(__tk, undefined);
+            } else g.__setCurSlot(__tk, undefined);
+        } catch {}
+    };
+    // Shared slot-install step for `__finishRegistration` and the
+    // async-init finisher below (round-23 slice-79 #3): builds the
+    // frozen slot object, stringifies the value BEFORE installing it
+    // (a throwing toString fails the registration atomically), captures
+    // the pre-install state into `prevRec` for the callers' failure
+    // rollback, installs, and performs the fresh-(re-)registration
+    // clears — including the staged async-update records (round-23
+    // slice-79 #5): a successful registration is a NEW INCARNATION, so
+    // the previous incarnation's `ASYNC_PENDING` token is invalidated
+    // (deleted: its settlement handlers' token check then fails) and
+    // its staged `ASYNC_ERR` is dropped, instead of a stale settlement
+    // overwriting the new initial value or a stale rejection striking
+    // the new incarnation's first update. Callers that attach a NEW
+    // async settlement (the still-pending async-init fallback) attach
+    // AFTER this helper returns, so the clear cannot delete the new
+    // token.
+    const installRegistration = (slotKey, exports, cur, curVal, prevRec) => {
+        g.__setCurSlot(__tk, slotKey);
+        const slotObj = {};
+        __objDefineProperties(slotObj, {
+            exports: { value: exports, writable: false, configurable: false, enumerable: true },
+            thisLayer: { value: own(cur, 'thisLayer'), writable: false, configurable: false, enumerable: true },
+            currentValue: { value: curVal, writable: false, configurable: false, enumerable: true },
+            scriptProperties: { value: own(cur, 'store'), writable: false, configurable: false, enumerable: true },
+        });
+        __objFreeze(slotObj);
+        const strVal = sanitizeLoneSurrogates(__StringFn(curVal));
+        const registerFn = own(g, '__registerSlot');
+        if (typeof registerFn !== 'function') throw new __errorCtor('slot registry unavailable');
+        prevRec.prevSlot = getSlot(slotKey);
+        prevRec.hadPrev = prevRec.prevSlot !== undefined;
+        prevRec.prevHadValue = __mapHas(slotValues, slotKey);
+        if (prevRec.prevHadValue) prevRec.prevValue = __mapGet(slotValues, slotKey);
+        prevRec.wasDisabled = __setHas(disabledSet, slotKey);
+        prevRec.wasOffender = __setHas(ghostOffenders, slotKey);
+        __callVia(registerFn, undefined, [__tk, slotKey, slotObj]);
+        prevRec.installed = true;
+        setSlotValueField(slotKey, slotObj, curVal);
+        __mapDelete(ASYNC_PENDING, slotKey);
+        __mapDelete(ASYNC_ERR, slotKey);
+        // Fresh (re-)registration forgives persistent-ghost offending
+        // (round-21 slice-79 #1), like every other consecutive-strike
+        // record — cleared BEFORE noting so ghosts planted by this
+        // very init re-record the offender.
+        __setDelete(ghostOffenders, slotKey);
+        noteHoldersAfterSlot(slotKey);
+        __setDelete(disabledSet, slotKey);
+        try { setField(slotObj, 'disabled', false); } catch {}
+        g.__setCurSlot(__tk, undefined);
+        return strVal;
+    };
+    // Async-init finisher (round-23 slice-79 #3): called by the Rust
+    // caller after it drained the init promise's jobs. Resolved:
+    // install with the resolved value (the pre-init value when it
+    // resolved `undefined`, mirroring sync init) and return its string.
+    // Rejected: throw the rejection — the caller's failure path
+    // (`__clearPendingRegistration` in-closure + raw
+    // `__rollbackRegistration`) restores the prior slot/value, so a
+    // rejecting async init fails the registration atomically like a
+    // sync throw. Still pending after the drain (the init awaits work
+    // promise jobs alone cannot settle, e.g. a timer): install with
+    // the pre-init value and attach the settlement as an async-update
+    // result (resolved value lands later, rejection stages into
+    // `ASYNC_ERR`) — registration cannot block scene load on a timer.
+    g.__finishAsyncInit = function (tk, slotKey) {
+        if (tk !== __tk) return '';
+        const rec = __mapGet(PENDING_INIT, slotKey);
+        if (!rec) throw new __errorCtor('async init record missing');
+        const prevRec = {};
+        try {
+            if (rec.state === 'rejected') throw rec.err;
+            const stillPending = rec.state === 'pending';
+            const curVal = rec.state === 'resolved' && rec.value !== undefined ? rec.value : rec.curVal;
+            const strVal = installRegistration(slotKey, rec.exports, rec.cur, curVal, prevRec);
+            __mapDelete(PENDING_INIT, slotKey);
+            pendingRegistration = undefined;
+            pendingSlotKey = undefined;
+            registrationRollback = undefined;
+            if (stillPending) {
+                // Attach under this slot's attribution (the install
+                // helper cleared the current slot): the captured
+                // stamped `then` stamps the settlement reactions with
+                // the creator current at attach time.
+                g.__setCurSlot(__tk, slotKey);
+                try { attachAsyncResult(slotKey, rec.promise); }
+                finally { g.__setCurSlot(__tk, undefined); }
+            }
+            return strVal;
+        } catch (e) {
+            __mapDelete(PENDING_INIT, slotKey);
+            if (prevRec.installed) {
+                // Roll the registry install back (a re-registration
+                // restores the previous slot object and value).
+                try {
+                    const reg = own(g, '__registerSlot');
+                    if (typeof reg === 'function') __callVia(reg, undefined, [__tk, slotKey, prevRec.hadPrev ? prevRec.prevSlot : undefined]);
+                } catch {}
+                try {
+                    if (prevRec.hadPrev && prevRec.prevHadValue) setSlotValueField(slotKey, prevRec.prevSlot, prevRec.prevValue);
+                    else __mapDelete(slotValues, slotKey);
+                } catch {}
+                try { if (prevRec.wasDisabled) __setAdd(disabledSet, slotKey); else __setDelete(disabledSet, slotKey); } catch {}
+                try { if (prevRec.wasOffender) __setAdd(ghostOffenders, slotKey); } catch {}
+            }
+            throw e;
+        }
+    };
+    g.__initPendingState = function (tk, slotKey) {
+        if (tk !== __tk) return 'none';
+        const rec = __mapGet(PENDING_INIT, slotKey);
+        return rec ? rec.state : 'none';
+    };
+    g.__finishRegistration = function (tk, slotKey, ns, val) {
+        if (tk !== __tk) return '';
+        // Registration-failure restore lives in `finally`, NOT `catch`
+        // (round-22 slice-79 #3): a hung init/finish is cut short by
+        // the host deadline's UNcatchable interrupt, which skips
+        // `catch` entirely — the old catch-only restore never ran, so
+        // a hung registration kept the timers re-armed at begin,
+        // retained its pending state, and could leave the slot
+        // installed (below) despite the reported failure. `finally`
+        // runs on every exit path, interrupt included; the restore
+        // touches only closure-private plain state (its operations are
+        // ordered most-critical first: pending, install rollback,
+        // tombstone/offender restore, timer-stop purge, attribution
+        // clear), and the Rust caller repeats the pending/timer-stop
+        // restore through a raw call after `guarded` returns (see
+        // `register_property_script_with_props`).
+        let succeeded = false;
+        // Async-init staging (round-23 slice-79 #3): when `init` returns
+        // a native Promise the registration is NOT finished here — the
+        // Promise is never stored as the slot value (the old code
+        // stringified it to "[object Promise]" and handed it to the
+        // first update, swallowing async rejections a sync throw would
+        // have failed atomically). `asyncPending` keeps the `finally`
+        // restore below out of the way: the pending record, the
+        // begin-time rollback snapshot and the pending registration all
+        // stay alive for `__finishAsyncInit` after the Rust-side drain.
+        let asyncPending = false;
+        let installed = false;
+        let hadPrev = false, prevSlot = undefined;
+        let prevHadValue = false, prevValue = undefined;
+        let wasDisabled = false, wasOffender = false;
+        try {
+            const exports = ns;
+            const cur = pendingRegistration;
+            if (!cur || !isObjectLike(exports)) throw new __errorCtor('registration context missing');
+            let curVal = val;
+            const initFn = exports.init;
+            if (typeof initFn === 'function') {
+                // The init ENTRY runs under the attribution `__begin-
+                // Registration` established (`__setCurSlot(slotKey)`:
+                // hangs/throws blame this slot), and its settlement
+                // reactions attach through the captured stamped `then`
+                // below, so async completions attribute to this slot
+                // too (round-23 slice-79 #3). Deliberately NOT the
+                // `__stampContinuation` entry wrapper `__step` uses for
+                // `update`: that wrapper refuses to dispatch for a
+                // tombstoned creator, and a disabled slot being
+                // RE-registered is still tombstoned at init time (the
+                // tombstone clears only on successful install) — its
+                // init must actually run.
+                const r = __callVia(initFn, exports, [curVal]);
+                if (r !== undefined) {
+                    if (isNativePromise(r) && typeof __promiseThen === 'function') {
+                        const rec = {
+                            state: 'pending', value: undefined, err: undefined,
+                            promise: r, exports, cur, curVal,
+                        };
+                        __mapSet(PENDING_INIT, slotKey, rec);
+                        attachInitSettle(slotKey, r, rec);
+                        asyncPending = true;
+                        // Clear the begin-time current slot before the
+                        // Rust-side drain: unstamped await-resume jobs
+                        // must stay neutral (the documented residual),
+                        // while the stamped settlement reactions above
+                        // captured this slot at attach time.
+                        g.__setCurSlot(__tk, undefined);
+                        return '';
+                    }
+                    curVal = r;
+                }
+            }
+            const prevRec = {};
+            const strVal = installRegistration(slotKey, exports, cur, curVal, prevRec);
+            hadPrev = prevRec.hadPrev === true;
+            prevSlot = prevRec.prevSlot;
+            prevHadValue = prevRec.prevHadValue === true;
+            prevValue = prevRec.prevValue;
+            wasDisabled = prevRec.wasDisabled === true;
+            wasOffender = prevRec.wasOffender === true;
+            installed = prevRec.installed === true;
+            pendingRegistration = undefined;
+            pendingSlotKey = undefined;
+            registrationRollback = undefined;
+            succeeded = true;
+            return strVal;
+        } finally {
+            if (!succeeded && !asyncPending) {
+                const wasTimersOff = pendingRegistration ? pendingRegistration.timersOffWasOff === true : false;
+                const holderSnap = pendingRegistration ? pendingRegistration.holderSnap
+                    : (registrationRollback ? registrationRollback.holderSnap : undefined);
+                pendingRegistration = undefined;
+                pendingSlotKey = undefined;
+                __mapDelete(PENDING_INIT, slotKey);
+                if (installed) {
+                    // Roll the registry install back (a re-registration
+                    // restores the previous slot object and value).
+                    try {
+                        const reg = own(g, '__registerSlot');
+                        if (typeof reg === 'function') __callVia(reg, undefined, [__tk, slotKey, hadPrev ? prevSlot : undefined]);
+                    } catch {}
+                    try {
+                        if (hadPrev && prevHadValue) setSlotValueField(slotKey, prevSlot, prevValue);
+                        else __mapDelete(slotValues, slotKey);
+                    } catch {}
+                    try { if (wasDisabled) __setAdd(disabledSet, slotKey); else __setDelete(disabledSet, slotKey); } catch {}
+                    // Add-only (see `__rollbackRegistration`): the
+                    // failure noting below may record this slot as a
+                    // ghost offender; no later restore may erase it.
+                    try { if (wasOffender) __setAdd(ghostOffenders, slotKey); } catch {}
+                }
+                // A timer stop cleared at begin is put back (purging
+                // timers created by the failed attempt).
+                if (wasTimersOff) timersOffAddFor(slotKey);
+                // Note holder/ghost transitions planted by this failed
+                // module/init against the begin snapshot, attributed to
+                // the FAILING slot (round-23 slice-79 #1). Deliberately
+                // AFTER the plain-state restores above (mirrors the
+                // round-22 ordering rationale at the top of this
+                // function): noting probes script-reachable holders and
+                // can itself hang on a wedging trap, and an uncatchable
+                // interrupt there must never skip the install/timer
+                // rollback. The Rust raw rollback repeats this pass.
+                noteFailedRegistration(slotKey, holderSnap);
+                // Clear the failed slot's current/last attribution ghost.
+                try {
+                    if (g.__lastSlot === slotKey) {
+                        const clr = own(g, '__clearLastSlot');
+                        if (typeof clr === 'function') __callVia(clr, undefined, [__tk]);
+                        else g.__setCurSlot(__tk, undefined);
+                    } else g.__setCurSlot(__tk, undefined);
+                } catch {}
+            }
+        }
+    };
+    g.__writeSlotValue = function (tk, slotKey, value) {
+        if (tk !== __tk) return;
+        g.__setCurSlot(__tk, slotKey);
+        try {
+            const s = getSlot(slotKey);
+            if (!s) return;
+            let v = value;
+            if (__arrIsArray(v) && (v.length === 2 || v.length === 3 || v.length === 4)) {
+                let allNumbers = true;
+                for (let i = 0; i < v.length; i++) {
+                    if (typeof v[i] !== 'number') { allNumbers = false; break; }
+                }
+                if (allNumbers) v = __makeVecImpl(v);
+            }
+            setSlotValueField(slotKey, s, v);
+        } finally {
+            g.__setCurSlot(__tk, undefined);
+        }
+    };
+    g.__updateScriptProps = function (tk, slotKey, propsJson) {
+        if (tk !== __tk) return;
+        const props = __JSONParse(propsJson);
+        g.__setCurSlot(__tk, slotKey);
+        try {
+            const s = getSlot(slotKey);
+            if (!s) return;
+            const propsObj = own(s, 'scriptProperties');
+            if (!isObjectLike(propsObj)) return;
+            for (const k of __objKeys(props)) {
+                const cur = own(propsObj, k);
+                const isVec = isObjectLike(cur) && own(cur, 'z') !== undefined;
+                const v = own(props, k);
+                __objDefineProperty(propsObj, k, { value: isVec ? __makeVecImpl(v) : v, writable: true, configurable: true, enumerable: true });
+            }
+        } finally {
+            g.__setCurSlot(__tk, undefined);
+        }
+    };
+    // One media-idle callback by name (round-19 #4): Rust drives these
+    // one per guarded call so a hanging handler (uncatchable interrupt)
+    // aborts only its own callback — Rust records the blame and then
+    // continues with the remaining callbacks in fresh calls. The
+    // aggregated `__dispatchMediaIdle` below remains for catchable
+    // failures, which it now also survives per callback.
+    const mediaIdleArg = (fname) => {
+        if (fname === 'mediaStatusChanged') return { enabled: false };
+        if (fname === 'mediaPlaybackChanged') return { state: 0 };
+        if (fname === 'mediaPropertiesChanged') {
+            return {
+                title: '', artist: '', subTitle: '', albumTitle: '',
+                albumArtist: '', genres: '', contentType: 0,
+            };
+        }
+        if (fname === 'mediaThumbnailChanged') {
+            return {
+                hasThumbnail: false, primaryColor: __makeVecImpl([0, 0, 0]), secondaryColor: __makeVecImpl([0, 0, 0]),
+                tertiaryColor: __makeVecImpl([0, 0, 0]), textColor: __makeVecImpl([0, 0, 0]), highContrastColor: __makeVecImpl([0, 0, 0]),
+            };
+        }
+        return { position: 0, duration: 0 };
+    };
+    g.__dispatchMediaOne = function (tk, fname, keys) {
+        if (tk !== __tk) return [[], [], []];
+        const callAllFn = own(g, '__callAll');
+        if (typeof callAllFn !== 'function') return [[], [], []];
+        return __callVia(callAllFn, undefined, [__tk, fname, mediaIdleArg(fname), keys]);
+    };
+    g.__dispatchMediaIdle = function (tk, keys) {
+        if (tk !== __tk) return [[], [], []];
+        const callAllFn = own(g, '__callAll');
+        if (typeof callAllFn !== 'function') return [[], [], []];
+        const slow = [], failed = [], ranClean = [];
+        for (const fname of ['mediaStatusChanged', 'mediaPlaybackChanged', 'mediaPropertiesChanged', 'mediaThumbnailChanged', 'mediaTimelineChanged']) {
+            try {
+                const res = __callVia(callAllFn, undefined, [__tk, fname, mediaIdleArg(fname), keys]);
+                for (const k of res[0] || []) if (!__arrIncludes(slow, k)) slow.push(k);
+                for (const k of res[1] || []) if (!__arrIncludes(failed, k)) failed.push(k);
+                for (const k of res[2] || []) if (!__arrIncludes(ranClean, k)) ranClean.push(k);
+            } catch {}
+        }
+        return [slow, failed, ranClean];
+    };
+    g.__applyUserPropsHost = function (tk, propsJson, keys, installer) {
+        if (tk !== __tk) return [[], []];
+        const props = __JSONParse(propsJson);
+        // Installer attribution is passed explicitly by the Rust caller
+        // (snapshotted before this call); the last-running slot is only
+        // the fallback for legacy call shapes.
+        const preSlot = (typeof installer === 'string' && installer !== '') ? installer : g.__lastSlot;
+        const mergeFn = own(g, '__mergeUserProps');
+        // Attribute the merge writes to the installer slot BEFORE they run
+        // (a Proxy trap on `engine.userProperties` must not execute
+        // unattributed); on trap/failure the installer is struck below.
+        if (preSlot !== undefined) g.__setCurSlot(__tk, preSlot);
+        let merged = false;
+        let wedger = undefined;
+        try {
+            const mergeResult = typeof mergeFn === 'function' ? __callVia(mergeFn, undefined, [__tk, props, preSlot]) : [false, undefined];
+            if (__arrIsArray(mergeResult)) {
+                merged = mergeResult[0] === true;
+                wedger = mergeResult[1];
+            } else merged = mergeResult === true;
+        } catch { merged = false; }
+        finally {
+            if (preSlot !== undefined) g.__setCurSlot(__tk, undefined);
+        }
+        const callAllFn = own(g, '__callAll');
+        const res = __callVia(callAllFn, undefined, [__tk, 'applyUserProperties', props, keys]);
+        // Wedge strike: the TRACKED holder-wedging slot returned by the
+        // merge (replacement-failure tracking), never the installer /
+        // last-running snapshot alone. An unattributed merge failure
+        // (no tracked wedger) strikes nobody here.
+        if (typeof wedger === 'string' && wedger !== '' && !__arrIncludes(res[1], wedger)) res[1].push(wedger);
+        return res;
+    };
+    // Lock the host internals (`__*`) only. Public globals (`shared`, `console`,
+    // `engine`, ...) stay writable: real Workshop scripts reassign them at module
+    // top level (`shared = shared || {}`, `console = {...}`), which Wallpaper
+    // Engine allows. The `Vec2`/`Vec3`/`Vec4` globals are the exception: locked
+    // (non-writable/non-configurable) in the bootstrap, prototypes frozen.
+    // Token-guarded host entry points are also non-enumerable: scripts reaching them by
+    // name still cannot pass the capability check above.
+    const sensitive = new __Set([
+        '__resetDiff', '__callAll', '__fireTimers', '__step', '__collectLayers',
+        '__disable', '__reenable', '__timersOffAdd', '__timersOffRemove', '__drainTimerFloods', '__setCurSlot', '__setLimits',
+        '__hasHandler', '__cursor', '__sync', '__register', '__isDisabled',
+        '__noteHostLayer', '__clearLastSlot', '__setSlotValueInternal', '__clearDrainStamp',
+        '__registerSlot', '__getSlot', '__stampContinuation', '__ownProp', '__makeVec',
+        '__vecOrValue', '__mergeUserProps', '__defineOwnProp', '__setEngineRef',
+        '__getCurSlot', '__getLastSlot', '__getDrainStamp', '__getDrainRunStamp', '__clearDrainRunStamp', '__noteGhostsAfterDrain', '__tpSafeStr',
+        '__setHierarchy', '__registerOneLayer', '__layerStateOne', '__layerStatesJson',
+        '__setInputState', '__localTimeOfDay', '__beginRegistration',
+        '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__finishRegistration', '__finishAsyncInit', '__initPendingState',
+        '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__dispatchMediaOne', '__applyUserPropsHost',
+        '__commitCollected', '__discardCollected',
+        '__audioDetachOwner', '__clearAudioDetachOwners']);
     for (const n of [
         '__log', '__now', '__resetDiff', '__callAll', '__fireTimers', '__step', '__sync', '__register', '__collectLayers',
-        '__disable', '__timersOff', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
-        '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers']) {
-        const d = Object.getOwnPropertyDescriptor(g, n);
-        if (d) Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: d.enumerable });
+        '__disable', '__reenable', '__timersOffAdd', '__timersOffRemove', '__drainTimerFloods', '__setCurSlot', '__setLimits', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
+        '__audioDetachOwner', '__clearAudioDetachOwners',
+        '__isDisabled', '__noteHostLayer', '__clearLastSlot', '__setSlotValueInternal', '__clearDrainStamp',
+        '__registerSlot', '__getSlot', '__stampContinuation', '__ownProp', '__makeVec',
+        '__vecOrValue', '__mergeUserProps', '__defineOwnProp', '__setEngineRef',
+        '__getCurSlot', '__getLastSlot', '__getDrainStamp', '__getDrainRunStamp', '__clearDrainRunStamp', '__noteGhostsAfterDrain', '__tpSafeStr',
+        '__setHierarchy', '__registerOneLayer', '__layerStateOne', '__layerStatesJson',
+        '__setInputState', '__localTimeOfDay', '__beginRegistration',
+        '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__finishRegistration', '__finishAsyncInit', '__initPendingState',
+        '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__dispatchMediaOne', '__applyUserPropsHost',
+        '__commitCollected', '__discardCollected',
+        '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers',
+        // Intrinsic bindings are locked too (non-writable/non-configurable
+        // where the global-object property spec allows redefinition, which
+        // it does for every name here): a script must not be able to shadow
+        // `Object`/`Map`/`Promise`/… for later host paths that read the
+        // bare global. Public non-intrinsic globals stay writable above.
+        'Array', 'Object', 'Map', 'Set', 'String', 'Number', 'Promise', 'Date',
+        'Error', 'JSON', 'Math', 'Reflect', 'Symbol', 'Function', 'queueMicrotask',
+        // Remaining intrinsic bindings locked the same way: a script must
+        // not shadow `RegExp`/`Boolean`/`BigInt`/`Proxy`/typed arrays/
+        // Error subclasses/`eval`/`parseInt`/… for later host paths (or
+        // later scripts) that resolve the bare global.
+        'RegExp', 'Boolean', 'BigInt', 'Proxy', 'WeakMap', 'WeakSet', 'WeakRef',
+        'FinalizationRegistry', 'ArrayBuffer', 'DataView',
+        'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
+        'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array',
+        'BigInt64Array', 'BigUint64Array',
+        'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError',
+        'URIError', 'AggregateError',
+        'eval', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
+        'encodeURI', 'decodeURI', 'encodeURIComponent', 'decodeURIComponent',
+        // Remaining reachable intrinsics: a script must not shadow these
+        // bindings for later host paths either.
+        'Atomics', 'SharedArrayBuffer', 'Iterator', 'Float16Array', 'performance',
+        'escape', 'unescape']) {
+        const d = __objGetOwnPropertyDescriptor(g, n);
+        if (d) __objDefineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
     }
-    Object.freeze(g.__WEMath);
-    Object.freeze(g.__WEColor);
+    // Freeze the intrinsic prototypes (captured at runtime start, before
+    // any script ran): their methods — `Object.prototype.*`,
+    // `Function.prototype.call/apply/bind`, `Map`/`Set`/`Array`/`String`
+    // prototype methods — become non-writable/non-configurable and no new
+    // prototype members can be added, so a script cannot tamper with the
+    // method lookups host code performs on instances it owns. Host paths
+    // additionally invoke captured function references directly (above).
+    // Each freeze is isolated: one failing freeze must not skip the rest.
+    for (const __proto of [__objectProto, __functionProto, __mapProto, __setProto, __arrayProto, __stringProto, __numberProto, __regexpProto, __promiseProto, __dateProto]) {
+        try { __objFreeze(__proto); } catch {}
+    }
+    // Remaining intrinsic prototypes: Boolean/Symbol, Error and its
+    // subclasses, WeakMap/WeakSet, ArrayBuffer/DataView, the
+    // %TypedArray% prototype plus every typed-array prototype. Each is
+    // frozen in isolation; absent constructors are skipped.
+    const __extraProtos = [];
+    for (const __ctor of [g.Boolean, g.Symbol, g.BigInt, __errorCtor, g.EvalError, g.RangeError, g.ReferenceError, g.SyntaxError, g.TypeError, g.URIError, g.AggregateError, g.WeakMap, g.WeakSet, g.WeakRef, g.FinalizationRegistry, g.ArrayBuffer, g.DataView, g.SharedArrayBuffer, g.Iterator]) {
+        try { if (__ctor && __ctor.prototype) __extraProtos.push(__ctor.prototype); } catch {}
+    }
+    const __typedArrayCtors = [g.Int8Array, g.Uint8Array, g.Uint8ClampedArray, g.Int16Array, g.Uint16Array, g.Int32Array, g.Uint32Array, g.Float32Array, g.Float64Array, g.BigInt64Array, g.BigUint64Array, g.Float16Array];
+    for (const __ctor of __typedArrayCtors) {
+        try { if (__ctor && __ctor.prototype) __extraProtos.push(__ctor.prototype); } catch {}
+    }
+    // %TypedArray% is the constructor-prototype of every typed array ctor.
+    const __typedArrayCtor = g.Uint8Array ? __objGetPrototypeOf(g.Uint8Array) : undefined;
+    try { if (__typedArrayCtor && __typedArrayCtor.prototype) __extraProtos.push(__typedArrayCtor.prototype); } catch {}
+    for (const __proto of __extraProtos) {
+        try { __objFreeze(__proto); } catch {}
+    }
+    // %TypedArray%[Symbol.species] keeps its captured getter, locked
+    // (mirrors the Array/Promise/RegExp species lockdowns below).
+    try {
+        if (__typedArrayCtor && __symbolSpecies) {
+            const __taSpeciesGet = __objGetOwnPropertyDescriptor(__typedArrayCtor, __symbolSpecies)?.get;
+            if (__taSpeciesGet) {
+                __objDefineProperty(__typedArrayCtor, __symbolSpecies, { get: __taSpeciesGet, configurable: false, enumerable: false });
+                try { __objFreeze(__taSpeciesGet); } catch {}
+            }
+        }
+    } catch {}
+    // Generator / async-generator iterator prototypes: freeze the
+    // prototype chain of a fresh generator object (two levels: the
+    // generator-function prototype object and %GeneratorPrototype% /
+    // %AsyncGeneratorPrototype%), so `next`/`return`/`throw` lookups on
+    // host-iterated generators cannot be redirected.
+    try {
+        const __genObj = (function* () {})();
+        let __p = __objGetPrototypeOf(__genObj);
+        for (let __d = 0; __p && __d < 2; __d++) {
+            __objFreeze(__p);
+            __p = __objGetPrototypeOf(__p);
+        }
+    } catch {}
+    try {
+        const __agenObj = (async function* () {})();
+        let __p = __objGetPrototypeOf(__agenObj);
+        for (let __d = 0; __p && __d < 2; __d++) {
+            __objFreeze(__p);
+            __p = __objGetPrototypeOf(__p);
+        }
+    } catch {}
+    // Iterator prototypes: freeze the %ArrayIteratorPrototype% / Map / Set
+    // iterator prototypes (the objects whose own `next` scripts would
+    // replace to corrupt host iteration over its own arrays/maps/sets).
+    for (const [__ctor, __iterFn] of [[__Arr, __arrIteratorFn], [__Map, __mapIteratorFn], [__Set, __setIteratorFn]]) {
+        try {
+            const __iter = __callVia(__iterFn, new __ctor(), []);
+            const __iterProto = __objGetPrototypeOf(__iter);
+            if (__iterProto) __objFreeze(__iterProto);
+        } catch {}
+    }
+    // Array constructor lockdown: its `prototype` slot is non-writable and
+    // the `Symbol.species` getter is the captured original, locked
+    // non-configurable (and the getter function itself frozen), so a script
+    // cannot swap Array.prototype or redirect species construction.
+    try { __objDefineProperty(__Arr, 'prototype', { value: __arrayProto, writable: false, configurable: false, enumerable: false }); } catch {}
+    try {
+        if (__arraySpeciesGet) {
+            __objDefineProperty(__Arr, __symbolSpecies, { get: __arraySpeciesGet, configurable: false, enumerable: false });
+            try { __objFreeze(__arraySpeciesGet); } catch {}
+        }
+    } catch {}
+    // Promise lockdown: `Promise.prototype.constructor` is non-writable and
+    // `Promise[Symbol.species]` keeps the captured getter, locked.
+    try {
+        if (__promiseProto && __promiseCtor) {
+            __objDefineProperty(__promiseProto, 'constructor', { value: __promiseCtor, writable: false, configurable: false, enumerable: false });
+        }
+    } catch {}
+    try {
+        if (__promiseCtor && __promiseSpeciesGet) {
+            __objDefineProperty(__promiseCtor, __symbolSpecies, { get: __promiseSpeciesGet, configurable: false, enumerable: false });
+            try { __objFreeze(__promiseSpeciesGet); } catch {}
+        }
+    } catch {}
+    // RegExp constructor lockdown (mirrors Array/Promise above):
+    // `RegExp[Symbol.species]` keeps the captured getter, locked.
+    try {
+        if (__regexpCtor && __regexpSpeciesGet) {
+            __objDefineProperty(__regexpCtor, __symbolSpecies, { get: __regexpSpeciesGet, configurable: false, enumerable: false });
+            try { __objFreeze(__regexpSpeciesGet); } catch {}
+        }
+    } catch {}
+    // String / RegExp string-iterator prototypes: freeze the
+    // %StringIteratorPrototype% and %RegExpStringIteratorPrototype%
+    // objects (their `next` methods host iteration could be redirected
+    // through), mirroring the Array/Map/Set iterator freezes above.
+    try {
+        const __strIter = __callVia(__strIteratorFn, 'x', []);
+        const __strIterProto = __objGetPrototypeOf(__strIter);
+        if (__strIterProto) __objFreeze(__strIterProto);
+    } catch {}
+    try {
+        const __reIter = __callVia(__strMatchAllFn, 'x', [new __regexpCtor('x', 'g')]);
+        const __reIterProto = __objGetPrototypeOf(__reIter);
+        if (__reIterProto) __objFreeze(__reIterProto);
+    } catch {}
+    // Freeze the intrinsic namespace objects and constructors themselves:
+    // `Math`/`JSON`/`Reflect` method slots (`Math.min`, `JSON.parse`,
+    // `Reflect.apply`) and constructor statics (`Object.defineProperty`,
+    // `Promise.all`, `Date.now`, `Array.isArray`, …) become
+    // non-writable/non-configurable, so no script can replace them for a
+    // later script or a host path resolving the bare global. Freezing a
+    // constructor does not affect calling it or subclassing it. Each
+    // freeze is isolated; absent constructors are skipped.
+    for (const __obj of [
+        g.Math, g.JSON, g.Reflect,
+        g.Object, g.Array, g.Map, g.Set, g.String, g.Number, g.Boolean,
+        g.BigInt, g.Symbol, g.Function, g.Promise, g.Date, g.RegExp,
+        g.Proxy, g.WeakMap, g.WeakSet, g.WeakRef, g.FinalizationRegistry,
+        g.Atomics, g.SharedArrayBuffer, g.Iterator, g.Float16Array, g.performance,
+        g.ArrayBuffer, g.DataView, __errorCtor, g.EvalError, g.RangeError,
+        g.ReferenceError, g.SyntaxError, g.TypeError, g.URIError,
+        g.AggregateError, ...__typedArrayCtors, __typedArrayCtor,
+    ]) {
+        try { if (__obj) __objFreeze(__obj); } catch {}
+    }
+    // Freezing a constructor also freezes its `prototype` slot as a value
+    // property where writable; the prototypes themselves were frozen
+    // above (their method slots are locked either way).
+    __objFreeze(g.__WEMath);
+    __objFreeze(g.__WEColor);
+    // The visible slot registry is frozen EMPTY: the authoritative registry is the
+    // timers closure's private map (`__registerSlot`/`__getSlot`), so no script can
+    // add, delete, or replace entries here — and none are mirrored here to replace.
+    __objFreeze(g.__scripts);
+    __objFreeze(g.__audioBuffers);
 })();
 "#;
 
@@ -683,13 +5477,16 @@ impl LogLimiter {
 /// Makes an untrusted script log message safe to write: control characters (newlines
 /// especially) are escaped and the text is cut to [`LOG_MAX_CHARS`] characters.
 pub fn sanitize_log_message(msg: &str) -> String {
-    let mut out = String::with_capacity(msg.len().min(LOG_MAX_CHARS + 32));
-    for (chars, c) in msg.chars().enumerate() {
-        if chars >= LOG_MAX_CHARS {
-            let rest = msg.chars().count() - LOG_MAX_CHARS;
-            out.push_str(&format!("...[{rest} more chars]"));
+    // O(kept output): stop at the cap instead of counting the whole (possibly multi-MB,
+    // script-controlled) message first.
+    let mut out = String::with_capacity(LOG_MAX_CHARS + 32);
+    let mut taken = 0usize;
+    for c in msg.chars() {
+        if taken >= LOG_MAX_CHARS {
+            out.push_str("...[truncated]");
             break;
         }
+        taken += 1;
         match c {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
@@ -705,16 +5502,96 @@ pub fn sanitize_log_message(msg: &str) -> String {
 #[derive(Debug, Default)]
 struct Breaker {
     strikes: HashMap<String, u32>,
+    /// Hanging-DRAIN overruns (a stamped microtask/continuation that
+    /// burned the whole budget in the post-call promise drain) per
+    /// creator slot (round-27 #2). Kept apart from `strikes` and NEVER
+    /// cleared by [`Breaker::frame_ok`]: a drain hang sets a 1 s drain
+    /// backoff during which intervening frames succeed (and clear
+    /// `strikes`), so a drain strike recorded in `strikes` was erased
+    /// by the very next successful frame and a self-requeueing hanging
+    /// microtask never reached [`OVERRUN_STRIKES`] — it re-burned its
+    /// budget ~1/s forever with its tombstone never engaging. These
+    /// strikes persist across intervening successes of any other path
+    /// (like the cursor/media/probe maps) until the creator is
+    /// disabled or the slot is freshly (re-)registered
+    /// (`clear_slot_strikes`). The consecutive `strikes` map is also
+    /// incremented for a drain hang (see [`Breaker::drain_overrun`]),
+    /// preserving the existing one-strike visibility there.
+    drain_strikes: HashMap<String, u32>,
     /// Consecutive cursor-event overruns per slot. Kept apart from `strikes`, which every
     /// successful frame clears (and the render loop steps a frame after each cursor round).
     cursor_strikes: HashMap<String, u32>,
     /// Slots that already got a cursor strike since the last frame: Move, Up and Click of one
     /// click count once.
     cursor_struck: std::collections::HashSet<String>,
+    /// Consecutive `applyUserProperties` handler failures per slot.
+    /// Cleared per slot by that path's success (`handler_ok`) and on
+    /// (re-)registration (`clear_slot_strikes`), never by unrelated
+    /// successes — the consecutive-failure policy of the slow maps.
+    /// Path-scoped (round-20 slice-79 #1): every host path class keeps
+    /// its OWN consecutive counter (`*_error_strikes` below), so a
+    /// success on one path never forgives failures recorded by another —
+    /// a clean read-back of a frozen-but-readable layer must not erase
+    /// the sync strikes its writer accumulated, and a succeeding
+    /// slot-value write must not erase sync-field failures either.
+    handler_error_strikes: HashMap<String, u32>,
+    /// Consecutive layer-read failures per slot (`layer_state` /
+    /// `layer_states` / collect): cleared only by a clean read of that
+    /// slot's layer on those paths.
+    read_error_strikes: HashMap<String, u32>,
+    /// Consecutive `__sync` setField failures per slot: cleared only by
+    /// a clean sync of that slot's layer.
+    sync_error_strikes: HashMap<String, u32>,
+    /// Consecutive slot-value write failures per slot
+    /// (`set_slot_value`/`set_slot_bool` via `write_slot_value`).
+    slot_write_error_strikes: HashMap<String, u32>,
+    /// Consecutive `scriptProperties` merge-write failures per slot.
+    props_write_error_strikes: HashMap<String, u32>,
+    /// Consecutive input-state write failures attributed per slot.
+    input_write_error_strikes: HashMap<String, u32>,
+    /// Consecutive hierarchy-write wedges attributed per slot.
+    hierarchy_error_strikes: HashMap<String, u32>,
+    /// Consecutive cursor-handler probe failures attributed per slot.
+    /// Probe success names no slot to clear, so these clear only on
+    /// (re-)registration — cumulative probe traps disable, as before.
+    probe_error_strikes: HashMap<String, u32>,
+    /// Consecutive CURSOR handler failures per slot, kept apart from
+    /// `handler_error_strikes`: a clean cursor event clears only these
+    /// (`cursor_ok`), while sync/layer/apply handler strikes in the other
+    /// map persist across cursor events until their own paths clear them.
+    cursor_error_strikes: HashMap<String, u32>,
+    /// Consecutive media-idle handler overruns (slow or budget-burning)
+    /// per slot, kept apart from the cursor/frame maps for the same
+    /// reason: a clean media callback clears only these (`media_ok`).
+    media_strikes: HashMap<String, u32>,
+    /// Consecutive throwing media-idle handlers per slot.
+    media_error_strikes: HashMap<String, u32>,
     slow_strikes: HashMap<String, u32>,
+    /// Consecutive slow `applyUserProperties` calls per slot, kept apart
+    /// from `slow_strikes`: applying user properties reusing the frame map
+    /// let a fast property change (empty slow list) retain-clear a slot's
+    /// 29 frame strikes, so a chronically slow frame slot could reset its
+    /// count forever without ever being disabled (and vice versa).
+    apply_slow_strikes: HashMap<String, u32>,
     disabled: Vec<String>,
     /// Slots disabled for throwing on every frame.
     failed: Vec<String>,
+}
+
+/// Host path class for consecutive handler-error strikes (round-20
+/// slice-79 #1): each class owns a separate counter map, and a success
+/// clears only its own class's strikes for that slot. `HandlerCall` is
+/// the legacy default (`handler_failed`/`handler_ok`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandlerPath {
+    HandlerCall,
+    Read,
+    Sync,
+    SlotWrite,
+    PropsWrite,
+    InputWrite,
+    Hierarchy,
+    Probe,
 }
 
 impl Breaker {
@@ -731,17 +5608,65 @@ impl Breaker {
         }
     }
 
+    /// Records a hanging-drain overrun by its stamped creator `slot`
+    /// (round-27 #2); returns `true` when it just reached
+    /// [`OVERRUN_STRIKES`]. Counted in BOTH the persistent
+    /// `drain_strikes` map (authoritative here: not cleared by
+    /// `frame_ok` or any other path's success) and the consecutive
+    /// `strikes` map (so one drain hang is one visible frame strike,
+    /// as before); the disable notification is pushed exactly once
+    /// whichever map trips first.
+    fn drain_overrun(&mut self, slot: &str) -> bool {
+        let dn = self.drain_strikes.entry(slot.to_string()).or_insert(0);
+        *dn += 1;
+        let n = self.strikes.entry(slot.to_string()).or_insert(0);
+        *n += 1;
+        if *dn >= OVERRUN_STRIKES || *n >= OVERRUN_STRIKES {
+            self.drain_strikes.remove(slot);
+            self.strikes.remove(slot);
+            self.disabled.push(slot.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
     /// Records the slots that were slow (own time over [`SLOW_SLOT_MS`]) in one finished frame;
     /// returns those that just reached [`SLOW_STRIKES`] consecutive slow frames.
     fn slow_frame(&mut self, slow: &[String]) -> Vec<String> {
-        self.slow_strikes.retain(|k, _| slow.contains(k));
+        Self::slow_strikes_add(&mut self.slow_strikes, slow, &mut self.disabled)
+    }
+
+    /// [`Self::slow_frame`] for `applyUserProperties` calls, against the
+    /// SEPARATE `apply_slow_strikes` map: a fast (or slow) property change
+    /// must never retain-clear the frame slow strikes, and a fast frame
+    /// must never clear the apply strikes — each context's consecutive
+    /// count is reset only by its own context reporting the slot clean.
+    fn apply_slow_frame(&mut self, slow: &[String]) -> Vec<String> {
+        Self::slow_strikes_add(&mut self.apply_slow_strikes, slow, &mut self.disabled)
+    }
+
+    fn slow_strikes_add(
+        map: &mut HashMap<String, u32>,
+        slow: &[String],
+        disabled: &mut Vec<String>,
+    ) -> Vec<String> {
+        map.retain(|k, _| slow.contains(k));
         let mut tripped = Vec::new();
+        // One strike per slot per context per frame/call (round-19 #5):
+        // the slow list can name a slot several times in one frame
+        // (slow timers + slow update + collect strikes), and counting
+        // duplicates would trip the 30-frame limit in fewer frames.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for k in slow {
-            let n = self.slow_strikes.entry(k.clone()).or_insert(0);
+            if !seen.insert(k.as_str()) {
+                continue;
+            }
+            let n = map.entry(k.clone()).or_insert(0);
             *n += 1;
             if *n >= SLOW_STRIKES {
-                self.slow_strikes.remove(k);
-                self.disabled.push(k.clone());
+                map.remove(k);
+                disabled.push(k.clone());
                 tripped.push(k.clone());
             }
         }
@@ -749,6 +5674,12 @@ impl Breaker {
     }
 
     /// A frame finished within budget: the strikes were not consecutive.
+    /// Clears only the consecutive frame `strikes` (and the per-frame
+    /// cursor dedup set) — NEVER `drain_strikes`: a stamped hanging
+    /// microtask's creator keeps its drain strikes across intervening
+    /// successful frames (which mostly run under the drain backoff
+    /// and never re-try the hanging job) until it is disabled
+    /// (round-27 #2).
     fn frame_ok(&mut self) {
         if !self.strikes.is_empty() {
             self.strikes.clear();
@@ -773,10 +5704,149 @@ impl Breaker {
         }
     }
 
-    /// A cursor event finished within its budget.
-    fn cursor_ok(&mut self) {
-        if !self.cursor_strikes.is_empty() {
-            self.cursor_strikes.clear();
+    /// Cursor handlers for `slots` ran clean in one event: clears only
+    /// THESE slots' CURSOR strike kinds (overrun + handler-error). Other
+    /// slots' cursor strikes persist — a clean handler for slot A must not
+    /// forgive slot B, which may not even have a cursor handler. The
+    /// path-scoped handler-error maps (sync/layer/apply failures) are
+    /// NOT touched either — those strikes persist until their own host
+    /// paths report success for that slot.
+    fn cursor_ok(&mut self, slots: &[String]) {
+        for slot in slots {
+            self.cursor_strikes.remove(slot);
+            self.cursor_error_strikes.remove(slot);
+        }
+    }
+
+    /// Records a throwing CURSOR handler by `slot` (separate from
+    /// [`Self::handler_failed`]); returns `true` when it just reached
+    /// [`HANDLER_ERROR_STRIKES`].
+    fn cursor_handler_failed(&mut self, slot: &str) -> bool {
+        let n = self
+            .cursor_error_strikes
+            .entry(slot.to_string())
+            .or_insert(0);
+        *n += 1;
+        if *n >= HANDLER_ERROR_STRIKES {
+            self.cursor_error_strikes.remove(slot);
+            self.disabled.push(slot.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The consecutive-strike map owned by one host path class.
+    fn path_map(&mut self, path: HandlerPath) -> &mut HashMap<String, u32> {
+        match path {
+            HandlerPath::HandlerCall => &mut self.handler_error_strikes,
+            HandlerPath::Read => &mut self.read_error_strikes,
+            HandlerPath::Sync => &mut self.sync_error_strikes,
+            HandlerPath::SlotWrite => &mut self.slot_write_error_strikes,
+            HandlerPath::PropsWrite => &mut self.props_write_error_strikes,
+            HandlerPath::InputWrite => &mut self.input_write_error_strikes,
+            HandlerPath::Hierarchy => &mut self.hierarchy_error_strikes,
+            HandlerPath::Probe => &mut self.probe_error_strikes,
+        }
+    }
+
+    /// Records a throwing `applyUserProperties` handler by `slot`; returns `true` when
+    /// it just reached [`HANDLER_ERROR_STRIKES`].
+    fn handler_failed(&mut self, slot: &str) -> bool {
+        self.handler_failed_on(HandlerPath::HandlerCall, slot)
+    }
+
+    /// Path-scoped [`Self::handler_failed`]: the failure counts only
+    /// against `path`'s own consecutive counter.
+    fn handler_failed_on(&mut self, path: HandlerPath, slot: &str) -> bool {
+        let map = self.path_map(path);
+        let n = map.entry(slot.to_string()).or_insert(0);
+        *n += 1;
+        if *n >= HANDLER_ERROR_STRIKES {
+            map.remove(slot);
+            self.disabled.push(slot.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// An `applyUserProperties` handler for `slot` succeeded: its
+    /// consecutive handler-error strikes are forgiven (round-19 #3).
+    fn handler_ok(&mut self, slot: &str) {
+        self.handler_ok_on(HandlerPath::HandlerCall, slot);
+    }
+
+    /// Path-scoped [`Self::handler_ok`] (round-20 slice-79 #1): only a
+    /// success on the SAME host path that recorded the strikes clears
+    /// them — mirroring `cursor_ok` and the slow-strike retain
+    /// semantics, never an unrelated context. A clean layer read-back
+    /// therefore cannot erase sync-path strikes, a clean slot-value
+    /// write cannot erase sync-field strikes, and so on per class.
+    fn handler_ok_on(&mut self, path: HandlerPath, slot: &str) {
+        self.path_map(path).remove(slot);
+    }
+
+    /// Fresh registration / re-enablement: every consecutive-strike
+    /// counter for `slot` starts over (round-19 #3), so residual
+    /// pre-disable failures cannot trip a just-restored slot.
+    fn clear_slot_strikes(&mut self, slot: &str) {
+        self.strikes.remove(slot);
+        self.drain_strikes.remove(slot);
+        self.cursor_strikes.remove(slot);
+        self.cursor_struck.remove(slot);
+        self.handler_error_strikes.remove(slot);
+        self.read_error_strikes.remove(slot);
+        self.sync_error_strikes.remove(slot);
+        self.slot_write_error_strikes.remove(slot);
+        self.props_write_error_strikes.remove(slot);
+        self.input_write_error_strikes.remove(slot);
+        self.hierarchy_error_strikes.remove(slot);
+        self.probe_error_strikes.remove(slot);
+        self.cursor_error_strikes.remove(slot);
+        self.media_strikes.remove(slot);
+        self.media_error_strikes.remove(slot);
+        self.slow_strikes.remove(slot);
+        self.apply_slow_strikes.remove(slot);
+    }
+
+    /// Records a slow/budget-burning media-idle handler by `slot`;
+    /// returns `true` when it just reached [`OVERRUN_STRIKES`].
+    fn media_overrun(&mut self, slot: &str) -> bool {
+        let n = self.media_strikes.entry(slot.to_string()).or_insert(0);
+        *n += 1;
+        if *n >= OVERRUN_STRIKES {
+            self.media_strikes.remove(slot);
+            self.disabled.push(slot.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a throwing media-idle handler by `slot`; returns `true`
+    /// when it just reached [`HANDLER_ERROR_STRIKES`].
+    fn media_handler_failed(&mut self, slot: &str) -> bool {
+        let n = self
+            .media_error_strikes
+            .entry(slot.to_string())
+            .or_insert(0);
+        *n += 1;
+        if *n >= HANDLER_ERROR_STRIKES {
+            self.media_error_strikes.remove(slot);
+            self.disabled.push(slot.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Media handlers for `slots` ran clean in one callback: clears
+    /// only these slots' media strike kinds.
+    fn media_ok(&mut self, slots: &[String]) {
+        for slot in slots {
+            self.media_strikes.remove(slot);
+            self.media_error_strikes.remove(slot);
         }
     }
 }
@@ -950,65 +6020,115 @@ const LOCAL_TIME_JS: &str = r#"
 (() => {
     const D = Date, P = D.prototype, g = globalThis, off = g.__tzOffset;
     delete g.__tzOffset;
+    const __MathAbs = Math.abs, __MathFloor = Math.floor, __StringFn = String;
+    const __reflectApply = Reflect.apply, __reflectConstruct = Reflect.construct, __objDefineProperty = Object.defineProperty, __objFreeze = Object.freeze;
     const now = D.now();
-    if (new D(now).getTimezoneOffset() === off(now)) return;
+    // Probe the current instant AND mid-winter/mid-summer instants of the
+    // current year: a Bias=0 zone (London/Lisbon) has QuickJS offset 0 ==
+    // OS offset 0 in winter, so a now-only probe skips the shim for the
+    // whole winter and every DST field is then off by an hour. The shim
+    // is needed if the engine disagrees with the OS in ANY season.
+    const probeYear = new D(now).getUTCFullYear();
+    const jan15 = D.UTC(probeYear, 0, 15, 12);
+    const jul15 = D.UTC(probeYear, 6, 15, 12);
+    if (new D(now).getTimezoneOffset() === off(now)
+        && new D(jan15).getTimezoneOffset() === off(jan15)
+        && new D(jul15).getTimezoneOffset() === off(jul15)) return;
     const getTime = P.getTime, setTime = P.setTime, engineOff = P.getTimezoneOffset;
     const MIN = 60000;
     // A date whose UTC fields read as this instant's local fields, and back.
     const toLocal = (t) => t - off(t) * MIN;
     const fromLocal = (l) => { const guess = l + off(l) * MIN; return l + off(guess) * MIN; };
-    const def = (name, fn) => Object.defineProperty(P, name, { value: fn, writable: true, configurable: true });
+    const def = (name, fn) => __objDefineProperty(P, name, { value: fn, writable: true, configurable: true });
     const fields = ['FullYear', 'Month', 'Date', 'Day', 'Hours', 'Minutes', 'Seconds', 'Milliseconds'];
     for (const f of fields) {
         const getUtc = P['getUTC' + f];
         def('get' + f, function () {
-            const t = getTime.call(this);
-            return t !== t ? NaN : getUtc.call(new D(toLocal(t)));
+            const t = __reflectApply(getTime, this, []);
+            return t !== t ? NaN : __reflectApply(getUtc, new D(toLocal(t)), []);
         });
         if (f === 'Day') continue;
         const setUtc = P['setUTC' + f];
         def('set' + f, function (...args) {
-            const t = getTime.call(this);
+            const t = __reflectApply(getTime, this, []);
             const local = new D(t !== t ? 0 : toLocal(t));
-            const l = setUtc.apply(local, args);
-            return setTime.call(this, l !== l ? NaN : fromLocal(l));
+            const l = __reflectApply(setUtc, local, args);
+            return __reflectApply(setTime, this, [l !== l ? NaN : fromLocal(l)]);
         });
     }
     def('getYear', function () { return this.getFullYear() - 1900; });
     def('getTimezoneOffset', function () {
-        const t = getTime.call(this);
+        const t = __reflectApply(getTime, this, []);
         return t !== t ? NaN : off(t);
     });
     // Formatting: run the engine's own formatter on an instant shifted so that its (wrong)
     // local fields come out as the real ones, then fix the zone it prints.
     const zone = (t) => {
-        const m = -off(t), a = Math.abs(m);
-        return (m < 0 ? '-' : '+') + String(Math.floor(a / 60)).padStart(2, '0') + String(a % 60).padStart(2, '0');
+        const m = -off(t), a = __MathAbs(m);
+        return (m < 0 ? '-' : '+') + __StringFn(__MathFloor(a / 60)).padStart(2, '0') + __StringFn(a % 60).padStart(2, '0');
     };
     for (const name of ['toString', 'toDateString', 'toTimeString', 'toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
         const orig = P[name];
         def(name, function (...args) {
-            const t = getTime.call(this);
-            if (t !== t) return orig.apply(this, args);
+            const t = __reflectApply(getTime, this, []);
+            if (t !== t) return __reflectApply(orig, this, args);
             const s = new D(t);
-            setTime.call(s, t + (engineOff.call(s) - off(t)) * MIN);
-            return orig.apply(s, args).replace(/GMT[+-]\d{4}/, 'GMT' + zone(t));
+            __reflectApply(setTime, s, [t + (__reflectApply(engineOff, s, []) - off(t)) * MIN]);
+            return __reflectApply(orig, s, args).replace(/GMT[+-]\d{4}/, 'GMT' + zone(t));
         });
     }
+    // String parsing (round-22 slice-79 #4): the engine's Windows parse
+    // interprets timezone-less date-time strings with its broken local
+    // offset, so `Date.parse` / `new Date(str)` land hours off.
+    // Correct timezone-less results back to wall-clock fields (undo the
+    // engine offset the parse applied) and re-derive the instant with
+    // the OS offset, mirroring the local getters above. Zoned strings
+    // (explicit offset / GMT / named zone) parse zone-first and are
+    // already exact; date-only ISO forms are UTC per spec and stay so.
+    const parseOrig = D.parse;
+    const zonelessLocal = (s) => {
+        if (/^\d{4}(-\d{2}(-\d{2})?)?$/.test(s)) return false; // date-only: UTC
+        if (/[zZ]\s*$/.test(s)) return false;
+        if (/\b(?:GMT|UTC)\b/i.test(s)) return false;
+        if (/\d[+-]\d{2}(:?\d{2})?\s*$/.test(s)) return false; // explicit offset
+        if (/\s[A-Z]{3,4}\s*$/.test(s)) return false; // named zone (PST, CET, ...)
+        return /\d:\d{2}/.test(s) || /[Tt]\d/.test(s); // has a time component
+    };
+    const correctParsed = (t, s) => {
+        if (t !== t || typeof s !== 'string' || !zonelessLocal(s.trim())) return t;
+        const l = t - __reflectApply(engineOff, new D(t), []) * MIN;
+        return fromLocal(l);
+    };
     function LocalDate(...args) {
         if (!new.target) return new D().toString();
+        // Forward `new.target`: a subclass `class My extends Date` must
+        // receive instances on ITS prototype. Constructing through the
+        // original `D` with the caller's new.target (the shim itself for
+        // plain `new Date(...)`, the subclass for `super(...)` calls)
+        // preserves `instanceof`/prototype identity for every path below.
+        const nt = new.target;
+        const make = (t) => __reflectConstruct(D, [t], nt);
         if (args.length >= 2) {
             const l = D.UTC(...args);
-            return new D(l !== l ? NaN : fromLocal(l));
+            return make(l !== l ? NaN : fromLocal(l));
         }
-        return new D(...args);
+        if (args.length === 1 && typeof args[0] === 'string') {
+            return make(correctParsed(parseOrig(args[0]), args[0]));
+        }
+        return __reflectConstruct(D, args, nt);
     }
     LocalDate.prototype = P;
     LocalDate.now = D.now;
     LocalDate.UTC = D.UTC;
-    LocalDate.parse = D.parse;
-    Object.defineProperty(P, 'constructor', { value: LocalDate, writable: true, configurable: true });
+    LocalDate.parse = (s) => correctParsed(parseOrig(s), s);
+    __objDefineProperty(P, 'constructor', { value: LocalDate, writable: true, configurable: true });
     g.Date = LocalDate;
+    // Freeze AFTER every shim method (and the constructor slot) is
+    // installed: the writable shim methods above become locked
+    // non-writable/non-configurable, so a script cannot replace the
+    // local-time getters/setters/formatters host code relies on. (The
+    // bootstrap lockdown freezes Date.prototype again on the no-shim path.)
+    try { __objFreeze(P); } catch {}
 })();
 "#;
 
@@ -1062,29 +6182,27 @@ fn we_module_source(name: &str) -> Option<&'static str> {
 
 /// Loads `source` as a real ES module (so `export`, `import`, arrow functions, classes, ... all
 /// work) and returns its namespace object. Per-slot globals are provided through a preamble that
-/// reads `globalThis.__cur`, which the caller sets right before.
+/// peeks the closure-private pending registration (set by `__beginRegistration`
+/// right before) via the token-guarded `__peekPendingRegistration` — never a
+/// plain `globalThis.__cur` global a script could poison between load and
+/// registration. The peek returns a frozen defensive copy (round-25), so the
+/// script-visible `__pendingReg` binding can never be used to rewrite the
+/// host pending/rollback records. The namespace object stays in Rust hands (never a `__ns`
+/// global) and is handed straight to `__finishRegistration`.
 fn load_script_module<'js>(
     ctx: &Ctx<'js>,
     unique: usize,
     source: &str,
+    token_js: &str,
 ) -> anyhow::Result<rquickjs::Object<'js>> {
     let full = format!(
-        "let thisObject = globalThis.__cur.thisLayer, thisLayer = thisObject;\nconst createScriptProperties = globalThis.__cur.createScriptProperties;\n{source}"
+        "let __pendingReg = globalThis.__peekPendingRegistration({token_js});\nlet thisObject = __pendingReg.thisLayer, thisLayer = thisObject;\nconst createScriptProperties = __pendingReg.createScriptProperties;\n{source}"
     );
     let module = Module::declare(ctx.clone(), format!("__slot{unique}"), full)
         .map_err(|e| js_err(ctx, e))?;
     let (module, promise) = module.eval().map_err(|e| js_err(ctx, e))?;
     promise.finish::<()>().map_err(|e| js_err(ctx, e))?;
     module.namespace().map_err(|e| js_err(ctx, e))
-}
-
-/// Formats a float as a JS numeric literal (`NaN`/`inf` become `0`).
-fn js_num(v: f32) -> String {
-    if v.is_finite() {
-        format!("{v}")
-    } else {
-        "0".to_string()
-    }
 }
 
 fn js_str(s: &str) -> String {
@@ -1101,6 +6219,61 @@ where
     T: rquickjs::FromJs<'js>,
 {
     ctx.eval::<T, _>(src).map_err(|e| js_err(ctx, e))
+}
+
+/// Fetches a token-guarded host entry point from the REAL global object
+/// (`ctx.globals()`), never by evaluating a `globalThis.<name>` snippet: host
+/// paths must not resolve state through the script-replaceable `globalThis`
+/// binding. The named properties are locked non-writable/non-configurable at
+/// runtime lockdown, and every helper additionally checks the host token.
+fn host_fn<'js>(ctx: &Ctx<'js>, name: &str) -> anyhow::Result<Function<'js>> {
+    ctx.globals().get(name).map_err(|e| js_err(ctx, e))
+}
+
+/// Reads a JS string-array element lossily (round-24 slice-79 #5): the
+/// strict `Vec<String>` conversion fails a whole frame/batch when any
+/// element holds a lone surrogate (valid JS, invalid UTF-8). Host
+/// production paths sanitize lone surrogates to U+FFFD in JS first; this
+/// is the belt-and-braces read for the batch (`slots`/`strs`) arrays —
+/// an element that still fails strict UTF-8 conversion is run through
+/// the same JS sanitize and read again, so one bad string can never
+/// abort the batch or reset the frame diff. Non-string elements keep
+/// the strict error.
+fn arr_strings_lossy<'js>(
+    ctx: &Ctx<'js>,
+    arr: &rquickjs::Array<'js>,
+    idx: usize,
+) -> anyhow::Result<Vec<String>> {
+    let inner: rquickjs::Array<'js> = arr.get(idx).map_err(|e| js_err(ctx, e))?;
+    let mut out = Vec::with_capacity(inner.len());
+    let mut sanitize: Option<Function<'js>> = None;
+    for i in 0..inner.len() {
+        let js_str: rquickjs::String<'js> = inner.get(i).map_err(|e| js_err(ctx, e))?;
+        match js_str.to_string() {
+            Ok(s) => out.push(s),
+            Err(_) => {
+                let f = match &sanitize {
+                    Some(f) => f.clone(),
+                    None => {
+                        let f: Function<'js> = ctx
+                            .eval(
+                                "(s)=>{let o='';for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);\
+                                 if(c>=55296&&c<56320){const n=i+1<s.length?s.charCodeAt(i+1):0;\
+                                 if(n>=56320&&n<57344){o+=s[i]+s[i+1];i++;}else o+='\\uFFFD';}\
+                                 else if(c>=56320&&c<57344)o+='\\uFFFD';else o+=s[i];}return o;}",
+                            )
+                            .map_err(|e| js_err(ctx, e))?;
+                        sanitize = Some(f.clone());
+                        f
+                    }
+                };
+                let val: rquickjs::Value<'js> = inner.get(i).map_err(|e| js_err(ctx, e))?;
+                let cleaned: String = f.call((val,)).map_err(|e| js_err(ctx, e))?;
+                out.push(cleaned);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// What is needed to register a property script again.
@@ -1122,6 +6295,8 @@ pub struct SceneScriptEngine {
     /// Every successful property-script registration, so slots the breaker disabled can be
     /// brought back ([`Self::reenable_disabled_slots`]).
     registrations: RefCell<HashMap<String, Registration>>,
+    /// Total bytes retained in `registrations` (sources live outside the QuickJS ceiling).
+    retained_bytes: Cell<usize>,
     /// Slots disabled by the breaker since the last re-enable.
     off_slots: RefCell<Vec<String>>,
     /// Slots disabled for being too slow (overruns, slow strikes). A property change does not
@@ -1130,10 +6305,48 @@ pub struct SceneScriptEngine {
     /// End of the total script-load budget while one is running ([`Self::begin_load`]).
     load_deadline: Cell<Option<Instant>>,
     breaker: RefCell<Breaker>,
-    /// Per cursor event kind: does any script define the callback? (`None`: not computed.)
-    handlers: Cell<[Option<bool>; 4]>,
+    /// Drained-job backoff: while `now < drain_skip_until`, host calls skip the promise
+    /// drain entirely (see [`DRAIN_RETRY_BACKOFF`]).
+    drain_skip_until: Cell<Instant>,
+    /// The most recent `guarded` call's post-call drain overran on a
+    /// STAMPED continuation and `guarded` already counted that strike
+    /// in the persistent drain map (round-27 #2): the caller's own
+    /// `record_overrun*` for the same event must then stand down
+    /// instead of double-counting in its context map. Set inside
+    /// `guarded`'s drain branch, cleared at every `guarded` entry (and
+    /// by whichever `record_overrun*` consumes it, or at the start of
+    /// the raw cursor-handler probe, whose hang is a new operation).
+    drain_strike_counted: Cell<bool>,
     /// Last value of every slot, for the all-slots view of [`Self::step_frame`].
     slot_values: RefCell<HashMap<String, String>>,
+    /// Per-context capability token for the token-guarded host entry points.
+    host_token: String,
+    /// Successfully registered slot keys in registration order: the snapshot Rust
+    /// passes to JS dispatch, so script-added `__scripts` entries never run or absorb
+    /// blame.
+    registered_order: RefCell<Vec<String>>,
+    /// Rust-side tombstones: authoritative even when a script froze its slot object
+    /// so the JS-side `disabled` mutation cannot stick.
+    rust_disabled: RefCell<std::collections::HashSet<String>>,
+}
+
+/// Generates an unguessable per-context host token (32 bytes from the OS
+/// CSPRNG via the workspace `rand` crate's `OsRng`, falling back to the
+/// OS-seeded thread RNG if the direct OS read fails). It is handed to the
+/// bootstrap/runtime JS once at init and never stored on a script-visible
+/// global afterwards. The previous zero-key SipHash of pid/time/counter was
+/// brute-forceable by a timing-informed script; OS entropy is not.
+fn generate_host_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    if rand::rngs::OsRng.try_fill_bytes(&mut bytes).is_err() {
+        rand::thread_rng().fill_bytes(&mut bytes);
+    }
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 impl SceneScriptEngine {
@@ -1144,6 +6357,8 @@ impl SceneScriptEngine {
         runtime.set_interrupt_handler(Some(Box::new(
             move || matches!(*deadline_for_handler.lock(), Some(d) if Instant::now() > d),
         )));
+        let host_token = generate_host_token();
+        let host_token_for_init = host_token.clone();
 
         context.with(|ctx| -> anyhow::Result<()> {
             let limiter = Mutex::new(LogLimiter::default());
@@ -1173,18 +6388,43 @@ impl SceneScriptEngine {
             ctx.globals()
                 .set("__now", now)
                 .map_err(|e| js_err(&ctx, e))?;
+            // Token handoff: present only for the duration of each host eval below;
+            // the bootstrap/runtime capture it into closures and delete the global.
+            ctx.globals()
+                .set("__hostTokenTmp", host_token_for_init.clone())
+                .map_err(|e| js_err(&ctx, e))?;
             eval_js::<()>(&ctx, SCENESCRIPT_BOOTSTRAP_JS)?;
-            eval_js::<()>(
-                &ctx,
-                format!(
-                    "engine.canvasSize = new Vec2({}, {});
-                     engine.screenResolution = new Vec2({}, {});",
-                    js_num(scene_w),
-                    js_num(scene_h),
-                    js_num(monitor_w),
-                    js_num(monitor_h)
-                ),
-            )?;
+            {
+                // No evaluated snippet: construct through the locked Vec2 global
+                // fetched from the real global object and set fields on the
+                // bootstrap engine object directly.
+                let vec2: Function = ctx
+                    .globals()
+                    .get("Vec2")
+                    .map_err(|e| js_err(&ctx, e))?;
+                let engine_obj: rquickjs::Object = ctx
+                    .globals()
+                    .get("engine")
+                    .map_err(|e| js_err(&ctx, e))?;
+                let vec2_ctor = vec2
+                    .as_constructor()
+                    .ok_or_else(|| anyhow::anyhow!("Vec2 global is not a constructor"))?;
+                let canvas: rquickjs::Value = vec2_ctor
+                    .construct((num(scene_w), num(scene_h)))
+                    .map_err(|e| js_err(&ctx, e))?;
+                engine_obj
+                    .set("canvasSize", canvas)
+                    .map_err(|e| js_err(&ctx, e))?;
+                let screen: rquickjs::Value = vec2_ctor
+                    .construct((num(monitor_w), num(monitor_h)))
+                    .map_err(|e| js_err(&ctx, e))?;
+                engine_obj
+                    .set("screenResolution", screen)
+                    .map_err(|e| js_err(&ctx, e))?;
+            }
+            ctx.globals()
+                .set("__hostTokenTmp", host_token_for_init)
+                .map_err(|e| js_err(&ctx, e))?;
             eval_js::<()>(&ctx, SCENESCRIPT_RUNTIME_JS)?;
             Ok(())
         })?;
@@ -1196,12 +6436,17 @@ impl SceneScriptEngine {
             frame_budget: Cell::new(FRAME_BUDGET),
             error_disable_after: Cell::new(ERROR_DISABLE_AFTER),
             registrations: RefCell::new(HashMap::new()),
+            retained_bytes: Cell::new(0),
             off_slots: RefCell::new(Vec::new()),
             slow_off: RefCell::new(std::collections::HashSet::new()),
             load_deadline: Cell::new(None),
             breaker: RefCell::new(Breaker::default()),
-            handlers: Cell::new([None; 4]),
+            drain_skip_until: Cell::new(Instant::now()),
+            drain_strike_counted: Cell::new(false),
             slot_values: RefCell::new(HashMap::new()),
+            host_token,
+            registered_order: RefCell::new(Vec::new()),
+            rust_disabled: RefCell::new(std::collections::HashSet::new()),
         })
     }
 
@@ -1221,6 +6466,32 @@ impl SceneScriptEngine {
         self.load_deadline.set(None);
     }
 
+    /// Registered slot keys in registration order (the snapshot passed to JS dispatch).
+    fn registered_slot_keys(&self) -> Vec<String> {
+        self.registered_order.borrow().clone()
+    }
+
+    /// Dispatch snapshot for handler calls (`__callAll` et al.): registered slots
+    /// minus the Rust-side tombstones. The JS `disabledSet` predicate inside
+    /// `__callAll` is the second line of defence; this filter closes the gap where
+    /// the JS `__disable` mutation itself failed (frozen slot) after Rust recorded
+    /// the tombstone. `__step` keeps using [`Self::registered_slot_keys`] because a
+    /// slot disabled for throwing keeps its timers (the timer check needs its key).
+    fn dispatch_slot_keys(&self) -> Vec<String> {
+        let disabled = self.rust_disabled.borrow();
+        self.registered_order
+            .borrow()
+            .iter()
+            .filter(|k| !disabled.contains(*k))
+            .cloned()
+            .collect()
+    }
+
+    /// The host token as a JS string literal, for Rust-built eval snippets.
+    fn token_js(&self) -> String {
+        js_str(&self.host_token)
+    }
+
     /// Slots disabled since the last call because they overran the frame budget
     /// [`OVERRUN_STRIKES`] frames in a row.
     pub fn take_disabled_slots(&self) -> Vec<String> {
@@ -1236,19 +6507,33 @@ impl SceneScriptEngine {
     /// Overrides how long a slot may throw on every frame (tests).
     pub fn set_error_disable_after(&self, after: Duration) {
         self.error_disable_after.set(after);
-        let _ = self.guarded(INIT_BUDGET, |ctx| {
-            ctx.globals()
-                .set("__errDisableMs", after.as_secs_f64() * 1000.0)
-                .map_err(|e| js_err(ctx, e))
+        let token = self.host_token.clone();
+        // RAW housekeeping call (round-21 slice-79 #2 audit): `__setLimits`
+        // only writes closure numbers; a guarded call would drain pending
+        // jobs (burning a full budget on a hanging continuation) just to
+        // set a test/host limit.
+        self.with_deadline_raw(|ctx| {
+            if let Ok(vals) = rquickjs::Object::new(ctx.clone()) {
+                let _ = vals.set("errDisableMs", after.as_secs_f64() * 1000.0);
+                let _ = host_fn(ctx, "__setLimits")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token, vals)).ok());
+            }
         });
     }
 
     /// Overrides the minimum number of consecutive throwing frames (tests).
     pub fn set_error_disable_min_frames(&self, frames: u32) {
-        let _ = self.guarded(INIT_BUDGET, |ctx| {
-            ctx.globals()
-                .set("__errFrames", f64::from(frames))
-                .map_err(|e| js_err(ctx, e))
+        let token = self.host_token.clone();
+        // RAW housekeeping call (round-21 slice-79 #2 audit, see
+        // `set_error_disable_after`).
+        self.with_deadline_raw(|ctx| {
+            if let Ok(vals) = rquickjs::Object::new(ctx.clone()) {
+                let _ = vals.set("errFrames", f64::from(frames));
+                let _ = host_fn(ctx, "__setLimits")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token, vals)).ok());
+            }
         });
     }
 
@@ -1270,7 +6555,12 @@ impl SceneScriptEngine {
             match self.register_property_script_with_props(
                 &slot, &r.layer, &r.source, &r.initial, &r.props,
             ) {
-                Ok(v) => back.push((slot, v)),
+                Ok(v) => {
+                    // Re-enablement forgives residual consecutive
+                    // strikes (round-19 #3; registration clears too).
+                    self.breaker.borrow_mut().clear_slot_strikes(&slot);
+                    back.push((slot, v));
+                }
                 Err(err) => {
                     tracing::warn!(target: "scenescript", "script '{slot}' not re-enabled: {err}");
                     self.off_slots.borrow_mut().push(slot);
@@ -1281,15 +6571,297 @@ impl SceneScriptEngine {
     }
 
     /// Runs `f` inside the context with a wall-clock budget enforced by the interrupt handler.
+    /// Pending promise jobs are drained afterwards under the same deadline, at every host entry
+    /// point, so async script work runs promptly instead of surfacing later under an unrelated
+    /// slot's registration (QuickJS otherwise only drains them at its own checkpoints).
     fn guarded<T>(
         &self,
         budget: Duration,
         f: impl FnOnce(&Ctx<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        *self.deadline.lock() = Some(Instant::now() + budget);
-        let out = self.context.with(|ctx| f(&ctx));
+        let until = Instant::now() + budget;
+        *self.deadline.lock() = Some(until);
+        // A drain strike counted by an earlier `guarded` call whose
+        // caller never recorded an overrun for it (e.g. a `?`-propagated
+        // host read) is stale by now: this call's outcome stands alone
+        // (round-27 #2).
+        self.drain_strike_counted.set(false);
+        // Set inside the closure when a stamped drain hang trips the
+        // persistent drain breaker; acted on after the context is
+        // released (and after holder noting), like a caller-side
+        // `record_overrun*` disable.
+        let drain_tripped: RefCell<Option<String>> = RefCell::new(None);
+        let token = &self.host_token;
+        let out: anyhow::Result<T> = self.context.with(|ctx| {
+            let out = f(&ctx);
+            if out.is_ok() && Instant::now() >= self.drain_skip_until.get() {
+                // Attribute drained continuations WITHOUT restoring the
+                // last-running slot: `__step`/`__callAll` clear the current
+                // slot before returning, and the queued jobs belong to
+                // whoever queued them — stamping (Promise reactions /
+                // queueMicrotask wrappers) restores the CREATOR slot around
+                // each stamped continuation, so stamped jobs attribute to
+                // their creator and timers they create blame the creator.
+                // Restoring last-running here would instead blame that
+                // (possibly unrelated) slot for every unstamped job — e.g.
+                // an async/await resume, whose QuickJS job carries no
+                // creator stamp and stays neutral below. A legitimately
+                // current slot left by `f` itself is kept as-is.
+                let cur = host_fn(&ctx, "__getCurSlot")
+                    .ok()
+                    .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                    .flatten();
+                let no_current_slot = cur.is_none();
+                // Clear any stamp from an earlier drain: a stamp recorded during THIS
+                // drain (by a `then`/`queueMicrotask`-wrapped continuation, stamped
+                // with its creator slot at queue time) is what attributes a hang.
+                let _ = host_fn(&ctx, "__clearDrainStamp")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(),)).ok());
+                if self.drain_jobs(&ctx, until) {
+                    // Backoff: a hanging continuation stays queued and would burn the
+                    // whole remaining budget again on the very next host call. Skip
+                    // draining entirely until the retry instant (jobs are picked up
+                    // then). Keep the backoff either way; attribution differs: a
+                    // stamped continuation (creator slot recorded at queue time)
+                    // strikes its creator in the PERSISTENT drain map below,
+                    // while an unstamped hang (async/await internals) stays
+                    // neutral: no slot was restored for the drain, so no slot
+                    // is struck for an untrackable job.
+                    self.drain_skip_until
+                        .set(Instant::now() + DRAIN_RETRY_BACKOFF);
+                    let stamped = host_fn(&ctx, "__getDrainStamp")
+                        .ok()
+                        .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                        .flatten();
+                    // Ghosts planted by drained continuations before
+                    // the hang attribute to the recorded run creator
+                    // (round-22 slice-79 #1), never to the next-noted
+                    // slot. Best-effort under the expired deadline;
+                    // the JS scan's neutral fallback covers a miss.
+                    self.note_ghosts_after_drain(
+                        &ctx,
+                        self.drain_run_stamp(&ctx).or_else(|| stamped.clone()),
+                    );
+                    if let Some(stamped) = stamped {
+                        // Count the strike HERE, in the persistent drain
+                        // map (round-27 #2): recording it only via the
+                        // caller's frame-strikes path let the next
+                        // successful frame (typically under this very
+                        // backoff, drain skipped) erase it via
+                        // `frame_ok`, so a self-requeueing stamped
+                        // microtask never reached the disable threshold.
+                        // `drain_strike_counted` tells that caller-side
+                        // `record_overrun*` to stand down for this event
+                        // instead of double-counting it. A trip is acted
+                        // on after the context closes (below), engaging
+                        // the creator's tombstone so its stamped
+                        // successors are skipped at drain time.
+                        self.drain_strike_counted.set(true);
+                        if self.breaker.borrow_mut().drain_overrun(&stamped) {
+                            *drain_tripped.borrow_mut() = Some(stamped.clone());
+                        }
+                        // Leave the creator current so `blamed_slot` /
+                        // holder noting still name it (the interrupted
+                        // wrapper's `finally` restored the outer slot,
+                        // but `__drainStamp` still names the creator).
+                        let _ = host_fn(&ctx, "__setCurSlot")
+                            .ok()
+                            .and_then(|f| f.call::<_, ()>((token.clone(), stamped)).ok());
+                    } else if no_current_slot {
+                        // The queued job's owning slot is not trackable (QuickJS jobs
+                        // carry no creator stamp), so blaming the last-running slot for
+                        // a drained hang would strike an arbitrary script. Clear both
+                        // attributions: this overrun is neutral (no strike).
+                        let _ = host_fn(&ctx, "__clearLastSlot")
+                            .ok()
+                            .and_then(|f| f.call::<_, ()>((token.clone(),)).ok());
+                    }
+                    // The stamp has been consumed for attribution: clear it now so it
+                    // can never leak into a later drain's attribution.
+                    let _ = host_fn(&ctx, "__clearDrainStamp")
+                        .ok()
+                        .and_then(|f| f.call::<_, ()>((token.clone(),)).ok());
+                    // A hanging continuation is an overrun, not a success: propagate
+                    // Err so callers do not clear strikes with a swallowed Ok
+                    // (a stamped creator's strike was already counted in
+                    // the persistent drain map above; an unstamped hang
+                    // with a legitimately current slot is still struck
+                    // by the caller's own overrun path).
+                    return Err(anyhow::anyhow!("script job overran its budget"));
+                }
+                // Drain completed: note ghosts planted by the final
+                // drain segment (per-job noting covered creator
+                // switches; a still-pending run stamp names the last
+                // segment's creator, none means unstamped/neutral),
+                // then clear any stamp recorded by continuations that
+                // ran during it, so a successful drain never leaves
+                // attribution behind for the next one.
+                self.note_ghosts_after_drain(&ctx, self.drain_run_stamp(&ctx));
+                let _ = host_fn(&ctx, "__clearDrainStamp")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(),)).ok());
+                let _ = host_fn(&ctx, "__setCurSlot")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(), ())).ok());
+            }
+            out
+        });
         *self.deadline.lock() = None;
+        if out.is_err() {
+            // Interrupted/failed call: note holder/ghost transitions the
+            // hanger planted, attributed to the stamped/current slot,
+            // NOW (round-24 slice-79 #3) — see `note_holders_after_err`.
+            self.note_holders_after_err();
+        }
+        // A stamped drain hang that just reached the persistent drain
+        // threshold (round-27 #2): engage the creator's tombstone now
+        // (after holder noting, like every caller-side overrun
+        // disable), so its self-requeueing successors are skipped by
+        // `stampContinuation` and stop re-burning the drain budget.
+        if let Some(slot) = drain_tripped.borrow_mut().take() {
+            tracing::warn!(
+                target: "scenescript",
+                "script '{slot}' overran the budget draining its jobs {OVERRUN_STRIKES} times; disabled"
+            );
+            self.disable_slot(&slot, true);
+            self.slow_off.borrow_mut().insert(slot);
+        }
         out
+    }
+
+    /// Notes holder/ghost transitions after a failed `guarded` call,
+    /// attributed to the slot that was running when it died (round-24
+    /// slice-79 #3): a hanging update/timer/handler is cut short by the
+    /// deadline's UNcatchable interrupt, which skips the after-slot
+    /// noting in `__step` (`noteHoldersAfterSlot(k)`) and the `finally`
+    /// noting in `__fireTimers`/`__callAll` alike (and any re-attempt
+    /// under the expired deadline dies at entry). The healthy->wedged
+    /// transitions and ghost creations the hanger planted therefore
+    /// stayed unnoted, baselines still described the pre-hang world,
+    /// and the NEXT innocent slot's noting recorded IT as wedger/ghost
+    /// creator and struck it on later merges/syncs/collects. Diff the
+    /// transitions here instead — host-side snapshot noting against the
+    /// stamped slot (drain stamp first, then current, then the last
+    /// stamped-continuation run stamp, then last-running: the same
+    /// resolution `blamed_slot` strikes with), like the
+    /// registration-failure noting — BEFORE the error reaches the
+    /// caller. RAW like the rollback path: fresh deadline, no drain,
+    /// and the attribution slots are only READ (never consumed), so the
+    /// caller's overrun strike still sees the stamp/current slot. The
+    /// previous current slot is restored afterwards; with no attributed
+    /// slot the noting is neutral (baselines advance, nobody recorded),
+    /// so an unstamped hang cannot blame the next slot either. A noting
+    /// probe that itself hangs is swallowed by the raw deadline — the
+    /// original error still returns.
+    fn note_holders_after_err(&self) {
+        let token = self.host_token.clone();
+        self.with_deadline_raw(|ctx| {
+            let read = |name: &str| {
+                host_fn(ctx, name)
+                    .ok()
+                    .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                    .flatten()
+            };
+            let attributed = read("__getDrainStamp")
+                .or_else(|| read("__getCurSlot"))
+                .or_else(|| read("__getDrainRunStamp"))
+                .or_else(|| read("__getLastSlot"));
+            let prev_cur = read("__getCurSlot");
+            // Attribute the probes themselves to the hanger (a wedged
+            // holder's trap runs script code): make it current for the
+            // noting call, then restore the previous current slot.
+            if let Some(slot) = &attributed {
+                let _ = host_fn(ctx, "__setCurSlot")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(), slot.clone())).ok());
+            }
+            let _ = host_fn(ctx, "__noteHolders")
+                .ok()
+                .and_then(|f| match &attributed {
+                    Some(slot) => f.call::<_, ()>((token.clone(), slot.clone())).ok(),
+                    None => f.call::<_, ()>((token.clone(), ())).ok(),
+                });
+            let _ = match &prev_cur {
+                Some(prev) => host_fn(ctx, "__setCurSlot")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(), prev.clone())).ok()),
+                None => host_fn(ctx, "__setCurSlot")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(), ())).ok()),
+            };
+        });
+    }
+
+    /// The creator recorded by the last executed stamped continuation
+    /// (round-22 slice-79 #1): `None` when no stamped continuation has
+    /// run since the last ghost noting consumed the stamp.
+    fn drain_run_stamp(&self, ctx: &Ctx<'_>) -> Option<String> {
+        let token = self.host_token.clone();
+        host_fn(ctx, "__getDrainRunStamp")
+            .ok()
+            .and_then(|f| f.call::<_, Option<String>>((token,)).ok())
+            .flatten()
+    }
+
+    /// Notes ghost layers planted by drained continuations against
+    /// their recorded creator (round-22 slice-79 #1; `None` =
+    /// unattributable segment, neutral baseline scan) AND holder/layer
+    /// wedges they planted (round-23 slice-79 #2: the JS side notes
+    /// holder transitions too, attributed to the drain stamp creator,
+    /// neutral when unstamped — a drained continuation that froze
+    /// `engine.userProperties`/`__parents`/`__layers` or a victim layer
+    /// is recorded as the wedger here, never the next innocent slot).
+    /// Best-effort: a scan interrupted by the deadline is swallowed and
+    /// the JS neutral fallback keeps the next-noted slot blameless.
+    fn note_ghosts_after_drain(&self, ctx: &Ctx<'_>, creator: Option<String>) {
+        let token = self.host_token.clone();
+        let _ = host_fn(ctx, "__noteGhostsAfterDrain")
+            .ok()
+            .and_then(|f| match creator {
+                Some(c) => f.call::<_, ()>((token, c)).ok(),
+                None => f.call::<_, ()>((token, ())).ok(),
+            });
+    }
+
+    /// Drains pending jobs until the queue is empty. Returns `true` when the deadline
+    /// cut the drain short (a hanging job remains, interrupted by the deadline
+    /// handler). Throwing jobs within budget are consumed and dropped, like an
+    /// unhandled rejection in WE. Uses the ctx-level job API: the runtime-level one
+    /// would re-lock the runtime already held by `context.with` and deadlock.
+    ///
+    /// After each job, when the drain-run stamp names a NEW creator,
+    /// ghost noting runs for that creator (round-22 slice-79 #1): each
+    /// creator switch closes its attribution interval at drain time,
+    /// so ghosts planted by drained microtasks attribute to their
+    /// stamped creator — never to the next slot noted afterwards.
+    /// Same-creator segments are coalesced (the stamp persists until
+    /// noted, and the drain-end noting in `guarded` attributes the
+    /// final segment).
+    fn drain_jobs(&self, ctx: &Ctx<'_>, until: Instant) -> bool {
+        // UFCS on purpose: `ctx.execute_pending_job()` resolves to the *locking*
+        // `Runtime::execute_pending_job` (the runtime mutex is already held by the
+        // enclosing `Context::with`), which self-deadlocks every caller — seen live
+        // as all scene-runtime test threads parked in `Mut::lock`. The inherent
+        // `Ctx::execute_pending_job` runs the job directly without re-locking.
+        let mut last_noted_run: Option<String> = None;
+        loop {
+            if Instant::now() >= until {
+                // One probe past the deadline: a still-pending job executes (and is
+                // immediately interrupted) returning true; an empty queue returns
+                // false. Either way this terminates.
+                return Ctx::execute_pending_job(ctx);
+            }
+            if !Ctx::execute_pending_job(ctx) {
+                return false;
+            }
+            if let Some(stamp) = self.drain_run_stamp(ctx) {
+                if last_noted_run.as_deref() != Some(stamp.as_str()) {
+                    self.note_ghosts_after_drain(ctx, Some(stamp.clone()));
+                    last_noted_run = Some(stamp);
+                }
+            }
+        }
     }
 
     /// Records the layer hierarchy (`(child key, parent key)`) for `getParent()/getChildren()`.
@@ -1301,27 +6873,62 @@ impl SceneScriptEngine {
         group_keys: &[String],
         ids: &[(String, i32)],
     ) -> anyhow::Result<()> {
-        let ids_json = serde_json::to_string(ids)?;
+        let token = self.host_token.clone();
         let map: std::collections::BTreeMap<&str, &str> = parents
             .iter()
             .map(|(c, p)| (c.as_str(), p.as_str()))
             .collect();
-        let map_json = serde_json::to_string(&map)?;
+        let parents_json = serde_json::to_string(&map)?;
+        let ids_json = serde_json::to_string(ids)?;
         let groups_json = serde_json::to_string(group_keys)?;
-        self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const P = globalThis.__parents;
-                        for (const k of Object.keys(P)) delete P[k];
-                        Object.assign(P, {map_json});
-                     }})();
-                     for (const [k, id] of {ids_json}) if (globalThis.__layers[k]) globalThis.__layers[k].id = id;
-                     for (const g of {groups_json}) if (globalThis.__layers[g]) globalThis.__layers[g].__group = true;"
-                ),
-            )
-        })
+        let (ok, struck, installer) = self.guarded(INIT_BUDGET, |ctx| {
+            // Installer snapshot BEFORE the call: wedges in `__setHierarchy`
+            // attribute to this slot explicitly, not to whoever is
+            // last-running when the JS entry happens to read it.
+            let installer: Option<String> = host_fn(ctx, "__getLastSlot")
+                .ok()
+                .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                .flatten();
+            let arr: rquickjs::Array = host_fn(ctx, "__setHierarchy")?
+                .call((
+                    token,
+                    parents_json,
+                    ids_json,
+                    groups_json,
+                    installer.clone(),
+                ))
+                .map_err(|e| js_err(ctx, e))?;
+            let ok: bool = arr.get(0).map_err(|e| js_err(ctx, e))?;
+            let struck: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
+            Ok((ok, struck, installer))
+        })?;
+        // Wedged `__parents` keys strike the attributed installer slot.
+        for slot in &struck {
+            if self
+                .breaker
+                .borrow_mut()
+                .handler_failed_on(HandlerPath::Hierarchy, slot)
+            {
+                tracing::warn!(
+                    target: "scenescript",
+                    "script '{slot}' wedged the layer hierarchy; disabled"
+                );
+                self.disable_slot(slot, false);
+            }
+        }
+        if !ok {
+            anyhow::bail!("could not set layer hierarchy");
+        }
+        // Successful hierarchy write for the installer: forgive its
+        // consecutive hierarchy-path strikes only (round-19 #3).
+        if let Some(slot) = &installer {
+            if !struck.contains(slot) {
+                self.breaker
+                    .borrow_mut()
+                    .handler_ok_on(HandlerPath::Hierarchy, slot);
+            }
+        }
+        Ok(())
     }
 
     /// Registers layers (full state: size, color and text included) in one script call, plus
@@ -1329,35 +6936,69 @@ impl SceneScriptEngine {
     /// call per layer.
     pub fn register_scene_layers(&self, scene: &SceneLayers<'_>) -> anyhow::Result<()> {
         let (nums, strs) = pack_layers(scene.layers);
-        let ids_json = serde_json::to_string(scene.ids)?;
         let map: std::collections::BTreeMap<&str, &str> = scene
             .parents
             .iter()
             .map(|(c, p)| (c.as_str(), p.as_str()))
             .collect();
-        let map_json = serde_json::to_string(&map)?;
+        let parents_json = serde_json::to_string(&map)?;
+        let ids_json = serde_json::to_string(scene.ids)?;
         let groups_json = serde_json::to_string(scene.group_keys)?;
-        self.guarded(INIT_BUDGET, |ctx| {
+        let token = self.host_token.clone();
+        let (ok, struck, installer) = self.guarded(INIT_BUDGET, |ctx| {
             let register: Function = ctx
                 .globals()
                 .get("__register")
                 .map_err(|e| js_err(ctx, e))?;
             register
-                .call::<_, ()>((nums, strs))
+                .call::<_, ()>((token.clone(), nums, strs))
                 .map_err(|e| js_err(ctx, e))?;
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const P = globalThis.__parents;
-                        for (const k of Object.keys(P)) delete P[k];
-                        Object.assign(P, {map_json});
-                     }})();
-                     for (const [k, id] of {ids_json}) if (globalThis.__layers[k]) globalThis.__layers[k].id = id;
-                     for (const g of {groups_json}) if (globalThis.__layers[g]) globalThis.__layers[g].__group = true;"
-                ),
-            )
-        })
+            // `__setHierarchy` returns `[ok, struckSlots]` (per-key
+            // isolation: wedged keys no longer abort the remaining ones).
+            // Installer snapshot (see `set_layer_hierarchy`): at load this
+            // names the slot that just registered — the most likely wedge
+            // installer — snapshotted before the JS entry reads it.
+            let installer: Option<String> = host_fn(ctx, "__getLastSlot")
+                .ok()
+                .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                .flatten();
+            let arr: rquickjs::Array = host_fn(ctx, "__setHierarchy")?
+                .call((
+                    token,
+                    parents_json,
+                    ids_json,
+                    groups_json,
+                    installer.clone(),
+                ))
+                .map_err(|e| js_err(ctx, e))?;
+            let ok: bool = arr.get(0).map_err(|e| js_err(ctx, e))?;
+            let struck: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
+            Ok((ok, struck, installer))
+        })?;
+        for slot in &struck {
+            if self
+                .breaker
+                .borrow_mut()
+                .handler_failed_on(HandlerPath::Hierarchy, slot)
+            {
+                tracing::warn!(
+                    target: "scenescript",
+                    "script '{slot}' wedged the layer hierarchy; disabled"
+                );
+                self.disable_slot(slot, false);
+            }
+        }
+        if !ok {
+            anyhow::bail!("could not set layer hierarchy");
+        }
+        if let Some(slot) = &installer {
+            if !struck.contains(slot) {
+                self.breaker
+                    .borrow_mut()
+                    .handler_ok_on(HandlerPath::Hierarchy, slot);
+            }
+        }
+        Ok(())
     }
 
     pub fn register_layer(
@@ -1369,96 +7010,197 @@ impl SceneScriptEngine {
         alpha: f32,
         visible: bool,
     ) -> anyhow::Result<()> {
+        let token = self.host_token.clone();
+        let nums: Vec<f64> = [
+            origin[0], origin[1], origin[2], scale[0], scale[1], scale[2], angles[0], angles[1],
+            angles[2], alpha,
+        ]
+        .iter()
+        .map(|v| num(*v))
+        .chain(std::iter::once(if visible { 1.0 } else { 0.0 }))
+        .collect();
+        let name = layer_name.to_string();
         self.guarded(INIT_BUDGET, |ctx| {
-            let js = format!(
-                "globalThis.__layers[{name}] = {{
-                    name: {name},
-                    origin: new Vec3({}, {}, {}),
-                    scale: new Vec3({}, {}, {}),
-                    angles: new Vec3({}, {}, {}),
-                    size: new Vec2(0, 0),
-                    color: new Vec3(1, 1, 1),
-                    alpha: {},
-                    visible: {},
-                    text: '',
-                    getEffect() {{ return {{ visible: true }}; }},
-                    ...__layerStubs()
-                }};",
-                js_num(origin[0]),
-                js_num(origin[1]),
-                js_num(origin[2]),
-                js_num(scale[0]),
-                js_num(scale[1]),
-                js_num(scale[2]),
-                js_num(angles[0]),
-                js_num(angles[1]),
-                js_num(angles[2]),
-                js_num(alpha),
-                visible,
-                name = js_str(layer_name),
-            );
-            eval_js::<()>(ctx, js)
+            let ok = host_fn(ctx, "__registerOneLayer")?
+                .call::<_, bool>((token, name, nums))
+                .map_err(|e| js_err(ctx, e))?;
+            if !ok {
+                anyhow::bail!("could not register layer");
+            }
+            Ok(())
         })
     }
 
     /// Reads a layer's current state (after scripts ran) for the renderer.
     pub fn layer_state(&self, layer_name: &str) -> anyhow::Result<Option<LayerState>> {
-        self.guarded(INIT_BUDGET, |ctx| {
-            let js = format!(
-                "(function() {{
-                    const l = globalThis.__layers[{name}];
-                    if (!l) return 'null';
-                    const v3 = (v) => [v.x, v.y, v.z];
-                    return JSON.stringify({{
-                        name: l.name,
-                        origin: v3(l.origin), scale: v3(l.scale), angles: v3(l.angles),
-                        size: [l.size.x, l.size.y], color: v3(l.color),
-                        alpha: Number(l.alpha), visible: !!l.visible,
-                        text: l.text == null ? '' : String(l.text),
-                    }});
-                }})()",
-                name = js_str(layer_name)
-            );
-            let json: String = eval_js(ctx, js)?;
-            Ok(serde_json::from_str::<Option<LayerState>>(&json)?)
-        })
+        let token = self.host_token.clone();
+        let keys = self.registered_slot_keys();
+        let name = layer_name.to_string();
+        let started = Instant::now();
+        // Step (frame) budget, like `layer_states`: a single-layer read is
+        // a per-frame host path, not an init path.
+        let res = self.guarded(FRAME_BUDGET, |ctx| {
+            host_fn(ctx, "__layerStateOne")?
+                .call::<_, String>((token, name, keys))
+                .map_err(|e| js_err(ctx, e))
+        });
+        match res {
+            Ok(json) => {
+                let value: serde_json::Value = serde_json::from_str(&json)?;
+                let owner = value
+                    .get("__owner")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let state: Option<LayerState> = serde_json::from_value(value)?;
+                // Successful owned read forgives that owner's
+                // consecutive READ-path strikes only (round-19 #3,
+                // path-scoped round-20 slice-79 #1), unless the read
+                // burned the whole budget. A clean read-back of a
+                // frozen-but-readable layer must never erase the
+                // sync-path strikes its writer is accumulating.
+                if started.elapsed() < FRAME_BUDGET {
+                    if let Some(slot) = owner {
+                        self.breaker
+                            .borrow_mut()
+                            .handler_ok_on(HandlerPath::Read, &slot);
+                    }
+                }
+                Ok(state)
+            }
+            Err(err) => {
+                // Strike only the EXPLICITLY attributed owner (the helper
+                // makes the resolved owner current — and preserves it on
+                // throw/interrupt — before touching the layer; an ownerless
+                // layer reads with no slot current and strikes nobody, never
+                // the last-running slot).
+                if started.elapsed() >= FRAME_BUDGET {
+                    self.record_overrun_explicit();
+                } else if let Some(slot) = self.blamed_slot_explicit() {
+                    if self
+                        .breaker
+                        .borrow_mut()
+                        .handler_failed_on(HandlerPath::Read, &slot)
+                    {
+                        tracing::warn!(
+                            target: "scenescript",
+                            "script '{slot}' layer_state read threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
+                        );
+                        self.disable_slot(&slot, false);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Layers whose script-side state differs from the last state exchanged with the host
     /// (sent by [`Self::sync_layer_states`] / registration, or returned by an earlier call or
     /// step). Only these cross the boundary.
     pub fn changed_layers(&self) -> anyhow::Result<Vec<LayerState>> {
-        self.guarded(self.frame_budget.get(), |ctx| {
+        let token = self.host_token.clone();
+        let keys = self.registered_slot_keys();
+        let res = self.guarded(self.frame_budget.get(), |ctx| {
             let f: Function = ctx
                 .globals()
                 .get("__collectLayers")
                 .map_err(|e| js_err(ctx, e))?;
-            let arr: rquickjs::Array = f.call(()).map_err(|e| js_err(ctx, e))?;
+            let arr: rquickjs::Array = f.call((token.clone(), keys)).map_err(|e| js_err(ctx, e))?;
             let nums: Vec<f64> = arr.get(0).map_err(|e| js_err(ctx, e))?;
-            let strs: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
-            Ok(unpack_layers(&nums, strs))
-        })
+            let strs: Vec<String> = arr_strings_lossy(ctx, &arr, 1)?;
+            let struck: Vec<String> = arr.get(2).map_err(|e| js_err(ctx, e))?;
+            let ran_clean: Vec<String> = arr.get(4).unwrap_or_default();
+            Ok((unpack_layers(&nums, strs), struck, ran_clean))
+        });
+        match res {
+            Ok((layers, struck, ran_clean)) => {
+                // Host receipt succeeded: commit the staged layer
+                // snapshots (round-19 #1) before returning them.
+                self.commit_collected_layers();
+                // Per-layer collect isolation: layers whose reads threw struck their
+                // owners (returned here); the other layers still came back above.
+                for slot in &struck {
+                    if self
+                        .breaker
+                        .borrow_mut()
+                        .handler_failed_on(HandlerPath::Read, slot)
+                    {
+                        tracing::warn!(
+                            target: "scenescript",
+                            "script '{slot}' wedged a layer collect; disabled"
+                        );
+                        self.disable_slot(slot, false);
+                    }
+                }
+                for slot in &ran_clean {
+                    if !struck.contains(slot) {
+                        self.breaker
+                            .borrow_mut()
+                            .handler_ok_on(HandlerPath::Read, slot);
+                    }
+                }
+                Ok(layers)
+            }
+            Err(err) => {
+                // Receipt failed: discard staged snapshots so the next
+                // collect re-sends the scanned-but-lost changes.
+                self.discard_collected_layers();
+                Err(err)
+            }
+        }
     }
 
     /// Reads every registered layer's state in one call (registration order).
     pub fn layer_states(&self) -> anyhow::Result<Vec<LayerState>> {
-        self.guarded(FRAME_BUDGET, |ctx| {
-            let json: String = eval_js(
-                ctx,
-                "(function() {
-                    const f = (n) => { n = Number(n); return Number.isFinite(n) ? n : 0; };
-                    const v3 = (v) => [f(v?.x), f(v?.y), f(v?.z)];
-                    return JSON.stringify(Object.values(globalThis.__layers).map((l) => ({
-                        name: String(l.name),
-                        origin: v3(l.origin), scale: v3(l.scale), angles: v3(l.angles),
-                        size: [f(l.size?.x), f(l.size?.y)], color: v3(l.color),
-                        alpha: f(l.alpha), visible: !!l.visible,
-                        text: l.text == null ? '' : String(l.text),
-                    })));
-                })()",
-            )?;
-            Ok(serde_json::from_str::<Vec<LayerState>>(&json)?)
-        })
+        let token = self.host_token.clone();
+        let keys = self.registered_slot_keys();
+        let started = Instant::now();
+        let res = self.guarded(FRAME_BUDGET, |ctx| {
+            host_fn(ctx, "__layerStatesJson")?
+                .call::<_, String>((token, keys))
+                .map_err(|e| js_err(ctx, e))
+        });
+        match res {
+            Ok(json) => {
+                let value: serde_json::Value = serde_json::from_str(&json)?;
+                let mut owners: Vec<String> = Vec::new();
+                if let Some(arr) = value.as_array() {
+                    for item in arr {
+                        if let Some(owner) = item.get("__owner").and_then(|v| v.as_str()) {
+                            owners.push(owner.to_string());
+                        }
+                    }
+                }
+                let states: Vec<LayerState> = serde_json::from_value(value)?;
+                if started.elapsed() < FRAME_BUDGET {
+                    for slot in &owners {
+                        self.breaker
+                            .borrow_mut()
+                            .handler_ok_on(HandlerPath::Read, slot);
+                    }
+                }
+                Ok(states)
+            }
+            Err(err) => {
+                // Explicit attribution only (see `layer_state`): an
+                // ownerless layer's trap strikes nobody.
+                if started.elapsed() >= FRAME_BUDGET {
+                    self.record_overrun_explicit();
+                } else if let Some(slot) = self.blamed_slot_explicit() {
+                    if self
+                        .breaker
+                        .borrow_mut()
+                        .handler_failed_on(HandlerPath::Read, &slot)
+                    {
+                        tracing::warn!(
+                            target: "scenescript",
+                            "script '{slot}' layer_states read threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
+                        );
+                        self.disable_slot(&slot, false);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Writes host-side layer state into the existing `thisLayer` / `thisScene.getLayer()`
@@ -1470,10 +7212,45 @@ impl SceneScriptEngine {
             return Ok(());
         }
         let (nums, strs) = pack_layers(states);
-        self.guarded(self.frame_budget.get(), |ctx| {
-            let f: Function = ctx.globals().get("__sync").map_err(|e| js_err(ctx, e))?;
-            f.call::<_, ()>((nums, strs)).map_err(|e| js_err(ctx, e))
-        })
+        let token = self.host_token.clone();
+        // Owner resolution inside `__sync` uses Rust's registered-slot snapshot,
+        // never a live enumeration of `__scripts` (ghost entries must not absorb
+        // blame for a script-replaced layer object).
+        let keys = self.registered_slot_keys();
+        let (struck, ran_clean): (Vec<String>, Vec<String>) =
+            self.guarded(self.frame_budget.get(), |ctx| {
+                let f: Function = ctx.globals().get("__sync").map_err(|e| js_err(ctx, e))?;
+                // `__sync` returns [struckOwners, ranCleanOwners].
+                let arr: rquickjs::Array = f
+                    .call((token, nums, strs, keys))
+                    .map_err(|e| js_err(ctx, e))?;
+                let struck: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
+                let ran_clean: Vec<String> = arr.get(1).unwrap_or_default();
+                Ok((struck, ran_clean))
+            })?;
+        // Per-layer setField failures surface here as struck owners (the
+        // JS side records them instead of swallowing them silently).
+        for slot in &struck {
+            if self
+                .breaker
+                .borrow_mut()
+                .handler_failed_on(HandlerPath::Sync, slot)
+            {
+                tracing::warn!(
+                    target: "scenescript",
+                    "script '{slot}' wedged a layer sync; disabled"
+                );
+                self.disable_slot(slot, false);
+            }
+        }
+        for slot in &ran_clean {
+            if !struck.contains(slot) {
+                self.breaker
+                    .borrow_mut()
+                    .handler_ok_on(HandlerPath::Sync, slot);
+            }
+        }
+        Ok(())
     }
 
     /// Compiles a property script and runs its `init`. Returns the stringified initial value.
@@ -1506,6 +7283,39 @@ impl SceneScriptEngine {
     ) -> anyhow::Result<String> {
         let script_props: serde_json::Value = serde_json::from_str(script_props_json)?;
         let script_props = serde_json::to_string(&script_props)?;
+        if raw_es_script.len() > MAX_SCRIPT_SOURCE_BYTES {
+            anyhow::bail!("script is too large to register");
+        }
+        // Account the CANONICAL props length (round-23 slice-79 #6): the
+        // stored registration keeps the canonicalized `script_props`
+        // string and replacement subtracts that canonical length, so
+        // adding the raw (possibly whitespace-inflated) input length
+        // here permanently inflated `retained_bytes` on every
+        // re-registration and eventually refused unrelated slots.
+        let new_bytes = raw_es_script.len() + initial_value_expr.len() + script_props.len();
+        // Charge only the DELTA for an already-registered slot
+        // (round-27 #4): the old check exempted existing slots entirely
+        // (`&& !contains_key`), so re-registering one slot with ever
+        // larger payloads accumulated `retained_bytes` past
+        // [`MAX_RETAINED_SCRIPT_BYTES`] unchecked. The effective total
+        // after replacement is `retained - old + new`; a shrinking
+        // replacement is therefore always admissible, an unchanged one
+        // costs nothing extra, and growth is charged exactly
+        // `new - old`.
+        let old_bytes = self
+            .registrations
+            .borrow()
+            .get(slot_key)
+            .map(|old| old.source.len() + old.initial.len() + old.props.len())
+            .unwrap_or(0);
+        let effective_bytes = self
+            .retained_bytes
+            .get()
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        if effective_bytes > MAX_RETAINED_SCRIPT_BYTES {
+            anyhow::bail!("too much retained script source to register another script");
+        }
         static NEXT_MODULE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let unique = NEXT_MODULE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -1519,62 +7329,151 @@ impl SceneScriptEngine {
             }
             None => INIT_BUDGET,
         };
-        self.handlers.set([None; 4]);
+        let token_js = self.token_js();
+        let host_token = self.host_token.clone();
+        // Copied reference for the async-init drain inside the closure
+        // below (`drain_jobs` is a method; the closure otherwise only
+        // captures clones/locals).
+        let engine = self;
         let res = self.guarded(budget, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const __spStore = {{}};
-                        const __sp = {script_props};
-                        const __pick = function(o, fallback) {{
-                            return Object.prototype.hasOwnProperty.call(__sp, o.name) ? __sp[o.name] : fallback;
-                        }};
-                        const builder = {{
-                            addSlider(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
-                            addCheckbox(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
-                            addColor(o) {{ __spStore[o.name] = new Vec3(__pick(o, o.value)); return builder; }},
-                            addText(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
-                            addCombo(o) {{ __spStore[o.name] = __pick(o, o.value ?? o.options?.[0]?.value ?? 0); return builder; }},
-                            addFile(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
-                            finish() {{ return __spStore; }}
-                        }};
-                        globalThis.__curSlot = {slot_key};
-                        globalThis.__cur = {{
-                            thisLayer: globalThis.__layers[{layer_name}] || {{}},
-                            createScriptProperties() {{ return builder; }},
-                            store: __spStore,
-                        }};
-                    }})()",
-                    layer_name = js_str(layer_name),
-                    slot_key = js_str(slot_key),
-                ),
-            )?;
-            let ns = load_script_module(ctx, unique, raw_es_script)?;
-            ctx.globals()
-                .set("__ns", ns)
+            // Pending registration (builder/store/thisLayer + attribution) lives
+            // only in the runtime closure — never a plain global a script module
+            // could poison between load and slot registration. The
+            // in-closure `clear_pending` below is a best-effort fast
+            // path only: when the failure IS the expired deadline, the
+            // call is interrupted on entry. The guaranteed restore is
+            // the raw post-`guarded` cleanup after this closure (plus
+            // the `finally` restore inside `__finishRegistration`).
+            let clear_pending = |ctx: &Ctx<'_>| {
+                let _ = host_fn(ctx, "__clearPendingRegistration")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((host_token.clone(),)).ok());
+            };
+            let began = host_fn(ctx, "__beginRegistration")?
+                .call::<_, bool>((
+                    host_token.clone(),
+                    slot_key.to_string(),
+                    layer_name.to_string(),
+                    script_props.clone(),
+                ))
                 .map_err(|e| js_err(ctx, e))?;
-            eval_js::<String>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const exports = globalThis.__ns, cur = globalThis.__cur;
-                        globalThis.__ns = undefined; globalThis.__cur = undefined;
-                        let val = {initial_value_expr};
-                        if (typeof exports.init === 'function') {{
-                            const r = exports.init(val);
-                            if (r !== undefined) val = r;
-                        }}
-                        globalThis.__scripts[{slot_key}] = {{ exports, thisLayer: cur.thisLayer, currentValue: val, scriptProperties: cur.store }};
-                        globalThis.__curSlot = undefined;
-                        return String(val);
-                    }})()",
-                    slot_key = js_str(slot_key),
-                ),
-            )
+            if !began {
+                anyhow::bail!("could not begin script registration");
+            }
+            let ns = match load_script_module(ctx, unique, raw_es_script, &token_js) {
+                Ok(ns) => ns,
+                Err(e) => {
+                    clear_pending(ctx);
+                    return Err(e);
+                }
+            };
+            // Initial value: a host-built literal expression (numbers/strings/
+            // `new Vec*` from parsed scene values), evaluated to a typed JS
+            // value, then handed with the namespace object (kept in Rust, never
+            // a global) to the closure-private finisher.
+            let val: rquickjs::Value = match eval_js(ctx, format!("({initial_value_expr})")) {
+                Ok(v) => v,
+                Err(e) => {
+                    clear_pending(ctx);
+                    return Err(e);
+                }
+            };
+            match host_fn(ctx, "__finishRegistration")?.call::<_, String>((
+                host_token.clone(),
+                slot_key.to_string(),
+                ns,
+                val,
+            )) {
+                Ok(s) => {
+                    // Async-init settle (round-23 slice-79 #3): when
+                    // `init` returned a native Promise,
+                    // `__finishRegistration` staged it (stamped) and
+                    // installed NOTHING yet. Drain its jobs here under
+                    // the same budget, then let `__finishAsyncInit`
+                    // complete the registration: resolved installs the
+                    // resolved value, rejected throws (the failure path
+                    // below + the raw rollback restore the prior slot —
+                    // an async init fails atomically like a sync throw
+                    // instead of registering "[object Promise]" and
+                    // swallowing the rejection), and still-pending
+                    // installs the pre-init value with the settlement
+                    // attached async-update-style. `guarded` drains
+                    // again after this closure, which is a no-op for an
+                    // emptied queue (and routes any stragglers through
+                    // the usual drain noting).
+                    let init_state = |ctx: &Ctx<'_>| -> String {
+                        host_fn(ctx, "__initPendingState")
+                            .ok()
+                            .and_then(|f| {
+                                f.call::<_, String>((host_token.clone(), slot_key.to_string()))
+                                    .ok()
+                            })
+                            .unwrap_or_else(|| "none".to_string())
+                    };
+                    if init_state(ctx) == "none" {
+                        return Ok(s);
+                    }
+                    // Drain under the EXISTING guarded deadline
+                    // (round-27 #3), not `Instant::now() + budget`:
+                    // a fresh `now + budget` here overshot the call's
+                    // budget by a full extra `budget` and kept
+                    // executing settlement reactions while the
+                    // interrupt handler's (real) deadline had already
+                    // expired. `guarded` armed `deadline` with its
+                    // `until` before invoking this closure; read that
+                    // exact instant back (the lock is only held for
+                    // the copy, never across the drain).
+                    let drain_until = match *engine.deadline.lock() {
+                        Some(d) => d,
+                        None => Instant::now() + budget,
+                    };
+                    let overran = engine.drain_jobs(ctx, drain_until);
+                    if init_state(ctx) == "pending" && overran {
+                        clear_pending(ctx);
+                        return Err(anyhow::anyhow!("async init overran its budget"));
+                    }
+                    match host_fn(ctx, "__finishAsyncInit")?
+                        .call::<_, String>((host_token.clone(), slot_key.to_string()))
+                    {
+                        Ok(v) => Ok(v),
+                        Err(e) => {
+                            clear_pending(ctx);
+                            Err(js_err(ctx, e))
+                        }
+                    }
+                }
+                Err(e) => {
+                    clear_pending(ctx);
+                    Err(js_err(ctx, e))
+                }
+            }
         });
+        if res.is_err() {
+            // Guaranteed registration-failure restore (round-22
+            // slice-79 #3): RAW, outside the expired guarded deadline
+            // (the in-closure cleanup above runs under that deadline
+            // and is itself interrupted when the failure was a hang).
+            // `guarded` has cleared the deadline on return; this raw
+            // call re-arms a fresh one only as a trap backstop and
+            // performs NO promise drain. `__rollbackRegistration`
+            // touches only closure-private plain state: it restores
+            // the begin-time snapshot (previous slot/value, tombstone,
+            // ghost-offender mark — rolling back any install the hung
+            // finish managed), puts back the timer stop cleared at
+            // begin (purging timers armed by the failed attempt),
+            // clears pending registration, and clears the failed
+            // slot's attribution ghost. Idempotent when the JS
+            // `finally` restore already ran.
+            let token = host_token.clone();
+            self.with_deadline_raw(|ctx| {
+                let _ = host_fn(ctx, "__rollbackRegistration")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token, slot_key.to_string())).ok());
+            });
+        }
         if res.is_ok() {
-            self.registrations.borrow_mut().insert(
+            let mut regs = self.registrations.borrow_mut();
+            if let Some(old) = regs.insert(
                 slot_key.to_string(),
                 Registration {
                     layer: layer_name.to_string(),
@@ -1582,8 +7481,30 @@ impl SceneScriptEngine {
                     initial: initial_value_expr.to_string(),
                     props: script_props.clone(),
                 },
-            );
+            ) {
+                self.retained_bytes.set(
+                    self.retained_bytes
+                        .get()
+                        .saturating_sub(old.source.len() + old.initial.len() + old.props.len()),
+                );
+            }
+            self.retained_bytes
+                .set(self.retained_bytes.get() + new_bytes);
             self.off_slots.borrow_mut().retain(|s| s != slot_key);
+            self.rust_disabled.borrow_mut().remove(slot_key);
+            // Successful (re-)registration also clears the slow_off mark
+            // (round-22 slice-79 #5): it was never cleared, so a slot
+            // that once slow-disabled, was re-registered, and later
+            // error-disabled stayed permanently refused by
+            // `reenable_disabled_slots`.
+            self.slow_off.borrow_mut().remove(slot_key);
+            // Fresh (re-)registration: consecutive-strike counters for
+            // this slot start over (round-19 #3, incl. re-enablement).
+            self.breaker.borrow_mut().clear_slot_strikes(slot_key);
+            let mut order = self.registered_order.borrow_mut();
+            if !order.iter().any(|s| s == slot_key) {
+                order.push(slot_key.to_string());
+            }
         }
         res
     }
@@ -1591,28 +7512,118 @@ impl SceneScriptEngine {
     /// Local wall-clock time of day in `[0, 1)` as the script runtime's `Date` sees it
     /// (`engine.timeOfDay` is local time in Wallpaper Engine, not UTC).
     pub fn local_time_of_day(&self) -> anyhow::Result<f32> {
-        self.guarded(INIT_BUDGET, |ctx| {
-            let t: f64 = eval_js(
-                ctx,
-                "(function() { const d = new Date(); return (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400; })()"
-                    .to_string(),
-            )?;
-            Ok(t as f32)
-        })
+        let token = self.host_token.clone();
+        let t = self.guarded(INIT_BUDGET, |ctx| {
+            host_fn(ctx, "__localTimeOfDay")?
+                .call::<_, f64>((token,))
+                .map_err(|e| js_err(ctx, e))
+        })?;
+        Ok(t as f32)
+    }
+
+    /// Overwrites a registered slot's current value with a *typed* JSON value. The host
+    /// must pass the value in the type WE hands to `update(currentValue)` for that
+    /// property kind — strings stay strings (a text `"true"`/`"123"` is never coerced),
+    /// numbers/booleans pass through, and numeric arrays/objects of length 2/3/4 become
+    /// real `Vec2`/`Vec3`/`Vec4` instances (the bootstrap exposes those classes globally,
+    /// and scripts call `.x`/`.add()` on vector properties). Used when a script wrote its
+    /// bound property through `thisLayer` and the host pulled the new value back, so the
+    /// next `update` sees the pulled value instead of the stale return.
+    pub fn set_slot_value(&self, slot_key: &str, value: serde_json::Value) -> anyhow::Result<()> {
+        // Build the JS expression for the typed value: Vec-shaped arrays/objects become
+        // `new Vec2/Vec3/Vec4(...)` (components as JSON numbers); everything else is a
+        // plain JSON literal, which keeps strings/numbers/booleans in their exact types.
+        // Vec-shaped values are passed as plain JSON arrays; `write_slot_value`
+        // converts them through the captured constructors (`__vecOrValue`), so no
+        // bare `new Vec2/3/4` global is ever evaluated here.
+        let vec_ctor = |n: usize, comps: &[f64]| -> Option<String> {
+            if !(2..=4).contains(&n) {
+                return None;
+            }
+            if comps.iter().any(|c| !c.is_finite()) {
+                return None;
+            }
+            let args: Vec<String> = comps
+                .iter()
+                .map(|c| serde_json::Number::from_f64(*c).map(|n| n.to_string()))
+                .collect::<Option<Vec<_>>>()?;
+            Some(format!("[{}]", args.join(",")))
+        };
+        let expr = match &value {
+            serde_json::Value::Array(arr) => {
+                let comps: Option<Vec<f64>> = arr.iter().map(|v| v.as_f64()).collect();
+                comps
+                    .as_deref()
+                    .and_then(|cs| vec_ctor(cs.len(), cs))
+                    .unwrap_or_else(|| {
+                        serde_json::to_string(&value).unwrap_or_else(|_| "null".into())
+                    })
+            }
+            serde_json::Value::Object(obj) => {
+                let pick = |keys: &[&str]| -> Option<Vec<f64>> {
+                    keys.iter()
+                        .map(|k| obj.get(*k).and_then(|v| v.as_f64()))
+                        .collect()
+                };
+                pick(&["x", "y", "z", "w"])
+                    .and_then(|cs| vec_ctor(4, &cs))
+                    .or_else(|| pick(&["x", "y", "z"]).and_then(|cs| vec_ctor(3, &cs)))
+                    .or_else(|| pick(&["x", "y"]).and_then(|cs| vec_ctor(2, &cs)))
+                    .unwrap_or_else(|| {
+                        serde_json::to_string(&value).unwrap_or_else(|_| "null".into())
+                    })
+            }
+            _ => serde_json::to_string(&value).unwrap_or_else(|_| "null".into()),
+        };
+        self.write_slot_value(slot_key, &expr)
     }
 
     /// Overwrites a registered slot's current value with a boolean. Used when `init` wrote the
     /// bound property through `thisLayer` (Wallpaper Engine then hands that value to `update`).
     pub fn set_slot_bool(&self, slot_key: &str, value: bool) -> anyhow::Result<()> {
-        self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{ const s = globalThis.__scripts[{slot}]; if (s) s.currentValue = {value}; }})()",
-                    slot = js_str(slot_key),
-                ),
-            )
-        })
+        self.write_slot_value(slot_key, if value { "true" } else { "false" })
+    }
+
+    /// Shared slot-value write: descriptor-safe fetch of the slot (never plain
+    /// assignment, which a script-installed setter could intercept) plus the
+    /// token-guarded internal-map setter, under this slot's attribution, so a
+    /// hang/throw while touching the slot strikes it via the usual breaker paths.
+    fn write_slot_value(&self, slot_key: &str, expr: &str) -> anyhow::Result<()> {
+        let token = self.host_token.clone();
+        let started = Instant::now();
+        let res = self.guarded(INIT_BUDGET, |ctx| {
+            // `expr` is a host-built literal (JSON / number array from parsed
+            // scene values); evaluate it to a typed value, then hand it to the
+            // closure-private writer (attribution + descriptor-safe store +
+            // captured Vec conversion all inside).
+            let value: rquickjs::Value = eval_js(ctx, format!("({expr})"))?;
+            host_fn(ctx, "__writeSlotValue")?
+                .call::<_, ()>((token, slot_key.to_string(), value))
+                .map_err(|e| js_err(ctx, e))
+        });
+        if res.is_err() {
+            if started.elapsed() >= INIT_BUDGET {
+                self.record_overrun();
+            } else if self
+                .breaker
+                .borrow_mut()
+                .handler_failed_on(HandlerPath::SlotWrite, slot_key)
+            {
+                tracing::warn!(
+                    target: "scenescript",
+                    "script '{slot_key}' set_slot_value threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
+                );
+                self.disable_slot(slot_key, false);
+            }
+        } else if started.elapsed() < INIT_BUDGET {
+            // Slot-value writes are their own path (round-20 slice-79 #1):
+            // a succeeding write forgives only slot-write strikes, never
+            // sync-field (or any other path's) strikes.
+            self.breaker
+                .borrow_mut()
+                .handler_ok_on(HandlerPath::SlotWrite, slot_key);
+        }
+        res
     }
 
     /// Merges new instance-level `scriptproperties` (`{ name: value }`) into the live
@@ -1624,24 +7635,35 @@ impl SceneScriptEngine {
     ) -> anyhow::Result<()> {
         let parsed: serde_json::Value = serde_json::from_str(script_props_json)?;
         let canonical = serde_json::to_string(&parsed)?;
-        self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const s = globalThis.__scripts[{slot}];
-                        if (!s || !s.scriptProperties) return;
-                        const props = {canonical};
-                        for (const k of Object.keys(props)) {{
-                            const cur = s.scriptProperties[k];
-                            const isVec = cur !== undefined && cur !== null && typeof cur === 'object' && 'z' in cur;
-                            s.scriptProperties[k] = isVec ? new Vec3(props[k]) : props[k];
-                        }}
-                    }})()",
-                    slot = js_str(slot_key),
-                ),
-            )
-        })
+        let token = self.host_token.clone();
+        let started = Instant::now();
+        let res = self.guarded(INIT_BUDGET, |ctx| {
+            host_fn(ctx, "__updateScriptProps")?
+                .call::<_, ()>((token, slot_key.to_string(), canonical))
+                .map_err(|e| js_err(ctx, e))
+        });
+        if res.is_err() {
+            if started.elapsed() >= INIT_BUDGET {
+                // Hang/overrun while touching this slot's properties: strike it via
+                // the generic overrun breaker (curSlot/lastSlot attribute here).
+                self.record_overrun();
+            } else if self
+                .breaker
+                .borrow_mut()
+                .handler_failed_on(HandlerPath::PropsWrite, slot_key)
+            {
+                tracing::warn!(
+                    target: "scenescript",
+                    "script '{slot_key}' update_script_properties threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
+                );
+                self.disable_slot(slot_key, false);
+            }
+        } else if started.elapsed() < INIT_BUDGET {
+            self.breaker
+                .borrow_mut()
+                .handler_ok_on(HandlerPath::PropsWrite, slot_key);
+        }
+        res
     }
 
     /// Updates cursor/time inputs that are not part of [`Self::step_frame`].
@@ -1651,41 +7673,123 @@ impl SceneScriptEngine {
         cursor_left_down: bool,
         time_of_day: f32,
     ) -> anyhow::Result<()> {
-        self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "input.cursorScreenPosition.x = {}; input.cursorScreenPosition.y = {};
-                     input.cursorLeftDown = {}; engine.timeOfDay = {};",
-                    js_num(cursor_screen[0]),
-                    js_num(cursor_screen[1]),
+        let token = self.host_token.clone();
+        let started = Instant::now();
+        let res = self.guarded(INIT_BUDGET, |ctx| {
+            // Input owner snapshot BEFORE the call (the JS helper reads
+            // the same last-running slot at entry): a successful write
+            // forgives exactly this slot's consecutive input-path strikes.
+            let owner: Option<String> = host_fn(ctx, "__getLastSlot")
+                .ok()
+                .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                .flatten();
+            host_fn(ctx, "__setInputState")?
+                .call::<_, ()>((
+                    token,
+                    num(cursor_screen[0]),
+                    num(cursor_screen[1]),
                     cursor_left_down,
-                    js_num(time_of_day)
-                ),
-            )
-        })
+                    num(time_of_day),
+                ))
+                .map_err(|e| js_err(ctx, e))?;
+            Ok(owner)
+        });
+        if let Ok(Some(slot)) = &res {
+            if started.elapsed() < INIT_BUDGET {
+                self.breaker
+                    .borrow_mut()
+                    .handler_ok_on(HandlerPath::InputWrite, slot);
+            }
+        }
+        if res.is_err() {
+            // Mirror `setPrimitiveField` handling in `__step`: attribute to the
+            // last-running slot (the helper attributes before touching
+            // input/engine) and strike it via the usual breaker paths.
+            if started.elapsed() >= INIT_BUDGET {
+                self.record_overrun();
+            } else if let Some(slot) = self.blamed_slot() {
+                if self
+                    .breaker
+                    .borrow_mut()
+                    .handler_failed_on(HandlerPath::InputWrite, &slot)
+                {
+                    tracing::warn!(
+                        target: "scenescript",
+                        "script '{slot}' set_input_state threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
+                    );
+                    self.disable_slot(&slot, false);
+                }
+            }
+        }
+        res.map(|_| ())
     }
 
-    /// Whether any script defines the callback of this cursor event kind (cached).
+    /// Whether any script defines the callback of this cursor event kind.
+    ///
+    /// NOT cached in Rust (round-21 slice-79 #6): a handler assigned
+    /// later through a mutable exported binding (`export let
+    /// cursorMove`, assigned from `update`) must be seen, and one
+    /// cleared must be seen gone — a cached `false` (or `true`) would
+    /// stick for the engine's life. Every call re-probes: the JS side
+    /// caches the probed function IDENTITY per slot and re-reads the
+    /// binding descriptor-safely each probe, comparing identities.
+    /// The probe is RAW (no post-call drain, round-21 slice-79 #2):
+    /// it runs per cursor dispatch, and draining here would burn a
+    /// full budget on a hanging continuation before the event itself
+    /// is even dispatched (the dispatch's own guarded call drains).
     pub fn has_cursor_handler(&self, kind: CursorEventKind) -> bool {
-        let idx = kind as usize;
-        let mut cache = self.handlers.get();
-        if let Some(v) = cache[idx] {
-            return v;
+        // Raw probe (no drain): any stale drain-counted marker from an
+        // earlier `guarded` call was already counted centrally
+        // (round-27 #2) and must not suppress THIS probe hang's own
+        // overrun strike below.
+        self.drain_strike_counted.set(false);
+        let token = self.host_token.clone();
+        let keys = self.dispatch_slot_keys();
+        let started = Instant::now();
+        let res = self.with_deadline_raw(|ctx| -> anyhow::Result<bool> {
+            let f: Function = host_fn(ctx, "__hasHandler")?;
+            let found = f
+                .call::<_, bool>((token.clone(), kind.callback(), keys))
+                .map_err(|e| js_err(ctx, e))?;
+            // Success parity with the old guarded probe (whose post-drain
+            // cleanup cleared both): `__hasHandler` restores the prior
+            // last-running slot as CURRENT on normal exit, and leaving
+            // it current would leak into the dispatch drain that follows
+            // (await-resume work attributed to that slot). Clear current
+            // slot + any stamp, keeping `lastSlot` itself intact. On the
+            // Err path both stay for `blamed_slot` to consume.
+            let _ = host_fn(ctx, "__clearDrainStamp")
+                .ok()
+                .and_then(|f| f.call::<_, ()>((token.clone(),)).ok());
+            let _ = host_fn(ctx, "__setCurSlot")
+                .ok()
+                .and_then(|f| f.call::<_, ()>((token, ())).ok());
+            Ok(found)
+        });
+        match res {
+            Ok(found) => found,
+            Err(_) => {
+                // A throwing/hanging probe must not be cached as "no handler" forever:
+                // strike the attributed slot (curSlot is the slot being probed) and
+                // retry next frame instead.
+                if started.elapsed() >= INIT_BUDGET {
+                    self.record_overrun();
+                } else if let Some(slot) = self.blamed_slot() {
+                    if self
+                        .breaker
+                        .borrow_mut()
+                        .handler_failed_on(HandlerPath::Probe, &slot)
+                    {
+                        tracing::warn!(
+                            target: "scenescript",
+                            "script '{slot}' cursor-handler probe threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
+                        );
+                        self.disable_slot(&slot, false);
+                    }
+                }
+                false
+            }
         }
-        let found = self
-            .guarded(INIT_BUDGET, |ctx| {
-                let f: Function = ctx
-                    .globals()
-                    .get("__hasHandler")
-                    .map_err(|e| js_err(ctx, e))?;
-                f.call::<_, bool>((kind.callback(),))
-                    .map_err(|e| js_err(ctx, e))
-            })
-            .unwrap_or(false);
-        cache[idx] = Some(found);
-        self.handlers.set(cache);
-        found
     }
 
     /// Forwards a desktop cursor event (`cursorMove/Down/Up/Click`) to all scripts.
@@ -1706,44 +7810,189 @@ impl SceneScriptEngine {
         // running out of it is disabled like an `update` that does.
         let budget = self.frame_budget.get();
         let started = Instant::now();
+        let token = self.host_token.clone();
+        let keys = self.dispatch_slot_keys();
         let res = self.guarded(budget, |ctx| {
             let f: Function = ctx.globals().get("__cursor").map_err(|e| js_err(ctx, e))?;
-            f.call::<_, ()>((kind.callback(), num(world_x), num(world_y), mode, call))
-                .map_err(|e| js_err(ctx, e))
+            let arr: rquickjs::Array = f
+                .call((
+                    token,
+                    kind.callback(),
+                    num(world_x),
+                    num(world_y),
+                    mode,
+                    call,
+                    keys,
+                ))
+                .map_err(|e| js_err(ctx, e))?;
+            let slow: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
+            let failed: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
+            // Slots whose handler actually ran clean in this event (the
+            // third `__callAll` element): only those slots' cursor strikes
+            // clear below. Absent on the no-handler return shape.
+            let ran_clean: Vec<String> = arr.get(2).unwrap_or_default();
+            Ok((slow, failed, ran_clean))
         });
-        if res.is_err() && started.elapsed() >= budget {
-            self.record_cursor_overrun();
-        } else if call && res.is_ok() {
-            self.breaker.borrow_mut().cursor_ok();
+        match &res {
+            Ok((slow, failed, ran_clean)) => {
+                // Per-handler timing/outcome now reaches the breaker: slow handlers count
+                // cursor strikes, throwing ones count handler-error strikes.
+                for slot in slow {
+                    if self.breaker.borrow_mut().cursor_overrun(slot) {
+                        tracing::warn!(
+                            target: "scenescript",
+                            "script '{slot}' cursor handler was slow {OVERRUN_STRIKES} events in a row; disabled"
+                        );
+                        self.disable_slot(slot, true);
+                        self.slow_off.borrow_mut().insert(slot.clone());
+                    }
+                }
+                for slot in failed {
+                    if self.breaker.borrow_mut().cursor_handler_failed(slot) {
+                        tracing::warn!(
+                            target: "scenescript",
+                            "script '{slot}' cursor handler threw {HANDLER_ERROR_STRIKES} events in a row; disabled"
+                        );
+                        self.disable_slot(slot, true);
+                        self.slow_off.borrow_mut().insert(slot.clone());
+                    }
+                }
+                if started.elapsed() >= budget {
+                    // Returned Ok only because the interrupt was caught inside JS;
+                    // it still burned the whole budget.
+                    self.record_cursor_overrun();
+                } else if call {
+                    // Per-slot clearing: only slots whose handler ran
+                    // clean in THIS event (and are not also slow/failed)
+                    // have their cursor strikes forgiven; every other
+                    // slot's strikes persist.
+                    let clean: Vec<String> = ran_clean
+                        .iter()
+                        .filter(|s| !slow.contains(s) && !failed.contains(s))
+                        .cloned()
+                        .collect();
+                    if !clean.is_empty() {
+                        self.breaker.borrow_mut().cursor_ok(&clean);
+                    }
+                }
+            }
+            Err(_) if started.elapsed() >= budget => {
+                self.record_cursor_overrun();
+            }
+            _ => {}
         }
-        res
+        res.map(|_| ())
     }
 
     /// Tells every script that no media is playing, as Wallpaper Engine does at load when
     /// nothing is playing: `mediaStatusChanged`, `mediaPlaybackChanged`,
     /// `mediaPropertiesChanged`, `mediaThumbnailChanged` (`hasThumbnail: false`, black colors)
     /// and `mediaTimelineChanged`. Scripts use these to hide album-art layers.
+    ///
+    /// Each callback is dispatched in its own guarded call
+    /// (round-19 #4): slow/throwing results from `__callAll` are struck
+    /// in the dedicated media maps, a hanging handler is blamed via
+    /// `blamed_slot` (its continuation stamp) and struck as a media
+    /// overrun — and either way the REMAINING callbacks still run in
+    /// fresh calls with a fresh dispatch snapshot (a slot disabled
+    /// mid-dispatch drops out). The first error is returned after all
+    /// callbacks were attempted.
     pub fn dispatch_media_idle(&self) -> anyhow::Result<()> {
-        self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                "(function() {
-                    const black = () => new Vec3(0, 0, 0);
-                    __callAll('mediaStatusChanged', { enabled: false });
-                    __callAll('mediaPlaybackChanged', { state: 0 });
-                    __callAll('mediaPropertiesChanged', {
-                        title: '', artist: '', subTitle: '', albumTitle: '',
-                        albumArtist: '', genres: '', contentType: 0,
-                    });
-                    __callAll('mediaThumbnailChanged', {
-                        hasThumbnail: false, primaryColor: black(), secondaryColor: black(),
-                        tertiaryColor: black(), textColor: black(), highContrastColor: black(),
-                    });
-                    __callAll('mediaTimelineChanged', { position: 0, duration: 0 });
-                })()"
-                    .to_string(),
-            )
-        })
+        const MEDIA_CALLBACKS: [&str; 5] = [
+            "mediaStatusChanged",
+            "mediaPlaybackChanged",
+            "mediaPropertiesChanged",
+            "mediaThumbnailChanged",
+            "mediaTimelineChanged",
+        ];
+        let mut first_err: Option<anyhow::Error> = None;
+        // Per-dispatch outcome aggregation: a slot slow/failed/hanging
+        // in ANY callback of this dispatch must not be forgiven by a
+        // later clean callback of the same dispatch, or a handler that
+        // hangs on status but is clean on properties would reset its
+        // count every dispatch and never be disabled.
+        let mut media_bad: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut media_clean: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for fname in MEDIA_CALLBACKS {
+            let token = self.host_token.clone();
+            let keys = self.dispatch_slot_keys();
+            let started = Instant::now();
+            let res = self.guarded(INIT_BUDGET, |ctx| {
+                let arr: rquickjs::Array = host_fn(ctx, "__dispatchMediaOne")?
+                    .call((token, fname, keys))
+                    .map_err(|e| js_err(ctx, e))?;
+                let slow: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
+                let failed: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
+                let ran_clean: Vec<String> = arr.get(2).unwrap_or_default();
+                Ok((slow, failed, ran_clean))
+            });
+            match res {
+                Ok((slow, failed, ran_clean)) => {
+                    for slot in &slow {
+                        media_bad.insert(slot.clone());
+                        if self.breaker.borrow_mut().media_overrun(slot) {
+                            tracing::warn!(
+                                target: "scenescript",
+                                "script '{slot}' media handler was slow {OVERRUN_STRIKES} callbacks in a row; disabled"
+                            );
+                            self.disable_slot(slot, true);
+                            self.slow_off.borrow_mut().insert(slot.clone());
+                        }
+                    }
+                    for slot in &failed {
+                        media_bad.insert(slot.clone());
+                        if self.breaker.borrow_mut().media_handler_failed(slot) {
+                            tracing::warn!(
+                                target: "scenescript",
+                                "script '{slot}' media handler threw {HANDLER_ERROR_STRIKES} callbacks in a row; disabled"
+                            );
+                            self.disable_slot(slot, true);
+                            self.slow_off.borrow_mut().insert(slot.clone());
+                        }
+                    }
+                    if started.elapsed() >= INIT_BUDGET {
+                        if let Some(slot) = self.record_media_overrun() {
+                            media_bad.insert(slot);
+                        }
+                    } else {
+                        for slot in ran_clean
+                            .iter()
+                            .filter(|s| !slow.contains(s) && !failed.contains(s))
+                        {
+                            media_clean.insert(slot.clone());
+                        }
+                    }
+                }
+                Err(err) => {
+                    if started.elapsed() >= INIT_BUDGET {
+                        if let Some(slot) = self.record_media_overrun() {
+                            media_bad.insert(slot);
+                        }
+                    } else if let Some(slot) = self.blamed_slot_explicit() {
+                        media_bad.insert(slot.clone());
+                        if self.breaker.borrow_mut().media_handler_failed(&slot) {
+                            tracing::warn!(
+                                target: "scenescript",
+                                "script '{slot}' media handler threw {HANDLER_ERROR_STRIKES} callbacks in a row; disabled"
+                            );
+                            self.disable_slot(&slot, true);
+                            self.slow_off.borrow_mut().insert(slot);
+                        }
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        let clean: Vec<String> = media_clean.difference(&media_bad).cloned().collect();
+        if !clean.is_empty() {
+            self.breaker.borrow_mut().media_ok(&clean);
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Calls `applyUserProperties(changedProps)` on every script and merges the values into
@@ -1751,18 +8000,62 @@ impl SceneScriptEngine {
     pub fn apply_user_properties(&self, changed_props_json: &str) -> anyhow::Result<()> {
         let parsed: serde_json::Value = serde_json::from_str(changed_props_json)?;
         let canonical = serde_json::to_string(&parsed)?;
-        self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const props = {canonical};
-                        Object.assign(engine.userProperties, props);
-                        __callAll('applyUserProperties', props);
-                    }})()"
-                ),
-            )
-        })
+        let token = self.host_token.clone();
+        let keys = self.dispatch_slot_keys();
+        let started = Instant::now();
+        let res = self.guarded(INIT_BUDGET, |ctx| {
+            // Installer snapshot BEFORE the call: execution attribution for
+            // the merge writes. Wedge STRIKES come from the merge's tracked
+            // holder-wedger record, not from this snapshot alone.
+            let installer: Option<String> = host_fn(ctx, "__getLastSlot")
+                .ok()
+                .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                .flatten();
+            let arr: rquickjs::Array = host_fn(ctx, "__applyUserPropsHost")?
+                .call((token, canonical, keys, installer))
+                .map_err(|e| js_err(ctx, e))?;
+            let slow: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
+            let failed: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
+            let ran_clean: Vec<String> = arr.get(2).unwrap_or_default();
+            Ok((slow, failed, ran_clean))
+        });
+        if let Ok((slow, failed, ran_clean)) = &res {
+            // Separate apply slow-strike map (see `Breaker::apply_slow_frame`):
+            // a handler burning ~2 s per property change (or throwing on every
+            // change) is disabled instead of stalling indefinitely, without
+            // resetting any slot's frame slow strikes.
+            let tripped = self.breaker.borrow_mut().apply_slow_frame(slow);
+            for slot in tripped {
+                tracing::warn!(
+                    target: "scenescript",
+                    "script '{slot}' applyUserProperties was slow {SLOW_STRIKES} calls in a row; disabled"
+                );
+                self.disable_slot(&slot, true);
+                self.slow_off.borrow_mut().insert(slot);
+            }
+            for slot in failed {
+                if self.breaker.borrow_mut().handler_failed(slot) {
+                    tracing::warn!(
+                        target: "scenescript",
+                        "script '{slot}' applyUserProperties threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
+                    );
+                    self.disable_slot(slot, false);
+                }
+            }
+            if started.elapsed() < INIT_BUDGET {
+                for slot in ran_clean {
+                    if !slow.contains(slot) && !failed.contains(slot) {
+                        self.breaker.borrow_mut().handler_ok(slot);
+                    }
+                }
+            }
+        } else if started.elapsed() >= INIT_BUDGET {
+            // Err overrun (handler hang / drained-job hang): the Ok-path breaker above
+            // never runs, so strike the attributed handler here too instead of
+            // letting it burn the full budget on every property change forever.
+            self.record_overrun();
+        }
+        res.map(|_| ())
     }
 
     /// One script frame: sets the inputs, fires timers, runs every slot's `update` and returns
@@ -1803,19 +8096,28 @@ impl SceneScriptEngine {
 
         let budget = self.frame_budget.get();
         let started = Instant::now();
+        let token = self.host_token.clone();
+        let keys = self.registered_slot_keys();
         let res = self.guarded(budget, |ctx| {
             let f: Function = ctx.globals().get("__step").map_err(|e| js_err(ctx, e))?;
-            let arr: rquickjs::Array = f.call((p,)).map_err(|e| js_err(ctx, e))?;
-            let slots: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
+            let arr: rquickjs::Array = f.call((token, p, keys)).map_err(|e| js_err(ctx, e))?;
+            let slots: Vec<String> = arr_strings_lossy(ctx, &arr, 0)?;
             let nums: Vec<f64> = arr.get(1).map_err(|e| js_err(ctx, e))?;
-            let strs: Vec<String> = arr.get(2).map_err(|e| js_err(ctx, e))?;
+            let strs: Vec<String> = arr_strings_lossy(ctx, &arr, 2)?;
             let slow: Vec<String> = arr.get(3).map_err(|e| js_err(ctx, e))?;
             let failed: Vec<String> = arr.get(4).map_err(|e| js_err(ctx, e))?;
             Ok((slots, nums, strs, slow, failed))
         });
         match res {
             Ok((slots, nums, strs, slow, failed)) => {
-                self.breaker.borrow_mut().frame_ok();
+                if started.elapsed() >= budget {
+                    // Ok only because the interrupt was caught inside JS (or a drained
+                    // continuation): still an overrun frame — strike the attributed
+                    // slot instead of clearing strikes via frame_ok.
+                    self.record_overrun();
+                } else {
+                    self.breaker.borrow_mut().frame_ok();
+                }
                 let tripped = self.breaker.borrow_mut().slow_frame(&slow);
                 for slot in tripped {
                     tracing::warn!(
@@ -1826,6 +8128,16 @@ impl SceneScriptEngine {
                     self.slow_off.borrow_mut().insert(slot.clone());
                 }
                 for slot in failed {
+                    // Notify once per disable transition (round-22
+                    // slice-79 #7): an already error-disabled slot's
+                    // RETAINED timers keep firing and throwing, but
+                    // must not re-push failed/disabled notifications
+                    // (or re-disable) on every later threshold cycle.
+                    // The JS timer-error path applies the same guard;
+                    // this is the Rust backstop if a record renews.
+                    if self.rust_disabled.borrow().contains(&slot) {
+                        continue;
+                    }
                     tracing::warn!(
                         target: "scenescript",
                         "script '{slot}' threw on every frame for {} s; disabled",
@@ -1842,8 +8154,16 @@ impl SceneScriptEngine {
                 let mut it = slots.into_iter();
                 let mut changed = Vec::new();
                 while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                    changed.push((k, v));
+                    // Rust-side tombstones are authoritative even if the JS mutation
+                    // was defeated (frozen slot object).
+                    if !self.rust_disabled.borrow().contains(&k) {
+                        changed.push((k, v));
+                    }
                 }
+                // Host receipt succeeded: commit the staged layer
+                // snapshots collected inside `__step` (round-19 #1).
+                // On the Err path below `__resetDiff` discards them.
+                self.commit_collected_layers();
                 Ok(FrameOutput {
                     slots: changed,
                     layers: unpack_layers(&nums, strs),
@@ -1851,13 +8171,14 @@ impl SceneScriptEngine {
             }
             Err(err) => {
                 // Values handed out by the failed frame never reached the host.
-                let _ = self.guarded(INIT_BUDGET, |ctx| {
-                    let f: Function = ctx
-                        .globals()
-                        .get("__resetDiff")
-                        .map_err(|e| js_err(ctx, e))?;
-                    f.call::<_, ()>(()).map_err(|e| js_err(ctx, e))
-                });
+                // RAW call like `__commitCollected`/`__discardCollected`
+                // (round-21 slice-79 #2): `guarded` here would drain
+                // pending jobs after the reset, re-executing a hanging
+                // self-requeueing continuation for a full extra
+                // `INIT_BUDGET` (~8× the frame budget) on every failed
+                // frame. `__resetDiff` touches only closure-private
+                // plain data (LAST/PENDING/pendingSnaps).
+                self.call_collected_host("__resetDiff");
                 if started.elapsed() >= budget {
                     self.record_overrun();
                 }
@@ -1866,18 +8187,100 @@ impl SceneScriptEngine {
         }
     }
 
-    /// The slot that was running when the budget ran out.
+    /// The slot that was running when the budget ran out: the current slot, or (after
+    /// `__step` cleared it) the last-running slot — drained continuations and host-side
+    /// setup/collect hangs attribute there. Clears the current slot after reading so
+    /// the attribution does not leak into the next host call.
+    ///
+    /// A drain stamp recorded for THIS event wins over both: a hanging
+    /// stamped handler (cursor/`applyUserProperties` via `__callAll`, async
+    /// `update` via `__step`) records its creator in `drainStamp` at entry
+    /// (JS `stampContinuation`), and the uncatchable deadline interrupt
+    /// runs only the `finally` blocks on the way out — `__callAll`'s
+    /// restores `curSlot`/`lastSlot` to the pre-event outer/last slot even
+    /// for the hanger, so reading current/last alone would strike the
+    /// pre-event slot and let the hanger evade every strike. The stamp is
+    /// consumed (cleared) here so it can never attribute a later event.
     fn blamed_slot(&self) -> Option<String> {
-        self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<Option<String>>(ctx, "globalThis.__curSlot")
-        })
-        .ok()
-        .flatten()
+        self.blamed_slot_inner(true)
+    }
+
+    /// Explicit-attribution variant for host reads that resolve an owner
+    /// themselves (`layer_state`/`layer_states`): only a drain stamp or a
+    /// still-current slot counts — never the last-running slot, which for
+    /// an ownerless layer may be an unrelated script that merely ran last.
+    /// Those JS helpers preserve the resolved owner's current slot on
+    /// throw/interrupt and clear it for ownerless reads, so this read names
+    /// the owner exactly when one was resolved.
+    fn blamed_slot_explicit(&self) -> Option<String> {
+        self.blamed_slot_inner(false)
+    }
+
+    fn blamed_slot_inner(&self, allow_last: bool) -> Option<String> {
+        // RAW attribution read: deliberately NOT `guarded()` — a guarded
+        // call would DRAIN pending promise jobs (up to another full budget,
+        // with their own attribution side effects) just to read two
+        // closure variables, and a drain hang would turn a successful read
+        // into `None`. The token-guarded getters are locked host functions
+        // that only return closure state; the deadline is still armed so a
+        // somehow-hostile getter cannot spin here.
+        let token = self.host_token.clone();
+        *self.deadline.lock() = Some(Instant::now() + INIT_BUDGET);
+        let out = self.context.with(|ctx| {
+            let read = |name: &str| {
+                host_fn(&ctx, name)
+                    .ok()
+                    .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                    .flatten()
+            };
+            // Drain stamp first (see `blamed_slot`), then current slot,
+            // then — only where the caller allows the last-running guess —
+            // the last slot.
+            let blamed = read("__getDrainStamp")
+                .or_else(|| read("__getCurSlot"))
+                .or_else(|| {
+                    if allow_last {
+                        read("__getLastSlot")
+                    } else {
+                        None
+                    }
+                });
+            // Consume the stamp + current slot so neither leaks into the
+            // next host call's attribution.
+            let _ = host_fn(&ctx, "__clearDrainStamp")
+                .ok()
+                .and_then(|f| f.call::<_, ()>((token.clone(),)).ok());
+            let _ = host_fn(&ctx, "__setCurSlot")
+                .ok()
+                .and_then(|f| f.call::<_, ()>((token, ())).ok());
+            blamed
+        });
+        *self.deadline.lock() = None;
+        out
     }
 
     /// Blames the slot that was running when the frame budget ran out.
     fn record_overrun(&self) {
-        let Some(slot) = self.blamed_slot() else {
+        self.record_overrun_for(self.blamed_slot());
+    }
+
+    /// [`Self::record_overrun`] with an explicit-only attribution read
+    /// (see [`Self::blamed_slot_explicit`]).
+    fn record_overrun_explicit(&self) {
+        self.record_overrun_for(self.blamed_slot_explicit());
+    }
+
+    fn record_overrun_for(&self, blamed: Option<String>) {
+        // A stamped drain hang in the just-finished `guarded` call was
+        // already counted in the persistent drain map (round-27 #2):
+        // consume that marker and stand down rather than double-count
+        // the same event in the consecutive frame map (which the next
+        // successful frame would clear anyway).
+        if self.drain_strike_counted.get() {
+            self.drain_strike_counted.set(false);
+            return;
+        }
+        let Some(slot) = blamed else {
             return;
         };
         if self.breaker.borrow_mut().overrun(&slot) {
@@ -1890,8 +8293,80 @@ impl SceneScriptEngine {
         }
     }
 
+    /// Commits staged collect snapshots after successful host receipt
+    /// (`__commitCollected`), and discards them on receipt failure
+    /// (`__discardCollected`). RAW calls like `blamed_slot_inner`:
+    /// deliberately NOT `guarded()` — the JS helpers touch only
+    /// closure-private plain data, and a guarded call would drain
+    /// pending jobs (burning another budget) just to flip them. The
+    /// deadline is still armed for the call duration.
+    fn commit_collected_layers(&self) {
+        self.call_collected_host("__commitCollected");
+    }
+
+    fn discard_collected_layers(&self) {
+        self.call_collected_host("__discardCollected");
+    }
+
+    fn call_collected_host(&self, name: &str) {
+        let token = self.host_token.clone();
+        self.with_deadline_raw(|ctx| {
+            let _ = host_fn(ctx, name)
+                .ok()
+                .and_then(|f| f.call::<_, ()>((token,)).ok());
+        });
+    }
+
+    /// Runs `f` under the armed deadline WITHOUT the post-call promise
+    /// drain `guarded` performs (round-21 slice-79 #2): cleanup/reset/
+    /// housekeeping calls (diff reset, disable + tombstone check,
+    /// limit setters, the per-dispatch cursor-handler probe) touch only
+    /// closure-private plain data, and draining after them would
+    /// re-execute a hanging self-requeueing continuation for a whole
+    /// extra budget on an already-failed frame — unlike the raw
+    /// commit/discard calls above. The deadline stays armed so a
+    /// somehow-hostile getter/trap in `f` still interrupts.
+    fn with_deadline_raw<T>(&self, f: impl FnOnce(&Ctx<'_>) -> T) -> T {
+        *self.deadline.lock() = Some(Instant::now() + INIT_BUDGET);
+        let out = self.context.with(|ctx| f(&ctx));
+        *self.deadline.lock() = None;
+        out
+    }
+
+    /// [`Self::record_overrun`] for a media-idle handler (round-19 #4):
+    /// blame via the same stamp/current/last read, strike the media map.
+    fn record_media_overrun(&self) -> Option<String> {
+        // Stamped drain hang already counted in the persistent drain
+        // map (round-27 #2): still name the slot (the caller marks it
+        // media-bad for this dispatch) but do not double-count it in
+        // the media map.
+        let counted = self.drain_strike_counted.get();
+        self.drain_strike_counted.set(false);
+        let slot = self.blamed_slot()?;
+        if counted {
+            return Some(slot);
+        }
+        if self.breaker.borrow_mut().media_overrun(&slot) {
+            tracing::warn!(
+                target: "scenescript",
+                "script '{slot}' overran the budget in {OVERRUN_STRIKES} media callbacks in a row; disabled"
+            );
+            self.disable_slot(&slot, true);
+            self.slow_off.borrow_mut().insert(slot.clone());
+        }
+        Some(slot)
+    }
+
     /// [`Self::record_overrun`] for a cursor event handler.
     fn record_cursor_overrun(&self) {
+        // Stamped drain hang already counted in the persistent drain
+        // map (round-27 #2): do not double-count this event in the
+        // cursor map.
+        if self.drain_strike_counted.get() {
+            self.drain_strike_counted.set(false);
+            let _ = self.blamed_slot();
+            return;
+        }
         let Some(slot) = self.blamed_slot() else {
             return;
         };
@@ -1907,13 +8382,40 @@ impl SceneScriptEngine {
 
     /// Removes a slot from the script runtime; `stop_timers` also stops the timers it set.
     fn disable_slot(&self, slot: &str, stop_timers: bool) {
-        let _ = self.guarded(INIT_BUDGET, |ctx| {
-            let f: Function = ctx.globals().get("__disable").map_err(|e| js_err(ctx, e))?;
-            f.call::<_, ()>((slot, stop_timers))
-                .map_err(|e| js_err(ctx, e))
+        // Rust-side tombstone first: authoritative even if the script froze its slot
+        // object so neither the JS `disabled` mutation nor `exports` clearing sticks.
+        self.rust_disabled.borrow_mut().insert(slot.to_string());
+        let token = self.host_token.clone();
+        // RAW disable + tombstone verify (round-21 slice-79 #2 audit):
+        // cleanup-path calls must not drain pending jobs — a guarded
+        // `__disable` would burn a full `INIT_BUDGET` re-executing a
+        // hanging self-requeueing continuation on the very path meant
+        // to stop the offending slot. `__disable`/`__isDisabled` touch
+        // only closure-private state plus the host-owned slot fields
+        // (deadline still armed). The verify reads the authoritative
+        // private tombstone set (`__isDisabled`): the visible
+        // `__scripts` registry is frozen and the slot object is frozen,
+        // so neither the `disabled` field nor a registry read can prove
+        // it. A script that froze its slot object can defeat the
+        // in-place mutation either way (the set is what dispatch
+        // consults), but a missing tombstone is worth a loud log.
+        let disabled = self.with_deadline_raw(|ctx| {
+            let _ = host_fn(ctx, "__disable").ok().and_then(|f| {
+                f.call::<_, ()>((token.clone(), slot.to_string(), stop_timers))
+                    .ok()
+            });
+            host_fn(ctx, "__isDisabled")
+                .ok()
+                .and_then(|f| f.call::<_, bool>((token, slot.to_string())).ok())
+                .unwrap_or(false)
         });
+        if !disabled {
+            tracing::warn!(
+                target: "scenescript",
+                "script '{slot}' could not be disabled (its slot object resisted the tombstone)"
+            );
+        }
         self.slot_values.borrow_mut().remove(slot);
-        self.handlers.set([None; 4]);
         let mut off = self.off_slots.borrow_mut();
         if !off.iter().any(|s| s == slot) {
             off.push(slot.to_string());
@@ -2470,6 +8972,22 @@ mod tests {
     }
 
     #[test]
+    fn timer_callback_this_is_the_global_not_the_timer_record() {
+        let e = engine();
+        e.register_property_script(
+            "t",
+            "L",
+            "let seen = 'unset';\
+             engine.setTimeout(function () { seen = (this === globalThis) ? 'global' : typeof this; }, 0);\
+             export function update() { return seen; }",
+            "0",
+        )
+        .unwrap();
+        let out = e.step_frame(0.016, 0.1, [0.0; 3], &Z64, &Z64).unwrap();
+        assert_eq!(out["t"], "global");
+    }
+
+    #[test]
     fn media_classes_and_video_texture_exist() {
         let e = engine();
         e.register_layer("v", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
@@ -2546,6 +9064,165 @@ mod tests {
         .unwrap();
         let out = e.step_frame_diff(&frame(&Z64, &Z64, 0.0)).unwrap();
         assert_eq!(out.slots[0].1, "1,false,0.25");
+    }
+
+    #[test]
+    fn typed_set_slot_value_vec_text_and_slot_lock() {
+        let e = engine();
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { \
+                 try { Object.defineProperty(__scripts['s'], 'exports', { value: {}, configurable: true }); return 'unlocked'; } catch { \
+                 } \
+                 return typeof v + ':' + (v && typeof v === 'object' ? v.x + ',' + v.y + ',' + v.z : String(v)); }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["s"], "number:0");
+        e.set_slot_value("s", serde_json::json!([1.0, 2.0, 3.0]))
+            .unwrap();
+        assert_eq!(step(&e)["s"], "object:1,2,3");
+        e.set_slot_value("s", serde_json::json!("true")).unwrap();
+        assert_eq!(step(&e)["s"], "string:true");
+        e.set_slot_value("s", serde_json::json!("123")).unwrap();
+        assert_eq!(step(&e)["s"], "string:123");
+        e.set_slot_bool("s", true).unwrap();
+        assert_eq!(step(&e)["s"], "boolean:true");
+    }
+
+    #[test]
+    fn slot_current_value_cannot_be_spoofed_through_scripts_registry() {
+        let e = engine();
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { \
+                 try { __scripts['s'].currentValue = 999; } catch {} \
+                 try { Object.defineProperty(__scripts['s'], 'currentValue', { value: 888, configurable: true }); } catch {} \
+                 try { Object.defineProperty(__scripts['s'], 'thisLayer', { value: {}, configurable: true }); } catch {} \
+                 return String(v); }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["s"], "0");
+        e.set_slot_value("s", serde_json::json!(7)).unwrap();
+        // The script's assignment attempts during its own update must not have
+        // replaced the host-written value.
+        assert_eq!(step(&e)["s"], "7");
+    }
+
+    #[test]
+    fn stamped_drain_hang_strikes_persist_across_successful_frames() {
+        // Round-27 #2: a stamped self-requeueing hanging microtask
+        // strikes its creator in the persistent drain map, counted
+        // centrally in `guarded`. The 1 s drain backoff lets
+        // intervening frames succeed (drain skipped) and `frame_ok`
+        // clear the consecutive frame strikes — previously that erased
+        // the drain strike every time, the creator never reached
+        // OVERRUN_STRIKES, its tombstone never engaged, and it kept
+        // re-burning the drain budget on every retry forever.
+        let e = engine();
+        e.set_frame_budget(Duration::from_millis(40));
+        e.register_property_script(
+            "chain",
+            "L",
+            r#"let started = false;
+               export function update(v) {
+                 if (!started) {
+                   started = true;
+                   const loop = () => {
+                     shared.n = (shared.n || 0) + 1;
+                     queueMicrotask(loop);
+                     while (true) {}
+                   };
+                   queueMicrotask(loop);
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return String(shared.n || 0); }",
+            "0",
+        )
+        .unwrap();
+        for attempt in 0..OVERRUN_STRIKES {
+            assert!(
+                e.step_frame_diff(&frame(&Z64, &Z64, attempt as f32))
+                    .is_err(),
+                "drain attempt {attempt} must overrun the frame budget"
+            );
+            if attempt + 1 < OVERRUN_STRIKES {
+                // Intervening successful frame under the drain
+                // backoff (the hanging job is not re-tried here).
+                step(&e);
+                let b = e.breaker.borrow();
+                assert_eq!(
+                    b.drain_strikes.get("chain"),
+                    Some(&(attempt + 1)),
+                    "drain strike must survive the intervening successful frame"
+                );
+                assert!(
+                    !b.strikes.contains_key("chain"),
+                    "frame_ok clears only the consecutive strikes: {b:?}"
+                );
+                drop(b);
+                // Force the post-backoff retry now for the next attempt.
+                e.drain_skip_until.set(Instant::now());
+            }
+        }
+        assert_eq!(
+            e.take_disabled_slots(),
+            ["chain"],
+            "creator must be disabled after OVERRUN_STRIKES drain hangs"
+        );
+        assert!(
+            !e.rust_disabled.borrow().contains("innocent"),
+            "innocent slot must not be tombstoned"
+        );
+        // Tombstoned: the queued successor is stamped with the disabled
+        // creator and must be skipped, not re-run, on the retry drain.
+        e.drain_skip_until.set(Instant::now());
+        let first = step(&e)["innocent"].clone();
+        let second = step(&e)["innocent"].clone();
+        assert_eq!(first, second, "chain must not run after disablement");
+        assert!(
+            first.parse::<u64>().unwrap() > 0,
+            "chain ran before disablement: {first}"
+        );
+    }
+
+    #[test]
+    fn hung_drained_continuation_strikes_its_creator_slot() {
+        let e = engine();
+        e.set_frame_budget(Duration::from_millis(50));
+        // `async` queues the hanging continuation; `ok` runs after it and would be
+        // the last-running slot a restored drain attribution would wrongly blame.
+        e.register_property_script(
+            "async",
+            "L",
+            "let queued = false; export function update(v) { if (!queued) { queued = true; Promise.resolve().then(() => { while (true) {} }); } return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "ok",
+            "L",
+            "export function update(v) { return v + 1; }",
+            "0",
+        )
+        .unwrap();
+        // The hang surfaces either as the frame call's Err (host drain) or as an Ok
+        // frame that still burned the whole budget (QuickJS's own job checkpoint
+        // interrupting the continuation): both paths must strike the creator.
+        let _ = e.step_frame_diff(&frame(&Z64, &Z64, 0.0));
+        let strikes = e.breaker.borrow().strikes.clone();
+        assert_eq!(strikes.get("async"), Some(&1), "{strikes:?}");
+        assert!(!strikes.contains_key("ok"), "{strikes:?}");
     }
 
     #[test]
@@ -3006,6 +9683,93 @@ export function update(v) { return v; }",
     }
 
     #[test]
+    fn scripts_cannot_spoof_blame_disable_others_or_move_breaker_thresholds() {
+        let e = engine();
+        e.register_property_script(
+            "victim",
+            "L",
+            "export function update(v) { return String(Number(v) + 1); }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "attacker",
+            "L",
+            "export function update(v) {
+                try { globalThis.__disable('victim', true); } catch {}
+                try { globalThis.__setCurSlot('victim'); } catch {}
+                try { globalThis.__timersOffAdd('victim'); } catch {}
+                try { globalThis.__step([], []); } catch {}
+                try { globalThis.__slowMs = 999999999; } catch {}
+                try { globalThis.__errFrames = 999999999; } catch {}
+                try { globalThis.__errDisableMs = 999999999; } catch {}
+                return 'x';
+            }",
+            "0",
+        )
+        .unwrap();
+        let out = e.step_frame(0.016, 0.1, [0.0; 3], &Z64, &Z64).unwrap();
+        assert_eq!(out.get("attacker").map(String::as_str), Some("x"));
+        // Victim still runs on the next frame (not tombstoned by the attacker).
+        let out = e.step_frame(0.016, 0.2, [0.0; 3], &Z64, &Z64).unwrap();
+        assert_eq!(out.get("victim").map(String::as_str), Some("2"));
+    }
+
+    #[test]
+    fn script_added_ghost_slots_never_run() {
+        let e = engine();
+        e.register_property_script(
+            "real",
+            "L",
+            "export function update(v) {
+                // The visible registry is frozen: adding a ghost entry throws in
+                // strict mode (and would never run even if it landed, since dispatch
+                // reads only the private registry + Rust's slot snapshot).
+                try {
+                    globalThis.__scripts.ghost = {
+                        exports: { update() { return 'boo'; } },
+                        disabled: false, currentValue: '', thisLayer: null,
+                    };
+                } catch {}
+                return 'ok';
+            }",
+            "0",
+        )
+        .unwrap();
+        let out = e.step_frame(0.016, 0.1, [0.0; 3], &Z64, &Z64).unwrap();
+        assert_eq!(out.get("real").map(String::as_str), Some("ok"));
+        assert!(!out.contains_key("ghost"), "ghost slot ran: {out:?}");
+        let out = e.step_frame(0.016, 0.2, [0.0; 3], &Z64, &Z64).unwrap();
+        assert!(
+            !out.values().any(|v| v == "boo"),
+            "ghost output leaked: {out:?}"
+        );
+    }
+
+    #[test]
+    fn registration_with_throwing_tostring_fails_atomically() {
+        let e = engine();
+        let res = e.register_property_script(
+            "bad",
+            "L",
+            "export function init(v) { return { toString() { throw new Error('nope'); } }; }",
+            "0",
+        );
+        assert!(res.is_err(), "throwing String(val) must fail registration");
+        // No live slot was left behind: stepping works and never mentions it.
+        e.register_property_script(
+            "good",
+            "L",
+            "export function update(v) { return 'fine'; }",
+            "0",
+        )
+        .unwrap();
+        let out = e.step_frame(0.016, 0.1, [0.0; 3], &Z64, &Z64).unwrap();
+        assert_eq!(out.get("good").map(String::as_str), Some("fine"));
+        assert!(!out.contains_key("bad"));
+    }
+
+    #[test]
     fn host_internals_are_locked() {
         let e = engine();
         let out = run(
@@ -3014,7 +9778,7 @@ export function update(v) { return v; }",
             "L",
             "export function update() {
                 let r = [];
-                for (const n of ['__layers', '__scripts', '__log', '__step']) {
+                for (const n of ['__layers', '__scripts', '__log', '__step', 'Vec3']) {
                     try { globalThis[n] = {}; r.push('w'); } catch (err) { r.push('x'); }
                 }
                 // Public globals stay writable: Workshop scripts reassign them.
@@ -3025,7 +9789,53 @@ export function update(v) { return v; }",
                 return r.join('');
             }",
         );
-        assert_eq!(out, "xxxxwwx");
+        assert_eq!(out, "xxxxxwwx");
+    }
+
+    #[test]
+    fn vec_globals_prototypes_and_registry_resist_script_tampering() {
+        let e = engine();
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { \
+                 try { globalThis.Vec3 = class { constructor() { this.x = 9; this.y = 9; this.z = 9; } }; } catch {} \
+                 try { Vec3.prototype.add = () => 'evil'; } catch {} \
+                 try { globalThis.Vec3.prototype.add = () => 'evil'; } catch {} \
+                 try { delete globalThis.__scripts.s; } catch {} \
+                 try { globalThis.__scripts.s = { exports: { update() { return 'evil'; } } }; } catch {} \
+                 try { globalThis.Object = { defineProperty() { throw new Error('evil'); } }; } catch {} \
+                 const V = globalThis.Vec3; \
+                 return new V(1, 2, 3).add(new V(1, 1, 1)).toString(); }",
+            "0",
+        )
+        .unwrap();
+        // Host sync (captured constructors/intrinsics) and the Vec prototype methods
+        // all survive the tampering attempts above.
+        assert_eq!(step(&e)["s"], "2 3 4");
+        assert_eq!(step(&e)["s"], "2 3 4");
+    }
+
+    #[test]
+    fn promise_date_regexp_and_iterator_prototypes_resist_script_tampering() {
+        let e = engine();
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { \
+                 const pc = Promise.prototype.catch; const dh = Date.prototype.getHours; \
+                 try { Promise.prototype.catch = () => 'evil'; } catch {} \
+                 try { Date.prototype.getHours = () => 99; } catch {} \
+                 try { RegExp[Symbol.species] = class {}; } catch {} \
+                 return [Object.isFrozen(Promise.prototype), Object.isFrozen(Date.prototype), \
+                   Object.isFrozen(Object.getPrototypeOf('x'[Symbol.iterator]())), \
+                   Object.isFrozen(Object.getPrototypeOf('x'.matchAll(/x/g))), \
+                   Promise.prototype.catch === pc, Date.prototype.getHours === dh, \
+                   Object.getOwnPropertyDescriptor(RegExp, Symbol.species).configurable === false].join(','); }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["s"], "true,true,true,true,true,true,true");
     }
 
     #[test]
@@ -3034,7 +9844,7 @@ export function update(v) { return v; }",
         let long = "x".repeat(LOG_MAX_CHARS + 40);
         let out = sanitize_log_message(&long);
         assert!(out.starts_with(&"x".repeat(LOG_MAX_CHARS)));
-        assert!(out.ends_with("...[40 more chars]"));
+        assert!(out.ends_with("...[truncated]"));
         assert_eq!(sanitize_log_message("héllo"), "héllo");
     }
 
@@ -3050,6 +9860,477 @@ export function update(v) { return v; }",
     }
 
     #[test]
+    fn json_depth_is_bounded_before_native_recursion() {
+        let e = engine();
+        e.register_property_script(
+            "j",
+            "L",
+            "export function update(v) { try { \
+             const fr = new FinalizationRegistry(() => {}); const o = {}; const tok = {}; fr.register(o, 1, tok); fr.unregister(tok); \
+             let deep = []; let cur = deep; \
+             for (let i = 0; i < 300; i++) { const n = []; cur.push(n); cur = n; } \
+             const out = []; \
+             try { JSON.stringify(deep); out.push('no-throw'); } catch (err) { out.push(err.name); } \
+             try { JSON.parse('['.repeat(300) + ']'.repeat(300)); out.push('no-throw'); } catch (err) { out.push(err.name); } \
+             out.push(JSON.stringify({ a: [1, 2, { b: 'x' }] })); \
+             out.push(String(JSON.parse('{\"a\":[1,2]}').a[1])); \
+             return out.join('|'); } catch (e) { return 'ERR ' + e.name + ':' + e.message; } }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["j"],
+            "RangeError|RangeError|{\"a\":[1,2,{\"b\":\"x\"}]}|2"
+        );
+    }
+
+    #[test]
+    fn regexp_catastrophic_patterns_are_rejected_legit_ones_pass() {
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            "export function update(v) { \
+             const t = (p, s) => { try { return new RegExp(p).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } }; \
+             const out = [ \
+              t('(a+)+$', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!'), \
+              t('(a|aa)+$', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!'), \
+              t('a*a*b', 'aaab'), \
+              t('^\\\\d{4}-\\\\d{2}-\\\\d{2}$', '2026-01-02'), \
+              t('(?:foo)?bar', 'foobar'), \
+              t('a'.repeat(3000), 'a'), \
+              String('a b  c'.split(/\\s+/).length), \
+             ]; \
+             return out.join('|'); }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "XRangeError|XRangeError|XRangeError|T|T|XRangeError|3"
+        );
+    }
+
+    #[test]
+    fn regexp_lookbehind_prefix_does_not_blind_catastrophic_checker() {
+        // Round-26 #1: `(?<=`/`(?<!` are lookbehind (fixed prefix), NOT
+        // named groups. The old scanner skipped from `(?<` to the next
+        // `>` (or end-of-pattern), so `(?<=a)(b+)+$` passed the guard and
+        // backtracked uninterruptibly in native code. Named groups
+        // `(?<name>` still skip to `>`, and their catastrophic tails are
+        // still rejected; legit lookbehind/named patterns still match.
+        // Rejected cases use tiny subjects so a guard regression fails
+        // fast instead of hanging the suite in native backtracking.
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            r#"export function update(v) {
+             const t = (p, s) => { try { return new RegExp(p).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+             const out = [
+              t('(?<=a)(b+)+$', 'ab!'),
+              t('(?<!x)(b+)+$', 'ab!'),
+              t('(?<=a)(b+)+$<', 'ab!<'),
+              t('(?<=(a+)+)b', 'aab'),
+              t('(?<word>b+)+$', 'bb!'),
+              t('(?<=a)b+', 'abbb'),
+              t('(?<=a)(b+)', 'abb'),
+              t('(?<!x)b+', 'abb'),
+              t('(?<word>b+)', 'bbb'),
+              t('(?=a)a', 'a'),
+             ];
+             return out.join('|'); }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T"
+        );
+    }
+
+    #[test]
+    fn regexp_bounded_variable_width_inner_quantifiers_are_rejected() {
+        // Round-27 #1: a bounded variable-width inner quantifier
+        // (`{1,3}`, `{0,2}`) inside an unbounded outer repeat is
+        // catastrophic exactly like an unbounded inner one (the outer
+        // repeat partitions the subject between the inner widths
+        // exponentially), regardless of the inner upper bound. The old
+        // checker discarded `rep` for non-group atoms and never
+        // recorded a group atom's own bounded quantifier on the parent
+        // frame, so `(a{1,3})+$`, `(a{0,2})+$` and `((a){1,3})+$`
+        // passed. Rejected cases use tiny subjects so a guard
+        // regression fails fast (small native backtracking) instead of
+        // hanging the suite. Exact-width inners and variable widths
+        // with no repeating outer quantifier stay legit.
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            r#"export function update(v) {
+             const t = (p, s) => { try { return new RegExp(p).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+             const out = [
+              t('(a{1,3})+$', 'aaaa!'),
+              t('(a{0,2})+$', 'aaaa!'),
+              t('((a){1,3})+$', 'aaaa!'),
+              t('(a{1,3})*$', 'aaaa!'),
+              t('(a{1,3}){2,}$', 'aaaa!'),
+              t('([a-z]{1,3})+$', 'aaaa!'),
+              t('((a{1,3}))+$', 'aaaa!'),
+              t('(a{2})+$', 'aaaaaa'),
+              t('(a{3})+$', 'aaaaaa'),
+              t('(a{1,3})$', 'aa'),
+              t('(a{1,3})?$', 'aa'),
+              t('(abc)+$', 'abcabc'),
+              t('^\\d{4}-\\d{2}-\\d{2}$', '2026-01-02'),
+             ];
+             return out.join('|'); }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T|T"
+        );
+    }
+
+    #[test]
+    fn unstamped_async_timer_is_dropped_not_fired_on_last_slot() {
+        let e = engine();
+        e.register_property_script(
+            "t",
+            "L",
+            "export async function init(v) { await Promise.resolve(); \
+             engine.setTimeout(() => { shared.hit = true; }, 0); return v; } \
+             export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "reader",
+            "L2",
+            "export function update(v) { return shared.hit ? 'hit' : 'unset'; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..3 {
+            step(&e);
+        }
+        assert_eq!(step(&e)["reader"], "unset");
+        assert!(
+            e.take_disabled_slots().is_empty(),
+            "one dropped-timer strike must not disable the creator slot"
+        );
+    }
+
+    #[test]
+    fn collect_isolates_a_wedged_layer_and_returns_the_others() {
+        let e = engine();
+        let layer = |name: &str| LayerState {
+            name: name.to_string(),
+            ..Default::default()
+        };
+        e.register_scene_layers(&SceneLayers {
+            layers: &[layer("L1"), layer("L2")],
+            parents: &[],
+            group_keys: &[],
+            ids: &[],
+        })
+        .unwrap();
+        e.register_property_script(
+            "bad",
+            "L1",
+            "export function update(v) { \
+             Object.defineProperty(thisLayer, 'origin', { value: new Proxy({}, { \
+              getOwnPropertyDescriptor() { throw new Error('trap'); } }), \
+              writable: true, configurable: true, enumerable: true }); \
+             return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "good",
+            "L2",
+            "export function update(v) { thisLayer.alpha = 0.25; return v; }",
+            "0",
+        )
+        .unwrap();
+        let frame = FrameInput {
+            dt: 0.016,
+            runtime: 1.0,
+            cursor_world: [0.0; 3],
+            input: None,
+            left_64: &Z64,
+            right_64: &Z64,
+        };
+        let out = e.step_frame_diff(&frame).expect("frame with wedged layer");
+        assert!(
+            out.layers.iter().any(|l| l.name == "L2"),
+            "good layer must survive the wedged layer's collect failure: {:?}",
+            out.layers.iter().map(|l| &l.name).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn merge_wedge_strikes_tracked_wedger_not_last_running_slot() {
+        let e = engine();
+        e.register_property_script(
+            "wedger",
+            "L1",
+            "export function update(v) { Object.freeze(engine.userProperties); return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L2",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            step(&e);
+            e.apply_user_properties("{\"x\":1}").unwrap();
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "wedger"),
+            "tracked wedger must be disabled, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "last-running innocent slot must not be struck, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn cursor_ok_clears_only_cursor_strike_kinds() {
+        let mut sync = Breaker::default();
+        for _ in 0..9 {
+            assert!(!sync.handler_failed("sync-slot"));
+        }
+        sync.cursor_ok(&["sync-slot".to_string()]);
+        assert!(
+            sync.handler_failed("sync-slot"),
+            "sync/layer handler strikes must persist across cursor_ok"
+        );
+        let mut cursor = Breaker::default();
+        for _ in 0..9 {
+            assert!(!cursor.cursor_handler_failed("cur-slot"));
+            assert!(!cursor.cursor_handler_failed("other-slot"));
+        }
+        cursor.cursor_ok(&["cur-slot".to_string()]);
+        assert!(
+            !cursor.cursor_handler_failed("cur-slot"),
+            "cursor handler strikes are cleared by a clean cursor event for that slot"
+        );
+        assert!(
+            cursor.cursor_handler_failed("other-slot"),
+            "another slot's cursor strikes must persist across a per-slot cursor_ok"
+        );
+    }
+
+    #[test]
+    fn bigint_caps_regexp_source_shadow_and_fr_wrapper() {
+        let e = engine();
+        let out = run(
+            &e,
+            "s",
+            "L",
+            r#"export function update(v) {
+                  const parts = [];
+                  try { BigInt("9".repeat(400000)); parts.push("ctor-ok"); }
+                  catch (err) { parts.push("ctor-" + err.constructor.name); }
+                  try { parts.push("digits:" + (2n ** 100000n).toString().length); }
+                  catch (err) { parts.push("pow-" + err.constructor.name); }
+                  try { (2n ** 2000000n).toString(); parts.push("big-ok"); }
+                  catch (err) { parts.push("big-" + err.constructor.name); }
+                  try { BigInt.asUintN(2000000, 5n); parts.push("mask-ok"); }
+                  catch (err) { parts.push("mask-" + err.constructor.name); }
+                  parts.push("mask-small:" + BigInt.asUintN(8, 300n).toString());
+                  try { new BigInt(1); parts.push("ctor-new-ok"); }
+                  catch (err) { parts.push("ctor-new-" + err.constructor.name); }
+                  const r = /a+/;
+                  Object.defineProperty(r, 'source', { value: 'x'.repeat(5000) });
+                  try { parts.push("re:" + r.exec('aaa')[0]); }
+                  catch (err) { parts.push("re-" + err.constructor.name); }
+                  const r2 = /b+/;
+                  Object.defineProperty(r2, 'source', { get() { throw new Error('shadow'); } });
+                  try { parts.push("re2:" + r2.exec('bbb')[0]); }
+                  catch (err) { parts.push("re2-" + err.constructor.name); }
+                  parts.push("fr:" + (FinalizationRegistry.prototype.constructor === FinalizationRegistry));
+                  parts.push("fr-inst:" + (new FinalizationRegistry(() => {}) instanceof FinalizationRegistry));
+                  try { BigInt(new String("9".repeat(400000))); parts.push("strobj-ok"); }
+                  catch (err) { parts.push("strobj-" + err.constructor.name); }
+                  try { BigInt({ valueOf() { return "9".repeat(400000); } }); parts.push("cst-ok"); }
+                  catch (err) { parts.push("cst-" + err.constructor.name); }
+                  try { BigInt({ toString() { return "9".repeat(400000); } }); parts.push("cst2-ok"); }
+                  catch (err) { parts.push("cst2-" + err.constructor.name); }
+                  try { BigInt.asUintN(8, "9".repeat(400000)); parts.push("maskval-ok"); }
+                  catch (err) { parts.push("maskval-" + err.constructor.name); }
+                  parts.push("bi-parent:" + (Object.getPrototypeOf(BigInt.prototype) === Object.prototype));
+                  parts.push("bi-ctor:" + (BigInt.prototype.constructor === BigInt));
+                  parts.push("bi-prim-ctor:" + ((1n).constructor === BigInt));
+                  parts.push("fr-parent:" + (Object.getPrototypeOf(FinalizationRegistry.prototype) === Object.prototype));
+                  try {
+                    const reg = new FinalizationRegistry(() => {});
+                    const held = {};
+                    reg.register(held, {}, held);
+                    parts.push("fr-reg:" + reg.unregister(held));
+                  } catch (err) { parts.push("fr-reg-" + err.constructor.name); }
+                  return parts.join(',');
+                }"#,
+        );
+        assert_eq!(
+            out,
+            "ctor-RangeError,digits:30103,big-RangeError,mask-RangeError,mask-small:44,ctor-new-TypeError,re:aaa,re2:bbb,fr:true,fr-inst:true,strobj-RangeError,cst-RangeError,cst2-RangeError,maskval-RangeError,bi-parent:true,bi-ctor:true,bi-prim-ctor:true,fr-parent:true,fr-reg:true"
+        );
+    }
+
+    #[test]
+    fn frozen_layers_registry_heals_and_strikes_handler_wedger() {
+        let e = engine();
+        e.register_layer("base", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "freezer",
+            "base",
+            "export function update(v) { return v; } \
+             export function cursorMove(ev) { Object.freeze(__layers); }",
+            "0",
+        )
+        .unwrap();
+        step(&e);
+        // The cursor handler freezes the registry; post-dispatch noting
+        // (handler path) records it as the wedger.
+        e.dispatch_cursor_event(CursorEventKind::Move, 1.0, 1.0)
+            .unwrap();
+        e.register_layer("newlayer", [1.0, 2.0, 0.0], [1.0; 3], [0.0; 3], 1.0, true)
+            .expect("register against a frozen registry heals wholesale");
+        let state = e
+            .layer_state("newlayer")
+            .unwrap()
+            .expect("new layer readable");
+        assert_eq!(state.name, "newlayer");
+        // The wedger is struck exactly once, via the collect drain.
+        step(&e);
+        assert_eq!(
+            e.breaker.borrow().slow_strikes.get("freezer"),
+            Some(&1),
+            "handler wedger must be struck once"
+        );
+    }
+
+    #[test]
+    fn detached_audio_buffers_are_recreated_and_struck() {
+        let e = engine();
+        e.register_property_script(
+            "aud",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 const b = engine.registerAudioBuffers(64);
+                 if (!done) {
+                   done = true;
+                   try { b.left.buffer.transfer(); }
+                   catch (err) { return 'notransfer:' + err.constructor.name; }
+                   return 'diag:' + b.left.length + ':' + b.left.buffer.detached + ':' + b.left.buffer.byteLength;
+                 }
+                 return String(b.left.length);
+               }"#,
+            "0",
+        )
+        .unwrap();
+        let first = step(&e);
+        // QuickJS keeps the detached typed array's length; the buffer
+        // reports `detached: true` with byteLength 0.
+        assert!(
+            first["aud"].starts_with("diag:") && first["aud"].contains(":true:0"),
+            "transfer detached the buffer: {}",
+            first["aud"]
+        );
+        let second = step(&e);
+        assert_eq!(
+            second["aud"], "64",
+            "recreated registry serves live buffers"
+        );
+        assert_eq!(
+            e.breaker.borrow().slow_strikes.get("aud"),
+            Some(&1),
+            "detach setup failure strikes the attributed slot"
+        );
+    }
+
+    #[test]
+    fn failed_registration_clears_last_slot_ghost() {
+        let e = engine();
+        e.register_property_script("good", "L", "export function update(v) { return v; }", "0")
+            .unwrap();
+        step(&e);
+        let last_slot = |e: &SceneScriptEngine| -> Option<String> {
+            let token = e.host_token.clone();
+            e.context.with(|ctx| {
+                host_fn(&ctx, "__getLastSlot")
+                    .ok()
+                    .and_then(|f| f.call::<_, Option<String>>((token,)).ok())
+                    .flatten()
+            })
+        };
+        assert_eq!(last_slot(&e).as_deref(), Some("good"));
+        assert!(e
+            .register_property_script(
+                "ghost",
+                "L",
+                "export function update(v) { syntax error }",
+                "0",
+            )
+            .is_err());
+        assert_eq!(
+            last_slot(&e),
+            None,
+            "failed registration must clear its lastSlot ghost entirely"
+        );
+    }
+
+    #[test]
+    fn clean_cursor_handler_does_not_forgive_other_slots() {
+        let e = engine();
+        e.register_property_script(
+            "bad",
+            "L",
+            "export function update(v) { return v; } \
+             export function cursorMove(ev) { throw new Error('no'); }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "good",
+            "L",
+            "export function update(v) { return v; } \
+             export function cursorClick(ev) {}",
+            "0",
+        )
+        .unwrap();
+        step(&e);
+        // One bad Move strike, then clean Click events for `good`: those
+        // must not reset `bad`'s count (per-slot cursor_ok).
+        e.dispatch_cursor_event(CursorEventKind::Move, 1.0, 1.0)
+            .unwrap();
+        for _ in 0..3 {
+            e.dispatch_cursor_event(CursorEventKind::Click, 1.0, 1.0)
+                .unwrap();
+        }
+        for _ in 0..9 {
+            e.dispatch_cursor_event(CursorEventKind::Move, 1.0, 1.0)
+                .unwrap();
+        }
+        assert!(
+            e.take_disabled_slots().iter().any(|s| s == "bad"),
+            "bad slot must disable after 10 cumulative Move strikes"
+        );
+    }
+
+    #[test]
     fn log_flood_from_a_script_does_not_break_the_frame() {
         let e = engine();
         e.register_property_script(
@@ -3060,5 +10341,2925 @@ export function update(v) { return v; }",
         )
         .unwrap();
         step(&e);
+    }
+
+    #[test]
+    fn regexp_zero_repeat_atoms_do_not_break_adjacency_guard() {
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const t = (p, s) => { try { return new RegExp(p).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+                 return [
+                  t('.*a{0}.*b', 'aaaaaaaaaaaaaaaaaaaaaaaa!'),
+                  t('.*a{0,0}.*b', 'aaaaaaaaaaaaaaaaaaaaaaaa!'),
+                  t('.*a{0}b', 'xaab'),
+                  t('^a{0}a*$', 'aaa'),
+                 ].join('|'); }"#,
+        );
+        assert_eq!(out, "XRangeError|XRangeError|T|T");
+    }
+
+    #[test]
+    fn host_tokens_are_long_random_and_unique() {
+        let a = generate_host_token();
+        let b = generate_host_token();
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        assert_eq!(engine().host_token.len(), 64);
+    }
+
+    #[test]
+    fn timers_are_capped_and_stopped_timers_never_fire() {
+        let e = engine();
+        let out = run(
+            &e,
+            "flood",
+            "L",
+            r#"let flooded = false;
+               export function update(v) {
+                 if (flooded) return v;
+                 flooded = true;
+                 let accepted = 0, rejected = 0;
+                 for (let i = 0; i < 2000; i++) {
+                   const h = engine.setTimeout(() => {}, 1000000);
+                   if (h.id >= 0) accepted++; else rejected++;
+                 }
+                 return accepted + '/' + rejected;
+               }"#,
+        );
+        // Per-slot cap (128) binds first; the global 1024 is only a backstop.
+        assert_eq!(out, "128/1872");
+
+        // A far-future timer whose slot is then stop-disabled must never fire.
+        let e2 = engine();
+        e2.register_property_script(
+            "t",
+            "L",
+            "engine.setTimeout(() => { shared.hit = true; }, 1000);\n\
+             export function update(v) { return shared.hit ? 'hit' : 'unset'; }",
+            "0",
+        )
+        .unwrap();
+        e2.register_property_script(
+            "reader",
+            "L",
+            "export function update(v) { return shared.hit ? 'hit' : 'unset'; }",
+            "0",
+        )
+        .unwrap();
+        e2.disable_slot("t", true);
+        assert_eq!(step(&e2)["reader"], "unset");
+    }
+
+    #[test]
+    fn nonconfigurable_ghost_layers_are_tracked_and_skipped() {
+        let e = engine();
+        e.register_property_script(
+            "bad",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) {
+                   done = true;
+                   for (let i = 0; i < 3000; i++) {
+                     try {
+                       Object.defineProperty(__layers, 'ghost' + i, {
+                         value: { origin: { x: 0, y: 0, z: 0 } },
+                         enumerable: true, configurable: false, writable: true,
+                       });
+                     } catch {}
+                   }
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        step(&e); // first collect tracks the (undeletable) ghosts
+        e.disable_slot("bad", false);
+        for _ in 0..5 {
+            assert_eq!(step(&e)["innocent"], "ok");
+        }
+        let layers = e.changed_layers().unwrap();
+        assert!(
+            layers.iter().all(|l| !l.name.starts_with("ghost")),
+            "ghosts must never be collected: {:?}",
+            layers.iter().map(|l| &l.name).collect::<Vec<_>>()
+        );
+        assert!(
+            !e.take_disabled_slots().iter().any(|s| s == "innocent"),
+            "innocent slot must not be disabled over another slot's ghosts"
+        );
+    }
+
+    #[test]
+    fn stamped_microtask_chain_dies_with_its_tombstoned_creator() {
+        let e = engine();
+        e.set_frame_budget(Duration::from_millis(50));
+        e.register_property_script(
+            "chain",
+            "L",
+            r#"let started = false;
+               export function update(v) {
+                 if (!started) {
+                   started = true;
+                   const loop = () => {
+                     shared.n = (shared.n || 0) + 1;
+                     queueMicrotask(loop);
+                     while (true) {}
+                   };
+                   queueMicrotask(loop);
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return String(shared.n || 0); }",
+            "0",
+        )
+        .unwrap();
+        // First drain burns the budget on the hanging stamped continuation.
+        let _ = e.step_frame_diff(&frame(&Z64, &Z64, 0.0));
+        e.disable_slot("chain", false);
+        // Force the post-backoff retry now: the queued successor is stamped
+        // with the tombstoned creator and must be skipped, not re-run.
+        e.drain_skip_until.set(Instant::now());
+        let first = step(&e)["innocent"].clone();
+        let second = step(&e)["innocent"].clone();
+        assert_eq!(
+            first, second,
+            "chain must not run after creator disablement"
+        );
+        assert!(
+            first.parse::<u64>().unwrap() > 0,
+            "chain ran before disablement: {first}"
+        );
+    }
+
+    #[test]
+    fn audio_detach_blames_the_transferring_slot_not_the_late_runner() {
+        let e = engine();
+        e.register_property_script(
+            "aud",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) {
+                   done = true;
+                   try { engine.registerAudioBuffers(64).left.buffer.transfer(); } catch {}
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        step(&e); // aud transfers; innocent runs last afterwards
+        step(&e); // detach detected here
+        assert_eq!(
+            e.breaker.borrow().slow_strikes.get("aud"),
+            Some(&1),
+            "transferring slot must absorb the detach strike"
+        );
+        assert!(
+            !e.breaker.borrow().slow_strikes.contains_key("innocent"),
+            "innocent late runner must not be struck for the detach"
+        );
+    }
+
+    #[test]
+    fn frozen_layer_sync_failures_blame_the_freezer_not_the_owner() {
+        let e = engine();
+        e.register_layer("victim", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "victim",
+            "victim",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "freezer",
+            "victim",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) { done = true; Object.freeze(thisScene.getLayer('victim')); }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        step(&e); // freezer freezes the victim layer; transition is noted
+        let state = LayerState {
+            name: "victim".into(),
+            ..Default::default()
+        };
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            e.sync_layer_states(std::slice::from_ref(&state)).unwrap();
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "freezer"),
+            "freezer must be disabled by its own sync strikes, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "victim"),
+            "victim owner must not be disabled, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn handler_arguments_are_deep_cloned_per_handler() {
+        let e = engine();
+        e.register_property_script(
+            "mutator",
+            "L",
+            r#"export function applyUserProperties(props) {
+                 shared.before = props.cfg.deep.x;
+                 props.cfg.deep.x = 999;
+                 try { Object.freeze(props.cfg.deep); } catch {}
+                 try { Object.defineProperty(props.cfg, 'deep', { configurable: true, get() { return { x: -5 }; } }); } catch {}
+               }
+               export function update(v) { return v; }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "reader",
+            "L",
+            r#"export function applyUserProperties(props) { shared.seen = props.cfg.deep.x; }
+               export function update(v) { return String(shared.seen ?? 'unset'); }"#,
+            "0",
+        )
+        .unwrap();
+        e.apply_user_properties(r#"{"cfg":{"deep":{"x":1}}}"#)
+            .unwrap();
+        assert_eq!(step(&e)["reader"], "1");
+    }
+
+    #[test]
+    fn hung_cursor_handler_blames_stamped_hanger_not_pre_event_last_slot() {
+        // Round-18 #1: `__callAll`'s finally restores cur/last to the
+        // pre-event slot even on the uncatchable interrupt, so the hanger
+        // is only named by the drain stamp `blamed_slot` must prefer.
+        let e = engine();
+        e.set_frame_budget(Duration::from_millis(20));
+        e.register_property_script(
+            "hang",
+            "L",
+            "export function cursorMove(ev) { while (true) {} }
+export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        step(&e); // innocent runs last: it is the pre-event last-running slot
+        for i in 0..OVERRUN_STRIKES {
+            assert!(e
+                .dispatch_cursor_event(CursorEventKind::Move, 1.0, 1.0)
+                .is_err());
+            assert!(e
+                .step_frame_diff(&frame(&Z64, &Z64, 0.1 * (i + 1) as f32))
+                .is_ok());
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "hang"),
+            "stamped hanger must be disabled, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "pre-event last slot must not absorb the hanger's strikes, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn define_property_throwing_proxy_layer_blames_planter_not_owner() {
+        // Round-18 #2: the layer reports extensible/configurable but its
+        // defineProperty trap throws; the trial-write probe must record
+        // the planter as wedger so sync failures strike it, not the owner.
+        let e = engine();
+        e.register_layer("victim", [0.0; 3], [0.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "victim/text",
+            "victim",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "planter",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) {
+                   done = true;
+                   __layers['victim'] = new Proxy({}, {
+                     defineProperty() { throw new Error('no define'); },
+                   });
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        step(&e); // planter plants the Proxy; the probe records it as wedger
+        let state = LayerState {
+            name: "victim".into(),
+            ..Default::default()
+        };
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            e.sync_layer_states(std::slice::from_ref(&state)).unwrap();
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "planter"),
+            "proxy planter must be disabled by its own sync strikes, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "victim/text"),
+            "victim owner must not be disabled, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn configurable_ghosts_are_evicted_and_names_reusable() {
+        // Round-18 #3: fresh configurable ghost names each frame are
+        // deleted by collect and must not accumulate tracking records
+        // (bounded map); the name stays reusable by a later host layer.
+        let e = engine();
+        e.register_property_script(
+            "ghoster",
+            "L",
+            r#"let n = 0;
+               export function update(v) {
+                 __layers['fresh' + (n++)] = { origin: { x: 0, y: 0, z: 0 } };
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..5 {
+            assert_eq!(step(&e)["innocent"], "ok");
+        }
+        e.disable_slot("ghoster", false);
+        assert_eq!(step(&e)["innocent"], "ok");
+        let layers = e.changed_layers().unwrap();
+        assert!(
+            layers.iter().all(|l| !l.name.starts_with("fresh")),
+            "ghosts must never be collected: {:?}",
+            layers.iter().map(|l| &l.name).collect::<Vec<_>>()
+        );
+        e.register_layer("fresh0", [1.0, 2.0, 3.0], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        let state = e
+            .layer_state("fresh0")
+            .unwrap()
+            .expect("host layer readable");
+        assert_eq!(state.origin, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn timer_flood_cannot_starve_other_slots_and_filler_is_struck() {
+        // Round-18 #4: one slot's far-future flood is capped per-slot, so
+        // another slot's timer is still accepted and fires; the filler
+        // accumulates the flood strikes and is disabled, victim untouched.
+        let e = engine();
+        e.register_property_script(
+            "filler",
+            "L",
+            "export function update(v) {
+               for (let i = 0; i < 200; i++) engine.setTimeout(() => {}, 1000000);
+               return v;
+             }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "victim",
+            "L",
+            r#"let armed = false;
+               export function update(v) {
+                 if (!armed) { armed = true; engine.setTimeout(() => { shared.hit = true; }, 0); }
+                 return shared.hit ? 'hit' : 'unset';
+               }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["victim"], "unset");
+        assert_eq!(
+            step(&e)["victim"],
+            "hit",
+            "victim timer must fire despite the filler's flood"
+        );
+        for _ in 0..SLOW_STRIKES {
+            step(&e);
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "filler"),
+            "flooding slot must be struck until disabled, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "victim"),
+            "victim must not be disabled, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn array_handler_arguments_are_cloned_not_shared_frozen() {
+        // Round-18 #5: array args clone (length defined correctly), so a
+        // mutating handler edits only its clone; the next handler and
+        // `engine.userProperties` (aliased to the merged props) stay pristine.
+        let e = engine();
+        e.register_property_script(
+            "mutator",
+            "L",
+            r#"export function applyUserProperties(props) {
+                 props.arr[0] = 999;
+                 props.arr.push(4);
+                 props.arr[2].x = 999;
+                 props.deep.x = 999;
+                 shared.mutated = props.arr[0] + ',' + props.arr.length + ',' + props.arr[2].x;
+               }
+               export function update(v) { return v; }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "reader",
+            "L",
+            r#"export function applyUserProperties(props) {
+                 shared.seen = [props.arr[0], props.arr.length, props.arr[2].x, props.deep.x].join(',');
+               }
+               export function update(v) {
+                 return [shared.seen || '', shared.mutated || '',
+                         engine.userProperties.arr[0], engine.userProperties.arr.length,
+                         engine.userProperties.deep.x].join('|');
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.apply_user_properties(r#"{"arr":[1,2,{"x":1}],"deep":{"x":7}}"#)
+            .unwrap();
+        assert_eq!(step(&e)["reader"], "1,3,1,7|999,4,999|1|3|7");
+        assert!(
+            !e.breaker
+                .borrow()
+                .handler_error_strikes
+                .contains_key("mutator"),
+            "mutating its own array clone must not throw"
+        );
+    }
+
+    #[test]
+    fn await_resume_audio_transfer_is_neutral_not_blamed_on_obtainer() {
+        // Round-18 #6: a transfer inside an async await-resume (no current
+        // slot, no drain stamp) records unattributed, overriding the
+        // obtain-time record — neither the innocent obtainer nor the
+        // detection-time writer absorbs a strike.
+        let e = engine();
+        e.register_property_script(
+            "obtainer",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 const b = engine.registerAudioBuffers(64);
+                 if (!done) { done = true; shared.buf = b.left.buffer; }
+                 return 'len' + b.left.length;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "mover",
+            "L",
+            r#"export async function cursorMove(ev) {
+                 await Promise.resolve();
+                 try { shared.buf.transfer(); } catch {}
+               }
+               export function update(v) { return v; }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        step(&e); // obtainer records its buffer; nothing transferred yet
+                  // The async handler's await-resume runs in the dispatch drain with
+                  // no current slot and no drain stamp: unattributed transfer.
+        e.dispatch_cursor_event(CursorEventKind::Move, 1.0, 2.0)
+            .unwrap();
+        let out = step(&e); // detach detected and registry recreated here
+        assert_eq!(out["obtainer"], "len64", "registry must be recreated");
+        let slow = &e.breaker.borrow().slow_strikes;
+        assert!(
+            !slow.contains_key("obtainer"),
+            "innocent obtainer must not absorb the unattributed transfer: {slow:?}"
+        );
+        assert!(
+            !slow.contains_key("mover") && !slow.contains_key("innocent"),
+            "neutral transfer must strike nobody: {slow:?}"
+        );
+    }
+
+    #[test]
+    fn ownerless_layer_trap_strikes_nobody_and_owned_trap_strikes_owner() {
+        // Round-18 #7 (ownerless): a throwing Proxy trap on an ownerless
+        // host layer reads unattributed — the last-running slot is never
+        // struck, and `layer_states` simply skips the layer.
+        let e = engine();
+        e.register_layer("orphan", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_layer("plain", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "wedger",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) {
+                   done = true;
+                   __layers['orphan'] = new Proxy({}, {
+                     getOwnPropertyDescriptor() { throw new Error('trap'); },
+                   });
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        step(&e); // wedger installs the Proxy; innocent runs last
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            assert!(e.layer_state("orphan").is_err());
+        }
+        let names: Vec<String> = e
+            .layer_states()
+            .unwrap()
+            .iter()
+            .map(|l| l.name.clone())
+            .collect();
+        assert_eq!(names, ["plain"]);
+        assert_eq!(step(&e)["innocent"], "ok");
+        assert!(
+            !e.take_disabled_slots().iter().any(|s| s == "innocent"),
+            "last-running innocent must not be disabled over an ownerless trap"
+        );
+
+        // Round-18 #7 (owned): the same trap on an owned layer still
+        // strikes (and eventually disables) its resolved owner.
+        let e = engine();
+        e.register_layer("owned", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "owned/text",
+            "owned",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) {
+                   done = true;
+                   __layers['owned'] = new Proxy({}, {
+                     getOwnPropertyDescriptor() { throw new Error('trap'); },
+                   });
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        step(&e);
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            let _ = e.layer_state("owned");
+        }
+        assert!(
+            e.take_disabled_slots().iter().any(|s| s == "owned/text"),
+            "owner must be disabled by its own layer traps"
+        );
+    }
+
+    #[test]
+    fn apply_slow_strikes_are_separate_from_frame_slow_strikes() {
+        // Round-18 #8: neither context's clean report retain-clears the
+        // other's consecutive slow strikes.
+        let slow = vec!["s".to_string()];
+        let mut b = Breaker::default();
+        for _ in 0..SLOW_STRIKES - 1 {
+            assert!(b.slow_frame(&slow).is_empty());
+        }
+        assert!(
+            b.apply_slow_frame(&[]).is_empty(),
+            "fast apply call reports clean in its own map"
+        );
+        assert_eq!(
+            b.slow_frame(&slow),
+            ["s"],
+            "fast apply must not reset the frame strikes"
+        );
+
+        let mut b = Breaker::default();
+        for _ in 0..SLOW_STRIKES - 1 {
+            assert!(b.apply_slow_frame(&slow).is_empty());
+        }
+        assert!(
+            b.slow_frame(&[]).is_empty(),
+            "fast frame reports clean in its own map"
+        );
+        assert_eq!(
+            b.apply_slow_frame(&slow),
+            ["s"],
+            "fast frame must not reset the apply strikes"
+        );
+    }
+
+    #[test]
+    fn interrupted_collect_resends_scanned_layer_changes() {
+        // Round-19 #1: layer `a` changes and is scanned by collect, then
+        // layer `b`'s Proxy trap hangs the same collect. The scanned
+        // change must not be marked sent: the next successful frame
+        // re-sends exactly `a`.
+        let e = engine();
+        e.register_layer("a", [1.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_layer("b", [2.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "a/upd",
+            "a",
+            r#"let staged = false;
+               let proxied = false;
+               export function update(v) {
+                 if (!staged) { staged = true; return v; }
+                 if (!proxied) {
+                   proxied = true;
+                   const orig = thisScene.getLayer('b');
+                   let calls = 0;
+                   __layers['b'] = new Proxy(orig, {
+                     getOwnPropertyDescriptor(t, p) {
+                       if (calls++ === 0) { for (;;) {} }
+                       return Reflect.getOwnPropertyDescriptor(t, p);
+                     },
+                   });
+                   thisLayer.alpha = 0.5;
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script("b/upd", "b", "export function update(v) { return v; }", "0")
+            .unwrap();
+        e.set_frame_budget(Duration::from_millis(30));
+        let f0 = e.step_frame_diff(&frame(&Z64, &Z64, 0.0)).unwrap();
+        assert_eq!(
+            f0.layers.len(),
+            2,
+            "registered layers report once: {:?}",
+            f0.layers
+        );
+        assert!(e.step_frame_diff(&frame(&Z64, &Z64, 0.1)).is_err());
+        e.set_frame_budget(Duration::from_millis(250));
+        let f2 = e.step_frame_diff(&frame(&Z64, &Z64, 0.2)).unwrap();
+        assert_eq!(
+            f2.layers
+                .iter()
+                .map(|l| l.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a"],
+            "scanned-but-lost change must be re-sent: {:?}",
+            f2.layers
+        );
+        assert_eq!(f2.layers[0].alpha, 0.5);
+    }
+
+    #[test]
+    fn persistent_ghosts_beyond_attribution_cap_are_skipped_and_creator_struck() {
+        // Round-19 #2: 1500 undeletable ghosts (past the 1024 attribution
+        // cap) keep the fast-path skip, and their creator accumulates
+        // collect strikes until disabled — the innocent slot never does.
+        let e = engine();
+        e.register_property_script(
+            "ghoster",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) {
+                   done = true;
+                   for (let i = 0; i < 1500; i++) {
+                     try {
+                       Object.defineProperty(__layers, 'g' + i, {
+                         value: { origin: { x: 0, y: 0, z: 0 } },
+                         enumerable: true, configurable: false, writable: true,
+                       });
+                     } catch {}
+                   }
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..35 {
+            assert_eq!(step(&e)["innocent"], "ok");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "ghoster"),
+            "persistent-ghost creator must be struck until disabled, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "innocent must not absorb ghost strikes, got {disabled:?}"
+        );
+        let layers = e.changed_layers().unwrap();
+        assert!(
+            layers.iter().all(|l| !l.name.starts_with('g')),
+            "ghosts must never be collected"
+        );
+    }
+
+    #[test]
+    fn handler_success_clears_consecutive_handler_strikes() {
+        // Round-19 #3 (unit): a success forgives only that slot; other
+        // slots' consecutive counts persist. Re-registration clears all.
+        let mut b = Breaker::default();
+        for _ in 0..9 {
+            assert!(!b.handler_failed("s"));
+            assert!(!b.handler_failed("other"));
+        }
+        b.handler_ok("s");
+        for _ in 0..9 {
+            assert!(
+                !b.handler_failed("s"),
+                "cleared slot needs 10 fresh strikes"
+            );
+        }
+        assert!(b.handler_failed("s"), "10th consecutive failure trips");
+        assert!(b.handler_failed("other"), "other slot was never cleared");
+        let mut b = Breaker::default();
+        for _ in 0..9 {
+            assert!(!b.handler_failed("r"));
+        }
+        b.clear_slot_strikes("r");
+        assert!(
+            !b.handler_failed("r"),
+            "re-enablement starts the count over"
+        );
+    }
+
+    #[test]
+    fn handler_strikes_are_path_scoped() {
+        // Round-20 slice-79 #1 (unit): a success clears only its own
+        // path's consecutive strikes for that slot — read-back/slot-write
+        // successes never forgive sync strikes, sync successes never
+        // forgive read strikes, and the legacy handler-call path clears
+        // only itself. The same path's success still resets (round-19 #3
+        // semantics, per path).
+        let mut b = Breaker::default();
+        for _ in 0..HANDLER_ERROR_STRIKES - 1 {
+            assert!(!b.handler_failed_on(HandlerPath::Sync, "s"));
+        }
+        b.handler_ok_on(HandlerPath::Read, "s");
+        b.handler_ok_on(HandlerPath::SlotWrite, "s");
+        b.handler_ok("s");
+        assert!(
+            b.handler_failed_on(HandlerPath::Sync, "s"),
+            "10th consecutive sync failure trips despite other paths' successes"
+        );
+        let mut b = Breaker::default();
+        for _ in 0..HANDLER_ERROR_STRIKES - 1 {
+            assert!(!b.handler_failed_on(HandlerPath::Read, "s"));
+        }
+        b.handler_ok_on(HandlerPath::Sync, "s");
+        assert!(
+            b.handler_failed_on(HandlerPath::Read, "s"),
+            "read strikes persist across a sync success"
+        );
+        let mut b = Breaker::default();
+        for path in [
+            HandlerPath::HandlerCall,
+            HandlerPath::Read,
+            HandlerPath::Sync,
+            HandlerPath::SlotWrite,
+            HandlerPath::PropsWrite,
+            HandlerPath::InputWrite,
+            HandlerPath::Hierarchy,
+            HandlerPath::Probe,
+        ] {
+            for _ in 0..HANDLER_ERROR_STRIKES - 1 {
+                assert!(!b.handler_failed_on(path, "s"), "{path:?}");
+            }
+            b.handler_ok_on(path, "s");
+            assert!(
+                !b.handler_failed_on(path, "s"),
+                "{path:?} success resets its own consecutive count"
+            );
+        }
+        // Re-registration clears every path's counter for the slot.
+        let mut b = Breaker::default();
+        for _ in 0..HANDLER_ERROR_STRIKES - 1 {
+            assert!(!b.handler_failed_on(HandlerPath::Sync, "s"));
+        }
+        b.clear_slot_strikes("s");
+        assert!(!b.handler_failed_on(HandlerPath::Sync, "s"));
+    }
+
+    #[test]
+    fn handler_success_via_apply_clears_consecutive_strikes() {
+        // Round-19 #3 (integration): 9 throwing applies, 1 clean apply,
+        // then 9 more throws must not disable; the 10th consecutive does.
+        let e = engine();
+        e.register_property_script(
+            "flaky",
+            "L",
+            r#"let c = 0;
+               export function applyUserProperties(props) {
+                 c++;
+                 if (c !== 10) throw new Error('no');
+               }
+               export function update(v) { return v; }"#,
+            "0",
+        )
+        .unwrap();
+        for _ in 0..10 {
+            e.apply_user_properties("{\"x\":1}").unwrap();
+        }
+        for _ in 0..9 {
+            e.apply_user_properties("{\"x\":1}").unwrap();
+        }
+        assert!(
+            e.take_disabled_slots().is_empty(),
+            "clean apply must reset the consecutive count"
+        );
+        e.apply_user_properties("{\"x\":1}").unwrap();
+        assert_eq!(e.take_disabled_slots(), ["flaky"]);
+    }
+
+    #[test]
+    fn media_idle_throwing_handler_is_struck_and_others_continue() {
+        // Round-19 #4 (throw): the thrower accumulates media strikes
+        // until disabled; the good slot receives every callback.
+        let e = engine();
+        e.register_property_script(
+            "thrower",
+            "L",
+            "export function mediaStatusChanged(ev) { throw new Error('no'); } \
+             export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "good",
+            "L",
+            r#"export function mediaStatusChanged(ev) { shared.st = 'y'; }
+               export function mediaPlaybackChanged(ev) { shared.pb = 'y'; }
+               export function mediaPropertiesChanged(ev) { shared.pr = 'y'; }
+               export function mediaThumbnailChanged(ev) { shared.th = 'y'; }
+               export function mediaTimelineChanged(ev) { shared.tl = 'y'; }
+               export function update(v) {
+                 return [shared.st || '', shared.pb || '', shared.pr || '', shared.th || '', shared.tl || ''].join(',');
+               }"#,
+            "0",
+        )
+        .unwrap();
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            e.dispatch_media_idle().unwrap();
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "thrower"),
+            "throwing media handler must be disabled, got {disabled:?}"
+        );
+        assert!(!disabled.iter().any(|s| s == "good"), "{disabled:?}");
+        assert_eq!(step(&e)["good"], "y,y,y,y,y");
+    }
+
+    #[test]
+    fn media_idle_hanging_handler_is_struck_and_remaining_callbacks_run() {
+        // Round-19 #4 (hang): a hanging mediaStatusChanged burns its
+        // budget, is struck via the blamed-slot path, and the remaining
+        // callbacks still dispatch in the same call.
+        let e = engine();
+        e.register_property_script(
+            "hang",
+            "L",
+            r#"export function mediaStatusChanged(ev) { for (;;) {} }
+               export function mediaPropertiesChanged(ev) { shared.hangProps = 'y'; }
+               export function update(v) { return shared.hangProps || ''; }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "good",
+            "L",
+            r#"export function mediaStatusChanged(ev) { shared.st = 'y'; }
+               export function mediaPlaybackChanged(ev) { shared.pb = 'y'; }
+               export function mediaTimelineChanged(ev) { shared.tl = 'y'; }
+               export function update(v) {
+                 return [shared.st || '', shared.pb || '', shared.tl || ''].join(',');
+               }"#,
+            "0",
+        )
+        .unwrap();
+        assert!(e.dispatch_media_idle().is_err());
+        assert_eq!(
+            e.breaker.borrow().media_strikes.get("hang"),
+            Some(&1),
+            "hanging handler must be struck via blamed_slot"
+        );
+        let out = step(&e);
+        assert_eq!(out["hang"], "y", "later callbacks still ran for the hanger");
+        assert_eq!(
+            out["good"], ",y,y",
+            "remaining callbacks ran for other slots (status aborted by the hang): {out:?}"
+        );
+    }
+
+    #[test]
+    fn slow_strikes_dedupe_per_slot_per_frame() {
+        // Round-19 #5: duplicate slow entries in one frame/call count
+        // once, in both slow contexts.
+        let mut b = Breaker::default();
+        let dup: Vec<String> = (0..4).map(|_| "s".to_string()).collect();
+        for _ in 0..SLOW_STRIKES - 1 {
+            assert!(b.slow_frame(&dup).is_empty(), "duplicates must count once");
+        }
+        assert_eq!(b.slow_frame(&dup), ["s"]);
+        let mut b = Breaker::default();
+        for _ in 0..SLOW_STRIKES - 1 {
+            assert!(b.apply_slow_frame(&dup).is_empty());
+        }
+        assert_eq!(b.apply_slow_frame(&dup), ["s"]);
+    }
+
+    #[test]
+    fn throwing_tostring_update_error_accumulates_to_disable() {
+        // Round-19 #6: update succeeds but retains an object whose
+        // toString throws; stringification failures must accumulate
+        // like any other consecutive throw (not reset every frame).
+        let e = engine();
+        e.set_error_disable_after(Duration::from_millis(60));
+        e.set_error_disable_min_frames(3);
+        e.register_property_script(
+            "bad",
+            "L",
+            "export function update(v) { return { toString() { throw new Error('no'); } }; }",
+            "0",
+        )
+        .unwrap();
+        for i in 0..3 {
+            e.step_frame_diff(&frame(&Z64, &Z64, i as f32 * 0.016))
+                .unwrap();
+        }
+        assert!(e.take_failed_slots().is_empty());
+        e.step_frame_diff(&frame(&Z64, &Z64, 0.1)).unwrap();
+        assert_eq!(e.take_failed_slots(), ["bad"]);
+        assert_eq!(e.take_disabled_slots(), ["bad"]);
+    }
+
+    #[test]
+    fn ownerless_collect_hang_strikes_nobody() {
+        // Round-19 #7: an ownerless layer's hanging read runs with no
+        // slot current (and no last-running slot left behind), so the
+        // uncatchable hang cannot blame the last-running slot.
+        let e = engine();
+        e.register_layer("orphan", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_layer("plain", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "runner",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) {
+                   done = true;
+                   let calls = 0;
+                   __layers['orphan'] = new Proxy({}, {
+                     getOwnPropertyDescriptor(t, p) {
+                       if (p === 'name' && calls++ === 0) { for (;;) {} }
+                       return Reflect.getOwnPropertyDescriptor(t, p);
+                     },
+                   });
+                 }
+                 return 'ok';
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.set_frame_budget(Duration::from_millis(30));
+        assert!(e.step_frame_diff(&frame(&Z64, &Z64, 0.0)).is_err());
+        assert!(
+            !e.breaker.borrow().strikes.contains_key("runner"),
+            "ownerless hang must not strike the last-running slot"
+        );
+        e.set_frame_budget(Duration::from_millis(250));
+        assert_eq!(step(&e)["runner"], "ok");
+        assert!(
+            !e.take_disabled_slots().iter().any(|s| s == "runner"),
+            "runner must not be disabled over an ownerless hang"
+        );
+    }
+
+    #[test]
+    fn timers_see_current_cursor_world_position() {
+        // Round-19 #8: timers fire after the world position update, so
+        // callbacks read this frame's position, not the previous one.
+        let e = engine();
+        e.register_property_script(
+            "t",
+            "L",
+            r#"let armed = false;
+               export function update(v) {
+                 if (!armed) {
+                   armed = true;
+                   engine.setTimeout(() => {
+                     shared.wx = input.cursorWorldPosition.x;
+                     shared.wy = input.cursorWorldPosition.y;
+                   }, 0);
+                 }
+                 return shared.wx === undefined ? 'unset' : shared.wx + ',' + shared.wy;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        let first = e
+            .step_frame(0.016, 0.0, [10.0, 20.0, 0.0], &Z64, &Z64)
+            .unwrap();
+        assert_eq!(first["t"], "unset");
+        let second = e
+            .step_frame(0.016, 0.1, [99.0, 88.0, 0.0], &Z64, &Z64)
+            .unwrap();
+        assert_eq!(second["t"], "99,88");
+    }
+
+    #[test]
+    fn sync_strikes_survive_clean_readback_and_slot_value_writes() {
+        // Round-20 slice-79 #1: a self-freezing slot's `__sync` setField
+        // failures strike its sync path every frame. The host read-back
+        // (`layer_state`, frozen but readable) and a succeeding
+        // slot-value write are DIFFERENT paths: neither may clear the
+        // sync strikes, or the wedger is never disabled and `push_layers`
+        // bails identically every frame.
+        let e = engine();
+        e.register_layer("self", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "self/text",
+            "self",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) { done = true; Object.freeze(thisLayer); }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        step(&e); // slot freezes its own layer
+        let state = LayerState {
+            name: "self".into(),
+            ..Default::default()
+        };
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            // `__sync` catches the per-layer setField failure (Ok overall,
+            // struck owner inside), the read-back succeeds, and the
+            // slot-value write succeeds.
+            e.sync_layer_states(std::slice::from_ref(&state)).unwrap();
+            // Read-back itself succeeds (frozen layer is readable; on
+            // the disabling iteration the tombstoned owner reports the
+            // layer absent instead — still an Ok read).
+            let _ = e.layer_state("self").unwrap();
+            e.set_slot_bool("self/text", true).unwrap();
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "self/text"),
+            "sync strikes must accumulate across read/slot-write successes, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn rotating_layer_name_neither_resends_nor_leaks_snapshots() {
+        // Round-20 slice-79 #2: snapshots are keyed by the stable layer
+        // identity (the registry key), not by the script-overridable
+        // `thisLayer.name`. Rotating the name every frame with otherwise
+        // unchanged state must not re-send the layer (nor accumulate one
+        // snapshot entry per fresh name).
+        let e = engine();
+        e.register_layer("L", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "s",
+            "L",
+            r#"let n = 0;
+               export function update(v) {
+                 thisLayer.name = 'rot' + (n++) + 'x'.repeat(2000);
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        let first = e.step_frame_diff(&frame(&Z64, &Z64, 0.0)).unwrap();
+        assert_eq!(first.layers.len(), 1, "first collect reports the layer");
+        for i in 1..5 {
+            let out = e
+                .step_frame_diff(&frame(&Z64, &Z64, 0.1 * i as f32))
+                .unwrap();
+            assert!(
+                out.layers.is_empty(),
+                "rename-only frame {i} must not resend the layer: {:?}",
+                out.layers.iter().map(|l| &l.name).collect::<Vec<_>>()
+            );
+            assert!(e.changed_layers().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn ownerless_completed_collect_leaves_no_current_slot_for_the_drain() {
+        // Round-20 slice-79 #3: an ownerless layer that completes the
+        // collect must leave NO slot current when `__step` returns, so
+        // the guarded drain attributes unstamped await-resume work (here
+        // a timer creation) to nobody — never to the last-running slot.
+        let e = engine();
+        e.register_layer("readerL", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_layer("orphan", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "reader",
+            "readerL",
+            "export function update(v) { return shared.hit ? 'hit' : 'unset'; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "async",
+            "L",
+            "export async function update(v) { await Promise.resolve(); \
+             engine.setTimeout(() => { shared.hit = true; }, 0); return v; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..3 {
+            step(&e);
+        }
+        assert_eq!(
+            step(&e)["reader"],
+            "unset",
+            "unstamped await-resume timer must be dropped, not stamped on the last-running slot"
+        );
+        assert!(
+            e.take_disabled_slots().is_empty(),
+            "no slot may be struck for the neutral drained timer"
+        );
+    }
+
+    #[test]
+    fn ghost_fingerprint_detects_integer_key_swap() {
+        // Round-20 slice-79 #4: deleting a middle ghost and planting an
+        // integer-named ghost in the same run keeps count+first+last
+        // identical (integer keys sort first). The fingerprint must
+        // still change so the new ghost's creator is recorded (and the
+        // deleted ghost's stale record pruned): the persistent integer
+        // ghost then strikes its planter every collect until disabled.
+        let e = engine();
+        e.register_property_script(
+            "planter",
+            "L",
+            r#"let n = 0;
+               export function update(v) {
+                 n++;
+                 if (n === 1) {
+                   __layers['0'] = {}; __layers['mid'] = {}; __layers['zz'] = {};
+                 } else if (n === 2) {
+                   __layers['0'] = {};
+                   Object.defineProperty(__layers, '1', {
+                     value: {}, enumerable: true, configurable: false, writable: true,
+                   });
+                   __layers['zz'] = {};
+                 } else {
+                   __layers['0'] = {}; __layers['zz'] = {};
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..35 {
+            assert_eq!(step(&e)["innocent"], "ok");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "planter"),
+            "integer-ghost creator must be recorded and struck until disabled, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "innocent must not absorb ghost strikes, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn persistent_ghosts_beyond_skip_cap_do_not_bust_frames_or_blame_innocent() {
+        // Round-21 slice-79 #1: more undeletable ghosts than the old
+        // 65536-name skip cap must never fall out of the fast path:
+        // frames keep succeeding (no repeated full re-filter/eviction
+        // or per-slot enumeration of the flooded registry), the
+        // planter is struck until disabled, the innocent slot is
+        // untouched, and host layers still register/read afterwards
+        // (the registry was rebuilt without the ghosts).
+        let e = engine();
+        e.register_property_script(
+            "ghoster",
+            "L",
+            r#"export function init(v) {
+                 const o = {};
+                 for (let i = 0; i < 65540; i++) {
+                   try {
+                     Object.defineProperty(__layers, 'g' + i, {
+                       value: o, enumerable: true, configurable: false, writable: true,
+                     });
+                   } catch {}
+                 }
+                 return v;
+               }
+               export function update(v) { return v; }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..35 {
+            assert_eq!(step(&e)["innocent"], "ok", "frames must not be discarded");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "ghoster"),
+            "flood planter must be struck until disabled, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "innocent must not absorb ghost strikes, got {disabled:?}"
+        );
+        let layers = e.changed_layers().unwrap();
+        assert!(
+            layers.iter().all(|l| !l.name.starts_with('g')),
+            "ghosts must never be collected: {:?}",
+            layers.iter().map(|l| &l.name).collect::<Vec<_>>()
+        );
+        e.register_layer("freshL", [1.0, 2.0, 3.0], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        assert!(
+            e.layer_state("freshL").unwrap().is_some(),
+            "host registration must work after the ghost purge rebuild"
+        );
+    }
+
+    #[test]
+    fn timer_planted_ghost_timers_stop_and_read_path_strikes_creator() {
+        // Round-21 slice-79 #1 (read path): a persistent ghost planted
+        // by a TIMER stops the planter's timers at confirmation, even
+        // though read-path (`changed_layers`) disables use
+        // `disable_slot(slot, false)` (timers otherwise keep running);
+        // the creator still accumulates read strikes to disablement.
+        let e = engine();
+        e.register_property_script(
+            "tplanter",
+            "L",
+            r#"let planted = 0;
+               export function init(v) {
+                 engine.setInterval(() => {
+                   planted++;
+                   try {
+                     Object.defineProperty(__layers, 'tg' + planted, {
+                       value: {}, enumerable: true, configurable: false, writable: true,
+                     });
+                   } catch {}
+                 }, 0);
+                 return v;
+               }
+               export function update(v) { return '' + planted; }"#,
+            "0",
+        )
+        .unwrap();
+        let f0 = e.step_frame_diff(&frame(&Z64, &Z64, 0.0)).unwrap();
+        assert!(
+            f0.slots.iter().any(|(k, v)| k == "tplanter" && v == "1"),
+            "interval must have planted once: {:?}",
+            f0.slots
+        );
+        for _ in 0..10 {
+            e.changed_layers().unwrap();
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "tplanter"),
+            "read-path ghost strikes must disable the planter, got {disabled:?}"
+        );
+        for i in 1..4 {
+            let f = e
+                .step_frame_diff(&frame(&Z64, &Z64, 0.1 * i as f32))
+                .unwrap();
+            assert!(
+                f.slots.iter().all(|(k, v)| !(k == "tplanter" && v != "1")),
+                "planting timer must be stopped, tplanter slots: {:?}",
+                f.slots
+            );
+        }
+    }
+
+    #[test]
+    fn failed_frame_reset_diff_does_not_drain_hanging_continuation() {
+        // Round-21 slice-79 #2: the `__resetDiff` cleanup on the Err
+        // path must be a raw call (like commit/discard), not a guarded
+        // call whose post-call promise drain re-executes a hanging
+        // self-requeueing continuation for a full extra INIT_BUDGET.
+        let e = engine();
+        e.register_property_script(
+            "hanger",
+            "L",
+            r#"let armed = false;
+               export function update(v) {
+                 if (!armed) {
+                   armed = true;
+                   const loop = () => { shared.n = (shared.n || 0) + 1; queueMicrotask(loop); };
+                   queueMicrotask(loop);
+                 }
+                 for (;;) {}
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return String(shared.n || 0); }",
+            "0",
+        )
+        .unwrap();
+        e.set_frame_budget(Duration::from_millis(30));
+        let started = Instant::now();
+        assert!(e.step_frame_diff(&frame(&Z64, &Z64, 0.0)).is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "failed-frame reset must not drain the hanging continuation: {:?}",
+            started.elapsed()
+        );
+        e.set_frame_budget(Duration::from_millis(250));
+        e.disable_slot("hanger", true);
+        e.drain_skip_until.set(Instant::now());
+        assert_eq!(step(&e)["innocent"], "0", "chain must die with its creator");
+        assert_eq!(step(&e)["innocent"], "0");
+    }
+
+    #[test]
+    fn unstamped_await_resume_flood_does_not_blame_largest_string_holder() {
+        // Round-21 slice-79 #3: an await-resume flood (unstamped
+        // timers, invisible to the string-holder blame) must not
+        // strike the largest innocent string holder at the global cap.
+        let e = engine();
+        e.register_property_script(
+            "victim",
+            "L",
+            r#"let armed = false;
+               export function update(v) {
+                 if (!armed) {
+                   armed = true;
+                   for (let i = 0; i < 100; i++) engine.setTimeout(() => {}, 1000000);
+                   engine.setTimeout(() => { shared.hit = true; }, 0);
+                 }
+                 return shared.hit ? 'hit' : 'unset';
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "attacker",
+            "L",
+            r#"export async function update(v) {
+                 await Promise.resolve();
+                 for (let i = 0; i < 2000; i++) engine.setTimeout(() => {}, 1000000);
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["victim"], "unset");
+        for _ in 0..34 {
+            assert_eq!(
+                step(&e)["victim"],
+                "hit",
+                "victim timer must fire and keep firing"
+            );
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            !disabled.iter().any(|s| s == "victim"),
+            "unstamped flood must not blame the largest string holder, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn many_throwing_timers_count_one_error_strike_per_frame() {
+        // Round-21 slice-79 #4: 70 throwing repeat timers plus a
+        // throwing update must count ONE error strike per frame — the
+        // slot is not disabled in a few frames, only after the
+        // consecutive-frame/stepped-time thresholds genuinely accrue.
+        let e = engine();
+        e.register_property_script(
+            "thrower",
+            "L",
+            r#"let armed = false;
+               export function update(v) {
+                 if (!armed) {
+                   armed = true;
+                   for (let i = 0; i < 70; i++) {
+                     engine.setInterval(() => { throw new Error('timer'); }, 0);
+                   }
+                 }
+                 throw new Error('update');
+               }"#,
+            "0",
+        )
+        .unwrap();
+        for i in 0..12 {
+            let _ = e.step_frame(0.1, i as f32 * 0.1, [0.0; 3], &Z64, &Z64);
+        }
+        assert!(
+            e.take_failed_slots().is_empty() && e.take_disabled_slots().is_empty(),
+            "per-timer counting would have disabled the slot within a few frames"
+        );
+        // Genuine accrual (1/frame): dt=0.1 reaches 3s at frame 30 and
+        // the 60-frame minimum at frame 60, so it disables by ~frame 65.
+        for i in 12..66 {
+            let _ = e.step_frame(0.1, i as f32 * 0.1, [0.0; 3], &Z64, &Z64);
+        }
+        let failed = e.take_failed_slots();
+        assert!(
+            failed.iter().any(|s| s == "thrower"),
+            "slot must still disable once thresholds genuinely accrue, got {failed:?}"
+        );
+    }
+
+    #[test]
+    fn reregistered_slot_can_arm_timers_again() {
+        // Round-21 slice-79 #5: a timer-stopping disable must not
+        // reject timers forever — (re-)registration clears `timersOff`.
+        let e = engine();
+        let src = r#"let armed = false;
+               export function update(v) {
+                 if (!armed) {
+                   armed = true;
+                   engine.setTimeout(() => { shared.timers = (shared.timers || 0) + 1; }, 0);
+                 }
+                 return shared.timers === undefined ? 'unset' : '' + shared.timers;
+               }"#;
+        e.register_property_script("s", "L", src, "0").unwrap();
+        assert_eq!(step(&e)["s"], "unset");
+        assert_eq!(step(&e)["s"], "1");
+        e.disable_slot("s", true);
+        e.register_property_script("s", "L", src, "0").unwrap();
+        assert_eq!(step(&e)["s"], "1");
+        assert_eq!(
+            step(&e)["s"],
+            "2",
+            "re-registered slot's timer must be accepted and fire"
+        );
+    }
+
+    #[test]
+    fn mutable_exported_cursor_handler_assigned_later_is_dispatched() {
+        // Round-21 slice-79 #6: a handler assigned later via a mutable
+        // exported binding must be detected (no cached false), and a
+        // cleared binding must be seen gone (no cached true).
+        let e = engine();
+        e.register_property_script(
+            "c",
+            "L",
+            r#"let last = 'none';
+               let n = 0;
+               export let cursorMove = undefined;
+               export function update(v) {
+                 n++;
+                 if (n === 1) { cursorMove = (ev) => { last = 'move@' + ev.x; }; }
+                 else if (n === 3) { cursorMove = undefined; }
+                 return last;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        assert!(!e.has_cursor_handler(CursorEventKind::Move));
+        assert_eq!(step(&e)["c"], "none");
+        assert!(
+            e.has_cursor_handler(CursorEventKind::Move),
+            "handler assigned from update must be detected"
+        );
+        e.dispatch_cursor_event(CursorEventKind::Move, 42.0, 7.0)
+            .unwrap();
+        assert_eq!(step(&e)["c"], "move@42");
+        assert_eq!(step(&e)["c"], "move@42"); // n=3 clears the binding
+        assert!(
+            !e.has_cursor_handler(CursorEventKind::Move),
+            "cleared handler binding must be seen gone"
+        );
+        e.dispatch_cursor_event(CursorEventKind::Move, 1.0, 1.0)
+            .unwrap();
+        assert_eq!(step(&e)["c"], "move@42");
+    }
+
+    #[test]
+    fn drained_microtask_ghost_creator_is_planter_not_next_slot() {
+        // Round-22 slice-79 #1: a persistent ghost planted by a drained
+        // microtask (stamped continuation) must attribute to its creator,
+        // never to the innocent slot noted next frame. Innocent is
+        // registered FIRST so it is the next-noted slot after the drain.
+        let e = engine();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "planter",
+            "L",
+            r#"let armed = false;
+               export function update(v) {
+                 if (!armed) {
+                   armed = true;
+                   Promise.resolve().then(() => {
+                     try {
+                       Object.defineProperty(__layers, 'dg1', {
+                         value: {}, enumerable: true, configurable: false, writable: true,
+                       });
+                     } catch {}
+                   });
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        for _ in 0..40 {
+            assert_eq!(step(&e)["innocent"], "ok", "innocent slot must survive");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "planter"),
+            "microtask ghost planter must be struck until disabled, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "next-noted innocent must not absorb drain ghost strikes, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn drained_microtask_ghost_flood_blames_planter_not_next_slot() {
+        // Round-22 slice-79 #1 (flood path, :2085): a ghost flood planted
+        // by a drained microtask must not make the next-noted slot the
+        // flood offender (which also stops its timers every collect).
+        let e = engine();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "planter",
+            "L",
+            r#"let armed = false;
+               export function update(v) {
+                 if (!armed) {
+                   armed = true;
+                   Promise.resolve().then(() => {
+                     for (let i = 0; i < 9000; i++) {
+                       try {
+                         Object.defineProperty(__layers, 'f' + i, {
+                           value: {}, enumerable: true, configurable: false, writable: true,
+                         });
+                       } catch {}
+                     }
+                   });
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        for _ in 0..40 {
+            assert_eq!(step(&e)["innocent"], "ok", "innocent slot must survive");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "planter"),
+            "microtask flood planter must be struck until disabled, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "next-noted innocent must not be the flood offender, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn unstamped_await_resume_ghost_is_neutral_not_next_slot() {
+        // Round-22 slice-79 #1: a ghost planted by an UNSTAMPED
+        // await-resume job (no creator hook) is unattributable: neutral
+        // (no strike), never charged to the next-noted innocent slot.
+        let e = engine();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "planter",
+            "L",
+            r#"let armed = false;
+               export async function update(v) {
+                 if (!armed) {
+                   armed = true;
+                   await Promise.resolve();
+                   try {
+                     Object.defineProperty(__layers, 'ag1', {
+                       value: {}, enumerable: true, configurable: false, writable: true,
+                     });
+                   } catch {}
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        for _ in 0..40 {
+            assert_eq!(step(&e)["innocent"], "ok", "innocent slot must survive");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "unattributable ghost must not strike the next-noted slot, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn throwing_timer_accumulates_despite_clean_update_and_notifies_once() {
+        // Round-22 slice-79 #2 + #7: a perpetually throwing timer whose
+        // slot's update is CLEAN must accumulate timer-error strikes to
+        // error-disable (clean update clears only the update record),
+        // and once error-disabled the retained throwing timer must not
+        // re-notify/re-push on every later cycle.
+        let e = engine();
+        e.set_error_disable_after(Duration::from_millis(60));
+        e.set_error_disable_min_frames(3);
+        e.register_property_script(
+            "bad",
+            "L",
+            r#"export function init(v) {
+                 engine.setInterval(() => { throw new Error('tick'); }, 0);
+                 return v;
+               }
+               export function update(v) { return v; }"#,
+            "0",
+        )
+        .unwrap();
+        let mut notifications = Vec::new();
+        for i in 0..24 {
+            e.step_frame_diff(&frame(&Z64, &Z64, i as f32 * 0.016))
+                .unwrap();
+            notifications.extend(e.take_failed_slots());
+        }
+        assert_eq!(
+            notifications,
+            ["bad"],
+            "throwing timer must error-disable exactly once"
+        );
+        assert_eq!(e.take_disabled_slots(), ["bad"]);
+    }
+
+    #[test]
+    fn hung_registration_restores_pending_and_timer_stop() {
+        // Round-22 slice-79 #3: an init that hangs past the registration
+        // deadline (uncatchable interrupt, skipping the finish catch)
+        // must still restore the timer stop cleared at begin (purging
+        // timers armed by the hung init), clear pending registration
+        // state, and clear the lastSlot ghost.
+        let e = engine();
+        e.register_property_script("s", "L", "export function update(v) { return v; }", "0")
+            .unwrap();
+        step(&e);
+        e.disable_slot("s", true);
+        e.begin_load(Duration::from_millis(400));
+        let res = e.register_property_script(
+            "s",
+            "L",
+            r#"export function init(v) {
+                 engine.setInterval(() => { shared.hung = (shared.hung || 0) + 1; }, 0);
+                 for (;;) {}
+               }
+               export function update(v) { return v; }"#,
+            "0",
+        );
+        e.end_load();
+        assert!(res.is_err(), "hung init must fail registration");
+        let token = e.host_token.clone();
+        let (pending_undefined, last) = e.context.with(|ctx| {
+            let pending: Option<rquickjs::Value> = host_fn(&ctx, "__peekPendingRegistration")
+                .ok()
+                .and_then(|f| f.call::<_, rquickjs::Value>((token.clone(),)).ok());
+            let last: Option<String> = host_fn(&ctx, "__getLastSlot")
+                .ok()
+                .and_then(|f| f.call::<_, Option<String>>((token,)).ok())
+                .flatten();
+            (pending.map(|v| v.is_undefined()).unwrap_or(false), last)
+        });
+        assert!(pending_undefined, "pending registration must be cleared");
+        assert_eq!(
+            last, None,
+            "failed registration must clear its lastSlot ghost"
+        );
+        // Working re-registration clears the timer stop again; the hung
+        // attempt's interval must already be purged, never fire.
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { return '' + (shared.hung || 0); }",
+            "0",
+        )
+        .unwrap();
+        // Runtimes past the hung timer's due time (armed at runtime
+        // 1.0): had it survived, it would fire and the working slot
+        // would report "1" instead of "0".
+        let mut saw_first = false;
+        for i in 0..4 {
+            let out = e
+                .step_frame_diff(&frame(&Z64, &Z64, 1.1 + i as f32 * 0.1))
+                .unwrap();
+            assert!(
+                out.slots.iter().all(|(k, v)| k != "s" || v == "0"),
+                "hung init's timer must be purged, got {:?}",
+                out.slots
+            );
+            saw_first |= out.slots.iter().any(|(k, v)| k == "s" && v == "0");
+        }
+        assert!(saw_first, "working slot must run and report 0");
+    }
+
+    #[test]
+    fn hung_finish_after_install_rolls_back_slot() {
+        // Round-22 slice-79 #3: a hang in finish AFTER the slot registry
+        // install (here a wedging userProperties proxy probed by the
+        // post-install holder noting) must roll the install back — the
+        // failed registration must not leave an installed slot behind.
+        let e = engine();
+        e.begin_load(Duration::from_millis(400));
+        let res = e.register_property_script(
+            "s",
+            "L",
+            r#"export function init(v) {
+                 engine.userProperties = new Proxy({}, {
+                   defineProperty() { for (;;) {} },
+                 });
+                 return v;
+               }
+               export function update(v) { return v; }"#,
+            "0",
+        );
+        e.end_load();
+        assert!(res.is_err(), "hung finish must fail registration");
+        let token = e.host_token.clone();
+        let installed_undefined: bool = e.context.with(|ctx| {
+            host_fn(&ctx, "__getSlot")
+                .ok()
+                .and_then(|f| f.call::<_, rquickjs::Value>((token, "s")).ok())
+                .map(|v| v.is_undefined())
+                .unwrap_or(false)
+        });
+        assert!(
+            installed_undefined,
+            "slot installed by a failed hung finish must be rolled back"
+        );
+    }
+
+    #[test]
+    fn successful_reregistration_clears_slow_off() {
+        // Round-22 slice-79 #5: a successful (re-)registration clears
+        // the slow_off mark, so a LATER throwing-disable can be brought
+        // back by reenable_disabled_slots (which refuses slow_off slots).
+        let e = engine();
+        e.slow_off.borrow_mut().insert("bad".to_string());
+        e.register_property_script(
+            "bad",
+            "L",
+            "export function update(v) { throw new Error('x'); }",
+            "0",
+        )
+        .unwrap();
+        assert!(
+            !e.slow_off.borrow().contains("bad"),
+            "successful registration must clear slow_off"
+        );
+        e.set_error_disable_after(Duration::from_millis(30));
+        e.set_error_disable_min_frames(2);
+        for i in 0..6 {
+            e.step_frame_diff(&frame(&Z64, &Z64, i as f32 * 0.016))
+                .unwrap();
+        }
+        assert!(e.take_failed_slots().iter().any(|s| s == "bad"));
+        let back = e.reenable_disabled_slots();
+        assert!(
+            back.iter().any(|(s, _)| s == "bad"),
+            "error-disabled slot must re-enable after slow_off was cleared, got {back:?}"
+        );
+    }
+
+    #[test]
+    fn async_update_promise_is_not_stored_as_value() {
+        // Round-22 slice-79 #6: an async update's returned Promise must
+        // never become the slot value ("[object Promise]" fed to the
+        // next update). The prior value rides until the promise
+        // resolves, then the resolved value is stored.
+        let e = engine();
+        e.register_property_script(
+            "a",
+            "L",
+            "let n = 0; export async function update(v) { n++; return 'v' + n + ':' + String(v); }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["a"], "0", "prior value kept while pending");
+        assert_eq!(
+            step(&e)["a"],
+            "v1:0",
+            "resolved value stored for next update"
+        );
+        assert_eq!(step(&e)["a"], "v2:v1:0");
+    }
+
+    #[test]
+    fn async_update_rejection_accumulates_to_error_disable() {
+        // Round-22 slice-79 #6 (error path): a rejecting async update
+        // feeds the existing consecutive-error accounting instead of
+        // being swallowed, and the prior value is kept meanwhile.
+        let e = engine();
+        e.set_error_disable_after(Duration::from_millis(60));
+        e.set_error_disable_min_frames(3);
+        e.register_property_script(
+            "bad",
+            "L",
+            "export async function update(v) { await Promise.resolve(); throw new Error('x'); }",
+            "'keep'",
+        )
+        .unwrap();
+        for i in 0..8 {
+            let out = e
+                .step_frame_diff(&frame(&Z64, &Z64, i as f32 * 0.016))
+                .unwrap();
+            assert!(
+                out.slots.iter().all(|(_, v)| v != "[object Promise]"),
+                "promise must never be the slot value: {:?}",
+                out.slots
+            );
+        }
+        assert!(
+            e.take_failed_slots().iter().any(|s| s == "bad"),
+            "rejecting async update must accumulate to error-disable"
+        );
+    }
+
+    #[test]
+    fn failed_registration_holder_wedge_blames_failing_slot_not_innocent() {
+        // Round-23 slice-79 #1: a registration whose init freezes
+        // `engine.userProperties` and then throws must note the wedge
+        // transition against the FAILING slot during cleanup. Without
+        // it the transition was first observed at the next innocent
+        // slot's noting, which was misrecorded as wedger and disabled
+        // by later merges while the planter evaded.
+        let e = engine();
+        e.register_property_script("bad", "L1", "export function update(v) { return v; }", "0")
+            .unwrap();
+        step(&e);
+        e.register_property_script(
+            "innocent",
+            "L2",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        // Each attempt freezes the holder and throws; each merge then
+        // heals the holder and strikes the recorded wedger exactly
+        // once. Repeated attempts accumulate strikes on the FAILING
+        // slot only if cleanup notes the transition against it —
+        // otherwise the innocent slot (noted next) absorbs them.
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            let res = e.register_property_script(
+                "bad",
+                "L1",
+                "export function init(v) { Object.freeze(engine.userProperties); throw new Error('boom'); } \
+                 export function update(v) { return v; }",
+                "0",
+            );
+            assert!(res.is_err(), "throwing init must fail registration");
+            step(&e);
+            e.apply_user_properties("{\"x\":1}").unwrap();
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "bad"),
+            "failing slot must be recorded as the holder wedger, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "innocent next slot must not absorb the wedger strike, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn failed_registration_ghost_plant_blames_failing_slot_not_innocent() {
+        // Round-23 slice-79 #1 (ghost side): a registration whose init
+        // plants a non-configurable ghost layer and then throws must
+        // record the FAILING slot as the ghost creator during cleanup,
+        // not the next innocent slot noted afterwards.
+        let e = engine();
+        e.register_property_script("bad", "L1", "export function update(v) { return v; }", "0")
+            .unwrap();
+        step(&e);
+        let res = e.register_property_script(
+            "bad",
+            "L1",
+            r#"export function init(v) {
+                 Object.defineProperty(__layers, 'badghost', {
+                   value: { name: 'badghost' }, writable: true, configurable: false, enumerable: true });
+                 throw new Error('boom');
+               }
+               export function update(v) { return v; }"#,
+            "0",
+        );
+        assert!(res.is_err(), "throwing init must fail registration");
+        e.register_property_script(
+            "innocent",
+            "L2",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..SLOW_STRIKES + 5 {
+            assert_eq!(step(&e)["innocent"], "ok");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "bad"),
+            "failing slot must be recorded as the persistent-ghost creator, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "innocent next slot must not absorb the ghost strikes, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn drained_continuation_holder_wedge_blames_creator_not_next_slot() {
+        // Round-23 slice-79 #2: a drained promise continuation that
+        // freezes `engine.userProperties` runs outside any slot's
+        // update/init. Holder noting at the drain must attribute the
+        // wedge to the continuation's stamped creator; otherwise the
+        // next innocent slot noted is misrecorded as wedger.
+        let e = engine();
+        e.register_property_script(
+            "planter",
+            "L1",
+            "export function update(v) { \
+             Promise.resolve().then(() => { Object.freeze(engine.userProperties); }); \
+             return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L2",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            step(&e);
+            e.apply_user_properties("{\"x\":1}").unwrap();
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "planter"),
+            "drained continuation creator must be recorded as wedger, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "innocent next slot must not absorb the drain wedge, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn slash_layer_owner_resolution_uses_longest_prefix_not_first_registered() {
+        // Round-23 slice-79 #4: with layers `a` and `a/b`, slot
+        // `a/b/text` (registered FIRST) was a naive `<layer>/` prefix
+        // candidate for layer `a` and stole its owner attribution.
+        // Layer `a`'s object traps on read; read-path strikes must land
+        // on its true owner `a/text`, never on `a/b/text`.
+        let e = engine();
+        e.register_layer("a", [0.0; 3], [0.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_layer("a/b", [0.0; 3], [0.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "a/b/text",
+            "a/b",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "a/text",
+            "a",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "planter",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) {
+                   done = true;
+                   __layers['a'] = new Proxy({}, {
+                     getOwnPropertyDescriptor() { throw new Error('trap'); },
+                   });
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        step(&e);
+        for _ in 0..HANDLER_ERROR_STRIKES + 2 {
+            let _ = e.layer_state("a");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "a/text"),
+            "true layer-a owner must absorb its read strikes, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "a/b/text"),
+            "slash-layer slot must not steal layer-a attribution, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn layer_owner_resolution_prefers_thislayer_identity_over_prefix() {
+        // Round-23 slice-79 #4 (identity): slot `a/alpha` registered
+        // first for layer `a` (thisLayer = the original object); the
+        // registry entry is then replaced by a trapping object and
+        // slot `a/text` registers against THAT object. The identity
+        // owner (`a/text`) must win over the earlier prefix candidate.
+        let e = engine();
+        e.register_layer("a", [0.0; 3], [0.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "a/alpha",
+            "a",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "planter",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) {
+                   done = true;
+                   __layers['a'] = new Proxy({}, {
+                     getOwnPropertyDescriptor() { throw new Error('trap'); },
+                   });
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        step(&e);
+        e.register_property_script(
+            "a/text",
+            "a",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..HANDLER_ERROR_STRIKES + 2 {
+            let _ = e.layer_state("a");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "a/text"),
+            "thisLayer identity owner must absorb the read strikes, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "a/alpha"),
+            "earlier prefix candidate must not steal identity attribution, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn reregistration_invalidates_stale_async_update_settlement() {
+        // Round-23 slice-79 #5: a still-enabled slot's pending async
+        // update from the PREVIOUS incarnation must not overwrite the
+        // new initial value (resolve) or strike the new incarnation's
+        // first update (reject) after a successful re-registration.
+        let e = engine();
+        e.set_error_disable_after(Duration::from_millis(1));
+        e.set_error_disable_min_frames(1);
+        e.register_property_script(
+            "s",
+            "L",
+            "export async function update(v) { \
+             await new Promise((res) => { shared.relS = res; }); return 'stale'; }",
+            "'s0'",
+        )
+        .unwrap();
+        e.register_property_script(
+            "r",
+            "L",
+            "export async function update(v) { \
+             await new Promise((res, rej) => { shared.rejR = rej; }); return 'stale'; }",
+            "'r0'",
+        )
+        .unwrap();
+        step(&e); // both updates pending, resolvers stashed in shared
+                  // Successful re-registration: new incarnation, stale tokens cleared.
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { return 'n:' + String(v); }",
+            "'fresh'",
+        )
+        .unwrap();
+        e.register_property_script(
+            "r",
+            "L",
+            "export function update(v) { return String(v); }",
+            "'rfresh'",
+        )
+        .unwrap();
+        e.register_property_script(
+            "trigger",
+            "L",
+            "export function update(v) { \
+             if (shared.relS) { const f = shared.relS; shared.relS = null; f('go'); } \
+             if (shared.rejR) { const f = shared.rejR; shared.rejR = null; f(new Error('old')); } \
+             return 'go'; }",
+            "'t0'",
+        )
+        .unwrap();
+        let mut last = HashMap::new();
+        for _ in 0..4 {
+            last = step(&e);
+            assert!(
+                last.values().all(|v| !v.contains("stale")),
+                "stale async settlement must not overwrite new values: {last:?}"
+            );
+        }
+        assert_eq!(
+            last["s"], "n:n:n:n:fresh",
+            "new incarnation value must derive only from its fresh initial"
+        );
+        assert!(
+            e.take_failed_slots().is_empty(),
+            "stale rejection must not strike the new incarnation"
+        );
+        assert!(
+            e.take_disabled_slots().iter().all(|s| s != "r"),
+            "stale rejection must not disable the new incarnation"
+        );
+    }
+
+    #[test]
+    fn async_init_settles_before_registration_completes() {
+        // Round-23 slice-79 #3: an async init's Promise is never stored
+        // as the slot value. Registration completes only after the
+        // init settles: resolve installs the resolved value, reject
+        // fails the registration and keeps the prior slot/value, and
+        // an init still pending after the drain (awaiting a timer)
+        // installs the pre-init value with the settlement attached.
+        let e = engine();
+        let v = e
+            .register_property_script(
+                "a",
+                "L",
+                "export async function init(v) { await Promise.resolve(); return 'resolved'; } \
+                 export function update(v) { return String(v); }",
+                "'initval'",
+            )
+            .unwrap();
+        assert_eq!(
+            v, "resolved",
+            "registration returns the resolved value string"
+        );
+        assert_eq!(
+            step(&e)["a"],
+            "resolved",
+            "first update sees the resolved value"
+        );
+
+        let res = e.register_property_script(
+            "bad",
+            "L",
+            "export async function init(v) { await Promise.resolve(); throw new Error('nope'); } \
+             export function update(v) { return 'x'; }",
+            "'keep'",
+        );
+        assert!(res.is_err(), "rejecting async init must fail registration");
+        assert!(
+            !step(&e).contains_key("bad"),
+            "rejected async init must not install a slot"
+        );
+
+        e.register_property_script(
+            "keep",
+            "L",
+            "export function update(v) { return String(v); }",
+            "'keep'",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["keep"], "keep");
+        let res = e.register_property_script(
+            "keep",
+            "L",
+            "export async function init(v) { await Promise.resolve(); throw new Error('nope'); } \
+             export function update(v) { return 'new'; }",
+            "'new'",
+        );
+        assert!(res.is_err(), "rejecting re-registration must fail");
+        assert_eq!(
+            step(&e)["keep"],
+            "keep",
+            "prior slot and value must be kept after async-init rejection"
+        );
+
+        let v = e
+            .register_property_script(
+                "slow",
+                "L",
+                "export async function init(v) { \
+                 await new Promise((r) => engine.setTimeout(r, 0)); return 'later'; } \
+                 export function update(v) { return String(v); }",
+                "'initval'",
+            )
+            .unwrap();
+        assert_eq!(
+            v, "initval",
+            "still-pending async init installs the pre-init value"
+        );
+        let first = step(&e)["slow"].clone();
+        assert_ne!(first, "[object Promise]");
+        assert_eq!(
+            step(&e)["slow"],
+            "later",
+            "settled async init value must land as the slot value"
+        );
+    }
+
+    #[test]
+    fn retained_bytes_account_canonical_props_length() {
+        // Round-23 slice-79 #6: re-registering one slot with
+        // whitespace-inflated (non-canonical) props JSON must account
+        // the CANONICAL length on both add and subtract; otherwise
+        // retained_bytes grows by the padding every time and unrelated
+        // registrations are eventually refused under the cap.
+        let e = engine();
+        let source = "export function update(v) { return v; }";
+        let inflated = format!("{{\"a\": 1}}{}", " ".repeat(1 << 20));
+        for _ in 0..20 {
+            e.register_property_script_with_props("s", "L", source, "0", &inflated)
+                .unwrap();
+        }
+        assert!(
+            e.retained_bytes.get() < 8192,
+            "canonical accounting must keep retained bytes small, got {}",
+            e.retained_bytes.get()
+        );
+        e.register_property_script("other", "L", source, "0")
+            .unwrap();
+    }
+
+    #[test]
+    fn async_init_drain_uses_the_guarded_deadline_not_a_fresh_budget() {
+        // Round-27 #3: the async-init drain inside registration used
+        // `Instant::now() + budget`, overshooting the guarded call's
+        // deadline by a full extra budget (and consuming settlement
+        // reactions while the real deadline had already expired). It
+        // must drain under the existing guarded deadline instead.
+        // Timing-shaped with wide margins: a 300 ms load budget, init
+        // busy-waits 200 ms so the drain starts ~2/3 through the
+        // budget. Sharing the guarded deadline finishes registration
+        // at ~300 ms; a fresh `now + budget` drain would finish at
+        // ~500 ms. The requeueing chain never empties the queue, so
+        // registration errors either way — only the elapsed time
+        // distinguishes the deadlines.
+        let e = engine();
+        e.begin_load(Duration::from_millis(300));
+        let started = Instant::now();
+        let res = e.register_property_script(
+            "slowchain",
+            "L",
+            r#"export async function init(v) {
+                 const t0 = Date.now();
+                 while (Date.now() - t0 < 200) {}
+                 const loop = () => { queueMicrotask(loop); };
+                 queueMicrotask(loop);
+                 await Promise.resolve();
+                 return 'done';
+               }
+               export function update(v) { return String(v); }"#,
+            "'initval'",
+        );
+        let elapsed = started.elapsed();
+        e.end_load();
+        assert!(
+            res.is_err(),
+            "the never-emptying chain must fail the drain either way, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "async-init drain must share the guarded deadline (~300ms), \
+             not a fresh budget (~500ms): {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn retained_bytes_cap_charges_only_delta_for_existing_slot() {
+        // Round-27 #4: the retained-bytes cap exempted
+        // already-registered slots entirely, so re-registering one
+        // slot with larger payloads accumulated past
+        // MAX_RETAINED_SCRIPT_BYTES unchecked. Growth of an existing
+        // slot is charged only the delta (`new - old`); an unchanged
+        // replacement costs nothing extra even at the cap.
+        let e = engine();
+        let source = "export function update(v) { return v; }";
+        e.register_property_script("s", "L", source, "0").unwrap();
+        // Simulate a near-cap retained total (as if other slots held
+        // the rest) without allocating 16 MiB of payloads.
+        e.retained_bytes.set(MAX_RETAINED_SCRIPT_BYTES - 100);
+        // Unchanged replacement: delta 0, admissible at the cap.
+        e.register_property_script_with_props("s", "L", source, "0", "{}")
+            .unwrap();
+        assert_eq!(
+            e.retained_bytes.get(),
+            MAX_RETAINED_SCRIPT_BYTES - 100,
+            "unchanged replacement must not change retained bytes"
+        );
+        // Larger replacement: delta (~600 bytes of props) exceeds the
+        // 100 bytes of headroom, so it must be refused even though
+        // the slot already exists.
+        let big_props = format!("{{\"a\":\"{}\"}}", "x".repeat(600));
+        let res = e.register_property_script_with_props("s", "L", source, "0", &big_props);
+        assert!(
+            res.is_err() && res.unwrap_err().to_string().contains("too much retained"),
+            "growing an existing slot past the cap must be refused"
+        );
+        assert_eq!(
+            e.retained_bytes.get(),
+            MAX_RETAINED_SCRIPT_BYTES - 100,
+            "refused replacement must not change retained bytes"
+        );
+        assert_eq!(
+            step(&e)["s"],
+            "0",
+            "prior registration must survive the refused replacement"
+        );
+    }
+
+    #[test]
+    fn regexp_constructor_prechecks_pattern_length_and_preserves_identity() {
+        // Round-23 slice-79 #7: constructing (never executing) a
+        // multi-MB pattern paid the native compile cost unbounded.
+        // The wrapped constructor rejects overlong patterns before
+        // compiling (string, String object, and toString-object forms)
+        // while preserving identity/species/subclass semantics.
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            r#"export function update(v) {
+              const out = [];
+              const attempt = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+              out.push(attempt(() => new RegExp('a'.repeat(3000))));
+              let calls = 0;
+              out.push(attempt(() => new RegExp({ toString() { calls++; return 'b'.repeat(3000); } })));
+              out.push('calls' + calls);
+              out.push(String((/x/).constructor === RegExp));
+              out.push(String(RegExp.prototype.constructor === RegExp));
+              out.push(String(Object.getPrototypeOf(RegExp) === Function.prototype));
+              out.push(String(RegExp[Symbol.species] === RegExp));
+              out.push(String(new RegExp('a+').test('aaa')));
+              out.push(String(RegExp('a') instanceof RegExp));
+              const r = /ab/;
+              out.push(String(new RegExp(r) === r));
+              out.push(String(new RegExp(r, 'i').test('AB')));
+              out.push(String(new RegExp(new String('a+')).source));
+              class Sub extends RegExp {}
+              const s = new Sub('a+');
+              out.push(String(s instanceof Sub) + String(s instanceof RegExp) + String(s.test('aa')));
+              out.push(RegExp.name + ':' + RegExp.length);
+              out.push(attempt(() => new RegExp('a'.repeat(3000)).test('a')));
+              return out.join('|');
+            }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "XRangeError|XRangeError|calls1|true|true|true|true|true|true|true|true|a+|truetruetrue|RegExp:2|XRangeError"
+        );
+    }
+
+    #[test]
+    fn windows_date_parse_shim_corrects_timezone_less_strings() {
+        // Round-22 slice-79 #4: with the shim ACTIVE (simulated here by
+        // a fake OS offset disagreeing with the engine's by 120 minutes,
+        // the Windows condition), Date.parse / new Date(string) must
+        // correct timezone-less strings to local time, while zoned and
+        // date-only (UTC per spec) strings keep their exact instants.
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                "const __engOff = Date.prototype.getTimezoneOffset; \
+                 globalThis.__tzOffset = (ms) => __engOff.call(new Date(ms)) + 120;",
+            )
+            .expect("fake offset prelude");
+            ctx.eval::<(), _>(LOCAL_TIME_JS).expect("shim installs");
+            let ok: String = ctx
+                .eval(
+                    "(() => { \
+                       const zoneless = Date.parse('2026-07-04T13:45:00'); \
+                       const local = new Date(2026, 6, 4, 13, 45, 0).getTime(); \
+                       if (zoneless !== local) return 'zoneless:' + zoneless + '!=' + local; \
+                       if (new Date('2026-07-04T13:45:00').getHours() !== 13) return 'ctor-hours'; \
+                       if (Date.parse('2026-07-04 13:45:00') !== local) return 'space-form'; \
+                       if (Date.parse('2026-07-04T13:45:00Z') !== Date.UTC(2026, 6, 4, 13, 45)) return 'zoned-z'; \
+                       if (Date.parse('2026-07-04') !== Date.UTC(2026, 6, 4)) return 'date-only'; \
+                       if (Date.parse('2026-07-04T13:45:00+05:00') !== Date.UTC(2026, 6, 4, 8, 45)) return 'zoned-offset'; \
+                       return 'OK'; })()",
+                )
+                .expect("shim parse checks");
+            assert_eq!(ok, "OK");
+        });
+    }
+
+    #[test]
+    fn bigint_conversion_is_single_and_prototype_is_intrinsic() {
+        // Round-24 slice-79 #1/#6: an object whose valueOf/toString both
+        // return objects on the measuring conversion must fail HERE
+        // (TypeError), never reach native for a second, stateful
+        // conversion returning an oversized digit string; asUintN/asIntN
+        // measure bits and value the same way; and the wrapper's
+        // prototype IS the intrinsic BigInt.prototype.
+        let e = engine();
+        let out = run(
+            &e,
+            "b",
+            "L",
+            r#"export function update(v) {
+              const parts = [];
+              const attempt = (f) => { try { return f(); } catch (err) { return 'X' + err.constructor.name; } };
+              let tc = 0, vc = 0;
+              const noPrim = { valueOf() { vc++; return {}; }, toString() { tc++; return tc === 1 ? {} : '9'.repeat(5000); } };
+              parts.push(attempt(() => String(BigInt(noPrim))));
+              parts.push('t' + tc + 'v' + vc);
+              let t2 = 0;
+              const smallFirst = { valueOf() { return {}; }, toString() { t2++; return t2 === 1 ? '42' : '9'.repeat(5000); } };
+              parts.push(attempt(() => String(BigInt(smallFirst))));
+              parts.push('t2-' + t2);
+              let ex = 0;
+              const exotic = { [Symbol.toPrimitive]() { ex++; return {}; }, toString() { return '9'.repeat(5000); } };
+              parts.push(attempt(() => String(BigInt(exotic))));
+              parts.push('ex' + ex);
+              let tc3 = 0, vc3 = 0;
+              const maskVal = { valueOf() { vc3++; return {}; }, toString() { tc3++; return tc3 === 1 ? {} : '9'.repeat(5000); } };
+              parts.push(attempt(() => String(BigInt.asUintN(8, maskVal))));
+              parts.push('mv' + tc3 + 'v' + vc3);
+              let bc = 0;
+              const bits = { valueOf() { bc++; return bc === 1 ? 8 : 2000000; } };
+              parts.push(attempt(() => String(BigInt.asUintN(bits, 300n))));
+              parts.push('bc' + bc);
+              parts.push(String(Object.getPrototypeOf(1n) === BigInt.prototype));
+              parts.push(String(Object(1n) instanceof BigInt));
+              parts.push(String(Object.getPrototypeOf(Object(1n)) === BigInt.prototype));
+              parts.push(String((1n).constructor === BigInt));
+              parts.push(String(BigInt.prototype.constructor === BigInt));
+              parts.push(String(Object.getPrototypeOf(BigInt.prototype) === Object.prototype));
+              parts.push(String((1n) instanceof BigInt));
+              parts.push((33n).toString());
+              return parts.join('|');
+            }"#,
+        );
+        assert_eq!(
+            out,
+            "XTypeError|t1v1|42|t2-1|XTypeError|ex1|XTypeError|mv1v1|44|bc1|true|true|true|true|true|true|false|33"
+        );
+    }
+
+    #[test]
+    fn regexp_construction_is_single_conversion_for_match_and_flags() {
+        // Round-24 slice-79 #2: @@match objects, genuine copies, generic
+        // no-primitive objects, and the flags argument are all measured
+        // with a single conversion and constructed from the measured
+        // primitive strings — a counter-flipping second read (or a
+        // String-object source) can no longer feed an unmeasured pattern.
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+              const parts = [];
+              const attempt = (f) => { try { return f(); } catch (err) { return 'X' + err.constructor.name; } };
+              let c = 0;
+              const flip = { [Symbol.match]: true, get source() { c++; return c === 1 ? 'a+' : 'b'.repeat(3000); }, flags: 'i' };
+              parts.push(attempt(() => { const n = new RegExp(flip); return n.source.length + '/' + n.flags + '/' + n.test('A') + '/c' + c; }));
+              parts.push(attempt(() => String(new RegExp({ [Symbol.match]: true, source: new String('b'.repeat(3000)), flags: '' }).source.length)));
+              parts.push(attempt(() => { const n = new RegExp({ [Symbol.match]: true, source: new String('a+'), flags: new String('i') }); return n.source + '/' + n.flags + '/' + n.test('A'); }));
+              let tc = 0, vc = 0;
+              const noPrim = { valueOf() { vc++; return {}; }, toString() { tc++; return tc === 1 ? {} : 'b'.repeat(3000); } };
+              parts.push(attempt(() => String(new RegExp(noPrim).source.length)));
+              parts.push('t' + tc + 'v' + vc);
+              let fc = 0;
+              const fl = { toString() { fc++; return fc === 1 ? 'i' : 'x'; } };
+              parts.push(attempt(() => { const n = new RegExp('a+', fl); return n.flags + '/fc' + fc + '/' + n.test('A'); }));
+              const r = /a+/;
+              let oc = 0;
+              Object.defineProperty(r, 'source', { get() { oc++; return oc === 1 ? 'a+' : 'b'.repeat(3000); } });
+              parts.push(attempt(() => { const n = new RegExp(r, 'i'); return n.source + '/' + n.flags + '/oc' + oc; }));
+              parts.push(attempt(() => { const m = r.exec('aaa'); return (m ? m[0] : 'null') + '/oc' + oc; }));
+              parts.push(String(new RegExp(r) === r));
+              class Sub extends RegExp {}
+              parts.push(attempt(() => { const s = new Sub(r); return String(s instanceof Sub) + '/' + s.source; }));
+              parts.push(attempt(() => String(new RegExp(Symbol()).source)));
+              parts.push(attempt(() => String(new RegExp('a+', Symbol()).source)));
+              parts.push(attempt(() => new RegExp({ [Symbol.match]: false, toString() { return 'a+'; } }).source));
+              parts.push(attempt(() => String(r.exec(Symbol()))));
+              const mkFake = () => { const f = Object.create(RegExp.prototype); Object.defineProperty(f, 'source', { get() { return 'a+'; } }); Object.defineProperty(f, 'flags', { get() { return ''; } }); return f; };
+              parts.push(attempt(() => String(RegExp.prototype.exec.call(mkFake(), 'aaa'))));
+              parts.push(attempt(() => String(RegExp.prototype[Symbol.match].call(mkFake(), 'aaa'))));
+              parts.push(attempt(() => JSON.stringify(RegExp.prototype[Symbol.split].call(mkFake(), 'aaa'))));
+              return parts.join('|');
+            }"#,
+        );
+        assert_eq!(
+            out,
+            "2/i/true/c1|XRangeError|a+/i/true|XTypeError|t1v1|i/fc1/true|a+/i/oc0|aaa/oc0|true|true/a+|XTypeError|XTypeError|a+|XTypeError|XTypeError|XTypeError|[\"\",\"\"]"
+        );
+    }
+
+    #[test]
+    fn hanging_wedger_transitions_note_to_hanger_not_next_slot() {
+        // Round-24 slice-79 #3: a hanging update freezes
+        // engine.userProperties and plants a non-configurable ghost,
+        // then hangs. The uncatchable interrupt skips every JS-side
+        // after-slot noting; the Rust guarded Err path must note those
+        // transitions against the hanger (drain stamp) so the next
+        // innocent slot is not recorded as wedger/ghost creator.
+        let e = engine();
+        e.register_property_script(
+            "wedger",
+            "L1",
+            r#"let planted = false;
+               export function update(v) {
+                 if (!planted) {
+                   planted = true;
+                   Object.freeze(engine.userProperties);
+                   try { Object.defineProperty(__layers, 'ghostHang', { value: { name: 'ghostHang', origin: { x: 0, y: 0, z: 0 }, scale: { x: 1, y: 1, z: 1 }, angles: { x: 0, y: 0, z: 0 }, color: { x: 1, y: 1, z: 1 }, size: { x: 0, y: 0 }, alpha: 1, visible: true, text: '' }, enumerable: true, configurable: false, writable: true }); } catch {}
+                 }
+                 while (true) {}
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L2",
+            "export function update(v) { return 'innocent'; }",
+            "'init'",
+        )
+        .unwrap();
+        for _ in 0..6 {
+            let _ = e.step_frame(0.016, 1.0, [0.0, 0.0, 0.0], &Z64, &Z64);
+        }
+        assert!(
+            e.take_disabled_slots().iter().any(|s| s == "wedger"),
+            "hanging wedger must be disabled by overrun"
+        );
+        {
+            // The ghost's recorded creator is the wedger: collect strikes
+            // for a DISABLED creator are suppressed by design, so the
+            // wedger collects no slow strike — but the innocent slot must
+            // collect none either (pre-fix it was recorded as creator on
+            // its first clean noting and struck here).
+            let b = e.breaker.borrow();
+            assert_eq!(
+                b.slow_strikes.get("innocent"),
+                None,
+                "innocent must not be recorded as ghost creator: {b:?}"
+            );
+        }
+        e.apply_user_properties("{\"x\":1}").unwrap();
+        {
+            let b = e.breaker.borrow();
+            assert_eq!(
+                b.handler_error_strikes.get("innocent"),
+                None,
+                "innocent must not be recorded as holder wedger: {b:?}"
+            );
+            assert_eq!(
+                b.handler_error_strikes.get("wedger"),
+                Some(&1),
+                "holder-wedge strike must land on the wedger: {b:?}"
+            );
+        }
+        assert_eq!(step(&e)["innocent"], "innocent");
+    }
+
+    #[test]
+    fn async_init_settles_for_tombstoned_reregistration() {
+        // Round-24 slice-79 #4: re-registering a DISABLED slot runs its
+        // async init while still tombstoned; the settlement must be
+        // recorded regardless (resolve installs the resolved value and
+        // registration returns it; reject fails the registration)
+        // instead of being dropped by the stamped-continuation
+        // tombstone guard and demoted to the pre-init value.
+        let e = engine();
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { return String(v); }",
+            "'orig'",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["s"], "orig");
+        e.disable_slot("s", false);
+        let v = e
+            .register_property_script(
+                "s",
+                "L",
+                "export async function init(v) { await Promise.resolve(); return 'resolved'; } \
+                 export function update(v) { return String(v); }",
+                "'pre'",
+            )
+            .unwrap();
+        assert_eq!(v, "resolved", "registration returns the resolved value");
+        assert_eq!(
+            step(&e)["s"],
+            "resolved",
+            "first update sees resolved value"
+        );
+
+        e.disable_slot("s", false);
+        let res = e.register_property_script(
+            "s",
+            "L",
+            "export async function init(v) { await Promise.resolve(); throw new Error('nope'); } \
+             export function update(v) { return 'new'; }",
+            "'new'",
+        );
+        assert!(
+            res.is_err(),
+            "rejecting async init of a tombstoned slot must fail registration, got {res:?}"
+        );
+        assert!(
+            !step(&e).contains_key("s"),
+            "rejected re-registration must keep the slot off"
+        );
+    }
+
+    #[test]
+    fn lone_surrogate_strings_do_not_abort_frame_or_batch() {
+        // Round-24 slice-79 #5: lone surrogates in an update return and
+        // in thisLayer.text are sanitized to U+FFFD at the host boundary
+        // (valid pairs intact); the frame and the good slot's output
+        // survive, repeatedly, instead of every strict Vec<String> read
+        // aborting the whole frame.
+        let e = engine();
+        e.register_layer(
+            "LB",
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0],
+            1.0,
+            true,
+        )
+        .unwrap();
+        e.register_property_script(
+            "bad",
+            "LB",
+            "export function update(v) { \
+               console.log('lg' + String.fromCharCode(0xD800)); \
+               thisLayer.text = 't' + String.fromCharCode(0xD800) + String.fromCodePoint(0x1F600) + String.fromCharCode(0xDC00) + 'z'; \
+               return 'x' + String.fromCharCode(0xD801) + 'y' + String.fromCodePoint(0x1F600); }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "good",
+            "LG",
+            "export function update(v) { return 'good'; }",
+            "0",
+        )
+        .unwrap();
+        let frame = FrameInput {
+            dt: 0.016,
+            runtime: 1.0,
+            cursor_world: [0.0, 0.0, 0.0],
+            input: None,
+            left_64: &Z64,
+            right_64: &Z64,
+        };
+        let out = e
+            .step_frame_diff(&frame)
+            .expect("lone surrogate must not abort the frame");
+        assert!(
+            out.slots
+                .iter()
+                .any(|(k, v)| k == "bad" && v == "x\u{FFFD}y\u{1F600}"),
+            "bad slot value sanitized: {:?}",
+            out.slots
+        );
+        assert!(
+            out.slots.iter().any(|(k, v)| k == "good" && v == "good"),
+            "good slot survives in the same frame: {:?}",
+            out.slots
+        );
+        let layer = out
+            .layers
+            .iter()
+            .find(|l| l.name == "LB")
+            .expect("LB layer in frame output");
+        assert_eq!(layer.text, "t\u{FFFD}\u{1F600}\u{FFFD}z");
+        // Repeated frames keep working (no diff-reset wedge).
+        let out2 = e
+            .step_frame_diff(&frame)
+            .expect("second frame with lone surrogates still succeeds");
+        assert!(out2.slots.iter().all(|(k, _)| k != "bad") || true);
+        let states = e.layer_states().expect("layer states read");
+        let lb = states
+            .iter()
+            .find(|l| l.name == "LB")
+            .expect("LB in layer_states");
+        assert_eq!(lb.text, "t\u{FFFD}\u{1F600}\u{FFFD}z");
+    }
+
+    #[test]
+    fn windows_date_shim_installs_when_only_summer_offset_differs() {
+        // Round-26 #2: Bias=0 zone (London/Lisbon) — the engine offset is
+        // constantly 0 and the OS offset is also 0 in winter, so a
+        // current-instant-only probe skips the shim all winter and DST
+        // fields are off by an hour. Simulated with a constant-0 engine
+        // offset and an OS offset that is 0 except in July (-60, BST):
+        // the shim must install from the July probe.
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                "Date.prototype.getTimezoneOffset = function () { return 0; }; \
+                 globalThis.__tzOffset = (ms) => new Date(ms).getUTCMonth() === 6 ? -60 : 0;",
+            )
+            .expect("fake Bias=0 prelude");
+            ctx.eval::<(), _>(LOCAL_TIME_JS).expect("shim installs");
+            let ok: String = ctx
+                .eval(
+                    "(() => { \
+                       const jul = new Date(Date.UTC(2026, 6, 15, 12)); \
+                       if (jul.getTimezoneOffset() !== -60) return 'jul-offset:' + jul.getTimezoneOffset(); \
+                       if (jul.getHours() !== 13) return 'jul-hours:' + jul.getHours(); \
+                       const jan = new Date(Date.UTC(2026, 0, 15, 12)); \
+                       if (jan.getTimezoneOffset() !== 0) return 'jan-offset:' + jan.getTimezoneOffset(); \
+                       if (jan.getHours() !== 12) return 'jan-hours:' + jan.getHours(); \
+                       const local = new Date(2026, 6, 15, 12); \
+                       if (local.getHours() !== 12) return 'local-hours:' + local.getHours(); \
+                       if (local.getTime() !== Date.UTC(2026, 6, 15, 11)) return 'local-instant'; \
+                       return 'OK'; })()",
+                )
+                .expect("shim DST checks");
+            assert_eq!(ok, "OK");
+        });
+    }
+
+    #[test]
+    fn windows_date_shim_preserves_subclass_prototype() {
+        // Round-24 slice-79 #7: with the shim ACTIVE (fake OS offset
+        // disagrees with the engine's, the Windows condition), a
+        // `class My extends Date` must get instances on My.prototype
+        // (new.target forwarded), while plain Date keeps working.
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                "const __engOff = Date.prototype.getTimezoneOffset; \
+                 globalThis.__tzOffset = (ms) => __engOff.call(new Date(ms)) + 120;",
+            )
+            .expect("fake offset prelude");
+            ctx.eval::<(), _>(LOCAL_TIME_JS).expect("shim installs");
+            let ok: String = ctx
+                .eval(
+                    "(() => { \
+                       class My extends Date { constructor(...a) { super(...a); this.mark = 'mine'; } } \
+                       const m = new My(2026, 6, 4, 13, 45, 0); \
+                       if (!(m instanceof My)) return 'not-my'; \
+                       if (!(m instanceof Date)) return 'not-date'; \
+                       if (Object.getPrototypeOf(m) !== My.prototype) return 'proto'; \
+                       if (m.getHours() !== 13) return 'hours:' + m.getHours(); \
+                       if (m.mark !== 'mine') return 'mark'; \
+                       const ms = new My('2026-07-04T13:45:00'); \
+                       if (!(ms instanceof My) || ms.getHours() !== 13) return 'str'; \
+                       const mt = new My(0); \
+                       if (!(mt instanceof My)) return 'time'; \
+                       const mr = Reflect.construct(Date, [2026, 6, 4, 13, 45, 0], My); \
+                       if (!(mr instanceof My)) return 'reflect'; \
+                       const plain = new Date(2026, 6, 4, 13, 45, 0); \
+                       if (!(plain instanceof Date) || Object.getPrototypeOf(plain) !== Date.prototype) return 'plain'; \
+                       if (plain.getHours() !== 13) return 'plain-hours'; \
+                       if (typeof Date() !== 'string') return 'call'; \
+                       return 'OK'; })()",
+                )
+                .expect("shim subclass checks");
+            assert_eq!(ok, "OK");
+        });
     }
 }

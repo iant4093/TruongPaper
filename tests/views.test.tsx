@@ -4,10 +4,12 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
+import { emit } from '@tauri-apps/api/event';
 import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { App, STUDIO_TABS } from '../src/App';
 import { TrayApp } from '../src/tray/TrayApp';
 import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
 
 const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-grid-select]'));
 
@@ -18,6 +20,16 @@ const HEADINGS: Record<string, RegExp> = {
   playlists: /^Playlists$/,
   monitors: /^Displays$/,
   settings: /^Settings$/,
+};
+
+/** A body-content marker per tab: the heading alone is not proof the view rendered. */
+const BODY_MARKERS: Record<string, () => Promise<unknown>> = {
+  all: () => screen.findByRole('textbox', { name: 'Search library' }),
+  photos: () => screen.findByRole('combobox', { name: 'Change photo every' }),
+  workshop: () => screen.findByRole('searchbox', { name: 'Search Steam Workshop' }),
+  playlists: () => screen.findByRole('button', { name: 'New playlist' }),
+  monitors: () => screen.findByRole('combobox', { name: /Shows on Monitor 1/ }),
+  settings: () => screen.findByRole('button', { name: /Save backup/ }),
 };
 
 const initial = useAppStore.getState();
@@ -34,6 +46,7 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  useFeedback.setState({ toasts: [], confirm: null });
   useAppStore.setState(initial, true);
 });
 
@@ -46,19 +59,28 @@ describe('Main studio window', () => {
     expect(await screen.findByRole('combobox', { name: 'Active display' })).toBeTruthy();
 
     const nav = screen.getByRole('navigation', { name: 'Studio views' });
+    // Round-27 #4: the initial tab is already 'all' (Library), so the loop's
+    // first Library click would be pre-satisfied and prove no navigation.
+    // Leave Library first so the loop's first leg is a real return navigation.
+    await act(async () => {
+      fireEvent.click(within(nav).getByRole('button', { name: 'Photography' }));
+    });
+    await screen.findByRole('heading', { level: 2, name: HEADINGS.photos }, { timeout: 10000 });
     for (const [key, label] of STUDIO_TABS) {
       await act(async () => {
         fireEvent.click(within(nav).getByRole('button', { name: label }));
       });
-      const heading = await screen.findByRole('heading', { level: 2, name: HEADINGS[key] }, { timeout: 2000 });
+      const heading = await screen.findByRole('heading', { level: 2, name: HEADINGS[key] }, { timeout: 10000 });
       expect(heading).toBeTruthy();
+      // Body content, not just the header: each tab must render its own controls/data.
+      expect(await BODY_MARKERS[key]()).toBeTruthy();
       const discoverSearch = screen.queryByRole('searchbox', { name: 'Search Steam Workshop' });
       expect(!!discoverSearch).toBe(key === 'workshop');
       // The old second link field must be gone everywhere.
       expect(screen.queryByRole('textbox', { name: 'Steam Workshop link or item ID' })).toBeNull();
       expect(document.body.textContent ?? '').not.toMatch(/TODO|FIXME|Not implemented/i);
     }
-  });
+  }, 15000);
 
   it('shows the Property Inspector for a selected Wallpaper Engine item', async () => {
     await act(async () => {
@@ -71,9 +93,21 @@ describe('Main studio window', () => {
     await screen.findByRole('heading', { level: 2, name: HEADINGS.workshop }, { timeout: 2000 });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
-    expect(await screen.findByText('Wallpaper properties')).toBeTruthy();
-    expect(screen.getByText('Scheme Color')).toBeTruthy();
-    expect(screen.getByText('Rain Speed')).toBeTruthy();
+    // Round-27 #3: the drawer is ALWAYS mounted inside an aria-hidden,
+    // inert slot while closed, so a bare getByText matches the hidden
+    // closed drawer and a click that only SELECTS (onOpenDetails dropped)
+    // would pass. Require the OPEN drawer: role lookup (absent while
+    // aria-hidden/inert), slot aria-hidden=false + no inert, queries scoped
+    // within the visible drawer container.
+    const drawer = await screen.findByRole('complementary', { name: 'Wallpaper details' });
+    const slot = drawer.closest('.inspector-slot')!;
+    expect(slot).toBeTruthy();
+    expect(slot.getAttribute('aria-hidden')).toBe('false');
+    expect(slot.hasAttribute('inert')).toBe(false);
+    const withinDrawer = within(drawer);
+    expect(await withinDrawer.findByText('Wallpaper properties')).toBeTruthy();
+    expect(withinDrawer.getByText('Scheme Color')).toBeTruthy();
+    expect(withinDrawer.getByText('Rain Speed')).toBeTruthy();
   });
 
   it('opens the current wallpaper from the top button and other wallpapers only from their i button', async () => {
@@ -84,8 +118,21 @@ describe('Main studio window', () => {
     expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
     // Clicking a tile does nothing: the highlight stays on the wallpaper that is on screen.
     const tile = tileEls().find((t) => t.getAttribute('aria-label')?.startsWith('Neon Rain City'))!;
+    const before = useAppStore.getState();
+    const selectionBefore = {
+      activeSource: before.monitors[0]?.activeSource,
+      selectedWallpaperId: before.selectedWallpaperId,
+      selectedPhotoSource: before.selectedPhotoSource,
+      selectedPlaylistId: before.selectedPlaylistId,
+    };
     await act(async () => { fireEvent.click(tile); });
     expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
+    // ...and the click changes neither what is showing nor the selection.
+    const after = useAppStore.getState();
+    expect(after.monitors[0]?.activeSource).toEqual(selectionBefore.activeSource);
+    expect(after.selectedWallpaperId).toBe(selectionBefore.selectedWallpaperId);
+    expect(after.selectedPhotoSource).toBe(selectionBefore.selectedPhotoSource);
+    expect(after.selectedPlaylistId).toBe(selectionBefore.selectedPlaylistId);
     // The i button opens that wallpaper; the top button then offers the current one.
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
     expect(screen.getByRole('complementary', { name: 'Wallpaper details' })).toBeTruthy();
@@ -125,12 +172,34 @@ describe('Main studio window', () => {
     expect(details.getByRole('heading', { name: 'Ian Truong Photography' })).toBeTruthy();
     // The common photo settings are right in the drawer.
     expect(details.getByRole('combobox', { name: 'Change photo every' })).toBeTruthy();
+    // Drive the drawer's Change-photo-every combobox itself (merely
+    // locating it let a dead onChange pass): assert the picked interval
+    // lands both locally AND in the backend (settings_get), then restore.
+    const rotationBefore = useAppStore.getState().settings!.rotationIntervalSeconds;
+    const [nextRotation, nextRotationLabel] = rotationBefore === 3600 ? [900, '15 min'] as const : [3600, '1 hour'] as const;
+    try {
+      fireEvent.click(details.getByRole('combobox', { name: 'Change photo every' }));
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: nextRotationLabel })); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.rotationIntervalSeconds).toBe(nextRotation));
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ rotationIntervalSeconds: number }>('settings_get');
+        expect(saved.rotationIntervalSeconds).toBe(nextRotation);
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
+    }
     const fit = details.getByRole('combobox', { name: 'Photo fit' });
     const [value, label] = fitBefore === 'fit_black' ? ['fill', 'Fill screen (crop)'] : ['fit_black', 'Fit, black bars'];
     fireEvent.click(fit);
     try {
       await act(async () => { fireEvent.click(screen.getByRole('option', { name: label })); });
       expect(useAppStore.getState().settings!.defaultFitMode).toBe(value);
+      // Backend leg (cf. the Photography-page fit pin below): the drawer
+      // patch must reach the backend, not merely flip local state.
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ defaultFitMode: string }>('settings_get');
+        expect(saved.defaultFitMode).toBe(value);
+      });
       expect(useAppStore.getState().monitors.map((monitor) => monitor.activeSource)).toEqual(sourcesBefore);
     } finally {
       await act(async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); });
@@ -142,11 +211,55 @@ describe('Main studio window', () => {
     const nav = screen.getByRole('navigation', { name: 'Studio views' });
     await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Displays' })); });
     await screen.findByRole('heading', { level: 2, name: HEADINGS.monitors });
-    expect(screen.queryByText(/Orientation Matching/)).toBeNull();
+    // The orientation control's actual label is 'Match display orientation'
+    // (the previous /Orientation Matching/ regex matched nothing anywhere,
+    // so this null passed vacuously). On Displays it must be ABSENT…
+    expect(screen.queryByText(/Match display orientation/)).toBeNull();
+    expect(screen.queryAllByRole('checkbox', { name: /Match display orientation/ })).toHaveLength(0);
     expect(screen.queryByRole('combobox', { name: 'Photo fit' })).toBeNull();
+    const onDisplays = screen.queryAllByRole('checkbox', { name: /Match display orientation/ }).length;
     await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Photography' })); });
     expect(await screen.findByRole('combobox', { name: 'Photo fit' })).toBeTruthy();
-    expect(screen.getAllByRole('checkbox', { name: /Match display orientation/ })).toHaveLength(1);
+    // …and on Photography it exists EXACTLY once — exactly-one across BOTH
+    // views (a duplicate copy left behind in Displays would fail the sum).
+    const onPhotography = screen.getAllByRole('checkbox', { name: /Match display orientation/ }).length;
+    expect(onPhotography).toBe(1);
+    expect(onDisplays + onPhotography).toBe(1);
+    // Drive the Photography-page Photo fit combobox itself (its onChange at
+    // PhotosApiView.tsx:831 patches { defaultFitMode }): merely locating it
+    // would let a dead onChange pass. Assert the patch key/value landed both
+    // locally and in the backend, then restore the original fit.
+    const fitBefore = useAppStore.getState().settings!.defaultFitMode;
+    const [nextFit, nextLabel] = fitBefore === 'fit_black' ? ['fill', 'Fill screen (crop)'] as const : ['fit_black', 'Fit, black bars'] as const;
+    try {
+      const fit = screen.getByRole('combobox', { name: 'Photo fit' });
+      fireEvent.click(fit);
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: nextLabel })); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.defaultFitMode).toBe(nextFit));
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ defaultFitMode: string }>('settings_get');
+        expect(saved.defaultFitMode).toBe(nextFit);
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); });
+    }
+    // Drive the Match-display-orientation checkbox itself (counting it
+    // alone let a dead onChange pass): toggling must flip
+    // skipMismatchedOrientation locally AND in the backend, then restore.
+    const skipBefore = useAppStore.getState().settings!.skipMismatchedOrientation ?? true;
+    const nextSkip = !skipBefore;
+    try {
+      const toggle = screen.getByRole('checkbox', { name: /Match display orientation/ }) as HTMLInputElement;
+      expect(toggle.checked).toBe(skipBefore);
+      await act(async () => { fireEvent.click(toggle); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.skipMismatchedOrientation).toBe(nextSkip));
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ skipMismatchedOrientation: boolean }>('settings_get');
+        expect(saved.skipMismatchedOrientation).toBe(nextSkip);
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ skipMismatchedOrientation: skipBefore }); });
+    }
   });
 
   it('shows the offline queue only in Photography and filters Library by installed wallpaper types', async () => {
@@ -172,6 +285,35 @@ describe('Main studio window', () => {
     expect(screen.queryByRole('button', { name: 'Scenes' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Web' })).toBeNull();
 
+    // Chip PRESENCE (above, from the pre-filtered store) is not the filter
+    // itself: restore the full library and DRIVE the Videos/Scenes chips,
+    // asserting the grid predicate — every visible tile's type matches the
+    // clicked chip, and the other type's tiles are gone.
+    await act(async () => { useAppStore.setState({ wallpapers }); });
+    const visibleTypes = () => tileEls().map((tile) => {
+      const label = tile.getAttribute('aria-label') ?? '';
+      return wallpapers.find((w) => label.startsWith(w.title))?.type ?? `unknown:${label}`;
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Videos' })); });
+    await vi.waitFor(() => expect(visibleTypes().length).toBeGreaterThan(0));
+    expect(visibleTypes().every((type) => type === 'video')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Details for Neon Rain City' })).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Scenes' })); });
+    await vi.waitFor(() => expect(visibleTypes().length).toBeGreaterThan(0));
+    expect(visibleTypes().every((type) => type === 'scene')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Details for Neon Rain City' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
+    // Back to All so the Photography offline leg below starts unfiltered.
+    // Round-27 #5: Lo-fi alone only proves we LEFT Scenes (Lo-fi is also
+    // under Videos) — Neon (a scene, absent under Videos per :282 above)
+    // present under All proves All ≠ Videos.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'All' })); });
+    await vi.waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Details for Neon Rain City' })).toBeTruthy();
+    });
+
     fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
     expect(await screen.findByText('8 photos ready offline')).toBeTruthy();
     expect(screen.getAllByRole('img', { name: 'offline landscape' })).toHaveLength(8);
@@ -190,16 +332,52 @@ describe('Main studio window', () => {
       await act(async () => { fireEvent.click(drawer.getByRole('button', { name: 'Set as wallpaper' })); });
       expect(drawer.getByText('Current on this display')).toBeTruthy();
 
+      // Drive Studio's own Pause button while BOTH windows are mounted: it
+      // must reach the backend (playback_set_paused) — proven by the
+      // backend monitor list flipping to paused (only that invoke changes
+      // backend state), with tray and Studio both following.
       await act(async () => { fireEvent.click(studioUi.getByRole('button', { name: 'Pause' })); });
+      await vi.waitFor(async () => {
+        const backendMonitors = await invoke<Array<{ monitorId: string; userPaused: boolean }>>('monitors_list');
+        expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused).toBe(true);
+        // Studio Pause must be DISPLAY-1 ONLY: a pause-all regression
+        // (dropped monitorId) would flip DISPLAY-2 as well and pass a
+        // DISPLAY-1-only pin — assert the second display stays unpaused.
+        expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(false);
+      });
+      expect(trayUi.getByRole('button', { name: 'Resume this display' })).toBeTruthy();
+      expect(studioUi.getByRole('button', { name: 'Resume' })).toBeTruthy();
+
+      // Cross-window pause sync. The store is a module singleton, so Studio
+      // and tray share one in this realm and a click in one updating the
+      // other would prove nothing about the event path a real second
+      // webview relies on. Drop Studio, reset the pause flag to its
+      // pre-event state, then deliver the backend's pause-changed event
+      // through emit() (the broadcast every Tauri webview receives) and
+      // assert the tray follows it.
+      await act(async () => { studio.unmount(); });
+      await act(async () => {
+        useAppStore.setState((s) => ({ monitors: s.monitors.map((m) => (m.monitorId === 'DISPLAY-1' ? { ...m, userPaused: false } : m)) }));
+      });
+      expect(trayUi.getByRole('button', { name: 'Pause this display' })).toBeTruthy();
+      await act(async () => { await emit('playback://pause-changed', { monitorId: 'DISPLAY-1', paused: true }); });
       expect(trayUi.getByRole('button', { name: 'Resume this display' })).toBeTruthy();
       expect(useAppStore.getState().monitors[1].userPaused).toBe(false);
       await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Resume this display' })); });
-      expect(studioUi.getByRole('button', { name: 'Pause' })).toBeTruthy();
+      expect(trayUi.getByRole('button', { name: 'Pause this display' })).toBeTruthy();
     } finally {
-      await act(async () => {
-        await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-1');
-        await useAppStore.getState().applyMonitorSource('DISPLAY-1', current);
-      });
+      // Independent cleanup ops: a throwing pause-reset must not skip the
+      // source restore (and vice versa), or the shared backend leaks the
+      // paused flag / applied wallpaper into later tests.
+      const cleanupOp = async (op: () => Promise<void>) => {
+        try { await act(async () => { await op(); }); } catch { /* keep cleaning up the rest */ }
+      };
+      await cleanupOp(async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-1'); });
+      // Reset DISPLAY-2 too: if the pause-all regression above ever lands,
+      // the finally must not leak its paused flag into later tests by
+      // resetting only the display the (correct) code paused.
+      await cleanupOp(async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-2'); });
+      await cleanupOp(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', current); });
     }
   });
 
@@ -209,28 +387,130 @@ describe('Main studio window', () => {
     });
     await screen.findByRole('combobox', { name: 'Active display' });
     const before = useAppStore.getState().photoStatus!.historyCount;
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /^Next/ }));
-    });
-    await vi.waitFor(() => expect(useAppStore.getState().photoStatus!.historyCount).toBe(before + 1));
+    // Capture the on-screen photo + its favorite state up front: the shared
+    // preview backend persists across tests in this file, so finally must
+    // put THIS photo back on screen (not merely stop asserting) and restore
+    // its original favorite flag, whatever failed above.
+    const beforePhoto = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!;
+    const wasFavorite = (useAppStore.getState().photoStatus!.favoritePhotos ?? []).some((p) => p.id === beforePhoto.id);
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /^Next/ }));
+      });
+      await vi.waitFor(() => expect(useAppStore.getState().photoStatus!.historyCount).toBe(before + 1));
+    } finally {
+      const cleanupOp = async (op: () => Promise<void>) => {
+        try { await act(async () => { await op(); }); } catch { /* keep cleaning up the rest */ }
+      };
+      // Favorite (so it can be applied), apply it back, then restore its
+      // original favorite flag — each step independent.
+      await cleanupOp(async () => { await invoke('photo_set_favorite', { photoId: beforePhoto.id, favorite: true }); });
+      await cleanupOp(async () => { await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: beforePhoto.id }); });
+      await cleanupOp(async () => { await invoke('photo_set_favorite', { photoId: beforePhoto.id, favorite: wasFavorite }); });
+    }
   });
 
   it('shows a saved photo after rotation and reapplies it from Photography favorites', async () => {
     await act(async () => { render(<App />); });
     const before = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!;
+    // Snapshot the OTHER pre-existing favorites before the clearing loop
+    // below: finally must restore them too, not just the current photo.
+    const otherFavoriteIds = (useAppStore.getState().photoStatus!.favoritePhotos ?? [])
+      .filter((fav) => fav.id !== before.id).map((fav) => fav.id);
+    // The seed photo may itself already be a favorite (the sample current
+    // photo is): capture that BEFORE the clearing loop, because finally
+    // must restore the seed favorite correctly — unconditionally
+    // un-favoriting `before` would strip a pre-existing favorite the test
+    // never added, changing the shared backend's seed for later tests.
+    const beforeWasFavorite = (useAppStore.getState().photoStatus!.favoritePhotos ?? [])
+      .some((fav) => fav.id === before.id);
+    // Round-27 #6: DISPLAY-2's on-screen photo at start — the Next below
+    // rotates DISPLAY-1 only, so DISPLAY-2 must be unchanged after it, and
+    // finally must restore BOTH displays (not just DISPLAY-1).
+    const beforeDisplay2 = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2'];
+    const display2WasFavorite = beforeDisplay2
+      ? (useAppStore.getState().photoStatus!.favoritePhotos ?? []).some((fav) => fav.id === beforeDisplay2.id)
+      : false;
+    // The favorite + rotation this test performs hit the shared preview
+    // backend: whatever failed below, finally restores the photo's
+    // original favorite flag, puts it back on screen, and restores the
+    // other cleared favorites, so later tests see the seed state.
+    try {
     await act(async () => {
+      // Clear any pre-existing sample favorites first: the shared preview
+      // backend persists across tests in this file, and leftover favorites
+      // from the same album would make the singular alt lookup below
+      // ambiguous. This test favorites exactly one photo (the current one).
+      for (const fav of useAppStore.getState().photoStatus!.favoritePhotos ?? []) {
+        if (fav.id !== before.id) await invoke('photo_set_favorite', { photoId: fav.id, favorite: false });
+      }
       await invoke('photo_set_favorite', { photoId: before.id, favorite: true });
       await invoke('photo_rotate_next', { monitorId: 'DISPLAY-1' });
       fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
     });
     const favorites = await screen.findByRole('region', { name: /^Favorites/ });
-    const preview = within(favorites).getByRole('img', { name: before.albumSlug.replace(/-/g, ' ') });
+    // Independent literals (not derived from the store's albumTitles map).
+    // The shared preview backend rotates across tests in this file, so which
+    // album the current photo belongs to depends on how many rotations ran
+    // before this test; the map therefore literally covers every sample
+    // album (backend-sent titles, verified against the rendered alt text).
+    // Per-slug literal map: an unexpected slug fails here outright instead
+    // of silently borrowing another album's name through a binary fallback.
+    const expectedAltBySlug: Record<string, string> = {
+      'mt-rainier-astro': 'Mt. Rainier Milky Way',
+      'bald-mountain-11-1': 'Bald Mountain 11/1',
+      'cape-horn-11-7': 'Cape Horn 11/7',
+      'seattle-street-night': 'Seattle Street Night',
+      'husky-stadium-sports': 'Husky Stadium',
+    };
+    expect(expectedAltBySlug).toHaveProperty(before.albumSlug);
+    const expectedAlt = expectedAltBySlug[before.albumSlug];
+    const preview = within(favorites).getByRole('img', { name: expectedAlt });
     const tile = within(preview.closest('article')!);
-    await act(async () => { fireEvent.click(tile.getByRole('button', { name: 'Apply' })); });
+    const applyBtn = tile.getByRole('button', { name: /Apply favorite photo/ }) as HTMLButtonElement;
+    // Pre-apply pin: the tile offers 'Apply' and is enabled — the post-apply
+    // asserts below are only meaningful against this baseline (the aria-label
+    // alone is invariant across the apply).
+    expect(applyBtn.textContent).toBe('Apply');
+    expect(applyBtn.disabled).toBe(false);
+    await act(async () => { fireEvent.click(applyBtn); });
     expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(before.id);
-    expect(tile.getByRole('button', { name: 'Current' })).toBeTruthy();
+    // Post-apply: the SAME button now reads 'Current' and is disabled (it is
+    // disabled exactly when currentPhoto.id === photo.id) — deleting the
+    // text/disabled flip while keeping the aria-label would fail here.
+    const appliedBtn = tile.getByRole('button', { name: /Apply favorite photo/ }) as HTMLButtonElement;
+    expect(appliedBtn.textContent).toBe('Current');
+    expect(appliedBtn.disabled).toBe(true);
     await act(async () => { fireEvent.click(within(document.querySelector('.view-content') as HTMLElement).getByRole('button', { name: 'Next photo' })); });
     expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).not.toBe(before.id);
+    // DISPLAY-2 unchanged by DISPLAY-1's Next (a rotate-all regression
+    // would move both and pass the DISPLAY-1-only pin above).
+    if (beforeDisplay2) {
+      expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(beforeDisplay2.id);
+    }
+    } finally {
+      await act(async () => {
+        // Re-apply the pre-test photo (it must still be a favorite to apply),
+        // then restore its ORIGINAL favorite flag: kept favorite when it
+        // was one at seed, removed only when this test added it.
+        await invoke('photo_set_favorite', { photoId: before.id, favorite: true }).catch(() => {});
+        await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: before.id }).catch(() => {});
+        await invoke('photo_set_favorite', { photoId: before.id, favorite: beforeWasFavorite }).catch(() => {});
+        // Restore DISPLAY-2 too (round-27 #6): same favorite→apply→
+        // restore-flag sequence, each step guarded independently.
+        if (beforeDisplay2) {
+          await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: true }).catch(() => {});
+          await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-2', photoId: beforeDisplay2.id }).catch(() => {});
+          await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: display2WasFavorite }).catch(() => {});
+        }
+        // Restore the other favorites cleared at the top of this test, each
+        // guarded so one failure cannot skip the rest. (`before` itself is
+        // in the restore set exactly when beforeWasFavorite, handled above.)
+        for (const id of otherFavoriteIds) {
+          await invoke('photo_set_favorite', { photoId: id, favorite: true }).catch(() => {});
+        }
+      });
+    }
   });
 });
 
@@ -248,21 +528,123 @@ describe('Tray popover', () => {
   });
 
   it('updates an open popover when Studio applies a video and can switch back to photos', async () => {
-    await act(async () => { render(<TrayApp />); });
-    await screen.findByRole('button', { name: 'Next photo' });
-
-    await act(async () => {
-      await invoke('monitor_apply_wallpaper', {
-        monitorId: 'DISPLAY-1',
-        source: { kind: 'workshop', wallpaperId: 'workshop:1966389027' },
+    // The store is a module singleton with no factory export, so Studio and
+    // the popover cannot get separate stores in this realm — driving the
+    // Studio click path here would only prove the shared store updates.
+    // Instead render ONLY the tray, reset its tray-relevant state to a
+    // fresh webview's pre-event state (photos showing, the video even
+    // absent from the local list), then deliver the exact
+    // wallpaper://changed payload the backend broadcasts when Studio
+    // applies a wallpaper, via emit(). The tray listener registration is
+    // what this proves; the Studio apply path itself is covered above.
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const before = useAppStore.getState().monitors[0].activeSource;
+    const lofiId = 'workshop:1966389027';
+    const lofi = (await invoke<Array<{ wallpaperId: string }>>('library_list_wallpapers')).find((w) => w.wallpaperId === lofiId)!;
+    try {
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          monitors: s.monitors.map((m) => (m.monitorId === 'DISPLAY-1' ? { ...m, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } : m)),
+          wallpapers: s.wallpapers.filter((w) => w.wallpaperId !== lofiId),
+        }));
       });
-    });
-    expect(screen.getByText('Lo-fi Train Window')).toBeTruthy();
-    expect(screen.getByText(/^Video ·/)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: /Favorite/ })).toBeNull();
+      expect(trayUi.queryByText('Lo-fi Train Window')).toBeNull();
+      await act(async () => {
+        await emit('wallpaper://changed', {
+          monitorId: 'DISPLAY-1',
+          source: { kind: 'workshop', wallpaperId: lofiId },
+          currentItem: lofi,
+          transitionUsed: 'crossfade',
+        });
+      });
+      await vi.waitFor(() => expect(trayUi.getByText('Lo-fi Train Window')).toBeTruthy());
+      expect(trayUi.getByText(/^Video ·/)).toBeTruthy();
+      expect(trayUi.queryByRole('button', { name: /Favorite/ })).toBeNull();
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use photos' })); });
-    expect(screen.queryByText('Lo-fi Train Window')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Next photo' })).toBeTruthy();
+      await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Use photos' })); });
+      expect(trayUi.queryByText('Lo-fi Train Window')).toBeNull();
+      expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy();
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    }
+  });
+
+  it('Use photos when the APPLY throws: catch re-reads live state and distinguishes landed from not-landed', async () => {
+    // The happy leg above proves only the landed switch. The tray's
+    // Use-photos catch must re-read live state (refreshLive) and tell two
+    // outcomes apart: apply threw and nothing landed (error shown, still
+    // on the video) vs apply threw AFTER landing backend-side (no error
+    // over the successful switch). Asserting only one leg would let a
+    // catch that always-errors (or never-errors) pass.
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const before = useAppStore.getState().monitors[0].activeSource;
+    const realApply = useAppStore.getState().applyMonitorSource;
+    const lofiId = 'workshop:1966389027';
+    try {
+      // Put the VIDEO on the backend for real, so refreshLive's re-read is
+      // distinguishing: it must come back workshop until an apply lands.
+      await act(async () => { await realApply('DISPLAY-1', { kind: 'workshop', wallpaperId: lofiId }); });
+      await vi.waitFor(() => expect(trayUi.getByText('Lo-fi Train Window')).toBeTruthy());
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: lofiId });
+
+      // Leg 1 — apply invoke THROWS, nothing lands: refreshLive still reads
+      // the video, so the error must surface and the tray stays on Lo-fi.
+      await act(async () => { useAppStore.setState({ applyMonitorSource: async () => { throw new Error('apply invoke exploded'); } }); });
+      await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Use photos' })); });
+      expect(await trayUi.findByText(/apply invoke exploded/)).toBeTruthy();
+      expect(trayUi.getByText('Lo-fi Train Window')).toBeTruthy();
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: lofiId });
+      // The busy mark cleared: Use photos is offered (enabled) again.
+      expect((trayUi.getByRole('button', { name: 'Use photos' }) as HTMLButtonElement).disabled).toBe(false);
+
+      // Leg 2 — apply invoke throws AFTER landing backend-side: the real
+      // apply switches to photos, then the follow-up failure throws. The
+      // catch's refreshLive reads photo_api, so NO error may be shown over
+      // the successful switch (and the tray shows photos again).
+      //
+      // NON-VACUOUS stale-local-state pin: the real apply also updates the
+      // LOCAL store to photo_api, which would let the catch pass its
+      // landed check even if the refreshLive re-read were deleted (the
+      // fresh local state alone would look landed). So after the real
+      // apply lands backend-side, the stub locally REVERTS the monitor to
+      // the workshop source and flushes any event-driven refreshes — at
+      // catch time local state is stale (video shown locally) while the
+      // backend is on photos (proven by a direct monitors_list read).
+      // Only the catch's refreshLive re-read can then see photo_api:
+      // deleting it surfaces the error and fails this leg.
+      await act(async () => {
+        useAppStore.setState({
+          applyMonitorSource: async (monitorId, source) => {
+            await realApply(monitorId, source);
+            // Let any wallpaper://changed-driven refresh settle, then
+            // force the local snapshot stale while the backend stays
+            // landed on photos.
+            await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+            const backendMonitors = await invoke<Array<{ monitorId: string; activeSource: { kind: string } }>>('monitors_list');
+            expect(backendMonitors.find((m) => m.monitorId === monitorId)?.activeSource.kind).toBe('photo_api');
+            useAppStore.setState((s) => ({
+              monitors: s.monitors.map((m) => (m.monitorId === monitorId
+                ? { ...m, activeSource: { kind: 'workshop', wallpaperId: lofiId } as never }
+                : m)),
+            }));
+            // At throw time: local stale (workshop), backend landed (photo_api).
+            expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: lofiId });
+            throw new Error('apply landed but follow-up failed');
+          },
+        });
+      });
+      await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Use photos' })); });
+      await vi.waitFor(() => expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy());
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'photo_api' });
+      expect(trayUi.queryByText(/apply landed but follow-up failed/)).toBeNull();
+      expect(trayUi.queryByText('Lo-fi Train Window')).toBeNull();
+    } finally {
+      useAppStore.setState({ applyMonitorSource: realApply });
+      await act(async () => { await realApply('DISPLAY-1', before); });
+    }
   });
 });

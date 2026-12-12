@@ -2,7 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- DepotDownloader uses the .NET JIT when Tauri signs its sidecar with hardened runtime. -->
+	<!--
+		DepotDownloader uses the .NET JIT when Tauri signs its sidecar with the
+		hardened runtime, so allow-jit + disable-library-validation below are
+		for the sidecar. Tauri's MacConfig exposes a single `entitlements`
+		file applied to the whole app bundle (main binary AND sidecars) — the
+		config schema has no per-binary/sidecar entitlements key — so these
+		are necessarily also present on the hardened main app. Splitting them
+		would need a post-bundle re-sign of the sidecar inside the sealed
+		.app (plus re-signing the app to reseal it), which the bundler does
+		not support; until it does, this one plist is the only correct shape.
+	-->
 	<key>com.apple.security.cs.allow-jit</key>
 	<true/>
 	<key>com.apple.security.cs.disable-library-validation</key>

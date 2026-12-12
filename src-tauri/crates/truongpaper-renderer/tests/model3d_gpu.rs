@@ -122,11 +122,13 @@ fn render(depth_test: bool) -> Option<([u8; 4], [u8; 4])> {
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let vp = Mat4::perspective_rh(60f32.to_radians(), 1.0, 0.1, 100.0)
-        * Mat4::look_at_rh(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, Vec3::Y);
+    let capture = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, Vec3::Y);
+    let vp = Mat4::perspective_rh(60f32.to_radians(), 1.0, 0.1, 100.0) * capture;
     let frame = |model: Mat4, tint: Vec4| ModelFrame {
         mvp: vp * model,
         model,
+        view: capture,
+        capture: Mat4::IDENTITY,
         tint,
         ambient: Vec3::ONE,
         light_dir: DEFAULT_LIGHT_DIR,
@@ -159,17 +161,26 @@ fn render(depth_test: bool) -> Option<([u8; 4], [u8; 4])> {
         });
     }
     res.begin_frame();
-    res.draw(
+    // Stable per-texture identity (the texture owner's own address), as
+    // `draw_sized_with_color_identity` expects — not the view wrapper's.
+    let color_identity = &target as *const wgpu::Texture as usize;
+    res.draw_sized_with_color_identity(
+        &device,
         &queue,
         &mut encoder,
         &view,
+        (SIZE, SIZE),
+        color_identity,
         &near,
         &frame(near_m, Vec4::new(0.0, 1.0, 0.0, 1.0)),
     );
-    res.draw(
+    res.draw_sized_with_color_identity(
+        &device,
         &queue,
         &mut encoder,
         &view,
+        (SIZE, SIZE),
+        color_identity,
         &far,
         &frame(far_m, Vec4::new(1.0, 0.0, 0.0, 1.0)),
     );

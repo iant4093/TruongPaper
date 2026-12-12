@@ -61,8 +61,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.94.0
         with:
+          toolchain: '1.94.0'
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -85,6 +86,9 @@ jobs:
 
       - name: Rust format and lint
         # Both OSes: most Windows code is behind cfg(windows) and is only linted here.
+        # shell: bash so a failing `cargo fmt --check` fails the step under
+        # `set -e` semantics; under pwsh a later passing clippy would mask it.
+        shell: bash
         working-directory: src-tauri
         # Pinned so a new stable release cannot add lints that fail unrelated changes.
         # Raise it on purpose after running clippy with the new version locally.
@@ -104,7 +108,12 @@ jobs:
           TRUONGPAPER_SMOKE_PROBE: "1"
         run: cargo run --example wallpaper_smoke
 
-      - name: Build installers
+      # Signing secrets are never exposed to pull_request runs (including forks,
+      # where GitHub withholds them, and same-repo PRs). PRs build unsigned
+      # installers; pushes to main and manual workflow_dispatch (tag-style
+      # releases) keep the signed path below.
+      - name: Build installers (signed updater archives)
+        if: github.event_name != 'pull_request'
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -112,10 +121,26 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           BUNDLES: ${{ matrix.bundles }}
         run: |
-          # Signed updater archives need the private key (absent on fork PRs).
-          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then updater=true; else updater=false; fi
+          # Signed updater archives need the private key. On a non-PR run
+          # (push to main / workflow_dispatch) its absence must fail the job:
+          # silently building unsigned produces unpublishable artifacts that
+          # look like a successful release build.
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is not set on a non-pull-request run; refusing to build unsigned updater artifacts."
+            exit 1
+          fi
           npx tauri build --bundles "$BUNDLES" \
-            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":$updater}}"
+            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":true}}"
+
+      - name: Build installers (unsigned, pull request)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          npx tauri build --bundles "$BUNDLES" \
+            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":false}}"
 
       - name: Verify bundled Steam downloader starts
         run: node scripts/verify-depotdownloader.mjs
@@ -169,10 +194,28 @@ jobs:
       - name: Release notes from commit messages
         shell: bash
         run: |
-          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+          # Rerun-safe: GITHUB_RUN_NUMBER is unchanged on a rerun, so a
+          # partially-completed publish may already have created v<version>.
+          # Exclude that current tag from the previous-tag lookup, otherwise
+          # the tag just created (pointing at this same SHA) becomes "prev",
+          # the range is empty, and a retry would rewrite the notes to
+          # "Maintenance release" instead of the real changelog.
+          base=$(node -p "require('./src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
+          version="${base}.${GITHUB_RUN_NUMBER}"
+          prev=$(git describe --tags --abbrev=0 --match 'v*' --exclude "v${version}" HEAD 2>/dev/null || true)
           range="${prev:+$prev..}HEAD"
-          git log "$range" --no-merges --pretty='- %s' -n 60 \
-            | grep -viE '^- (merge|wip|bump version)\b' > release-notes.txt || true
+          # Capture git output first so a genuine git failure fails the job;
+          # grep exit 1 (no kept lines) is the only tolerated non-zero there.
+          if ! git log "$range" --no-merges --pretty='- %s' -n 60 > release-notes.raw.txt; then
+            echo "::error::git log failed for range $range"
+            exit 1
+          fi
+          grep_status=0
+          grep -viE '^- (merge|wip|bump version)\b' release-notes.raw.txt > release-notes.txt || grep_status=$?
+          if [ "$grep_status" -gt 1 ]; then
+            echo "::error::filtering release notes failed (grep exit $grep_status)"
+            exit 1
+          fi
           [ -s release-notes.txt ] || echo "- Maintenance release" > release-notes.txt
           {
             echo "## What's new"
@@ -220,9 +263,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v${VERSION}" release-assets/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "TruongPaper ${VERSION}" \
-            --notes-file release-body.md \
-            --latest
+          # Idempotent publish: on a rerun after a partial publish the
+          # v<version> release may already exist (same GITHUB_RUN_NUMBER),
+          # and `gh release create` would fail "already exists". Reuse it:
+          # clobber-upload this run's assets and refresh title/notes/latest
+          # so a retry completes the original release instead of failing.
+          # `gh release create` uploads assets into a DRAFT and only then
+          # publishes it, so a publish killed mid-upload leaves an orphan
+          # draft; the edit path must pass --draft=false (publish the draft,
+          # per `gh release edit --help`) alongside --latest, otherwise the
+          # draft can never become latest and its links stay stale.
+          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release v${VERSION} already exists (rerun after partial publish); reusing it with --clobber upload."
+            gh release upload "v${VERSION}" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+            gh release edit "v${VERSION}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "TruongPaper ${VERSION}" \
+              --notes-file release-body.md \
+              --draft=false \
+              --latest
+          else
+            gh release create "v${VERSION}" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "TruongPaper ${VERSION}" \
+              --notes-file release-body.md \
+              --latest
+          fi

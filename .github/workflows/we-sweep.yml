@@ -37,9 +37,9 @@ jobs:
           B=src-tauri/target/release/examples/zz_sweep
           C=$RUNNER_TEMP/corpus
           mkdir -p $C
-          $B $C 60 8 subs Scene 200 || true
-          $B $C 30 4 trend Scene 200 7 || true
-          $B $C 20 4 top Scene 200 365 || true
+          $B $C 100 12 subs Scene 200 || true
+          $B $C 30 6 top Scene 200 365 || true
+          $B $C 20 4 top Scene 200 30 || true
           $B $C 20 4 subs Video 200 || true
           $B $C 20 4 subs Web 100 || true
           du -sh $C; ls $C | wc -l

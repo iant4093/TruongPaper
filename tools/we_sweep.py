@@ -101,8 +101,25 @@ for d in sorted(p for p in corpus.iterdir() if p.is_dir()):
             else:
                 diff, std, thumb = similarity(png, preview)
                 row["diff"], row["stddev"] = diff, std
-                if thumb: thumb.save(out / "thumbs" / f"{d.name}.jpg", quality=70)
+                if thumb:
+                    thumb.save(out / "thumbs" / f"{d.name}.jpg", quality=70)
+                    import base64, io
+                    buf = io.BytesIO(); thumb.resize((480, 135)).save(buf, "JPEG", quality=60)
+                    print("THUMB", d.name, base64.b64encode(buf.getvalue()).decode())
                 row["status"] = "blank" if std is not None and std < 2 else "rendered"
+                if row["status"] == "blank":
+                    q = subprocess.run([str(probe), str(d), str(core), str(png) + ".nofx.png", "60"], env=dict(env, PROBE_LIST="1", PROBE_NOFX="1"), capture_output=True, text=True, timeout=300)
+                    print("BLANKDEBUG", d.name, q.stderr[-6000:])
+                    if Path(str(png) + ".nofx.png").exists():
+                        print("BLANKNOFX std", sum(ImageStat.Stat(Image.open(str(png) + ".nofx.png").convert("RGB")).stddev) / 3)
+                for w in row["warnings"]:
+                    m = re.search(r"parse error in workshop/\d+/effects/([\w-]+)", w)
+                    if m:
+                        files = read_files(d)
+                        for name, data in files.items():
+                            if f"/{m.group(1)}" in name and name.endswith((".frag", ".vert", ".json")):
+                                print("EFFECTSRC", d.name, name, data[:8000].decode("utf-8", "replace"))
+                        print("ERRFULL", w)
                 png.unlink()
         except subprocess.TimeoutExpired:
             row["status"] = "timeout"

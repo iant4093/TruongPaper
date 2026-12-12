@@ -489,6 +489,78 @@ fn validated_import_dest(local_root: &Path, folder: &str) -> Option<PathBuf> {
     Some(dest)
 }
 
+/// Rollback copies for a failed install swap, in restore order: the
+/// copy moved aside from the current destination (primary) and any
+/// pre-existing stranded `.previous` copy kept untouched at the
+/// canonical aside path. When both exist, whichever predecessor
+/// actually validates (`finish`) goes first — a crashed earlier install
+/// leaves a BROKEN dest (primary) beside the only GOOD copy stranded
+/// at `.previous`, while a stale aside from a completed install sits
+/// beside a VALID dest — so validity, not position, picks the restore
+/// source. Falls back to primary-first when neither validates.
+fn rollback_candidates(
+    primary: Option<PathBuf>,
+    stranded: Option<PathBuf>,
+    folder: &str,
+) -> Vec<PathBuf> {
+    match (primary, stranded) {
+        (Some(a), Some(b)) if a != b => {
+            if finish(&a, folder).is_ok() {
+                vec![a, b]
+            } else if finish(&b, folder).is_ok() {
+                vec![b, a]
+            } else {
+                vec![a, b]
+            }
+        }
+        (Some(a), _) => vec![a],
+        (None, Some(b)) => vec![b],
+        (None, None) => Vec::new(),
+    }
+}
+
+/// Restores a rollback copy onto `dest` after a failed swap: optionally
+/// removes the broken new copy at `dest` first, then renames the first
+/// candidate (in [`rollback_candidates`] order) that lands, deleting
+/// any remaining candidates behind the restored one. Returns true when
+/// `dest` holds a restored predecessor (or, with no candidates, when
+/// the broken copy was removed / there was nothing to restore).
+/// `what` prefixes the failure warnings ("import failed", "import
+/// failed validation").
+fn restore_rollback(
+    dest: &Path,
+    candidates: &[PathBuf],
+    remove_dest_first: bool,
+    what: &str,
+) -> bool {
+    if remove_dest_first {
+        if let Err(err) = remove_entry_tree(dest) {
+            tracing::warn!(
+                "{what} and removing the broken new copy {} also failed: {err}",
+                dest.display()
+            );
+            return false;
+        }
+    }
+    for (idx, candidate) in candidates.iter().enumerate() {
+        match fs::rename(candidate, dest) {
+            Ok(()) => {
+                for other in candidates.iter().skip(idx + 1) {
+                    let _ = remove_entry_tree(other);
+                }
+                return true;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "{what} and restoring the previous copy {} also failed: {err}",
+                    candidate.display()
+                );
+            }
+        }
+    }
+    candidates.is_empty()
+}
+
 fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<DiscoveredWorkshopWallpaper> {
     let _guard = install_lock().lock();
     let Some(dest) = validated_import_dest(local_root, folder) else {
@@ -518,27 +590,53 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
     // aside: without it, a crash mid-swap could not be told apart from a
     // user deletion, and the aside copy must never be stranded unmarked.
     let mut marker_written = false;
+    let aside = local_root.join(format!(".{folder}.previous"));
+    // Temp slot for the CURRENT dest when a `.previous` copy already sits
+    // at the canonical aside path (a crashed earlier install left the
+    // pair behind: broken dest + the only good copy at `aside`). The
+    // current dest must NOT be renamed onto `aside` — that used to
+    // require deleting the stranded copy BEFORE the replacement was
+    // validated, losing the only good copy when this install then
+    // failed. Instead the stranded copy stays untouched at `aside`
+    // (where `scan_local_root` recovery expects it), the current dest
+    // moves to this temp slot, and both are deleted only after the new
+    // copy validates; a failure restores whichever predecessor
+    // validates (`rollback_candidates`).
+    let aside_new = local_root.join(format!(".{folder}.previous.new"));
+    let mut stranded_aside: Option<PathBuf> = None;
     let previous = if dest.exists() {
         write_marker_no_follow(&marker).context(
             "Could not mark the import in progress; the previous copy was left untouched",
         )?;
         marker_written = true;
-        let aside = local_root.join(format!(".{folder}.previous"));
-        // Unlink a non-directory aside too (planted file/FIFO/link):
-        // `remove_dir_all` alone left it occupying the path and every
-        // `rename(dest, aside)` below failed permanently.
-        let _ = remove_entry_tree(&aside);
-        if let Err(err) = fs::rename(&dest, &aside) {
-            // The destination was never moved aside, so the crash marker
-            // must not survive: recovery would otherwise resurrect the stale
-            // `.previous` if the user later deletes dest on purpose. Dest is
-            // untouched; clear OUR marker before failing.
-            let _ = remove_marker_path(&marker);
+        let stranded_present = fs::symlink_metadata(&aside).is_ok();
+        let dest_aside = if stranded_present {
+            stranded_aside = Some(aside.clone());
+            aside_new.clone()
+        } else {
+            aside.clone()
+        };
+        if stranded_present {
+            // Clear only the temp slot (a stale predecessor copy from a
+            // crashed swap): the canonical stranded copy and dest itself
+            // are the recovery-relevant copies and stay put.
+            let _ = remove_entry_tree(&dest_aside);
+        }
+        if let Err(err) = fs::rename(&dest, &dest_aside) {
+            // Dest was never moved aside. Clear our marker only when there
+            // is no stranded copy: with one, the marker must survive so
+            // the next scan can restore it over a broken dest (existing
+            // recovery semantics) instead of stranding it unmarked.
+            // Without one, a surviving marker would resurrect a stale
+            // `.previous` if the user later deletes dest on purpose.
+            if stranded_aside.is_none() {
+                let _ = remove_marker_path(&marker);
+            }
             return Err(err).context(
                 "Could not replace the earlier import. If it is on screen, switch to another wallpaper and import again",
             );
         }
-        Some(aside)
+        Some(dest_aside)
     } else {
         // Dest absent, but a crashed prior swap may have left the
         // `.previous` + `.installing` pair behind with no scan since:
@@ -564,19 +662,12 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
         // restore actually succeeded (or there was nothing to restore). On
         // restore failure the marker + `.previous` stay so the next
         // `scan_local_root` retries instead of discarding the only copy.
-        let restored = match &previous {
-            Some(aside) => match fs::rename(aside, &dest) {
-                Ok(()) => true,
-                Err(restore_err) => {
-                    tracing::warn!(
-                        "import failed and restoring the previous copy {} also failed: {restore_err}",
-                        aside.display()
-                    );
-                    false
-                }
-            },
-            None => true,
-        };
+        let restored = restore_rollback(
+            &dest,
+            &rollback_candidates(previous.clone(), stranded_aside.clone(), folder),
+            false,
+            "import failed",
+        );
         // Only OUR marker (written and checked above) may be cleared, and only
         // after a successful restore: a pre-existing marker from an earlier
         // interrupted install is crash evidence and stays for the next scan.
@@ -601,11 +692,24 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
             // second install's rename then fails spuriously (or deletes
             // the wrong aside copy). The guard drops at return, after
             // the deletion has finished.
-            if let Some(aside) = previous {
-                // A failed cleanup leaves a hidden `.previous` folder
-                // that the next scan retries (discarding it, since the
-                // validated destination is present).
-                if let Err(err) = remove_entry_tree(&aside) {
+            // Validated: every superseded predecessor copy goes — the
+            // aside the current dest vacated, any stranded `.previous`
+            // kept untouched through the swap, and any stale temp-slot
+            // copy. A failed cleanup leaves a hidden `.previous` folder
+            // that the next scan retries (discarding it, since the
+            // validated destination is present).
+            let mut superseded: Vec<PathBuf> = Vec::new();
+            if let Some(aside) = &previous {
+                superseded.push(aside.clone());
+            }
+            if let Some(aside) = &stranded_aside {
+                superseded.push(aside.clone());
+            }
+            if !superseded.contains(&aside_new) {
+                superseded.push(aside_new.clone());
+            }
+            for aside in &superseded {
+                if let Err(err) = remove_entry_tree(aside) {
                     tracing::warn!(
                         "import installed but removing the previous copy {} failed: {err}",
                         aside.display()
@@ -620,37 +724,12 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
             // no previous copy, after the broken copy is removed). On
             // restore failure the marker + `.previous` stay so the next
             // `scan_local_root` retries the restore.
-            let restored = match &previous {
-                Some(aside) => match remove_entry_tree(&dest) {
-                    Ok(()) => match fs::rename(aside, &dest) {
-                        Ok(()) => true,
-                        Err(restore_err) => {
-                            tracing::warn!(
-                                "import failed validation and restoring the previous copy {} also failed: {restore_err}",
-                                aside.display()
-                            );
-                            false
-                        }
-                    },
-                    Err(remove_err) => {
-                        tracing::warn!(
-                            "import failed validation and removing the broken new copy {} also failed: {remove_err}",
-                            dest.display()
-                        );
-                        false
-                    }
-                },
-                None => match remove_entry_tree(&dest) {
-                    Ok(()) => true,
-                    Err(remove_err) => {
-                        tracing::warn!(
-                            "import failed validation and removing the broken new copy {} also failed: {remove_err}",
-                            dest.display()
-                        );
-                        false
-                    }
-                },
-            };
+            let restored = restore_rollback(
+                &dest,
+                &rollback_candidates(previous.clone(), stranded_aside.clone(), folder),
+                true,
+                "import failed validation",
+            );
             if restored && marker_written {
                 let _ = remove_marker_path(&marker);
             }
@@ -1706,6 +1785,61 @@ mod tests {
             fs::symlink_metadata(&marker).is_err(),
             "marker is cleared after a successful install"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn round27_stranded_previous_survives_failing_reimport() {
+        // Crashed-earlier state: broken dest + marked `.previous` holding
+        // the only good copy. A failing re-import must not delete the
+        // stranded aside before the replacement validates — it restores
+        // the good copy onto dest instead of losing it.
+        let base = tmp("strandedprev");
+        let root = base.join("local");
+        let folder = "item-s";
+        let dest = root.join(folder);
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("project.json"), "not json").unwrap();
+        let aside = root.join(".item-s.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        fs::write(root.join(".item-s.installing"), b"installing").unwrap();
+        let staging_item = base.join("staging").join("item");
+        fs::create_dir_all(&staging_item).unwrap();
+        fs::write(staging_item.join("project.json"), "also not json").unwrap();
+        assert!(install(&staging_item, &root, folder).is_err());
+        let restored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dest.join("project.json")).unwrap()).unwrap();
+        assert_eq!(
+            restored["title"], "Old",
+            "stranded good copy restored, not lost"
+        );
+        assert!(!aside.exists(), "restored aside consumed onto dest");
+        assert!(
+            !root.join(".item-s.previous.new").exists(),
+            "temp aside slot cleaned after restore"
+        );
+        assert!(
+            !root.join(".item-s.installing").exists(),
+            "marker cleared after a successful restore"
+        );
+        // A subsequent VALID re-import over the restored copy succeeds
+        // and leaves neither aside behind.
+        let staging2 = base.join("staging2").join("item");
+        fs::create_dir_all(&staging2).unwrap();
+        fs::write(
+            staging2.join("project.json"),
+            r#"{"title":"New","type":"scene"}"#,
+        )
+        .unwrap();
+        let found = install(&staging2, &root, folder).unwrap();
+        assert_eq!(found.title, "New");
+        assert!(!aside.exists());
+        assert!(!root.join(".item-s.previous.new").exists());
         let _ = fs::remove_dir_all(&base);
     }
 

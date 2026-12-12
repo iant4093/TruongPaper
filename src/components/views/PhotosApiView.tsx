@@ -494,6 +494,15 @@ export const PhotosApiView: React.FC = () => {
       // when the restore re-inserts the album). Throwing here routes the
       // reason through this action's error toast, like saveSettings.
       if (isBackupImporting()) {
+        // Consume/clear the settle-focus record SYNCHRONOUSLY before
+        // throwing: this gate throws in the same tick as the pending
+        // increment above, so the decrement in `finally` batches into the
+        // same commit (pending never renders true) and the settle effect
+        // never runs for this action — a surviving key would be consumed
+        // by a LATER unrelated settle and steal focus to this stale
+        // control. Clearing here (the record this initiation just made)
+        // removes it before any later settle can see it.
+        settleFocusKeyRef.current = null;
         throw new Error('A backup is being restored — wait for it to finish before changing photos');
       }
       await action();
@@ -551,6 +560,9 @@ export const PhotosApiView: React.FC = () => {
     setPendingActions((n) => n + 1);
     try {
       if (isBackupImporting()) {
+        // Same synchronous-throw settle-key hazard as runPhotoAction: clear
+        // the record here, before the batched increment/decrement commit.
+        settleFocusKeyRef.current = null;
         throw new Error('A backup is being restored — wait for it to finish before changing photos');
       }
       await setCacheLimit(value);
@@ -1040,6 +1052,15 @@ export const PhotosApiView: React.FC = () => {
         </button>
       </form>
       {albumMsg && <div role="alert" style={{ fontSize: 12, color: 'var(--danger-text)', marginBottom: 8 }}>{albumMsg}</div>}
+      {/* Failed-load banner for every non-Albums mode, ABOVE the grid: in the
+          ternary below the non-empty cached list took the grid branch and
+          masked the failure entirely (the Photo source card banner is
+          Albums-gated). Albums mode keeps its single banner there, so this
+          one is gated to the other modes — exactly one banner in all modes,
+          and the cached grid still shows under it. */}
+      {albumsLoadState === 'failed' && mode !== 'albums' && (
+        <p className="saved-album-hint" role="alert">Your saved albums could not be loaded. <button type="button" className="button" data-settle-key="saved-albums-retry" disabled={photoActionPending || albumSubmitting} onClick={() => { unmountFocusKeyRef.current = 'saved-albums-retry'; setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button></p>
+      )}
       {savedAlbums.length ? <div style={cardGrid}>
         {savedAlbums.map((album) => (
           <div key={album.albumSlug} className="card" style={{ padding: 12 }}>
@@ -1078,12 +1099,11 @@ export const PhotosApiView: React.FC = () => {
             </div>
           </div>
         ))}
-      </div> : albumsLoadState === 'failed' && mode !== 'albums'
-        ? <p className="saved-album-hint" role="alert">Your saved albums could not be loaded. <button type="button" className="button" data-settle-key="saved-albums-retry" disabled={photoActionPending || albumSubmitting} onClick={() => { unmountFocusKeyRef.current = 'saved-albums-retry'; setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button></p>
-        : albumsLoadState === 'failed'
-          // Albums mode already shows this same failed-load alert + Retry in
-          // the Photo source card above — dedupe to that one banner here
-          // (and don't fall through to the "Loading…" hint below).
+      </div> : albumsLoadState === 'failed'
+          // The failed-load banner already rendered above (Albums mode: the
+          // Photo source card banner; other modes: the alert above the
+          // grid) — dedupe to that one banner here (and don't fall through
+          // to the "Loading…" hint below).
           ? null
         : albumsConfirmed
           ? <p className="saved-album-hint">No saved albums yet.</p>

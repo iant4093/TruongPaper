@@ -254,13 +254,30 @@ function readingOrderOf(el: Element | null): number {
  *  decides — a wrapper's reading-order positions ALL its descendant stops
  *  (the wrapper is the reading-flow item), not just the wrapper itself.
  *  Falls back to the element's own (computed) reading-order. */
+/** Explicit reading-order of ONE element: inline declaration, else the
+ *  COMPUTED value when the engine reports a non-empty integer (a stylesheet
+ *  rule on a wrapper counts; an absent/empty computed value does not). */
+function explicitReadingOrderOf(el: Element | null): number | null {
+  if (!el) return null;
+  const inline = parseInlineIntegerDeclaration(el, 'reading-order');
+  if (inline !== null) return inline;
+  try {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingOrder?: string }).readingOrder;
+      const value = raw ? stripImportantPriority(raw) : raw;
+      if (value && /^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
+    }
+  } catch { /* no computed value */ }
+  return null;
+}
+
 function effectiveReadingOrderOf(el: Element | null, scopeEl: Element | null): number {
   if (!el) return 0;
   let node: Element | null = el;
   const seen = new Set<Element>();
   while (node && node !== scopeEl && !seen.has(node)) {
     seen.add(node);
-    const explicit = parseInlineIntegerDeclaration(node, 'reading-order');
+    const explicit = explicitReadingOrderOf(node);
     if (explicit !== null) return explicit;
     node = composedParent(node);
   }
@@ -625,6 +642,23 @@ function isModalDialogStop(node: Element): boolean {
   return false;
 }
 
+/** The topmost still-open modal scope's dialog element, by ESCAPE-STACK
+ *  order (the actual top layer) — not flat DOM order, where a later-in-DOM
+ *  lower modal (portaled under the real top) would win and misjudge the
+ *  real top as inert (no tabbables). Null when no scope is open. */
+function topmostModalDialogElementFromStack(): Element | null {
+  try {
+    const order = escapeLayerOrder();
+    let bestAt = -1;
+    let best: { dialogRef: RefObject<HTMLElement | null> } | null = null;
+    for (const scope of openModalScopes) {
+      const at = scope.token ? order.indexOf(scope.token) : -1;
+      if (at > bestAt) { bestAt = at; best = scope; }
+    }
+    return best?.dialogRef.current ?? null;
+  } catch { return null; }
+}
+
 /** Flat-tree inert check: `closest('[inert]')` stops at shadow boundaries, so walk
  *  composed ancestors (slots/hosts). Only the TOPMOST modal dialog escapes
  *  ancestor inert: an inert ancestor BELOW the first modal stop (inside the
@@ -651,9 +685,12 @@ function hasInertAncestorOrSelf(el: Element): boolean {
   }
   if (inertBeforeModal) return true;
   if (modalStops.length === 0 || !inertAfterModal) return false;
-  // The document's topmost modal dialog: the last modal stop in flat-tree
-  // order. Only when it is this element's NEAREST modal ancestor does the
-  // inert above it not apply.
+  // The topmost modal dialog from the escape-layer stack (actual top), not
+  // the last aria-modal in flat DOM order (a hidden/later lower modal would
+  // win there and misjudge the real top as inert). Only when it is this
+  // element's NEAREST modal ancestor does the inert above it not apply.
+  const stackTop = topmostModalDialogElementFromStack();
+  if (stackTop) return modalStops[0] !== stackTop;
   let topmost: Element | null = null;
   try {
     const rootEl = el.ownerDocument?.documentElement;
@@ -984,7 +1021,13 @@ function isProgrammaticallyFocusable(el: HTMLElement | null | undefined): el is 
     // -1 for summary / contenteditable / media-with-controls).
     if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'IFRAME') return true;
     if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) return true;
-    if (tag === 'SUMMARY') return true;
+    if (tag === 'SUMMARY') {
+      // Only the FIRST summary of a details is focusable; a later/orphan
+      // summary's focus() no-ops and must not count as a restore target.
+      const parent = el.parentElement;
+      return !!parent && parent.tagName === 'DETAILS'
+        && [...parent.children].find((child) => child.tagName === 'SUMMARY') === el;
+    }
     if ((tag === 'AUDIO' || tag === 'VIDEO') && el.hasAttribute('controls')) return true;
     if (el.getAttribute('contenteditable') !== null && isEditingHost(el)) return true;
   } catch { return false; }
@@ -1526,6 +1569,34 @@ function escapeBatchComparator(batch: PendingEscapeLayer[]): (a: PendingEscapeLa
     if (prev === undefined || entry.seq < prev) groupFirstSeq.set(root, entry.seq);
   }
   const groups = [...groupFirstSeq.entries()].sort((x, y) => x[1] - y[1]).map(([root]) => root);
+  // Order groups by COMPOSED-TREE ANCESTRY, not first-seq: a same-commit
+  // nested child queues before its parent (child-first effects), so seq
+  // order put the child group BELOW the parent and Escape closed the
+  // parent. Depth = number of OTHER groups whose element composed-contains
+  // one of this group's elements (shadow host inside the parent dialog puts
+  // the child group strictly deeper); ties fall back to first seq.
+  const membersByGroup = new Map<Node | null, Element[]>();
+  for (const entry of batch) {
+    const el = entry.dialogRef.current;
+    if (!el) continue;
+    const r = rootOf.get(entry) ?? null;
+    const arr = membersByGroup.get(r) ?? [];
+    arr.push(el);
+    membersByGroup.set(r, arr);
+  }
+  const groupDepth = new Map<Node | null, number>();
+  for (const root of groups) {
+    const mine = membersByGroup.get(root) ?? [];
+    let depth = 0;
+    for (const other of groups) {
+      if (other === root) continue;
+      const others = membersByGroup.get(other) ?? [];
+      if (mine.some((m) => others.some((o) => o !== m && composedContains(o, m)))) depth += 1;
+    }
+    groupDepth.set(root, depth);
+  }
+  groups.sort((a, b) => ((groupDepth.get(a) ?? 0) - (groupDepth.get(b) ?? 0))
+    || ((groupFirstSeq.get(a) ?? Number.POSITIVE_INFINITY) - (groupFirstSeq.get(b) ?? Number.POSITIVE_INFINITY)));
   const groupIndex = new Map<Node | null, number>(groups.map((root, i) => [root, i]));
   // Flat-tree position per element, computed once per tree root and
   // SCOPED PER GROUP: within one root this is a total order, so no
@@ -1689,6 +1760,16 @@ export function useModalFocus(
       const target = event.target;
       const dialog = dialogRef.current;
       if (dialog && target instanceof Element && composedContains(dialog, target)) {
+        // Ignore focus inside a DESCENDANT scope: that focus is the child's
+        // lastFocused, not this scope's. Recording it here made a child
+        // exit-animation close restore to the exiting element, whose
+        // unmount then dropped focus to <body>.
+        for (const other of openModalScopes) {
+          if (other === scopeRecord) continue;
+          const otherDialog = other.dialogRef.current;
+          if (otherDialog && otherDialog !== dialog
+            && composedContains(dialog, otherDialog) && composedContains(otherDialog, target)) return;
+        }
         scopeRecord.lastFocused = target as HTMLElement;
       }
     };
@@ -2108,9 +2189,15 @@ export function useModalFocus(
         const prevUsable = !!prev?.isConnected && prev !== document.body && prev !== document.documentElement
           && (!topRemaining || (!!topDialog && composedContains(topDialog, prev)))
           && (!topRemaining || focusableNow(prev));
+        // prevUsable is trusted only with LANDED verification (like the
+        // candidates below): a focus() that silently no-ops (e.g. a
+        // non-first summary) must fall through to the in-scope candidates.
+        let prevLanded = false;
         if (prevUsable && prev) {
-          prev.focus();
-        } else if (topRemaining && topDialog) {
+          try { prev.focus(); } catch { /* fall through to candidates */ }
+          try { prevLanded = deepActiveElement(document) === prev || document.activeElement === prev; } catch { prevLanded = false; }
+        }
+        if (!prevLanded && topRemaining && topDialog) {
           const usable = (el: HTMLElement | null | undefined): el is HTMLElement =>
             !!el && el.isConnected && composedContains(topDialog, el) && focusableNow(el);
           // Each candidate is read/gated in its OWN try, and the tabbable
@@ -2141,8 +2228,19 @@ export function useModalFocus(
             const activeNow = deepActiveElement(document);
             if (activeNow === candidate || document.activeElement === candidate) { landed = candidate; break; }
           }
-          if (!landed && prev?.isConnected && prev !== document.body && prev !== document.documentElement) prev.focus();
-        } else if (prev?.isConnected) {
+          if (!landed) {
+            // Last resort inside a still-open scope: focus prev ONLY if it
+            // is contained in the top scope — an unchecked prev.focus()
+            // here escapes the trap to wherever prev lives. Otherwise land
+            // on the first tabbable in the scope.
+            const prevInTop = !!prev?.isConnected && prev !== document.body && prev !== document.documentElement
+              && composedContains(topDialog, prev);
+            try {
+              if (prevInTop && prev) prev.focus();
+              else tabbableIn(topDialog)[0]?.focus();
+            } catch { /* nothing more to land on */ }
+          }
+        } else if (!prevLanded && prev?.isConnected) {
           prev.focus();
         }
       }

@@ -1126,6 +1126,19 @@ impl WallpaperHost {
         let _stash = self.clobbered_span_source.lock();
         let monitors = self.monitors.lock();
         let source = self.span_source.lock().clone();
+        let connected = self.connected_monitors.lock().clone();
+        Self::installed_routed_entry_from(source.as_deref(), &connected, &monitors, monitor_id)
+    }
+
+    /// [`Self::routed_entry_id`]'s decision over an already-snapshotted
+    /// span source / connected set / monitors map (see
+    /// [`Self::routed_group_entries`]).
+    fn installed_routed_entry_from(
+        source: Option<&str>,
+        connected: &[String],
+        monitors: &HashMap<String, MonitorRuntime>,
+        monitor_id: &str,
+    ) -> String {
         let Some(source) = source else {
             return monitor_id.to_string();
         };
@@ -1151,19 +1164,46 @@ impl WallpaperHost {
         // — the display draws its own runtime. An empty connected set
         // means retain has never run (unit tests, pre-priming): fall back
         // to the entry test alone.
-        let source_connected = {
-            let connected = self.connected_monitors.lock();
-            connected.is_empty() || connected.contains(&source)
-        };
+        let source_connected = connected.is_empty() || connected.iter().any(|id| id == source);
         let source_draws = source_connected
             && monitors
-                .get(&source)
+                .get(source)
                 .is_some_and(|rt| rt.active.span_eligible());
         if source_draws {
-            source
+            source.to_string()
         } else {
             monitor_id.to_string()
         }
+    }
+
+    /// [`Self::route_apply`]'s group attribution for a batch of candidates
+    /// (the scheduler's drain-time grouping, see
+    /// `crate::scheduler`'s routed groups), computed from one atomic
+    /// snapshot: a single stash -> monitors hold copies the span source,
+    /// the connected set and the monitors map, and every candidate is
+    /// partitioned from that copy. Sampling each candidate with separate
+    /// `routed_entry_id` / `route_apply` calls let a span publish land
+    /// mid-batch and partition siblings inconsistently (an omitted
+    /// sibling's manual apply then overwritten by the rotation planned
+    /// for the group it was sampled out of).
+    pub fn routed_group_entries(&self, candidates: &[String]) -> HashMap<String, String> {
+        let _stash = self.clobbered_span_source.lock();
+        let monitors = self.monitors.lock();
+        let source = self.span_source.lock().clone();
+        let connected = self.connected_monitors.lock().clone();
+        candidates
+            .iter()
+            .map(|id| {
+                let installed =
+                    Self::installed_routed_entry_from(source.as_deref(), &connected, &monitors, id);
+                let routed = if installed != *id {
+                    installed
+                } else {
+                    Self::route_apply_from(source.as_deref(), &connected, &monitors, id, true)
+                };
+                (id.clone(), routed)
+            })
+            .collect()
     }
 
     /// [`Self::route_apply`] against an already-locked monitors map. Callers
@@ -1178,10 +1218,29 @@ impl WallpaperHost {
         monitors: &HashMap<String, MonitorRuntime>,
     ) -> String {
         let source = self.span_source.lock().clone();
+        let connected = self.connected_monitors.lock().clone();
+        Self::route_apply_from(
+            source.as_deref(),
+            &connected,
+            monitors,
+            target,
+            incoming_is_gpu,
+        )
+    }
+
+    /// [`Self::route_apply_locked`]'s decision over an already-snapshotted
+    /// span source / connected set / monitors map.
+    fn route_apply_from(
+        source: Option<&str>,
+        connected: &[String],
+        monitors: &HashMap<String, MonitorRuntime>,
+        target: &str,
+        incoming_is_gpu: bool,
+    ) -> String {
         if !incoming_is_gpu {
             return target.to_string();
         }
-        let Some(source) = source.as_deref() else {
+        let Some(source) = source else {
             return target.to_string();
         };
         if source == target {
@@ -1207,10 +1266,7 @@ impl WallpaperHost {
         // `desktop_host::run_renderer`); an empty set means retain has
         // never run, in which case eligibility is kept (unit tests,
         // pre-priming applies).
-        let source_connected = {
-            let connected = self.connected_monitors.lock();
-            connected.is_empty() || connected.iter().any(|id| id == source)
-        };
+        let source_connected = connected.is_empty() || connected.iter().any(|id| id == source);
         let entry_eligible = match monitors.get(source) {
             Some(rt) => !matches!(
                 rt.active,
@@ -1298,12 +1354,22 @@ impl WallpaperHost {
     /// `written` onto a target, landing the old fit/zoom/grading next to the
     /// target's live-updated adjustments: a hybrid snapshot inconsistent with
     /// either. Refresh the updated fields on every snapshot on any source
-    /// that references this wallpaper (`wallpaper_id` match, like
-    /// `merge_scene_properties`' same-scene identity refresh), `written` and
-    /// `previous` alike, so guards down the chain compare the updated fields and
-    /// restores install them instead of reverting the live update. Snapshots of a
-    /// different wallpaper keep their fields: the restored entry shows that
-    /// wallpaper with its own uniforms/adjustments, not this update's.
+    /// that references this wallpaper, `written` and `previous` alike, so guards
+    /// down the chain compare the updated fields and restores install them
+    /// instead of reverting the live update. Snapshots of a different wallpaper
+    /// keep their fields: the restored entry shows that wallpaper with its own
+    /// uniforms/adjustments, not this update's.
+    ///
+    /// The reference is keyed on the *landed* runtime id of the affected
+    /// monitor (see `MonitorRuntime::shows_wallpaper_live`, which the live
+    /// mutators matched on): during the routed `set_source` -> landing window
+    /// `pre.wallpaper_id` names the *incoming* wallpaper (or `None` for a
+    /// pending photo) while the old runtime is still the live one, so keying
+    /// on it missed the `previous` snapshot naming the live wallpaper (whose
+    /// later restore reverted the just-applied update) and matched unrelated
+    /// `None`-id pending-photo snapshots instead. A snapshot is matched by
+    /// the `wallpaper_id` it installs; an affected monitor with no landed id
+    /// (a `None`-id window) is skipped.
     ///
     /// `update_adjustments` selects which fields moved: the adjustments mutator
     /// sets both `adjustments` and `uniforms`; the uniforms mutator sets only
@@ -1318,6 +1384,15 @@ impl WallpaperHost {
             return;
         }
         for (_source_id, pre, post) in affected {
+            // Landed id of the live runtime, like `shows_wallpaper_live`'s
+            // stamp check: `pre.wallpaper_id` may name the pending incoming
+            // wallpaper (or `None` for a pending photo) while the landed
+            // runtime is still the live one. No landed id (`None`-id
+            // window): skip — matching on `None` refreshed unrelated
+            // pending-photo snapshots.
+            let Some(landed_id) = pre.runtime_wallpaper_id.clone() else {
+                continue;
+            };
             // Every snapshot referencing the updated wallpaper, on *any*
             // source — not only entries keyed by an affected (still-showing)
             // source. A landed-deferred entry under a source that has since
@@ -1330,7 +1405,7 @@ impl WallpaperHost {
             // routed write), and copying the live entry's whole uniforms
             // clobbered them with the source's mode.
             for entry in stash.values_mut() {
-                if entry.written.wallpaper_id == pre.wallpaper_id {
+                if entry.written.wallpaper_id.as_deref() == Some(landed_id.as_str()) {
                     let own_mode = entry.written.uniforms.transition_mode;
                     entry.written.uniforms = post.uniforms;
                     entry.written.uniforms.transition_mode = own_mode;
@@ -1339,7 +1414,7 @@ impl WallpaperHost {
                     }
                 }
                 if let Some(previous) = &mut entry.previous {
-                    if previous.wallpaper_id == pre.wallpaper_id {
+                    if previous.wallpaper_id.as_deref() == Some(landed_id.as_str()) {
                         let own_mode = previous.uniforms.transition_mode;
                         previous.uniforms = post.uniforms;
                         previous.uniforms.transition_mode = own_mode;
@@ -1556,7 +1631,15 @@ impl WallpaperHost {
         // guard. `previous` snapshots belong to the source and keep their fit.
         let (from_fit, to_fit, transition, fit_mode) = new_global_fit;
         for (key, entry) in stash.iter_mut() {
-            if affected.contains(&key.1) && affected.contains(&key.0) {
+            // Same `is_photo_snapshot` guard as the chain loop above: a
+            // superseded pending *scene* entry targeting a photo monitor
+            // must not take the photo globals into its `written`, or its
+            // later materialization onto the target installs the photo fit
+            // on the scene.
+            if affected.contains(&key.1)
+                && affected.contains(&key.0)
+                && entry.written.is_photo_snapshot()
+            {
                 entry.written.uniforms.from_fit_mode = from_fit;
                 entry.written.uniforms.to_fit_mode = to_fit;
                 entry.written.uniforms.transition_mode = transition;
@@ -3161,6 +3244,35 @@ impl WallpaperHost {
                     entry.written.transition_secs = secs;
                 }
             }
+            // Source-chain `previous` snapshots of this monitor likewise:
+            // a pending routed write against this source later restores its
+            // `previous` onto this monitor, so leaving the pre-change
+            // transition there reverted this direct change on landing.
+            // Propagating to a `previous` also propagates to the same-source
+            // `written` it was linked to (a predecessor's `written` equals
+            // its successor's `previous`): the cascade guard compares the
+            // whole snapshot including `transition_secs`, so updating only
+            // the `previous` half would strand the unwind at the
+            // predecessor. Snapshots are collected before mutating either.
+            let source_previous_before: Vec<SpanSourceSnapshot> = stash
+                .iter()
+                .filter(|((source, _), _)| source == monitor_id)
+                .filter_map(|(_, entry)| entry.previous.clone())
+                .collect();
+            for ((source, _), entry) in stash.iter_mut() {
+                if source != monitor_id {
+                    continue;
+                }
+                if let Some(previous) = &mut entry.previous {
+                    previous.transition_secs = secs;
+                }
+                if source_previous_before
+                    .iter()
+                    .any(|previous| entry.written.matches_snapshot(previous))
+                {
+                    entry.written.transition_secs = secs;
+                }
+            }
         }
         self.bump();
     }
@@ -4643,6 +4755,140 @@ mod tests {
         assert_eq!(
             t4_previous.uniforms.transition_mode, 3,
             "previous snapshot keeps its own transition_mode"
+        );
+    }
+
+    #[test]
+    fn uniform_update_in_pending_photo_window_refreshes_live_previous_snapshot() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".to_string()));
+        let scene_source = WallpaperSource::Workshop {
+            wallpaper_id: "w".into(),
+        };
+        host.set_source(
+            "A",
+            scene_source.clone(),
+            Some("w".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // Pending photo for T routed onto A: A's source fields now name the
+        // photo (`wallpaper_id` None) while its landed runtime is still "w".
+        host.set_source(
+            "T",
+            WallpaperSource::PhotoApi,
+            None,
+            CompositorUniforms::default(),
+        );
+        host.update_uniforms_for_wallpaper(
+            "w",
+            CompositorUniforms {
+                zoom: 2.0,
+                ..Default::default()
+            },
+        );
+        {
+            let stash = host.clobbered_span_source.lock();
+            let entry = &stash[&("A".to_string(), "T".to_string())];
+            assert_eq!(
+                entry.previous.as_ref().unwrap().uniforms.zoom,
+                2.0,
+                "the previous snapshot naming the live wallpaper takes the update"
+            );
+        }
+        // T lands per-display: restoring A's previous must not revert the
+        // just-applied update.
+        host.set_runtime(
+            "T",
+            webview(WebviewKind::Web, "T"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("w"));
+        assert_eq!(a.uniforms.zoom, 2.0);
+    }
+
+    #[test]
+    fn direct_transition_secs_survives_a_pending_routed_restore() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".to_string()));
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "w".into(),
+            },
+            Some("w".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // Pending routed write for B against span source A.
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-b".into(),
+            },
+            Some("scene-b".into()),
+            CompositorUniforms::default(),
+        );
+        // Direct transition change on the span source itself.
+        host.set_transition_secs("A", Some(4.0));
+        assert_eq!(host.monitor("A").unwrap().transition_secs, Some(4.0));
+        // B lands per-display: restoring A's previous must not revert it.
+        host.set_runtime(
+            "B",
+            webview(WebviewKind::Web, "B"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("w"));
+        assert_eq!(a.transition_secs, Some(4.0));
+    }
+
+    #[test]
+    fn photo_defaults_do_not_inject_photo_fit_into_a_superseded_scene_targeting_entry() {
+        use crate::models::{IpcFitMode, IpcTransitionType};
+        let host = WallpaperHost::new();
+        host.set_photo("S", PathBuf::from("/s.jpg"), None);
+        host.set_photo("T", PathBuf::from("/t.jpg"), None);
+        host.set_source(
+            "X",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-id".into(),
+            },
+            Some("scene-id".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("X", scene(), UniversalAdjustments::default(), false);
+        let written = SpanSourceSnapshot::of(&host.monitor("X").unwrap());
+        let scene_fit = written.uniforms.to_fit_mode;
+        host.clobbered_span_source.lock().insert(
+            ("S".to_string(), "T".to_string()),
+            ClobberedSpanSource {
+                previous: Some(written.clone()),
+                written,
+                landed: false,
+                seq: 1,
+            },
+        );
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        assert_eq!(
+            host.monitor("T").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "the photo target itself takes the new defaults"
+        );
+        let stash = host.clobbered_span_source.lock();
+        assert_eq!(
+            stash[&("S".to_string(), "T".to_string())]
+                .written
+                .uniforms
+                .to_fit_mode,
+            scene_fit,
+            "a superseded pending scene entry targeting an affected photo monitor keeps its own fit"
         );
     }
 

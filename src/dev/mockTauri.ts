@@ -1259,7 +1259,9 @@ export function createMockBackend(
     currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
     recordShownInHistory(shown);
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? { kind: 'photo_api' };
-    emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
+    // Installed transition (`transition_for(source)` / Rust `show_prepared`):
+    // a playlist source reports its OWN transition, not the global setting.
+    emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: transitionForSource(source) });
     emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
     // Background refill, backend `needs_deck_refill` + `trigger_refill`
     // shape: per-orientation when orientation skipping is on — the check is
@@ -1943,8 +1945,15 @@ export function createMockBackend(
       savedAlbums = existingAlbum
         ? savedAlbums.map((a) => (a.albumSlug === slug ? stored : a))
         : [...savedAlbums, stored];
-      // Backend `photo_add_album` ends with `emit_status` (album titles ride along).
+      // Backend `photo_add_album` emits status, then — only when the enabled
+      // album set changed (a brand-new album, or a re-enabled one: re-adding
+      // an already-enabled album leaves the set unchanged) — awaits
+      // `photo_trigger_refill`, which tops the queue up and draws photos onto
+      // displays left empty, all before the command returns.
       emitEvent('photo-queue://updated', photoStatus());
+      if (!existingAlbum || !existingAlbum.isEnabled) {
+        runAwaitedActiveFilterRefill();
+      }
       return stored;
     },
     // Backend `list_saved_albums`: `ORDER BY added_at, album_slug` (oldest
@@ -1970,10 +1979,18 @@ export function createMockBackend(
       if (typeof args.albumSlug !== 'string') throw new Error('photo_remove_album: albumSlug must be a string');
       const slug = parseAlbumSlug(args.albumSlug);
       if (!slug) throw new Error('Invalid album slug');
-      if (!savedAlbums.some((a) => a.albumSlug === slug)) throw new Error(`Album '${slug}' is not saved`);
+      const existingAlbum = savedAlbums.find((a) => a.albumSlug === slug);
+      if (!existingAlbum) throw new Error(`Album '${slug}' is not saved`);
+      const wasEnabled = existingAlbum.isEnabled;
       savedAlbums = savedAlbums.filter((a) => a.albumSlug !== slug);
-      // Backend `photo_remove_album` ends with `emit_status`.
+      // Backend `photo_remove_album` emits status, then — when the removed
+      // album was enabled (the enabled filter set changed) — awaits
+      // `photo_trigger_refill` (queue top-up + draw empty displays) before
+      // returning.
       emitEvent('photo-queue://updated', photoStatus());
+      if (wasEnabled) {
+        runAwaitedActiveFilterRefill();
+      }
       return null;
     },
     photo_set_filter: (args) => {
@@ -2115,11 +2132,17 @@ export function createMockBackend(
             // so the blacklisted photo is not left showing, and report the new status.
             if (currentByMonitor[monitorId]?.id === id) {
               currentByMonitor = { ...currentByMonitor, [monitorId]: null };
+              // The source reported is the DRAWN (routed) entry's, with its
+              // transition (`transition_for`): the clear installed on the
+              // routed entry, so a span-shadowed secondary's own stale source
+              // is not what changed on screen (Rust blacklist clear path).
+              const drawnSource = monitors.find((m) => m.monitorId === routedDrawId(monitorId))?.activeSource
+                ?? ({ kind: 'photo_api' } as WallpaperSource);
               emitEvent('wallpaper://changed', {
                 monitorId,
-                source: showing.activeSource,
+                source: drawnSource,
                 currentItem: null,
-                transitionUsed: settings.transitionType,
+                transitionUsed: transitionForSource(drawnSource),
               });
               emitEvent('photo-queue://updated', photoStatus());
             }
@@ -2720,9 +2743,14 @@ export function createMockBackend(
         if (snap.kind === 'photo_api' || snap.kind === 'none') {
           source = { kind: snap.kind };
         } else if (snap.kind === 'workshop') {
-          source = { kind: 'workshop', wallpaperId: snap.wallpaperId as string };
+          // Serde parity with the seq form: a non-string (or missing) id fails
+          // deserialization as `Invalid wallpaper source` BEFORE any monitor
+          // validation/lookup — never cast through to a downstream lookup error.
+          if (typeof snap.wallpaperId !== 'string') throw new Error('Invalid wallpaper source');
+          source = { kind: 'workshop', wallpaperId: snap.wallpaperId };
         } else if (snap.kind === 'playlist') {
-          source = { kind: 'playlist', playlistId: snap.playlistId as string };
+          if (typeof snap.playlistId !== 'string') throw new Error('Invalid wallpaper source');
+          source = { kind: 'playlist', playlistId: snap.playlistId };
         } else {
           throw new Error('Invalid wallpaper source');
         }
@@ -3552,6 +3580,14 @@ export function createMockBackend(
         ? { ...m, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } : m);
       let firstError: string | null = null;
       for (const monitorId of affectedMonitorIds) {
+        // Span-shadowed secondaries are DB-rewrite-only (Rust
+        // `playlist_delete`): their persisted source was rewritten to PhotoApi
+        // above, but what they DRAW is the span source's entry — a live apply
+        // here would route onto that entry, overwrite the spanned wallpaper,
+        // and emit a change for a display that did not change. The span
+        // source's own visit owns the drawn entry. `routedDrawId` is the
+        // mock's installed-attribution routing (`routed_entry_id`).
+        if (routedDrawId(monitorId) !== monitorId) continue;
         const current = currentByMonitor[monitorId] ?? null;
         if (photoMatchesMonitorOrientation(current, monitorId)) {
           drawPhotoForMonitor(monitorId);

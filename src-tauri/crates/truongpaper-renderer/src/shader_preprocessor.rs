@@ -6127,8 +6127,22 @@ fn modulo_operand_width_depth(
 /// the result stays integer-typed through all of them.
 fn operand_is_int_vector_ctor(op: &str) -> bool {
     let mut s = op.trim();
-    // Strip trailing postfix (`.swizzle` / `[index]`) repeatedly.
+    // Unwrap until stable, in sign -> parens -> postfix order each round:
+    // `(ivec2(a,b).xy)`, `-ivec2(a,b)`, `(ivec2(a,b))[0]` and friends all
+    // hide the constructor behind a different layer first, so a single
+    // postfix-then-parens pass misses them and the `%` converts to float.
     loop {
+        let before = s;
+        s = s.trim();
+        if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+            s = rest.trim_start();
+        }
+        if s.starts_with('(')
+            && matching_close_after(s.as_bytes(), 0, b'(', b')') == Some(s.len() - 1)
+        {
+            s = s[1..s.len() - 1].trim();
+        }
+        // Strip one trailing postfix (`.swizzle` / `[index]`).
         if s.ends_with(']') {
             // Find the matching `[` scanning backwards with nesting.
             let bytes = s.as_bytes();
@@ -6147,32 +6161,21 @@ fn operand_is_int_vector_ctor(op: &str) -> bool {
                     _ => {}
                 }
             }
-            match open {
-                Some(o) => s = s[..o].trim_end(),
-                None => break,
+            if let Some(o) = open {
+                s = s[..o].trim_end();
             }
-            continue;
-        }
-        // Trailing swizzle: `.` + 1..=4 swizzle chars at the very end.
-        let run = s
-            .chars()
-            .rev()
-            .take_while(|c| "xyzwrgba".contains(*c))
-            .count();
-        if (1..=4).contains(&run) && s.len() > run && s[..s.len() - run].ends_with('.') {
-            s = s[..s.len() - run - 1].trim_end();
-            continue;
-        }
-        break;
-    }
-    // Unwrap whole-expression grouping parens.
-    loop {
-        s = s.trim();
-        if s.starts_with('(')
-            && matching_close_after(s.as_bytes(), 0, b'(', b')') == Some(s.len() - 1)
-        {
-            s = s[1..s.len() - 1].trim();
         } else {
+            // Trailing swizzle: `.` + 1..=4 swizzle chars at the very end.
+            let run = s
+                .chars()
+                .rev()
+                .take_while(|c| "xyzwrgba".contains(*c))
+                .count();
+            if (1..=4).contains(&run) && s.len() > run && s[..s.len() - run].ends_with('.') {
+                s = s[..s.len() - run - 1].trim_end();
+            }
+        }
+        if s == before {
             break;
         }
     }
@@ -6866,8 +6869,33 @@ fn uniform_decl_rest(trimmed: &str) -> Option<&str> {
 /// a starter preceded by another statement on the same line used to
 /// never join, losing every continuation declarator.
 fn unterminated_uniform_start(code: &str) -> bool {
-    let seg = code.rsplit(';').next().unwrap_or(code).trim();
-    !seg.is_empty() && uniform_decl_rest(seg).is_some()
+    // Segment after the last `;` *or* `}`: a starter following a function
+    // body on the same line (`void m(){} uniform vec4 …`) sits after the
+    // brace, not after any semicolon.
+    let seg = code.rsplit([';', '}']).next().unwrap_or(code).trim();
+    if seg.is_empty() {
+        return false;
+    }
+    if uniform_decl_rest(seg).is_some() {
+        return true;
+    }
+    // Bare-keyword starter (`uniform`, `highp uniform` alone on a line):
+    // the declaration continues on the next line, and `uniform_decl_rest`
+    // needs trailing whitespace the lone keyword does not have.
+    let mut toks = seg.split_whitespace();
+    let mut last = "";
+    let mut bare_uniform = true;
+    for tok in &mut toks {
+        if matches!(tok, "highp" | "mediump" | "lowp") {
+            continue;
+        }
+        if tok != "uniform" || !last.is_empty() {
+            bare_uniform = false;
+            break;
+        }
+        last = tok;
+    }
+    bare_uniform && last == "uniform"
 }
 
 /// Whether `ty` is an opaque sampler/image type that can never live in the
@@ -10806,5 +10834,39 @@ mod compat_tests {
         );
         assert!(!out.contains("my_v_TexCoord.xy"), "{out}");
         assert!(out.contains("v_TexCoord.xy * 2.0"), "{out}");
+    }
+
+    #[test]
+    fn round27_int_ctor_unwrap_and_bare_uniform_starter() {
+        // (9) Sign/parens/postfix unwrap in any order still recognises
+        // int-vector constructors, so their `%` stays integer.
+        for op in [
+            "(ivec2(a, b).xy)",
+            "-ivec2(a, b)",
+            "(ivec2(a, b))[0]",
+            "ivec2(a, b)[0]",
+            "-(ivec2(a, b).xy)",
+            "ivec2(a, b).xy",
+        ] {
+            assert!(operand_is_int_vector_ctor(op), "{op}");
+        }
+        assert!(!operand_is_int_vector_ctor("vec2(a, b)"));
+        assert!(!operand_is_int_vector_ctor("-x"));
+        for expr in ["(ivec2(a, b).xy) % 2", "-ivec2(a, b) % 2"] {
+            let out = rewrite_modulo_typed(expr, &HashSet::new(), &HashMap::new());
+            assert!(out.contains('%'), "{expr} -> {out}");
+            assert!(!out.contains("mod("), "{expr} -> {out}");
+        }
+        // (10) Bare-keyword and brace-preceded uniform starters join.
+        assert!(unterminated_uniform_start("uniform"));
+        assert!(unterminated_uniform_start("highp uniform"));
+        assert!(unterminated_uniform_start("void m(){} uniform vec4 g_A,"));
+        assert!(unterminated_uniform_start("uniform vec4 g_A,"));
+        assert!(unterminated_uniform_start(
+            "float g = 1.0; uniform vec4 g_A,"
+        ));
+        assert!(!unterminated_uniform_start("uniform vec4 g_A;"));
+        assert!(!unterminated_uniform_start("void m(){} float x;"));
+        assert!(!unterminated_uniform_start("float x = 1.0;"));
     }
 }

@@ -805,7 +805,9 @@ export const UntrustedApplicationPrompt: React.FC = () => {
         } catch { return { pendingUntrustedApplication: null }; }
       });
     } catch { /* guarded below */ }
-    try { cleared = safeAppState()?.pendingUntrustedApplication !== pendingRaw; } catch { cleared = false; }
+    // Unknown state (null/throwing getState) is NOT cleared — mirror ConfirmDialog:
+    // `undefined !== pendingRaw` would mark the entry evicted while it still squats.
+    try { const state = safeAppState(); cleared = state ? state.pendingUntrustedApplication !== pendingRaw : false; } catch { cleared = false; }
     if (cleared) malformedEvictedRef.current = pendingRaw;
   }, [pendingRaw, pending]);
   // One modal at a time: a generic confirm dialog takes priority and this prompt waits.
@@ -1050,10 +1052,16 @@ export const StatusBanner: React.FC = () => {
     // grows forever. Prune oldest-first (insertion order) past the cap —
     // the store only ever holds a handful of toasts, so ~200 retained
     // predecessors is far more than any live list can resurrect.
+    // Prune only ids NOT in the live toasts first: evicting a still-live
+    // predecessor would let it resurrect with a fresh timer once its
+    // successors are removed. Capacity fallback must never evict a live id.
+    const liveShownIds = new Set(toasts.map((t) => t.id));
     while (shownIdsRef.current.size > 200) {
-      const oldest = shownIdsRef.current.values().next().value;
-      if (oldest === undefined) break;
-      shownIdsRef.current.delete(oldest);
+      let evicted = false;
+      for (const id of shownIdsRef.current) {
+        if (!liveShownIds.has(id)) { shownIdsRef.current.delete(id); evicted = true; break; }
+      }
+      if (!evicted) break;
     }
     if (!wasShown) {
       setShownId(latest.id);

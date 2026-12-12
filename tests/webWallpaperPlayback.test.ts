@@ -574,33 +574,40 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // non-frame element with a contentWindow-shaped prop must not be
     // treated as a frame from the '*' list).
     querySelectorAll(selector?: string) {
-      if (typeof selector === 'string' && selector.includes('iframe')) {
-        return this.elements.filter((el) => (el as { tagName?: unknown }).tagName === 'IFRAME');
-      }
-      if (typeof selector === 'string' && selector.includes('source')) {
-        const out: unknown[] = [];
+      // Real descendant search (round-27 #13): a real ShadowRoot query
+      // walks the whole shadow tree, so an <svg>/<iframe> nested inside a
+      // <div> in the root must be found — the old direct-children filter
+      // only saw elements pushed straight into `elements`, hiding exactly
+      // the nested cases the SMIL/subframe sweeps must reach.
+      const descendants: unknown[] = [];
+      {
         const seen = new Set<unknown>();
         const walk = (node: unknown): void => {
           if (!node || (typeof node !== 'object' && typeof node !== 'function') || seen.has(node)) return;
           seen.add(node);
-          out.push(node);
+          descendants.push(node);
           try {
             const kids = (node as { children?: unknown }).children;
             if (Array.isArray(kids)) for (const kid of kids) walk(kid);
           } catch {}
         };
         for (const el of this.elements) walk(el);
-        return out.filter((el) => (el as { tagName?: unknown }).tagName === 'SOURCE' || (el as { localName?: unknown }).localName === 'source');
+      }
+      if (typeof selector === 'string' && selector.includes('iframe')) {
+        return descendants.filter((el) => (el as { tagName?: unknown }).tagName === 'IFRAME');
+      }
+      if (typeof selector === 'string' && selector.includes('source')) {
+        return descendants.filter((el) => (el as { tagName?: unknown }).tagName === 'SOURCE' || (el as { localName?: unknown }).localName === 'source');
       }
       if (typeof selector === 'string' && selector.includes('svg')) {
-        return this.elements.filter((el) => el instanceof FakeSvg);
+        return descendants.filter((el) => el instanceof FakeSvg);
       }
       if (typeof selector === 'string' && (selector.includes('video') || selector.includes('audio'))) {
         const wantVideo = selector.includes('video');
         const wantAudio = selector.includes('audio');
-        return this.elements.filter((el) => el instanceof Media && ((wantVideo && el.tagName === 'VIDEO') || (wantAudio && el.tagName === 'AUDIO')));
+        return descendants.filter((el) => el instanceof Media && ((wantVideo && el.tagName === 'VIDEO') || (wantAudio && el.tagName === 'AUDIO')));
       }
-      return this.elements;
+      return descendants;
     }
     // The preload's scan walks child lists directly now (children ??
     // childNodes), so a shadow root's elements must surface as children.
@@ -1381,23 +1388,35 @@ it('rIC NATIVE path (sandbox pair exposed): options forward verbatim, the platfo
   const id2 = ric(cb, options);
   expect(p.nativeIdleRequest.mock.calls[1][1]).toBe(options);
   expect(p.pendingIdle.size).toBe(2);
-  // Deliver the SECOND natively with a platform deadline: the page
-  // callback receives THAT object (identity), this === window.
-  const platformDeadline = { didTimeout: false, timeRemaining: () => 7 };
+  // Deliver the SECOND natively with a platform deadline CARRYING a
+  // timeStamp (round-27 #12): the wrap must remap THAT stamp through the
+  // page clock — a stamp-less fake let the delivery-instant fallback pass
+  // indistinguishable. Delivery happens at page clock 100.
+  p.clock.t = 100;
+  const platformDeadline = { didTimeout: false, timeStamp: 11234, timeRemaining: () => 7 };
   const [handle2] = [...p.pendingIdle.keys()].slice(-1);
   const entry2 = p.pendingIdle.get(handle2)!;
   entry2.cb(platformDeadline);
   expect(cb).toHaveBeenCalledTimes(1);
-  // Round-26: the platform deadline is WRAPPED onto the page clock, not
-  // delivered by identity — didTimeout passes through, timeRemaining
-  // counts down in page ms from the platform budget (7ms here), and
-  // timeStamp is page time (the delivery instant, as the platform
-  // deadline carries none; the fake clock sits at 0).
+  // Round-26/27: the platform deadline is WRAPPED onto the page clock, not
+  // delivered by identity — didTimeout passes through, timeStamp is the
+  // platform stamp remapped through pageClock (11234 at rate 1 / offset 0,
+  // NOT the delivery instant 100 and NOT the raw clock), and
+  // timeRemaining counts down in page ms from the platform budget (7ms
+  // here) as the PAGE clock advances — a constant-7 fake would fail.
   const deliveredDeadline = seen[0].deadline as { didTimeout: boolean; timeStamp: number; timeRemaining: () => number };
   expect(seen[0].deadline).not.toBe(platformDeadline);
   expect(deliveredDeadline.didTimeout).toBe(false);
-  expect(deliveredDeadline.timeStamp).toBe(0);
+  expect(deliveredDeadline.timeStamp).toBe(11234);
   expect(deliveredDeadline.timeRemaining()).toBe(7);
+  p.clock.t = 103;
+  expect(deliveredDeadline.timeRemaining()).toBe(4); // decreases with the page clock
+  p.clock.t = 106;
+  expect(deliveredDeadline.timeRemaining()).toBe(1);
+  p.clock.t = 107;
+  expect(deliveredDeadline.timeRemaining()).toBe(0);
+  p.clock.t = 500;
+  expect(deliveredDeadline.timeRemaining()).toBe(0); // floored, never negative
   expect(seen[0].receiver).toBe(win);
   // Cancel the first: the NATIVE cancel receives its native handle, and
   // a stale native delivery afterwards never reaches the page callback.
@@ -1514,15 +1533,22 @@ it('rIC pause-freeze-thaw (native): pause cancels the native handle, stale nativ
   expect(p.pendingIdle.size).toBe(1);
   const [handle2, entry2] = [...p.pendingIdle.entries()][0];
   expect(handle2).not.toBe(handle1);
-  const platformDeadline = { didTimeout: false, timeRemaining: () => 3 };
+  const platformDeadline = { didTimeout: false, timeStamp: 4242, timeRemaining: () => 3 };
   entry2.cb(platformDeadline);
   expect(cb).toHaveBeenCalledTimes(1);
-  // Wrapped onto the page clock (round-26), not delivered by identity:
-  // didTimeout/timeRemaining pass through (3ms page budget at delivery).
+  // Wrapped onto the page clock (round-26/27), not delivered by identity:
+  // didTimeout passes through, the platform timeStamp remaps through
+  // pageClock (4242 here — the clock sits at 0), and timeRemaining counts
+  // down from the 3ms platform budget as the page clock advances.
   const delivered = cb.mock.calls[0][0] as { didTimeout: boolean; timeStamp: number; timeRemaining: () => number };
   expect(cb.mock.calls[0][0]).not.toBe(platformDeadline);
   expect(delivered.didTimeout).toBe(false);
+  expect(delivered.timeStamp).toBe(4242);
   expect(delivered.timeRemaining()).toBe(3);
+  p.clock.t = 2;
+  expect(delivered.timeRemaining()).toBe(1);
+  p.clock.t = 3;
+  expect(delivered.timeRemaining()).toBe(0);
 });
 
 it('non-function callbacks: rAF delegates to the native (TypeError propagates, nothing queued); rIC throws its own TypeError without a native pair and delegates with one', () => {
@@ -1601,6 +1627,73 @@ it('SMIL page-call wraps (SVGSVGElement exposed): a page unpauseAnimations() whi
   expect(svg.animationsPaused()).toBe(true); // the page's own pause stands
 });
 
+it('round-27 #9: SMIL thaw RETENTION — setCurrentTime throwing at thaw keeps the host record; a second thaw unpauses', () => {
+  const p = page();
+  const { win } = p;
+  const svg = p.makeSvg(2.5);
+  p.documentSvgs.push(svg);
+  win.__truongpaper_set_paused(true);
+  expect(svg.pauseCalls).toBe(1);
+  expect(svg.animationsPaused()).toBe(true);
+  // setCurrentTime throws ONCE at the thaw (own property shadowing the
+  // wrapped prototype method; delegation resumes on later calls).
+  let setAttempts = 0;
+  const protoSet = p.FakeSVGSVGElement.prototype.setCurrentTime;
+  (svg as unknown as Record<string, unknown>).setCurrentTime = (t: number) => {
+    setAttempts += 1;
+    if (setAttempts === 1) throw new Error('setCurrentTime exploded');
+    return protoSet.call(svg, t);
+  };
+  win.__truongpaper_set_paused(false);
+  // First thaw: the seek threw BEFORE unpause — timeline still paused, no
+  // native seek recorded, and (the pin) the host record is RETAINED:
+  // deleting it up front would lose the timeline forever.
+  expect(setAttempts).toBe(1);
+  expect(svg.setTimeCalls).toEqual([]);
+  expect(svg.unpauseCalls).toBe(0);
+  expect(svg.animationsPaused()).toBe(true);
+  // Re-pause (record already present: the sweep keeps it) then thaw again:
+  // the retained record retries the whole resume and now unpauses.
+  win.__truongpaper_set_paused(true);
+  expect(svg.animationsPaused()).toBe(true);
+  win.__truongpaper_set_paused(false);
+  expect(setAttempts).toBe(2);
+  expect(svg.setTimeCalls).toEqual([2.5]); // resumed at the retained record time
+  expect(svg.unpauseCalls).toBe(1);
+  expect(svg.animationsPaused()).toBe(false);
+  delete (svg as unknown as Record<string, unknown>).setCurrentTime;
+});
+
+it('round-27 #9 twin: SMIL thaw RETENTION — unpauseAnimations throwing at thaw keeps the record; a second thaw unpauses', () => {
+  const p = page();
+  const { win } = p;
+  const svg = p.makeSvg(4);
+  p.documentSvgs.push(svg);
+  win.__truongpaper_set_paused(true);
+  expect(svg.animationsPaused()).toBe(true);
+  // unpauseAnimations throws ONCE at the thaw (after setCurrentTime has
+  // already succeeded): the record must survive the throw.
+  let unpauseAttempts = 0;
+  const protoUnpause = p.FakeSVGSVGElement.prototype.unpauseAnimations;
+  (svg as unknown as Record<string, unknown>).unpauseAnimations = () => {
+    unpauseAttempts += 1;
+    if (unpauseAttempts === 1) throw new Error('unpause exploded');
+    return protoUnpause.call(svg);
+  };
+  win.__truongpaper_set_paused(false);
+  expect(svg.setTimeCalls).toEqual([4]); // seek landed before the throw
+  expect(unpauseAttempts).toBe(1);
+  expect(svg.unpauseCalls).toBe(0); // native unpause never ran
+  expect(svg.animationsPaused()).toBe(true); // still paused — record retained
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_paused(false);
+  expect(unpauseAttempts).toBe(2);
+  expect(svg.setTimeCalls).toEqual([4, 4]); // second thaw re-seeks from the retained record
+  expect(svg.unpauseCalls).toBe(1);
+  expect(svg.animationsPaused()).toBe(false);
+  delete (svg as unknown as Record<string, unknown>).unpauseAnimations;
+});
+
 it('SMIL stepper restart: a page unpauseAnimations() while UNPAUSED (rate≠1) restarts the self-terminated rate stepper', () => {
   const p = page();
   const { win } = p;
@@ -1675,6 +1768,24 @@ it('SMIL shadow-tree collection: SVGs in wired shadow roots (attachShadow-create
   q.win.__truongpaper_set_paused(false);
   expect(preSvg.setTimeCalls).toEqual([8]);
   expect(preSvg.unpauseCalls).toBe(1);
+  // (d) Round-27 #13: an SVG nested inside a <div> inside a shadow root
+  // (root > div > svg) — only a real descendant querySelectorAll('svg')
+  // reaches it; the old direct-children filter missed it entirely.
+  const host2 = new p.FakeElement();
+  const shadow2 = host2.attachShadow({ mode: 'open' });
+  const div = new p.FakeElement();
+  const nestedDivSvg = p.makeSvg(11);
+  div.children.push(nestedDivSvg);
+  shadow2.elements.push(div);
+  // Fake fidelity pin: the root query itself surfaces the nested svg.
+  expect(shadow2.querySelectorAll('svg')).toEqual([nestedDivSvg]);
+  win.__truongpaper_set_paused(true);
+  expect(nestedDivSvg.pauseCalls).toBe(1);
+  expect(nestedDivSvg.animationsPaused()).toBe(true);
+  win.__truongpaper_set_paused(false);
+  expect(nestedDivSvg.setTimeCalls).toEqual([11]);
+  expect(nestedDivSvg.unpauseCalls).toBe(1);
+  expect(nestedDivSvg.animationsPaused()).toBe(false);
 });
 
 it('SMIL rate: the stepper advances setCurrentTime by dt*(rate-1) only on sub-second frames; insertion at rate joins it; rate 1 stops it', () => {
@@ -1792,6 +1903,43 @@ it("an element's own pause() after a suppressed play removes it from the resume 
   // Resume replays the still-deferred element but NOT the withdrawn one.
   expect(playing.paused).toBe(false);
   expect(idle.paused).toBe(true);
+});
+
+it('round-27 #10: a NON-document element\'s own pause() drops it from activeMedia (volume pin — the document sweep cannot reach it)', async () => {
+  const p = page();
+  const { win, playing } = p;
+  // Never-connected pool voice: NOT in the document query (the harness
+  // document returns only the playing/idle fixtures), NOT in rootChildren.
+  // The ONLY sweep that can reach it is activeMedia (via trackMedia on
+  // play) — so volume + pause behavior below pins activeMedia membership,
+  // which the document-reachable idle fixture above cannot isolate.
+  const outsider = new p.Media();
+  outsider.tagName = 'AUDIO';
+  outsider.isConnected = false;
+  expect(p.document.querySelectorAll('audio')).not.toContain(outsider);
+  await outsider.play(); // real play → trackMedia → activeMedia
+  expect(outsider.paused).toBe(false);
+  // Volume pin (baseline): the set_volume sweep reaches outsider ONLY via
+  // activeMedia — its native level follows the master level.
+  win.__truongpaper_set_volume(0.5);
+  expect(outsider.outputLevel()).toBeCloseTo(0.5);
+  expect(playing.outputLevel()).toBeCloseTo(0.5); // document control
+  // Host pause freezes it via the activeMedia leg (document sweep misses
+  // it) and records its deferred play…
+  win.__truongpaper_set_paused(true);
+  expect(outsider.paused).toBe(true);
+  // …then its OWN pause() wrapper withdraws both the deferred play AND
+  // activeMedia membership (clearDeferredPlay's paused-drop).
+  outsider.pause();
+  win.__truongpaper_set_paused(false);
+  expect(outsider.paused).toBe(true); // NOT replayed at thaw
+  // Volume pin (the assertion): a later volume sweep must NOT reach
+  // outsider (dropped from activeMedia; document query never had it),
+  // while the document control still syncs. Deleting the activeMedia
+  // drop in clearDeferredPlay would sync outsider to 0.25 here.
+  win.__truongpaper_set_volume(0.25);
+  expect(outsider.outputLevel()).toBeCloseTo(0.5); // unchanged: not in activeMedia
+  expect(playing.outputLevel()).toBeCloseTo(0.25); // control still swept
 });
 
 it('load() while paused discards the deferred play (resource reset)', async () => {
@@ -2222,6 +2370,68 @@ it('a dispatched emptied while paused discards the deferred play for a tracked e
   expect(playing.paused).toBe(false); // control replayed
 });
 
+it('round-27 #8: same-task src-swap → play() → stale emptied spares the post-reset intent (stale budget)', async () => {
+  const { win, idle, playing } = page();
+  win.__truongpaper_set_paused(true);
+  await idle.play(); // deferred intent for the OLD resource
+  await playing.play(); // control
+  // Same-task sequence, no thaw in between: swap the resource (the sync
+  // reset leg clears the old intent AND stamps a one-shot stale budget),
+  // then record a NEW deferred play for the new resource (gen bump), then
+  // deliver the STALE emptied belonging to the pre-swap resource.
+  idle.src = 'replacement.mp4';
+  expect(idle.src).toBe('replacement.mp4');
+  await idle.play(); // deferred intent recorded AFTER the reset
+  expect(idle.paused).toBe(true); // suppressed while paused
+  idle.dispatchEvent(new Event('emptied')); // stale for the old resource — must consume the budget, spare the new intent
+  win.__truongpaper_set_paused(false);
+  // The stale-budget spare: the new resource's play replays at thaw. (If
+  // the emptied simply scheduled an unconditional clear, the thaw's
+  // synchronous flush would clear the post-reset intent and idle would
+  // stay paused here.)
+  expect(idle.paused).toBe(false);
+  expect(playing.paused).toBe(false); // control replayed
+});
+
+it('round-27 #8 twin: emptied microtask clear spares a play() recorded after the emptied leg (gen recheck, no sync-thaw flush)', async () => {
+  const { win, idle, playing } = page();
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  // Emptied with NO stale budget (no preceding sync reset): the clear is
+  // deferred to a microtask keyed on the intent generation at detection.
+  idle.dispatchEvent(new Event('emptied'));
+  // A play() recorded AFTER the emptied leg bumps the generation…
+  await idle.play();
+  // …and the microtask is allowed to RUN before any thaw (deliberately
+  // NOT thawing synchronously, which would flush-rescue via the thaw
+  // path and mask a missing/broken microtask clear): the gen recheck in
+  // the microtask itself must spare the newer intent.
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(idle.paused).toBe(true); // still suppressed (host paused), intent intact
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // replayed: post-emptied play survived the microtask clear
+  expect(playing.paused).toBe(false); // control replayed
+});
+
+it('round-27 #8 control: an emptied microtask clear with NO intervening play() discards the deferred intent', async () => {
+  const { win, idle, playing } = page();
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  idle.dispatchEvent(new Event('emptied'));
+  // Let the microtask clear RUN (no play() after the leg, no sync thaw):
+  // the intent is discarded by the microtask path itself.
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed — cleared by the microtask, not by thaw flush
+  expect(playing.paused).toBe(false); // control replayed
+});
+
 it('freezes media and animations that start natively while paused, sparing the reveal', () => {
   const { win, fire, idle, animation, reveal } = page();
   win.__truongpaper_set_paused(true);
@@ -2337,6 +2547,52 @@ it('page-pause isolation for a PROTOTYPE-pause animation (no own pause until the
   win.__truongpaper_set_paused(false);
   expect(fake.playState).toBe('running');
   expect(Object.hasOwn(fake, 'pause')).toBe(false);
+});
+
+it('round-27 #11: a page-REPLACED own pause during host pause survives the thaw intact', () => {
+  const p = page(true, { withPreExistingShadow: true });
+  const { win } = p;
+  const fake = new p.FakeAnimation(undefined, undefined, { id: 'replace-own-pause-anim' });
+  p.preShadow!.animations.push(fake);
+  const control = new p.FakeAnimation(undefined, undefined, { id: 'replace-own-pause-control' });
+  p.preShadow!.animations.push(control);
+  win.__truongpaper_set_paused(true);
+  expect(fake.playState).toBe('paused');
+  expect(Object.hasOwn(fake, 'pause')).toBe(true); // host wrapper installed
+  const hostWrapper = fake.pause;
+  // Page pause through the wrapper first (removes it from the replay set),
+  // then the page REPLACES its own pause with a custom implementation.
+  fake.pause();
+  expect(fake.playState).toBe('paused');
+  let pagePauseCalls = 0;
+  const pageReplacement = function (this: { playState: string }) {
+    pagePauseCalls += 1;
+    this.playState = 'paused';
+  };
+  fake.pause = pageReplacement as never;
+  expect(fake.pause).toBe(pageReplacement);
+  expect(fake.pause).not.toBe(hostWrapper);
+  // The page's own replacement is what runs now.
+  fake.pause();
+  expect(pagePauseCalls).toBe(1);
+  expect(fake.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  // Thaw leaves the page replacement INTACT: unwrap only removes the
+  // pause when the CURRENT own value is still the host wrapper — a blind
+  // delete/restore would clobber the replacement (control below proves
+  // the unreplaced twin still unwraps via the delete path).
+  expect(fake.playState).toBe('paused'); // page pause not resurrected
+  expect(Object.hasOwn(fake, 'pause')).toBe(true);
+  expect(fake.pause).toBe(pageReplacement);
+  expect(control.playState).toBe('running'); // control replayed
+  expect(Object.hasOwn(control, 'pause')).toBe(false);
+  expect(control.pause).toBe(p.FakeAnimation.prototype.pause);
+  // And the replacement still works after the thaw.
+  fake.play();
+  expect(fake.playState).toBe('running');
+  fake.pause();
+  expect(pagePauseCalls).toBe(2);
+  expect(fake.playState).toBe('paused');
 });
 
 it('WAAPI-created animations while paused are host-tracked at creation, and a page pause among them is not resurrected', () => {
@@ -4962,6 +5218,29 @@ it('propagatePausedToSubframes reaches document AND shadow-root iframes (selecto
   expect(shadowPaused.mock.calls.length).toBe(2);
 });
 
+it('round-27 #13: an iframe nested in a div in a shadow root receives host pause/volume propagation (descendant query)', () => {
+  const p = page();
+  const { win } = p;
+  const host = new p.FakeElement();
+  const shadow = host.attachShadow({ mode: 'open' });
+  const div = new p.FakeElement();
+  const nestedFrame = p.makeIframe();
+  div.children.push(nestedFrame);
+  shadow.elements.push(div);
+  // Fake fidelity pin: the root's iframe query is a descendant search.
+  expect(shadow.querySelectorAll('iframe')).toEqual([nestedFrame]);
+  const pausedFn = nestedFrame.contentWindow.__truongpaper_set_paused as ReturnType<typeof vi.fn>;
+  const volumeFn = nestedFrame.contentWindow.__truongpaper_set_volume as ReturnType<typeof vi.fn>;
+  win.__truongpaper_set_paused(true);
+  expect(pausedFn).toHaveBeenCalledWith('test-host-token', true);
+  expect(nestedFrame.state?.paused).toBe(true);
+  win.__truongpaper_set_volume(0.375);
+  expect(volumeFn).toHaveBeenCalledWith('test-host-token', 0.375);
+  win.__truongpaper_set_paused(false);
+  expect(pausedFn).toHaveBeenCalledWith('test-host-token', false);
+  expect(nestedFrame.state?.paused).toBe(false);
+});
+
 it('a pruned CLOSED shadow root rewires when its host is removed and reinserted', () => {
   const p = page();
   const { win } = p;
@@ -5849,17 +6128,31 @@ it('round-26: <source> OWN attributes-map resets clear the PARENT deferred play 
   // track time can wrap source.attributes.
   expect(idle.querySelectorAll('source')).toEqual([source]);
   expect(p.document.querySelectorAll('source')).toEqual([source]);
-  // Leg A — source.attributes.setNamedItem(src node) while paused: the
-  // map wrap (installed at track time via the child discovery above)
-  // clears the PARENT's deferred play; the thaw must not replay it.
-  win.__truongpaper_set_paused(true);
-  await idle.play();
+  // Leg A — ISOLATION (round-27 #14): a FRESH <source> added AFTER the
+  // host-pause sweep has already run, then play(). The sweep's
+  // pauseMedia(idle) visit (which also installs child-source map wraps)
+  // happened BEFORE this source existed, so only the track-time
+  // wrapChildSourceAttrMaps inside play()'s trackMedia can have wrapped
+  // legASource.attributes — the pauseMedia sweep cannot be the installer
+  // here. (The pre-existing `source` child above was present at the
+  // sweep, which is exactly the masking this leg removes for its own
+  // fresh source.)
+  win.__truongpaper_set_paused(true); // sweep runs now, legASource not yet a child
+  const legASource = new p.FakeSourceElement();
+  legASource.parentNode = idle;
+  idle.children.push(legASource);
+  expect(idle.querySelectorAll('source')).toContain(legASource);
+  await idle.play(); // suppressed play → trackMedia → wrapChildSourceAttrMaps discovers legASource NOW
   await playing.play();
-  source.attributes.setNamedItem(new p.FakeAttr('src', 'source-map.mp4'));
-  expect(source.src).toBe('source-map.mp4');
+  legASource.attributes.setNamedItem(new p.FakeAttr('src', 'source-map.mp4'));
+  expect(legASource.src).toBe('source-map.mp4');
   win.__truongpaper_set_paused(false);
   expect(idle.paused).toBe(true); // NOT replayed
   expect(playing.paused).toBe(false); // control replayed
+  idle.children.splice(idle.children.indexOf(legASource), 1); // Legs B+ use the original source only
+  // Seed the original source's src node for Leg B's removal (Leg A used
+  // its own fresh source, so this node no longer comes from Leg A).
+  source.attributes.setNamedItem(new p.FakeAttr('src', 'source-map.mp4'));
   // Leg B — source.attributes.removeNamedItem('src') while paused.
   win.__truongpaper_set_paused(true);
   await idle.play();

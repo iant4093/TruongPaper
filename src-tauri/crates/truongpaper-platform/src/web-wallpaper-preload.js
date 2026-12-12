@@ -13,13 +13,20 @@
   // an earlier registration of the same callback, called again after the
   // callback re-registered) must be a no-op rather than removing the newer
   // registration the way an `indexOf(callback)` lookup would.
+  // Wallpaper Engine keeps a SINGLE audio listener: a new registration
+  // replaces the previous one (the superseded callback never fires
+  // again), rather than accumulating distinct callbacks that all fire.
+  // Replacement invalidates the old registration object first, so its
+  // unsubscribe closure stays a no-op against the new registration.
   window.wallpaperRegisterAudioListener = function (callback) {
     if (typeof callback !== 'function') return function () {};
-    let reg = audioCallbacks.find((r) => r.callback === callback);
-    if (!reg) {
-      reg = { callback, active: true };
-      audioCallbacks.push(reg);
+    for (const old of audioCallbacks) {
+      old.active = false;
+      audioErrorCounts.delete(old.callback);
     }
+    audioCallbacks.length = 0;
+    const reg = { callback, active: true };
+    audioCallbacks.push(reg);
     return function () {
       if (!reg.active) return;
       reg.active = false;
@@ -1337,11 +1344,72 @@
   };
 
   // 3. Random file helper for directory properties. Always answers the callback (with
-  // null on a miss) so pages awaiting it never hang.
+  // '' on a miss, as in WE) so pages awaiting it never hang. The answer is
+  // delivered asynchronously (queueMicrotask) with the callback's errors
+  // isolated, so a throwing callback never unwinds this caller. Picks come
+  // from a per-property shuffled bag (WE's shuffled cycle): every file is
+  // served once before any repeats, and a reshuffle avoids an immediate
+  // repeat of the previous pick when the list has more than one file.
+  const randomBags = new Map();
+  const sameFileList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  const pickFromBag = (propertyName, items) => {
+    let state = randomBags.get(propertyName);
+    // A changed list (a rebuilt snapshot, in-place edits) resets the bag;
+    // the previous pick is carried over so the no-immediate-repeat rule
+    // still applies against it when it is present in the new list.
+    if (!state || !sameFileList(state.items, items)) {
+      state = {
+        items: items.slice(),
+        bag: [],
+        lastPick: state ? state.lastPick : undefined,
+        hasLastPick: state ? state.hasLastPick : false,
+      };
+      randomBags.set(propertyName, state);
+    }
+    if (state.bag.length === 0) {
+      // Fisher-Yates shuffle of a fresh copy; draws pop from the end.
+      const bag = state.items.slice();
+      for (let i = bag.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [bag[i], bag[j]] = [bag[j], bag[i]];
+      }
+      // Avoid an immediate repeat across the reshuffle boundary: if the
+      // next draw (the bag's end) is the previous pick, swap it with the
+      // last other entry that differs from it.
+      if (bag.length > 1 && state.hasLastPick && bag[bag.length - 1] === state.lastPick) {
+        for (let i = bag.length - 2; i >= 0; i--) {
+          if (bag[i] !== state.lastPick) {
+            [bag[bag.length - 1], bag[i]] = [bag[i], bag[bag.length - 1]];
+            break;
+          }
+        }
+      }
+      state.bag = bag;
+    }
+    const pick = state.bag.pop();
+    state.lastPick = pick;
+    state.hasLastPick = true;
+    return pick;
+  };
+  const deliverRandomFile = (propertyName, callback, value) => {
+    const invoke = () => {
+      try {
+        callback(propertyName, value);
+      } catch (err) {
+        console.error('[TruongPaper WebBridge] Random file callback error:', err);
+      }
+    };
+    // queueMicrotask where available (real webviews); some embeddings
+    // (fresh vm contexts) lack the global, where a resolved promise is
+    // the same microtask turn. Either way the callback never runs
+    // synchronously inside the request call.
+    if (typeof queueMicrotask === 'function') queueMicrotask(invoke);
+    else Promise.resolve().then(invoke);
+  };
   window.wallpaperRequestRandomFileForProperty = function (propertyName, callback) {
     // Own-property lookup only, through a Map: inherited members
     // (`constructor`, `hasOwnProperty`, ...) are not file lists and must
-    // miss (null below), and a Map (like an `Object.create(null)` map)
+    // miss ('' below), and a Map (like an `Object.create(null)` map)
     // treats `__proto__` as an ordinary key instead of the prototype
     // accessor a plain-object read would hit. The Rust snapshot is an
     // object literal, where a `__proto__` entry instead *sets the
@@ -1363,12 +1431,14 @@
         list = byProp.get(propertyName);
       } catch (err) { list = undefined; }
     }
-    if (list && list.length > 0 && typeof callback === 'function') {
-      const pick = list[Math.floor(Math.random() * list.length)];
-      callback(propertyName, pick);
-    } else if (typeof callback === 'function') {
+    if (typeof callback !== 'function') return;
+    if (list && list.length > 0) {
+      const items = [];
+      for (let i = 0; i < list.length; i++) items.push(list[i]);
+      deliverRandomFile(propertyName, callback, pickFromBag(propertyName, items));
+    } else {
       console.warn('[TruongPaper WebBridge] No files known for property:', propertyName);
-      callback(propertyName, null);
+      deliverRandomFile(propertyName, callback, '');
     }
   };
 })();

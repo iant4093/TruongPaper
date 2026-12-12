@@ -21,14 +21,18 @@ vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
     vec3 result = layer;
     if (mode == 1 || mode == 5) result = min(base, layer);
     else if (mode == 2) result = base * layer;
-    else if (mode == 4 || mode == 20) result = max(base - layer, vec3(0.0));
+    else if (mode == 3) result = 1.0 - min(vec3(1.0), (1.0 - base) / max(layer, vec3(1e-4)));
+    else if (mode == 4) result = max(base + layer - 1.0, vec3(0.0));
     else if (mode == 6 || mode == 10) result = max(base, layer);
     else if (mode == 7) result = base + layer - base * layer;
+    else if (mode == 8) result = min(vec3(1.0), base / max(1.0 - layer, vec3(1e-4)));
     else if (mode == 9) result = min(base + layer, vec3(1.0));
     else if (mode == 11) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), base));
     else if (mode == 12) result = mix(base - (1.0 - 2.0 * layer) * base * (1.0 - base), base + (2.0 * layer - 1.0) * (sqrt(max(base, vec3(0.0))) - base), step(vec3(0.5), layer));
+    else if (mode == 13) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), layer));
     else if (mode == 18) result = abs(base - layer);
     else if (mode == 19) result = base + layer - 2.0 * base * layer;
+    else if (mode == 20) result = max(base - layer, vec3(0.0));
     else if (mode == 24) result = (base + layer) * 0.5;
     else if (mode == 25) result = 1.0 - abs(1.0 - base - layer);
     else if (mode == 26) result = TpBlendSetLum(TpBlendSetSat(layer, TpBlendSat(base)), TpBlendLum(base));
@@ -59,15 +63,15 @@ float BlendNegationf(float b, float l) { return 1.0 - abs(1.0 - b - l); }
 float BlendExclusionf(float b, float l) { return b + l - 2.0 * b * l; }
 float BlendScreenf(float b, float l) { return 1.0 - (1.0 - b) * (1.0 - l); }
 float BlendOverlayf(float b, float l) { return b < 0.5 ? 2.0 * b * l : 1.0 - 2.0 * (1.0 - b) * (1.0 - l); }
-float BlendSoftLightf(float b, float l) { return l < 0.5 ? 2.0 * b * l + b * b * (1.0 - 2.0 * l) : sqrt(b) * (2.0 * l - 1.0) + 2.0 * b * (1.0 - l); }
+float BlendSoftLightf(float b, float l) { return l < 0.5 ? 2.0 * b * l + b * b * (1.0 - 2.0 * l) : sqrt(max(b, 0.0)) * (2.0 * l - 1.0) + 2.0 * b * (1.0 - l); }
 float BlendHardLightf(float b, float l) { return BlendOverlayf(l, b); }
-float BlendColorDodgef(float b, float l) { return l >= 1.0 ? l : min(b / (1.0 - l), 1.0); }
+float BlendColorDodgef(float b, float l) { return l >= 1.0 ? l : min(b / max(1.0 - l, 1e-4), 1.0); }
 float BlendColorBurnf(float b, float l) { return l <= 0.0 ? l : max(1.0 - (1.0 - b) / l, 0.0); }
 float BlendLinearLightf(float b, float l) { return l < 0.5 ? BlendSubstractf(b, 2.0 * l) : BlendAddf(b, 2.0 * (l - 0.5)); }
 float BlendVividLightf(float b, float l) { return l < 0.5 ? BlendColorBurnf(b, 2.0 * l) : BlendColorDodgef(b, 2.0 * (l - 0.5)); }
 float BlendPinLightf(float b, float l) { return l < 0.5 ? BlendDarkenf(b, 2.0 * l) : BlendLightenf(b, 2.0 * (l - 0.5)); }
 float BlendHardMixf(float b, float l) { return BlendVividLightf(b, l) < 0.5 ? 0.0 : 1.0; }
-float BlendReflectf(float b, float l) { return l >= 1.0 ? l : min(b * b / (1.0 - l), 1.0); }
+float BlendReflectf(float b, float l) { return l >= 1.0 ? l : min(b * b / max(1.0 - l, 1e-4), 1.0); }
 float BlendGlowf(float b, float l) { return BlendReflectf(l, b); }
 float BlendPhoenixf(float b, float l) { return min(b, l) - max(b, l) + 1.0; }
 #define BlendLinearDodgef BlendAddf

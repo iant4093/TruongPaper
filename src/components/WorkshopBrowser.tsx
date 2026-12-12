@@ -25,6 +25,10 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   // retained pager belongs to the query that earned it, never to a later
   // failed query with different filters.
   const [lastGoodPager, setLastGoodPager] = useState<{ page: number; totalPages: number; signature: string } | null>(null);
+  // Last-good tag groups PRESERVED across errors (data is cleared on error):
+  // the active tag filter + Miscellaneous toggles render from these so a tag
+  // can still be cleared individually until a retry succeeds.
+  const [lastGoodTagGroups, setLastGoodTagGroups] = useState<WorkshopBrowsePage['tagGroups']>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -134,6 +138,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     void invoke<WorkshopBrowsePage>('steam_browse_workshop', { query }).then((page) => {
       if (!cancelled) {
         setData(page); setLoading(false);
+        setLastGoodTagGroups(page.tagGroups ?? []);
         // Remember the last good pagination (retained across a later
         // error, and across a beyond-last success that reports no pages:
         // stepping back from there needs a total to render against).
@@ -251,8 +256,9 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     if (JSON.stringify(next) === JSON.stringify(query)) return;
     setQuery(next);
   };
+  const effectiveTagGroups = data?.tagGroups ?? lastGoodTagGroups;
   const chooseTag = (name: string, value: string) => {
-    const group = data?.tagGroups.find((g) => g.name === name);
+    const group = effectiveTagGroups.find((g) => g.name === name);
     update({ tags: [...query.tags.filter((tag) => !group?.tags.some((t) => t.tag === tag)), ...(value ? [value] : [])] });
   };
   const changePage = (page: number) => {
@@ -275,7 +281,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     return () => observer.disconnect();
   }, []);
   const selectFilter = (name: string, label: string) => {
-    const group = data?.tagGroups.find((g) => g.name === name);
+    const group = effectiveTagGroups.find((g) => g.name === name);
     return <div className="workshop-filter" key={name}><span>{label}</span>
       <Dropdown label={`Workshop ${label.toLowerCase()}`}
         value={query.tags.find((t) => group?.tags.some((tag) => tag.tag === t)) ?? ''}
@@ -371,7 +377,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     </div>
     {more && <div className="card workshop-more-filters">
       {selectFilter('Type', 'Type')}{selectFilter('Genre', 'Genre')}{selectFilter('Resolution', 'Resolution')}{selectFilter('Age Rating', 'Age rating')}
-      <div className="workshop-tags">{data?.tagGroups.find((g) => g.name === 'Miscellaneous')?.tags.map((tag) => <label key={tag.tag}>
+      <div className="workshop-tags">{effectiveTagGroups.find((g) => g.name === 'Miscellaneous')?.tags.map((tag) => <label key={tag.tag}>
         <input type="checkbox" checked={query.tags.includes(tag.tag)} onChange={(e) => update({ tags: e.target.checked ? [...query.tags, tag.tag] : query.tags.filter((t) => t !== tag.tag) })} />{tag.label}
       </label>)}</div>
     </div>}

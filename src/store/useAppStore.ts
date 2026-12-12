@@ -784,6 +784,20 @@ export const useAppStore = create<AppState>((set, get) => {
   const diagnosticsArrivalSeqById = new Map<string, number>();
   /** Bumped when a `settings://changed` event lands (the write path uses `settingsSeq`). */
   let settingsLandedSeq = 0;
+  /** Bumped when the photo cache-limit mirror lands (`setCacheLimit` success, or the
+   *  error-path `settings_get` converge after a backend-committed eviction failure).
+   *  A settings re-read that STARTED before this bump predates the cache commit, so
+   *  the write paths recheck it (like `settingsLandedSeq`) and merge the latest
+   *  confirmed cache limit instead of publishing/noting the stale read over the mirror. */
+  let settingsCacheLandedSeq = 0;
+  /** Newest backend-confirmed `maxPhotoCacheBytes` (updated by confirmed publishes and
+   *  by the cache mirror): the value a stale re-read guarded by `settingsCacheLandedSeq`
+   *  merges in place of its own predating cache field. */
+  let latestConfirmedCacheLimitBytes: number | null = null;
+  /** `settingsCacheLandedSeq` at a queued `settings://changed` arrival: at consumption,
+   *  a mismatch means a cache mirror landed after the payload arrived, so the fallback
+   *  publish merges the latest confirmed cache limit into the payload. */
+  let queuedSettingsCacheSeq = 0;
   /** Bumped when the Steam account value lands locally (login success / logout), so a
    *  `loadAll` snapshot read before that landing cannot overwrite it with the old value. */
   let steamAccountLandedSeq = 0;
@@ -831,7 +845,68 @@ export const useAppStore = create<AppState>((set, get) => {
     if (seq >= confirmedSettingsSeq) {
       confirmedSettings = settings;
       confirmedSettingsSeq = seq;
+      if (typeof settings.maxPhotoCacheBytes === 'number') {
+        latestConfirmedCacheLimitBytes = settings.maxPhotoCacheBytes;
+      }
     }
+  };
+  /** Merge the latest confirmed cache limit into a settings value whose read predates
+   *  a cache-limit landing: the read's own `maxPhotoCacheBytes` is stale by construction
+   *  (its fetch started before the backend cache commit the mirror landed), so noting or
+   *  publishing it verbatim would poison the confirmed rollback target / local settings
+   *  with the old limit. Other fields keep the read's (backend-confirmed) values. */
+  const withLatestCacheLimit = (settings: AppSettings): AppSettings =>
+    (latestConfirmedCacheLimitBytes !== null
+      && settings.maxPhotoCacheBytes !== latestConfirmedCacheLimitBytes
+      ? { ...settings, maxPhotoCacheBytes: latestConfirmedCacheLimitBytes }
+      : settings);
+  /** Land a backend-committed cache limit locally through the SAME seq discipline as
+   *  every other settings publish: capture the current write seq for the confirmed
+   *  note, bump both landed epochs (so load snapshots / consumption re-reads begun
+   *  before the change see it as landed during their flight), update the confirmed
+   *  rollback target, and publish the mirrored local settings. The mirrored value is
+   *  the backend-clamped one (`canonicalizeSettingsPatchValue`: 100 MB–10 GB), never
+   *  the caller's raw `maxBytes`. */
+  const landPhotoCacheLimitMirror = (maxBytes: number): void => {
+    const clamped = canonicalizeSettingsPatchValue('maxPhotoCacheBytes', maxBytes);
+    if (typeof clamped !== 'number' || !Number.isFinite(clamped)) return;
+    const writeSeqAtMirror = settingsSeq;
+    settingsCacheLandedSeq += 1;
+    settingsLandedSeq += 1;
+    latestConfirmedCacheLimitBytes = clamped;
+    if (confirmedSettings) {
+      // Seq-ordered like every confirmed publish: captured at mirror time, so an
+      // older-seq stale read completing afterwards cannot overwrite this mirror.
+      noteConfirmedSettings(writeSeqAtMirror, { ...confirmedSettings, maxPhotoCacheBytes: clamped });
+    }
+    const currentSettings = get().settings;
+    if (currentSettings) {
+      set({ settings: { ...currentSettings, maxPhotoCacheBytes: clamped } });
+    }
+  };
+  /** Best-effort settings converge after a `photo_set_cache_limit` invoke error: the
+   *  backend commits the DB row + in-memory limit BEFORE the eviction step that can
+   *  fail (and before its status emit), so an error return can still mean the limit
+   *  landed backend-side while local settings stay stale. Re-read `settings_get` and
+   *  land it only when nothing fresher landed during the read (no write owns the
+   *  settings, write/cache/landed seqs unchanged) — an in-flight write's own re-read
+   *  sees the committed limit and owns the publish. Never throws: the caller still
+   *  surfaces the original invoke error. */
+  const convergeSettingsAfterCacheLimitError = async (): Promise<void> => {
+    if (settingsInFlight > 0) return;
+    const writeSeqAtReadStart = settingsSeq;
+    const cacheLandedAtReadStart = settingsCacheLandedSeq;
+    const landedAtReadStart = settingsLandedSeq;
+    try {
+      const settings = await invoke<AppSettings>('settings_get');
+      if (settingsInFlight > 0 || settingsSeq !== writeSeqAtReadStart
+        || settingsCacheLandedSeq !== cacheLandedAtReadStart
+        || settingsLandedSeq !== landedAtReadStart) return;
+      settingsCacheLandedSeq += 1;
+      settingsLandedSeq += 1;
+      noteConfirmedSettings(writeSeqAtReadStart, settings);
+      set({ settings });
+    } catch { /* best-effort converge: the original cache-limit error still surfaces */ }
   };
   /** After a monitors landing repaired the selection (selected display gone), persist
    *  + broadcast the repair like a user `selectMonitor` — via the emit helper, whose
@@ -2316,6 +2391,7 @@ export const useAppStore = create<AppState>((set, get) => {
           // write seq at ARRIVAL, never to whatever seq is current when a
           // deferred landing eventually runs.
           const seqAtArrival = settingsSeq;
+          const cacheLandedSeqAtArrival = settingsCacheLandedSeq;
           if (settingsInFlight > 0) {
             // Don't flicker the optimistic value mid-write, but don't drop the change
             // either: queue the latest one so the settling write re-reads after publish.
@@ -2323,6 +2399,7 @@ export const useAppStore = create<AppState>((set, get) => {
             if (arrivalSeq > queuedSettingsChangedSeq) {
               queuedSettingsChangedSeq = arrivalSeq;
               queuedSettingsWriteSeq = seqAtArrival;
+              queuedSettingsCacheSeq = cacheLandedSeqAtArrival;
               queuedSettingsPayload = payload;
             }
             return;
@@ -2349,6 +2426,7 @@ export const useAppStore = create<AppState>((set, get) => {
               if (arrivalSeq > queuedSettingsChangedSeq) {
                 queuedSettingsChangedSeq = arrivalSeq;
                 queuedSettingsWriteSeq = seqAtArrival;
+                queuedSettingsCacheSeq = cacheLandedSeqAtArrival;
                 queuedSettingsPayload = payload;
               }
               return;
@@ -2362,8 +2440,13 @@ export const useAppStore = create<AppState>((set, get) => {
             }
             settingsLandedSeq += 1;
             publishedSettingsSeq = Math.max(publishedSettingsSeq, arrivalSeq);
-            noteConfirmedSettings(seqAtArrival, payload);
-            set({ settings: payload });
+            // A cache mirror landed after this payload arrived (deferred landing):
+            // the payload's cache field predates that backend commit, so merge the
+            // latest confirmed limit instead of republishing the old one.
+            const landedPayload = settingsCacheLandedSeq !== cacheLandedSeqAtArrival
+              ? withLatestCacheLimit(payload) : payload;
+            noteConfirmedSettings(seqAtArrival, landedPayload);
+            set({ settings: landedPayload });
           });
         }),
         listen<PlaybackPauseChanged>('playback://pause-changed', ({ payload }) => {
@@ -2629,22 +2712,28 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     setCacheLimit: async (maxBytes) => {
-      await invoke('photo_set_cache_limit', { maxBytes });
+      try {
+        await invoke('photo_set_cache_limit', { maxBytes });
+      } catch (error) {
+        // The backend commits the DB row + in-memory limit BEFORE the eviction
+        // step that can fail (and before its status emit), so an invoke error
+        // does not mean the limit stayed unchanged: converge local status and
+        // settings best-effort (the re-read also covers pre-commit errors,
+        // which simply re-land the unchanged backend value), then surface the
+        // ORIGINAL failure — never swallow it into a false success.
+        await refreshPhotoStatusBestEffort();
+        await convergeSettingsAfterCacheLimitError();
+        throw error;
+      }
       // Mirror into the local settings copy on success: this command emits
       // no `settings://changed`, so without the mirror the local
       // `maxPhotoCacheBytes` (and the confirmed rollback target) stay stale
       // and a later settings rollback would republish the old limit over
-      // the backend's new one. Landing it like every other settings publish
-      // (epoch bump) so a `loadAll` snapshot read begun before the change
-      // cannot overwrite it with its stale value either.
-      if (confirmedSettings) {
-        confirmedSettings = { ...confirmedSettings, maxPhotoCacheBytes: maxBytes };
-      }
-      const currentSettings = get().settings;
-      if (currentSettings) {
-        settingsLandedSeq += 1;
-        set({ settings: { ...currentSettings, maxPhotoCacheBytes: maxBytes } });
-      }
+      // the backend's new one. Landed through the settings seq discipline
+      // (write-seq capture + landed/cache epochs, backend-clamped value) so
+      // a concurrent write's re-read predating this change cannot publish or
+      // note its stale limit over the mirror either.
+      landPhotoCacheLimitMirror(maxBytes);
       await refreshPhotoStatusBestEffort();
     },
 
@@ -3205,7 +3294,7 @@ export const useAppStore = create<AppState>((set, get) => {
       steamLoginRun += 1;
       activeSteamLoginAttempt = 0;
       steamAccountLandedSeq += 1;
-      set({ steamAccount: null, steamSigningIn: false, qrMatrix: null, need2Fa: null, steamLoginAttempt: steamLoginRun });
+      set({ steamAccount: null, steamSigningIn: false, authModalOpen: false, qrMatrix: null, need2Fa: null, steamLoginAttempt: steamLoginRun });
     },
 
     selectMonitor: (monitorId) => {
@@ -3413,7 +3502,18 @@ export const useAppStore = create<AppState>((set, get) => {
         // the entry below: landing the snapshot would revert that display to its
         // pre-landing source. Landings on OTHER displays must not discard this
         // apply's own result — the merge below is single-entry, so they stand.
-        if ((monitorsLandedSeqByMonitor.get(monitorId) ?? 0) !== startMonitorLandedSeq) return;
+        if ((monitorsLandedSeqByMonitor.get(monitorId) ?? 0) !== startMonitorLandedSeq) {
+          // Dropped landing (a fresher landing for this display — e.g. the
+          // backend `wallpaper://changed` for this very apply — bumped the
+          // landed seq during the fetch): the snapshot must not land, but the
+          // trust-promotion/eviction the landed path runs still must. Without
+          // it, a prompt this superseding apply just made stale (occupant seq
+          // mismatch, or its monitor removed by the fresher landing) stays
+          // visible until a click or an unrelated landing. Confirm still
+          // refuses stale replays on its own seq rechecks.
+          promoteQueuedUntrustedApplication();
+          return;
+        }
         // This monitor landing is fresher than any list fetch started before it.
         liveMonitorsLandedSeq += 1;
         bumpMonitorsLanded([monitorId]);
@@ -3698,6 +3798,12 @@ export const useAppStore = create<AppState>((set, get) => {
     updateSettings: async (partial) => {
       const seq = ++settingsSeq;
       const startChangedSeq = settingsChangedSeq;
+      // Cache-limit epoch at write start: a mirror landing after this point
+      // postdates this write's verification reads' backend snapshots (a read
+      // issued for this write can resolve with a pre-commit snapshot even
+      // when the mirror landed before the read was issued), so the read
+      // guards below merge the latest confirmed limit whenever this moved.
+      const cacheLandedAtWriteStart = settingsCacheLandedSeq;
       const before = get().settings;
       // Seed the last-confirmed value only when nothing is in flight (then the local
       // value IS confirmed): a write starting behind another write's optimistic
@@ -3720,13 +3826,24 @@ export const useAppStore = create<AppState>((set, get) => {
         settingsUpdateChain = chainedUpdate.then(() => undefined, () => undefined);
         await chainedUpdate;
         updateLanded = true;
+        const cacheLandedBeforeSuccessRead = settingsCacheLandedSeq;
+        const landedBeforeSuccessRead = settingsLandedSeq;
         const settings = await invoke<AppSettings>('settings_get');
+        // A cache-limit mirror (or other fresher settings landing) during this
+        // read: the read predates it, so its cache field is stale — merge the
+        // latest confirmed limit before noting/publishing, or this read would
+        // poison the confirmed rollback target and republish the old limit
+        // over the mirror.
+        const guardedSettings = (settingsCacheLandedSeq !== cacheLandedAtWriteStart
+          || settingsCacheLandedSeq !== cacheLandedBeforeSuccessRead
+          || settingsLandedSeq !== landedBeforeSuccessRead)
+          ? withLatestCacheLimit(settings) : settings;
         // This read is backend-confirmed whichever write is latest (like favorites):
         // a superseded success still advances the rollback target to what the
         // backend actually holds, even though only the latest write may publish —
         // but ordered by write seq: a stale read completing after a NEWER write's
         // read must not overwrite that newer confirmed value.
-        noteConfirmedSettings(seq, settings);
+        noteConfirmedSettings(seq, guardedSettings);
         settingsWriteConfirmedSeq = Math.max(settingsWriteConfirmedSeq, seq);
         // A newer write is still in flight and will publish the final state.
         if (seq === settingsSeq) {
@@ -3734,7 +3851,7 @@ export const useAppStore = create<AppState>((set, get) => {
           // (seq already captured) must see the confirmed settings as landed during
           // its flight, not land its pre-commit snapshot over them.
           settingsLandedSeq += 1;
-          set({ settings });
+          set({ settings: guardedSettings });
         }
       } catch (error) {
         // Set when the rollback re-read proves this write actually landed:
@@ -3758,13 +3875,25 @@ export const useAppStore = create<AppState>((set, get) => {
           // confirmed seq itself (see the resolve decision below).
           const confirmedSeqBeforeRollbackRead = settingsWriteConfirmedSeq;
           const landedSeqBeforeRollbackRead = settingsLandedSeq;
+          const cacheLandedSeqBeforeRollbackRead = settingsCacheLandedSeq;
           const changedSeqBeforeRollbackRead = settingsChangedSeq;
           const queuedChangedSeqBeforeRollbackRead = queuedSettingsChangedSeq;
           try {
             const settings = await invoke<AppSettings>('settings_get');
+            // A cache-limit landing during this re-read: the read predates the
+            // backend cache commit, so merge the latest confirmed limit before
+            // noting/publishing — verbatim, this stale read would poison
+            // `confirmedSettings` with the old limit and publish it over the
+            // mirror. (The intended-value match below still runs against the
+            // re-read itself: it proves THIS write landed, cache field aside.)
+            const cacheLandedDuringRollbackRead = settingsCacheLandedSeq !== cacheLandedAtWriteStart
+              || settingsCacheLandedSeq !== cacheLandedSeqBeforeRollbackRead
+              || settingsLandedSeq !== landedSeqBeforeRollbackRead;
+            const guardedSettings = cacheLandedDuringRollbackRead
+              ? withLatestCacheLimit(settings) : settings;
             // Seq-ordered like the success read: this rollback read may complete
             // after a newer write's confirmed read and must not overwrite it.
-            noteConfirmedSettings(seq, settings);
+            noteConfirmedSettings(seq, guardedSettings);
             settingsWriteConfirmedSeq = Math.max(settingsWriteConfirmedSeq, seq);
             // The re-read carries every intended (patched) value: the update
             // landed backend-side and only the first verification read
@@ -3825,6 +3954,13 @@ export const useAppStore = create<AppState>((set, get) => {
                 || seq !== settingsSeq
                 || confirmedSeqBeforeRollbackRead >= seq
                 || settingsLandedSeq !== landedSeqBeforeRollbackRead
+                // A cache-limit landing after this write started (during the
+                // re-read or before it, with the re-read resolving a
+                // pre-commit snapshot) is superseding evidence exactly like
+                // a landed-settings change: this write landed, then the
+                // cache commit superseded its snapshot.
+                || settingsCacheLandedSeq !== cacheLandedAtWriteStart
+                || settingsCacheLandedSeq !== cacheLandedSeqBeforeRollbackRead
                 || queuedSettingsChangedSeq > queuedChangedSeqBeforeRollbackRead
                 || settingsChangedSeq !== changedSeqBeforeRollbackRead
                 || queuedSettingsChangedSeq > startChangedSeq
@@ -3832,9 +3968,11 @@ export const useAppStore = create<AppState>((set, get) => {
             // Recheck AFTER the re-read resolves: a newer write that started while
             // this rollback read was in flight owns the settings now, and publishing
             // this stale rollback would overwrite its (newer) optimistic value.
+            // The guarded value (latest cache limit merged when a cache landing
+            // raced the read) is what publishes, never the predating snapshot.
             if (seq === settingsSeq) {
               settingsLandedSeq += 1;
-              set({ settings });
+              set({ settings: guardedSettings });
             }
           } catch {
             // Both calls failed: publish the last CONFIRMED settings, not this
@@ -3865,6 +4003,7 @@ export const useAppStore = create<AppState>((set, get) => {
           const consumedSeq = queuedSettingsChangedSeq;
           const consumedPayload = queuedSettingsPayload;
           const consumedWriteSeq = queuedSettingsWriteSeq;
+          const consumedCacheSeq = queuedSettingsCacheSeq;
           const settingsSeqAtConsume = settingsSeq;
           const settingsLandedSeqAtConsume = settingsLandedSeq;
           // `settingsLandedSeq` belongs in the guard: a `loadAll` publishing
@@ -3878,6 +4017,7 @@ export const useAppStore = create<AppState>((set, get) => {
             if (queuedSettingsChangedSeq === consumedSeq) {
               queuedSettingsChangedSeq = 0;
               queuedSettingsWriteSeq = 0;
+              queuedSettingsCacheSeq = 0;
               queuedSettingsPayload = null;
             }
           };
@@ -3910,8 +4050,13 @@ export const useAppStore = create<AppState>((set, get) => {
               clearIfOurs();
               settingsLandedSeq += 1;
               publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
-              noteConfirmedSettings(settingsSeqAtConsume, consumedPayload);
-              set({ settings: consumedPayload });
+              // A cache mirror landed after this payload arrived: its cache
+              // field predates that commit, so merge the latest confirmed
+              // limit instead of republishing the old one over the mirror.
+              const payloadToPublish = settingsCacheLandedSeq !== consumedCacheSeq
+                ? withLatestCacheLimit(consumedPayload) : consumedPayload;
+              noteConfirmedSettings(settingsSeqAtConsume, payloadToPublish);
+              set({ settings: payloadToPublish });
             } else if (stillCurrent() && consumedPayload) {
               // Superseded fallback — gated on the intervening write having
               // ACTUALLY confirmed/re-read (`settingsWriteConfirmedSeq`

@@ -75,6 +75,27 @@ export function contextMenuItems(
   if (field) {
     const readOnly = field.readOnly || field.disabled;
     const some = hasSelection(field);
+    // Build-time snapshot: typing/Backspace behind a mouse-opened menu (focus
+    // stays in the field) must not desync Cut/Copy — at activation the field
+    // is verified against this snapshot and the command aborts on drift.
+    let buildValue: string | null = null;
+    try { buildValue = field.value; } catch { buildValue = null; }
+    let buildSelStart: number | null = null;
+    let buildSelEnd: number | null = null;
+    try {
+      if (field.selectionStart !== null && field.selectionEnd !== null) {
+        buildSelStart = field.selectionStart;
+        buildSelEnd = field.selectionEnd;
+      }
+    } catch { buildSelStart = null; buildSelEnd = null; }
+    const fieldDriftedSinceBuild = (): boolean => {
+      try { if (buildValue !== null && field.value !== buildValue) return true; } catch { /* unreadable */ }
+      try {
+        if (buildSelStart !== null && field.selectionStart !== buildSelStart) return true;
+        if (buildSelEnd !== null && field.selectionEnd !== buildSelEnd) return true;
+      } catch { /* selection API unavailable */ }
+      return false;
+    };
     // Field Cut/Copy: check the execCommand RESULT (it returns false on
     // engines without the command, and throws on some) and fall back to
     // the async clipboard API — the selection Copy below is hardened the
@@ -83,6 +104,9 @@ export function contextMenuItems(
       // Entry recheck (Paste has one): the field may have detached or
       // become non-editable between menu build and the click.
       if (!field.isConnected) return;
+      // Stale-build guard: the field changed since the menu was built (typing
+      // behind a mouse-opened menu) — clipboard content would be wrong.
+      if (fieldDriftedSinceBuild()) return;
       if (command === 'cut' && (field.readOnly || field.disabled)) return;
       field.focus();
       // Intent snapshot at start (same pattern as Paste below): after the
@@ -245,6 +269,9 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   const listRef = useRef<HTMLUListElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const layerRef = useRef<symbol | null>(null);
+  const swallowerCleanupRef = useRef<(() => void) | null>(null);
+  // Opener field snapshot at menu-build time (item: live Cut/Copy refresh).
+  const buildFieldSnapshotRef = useRef<{ field: Editable; value: string; start: number | null; end: number | null } | null>(null);
   const close = useCallback(() => setMenu(null), []);
   /** Close and give keyboard focus back to whatever opened the menu. */
   const closeAndRestore = useCallback(() => {
@@ -267,6 +294,43 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     }
   }, []);
 
+  // Live Cut/Copy refresh for mouse-opened menus: focus stays in the opener
+  // field, so typing/Backspace/selection changes behind the menu drift from
+  // the build snapshot. Recompute Cut/Copy disabled from CURRENT field state
+  // (drifted => disabled) and return whether drifted (activation must abort).
+  const refreshMenuForFieldDrift = useCallback((): boolean => {
+    const snap = buildFieldSnapshotRef.current;
+    if (!snap) return false;
+    const field = snap.field;
+    let drifted = !field.isConnected;
+    try { if (field.isConnected && field.value !== snap.value) drifted = true; } catch { /* unreadable */ }
+    try {
+      if (snap.start !== null && field.selectionStart !== snap.start) drifted = true;
+      if (snap.end !== null && field.selectionEnd !== snap.end) drifted = true;
+    } catch { /* selection API unavailable */ }
+    const current = menuRef.current;
+    if (current && field.isConnected) {
+      const hasSel = hasSelection(field);
+      let changed = false;
+      const nextItems = current.items.map((it) => {
+        if (it.label !== 'Cut' && it.label !== 'Copy') return it;
+        const disabled = drifted || field.disabled || !hasSel || field.type === 'password' || (it.label === 'Cut' && field.readOnly);
+        if (it.disabled === disabled) return it;
+        changed = true;
+        return { ...it, disabled };
+      });
+      if (changed) {
+        setMenu({ ...current, items: nextItems });
+        const h = highlightRef.current;
+        if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
+      }
+    } else if (current && !field.isConnected) {
+      const nextItems = current.items.map((it) => (it.label === 'Cut' || it.label === 'Copy') ? { ...it, disabled: true } : it);
+      if (nextItems.some((it, i) => it.disabled !== current.items[i].disabled)) setMenu({ ...current, items: nextItems });
+    }
+    return drifted;
+  }, []);
+
   // Held-key repeat swallower, armed when an Enter/Space press ACTIVATES a
   // menu item: that first press closes+unmounts the menu and restores
   // focus to the opener, so the SAME held press's auto-repeats (and, for
@@ -279,36 +343,61 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   const armRepeatSwallower = useCallback((activationKey: string) => {
     const rawOpener = openerRef.current;
     const opener = rawOpener && rawOpener !== document.body && rawOpener !== document.documentElement ? rawOpener : null;
-    if (!opener?.isConnected) return;
-    const targetsOpener = (event: Event): boolean => {
-      try {
-        if (typeof event.composedPath === 'function' && event.composedPath().includes(opener)) return true;
-      } catch { /* fall through to the target check */ }
+    // Arm even with no usable opener: closeAndRestore falls back to the view
+    // heading (or <body>), and the held press's repeats/keyup land there —
+    // arming nothing let a held Space scroll the view.
+    const fallbackHeading = (): HTMLElement | null =>
+      document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]');
+    const targetsOpenerOrFallback = (event: Event): boolean => {
       const target = event.target;
-      return target === opener || (target instanceof Node && opener.contains(target));
+      if (target === document.body || target === document.documentElement || target === document) return true;
+      try {
+        if (typeof event.composedPath === 'function') {
+          const path = event.composedPath();
+          if (opener?.isConnected && path.includes(opener)) return true;
+          const heading = fallbackHeading();
+          if (heading && path.includes(heading)) return true;
+        }
+      } catch { /* fall through to the target check */ }
+      const heading = fallbackHeading();
+      if (heading && (target === heading || (target instanceof Node && heading.contains(target)))) return true;
+      return !!opener?.isConnected && (target === opener || (target instanceof Node && opener.contains(target)));
     };
     function cleanup(): void {
-      document.removeEventListener('keydown', onRepeatKeyDown, true);
-      document.removeEventListener('keyup', onRepeatKeyUp, true);
+      window.removeEventListener('keydown', onRepeatKeyDown, true);
+      window.removeEventListener('keyup', onRepeatKeyUp, true);
+      window.removeEventListener('blur', cleanup);
+      window.clearTimeout(safetyTimer);
+      if (swallowerCleanupRef.current === cleanup) swallowerCleanupRef.current = null;
     }
     const onRepeatKeyDown = (event: KeyboardEvent): void => {
-      if (!event.repeat || event.key !== activationKey || !targetsOpener(event)) return;
+      if (!event.repeat || event.key !== activationKey) return;
+      // While armed, swallow repeats regardless of target (capture on window):
+      // they are the arming press auto-repeating, wherever focus landed.
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
     };
     const onRepeatKeyUp = (event: KeyboardEvent): void => {
       if (event.key !== activationKey) return;
-      if (targetsOpener(event)) {
+      if (targetsOpenerOrFallback(event)) {
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
       }
       cleanup();
     };
-    document.addEventListener('keydown', onRepeatKeyDown, true);
-    document.addEventListener('keyup', onRepeatKeyUp, true);
+    // Safety timeout + blur cleanup: a missed keyup (Alt-Tab away and back)
+    // must not leak this listener swallowing the next genuine Space keyup.
+    const safetyTimer = window.setTimeout(cleanup, 5000);
+    swallowerCleanupRef.current?.();
+    swallowerCleanupRef.current = cleanup;
+    window.addEventListener('keydown', onRepeatKeyDown, true);
+    window.addEventListener('keyup', onRepeatKeyUp, true);
+    window.addEventListener('blur', cleanup);
   }, []);
+  // Unmount cleanup for an armed swallower (listeners live on window).
+  useEffect(() => () => { swallowerCleanupRef.current?.(); }, []);
 
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
@@ -391,6 +480,22 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         togglePause: () => { s.setPlaybackPaused(!paused).catch((err) => toast.error(err, 'Could not change playback')); },
         openSettings: onOpenSettings,
       });
+      const buildField = editableTarget(event.target);
+      if (buildField) {
+        let snapValue = '';
+        try { snapValue = buildField.value; } catch { snapValue = ''; }
+        let snapStart: number | null = null;
+        let snapEnd: number | null = null;
+        try {
+          if (buildField.selectionStart !== null && buildField.selectionEnd !== null) {
+            snapStart = buildField.selectionStart;
+            snapEnd = buildField.selectionEnd;
+          }
+        } catch { snapStart = null; snapEnd = null; }
+        buildFieldSnapshotRef.current = { field: buildField, value: snapValue, start: snapStart, end: snapEnd };
+      } else {
+        buildFieldSnapshotRef.current = null;
+      }
       setHighlight(-1);
       setKeyboardActive(false);
       menuInstanceSeqRef.current += 1;
@@ -416,7 +521,15 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // handled document-wide below (plus the ul's own handler inside the
     // list), with aria-activedescendant tracking the highlight. Only a
     // KEYBOARD-invoked open (0,0/invalid coords) moves focus to the list.
-    if (menu.keyboardInvoked) list.focus();
+    if (menu.keyboardInvoked) {
+      // Editable openers keep focus too (document handler covers nav): focusing
+      // the list would blur-commit the field behind the menu.
+      const opener = openerRef.current;
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const editableOpener = (opener !== null && (editableTarget(opener) !== null || opener.isContentEditable))
+        || (activeEl !== null && editableTarget(activeEl) !== null);
+      if (!editableOpener) list.focus();
+    }
   }, [menu]);
 
   const menuInstance = menu?.instance ?? null;
@@ -458,6 +571,8 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const isNav = key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End';
       const isActivation = key === 'Enter' || key === ' ' || key === 'Spacebar';
       if (!isNav && !isActivation) return;
+      // Modified / IME-composing presses belong to the opener field.
+      if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
       if (!isTopEscapeLayer(layer)) return;
       const target = event.target;
       if (target instanceof Node && listRef.current?.contains(target)) return;
@@ -485,6 +600,10 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       setHighlight(at < 0 ? enabledNow[step === 1 ? 0 : enabledNow.length - 1]
         : enabledNow[(at + step + enabledNow.length) % enabledNow.length]);
     };
+    const capturedSnap = buildFieldSnapshotRef.current;
+    const onFieldDriftEvent = () => { refreshMenuForFieldDrift(); };
+    document.addEventListener('input', onFieldDriftEvent, true);
+    document.addEventListener('selectionchange', onFieldDriftEvent);
     window.addEventListener('pointerdown', onPointer, true);
     window.addEventListener('keydown', onKey, true);
     document.addEventListener('keydown', onNavKey, true);
@@ -494,6 +613,9 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     return () => {
       popEscapeLayer(layer);
       if (layerRef.current === layer) layerRef.current = null;
+      document.removeEventListener('input', onFieldDriftEvent, true);
+      document.removeEventListener('selectionchange', onFieldDriftEvent);
+      if (buildFieldSnapshotRef.current === capturedSnap) buildFieldSnapshotRef.current = null;
       window.removeEventListener('pointerdown', onPointer, true);
       window.removeEventListener('keydown', onKey, true);
       document.removeEventListener('keydown', onNavKey, true);
@@ -501,12 +623,15 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       window.removeEventListener('resize', close);
       document.removeEventListener('scroll', close, true);
     };
-  }, [menuInstance, close, closeAndRestore, armRepeatSwallower]);
+  }, [menuInstance, close, closeAndRestore, armRepeatSwallower, refreshMenuForFieldDrift]);
 
   if (!menu) return null;
   const enabled = menu.items.map((item, i) => (item.disabled ? -1 : i)).filter((i) => i >= 0);
   const run = (item: ContextMenuItem, activationKey?: string) => {
     if (item.disabled) return;
+    // Verify-and-abort: field drifted since build — refresh items and don't
+    // act on stale Cut/Copy state.
+    if ((item.label === 'Cut' || item.label === 'Copy') && refreshMenuForFieldDrift()) return;
     // Restore focus like Escape/Tab do; the action itself may move focus on (e.g. paste
     // into a field), which then wins because it runs after the restore.
     closeAndRestore();
@@ -524,6 +649,8 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     if (event.key === 'Escape' || event.key === 'Tab') {
       event.preventDefault(); closeAndRestore(); return;
     }
+    // Modified / IME-composing presses are not menu navigation/activation.
+    if (event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
       event.preventDefault();
       setKeyboardActive(true);

@@ -976,7 +976,7 @@ export const PlaylistsView: React.FC<{
         (disclosed as Error & { duplicateKeys?: number }).duplicateKeys = duplicatePresetKeys;
         throw disclosed;
       }
-      throw err;
+      throw tagCounts(err as Error, true);
     }
     // A failed rollback leaves the wallpaper showing the imported values: the preset
     // exists, but it was not cleanly restored — reported distinctly by the caller.
@@ -1097,10 +1097,11 @@ export const PlaylistsView: React.FC<{
         }
       }
       let savedAlbumsCount = 0;
+      let skippedExistingAlbumsCount = 0;
       for (const slug of parsed.albumSlugs) {
         const normalized = normalizeAlbumSlug(slug);
         // Judge against the live store (addAlbum updates it), not the list captured at click.
-        if (useAppStore.getState().savedAlbums.some((a) => normalizeAlbumSlug(a.albumSlug) === normalized)) continue;
+        if (useAppStore.getState().savedAlbums.some((a) => normalizeAlbumSlug(a.albumSlug) === normalized)) { skippedExistingAlbumsCount += 1; continue; }
         try { await addAlbum(normalized); savedAlbumsCount += 1; }
         catch (err) { failures.push(err); }
       }
@@ -1144,6 +1145,7 @@ export const PlaylistsView: React.FC<{
       // a present-but-non-array section): disclose the remainder too.
       const droppedAlbumEntries = (parsed.droppedAlbumSlugs ?? 0) - (parsed.invalidAlbumSlugs ?? 0);
       if (droppedAlbumEntries > 0) problems.push(`${plural(droppedAlbumEntries, 'album')} skipped (empty, duplicate or not text)`);
+      if (skippedExistingAlbumsCount > 0) problems.push(`${plural(skippedExistingAlbumsCount, 'album')} skipped because already saved`);
       if (partialPresets > 0) problems.push(`${plural(partialPresets, 'preset')} restored except ${plural(partialMissingKeys, 'key')} with no default remain live on the wallpaper`);
       if (skippedPresets > 0) problems.push(`${plural(skippedPresets, 'preset')} skipped (wallpaper not installed, or already saved)`);
       if (rollbackFailedPresets > 0) problems.push(`${plural(rollbackFailedPresets, 'preset')} saved, but the live wallpaper still shows the imported values (it could not be put back)`);
@@ -1167,7 +1169,7 @@ export const PlaylistsView: React.FC<{
         const presetPart = savedPresets > 0 ? ` and restored ${plural(savedPresets, 'preset')}` : '';
         toast.success(`Loaded ${plural(savedCount, 'playlist')} and ${plural(savedAlbumsCount, 'album')}${presetPart}`);
       } else if (failures.length === 0 && problems.length === 0) {
-        toast.info('Nothing to load — the file has no playlists.');
+        toast.info('Nothing to load — the file has no playlists or albums.');
       }
     } finally {
       if (fileRef.current) fileRef.current.value = '';

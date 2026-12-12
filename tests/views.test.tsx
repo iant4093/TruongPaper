@@ -59,6 +59,13 @@ describe('Main studio window', () => {
     expect(await screen.findByRole('combobox', { name: 'Active display' })).toBeTruthy();
 
     const nav = screen.getByRole('navigation', { name: 'Studio views' });
+    // Round-27 #4: the initial tab is already 'all' (Library), so the loop's
+    // first Library click would be pre-satisfied and prove no navigation.
+    // Leave Library first so the loop's first leg is a real return navigation.
+    await act(async () => {
+      fireEvent.click(within(nav).getByRole('button', { name: 'Photography' }));
+    });
+    await screen.findByRole('heading', { level: 2, name: HEADINGS.photos }, { timeout: 10000 });
     for (const [key, label] of STUDIO_TABS) {
       await act(async () => {
         fireEvent.click(within(nav).getByRole('button', { name: label }));
@@ -86,9 +93,21 @@ describe('Main studio window', () => {
     await screen.findByRole('heading', { level: 2, name: HEADINGS.workshop }, { timeout: 2000 });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
-    expect(await screen.findByText('Wallpaper properties')).toBeTruthy();
-    expect(screen.getByText('Scheme Color')).toBeTruthy();
-    expect(screen.getByText('Rain Speed')).toBeTruthy();
+    // Round-27 #3: the drawer is ALWAYS mounted inside an aria-hidden,
+    // inert slot while closed, so a bare getByText matches the hidden
+    // closed drawer and a click that only SELECTS (onOpenDetails dropped)
+    // would pass. Require the OPEN drawer: role lookup (absent while
+    // aria-hidden/inert), slot aria-hidden=false + no inert, queries scoped
+    // within the visible drawer container.
+    const drawer = await screen.findByRole('complementary', { name: 'Wallpaper details' });
+    const slot = drawer.closest('.inspector-slot')!;
+    expect(slot).toBeTruthy();
+    expect(slot.getAttribute('aria-hidden')).toBe('false');
+    expect(slot.hasAttribute('inert')).toBe(false);
+    const withinDrawer = within(drawer);
+    expect(await withinDrawer.findByText('Wallpaper properties')).toBeTruthy();
+    expect(withinDrawer.getByText('Scheme Color')).toBeTruthy();
+    expect(withinDrawer.getByText('Rain Speed')).toBeTruthy();
   });
 
   it('opens the current wallpaper from the top button and other wallpapers only from their i button', async () => {
@@ -286,8 +305,14 @@ describe('Main studio window', () => {
     expect(screen.getByRole('button', { name: 'Details for Neon Rain City' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
     // Back to All so the Photography offline leg below starts unfiltered.
+    // Round-27 #5: Lo-fi alone only proves we LEFT Scenes (Lo-fi is also
+    // under Videos) — Neon (a scene, absent under Videos per :282 above)
+    // present under All proves All ≠ Videos.
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'All' })); });
-    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeTruthy());
+    await vi.waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Details for Neon Rain City' })).toBeTruthy();
+    });
 
     fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
     expect(await screen.findByText('8 photos ready offline')).toBeTruthy();
@@ -399,6 +424,13 @@ describe('Main studio window', () => {
     // never added, changing the shared backend's seed for later tests.
     const beforeWasFavorite = (useAppStore.getState().photoStatus!.favoritePhotos ?? [])
       .some((fav) => fav.id === before.id);
+    // Round-27 #6: DISPLAY-2's on-screen photo at start — the Next below
+    // rotates DISPLAY-1 only, so DISPLAY-2 must be unchanged after it, and
+    // finally must restore BOTH displays (not just DISPLAY-1).
+    const beforeDisplay2 = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2'];
+    const display2WasFavorite = beforeDisplay2
+      ? (useAppStore.getState().photoStatus!.favoritePhotos ?? []).some((fav) => fav.id === beforeDisplay2.id)
+      : false;
     // The favorite + rotation this test performs hit the shared preview
     // backend: whatever failed below, finally restores the photo's
     // original favorite flag, puts it back on screen, and restores the
@@ -451,6 +483,11 @@ describe('Main studio window', () => {
     expect(appliedBtn.disabled).toBe(true);
     await act(async () => { fireEvent.click(within(document.querySelector('.view-content') as HTMLElement).getByRole('button', { name: 'Next photo' })); });
     expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).not.toBe(before.id);
+    // DISPLAY-2 unchanged by DISPLAY-1's Next (a rotate-all regression
+    // would move both and pass the DISPLAY-1-only pin above).
+    if (beforeDisplay2) {
+      expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(beforeDisplay2.id);
+    }
     } finally {
       await act(async () => {
         // Re-apply the pre-test photo (it must still be a favorite to apply),
@@ -459,6 +496,13 @@ describe('Main studio window', () => {
         await invoke('photo_set_favorite', { photoId: before.id, favorite: true }).catch(() => {});
         await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: before.id }).catch(() => {});
         await invoke('photo_set_favorite', { photoId: before.id, favorite: beforeWasFavorite }).catch(() => {});
+        // Restore DISPLAY-2 too (round-27 #6): same favorite→apply→
+        // restore-flag sequence, each step guarded independently.
+        if (beforeDisplay2) {
+          await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: true }).catch(() => {});
+          await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-2', photoId: beforeDisplay2.id }).catch(() => {});
+          await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: display2WasFavorite }).catch(() => {});
+        }
         // Restore the other favorites cleared at the top of this test, each
         // guarded so one failure cannot skip the rest. (`before` itself is
         // in the restore set exactly when beforeWasFavorite, handled above.)

@@ -107,6 +107,68 @@ fn confined_photo_delete(path: &Path, app_data_dir: &Path) -> bool {
     crate::photo_caption::is_confined_cache_path(path, &crate::data_dir::photos_root(app_data_dir))
 }
 
+/// Ids of eviction-candidate rows whose stored file path is NOT confined to
+/// the photo cache (`confined_photo_delete` gate) while the file exists.
+///
+/// Command-side confinement for the delegated evictors: both
+/// `photo_set_cache_limit` and the refill path hand eviction to the core
+/// helper, whose plan selects rows from the DB alone. Passing these ids in
+/// the evictor's never-evict (`currently_displayed`) set keeps unconfined
+/// rows out of the evictable set before delegation, so their rows stay
+/// `file_present = 1` (retryable later, and restored-by-construction) instead
+/// of being claimed and deleted through a path outside the cache root.
+/// Candidates mirror the evictor's own selection (present, non-favorite,
+/// already shown, in history); a candidate whose file is simply gone is not
+/// unconfined — deleting nothing and marking its row evicted is truthful, so
+/// it is left evictable. The DB lock is held only for the row scan; the
+/// per-file confinement checks (canonicalization) run after it is dropped.
+/// A failed scan logs and yields no exclusions (the core evictor's own
+/// confinement gate, and the post-eviction restore in
+/// `photo_set_cache_limit`, remain as backstops) rather than failing the
+/// caller's cache operation.
+fn unconfined_evictable_photo_ids(db: &Arc<Mutex<Connection>>, app_data_dir: &Path) -> Vec<String> {
+    let rows: Vec<(String, String)> = {
+        let conn = db.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT id, file_path FROM photos_cache
+             WHERE file_present = 1 AND is_favorite = 0
+               AND last_shown_at IS NOT NULL
+               AND id IN (SELECT photo_id FROM photos_history)",
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) => {
+                tracing::warn!("photo eviction confinement scan failed to prepare: {err}");
+                return Vec::new();
+            }
+        };
+        let collected =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+        match collected {
+            Ok(rows) => match rows.collect::<Result<Vec<_>, _>>() {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!("photo eviction confinement scan failed: {err}");
+                    return Vec::new();
+                }
+            },
+            Err(err) => {
+                tracing::warn!("photo eviction confinement scan failed: {err}");
+                return Vec::new();
+            }
+        }
+    };
+    rows.into_iter()
+        .filter(|(_, rel)| {
+            let path = app_data_dir.join(rel);
+            // Gone files need no confinement: eviction deletes nothing for
+            // them. Anything present (incl. a symlink/dangling link, which
+            // `symlink_metadata` still sees) must pass the gate.
+            std::fs::symlink_metadata(&path).is_ok() && !confined_photo_delete(&path, app_data_dir)
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct PhotoServiceState {
     pub db: Arc<Mutex<Connection>>,
@@ -464,6 +526,22 @@ impl PhotoServiceState {
             }
         }
         let budget = self.download_budget(filter);
+        // Command-side confinement for the delegated refill eviction: the
+        // refill's internal evictor selects rows from the DB alone, so
+        // unconfined eviction candidates join the never-evict (displayed) set
+        // for this pass — their rows stay present instead of being claimed
+        // and deleted through a path outside the cache root (see
+        // `unconfined_evictable_photo_ids`).
+        let mut displayed_with_unconfined = displayed.to_vec();
+        let unconfined = unconfined_evictable_photo_ids(&self.db, &self.app_data_dir);
+        if !unconfined.is_empty() {
+            tracing::warn!(
+                "photo refill: {} cached photo(s) point outside the photo cache; \
+                 excluding them from this refill's eviction",
+                unconfined.len()
+            );
+            displayed_with_unconfined.extend(unconfined);
+        }
         let outcome = refill_queue_with_deck(
             &self.http,
             &self.limiter,
@@ -471,7 +549,7 @@ impl PhotoServiceState {
             &self.app_data_dir,
             filter,
             max_cache_bytes,
-            displayed,
+            &displayed_with_unconfined,
             budget,
             force_deck_refresh,
         )
@@ -3451,6 +3529,24 @@ pub async fn photo_set_cache_limit(
         displayed_ids
     };
 
+    // Command-side confinement before delegating to the core evictor: the
+    // evictor selects rows from the DB alone, so unconfined eviction
+    // candidates join the never-evict (displayed) set for this pass — their
+    // rows stay present instead of being claimed and deleted through a path
+    // outside the cache root (see `unconfined_evictable_photo_ids`). The
+    // post-eviction restore below remains as a backstop for a path swapped
+    // between this scan and the evictor's claim.
+    let mut displayed_ids = displayed_ids;
+    let unconfined = unconfined_evictable_photo_ids(&state.db, &state.app_data_dir);
+    if !unconfined.is_empty() {
+        tracing::warn!(
+            "photo_set_cache_limit: {} cached photo(s) point outside the photo cache; \
+             excluding them from this eviction",
+            unconfined.len()
+        );
+        displayed_ids.extend(unconfined);
+    }
+
     let db = Arc::clone(&state.db);
     let dir = state.app_data_dir.clone();
     let evicted = tokio::task::spawn_blocking(move || {
@@ -3609,6 +3705,60 @@ mod tests {
             Client::new(),
             Arc::new(Mutex::new(AppSettings::default())),
         )
+    }
+
+    #[test]
+    fn unconfined_evictable_ids_cover_only_existing_outside_cache_candidates() {
+        let dir = std::env::temp_dir().join(format!(
+            "truongpaper-photo-unconfined-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photos = dir.join("wallpapers/photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::write(photos.join("confined.jpg"), b"x").unwrap();
+        std::fs::write(dir.join("outside.jpg"), b"x").unwrap();
+
+        let db = Arc::new(Mutex::new(test_db()));
+        {
+            let conn = db.lock();
+            let insert = |id: &str, rel: String, favorite: i64| {
+                conn.execute(
+                    "INSERT INTO photos_cache (id, file_path, file_present, album_slug, \
+                     album_url, featured, width, height, orientation, bytes, downloaded_at, \
+                     last_shown_at, is_favorite) VALUES (?1, ?2, 1, 'a', 'u', 0, 10, 10, 'l', 1, 1, 1, ?3)",
+                    rusqlite::params![id, rel, favorite],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO photos_history (photo_id, album_slug, featured, orientation, \
+                     first_shown_at, last_shown_at) VALUES (?1, 'a', 0, 'l', 1, 1)",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+            };
+            insert("confined", "wallpapers/photos/confined.jpg".into(), 0);
+            insert(
+                "outside",
+                dir.join("outside.jpg").to_string_lossy().into_owned(),
+                0,
+            );
+            // A missing file deletes nothing: left evictable so its row can
+            // be marked gone truthfully.
+            insert("missing", "wallpapers/photos/missing.jpg".into(), 0);
+            // A favorite is never an eviction candidate in the first place.
+            insert(
+                "fav-outside",
+                dir.join("outside.jpg").to_string_lossy().into_owned(),
+                1,
+            );
+        }
+
+        assert_eq!(
+            unconfined_evictable_photo_ids(&db, &dir),
+            vec!["outside".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -92,7 +92,7 @@ fn begin_updater_shutdown(state: &crate::AppState) {
 /// `commands::monitor`/`commands::photo` (`activate`, the Application spawn,
 /// `show_prepared`) instead of installing a runtime into the install window; the
 /// host shutdown that follows is the hard stop for anything already installed.
-async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost) {
+async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost, caller: &str) {
     const POLL: std::time::Duration = std::time::Duration::from_millis(100);
     const QUIET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
     const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -115,7 +115,7 @@ async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost) {
         }
         if t.duration_since(started) >= MAX_WAIT {
             tracing::warn!(
-                "runtime_shutdown_for_update: host still active after {MAX_WAIT:?}; \
+                "{caller}: host still active after {MAX_WAIT:?}; \
                  proceeding with shutdown anyway"
             );
             break;
@@ -179,7 +179,7 @@ pub async fn runtime_shutdown_for_update(
     // tick re-check between stages, but a plan whose apply has started may still be
     // installing a runtime. Wait (bounded) for the host epoch to go quiet before
     // tearing the hosts down from under it.
-    wait_for_host_quiesce(&state.host).await;
+    wait_for_host_quiesce(&state.host, "runtime_shutdown_for_update").await;
     // 1. Terminate any active Windows Application (.exe) JobObjects or DepotDownloader sidecars
     // 2. Detach any desktop child HWNDs from Progman/WorkerW so NSIS can overwrite TruongPaper.exe cleanly
     state.shutdown_all_wallpaper_hosts().await;
@@ -206,7 +206,7 @@ pub async fn restart_app_after_update(app: tauri::AppHandle) {
             tracing::warn!("restart_app_after_update: could not unregister hotkeys: {err}");
         }
         crate::scheduler::stop();
-        wait_for_host_quiesce(&state.host).await;
+        wait_for_host_quiesce(&state.host, "restart_app_after_update").await;
         // Awaited: sidecar tasks must have ended (children killed) before the process exits.
         state.shutdown_all_wallpaper_hosts().await;
     }
@@ -228,32 +228,123 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                 // preserves `args_os` on Windows/Linux: dropping them lost
                 // `--autostart`, so an autostart launch relaunched into a
                 // focused Studio window instead of staying hidden.
-                let script = "pid=\"$1\"; app=\"$2\"; shift 2; i=0; \
-                              while [ \"$i\" -lt 200 ] && kill -0 \"$pid\" 2>/dev/null; do \
-                                sleep 0.05; i=$((i + 1)); \
-                              done; \
-                              /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
-                              if [ \"$#\" -gt 0 ]; then \
-                                /usr/bin/open \"$app\" --args \"$@\"; \
-                              else \
-                                /usr/bin/open \"$app\"; \
-                              fi";
-                let spawned = Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(script)
-                    .arg("--")
-                    .arg(&pid)
-                    .arg(&bundle_root)
-                    .args(std::env::args_os().skip(1))
+                let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                // Handshake so the `open` result is actually checked: the
+                // helper registers the bundle, writes `ready` to the status
+                // file, and only then waits for this process to exit before
+                // opening (opening while this PID lives would merely activate
+                // it, and the exit that follows would leave nothing running).
+                // This process waits briefly for `ready` before
+                // cleanup/exit; after the exit, the helper records the
+                // `open` exit code in the same file, exits nonzero itself on
+                // failure, and falls back to spawning the bundle binary
+                // directly — the Tauri `restart_macos_app` pattern — so a
+                // failed `open` still relaunches instead of vanishing with
+                // this process. (The helper must perform that last fallback:
+                // the `open` it checks can only run after this PID is gone,
+                // so this process cannot wait for the final code itself.)
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let status_path =
+                    std::env::temp_dir().join(format!("truongpaper-relaunch-{pid}-{nonce}.status"));
+                let status_created = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&status_path)
+                    .is_ok();
+                let mut helper_ready = false;
+                if status_created {
+                    let script = "pid=\"$1\"; app=\"$2\"; status=\"$3\"; exe=\"$4\"; shift 4; \
+                                  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
+                                  printf 'ready\\n' > \"$status\" || exit 1; \
+                                  i=0; \
+                                  while [ \"$i\" -lt 600 ] && kill -0 \"$pid\" 2>/dev/null; do \
+                                    sleep 0.05; i=$((i + 1)); \
+                                  done; \
+                                  if [ \"$#\" -gt 0 ]; then \
+                                    /usr/bin/open \"$app\" --args \"$@\"; \
+                                  else \
+                                    /usr/bin/open \"$app\"; \
+                                  fi; \
+                                  rc=$?; printf '%s\\n' \"$rc\" > \"$status\" || true; \
+                                  if [ \"$rc\" -ne 0 ]; then \
+                                    if [ \"$#\" -gt 0 ]; then \
+                                      nohup \"$exe\" \"$@\" >/dev/null 2>&1 & \
+                                    else \
+                                      nohup \"$exe\" >/dev/null 2>&1 & \
+                                    fi; \
+                                  fi; \
+                                  exit \"$rc\"";
+                    match Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(script)
+                        .arg("--")
+                        .arg(&pid)
+                        .arg(&bundle_root)
+                        .arg(&status_path)
+                        .arg(&exe)
+                        .args(&args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .process_group(0)
+                        .spawn()
+                    {
+                        Ok(mut helper) => {
+                            // Wait briefly for the helper's `ready` status
+                            // before cleanup/exit (bounded: a helper that
+                            // never signals is killed and the direct-spawn
+                            // fallback below runs instead).
+                            for _ in 0..100 {
+                                if std::fs::read_to_string(&status_path)
+                                    .is_ok_and(|text| text.trim() == "ready")
+                                {
+                                    helper_ready = true;
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            if !helper_ready {
+                                tracing::warn!(
+                                    "macOS relaunch helper did not signal readiness; \
+                                     falling back to spawning the binary directly"
+                                );
+                                let _ = helper.kill();
+                                let _ = helper.wait();
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "could not spawn the macOS relaunch helper ({err}); \
+                                 falling back to spawning the binary directly"
+                            );
+                        }
+                    }
+                }
+                if helper_ready {
+                    app.cleanup_before_exit();
+                    std::process::exit(0);
+                }
+                // Fallback (helper unavailable or never ready): spawn the
+                // current binary directly, as Tauri's `restart_macos_app`
+                // does, then exit into it.
+                let direct_spawned = Command::new(&exe)
+                    .args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .process_group(0)
                     .spawn();
-                if spawned.is_ok() {
+                if direct_spawned.is_ok() {
                     app.cleanup_before_exit();
                     std::process::exit(0);
                 }
+                tracing::warn!(
+                    "macOS relaunch fallback spawn failed: {:?}; using app.restart()",
+                    direct_spawned.err()
+                );
             }
         }
     }

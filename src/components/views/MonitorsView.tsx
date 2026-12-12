@@ -7,10 +7,11 @@ import { currentWallpaperForMonitor, useAppStore } from '../../store/useAppStore
 import { sourceFromKey, sourceKey } from '../../lib/format';
 import { CancelledError, toast } from '../../store/feedback';
 import { Dropdown } from '../Dropdown';
-import type { MonitorInfo, PhotoItem, PhotoStatus, WallpaperItem, WallpaperSource } from '../../types/ipc';
+import type { AppSettings, MonitorInfo, PhotoItem, PhotoStatus, WallpaperItem, WallpaperSource } from '../../types/ipc';
 import { wallpaperWrites } from '../../lib/writeQueue';
 import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
 import { ensureApplicationTrusted, isApplicationTrusted } from '../applicationTrust';
+import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
 
 /** Display name with a stable fallback when the backend sends an empty one. */
 export const monitorLabel = (m: MonitorInfo) => m.name?.trim() || m.monitorId || 'Display';
@@ -355,7 +356,16 @@ export const MonitorsView: React.FC = () => {
     ...playlists.map((p) => [`p:${p.playlistId}`, `Playlist: ${p.name}`] as const),
     ['none', 'No wallpaper (system wallpaper)'] as const,
   ], [wallpapers, playlists, untrustedApps]);
-  // A newer picker change supersedes an older one's toasts: only the latest may speak.
+  // A newer picker change supersedes an older one's toasts: only the latest
+  // may speak — but PER DISPLAY: a pick on a second display must not cancel
+  // the first display's still-pending (trust-awaiting) apply, so the picker
+  // sequence is keyed by monitor and a re-pick supersedes only that same
+  // display's earlier pick.
+  const showsSeqByMonitor = useRef(new Map<string, number>());
+  // Clone-to-all epoch (the former shared picker sequence): a clone bumps
+  // it to supersede every picker's still-deciding apply, and checks it to
+  // bail when superseded itself. Picker picks no longer bump it (they bump
+  // only their own display's sequence above).
   const showsSeq = useRef(0);
   // The in-flight picker applies, so clone-to-all can wait ALL of them out
   // (serialized behind them) instead of racing the same displays from a
@@ -367,7 +377,14 @@ export const MonitorsView: React.FC = () => {
   const pickerFlightsRef = useRef<Set<Promise<void>>>(new Set());
   const setShows = (monitor: MonitorInfo, key: string): Promise<void> => {
     const run = (async (): Promise<void> => {
-    const seq = ++showsSeq.current;
+    const monitorId = monitor.monitorId;
+    const seq = (showsSeqByMonitor.current.get(monitorId) ?? 0) + 1;
+    showsSeqByMonitor.current.set(monitorId, seq);
+    // A clone starting after this pick began supersedes it (epoch bump);
+    // a pick on ANOTHER display does neither of those things.
+    const cloneEpoch = showsSeq.current;
+    const isCurrent = () =>
+      showsSeqByMonitor.current.get(monitorId) === seq && showsSeq.current === cloneEpoch;
     const source = sourceFromKey(key);
     let label = showsOptions.find(([k]) => k === key)?.[1] ?? 'Photos';
     const name = monitorLabel(monitor);
@@ -376,26 +393,27 @@ export const MonitorsView: React.FC = () => {
       if (wallpaper?.type === 'application') {
         try {
           if (!await ensureApplicationTrusted(wallpaper)) {
-            if (seq === showsSeq.current) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
+            if (isCurrent()) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
             return;
           }
           forgetUntrusted(wallpaper.wallpaperId);
           // Recompute the label after the grant: the pre-trust label says "not trusted".
           label = label.replace(/\s*\(Application — not trusted\)$/, '');
         } catch (err) {
-          if (seq === showsSeq.current) toast.error(err, `Could not check trust for ${wallpaper.title}`);
+          if (isCurrent()) toast.error(err, `Could not check trust for ${wallpaper.title}`);
           return;
         }
       }
     }
-    // Gate the apply itself, not just its toast: a newer picker change made while
-    // the trust prompt was up supersedes this one and must not be overwritten.
-    if (seq !== showsSeq.current) return;
+    // Gate the apply itself, not just its toast: a newer picker change on
+    // THIS display made while the trust prompt was up supersedes this one
+    // and must not be overwritten (a pick on another display does not).
+    if (!isCurrent()) return;
     try {
       await applyMonitorSource(monitor.monitorId, source);
-      if (seq === showsSeq.current) toast.success(`${name} now shows ${label}`);
+      if (isCurrent()) toast.success(`${name} now shows ${label}`);
     } catch (err) {
-      if (seq === showsSeq.current) toast.error(err, `Could not change ${name}`);
+      if (isCurrent()) toast.error(err, `Could not change ${name}`);
     }
     })();
     pickerInFlightRef.current = run;
@@ -930,6 +948,24 @@ export const MonitorsView: React.FC = () => {
     setLockScreenPending(false);
   }, [active?.monitorId, wallpaper?.wallpaperId, photo?.id, displayWallpaper?.wallpaperId, displayPhoto?.id]);
 
+  // Settings writes through the backup-import gate + shared saving counter,
+  // like SettingsView/SourceDetails: a backup restore replaces settings
+  // wholesale, so a Displays-tab write landing mid-restore must reject
+  // (callers surface the reason) instead of reporting success and then
+  // being overwritten. Bumps savingCount around the write so a tab switch
+  // mid-save keeps other surfaces' controls gated on return.
+  const saveSettings = async (patch: Partial<AppSettings>): Promise<void> => {
+    if (isBackupImporting()) {
+      throw new Error('A backup is being restored — wait for it to finish before changing settings');
+    }
+    bumpSavingCount(1);
+    try {
+      await updateSettings(patch);
+    } finally {
+      bumpSavingCount(-1);
+    }
+  };
+
   // Seq-tagged like the other settlements here: a stale save finishing after
   // a newer one must not toast over it.
   const reportSeq = useRef(0);
@@ -1064,7 +1100,7 @@ export const MonitorsView: React.FC = () => {
               const seq = ++lockScreenSeq.current;
               setLockScreenPending(false);
               setLockScreenStatus(null);
-              void updateSettings({ syncLockScreen }).catch((error) => {
+              void saveSettings({ syncLockScreen }).catch((error) => {
                 if (seq === lockScreenSeq.current) setLockScreenStatus(String(error));
               });
             }}
@@ -1092,7 +1128,7 @@ export const MonitorsView: React.FC = () => {
               label="Span one wallpaper across all displays"
               description="Stretch the selected wallpaper over the combined desktop instead of repeating it on each display."
               checked={settings.multiMonitorMode === 'span'}
-              onChange={(span) => report(updateSettings({ multiMonitorMode: span ? 'span' : 'independent' }))}
+              onChange={(span) => report(saveSettings({ multiMonitorMode: span ? 'span' : 'independent' }))}
             />
             <div className="view-subtitle" style={{ marginTop: -6 }}>Works for photos and scenes. Videos and web wallpapers show on each display.</div>
           </div>

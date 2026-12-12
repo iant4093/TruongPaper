@@ -54,10 +54,34 @@ fn unpersisted_downloads_for(day: &str) -> u32 {
     }
 }
 
+/// Minimum cached-photo floor the caller's budget carries: the app-level
+/// budget is `max(daily remaining, MIN_CACHED_PHOTOS - cached)`, so the
+/// floor portion (`3 - cached`, when any) must survive backlog subtraction.
+const MIN_CACHED_PHOTOS: usize = 3;
+
 /// The caller's DB-derived remaining budget minus this process's
-/// authoritative unpersisted charges for today.
-fn effective_max_downloads(max_downloads: usize) -> usize {
-    max_downloads.saturating_sub(unpersisted_downloads_for(&local_day()) as usize)
+/// authoritative unpersisted charges for today, exempting the caller's
+/// minimum-cached floor portion: when fewer than [`MIN_CACHED_PHOTOS`]
+/// photos are cached, up to that many downloads of the caller's budget
+/// are preserved regardless of the backlog. Without the exemption, >= 3
+/// unpersisted charges on a capped day zeroed the whole budget — and the
+/// backlog only flushes on a successful fetch, which the zeroed budget
+/// gate then blocked until midnight. A successful floor download still
+/// flushes the backlog via `charge_photo_download`.
+fn effective_max_downloads_with_floor(max_downloads: usize, cached_photos: usize) -> usize {
+    let floor_portion = MIN_CACHED_PHOTOS
+        .saturating_sub(cached_photos)
+        .min(max_downloads);
+    max_downloads
+        .saturating_sub(unpersisted_downloads_for(&local_day()) as usize)
+        .max(floor_portion)
+}
+
+/// Cached-photo count for the floor exemption (0 on a count failure: the
+/// floor portion then still preserves up to [`MIN_CACHED_PHOTOS`] of the
+/// caller's budget so a wedged DB cannot deadlock the backlog flush).
+fn cached_photos_for_floor(db: &Arc<Mutex<Connection>>, filter: &PhotoFilter) -> usize {
+    count_cached_for_filter(&db.lock(), filter).unwrap_or(0)
 }
 
 fn note_unpersisted_download(day: &str) {
@@ -425,7 +449,7 @@ fn note_rejection(app_data_dir: &Path, id: &str) -> bool {
     true
 }
 use truongpaper_core::{
-    classify_candidate, count_eligible_in_deck, count_unused_in_queue,
+    classify_candidate, count_cached_for_filter, count_eligible_in_deck, count_unused_in_queue,
     evict_old_cached_files_preserving_history_unlocked, get_cached_photo, invalidate_photo_deck,
     local_day, next_deck_candidates, now_ms, parse_album_slug, photo_deck_count,
     photo_deck_refreshed_at, prune_other_width_decks, record_photo_download,
@@ -675,7 +699,8 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     // whose persistence failed earlier today. (The random-path fallback
     // below receives the caller's original budget and applies the same
     // reduction itself, so it is not subtracted twice.)
-    let budget = effective_max_downloads(max_downloads);
+    let budget =
+        effective_max_downloads_with_floor(max_downloads, cached_photos_for_floor(db, filter));
     let deck_key = filter.deck_key();
     let (deck_count, needs_refresh) = {
         let conn = db.lock();
@@ -1799,7 +1824,8 @@ async fn refill_queue_limited<T: PhotoTransport>(
     }
     // In-memory charges whose persistence failed earlier today are
     // authoritative: spend the caller's DB-derived budget only after them.
-    let max_downloads = effective_max_downloads(max_downloads);
+    let max_downloads =
+        effective_max_downloads_with_floor(max_downloads, cached_photos_for_floor(db, filter));
     let slugs: Vec<String> = filter
         .album_slugs
         .iter()
@@ -2858,6 +2884,35 @@ mod tests {
         assert!(!dir.0.join("wallpapers/photos/old1.jpg").exists());
         assert!(get_history_entry(&conn, "old1").unwrap().is_some());
         assert!(get_history_entry(&conn, "old2").unwrap().is_some());
+    }
+
+    #[test]
+    fn effective_budget_preserves_cached_floor_over_backlog() {
+        // The caller's budget carries the floor `max(remaining,
+        // 3 - cached)`; backlog subtraction must exempt the floor
+        // portion or >= 3 unpersisted charges on a capped day would
+        // zero the budget and deadlock the backlog flush (which only
+        // runs on a successful fetch the zeroed gate blocks).
+        let saved = UNPERSISTED_DOWNLOADS.lock().clone();
+        let set_backlog = |n: u32| {
+            let (day, count) = &mut *UNPERSISTED_DOWNLOADS.lock();
+            *day = local_day();
+            *count = n;
+        };
+        set_backlog(5);
+        // Capped day, nothing cached: budget is exactly the floor (3).
+        assert_eq!(effective_max_downloads_with_floor(3, 0), 3);
+        // Larger budget: ordinary subtraction wins above the floor.
+        assert_eq!(effective_max_downloads_with_floor(10, 0), 5);
+        // Floor portion is capped by the caller's budget.
+        assert_eq!(effective_max_downloads_with_floor(2, 1), 2);
+        assert_eq!(effective_max_downloads_with_floor(0, 0), 0);
+        // With >= 3 cached there is no floor to preserve.
+        assert_eq!(effective_max_downloads_with_floor(10, 3), 5);
+        set_backlog(20);
+        assert_eq!(effective_max_downloads_with_floor(10, 5), 0);
+        assert_eq!(effective_max_downloads_with_floor(3, 0), 3);
+        *UNPERSISTED_DOWNLOADS.lock() = saved;
     }
 
     #[test]

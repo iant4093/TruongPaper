@@ -267,11 +267,15 @@ struct OcclusionProbe {
     last_setup: Option<std::time::Instant>,
     pending_enumeration: Option<(Vec<String>, u64)>,
     enumeration_stamp: u64,
-    /// Last real occlusion decision per monitor, replayed while the desktop
+    /// Last *real* occlusion decision per monitor, replayed while the desktop
     /// snapshot is missing (below): a missing snapshot is not "nothing
     /// covering the wallpaper", so defaulting to `Playing` would spuriously
     /// unpause a fullscreen/maximized-paused monitor until handles return.
-    last_decisions: std::collections::HashMap<String, MonitorPlaybackPolicy>,
+    /// Replayed (effective) decisions are never stored here — only decisions
+    /// from a real snapshot are — so re-enabling a pause kind during an
+    /// outage re-derives it from the real decision instead of staying
+    /// `Playing` on a prefs-downgraded replay.
+    last_real_decisions: std::collections::HashMap<String, MonitorPlaybackPolicy>,
 }
 
 #[cfg(target_os = "windows")]
@@ -284,7 +288,7 @@ impl OcclusionProbe {
             last_setup: None,
             pending_enumeration: None,
             enumeration_stamp: 0,
-            last_decisions: std::collections::HashMap::new(),
+            last_real_decisions: std::collections::HashMap::new(),
         }
     }
 
@@ -330,7 +334,7 @@ impl OcclusionProbe {
                 .iter()
                 .map(|m| m.monitor_id.as_str())
                 .collect();
-            self.last_decisions
+            self.last_real_decisions
                 .retain(|id, _| current_ids.contains(id.as_str()));
         }
     }
@@ -365,7 +369,8 @@ impl OcclusionProbe {
                         snapshot,
                         prefs,
                     );
-                    self.last_decisions.insert(m.monitor_id.clone(), decision);
+                    self.last_real_decisions
+                        .insert(m.monitor_id.clone(), decision);
                     decision
                 }
                 // No desktop handles (Explorer restart / setup not yet due):
@@ -374,19 +379,22 @@ impl OcclusionProbe {
                 // fullscreen/maximized-paused monitor for the gap. A monitor
                 // with no prior decision yet keeps the `Playing` default.
                 None => {
-                    // Replay the last real decision, re-evaluated against
-                    // the current prefs: disabling fullscreen/maximized
-                    // pausing during the outage must unpause now, not when
-                    // the snapshot returns (and the downgraded decision is
-                    // stored so later replays stay consistent).
-                    let replayed = self
-                        .last_decisions
+                    // Replay the last REAL decision, re-evaluated against
+                    // the current prefs each tick: disabling
+                    // fullscreen/maximized pausing during the outage must
+                    // unpause now, not when the snapshot returns. The
+                    // replayed effective decision is deliberately NOT stored
+                    // over the real one: storing the prefs-downgraded
+                    // `Playing` would make a later re-enable during the same
+                    // outage stay `Playing`, because the replay would then
+                    // start from the downgraded value instead of the real
+                    // pause it came from.
+                    let last_real = self
+                        .last_real_decisions
                         .get(&m.monitor_id)
                         .copied()
                         .unwrap_or(MonitorPlaybackPolicy::Playing);
-                    let decision = replay_decision_under_prefs(replayed, prefs);
-                    self.last_decisions.insert(m.monitor_id.clone(), decision);
-                    decision
+                    replay_decision_under_prefs(last_real, prefs)
                 }
             };
             out.push((m.monitor_id.clone(), decision));
@@ -581,6 +589,19 @@ mod tests {
         assert_eq!(
             replay_decision_under_prefs(MonitorPlaybackPolicy::Playing, both_off),
             MonitorPlaybackPolicy::Playing
+        );
+        // Replay is recomputed from the last REAL decision each tick (the
+        // Windows outage path never stores the replayed effective decision):
+        // disabling unpauses, then re-enabling during the same outage pauses
+        // again — storing the intermediate `Playing` would lose that.
+        let last_real = MonitorPlaybackPolicy::PausedFullscreen;
+        assert_eq!(
+            replay_decision_under_prefs(last_real, both_off),
+            MonitorPlaybackPolicy::Playing
+        );
+        assert_eq!(
+            replay_decision_under_prefs(last_real, fullscreen_only),
+            MonitorPlaybackPolicy::PausedFullscreen
         );
     }
 

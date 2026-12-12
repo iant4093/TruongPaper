@@ -2140,6 +2140,49 @@ async fn rollback_and_verify(target: &Path, backup: &Path) -> bool {
     .unwrap_or(false)
 }
 
+/// Undoes the install commit's DB effects after a post-commit rollback that
+/// removed a first-installed folder entirely (target *and* backup both gone):
+/// deletes the upserted row and re-asserts the pending-delete tombstone the
+/// commit cleared. Mirrors the cancelled-download rollback in
+/// `download_and_install_workshop_item`: without this, the row orphaned onto
+/// the missing folder and a later rediscovery of any leftover could
+/// resurrect it unchecked. When a previous copy was restored (target present)
+/// or the rollback could not be verified (a copy may remain for recovery),
+/// neither is undone — the restored folder is exactly what the row names, and
+/// recovery can still restore a stranded backup.
+async fn undo_commit_if_first_install_rolled_back(
+    state: &AppState,
+    wallpaper_id: &str,
+    workshop_id: &str,
+    target: &Path,
+    backup: &Path,
+) {
+    let target_dir = target.to_string_lossy().into_owned();
+    let (rollback_dir, rollback_backup) = (target.to_path_buf(), backup.to_path_buf());
+    let both_gone = tokio::task::spawn_blocking(move || {
+        std::fs::symlink_metadata(&rollback_dir).is_err()
+            && std::fs::symlink_metadata(&rollback_backup).is_err()
+    })
+    .await
+    .unwrap_or(false);
+    if !both_gone {
+        return;
+    }
+    let conn = state.db.lock();
+    if let Err(err) = db::delete_wallpaper(&conn, wallpaper_id) {
+        tracing::warn!(
+            "rolled-back download for {workshop_id} removed its folder but its \
+             synced row could not be removed: {err}"
+        );
+    }
+    if let Err(err) = db::add_pending_delete_dir(&conn, &target_dir) {
+        tracing::warn!(
+            "rolled-back download for {workshop_id} removed its folder but its \
+             pending-delete record could not be restored: {err}"
+        );
+    }
+}
+
 /// Scans `<app_data>/wallpapers/workshop` + local Steam `431960` folders (blocking work
 /// off the async runtime). Split from the upsert so a caller can scan first and then
 /// run its deleting-set check, tombstone clear and this sync's upserts under one
@@ -2880,6 +2923,21 @@ pub async fn steam_download_workshop_item(
                 if was_swapped {
                     rollback_verified =
                         rollback_and_verify(&out_dir, &backup_dir).await;
+                    if rollback_verified {
+                        // The commit upserted this item's row and cleared its
+                        // pending-delete tombstone before the listing failed;
+                        // a rollback that removed a first-installed folder
+                        // must undo both (mirrors the cancelled path), or the
+                        // row orphans onto a missing folder.
+                        undo_commit_if_first_install_rolled_back(
+                            &state,
+                            &wallpaper_id,
+                            &workshop_id,
+                            &out_dir,
+                            &backup_dir,
+                        )
+                        .await;
+                    }
                 }
                 if rollback_verified {
                     crate::commands::library::reapply_wallpaper(
@@ -2905,7 +2963,21 @@ pub async fn steam_download_workshop_item(
             // then put the released monitors back on the restored copy.
             // Reapply only once the rollback is verified (see above): a
             // failed rollback leaves the uncommitted new folder at the target.
-            if rollback_and_verify(&out_dir, &backup_dir).await {
+            let rollback_verified = rollback_and_verify(&out_dir, &backup_dir).await;
+            if rollback_verified {
+                // The commit cleared this item's pending-delete tombstone
+                // (and may have upserted its row) before the listing came
+                // back without it; a rollback that removed a first-installed
+                // folder must undo both (mirrors the cancelled path), or the
+                // row orphans onto a missing folder.
+                undo_commit_if_first_install_rolled_back(
+                    &state,
+                    &wallpaper_id,
+                    &workshop_id,
+                    &out_dir,
+                    &backup_dir,
+                )
+                .await;
                 crate::commands::library::reapply_wallpaper(
                     &app,
                     &state,

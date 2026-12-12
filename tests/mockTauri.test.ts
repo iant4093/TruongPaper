@@ -902,7 +902,7 @@ describe('createMockBackend (browser preview)', () => {
     const events: Array<[string, unknown]> = [];
     const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
     const get = () => backend.handle('settings_get') as {
-      fpsCap: unknown; photoCaptionByMonitor: Record<string, unknown>;
+      fpsCap: unknown; photoCaptionByMonitor: Record<string, unknown>; transitionType: string;
       rotationIntervalSeconds: number; maxPhotoCacheBytes: number; photoDownloadsPerDay: number;
     };
     const update = (settings: Record<string, unknown>) => backend.handle('settings_update', { settings });
@@ -922,6 +922,35 @@ describe('createMockBackend (browser preview)', () => {
       expect(get().fpsCap, JSON.stringify(bad)).toBe(60);
       update({ fpsCap: 30 }); // re-seed so the next reset is observable
     }
+    // Round-27 #21: JSON-drop patch values (undefined / function / symbol)
+    // are dropped by serialization BEFORE the merge — a no-op for every
+    // key, including fpsCap (whose sanitizer would otherwise map them to
+    // 60) and photoCaptionByMonitor (null would reset it to {}). Stored
+    // values are preserved, nothing throws, and the successful update
+    // still emits settings://changed carrying the preserved values.
+    update({ transitionType: 'crossfade' });
+    update({ photoCaptionByMonitor: { 'DISPLAY-1': { time: true } } });
+    const beforeDrops = structuredClone(get());
+    for (const dropped of [undefined, () => 'x', Symbol('drop')] as const) {
+      const changedBeforeDrop = changedCount();
+      expect(() => update({
+        fpsCap: dropped,
+        transitionType: dropped,
+        photoCaptionByMonitor: dropped,
+        rotationIntervalSeconds: dropped,
+      }), String(dropped)).not.toThrow();
+      expect(get(), String(dropped)).toEqual(beforeDrops);
+      expect(changedCount(), String(dropped)).toBe(changedBeforeDrop + 1);
+      expect(events.filter(([e]) => e === 'settings://changed').at(-1)?.[1], String(dropped))
+        .toMatchObject({ fpsCap: 30, transitionType: 'crossfade' });
+    }
+    // Bundled valid + dropped: the valid sibling lands, the dropped key is
+    // preserved (not reset to its sanitizer fallback).
+    update({ fpsCap: 120, transitionType: undefined, rotationIntervalSeconds: undefined });
+    expect(get().fpsCap).toBe(120);
+    expect(get().transitionType).toBe('crossfade');
+    expect(get().rotationIntervalSeconds).toBe(beforeDrops.rotationIntervalSeconds);
+    update({ fpsCap: 30 }); // re-seed for the legs below
     // photoCaptionByMonitor: an explicit null reads as an empty map (the
     // backend's deserialize_any visitor), NOT a rejection and NOT the prior map.
     update({ photoCaptionByMonitor: { 'DISPLAY-1': { time: true } } });
@@ -2774,42 +2803,14 @@ describe('createMockBackend (browser preview)', () => {
         .find((m) => m.monitorId === 'DISPLAY-1')!;
       expect(monitor.activeSource).toEqual({ kind: 'playlist', playlistId: 'pool-retire-true-empty-pl' });
       expect(monitor.activeWallpaperId).toBeNull();
-      // photo_add_album re-enables the album but (backend parity) only emits
-      // status — it must NOT refill-draw into the empty runtime.
-      const beforeAdd = status();
+      // photo_add_album re-enables the album AND runs the awaited refill
+      // (Rust parity, round 26/27): the empty playlist runtime draws the
+      // head of the filtered queue.
       backend.handle('photo_add_album', { urlOrSlug: 'bald-mountain-11-1' });
-      expect(status().currentPhotoByMonitor['DISPLAY-1']).toBeNull();
-      // …and it must not refill/download AT ALL. Queue growth in this
-      // backend happens ONLY through refill downloads, and every such
-      // download bumps downloadsToday AND cachedBytes (by the new
-      // photo's bytes) AND spends rate limit — so those three counters
-      // standing still pins the raw queue unchanged. (The FILTERED
-      // status queue legitimately gains ids here: re-enabling the album
-      // un-hides already-queued photos matching it, which is not growth.)
-      const afterAdd = status();
-      expect(afterAdd.downloadsToday).toBe(beforeAdd.downloadsToday);
-      expect(afterAdd.cachedBytes).toBe(beforeAdd.cachedBytes);
-      expect(afterAdd.rateLimitRemaining).toBe(beforeAdd.rateLimitRemaining);
-      // The exact FILTERED queue ids, pinned: before the add the Albums
-      // filter (nothing enabled) shows an empty queue; after it, the
-      // already-queued bald-mountain photos reappear — the two seeded
-      // queue photos (demo-photo-0005/-0007) plus the two the toggle-off
-      // awaited refill generated under the featured filter (-0011/-0013).
-      // No other photo joins, and none of these was downloaded by the add
-      // itself (counters above stand still).
-      expect(beforeAdd.unusedQueue.map((p) => p.id)).toEqual([]);
-      expect(afterAdd.unusedQueue.map((p) => p.id)).toEqual([
-        'demo-photo-0005',
-        'demo-photo-0007',
-        'demo-photo-0011',
-        'demo-photo-0013',
-      ]);
-      // Explicit rotation from the true-empty runtime draws the first photo…
-      backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
       const drawnId = status().currentPhotoByMonitor['DISPLAY-1']!.id;
-      expect(drawnId).toBeTruthy();
-      // …and rotating THAT photo away retires it into the pool (the (f)
-      // retirement, but starting from a runtime the apply never drew into).
+      expect(drawnId).toBe('demo-photo-0005');
+      expect(status().unusedQueue.map((p) => p.id)).not.toContain(drawnId);
+      // Rotating THAT photo away retires it into the pool.
       backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
       expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).not.toBe(drawnId);
       expectPooled(backend, status, drawnId);

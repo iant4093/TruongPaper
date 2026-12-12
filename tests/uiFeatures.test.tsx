@@ -21,6 +21,7 @@ import { VirtualGrid } from '../src/components/VirtualGrid';
 import { WallpaperCard } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
 import { confirmAction, toast, useFeedback } from '../src/store/feedback';
+import { setSettingsBusy } from '../src/components/settingsBusy';
 
 /** Wallpaper tiles (focusable, not clickable: the highlight marks the current wallpaper). */
 const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-grid-select]'));
@@ -478,6 +479,79 @@ describe('Displays: Shows picker', () => {
   });
 });
 
+describe('Application trust declines (round-27 #18)', () => {
+  // These legs run BEFORE the clone test below confirms trust for APP in
+  // the shared mock backend: every leg DECLINES, which records no trust,
+  // so APP stays untrusted for each surface (and for the clone test's own
+  // decline-then-confirm legs afterwards).
+  const APP_ID = 'workshop:1100550912';
+  const declinePrompt = async () => {
+    const prompt = await screen.findByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ });
+    await act(async () => { fireEvent.click(within(prompt).getByRole('button', { name: 'Cancel' })); });
+  };
+  const expectDeclined = async (sourcesBefore: unknown) => {
+    // Info toast (not an error), no trust park, no apply at all.
+    expect(await screen.findByText(/was not run — it needs your trust first/)).toBeTruthy();
+    const toasts = useFeedback.getState().toasts;
+    expect(toasts.some((t) => t.tone === 'info' && t.message.includes('was not run — it needs your trust first'))).toBe(true);
+    expect(toasts.some((t) => t.tone === 'error')).toBe(false);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(useAppStore.getState().monitors.map((m) => m.activeSource)).toEqual(sourcesBefore);
+  };
+  const sourcesNow = () => useAppStore.getState().monitors.map((m) => m.activeSource);
+  const searchAquarium = async () => {
+    await act(async () => { fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'Aquarium' } }); });
+    await screen.findByRole('button', { name: 'Details for Desktop Aquarium (EXE)' });
+  };
+
+  it('DetailsDrawer: declining the trust prompt does not apply (info toast, no park)', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    await searchAquarium();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Desktop Aquarium (EXE)' })); });
+    const drawer = within(await screen.findByRole('complementary', { name: 'Wallpaper details' }));
+    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: 'Set as wallpaper' })); });
+    await declinePrompt();
+    await expectDeclined(before);
+    expect(useAppStore.getState().monitors[0].activeWallpaperId).not.toBe(APP_ID);
+  });
+
+  it('AllWallpapersView (Library card): declining does not apply (info toast, no park)', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    await searchAquarium();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Set as wallpaper: Desktop Aquarium (EXE)' })); });
+    await declinePrompt();
+    await expectDeclined(before);
+  });
+
+  it('SteamWorkshopView (Installed tab): declining does not apply (info toast, no park)', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    await goto('Workshop', /^Workshop$/);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Set as wallpaper: Desktop Aquarium (EXE)' }, { timeout: 5000 })); });
+    await declinePrompt();
+    await expectDeclined(before);
+  });
+
+  it('MonitorsView Shows picker: declining does not apply (info toast, no park)', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    await goto('Displays', /^Displays$/);
+    const picker = screen.getByRole('combobox', { name: /Shows on Monitor 1/ });
+    await act(async () => { fireEvent.click(picker); });
+    const option = await screen.findByRole('option', { name: /Desktop Aquarium \(EXE\) \(Application — not trusted\)/ });
+    await act(async () => { fireEvent.click(option); });
+    await declinePrompt();
+    await expectDeclined(before);
+  });
+});
+
 describe('Displays: clone to all displays and lock screen', () => {
   const APP = 'workshop:1100550912';
 
@@ -888,6 +962,89 @@ describe('Settings: backup & restore', () => {
     }
   });
 
+  it('round-27 #17: a PARTIAL restore summary shows the skipped notes + Partial toast with exact counts', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const realImportBackup = useAppStore.getState().importBackup;
+    // Mock summary: settings NOT restored, both registration skips, one
+    // display refresh failure, exact small counts (asserted literally
+    // below — a /\d+/ pattern would pass a wrong-count summary).
+    const partialSummary = {
+      settings: false, hotkeysSkipped: true, autostartSkipped: true,
+      refreshFailures: ['DISPLAY-2'], playlists: 2, favorites: 1, wallpapers: 3,
+      missingWorkshopIds: [],
+    };
+    await act(async () => { useAppStore.setState({ importBackup: async () => partialSummary as never }); });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
+      expect(await screen.findByText('Restored 2 playlists, 1 favorite and 3 wallpapers.')).toBeTruthy();
+      expect(screen.getByText('Settings were not restored from this backup.')).toBeTruthy();
+      expect(screen.getByText('Keyboard shortcuts could not be registered and were skipped.')).toBeTruthy();
+      expect(screen.getByText('Launch at login could not be registered and was skipped.')).toBeTruthy();
+      expect(screen.getByText('1 display could not be refreshed (DISPLAY-2) and keeps showing the previous wallpaper.')).toBeTruthy();
+      // Partial toast: error tone naming every skipped piece.
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error'
+        && t.message.includes('Partial restore')
+        && t.message.includes('settings were not restored')
+        && t.message.includes('keyboard shortcuts were skipped')
+        && t.message.includes('launch at login was skipped')
+        && t.message.includes('1 display could not be refreshed (DISPLAY-2)'))).toBe(true));
+    } finally {
+      useAppStore.setState({ importBackup: realImportBackup });
+    }
+  });
+
+  it('round-27 #22: dialog CANCEL on export — no toast, no backup_export invoke', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'plugin:dialog|save') return null; // user cancels the save dialog
+      return realInvoke(cmd, args);
+    });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save backup/ })); });
+      // Busy cleared after the cancelled dialog settles.
+      await waitFor(() => expect((screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement).disabled).toBe(false));
+      expect(screen.queryByText('Backup saved')).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
+      expect(invokeSpy.mock.calls.some(([cmd]) => cmd === 'backup_export')).toBe(false);
+    } finally {
+      invokeSpy.mockRestore();
+    }
+  });
+
+  it('round-27 #22: dialog CANCEL on import — no confirmation shown, no importBackup call', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const realImportBackup = useAppStore.getState().importBackup;
+    let importCalls = 0;
+    await act(async () => { useAppStore.setState({ importBackup: async (path: string) => { importCalls += 1; return realImportBackup(path); } }); });
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'plugin:dialog|open') return null; // user cancels the open dialog
+      return realInvoke(cmd, args);
+    });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
+      await waitFor(() => expect((screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement).disabled).toBe(false));
+      // Cancelled BEFORE the confirmation step: no confirm dialog ever shows.
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(importCalls).toBe(0);
+      expect(useFeedback.getState().toasts).toEqual([]);
+    } finally {
+      invokeSpy.mockRestore();
+      useAppStore.setState({ importBackup: realImportBackup });
+    }
+  });
+
   it('confirms before signing out of Steam and says when a setting was saved', async () => {
     await openApp();
     useAppStore.setState({ steamAccount: 'ian' });
@@ -908,6 +1065,104 @@ describe('Settings: backup & restore', () => {
       expect(useAppStore.getState().settings!.fpsCap).toBe('display_native');
     } finally {
       await act(async () => { await useAppStore.getState().updateSettings({ fpsCap: fpsCapBefore }); });
+    }
+  });
+});
+
+describe('backup-import gate (round-27 #19)', () => {
+  const internalsOf = () => (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+  const settingsUpdateCalls = (spy: { mock: { calls: ReadonlyArray<readonly unknown[]> } }) =>
+    spy.mock.calls.filter(([cmd]) => cmd === 'settings_update').length;
+
+  it('SettingsView: a write attempted during a backup import is refused (disabled, no settings_update invoke)', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    const invokeSpy = vi.spyOn(internalsOf(), 'invoke');
+    const before = useAppStore.getState().settings!.pauseOnFullscreen;
+    const updatesBefore = settingsUpdateCalls(invokeSpy);
+    try {
+      await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+      const toggle = screen.getByRole('checkbox', { name: 'Pause when a fullscreen app or game is active' }) as HTMLInputElement;
+      // The whole Settings surface is gated while the restore replaces
+      // settings wholesale…
+      expect(toggle.disabled).toBe(true);
+      await act(async () => { fireEvent.click(toggle); });
+      // …and the attempt wrote nothing: no invoke, local value intact,
+      // backend value intact.
+      expect(settingsUpdateCalls(invokeSpy)).toBe(updatesBefore);
+      expect(useAppStore.getState().settings!.pauseOnFullscreen).toBe(before);
+      expect(toggle.checked).toBe(before);
+      const saved = await invoke<{ pauseOnFullscreen: boolean }>('settings_get');
+      expect(saved.pauseOnFullscreen).toBe(before);
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+    }
+  });
+
+  it('PhotosApiView: a settings write during a backup import is refused with the backup error (no invoke)', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    await goto('Photography', /^Ian Truong Photography$/);
+    const invokeSpy = vi.spyOn(internalsOf(), 'invoke');
+    const fitBefore = useAppStore.getState().settings!.defaultFitMode;
+    const [nextFit, nextLabel] = fitBefore === 'fit_black' ? ['fill', 'Fill screen (crop)'] as const : ['fit_black', 'Fit, black bars'] as const;
+    const updatesBefore = settingsUpdateCalls(invokeSpy);
+    try {
+      await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+      const fit = screen.getByRole('combobox', { name: 'Photo fit' });
+      await act(async () => { fireEvent.click(fit); });
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: nextLabel })); });
+      // The handler gate rejects through runPhotoAction's error toast…
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('A backup is being restored'))).toBe(true));
+      // …and no settings write reached the backend or the local store.
+      expect(settingsUpdateCalls(invokeSpy)).toBe(updatesBefore);
+      expect(useAppStore.getState().settings!.defaultFitMode).toBe(fitBefore);
+      const saved = await invoke<{ defaultFitMode: string }>('settings_get');
+      expect(saved.defaultFitMode).toBe(fitBefore);
+      expect(nextFit).not.toBe(fitBefore);
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+    }
+  });
+
+  it('MonitorsView: span and lock-sync writes during a backup import are refused (no invoke)', async () => {
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
+    try {
+      await openApp();
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      await goto('Displays', /^Displays$/);
+      const invokeSpy = vi.spyOn(internalsOf(), 'invoke');
+      const modeBefore = useAppStore.getState().settings!.multiMonitorMode;
+      const syncBefore = useAppStore.getState().settings!.syncLockScreen;
+      const updatesBefore = settingsUpdateCalls(invokeSpy);
+      try {
+        await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+        // Span write: saveSettings throws behind report()'s error toast.
+        const span = screen.getByRole('checkbox', { name: /Span one wallpaper/ }) as HTMLInputElement;
+        await act(async () => { fireEvent.click(span); });
+        await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+          t.tone === 'error' && t.message.includes('A backup is being restored'))).toBe(true));
+        expect(useAppStore.getState().settings!.multiMonitorMode).toBe(modeBefore);
+        // Lock-sync write (Windows): surfaces the refusal as the lock status.
+        const lockToggle = screen.getByRole('checkbox', { name: /Follow the primary display/ }) as HTMLInputElement;
+        await act(async () => { fireEvent.click(lockToggle); });
+        await waitFor(() => expect(screen.getByRole('status').textContent).toContain('A backup is being restored'));
+        expect(useAppStore.getState().settings!.syncLockScreen).toBe(syncBefore);
+        // Neither write reached the backend.
+        expect(settingsUpdateCalls(invokeSpy)).toBe(updatesBefore);
+        const saved = await invoke<{ multiMonitorMode: string; syncLockScreen: boolean }>('settings_get');
+        expect(saved.multiMonitorMode).toBe(modeBefore);
+        expect(saved.syncLockScreen).toBe(syncBefore);
+      } finally {
+        invokeSpy.mockRestore();
+        await act(async () => { setSettingsBusy({ backupAction: null }); });
+      }
+    } finally {
+      Object.defineProperty(navigator, 'platform', { value: originalPlatform, configurable: true });
     }
   });
 });

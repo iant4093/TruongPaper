@@ -73,6 +73,15 @@ const pinnedConfirmTokens = new Set<object>();
  *  settling a token with no registered resolver records nothing. */
 const rawResolversByToken = new Map<object, (ok: boolean) => void>();
 const tokenByConfirmId = new Map<number, object>();
+/** Every unsettled token whose ask has begun publishing (registered by
+ *  `publishAskConfirm`, and by queue snapshots that observe the token), keyed
+ *  to its id, deleted the moment the token settles. This is the token-set
+ *  tracking behind the incomplete-snapshot orphan settle: when a queue
+ *  snapshot is partial (its iterator threw after yielding a prefix), the
+ *  suffix tokens are invisible to that snapshot — but they are still here,
+ *  so the publish/subscription that removes them can settle them `false`
+ *  instead of leaving their asks hanging forever. */
+const knownUnsettledConfirmTokens = new Map<object, number>();
 const tokenByConfirmEntry = new WeakMap<object, object>();
 /** Bumped on every store notification (see the reset subscription below), so
  *  `ask`/`answer` can detect a reentrant change made while they computed
@@ -108,18 +117,42 @@ const safeEntryWithId = <T extends object>(entry: unknown): { entry: T; id: numb
 /** A shallow copy of an unknown list, with the ITERATION ITSELF inside the
  *  try: `for...of` steps the iterator BETWEEN entries, outside any per-entry
  *  guard, so a queue whose iterator throws mid-step would otherwise abort the
- *  whole `ask`/`answer`/subscription pass. Wrapping the loop and skipping a
- *  throwing queue entirely (empty snapshot) keeps every caller alive; entries
- *  in a well-behaved list are unaffected (per-entry throwing getters are
- *  still isolated by the `safeEntryWithId`/`safeToastWithId` guards). */
-const safeArraySnapshot = (value: unknown): unknown[] => {
+ *  whole `ask`/`answer`/subscription pass. The yielded PREFIX is preserved
+ *  (never discarded to an empty snapshot — that dropped real queued entries
+ *  from every publish computed off the snapshot, and with an equally partial
+ *  `prev` snapshot in the reset subscription their asks hung forever) and the
+ *  throw is flagged `incomplete`, so confirm-queue callers can orphan-settle
+ *  any previously-known token absent from the partial prefix. A value that
+ *  is not an array or iterable at all reads as an empty COMPLETE snapshot
+ *  (an external partial reset dropped the list); entries in a well-behaved
+ *  list are unaffected (per-entry throwing getters are still isolated by the
+ *  `safeEntryWithId`/`safeToastWithId` guards). */
+const safeArraySnapshotDetailed = (value: unknown): { items: unknown[]; incomplete: boolean } => {
+  const out: unknown[] = [];
   try {
-    if (!Array.isArray(value)) return [];
-    const out: unknown[] = [];
-    for (const entry of value) out.push(entry);
-    return out;
-  } catch { return []; }
+    if (!value || (typeof value !== 'object' && typeof value !== 'function' && typeof value !== 'string')) {
+      return { items: out, incomplete: false };
+    }
+    let iteratorFn: unknown;
+    try {
+      iteratorFn = (value as Iterable<unknown>)[Symbol.iterator];
+    } catch { return { items: out, incomplete: true }; }
+    if (typeof iteratorFn !== 'function') {
+      // A non-iterable reads empty-complete — unless it IS an array (a list
+      // whose iterator was replaced by a non-function): that list's entries
+      // are unreachable exactly as if iteration had thrown at the first step.
+      let isArray = false;
+      try { isArray = Array.isArray(value); } catch { return { items: out, incomplete: true }; }
+      return { items: out, incomplete: isArray };
+    }
+    try {
+      for (const entry of value as Iterable<unknown>) out.push(entry);
+    } catch { return { items: out, incomplete: true }; }
+    return { items: out, incomplete: false };
+  } catch { return { items: out, incomplete: true }; }
 };
+
+const safeArraySnapshot = (value: unknown): unknown[] => safeArraySnapshotDetailed(value).items;
 
 /** The settlement token for a published entry: identity (WeakMap) first, then
  *  the id registration for clones whose identity was lost. */
@@ -154,6 +187,7 @@ const settleConfirmByToken = (token: object | undefined, ok: boolean): boolean =
   if (!raw) return false;
   settledConfirmTokens.add(token);
   rawResolversByToken.delete(token);
+  knownUnsettledConfirmTokens.delete(token);
   try { raw(ok); } catch { /* the raw promise resolver cannot throw in practice */ }
   return true;
 };
@@ -163,6 +197,34 @@ const settleConfirmByToken = (token: object | undefined, ok: boolean): boolean =
 const settleConfirmById = (id: number | null, ok: boolean): boolean => {
   if (id === null) return false;
   return settleConfirmByToken(tokenByConfirmId.get(id), ok);
+};
+
+/** Record a token as known-unsettled (see `knownUnsettledConfirmTokens`): only
+ *  tokens with a live raw resolver count — a foreign entry borrowing a stale
+ *  id registration must not resurrect a settled/dead token into the set. */
+const noteKnownConfirmToken = (token: object | undefined, id: number): void => {
+  if (token && rawResolversByToken.has(token)) knownUnsettledConfirmTokens.set(token, id);
+};
+
+/** Orphan-settle every known token in `knownSnapshot` that is absent from
+ *  `presentTokens` (strict WeakMap tokens of the entries a publish/subscription
+ *  snapshot actually kept) as `false`: any token removed from the queue without
+ *  an answer is settled by the very publish that removed it, so no ask hangs.
+ *  Pinned tokens (a publish still in flight on an ancestor stack frame) and
+ *  explicit exclusions are skipped — their own publish path settles them. A
+ *  token whose resolver is already gone is dropped from the set instead. */
+const settleKnownConfirmTokensAbsent = (
+  presentTokens: ReadonlySet<object>,
+  knownSnapshot: Iterable<object>,
+  exclude?: ReadonlySet<object>,
+): void => {
+  for (const token of knownSnapshot) {
+    try {
+      if (presentTokens.has(token) || exclude?.has(token) || pinnedConfirmTokens.has(token)) continue;
+      if (!knownUnsettledConfirmTokens.has(token)) continue;
+      if (!settleConfirmByToken(token, false)) knownUnsettledConfirmTokens.delete(token);
+    } catch { /* per-token isolation: keep settling the rest */ }
+  }
 };
 
 /** Non-array toasts (external partial reset) read as an empty list. */
@@ -274,19 +336,22 @@ const safeConfirmSnapshot = (entry: unknown): { entry: ConfirmRequest; id: numbe
  *  snapshot successfully read (shapeValid false) so presence/orphan settling
  *  keeps working for them — the id is NEVER re-read in a fallback, which
  *  could pair the entry with a different (or throwing) second read. */
-const queueSnapshotsOf = (queue: unknown, strictToken = false): Array<{ entry: ConfirmRequest; id: number; token: object | undefined; shapeValid: boolean }> => {
-  const out: Array<{ entry: ConfirmRequest; id: number; token: object | undefined; shapeValid: boolean }> = [];
-  for (const candidate of safeArraySnapshot(queue)) {
+type ConfirmQueueSnapshots = Array<{ entry: ConfirmRequest; id: number; token: object | undefined; shapeValid: boolean }>;
+const queueSnapshotsDetailed = (queue: unknown, strictToken = false): { snaps: ConfirmQueueSnapshots; incomplete: boolean } => {
+  const { items, incomplete } = safeArraySnapshotDetailed(queue);
+  const out: ConfirmQueueSnapshots = [];
+  for (const candidate of items) {
     const snap = safeConfirmSnapshot(candidate);
     if (!snap) continue;
-    out.push({
-      entry: snap.entry, id: snap.id,
-      token: strictToken ? tokenForConfirmEntryStrict(snap.entry) : tokenForConfirmEntry(snap.entry, snap.id),
-      shapeValid: snap.shapeValid,
-    });
+    const token = strictToken ? tokenForConfirmEntryStrict(snap.entry) : tokenForConfirmEntry(snap.entry, snap.id);
+    noteKnownConfirmToken(token, snap.id);
+    out.push({ entry: snap.entry, id: snap.id, token, shapeValid: snap.shapeValid });
   }
-  return out;
+  return { snaps: out, incomplete };
 };
+
+const queueSnapshotsOf = (queue: unknown, strictToken = false): ConfirmQueueSnapshots =>
+  queueSnapshotsDetailed(queue, strictToken).snaps;
 
 /** Live (non-null, unsettled, readable-id, shape-valid) queue entries;
  *  everything else — settled, id-less, or malformed (missing/non-string
@@ -303,6 +368,45 @@ const safeQueueOf = (state: FeedbackState): unknown => {
 
 const safeGetState = (): FeedbackState | null => {
   try { return useFeedback.getState(); } catch { return null; }
+};
+
+/** Strict (WeakMap-identity) tokens of the entries a state snapshot actually
+ *  keeps visible/queued: the presence set for orphan settling. A token is
+ *  noted known as a side effect of snapshotting its entry. */
+const presentConfirmTokensOfState = (state: FeedbackState): Set<object> => {
+  const present = new Set<object>();
+  try {
+    const visible = (() => { try { return safeEntryWithId<ConfirmRequest>(state.confirm); } catch { return null; } })();
+    if (visible) {
+      const token = tokenForConfirmEntryStrict(visible.entry);
+      if (token) { present.add(token); noteKnownConfirmToken(token, visible.id); }
+    }
+  } catch { /* presence reads never abort the caller */ }
+  try {
+    for (const snap of queueSnapshotsDetailed(safeQueueOf(state), true).snaps) {
+      if (snap.token) present.add(snap.token);
+    }
+  } catch { /* presence reads never abort the caller */ }
+  return present;
+};
+
+/** Post-publish orphan settle against the CURRENT state: settle every token
+ *  known at entry that is absent from the then-current visible/queued set —
+ *  rechecked per token against a fresh read, so a reentrant ask that landed
+ *  while earlier reads ran (registered after the entry snapshot) is never
+ *  settled by this older publish, and a pinned in-flight publish is skipped. */
+const settleKnownConfirmTokensAbsentFromCurrentState = (exclude?: ReadonlySet<object>): void => {
+  const knownAtEntry = [...knownUnsettledConfirmTokens.keys()];
+  if (knownAtEntry.length === 0) return;
+  for (const token of knownAtEntry) {
+    try {
+      if (exclude?.has(token) || pinnedConfirmTokens.has(token)) continue;
+      if (!knownUnsettledConfirmTokens.has(token)) continue;
+      const fresh = safeGetState();
+      if (fresh && presentConfirmTokensOfState(fresh).has(token)) continue;
+      if (!settleConfirmByToken(token, false)) knownUnsettledConfirmTokens.delete(token);
+    } catch { /* per-token isolation: keep settling the rest */ }
+  }
 };
 
 export const useFeedback = create<FeedbackState>((set, get) => {
@@ -383,14 +487,42 @@ export const useFeedback = create<FeedbackState>((set, get) => {
               ? tokenForConfirmEntryStrict(latestVisible.entry)
               : tokenForConfirmEntry(latestVisible.entry, latestVisible.id)) : undefined;
           if (latestVisible && matches(latestVisible.id, latestVisibleToken, latestVisible.entry)) {
-            const live = liveQueueOf(safeQueueOf(latest));
+            const detailed = queueSnapshotsDetailed(safeQueueOf(latest));
+            const live = detailed.snaps
+              .filter((snap) => snap.shapeValid && !isConfirmTokenSettled(snap.token))
+              .map((snap) => snap.entry);
             if (confirmStateVersion !== versionAtUpdater) return {};
+            if (detailed.incomplete) {
+              // This publish drops every suffix token the partial snapshot
+              // never yielded: settle them false here (the publish that
+              // removed them) instead of leaving their asks hanging.
+              const presentTokens = new Set<object>();
+              for (const entry of live) {
+                const t = tokenForConfirmEntryStrict(entry);
+                if (t) presentTokens.add(t);
+              }
+              settleKnownConfirmTokensAbsent(presentTokens, [...knownUnsettledConfirmTokens.keys()]);
+            }
             return { confirm: live[0] ?? null, confirmQueue: live.slice(1) };
           }
-          const snaps = queueSnapshotsOf(safeQueueOf(latest), !!strictInfo);
+          const detailed = queueSnapshotsDetailed(safeQueueOf(latest), !!strictInfo);
+          const snaps = detailed.snaps;
           if (confirmStateVersion !== versionAtUpdater) return {};
           if (!snaps.some((snap) => matches(snap.id, snap.token, snap.entry))) return {};
-          return { confirmQueue: snaps.filter((snap) => !matches(snap.id, snap.token, snap.entry)).map((snap) => snap.entry) };
+          const remainingEntries = snaps.filter((snap) => !matches(snap.id, snap.token, snap.entry)).map((snap) => snap.entry);
+          if (detailed.incomplete) {
+            const presentTokens = new Set<object>();
+            if (latestVisible && !matches(latestVisible.id, latestVisibleToken, latestVisible.entry)) {
+              const t = tokenForConfirmEntryStrict(latestVisible.entry);
+              if (t) presentTokens.add(t);
+            }
+            for (const entry of remainingEntries) {
+              const t = tokenForConfirmEntryStrict(entry);
+              if (t) presentTokens.add(t);
+            }
+            settleKnownConfirmTokensAbsent(presentTokens, [...knownUnsettledConfirmTokens.keys()]);
+          }
+          return { confirmQueue: remainingEntries };
         }));
         const after = get();
         const afterVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(after.confirm); } catch { return null; } })();
@@ -400,7 +532,13 @@ export const useFeedback = create<FeedbackState>((set, get) => {
             : tokenForConfirmEntry(afterVisible.entry, afterVisible.id)) : undefined;
         const stillVisible = !!afterVisible && matches(afterVisible.id, afterVisibleToken, afterVisible.entry);
         const stillQueued = queueSnapshotsOf(safeQueueOf(after), !!strictInfo).some((snap) => matches(snap.id, snap.token, snap.entry));
-        if (!stillVisible && !stillQueued) return;
+        if (!stillVisible && !stillQueued) {
+          // The removal landed: any other known token this publish dropped
+          // from the queue without an answer (incomplete-snapshot suffix,
+          // malformed entry filtered out) is settled by this publish.
+          settleKnownConfirmTokensAbsentFromCurrentState();
+          return;
+        }
       }
       // Retry exhaustion: the version kept moving under every attempt, so
       // the guarded publish never landed — but the token must not hang and
@@ -438,11 +576,15 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         }));
         if (exhaustedToken) {
           rawResolversByToken.delete(exhaustedToken);
+          knownUnsettledConfirmTokens.delete(exhaustedToken);
           if (tokenByConfirmId.get(id) === exhaustedToken) tokenByConfirmId.delete(id);
           if (matchedEntryHolder.entry) {
             try { tokenByConfirmEntry.delete(matchedEntryHolder.entry); } catch { /* identity lookup only */ }
           }
         }
+        // The forced removal may itself have dropped suffix tokens of an
+        // incomplete queue snapshot: settle any known token it removed.
+        settleKnownConfirmTokensAbsentFromCurrentState();
       } catch { /* the force fallback is best-effort; a settle never throws */ }
     } catch { /* a published resolve / answer never throws to its caller */ }
   };
@@ -497,7 +639,8 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         // queueing behind it.
         const visibleToken = visibleSnap ? tokenForConfirmEntry(visibleSnap.entry, visibleSnap.id) : undefined;
         const visible = visibleSnap?.shapeValid && !isConfirmTokenSettled(visibleToken) ? visibleSnap.entry : null;
-        const rawLiveSnaps = queueSnapshotsOf(safeQueueOf(latest));
+        const rawDetailed = queueSnapshotsDetailed(safeQueueOf(latest));
+        const rawLiveSnaps = rawDetailed.snaps;
         if (confirmStateVersion !== versionAtUpdater) return {};
         if ((visibleSnap && isOwnEntry(visibleSnap.entry))
           || rawLiveSnaps.some((snap) => isOwnEntry(snap.entry))) return {};
@@ -512,6 +655,25 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         const liveSnaps = rawLiveSnaps.filter((snap) => snap.shapeValid && !isConfirmTokenSettled(snap.token)
           && !(snap.id === entryId && !isOwnEntry(snap.entry)));
         const live = liveSnaps.map((snap) => snap.entry);
+        if (rawDetailed.incomplete) {
+          // This publish replaces the queue with the partial prefix (+ this
+          // entry): every previously-known token the throwing iterator never
+          // yielded is removed by THIS publish, so settle it false here
+          // instead of leaving its ask hanging on an empty `prev` snapshot.
+          // The resulting present set is exactly what the branches below
+          // publish (visible kept/promoted head, live queue, this entry);
+          // pinned ancestor publishes and this token are excluded.
+          const presentTokens = new Set<object>([token]);
+          if (visible) {
+            const t = tokenForConfirmEntryStrict(visible);
+            if (t) presentTokens.add(t);
+          }
+          for (const liveEntry of live) {
+            const t = tokenForConfirmEntryStrict(liveEntry);
+            if (t) presentTokens.add(t);
+          }
+          settleKnownConfirmTokensAbsent(presentTokens, [...knownUnsettledConfirmTokens.keys()]);
+        }
         if (visible) return { confirmQueue: [...live, entry] };
         if (live.length > 0) return { confirm: live[0], confirmQueue: [...live.slice(1), entry] };
         return { confirm: entry, confirmQueue: live };
@@ -531,8 +693,14 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       }
       const after = get();
       const afterVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(after.confirm); } catch { return null; } })();
-      if (afterVisible && isOwnEntry(afterVisible.entry)) return;
-      if (queueSnapshotsOf(safeQueueOf(after)).some((snap) => isOwnEntry(snap.entry))) return;
+      if (afterVisible && isOwnEntry(afterVisible.entry)) {
+        settleKnownConfirmTokensAbsentFromCurrentState(new Set([token]));
+        return;
+      }
+      if (queueSnapshotsOf(safeQueueOf(after)).some((snap) => isOwnEntry(snap.entry))) {
+        settleKnownConfirmTokensAbsentFromCurrentState(new Set([token]));
+        return;
+      }
     }
     // Retry exhaustion: never leave the ask's promise hanging. Settle it
     // false (through the token, unless a subscriber already settled it) and
@@ -540,6 +708,7 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     if (!isConfirmTokenSettled(token)) {
       settleConfirmByToken(token, false);
       rawResolversByToken.delete(token);
+      knownUnsettledConfirmTokens.delete(token);
       if (tokenByConfirmId.get(entryId) === token) tokenByConfirmId.delete(entryId);
       try { tokenByConfirmEntry.delete(entry); } catch { /* identity lookup only */ }
     }
@@ -552,6 +721,10 @@ export const useFeedback = create<FeedbackState>((set, get) => {
    *  settled-check observes it. */
   const publishAskConfirm = (entry: ConfirmRequest, entryId: number, token: object): void => {
     pinnedConfirmTokens.add(token);
+    // Known-unsettled from publish start (with the pin, no gap): any later
+    // snapshot that drops this token — complete or incomplete — orphan-
+    // settles it through this set instead of hanging the ask.
+    noteKnownConfirmToken(token, entryId);
     try {
       publishAskConfirmInner(entry, entryId, token);
     } finally {
@@ -814,6 +987,7 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       // must never reject this promise — settle it false and clean the map up.
       if (token) {
         rawResolversByToken.delete(token);
+        knownUnsettledConfirmTokens.delete(token);
         if (id !== null && tokenByConfirmId.get(id) === token) tokenByConfirmId.delete(id);
       }
       try { rawResolve(false); } catch { /* ignore */ }
@@ -891,6 +1065,10 @@ export const useFeedback = create<FeedbackState>((set, get) => {
 // already settled, are left alone.
 useFeedback.subscribe((state, prev) => {
   confirmStateVersion += 1;
+  // Known-token snapshot BEFORE any entry reads in this pass: a reentrant ask
+  // landing during those reads registers its token afterwards and must never
+  // be orphan-settled by this (older) notification's incomplete-snapshot rescue.
+  const knownAtSubscriptionStart = [...knownUnsettledConfirmTokens.keys()];
   try {
     const present = new Set<number>();
     const presentTokens = new Set<object>();
@@ -900,20 +1078,22 @@ useFeedback.subscribe((state, prev) => {
       // Token-strict presence: a same-id foreign replacement must not lend
       // the dropped ask's token (bare-id fallback) and thereby count as it.
       const token = tokenForConfirmEntryStrict(snap.entry);
-      if (token) presentTokens.add(token);
+      if (token) { presentTokens.add(token); noteKnownConfirmToken(token, snap.id); }
     };
     // Single-read snapshots: the visible entry's id is read once here and the
     // same snapshot decides presence, missing-ness and the branches below.
     const stateConfirmSnap = (() => { try { return safeEntryWithId<ConfirmRequest>(state.confirm); } catch { return null; } })();
     notePresent(stateConfirmSnap);
-    const stateQueue = safeArraySnapshot((() => { try { return state.confirmQueue; } catch { return []; } })());
+    const stateQueueDetailed = safeArraySnapshotDetailed((() => { try { return state.confirmQueue; } catch { return []; } })());
+    const stateQueue = stateQueueDetailed.items;
     for (const queued of stateQueue) notePresent(safeEntryWithId<ConfirmRequest>(queued));
 
     const prevConfirmSnap = (() => { try { return safeEntryWithId<ConfirmRequest>(prev.confirm); } catch { return null; } })();
     const prevConfirmId = prevConfirmSnap?.id ?? null;
     const prevConfirmToken = prevConfirmSnap
       ? tokenForConfirmEntry(prevConfirmSnap.entry, prevConfirmSnap.id) : undefined;
-    const prevQueue = safeArraySnapshot((() => { try { return prev.confirmQueue; } catch { return []; } })());
+    const prevQueueDetailed = safeArraySnapshotDetailed((() => { try { return prev.confirmQueue; } catch { return []; } })());
+    const prevQueue = prevQueueDetailed.items;
     const stateConfirmMissing = !stateConfirmSnap;
     // TOKEN-STRICT identity of the cleared visible head: `prevConfirmToken`
     // above falls back to the bare-id registration, so a FOREIGN visible
@@ -958,11 +1138,36 @@ useFeedback.subscribe((state, prev) => {
         }
       } catch { /* per-entry isolation: keep settling the rest */ }
     }
+    // Incomplete-snapshot rescue: when either side's queue iteration threw
+    // after yielding a prefix, the `prev` loop above (and `presentTokens`)
+    // never saw the suffix entries — but their tokens are in the known set
+    // captured at entry. Settle every known token absent from the present
+    // (partial) snapshot as `false` here: the notification/publish that made
+    // the suffix unreachable settles it, so no ask hangs on an empty prev.
+    if (stateQueueDetailed.incomplete || prevQueueDetailed.incomplete) {
+      settleKnownConfirmTokensAbsent(presentTokens, knownAtSubscriptionStart);
+    }
     // A partial external reset (`confirm` cleared, queue left behind, no promotion):
     // the queued questions are now invisible with nothing to promote them, so resolve
     // them `false` instead of leaving their promises pending forever. A promotion
     // (new `confirm` present) or a genuine `answer` (visible id already settled, and
     // the next question promoted) must not trigger this.
+    // Whether a candidate state's visible slot holds a live prompt (shape-valid,
+    // unsettled): the retry guard below — a reentrant ask that landed during the
+    // entry-getter reads already promoted/queued correctly through its own
+    // publish, so this older notification must abort instead of overwriting it
+    // with a queue computed from the pre-ask snapshot.
+    const confirmSlotOccupiedIn = (candidate: FeedbackState): boolean => {
+      try {
+        const snap = (() => { try { return safeConfirmSnapshot(candidate.confirm); } catch { return null; } })();
+        if (!snap?.shapeValid) return false;
+        return !isConfirmTokenSettled(tokenForConfirmEntry(snap.entry, snap.id));
+      } catch { return false; }
+    };
+    const currentConfirmSlotOccupied = (): boolean => {
+      const fresh = safeGetState();
+      return fresh ? confirmSlotOccupiedIn(fresh) : false;
+    };
     if (clearedSettledWithoutPromotion || clearedForeignWithoutPromotion) {
       // Promote the oldest unsettled queued question (dropping any settled heads
       // a reset left queued) so the queue keeps moving instead of stranding
@@ -971,27 +1176,109 @@ useFeedback.subscribe((state, prev) => {
       // evicted without flushing the real asks queued behind it. The nested `set`
       // re-runs this subscription with `prev.confirm` already null, so this
       // cannot loop.
-      const liveQueue = liveQueueOf(stateQueue);
-      if (liveQueue.length > 0) {
-        safeSet(() => useFeedback.setState({ confirm: liveQueue[0], confirmQueue: liveQueue.slice(1) }));
-      } else if (liveQueue.length !== stateQueue.length) {
-        safeSet(() => useFeedback.setState({ confirmQueue: liveQueue }));
+      // Version-rechecked retry like the other publish paths: building the live
+      // queue reads entry getters, and a reentrant `ask()` during those reads
+      // publishes its own entry (bumping the version). Publishing the stale
+      // liveQueue then would overwrite that ask (and orphan-settle it `false`
+      // unseen) — recheck the version after building the publish and recompute
+      // from the then-current state; if the nested ask already filled the slot,
+      // abort (its publish promoted the queue head itself).
+      let promotionSettled = false;
+      for (let attempt = 0; attempt < 10 && !promotionSettled; attempt += 1) {
+        const versionAtCompute = confirmStateVersion;
+        const freshState = safeGetState() ?? state;
+        const freshVisibleOccupied = confirmSlotOccupiedIn(freshState);
+        const freshQueue = safeArraySnapshotDetailed(safeQueueOf(freshState)).items;
+        const liveQueue = liveQueueOf(freshQueue);
+        if (confirmStateVersion !== versionAtCompute) {
+          if (currentConfirmSlotOccupied()) promotionSettled = true;
+          continue;
+        }
+        if (freshVisibleOccupied) { promotionSettled = true; break; }
+        if (liveQueue.length > 0) {
+          safeSet(() => useFeedback.setState({ confirm: liveQueue[0], confirmQueue: liveQueue.slice(1) }));
+        } else if (liveQueue.length !== freshQueue.length) {
+          safeSet(() => useFeedback.setState({ confirmQueue: liveQueue }));
+        }
+        promotionSettled = true;
+      }
+      if (!promotionSettled) {
+        // Retry exhaustion (the version kept moving under every attempt): still
+        // promote from the latest state when the slot is free, so the queue
+        // cannot strand behind the cleared head forever.
+        try {
+          const finalState = safeGetState() ?? state;
+          if (!confirmSlotOccupiedIn(finalState)) {
+            const finalQueue = safeArraySnapshot(safeQueueOf(finalState));
+            const finalLive = liveQueueOf(finalQueue);
+            if (finalLive.length > 0) {
+              safeSet(() => useFeedback.setState({ confirm: finalLive[0], confirmQueue: finalLive.slice(1) }));
+            } else if (finalLive.length !== finalQueue.length) {
+              safeSet(() => useFeedback.setState({ confirmQueue: finalLive }));
+            }
+          }
+        } catch { /* the promotion fallback is best-effort */ }
       }
     }
     if (clearedWithoutPromotion) {
-      for (const snap of queueSnapshotsOf(stateQueue, true)) {
-        try {
-          if (snap.token) settleConfirmByToken(snap.token, false);
-          else settleConfirmById(snap.id, false);
-        } catch { /* per-entry isolation */ }
+      // Same version-recheck discipline as the promotion above: snapshot/settle/
+      // prune are recomputed from the then-current state when a reentrant ask
+      // lands during the getter reads, and aborted entirely when that ask
+      // already filled the slot (settling its queue `false` from this older
+      // notification would resolve asks behind a live prompt unseen). The
+      // version is rechecked after BUILDING the snapshots and again after
+      // building the prune publish, before anything is settled/published.
+      let flushSettled = false;
+      for (let attempt = 0; attempt < 10 && !flushSettled; attempt += 1) {
+        const versionAtCompute = confirmStateVersion;
+        const freshState = safeGetState() ?? state;
+        const freshVisibleOccupied = confirmSlotOccupiedIn(freshState);
+        const freshQueue = safeArraySnapshotDetailed(safeQueueOf(freshState)).items;
+        const freshSnaps = queueSnapshotsOf(freshQueue, true);
+        if (confirmStateVersion !== versionAtCompute) {
+          if (currentConfirmSlotOccupied()) flushSettled = true;
+          continue;
+        }
+        if (freshVisibleOccupied) { flushSettled = true; break; }
+        for (const snap of freshSnaps) {
+          try {
+            if (snap.token) settleConfirmByToken(snap.token, false);
+            else settleConfirmById(snap.id, false);
+          } catch { /* per-entry isolation */ }
+        }
+        // Remove the just-settled questions from the queue instead of leaving resolved
+        // entries behind for a later `ask`/`answer` promotion to resurrect as phantoms.
+        // (The nested `set` re-runs this subscription with `prev.confirm` already null, so
+        // `clearedWithoutPromotion` is false there and this cannot loop.)
+        const remaining = liveQueueOf(freshQueue);
+        if (confirmStateVersion !== versionAtCompute) {
+          if (currentConfirmSlotOccupied()) flushSettled = true;
+          continue;
+        }
+        if (remaining.length !== freshQueue.length) {
+          safeSet(() => useFeedback.setState({ confirmQueue: remaining }));
+        }
+        flushSettled = true;
       }
-      // Remove the just-settled questions from the queue instead of leaving resolved
-      // entries behind for a later `ask`/`answer` promotion to resurrect as phantoms.
-      // (The nested `set` re-runs this subscription with `prev.confirm` already null, so
-      // `clearedWithoutPromotion` is false there and this cannot loop.)
-      const remaining = liveQueueOf(stateQueue);
-      if (remaining.length !== stateQueue.length) {
-        safeSet(() => useFeedback.setState({ confirmQueue: remaining }));
+      if (!flushSettled) {
+        // Retry exhaustion: flush the latest queue when the slot is still free,
+        // so its asks resolve `false` instead of hanging invisible forever.
+        try {
+          const finalState = safeGetState() ?? state;
+          if (!confirmSlotOccupiedIn(finalState)) {
+            const finalQueue = safeArraySnapshot(safeQueueOf(finalState));
+            for (const snap of queueSnapshotsOf(finalQueue, true)) {
+              try {
+                if (snap.token) settleConfirmByToken(snap.token, false);
+                else settleConfirmById(snap.id, false);
+              } catch { /* per-entry isolation */ }
+            }
+            const finalRemaining = liveQueueOf(finalQueue);
+            if (finalRemaining.length !== finalQueue.length) {
+              safeSet(() => useFeedback.setState({ confirmQueue: finalRemaining }));
+            }
+          }
+        } catch { /* the flush fallback is best-effort */ }
       }
     }
     // Prune settled tokens (and their id registrations) that are no longer

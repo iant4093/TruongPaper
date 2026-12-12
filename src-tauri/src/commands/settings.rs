@@ -31,8 +31,12 @@ fn settings_still_matching(
     after: &AppSettings,
     matches: impl Fn(&AppSettings, &AppSettings) -> bool,
 ) -> bool {
+    // The updater-shutdown flag is rechecked *under* the settings lock, in the
+    // same critical section as the currency match: a pre-lock sample goes stale
+    // while this call waits for the lock, and the install window may have
+    // opened in between (see the post-lock effects in `settings_update`).
     let current = state.settings.lock();
-    matches(&current, after)
+    !crate::commands::updater::updater_shutdown_requested() && matches(&current, after)
 }
 
 #[tauri::command]
@@ -211,13 +215,23 @@ pub async fn settings_update(
     // host's live overlay prefs, `accent::refresh` re-reads settings itself,
     // and the settings-changed emit below sends a freshly cloned live
     // snapshot rather than this call's captured `after`.
+    //
+    // The updater flag is likewise rechecked *under* the settings lock at every
+    // site below (including `settings_still_matching`, whose match runs under
+    // the lock): the pre-lock samples are stale once the lock wait passes, and
+    // a restart fired from any of these effects mid-teardown is exactly what
+    // the install window exists to prevent.
     let updater_shutdown = crate::commands::updater::updater_shutdown_requested;
     if (before.default_fit_mode != after.default_fit_mode
         || before.transition_type != after.transition_type)
         && !updater_shutdown()
     {
         let current = state.settings.lock();
-        if current.default_fit_mode == after.default_fit_mode
+        // Rechecked under the lock: the pre-lock sample above is stale by the
+        // time the lock is acquired, and the install window may have opened
+        // while waiting (nothing may respawn a host from that point on).
+        if !updater_shutdown()
+            && current.default_fit_mode == after.default_fit_mode
             && current.transition_type == after.transition_type
         {
             state.host.update_photo_defaults(
@@ -229,7 +243,7 @@ pub async fn settings_update(
 
     if before.render_gpu != after.render_gpu && !updater_shutdown() {
         let current = state.settings.lock();
-        if current.render_gpu == after.render_gpu {
+        if !updater_shutdown() && current.render_gpu == after.render_gpu {
             state.host.request_renderer_restart();
         }
     }
@@ -241,7 +255,7 @@ pub async fn settings_update(
     {
         let current = state.settings.lock();
         let overlay_current = crate::photo_caption::CaptionSettings::from_settings(&current);
-        if overlay_current == overlay_after {
+        if !updater_shutdown() && overlay_current == overlay_after {
             state.host.set_overlay_prefs(overlay_current);
             true
         } else {
@@ -273,7 +287,8 @@ pub async fn settings_update(
         || before.exhaustion_auto_reset != after.exhaustion_auto_reset
     {
         let current = state.settings.lock();
-        if current.photo_downloads_per_day == after.photo_downloads_per_day
+        if !updater_shutdown()
+            && current.photo_downloads_per_day == after.photo_downloads_per_day
             && current.exhaustion_auto_reset == after.exhaustion_auto_reset
         {
             if let Some(photo) = app.try_state::<PhotoServiceState>() {
@@ -285,7 +300,7 @@ pub async fn settings_update(
     #[cfg(target_os = "windows")]
     if before.sync_lock_screen != after.sync_lock_screen && !updater_shutdown() {
         let current = state.settings.lock();
-        if current.sync_lock_screen == after.sync_lock_screen {
+        if !updater_shutdown() && current.sync_lock_screen == after.sync_lock_screen {
             super::lock_screen::request_sync(&app);
         }
     }

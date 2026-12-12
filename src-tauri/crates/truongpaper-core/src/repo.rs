@@ -511,6 +511,49 @@ pub fn try_remove_cached_photo_files(path: &Path) -> bool {
     !siblings.iter().any(|sibling| sibling.exists())
 }
 
+/// The canonical photos cache root (`<app_data_dir>/wallpapers/photos`)
+/// for eviction confinement, computed without letting a swapped-in
+/// symlink component below the app-data anchor redefine it (mirrors the
+/// Tauri layer's `canonical_root_no_follow`): the anchor is canonicalized,
+/// then each remaining component must be a real directory, not a link.
+fn canonical_photos_root(app_data_dir: &Path) -> Option<PathBuf> {
+    let mut current = std::fs::canonicalize(app_data_dir).ok()?;
+    for component in ["wallpapers", "photos"] {
+        let next = current.join(component);
+        let metadata = std::fs::symlink_metadata(&next).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return None;
+        }
+        current = next;
+    }
+    Some(current)
+}
+
+/// Whether `path` may be deleted as a cached photo by an evictor: a direct
+/// child of the canonical cache root (mirrors the command layer's
+/// `confined_photo_delete`). A stored `file_path` that escapes the root
+/// (`../` rel paths, an absolute path, a swapped-in symlink) must never be
+/// deleted on the strength of the DB row alone — evictors treat `false`
+/// exactly like a removal failure (row kept/restored, id excluded and
+/// retried on a later pass).
+fn is_confined_cached_photo_path(path: &Path, app_data_dir: &Path) -> bool {
+    let Some(canon) = std::fs::canonicalize(path).ok() else {
+        return false;
+    };
+    let Some(root) = canonical_photos_root(app_data_dir) else {
+        return false;
+    };
+    canon.parent() == Some(root.as_path())
+}
+
+/// [`try_remove_cached_photo_files`] behind the cache-root confinement
+/// gate: unconfined paths are skipped (reported as a failed removal, so
+/// the evictors' existing failure handling keeps/excludes the row without
+/// marking it evicted over a file that still exists).
+fn try_remove_confined_cached_photo_files(path: &Path, app_data_dir: &Path) -> bool {
+    is_confined_cached_photo_path(path, app_data_dir) && try_remove_cached_photo_files(path)
+}
+
 /// Total bytes of derived preview sidecars (`*.preview-v1.jpg` plus the
 /// `.fp` fingerprint beside it) belonging
 /// to *non-favorite, present* cache rows, counted toward the cache budget
@@ -1681,7 +1724,7 @@ pub fn evict_old_cached_files_preserving_history(
             // orphan file no row accounts for. A failure with the final
             // already gone (only a sibling survived) marks it gone too —
             // the row must not claim a deleted final is present.
-            if !try_remove_cached_photo_files(&path) {
+            if !try_remove_confined_cached_photo_files(&path, app_data_dir) {
                 if path.exists() {
                     tracing::warn!(
                         "photo cache eviction could not remove {}; leaving its row present",
@@ -1771,7 +1814,7 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                 // survived (locked on Windows), restore `file_present = 1` so the
                 // row stays truthful and the photo remains evictable later —
                 // `file_present = 0` after a successful removal only.
-                if try_remove_cached_photo_files(&path) {
+                if try_remove_confined_cached_photo_files(&path, app_data_dir) {
                     evicted.push(id);
                 } else if path.exists() {
                     tracing::warn!(
@@ -3037,6 +3080,32 @@ mod tests {
         assert!(!try_remove_cached_photo_files(&final_path));
         assert!(!final_path.exists(), "the final itself was removed");
         assert!(photo_preview_path(&final_path).exists());
+    }
+
+    #[test]
+    fn eviction_skips_a_file_path_escaping_the_photos_root() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        let outside = dir.0.join("outside.jpg");
+        std::fs::write(&outside, b"keep me").unwrap();
+        let mut escaped = photo("esc", "s", 10, 10, 7, 1);
+        escaped.rel_path = "wallpapers/photos/../../outside.jpg".into();
+        upsert_cached_photo(&conn, &escaped).unwrap();
+        mark_photo_shown(&mut conn, "esc").unwrap();
+        let evicted =
+            evict_old_cached_files_preserving_history(&conn, &dir.0, 100, 0, &[]).unwrap();
+        assert!(outside.exists(), "an escaping file_path is never deleted");
+        assert!(
+            evicted.is_empty(),
+            "the skipped row is not reported evicted"
+        );
+        assert!(
+            get_cached_photo(&conn, "esc")
+                .unwrap()
+                .unwrap()
+                .file_present,
+            "the row stays present for a later, confined tally"
+        );
     }
 
     #[test]

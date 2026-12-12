@@ -1055,15 +1055,22 @@ globalThis.__WEColor = {
         return __StringFn(prim);
     };
     const __reCheckCatastrophic = (src) => {
-        const stack = [{ unb: false, nested: false, alt: false }];
+        const stack = [{ unb: false, nested: false, alt: false, varWidth: false }];
         const top = () => stack[stack.length - 1];
         let prevQuant = null;
         let i = 0;
         const parseQuantAt = (pos) => {
             const c = src[pos];
-            if (c === '*') return { end: pos + 1, unbounded: true, repeats: true };
-            if (c === '+') return { end: pos + 1, unbounded: true, repeats: true };
-            if (c === '?') return { end: pos + 1, unbounded: false, repeats: false };
+            // `variable` = the quantifier can consume varying widths
+            // (min != max; unbounded max counts as different). A bounded
+            // variable-width quantifier (`{1,3}`, `{0,2}`) is just as
+            // dangerous inside an unbounded outer repeat as an unbounded
+            // inner one: the outer repeat can partition the subject
+            // between the inner widths exponentially many ways,
+            // regardless of the inner upper bound.
+            if (c === '*') return { end: pos + 1, unbounded: true, repeats: true, variable: true };
+            if (c === '+') return { end: pos + 1, unbounded: true, repeats: true, variable: true };
+            if (c === '?') return { end: pos + 1, unbounded: false, repeats: false, variable: true };
             if (c !== '{') return null;
             let j = pos + 1;
             let minV = 0, minDigits = 0;
@@ -1073,7 +1080,7 @@ globalThis.__WEColor = {
                 j++;
             }
             if (minDigits === 0) return null;
-            if (src[j] === '}') return { end: j + 1, unbounded: false, repeats: minV > 1, zero: minV === 0 };
+            if (src[j] === '}') return { end: j + 1, unbounded: false, repeats: minV > 1, zero: minV === 0, variable: false };
             if (src[j] !== ',') return null;
             j++;
             let maxV = 0, maxDigits = 0;
@@ -1083,17 +1090,18 @@ globalThis.__WEColor = {
                 j++;
             }
             if (src[j] !== '}') return null;
-            if (maxDigits === 0) return { end: j + 1, unbounded: true, repeats: true };
-            return { end: j + 1, unbounded: false, repeats: maxV !== 1, zero: minV === 0 && maxV === 0 };
+            if (maxDigits === 0) return { end: j + 1, unbounded: true, repeats: true, variable: true };
+            return { end: j + 1, unbounded: false, repeats: maxV !== 1, zero: minV === 0 && maxV === 0, variable: minV !== maxV };
         };
         const afterAtom = (tok, group) => {
             const q = parseQuantAt(i);
-            let hasQ = false, unb = false, rep = false, zero = false;
+            let hasQ = false, unb = false, rep = false, zero = false, variable = false;
             if (q) {
                 hasQ = true;
                 unb = q.unbounded;
                 rep = q.repeats;
                 zero = q.zero === true;
+                variable = q.variable === true;
                 i = q.end;
                 if (src[i] === '?') i++;
             }
@@ -1106,6 +1114,16 @@ globalThis.__WEColor = {
                     && (prevQuant.tok === tok || prevQuant.tok === '.' || tok === '.')) {
                     throw new RangeError('RegExp pattern too catastrophic');
                 }
+                // Record a variable-width quantifier on the ENCLOSING
+                // frame (round-27 #1): for a non-group atom this is the
+                // frame `top()` already names; for a group atom the
+                // frame was just popped, so `top()` is the parent frame
+                // and the group's own `{1,3}` marks the parent's body
+                // as dangerous to repeat (`((a){1,3})+$`). Previously
+                // `rep` was discarded for non-group atoms and never
+                // recorded for group atoms, so bounded inner widths
+                // (`(a{1,3})+$`, `(a{0,2})+$`) slipped past entirely.
+                if (variable) top().varWidth = true;
                 if (unb) {
                     top().unb = true;
                     prevQuant = { tok: group ? '(group)' : tok, depth: stack.length };
@@ -1153,7 +1171,7 @@ globalThis.__WEColor = {
                     } else j = k + 1;
                 }
                 if (j > src.length) j = src.length;
-                stack.push({ unb: false, nested: false, alt: false });
+                stack.push({ unb: false, nested: false, alt: false, varWidth: false });
                 prevQuant = null;
                 i = j;
             } else if (ch === ')') {
@@ -1163,7 +1181,7 @@ globalThis.__WEColor = {
                     continue;
                 }
                 const fr = stack.pop();
-                const group = { dangerous: fr.unb || fr.nested, alt: fr.alt };
+                const group = { dangerous: fr.unb || fr.nested || fr.varWidth, alt: fr.alt };
                 top().nested = top().nested || group.dangerous;
                 top().alt = top().alt || fr.alt;
                 afterAtom('(group)', group);
@@ -5484,6 +5502,22 @@ pub fn sanitize_log_message(msg: &str) -> String {
 #[derive(Debug, Default)]
 struct Breaker {
     strikes: HashMap<String, u32>,
+    /// Hanging-DRAIN overruns (a stamped microtask/continuation that
+    /// burned the whole budget in the post-call promise drain) per
+    /// creator slot (round-27 #2). Kept apart from `strikes` and NEVER
+    /// cleared by [`Breaker::frame_ok`]: a drain hang sets a 1 s drain
+    /// backoff during which intervening frames succeed (and clear
+    /// `strikes`), so a drain strike recorded in `strikes` was erased
+    /// by the very next successful frame and a self-requeueing hanging
+    /// microtask never reached [`OVERRUN_STRIKES`] — it re-burned its
+    /// budget ~1/s forever with its tombstone never engaging. These
+    /// strikes persist across intervening successes of any other path
+    /// (like the cursor/media/probe maps) until the creator is
+    /// disabled or the slot is freshly (re-)registered
+    /// (`clear_slot_strikes`). The consecutive `strikes` map is also
+    /// incremented for a drain hang (see [`Breaker::drain_overrun`]),
+    /// preserving the existing one-strike visibility there.
+    drain_strikes: HashMap<String, u32>,
     /// Consecutive cursor-event overruns per slot. Kept apart from `strikes`, which every
     /// successful frame clears (and the render loop steps a frame after each cursor round).
     cursor_strikes: HashMap<String, u32>,
@@ -5574,6 +5608,29 @@ impl Breaker {
         }
     }
 
+    /// Records a hanging-drain overrun by its stamped creator `slot`
+    /// (round-27 #2); returns `true` when it just reached
+    /// [`OVERRUN_STRIKES`]. Counted in BOTH the persistent
+    /// `drain_strikes` map (authoritative here: not cleared by
+    /// `frame_ok` or any other path's success) and the consecutive
+    /// `strikes` map (so one drain hang is one visible frame strike,
+    /// as before); the disable notification is pushed exactly once
+    /// whichever map trips first.
+    fn drain_overrun(&mut self, slot: &str) -> bool {
+        let dn = self.drain_strikes.entry(slot.to_string()).or_insert(0);
+        *dn += 1;
+        let n = self.strikes.entry(slot.to_string()).or_insert(0);
+        *n += 1;
+        if *dn >= OVERRUN_STRIKES || *n >= OVERRUN_STRIKES {
+            self.drain_strikes.remove(slot);
+            self.strikes.remove(slot);
+            self.disabled.push(slot.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
     /// Records the slots that were slow (own time over [`SLOW_SLOT_MS`]) in one finished frame;
     /// returns those that just reached [`SLOW_STRIKES`] consecutive slow frames.
     fn slow_frame(&mut self, slow: &[String]) -> Vec<String> {
@@ -5617,6 +5674,12 @@ impl Breaker {
     }
 
     /// A frame finished within budget: the strikes were not consecutive.
+    /// Clears only the consecutive frame `strikes` (and the per-frame
+    /// cursor dedup set) — NEVER `drain_strikes`: a stamped hanging
+    /// microtask's creator keeps its drain strikes across intervening
+    /// successful frames (which mostly run under the drain backoff
+    /// and never re-try the hanging job) until it is disabled
+    /// (round-27 #2).
     fn frame_ok(&mut self) {
         if !self.strikes.is_empty() {
             self.strikes.clear();
@@ -5729,6 +5792,7 @@ impl Breaker {
     /// pre-disable failures cannot trip a just-restored slot.
     fn clear_slot_strikes(&mut self, slot: &str) {
         self.strikes.remove(slot);
+        self.drain_strikes.remove(slot);
         self.cursor_strikes.remove(slot);
         self.cursor_struck.remove(slot);
         self.handler_error_strikes.remove(slot);
@@ -6244,6 +6308,15 @@ pub struct SceneScriptEngine {
     /// Drained-job backoff: while `now < drain_skip_until`, host calls skip the promise
     /// drain entirely (see [`DRAIN_RETRY_BACKOFF`]).
     drain_skip_until: Cell<Instant>,
+    /// The most recent `guarded` call's post-call drain overran on a
+    /// STAMPED continuation and `guarded` already counted that strike
+    /// in the persistent drain map (round-27 #2): the caller's own
+    /// `record_overrun*` for the same event must then stand down
+    /// instead of double-counting in its context map. Set inside
+    /// `guarded`'s drain branch, cleared at every `guarded` entry (and
+    /// by whichever `record_overrun*` consumes it, or at the start of
+    /// the raw cursor-handler probe, whose hang is a new operation).
+    drain_strike_counted: Cell<bool>,
     /// Last value of every slot, for the all-slots view of [`Self::step_frame`].
     slot_values: RefCell<HashMap<String, String>>,
     /// Per-context capability token for the token-guarded host entry points.
@@ -6369,6 +6442,7 @@ impl SceneScriptEngine {
             load_deadline: Cell::new(None),
             breaker: RefCell::new(Breaker::default()),
             drain_skip_until: Cell::new(Instant::now()),
+            drain_strike_counted: Cell::new(false),
             slot_values: RefCell::new(HashMap::new()),
             host_token,
             registered_order: RefCell::new(Vec::new()),
@@ -6507,6 +6581,16 @@ impl SceneScriptEngine {
     ) -> anyhow::Result<T> {
         let until = Instant::now() + budget;
         *self.deadline.lock() = Some(until);
+        // A drain strike counted by an earlier `guarded` call whose
+        // caller never recorded an overrun for it (e.g. a `?`-propagated
+        // host read) is stale by now: this call's outcome stands alone
+        // (round-27 #2).
+        self.drain_strike_counted.set(false);
+        // Set inside the closure when a stamped drain hang trips the
+        // persistent drain breaker; acted on after the context is
+        // released (and after holder noting), like a caller-side
+        // `record_overrun*` disable.
+        let drain_tripped: RefCell<Option<String>> = RefCell::new(None);
         let token = &self.host_token;
         let out: anyhow::Result<T> = self.context.with(|ctx| {
             let out = f(&ctx);
@@ -6540,9 +6624,10 @@ impl SceneScriptEngine {
                     // draining entirely until the retry instant (jobs are picked up
                     // then). Keep the backoff either way; attribution differs: a
                     // stamped continuation (creator slot recorded at queue time)
-                    // strikes its creator below, while an unstamped hang (async/
-                    // await internals) stays neutral: no slot was restored
-                    // for the drain, so no slot is struck for an untrackable job.
+                    // strikes its creator in the PERSISTENT drain map below,
+                    // while an unstamped hang (async/await internals) stays
+                    // neutral: no slot was restored for the drain, so no slot
+                    // is struck for an untrackable job.
                     self.drain_skip_until
                         .set(Instant::now() + DRAIN_RETRY_BACKOFF);
                     let stamped = host_fn(&ctx, "__getDrainStamp")
@@ -6559,8 +6644,26 @@ impl SceneScriptEngine {
                         self.drain_run_stamp(&ctx).or_else(|| stamped.clone()),
                     );
                     if let Some(stamped) = stamped {
-                        // Leave the creator current so `blamed_slot` strikes it (the
-                        // interrupted wrapper's `finally` restored the outer slot,
+                        // Count the strike HERE, in the persistent drain
+                        // map (round-27 #2): recording it only via the
+                        // caller's frame-strikes path let the next
+                        // successful frame (typically under this very
+                        // backoff, drain skipped) erase it via
+                        // `frame_ok`, so a self-requeueing stamped
+                        // microtask never reached the disable threshold.
+                        // `drain_strike_counted` tells that caller-side
+                        // `record_overrun*` to stand down for this event
+                        // instead of double-counting it. A trip is acted
+                        // on after the context closes (below), engaging
+                        // the creator's tombstone so its stamped
+                        // successors are skipped at drain time.
+                        self.drain_strike_counted.set(true);
+                        if self.breaker.borrow_mut().drain_overrun(&stamped) {
+                            *drain_tripped.borrow_mut() = Some(stamped.clone());
+                        }
+                        // Leave the creator current so `blamed_slot` /
+                        // holder noting still name it (the interrupted
+                        // wrapper's `finally` restored the outer slot,
                         // but `__drainStamp` still names the creator).
                         let _ = host_fn(&ctx, "__setCurSlot")
                             .ok()
@@ -6580,8 +6683,11 @@ impl SceneScriptEngine {
                         .ok()
                         .and_then(|f| f.call::<_, ()>((token.clone(),)).ok());
                     // A hanging continuation is an overrun, not a success: propagate
-                    // Err so callers record a strike against the attributed slot
-                    // instead of clearing strikes with a swallowed Ok.
+                    // Err so callers do not clear strikes with a swallowed Ok
+                    // (a stamped creator's strike was already counted in
+                    // the persistent drain map above; an unstamped hang
+                    // with a legitimately current slot is still struck
+                    // by the caller's own overrun path).
                     return Err(anyhow::anyhow!("script job overran its budget"));
                 }
                 // Drain completed: note ghosts planted by the final
@@ -6607,6 +6713,19 @@ impl SceneScriptEngine {
             // hanger planted, attributed to the stamped/current slot,
             // NOW (round-24 slice-79 #3) — see `note_holders_after_err`.
             self.note_holders_after_err();
+        }
+        // A stamped drain hang that just reached the persistent drain
+        // threshold (round-27 #2): engage the creator's tombstone now
+        // (after holder noting, like every caller-side overrun
+        // disable), so its self-requeueing successors are skipped by
+        // `stampContinuation` and stop re-burning the drain budget.
+        if let Some(slot) = drain_tripped.borrow_mut().take() {
+            tracing::warn!(
+                target: "scenescript",
+                "script '{slot}' overran the budget draining its jobs {OVERRUN_STRIKES} times; disabled"
+            );
+            self.disable_slot(&slot, true);
+            self.slow_off.borrow_mut().insert(slot);
         }
         out
     }
@@ -7174,9 +7293,27 @@ impl SceneScriptEngine {
         // here permanently inflated `retained_bytes` on every
         // re-registration and eventually refused unrelated slots.
         let new_bytes = raw_es_script.len() + initial_value_expr.len() + script_props.len();
-        if self.retained_bytes.get() + new_bytes > MAX_RETAINED_SCRIPT_BYTES
-            && !self.registrations.borrow().contains_key(slot_key)
-        {
+        // Charge only the DELTA for an already-registered slot
+        // (round-27 #4): the old check exempted existing slots entirely
+        // (`&& !contains_key`), so re-registering one slot with ever
+        // larger payloads accumulated `retained_bytes` past
+        // [`MAX_RETAINED_SCRIPT_BYTES`] unchecked. The effective total
+        // after replacement is `retained - old + new`; a shrinking
+        // replacement is therefore always admissible, an unchanged one
+        // costs nothing extra, and growth is charged exactly
+        // `new - old`.
+        let old_bytes = self
+            .registrations
+            .borrow()
+            .get(slot_key)
+            .map(|old| old.source.len() + old.initial.len() + old.props.len())
+            .unwrap_or(0);
+        let effective_bytes = self
+            .retained_bytes
+            .get()
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        if effective_bytes > MAX_RETAINED_SCRIPT_BYTES {
             anyhow::bail!("too much retained script source to register another script");
         }
         static NEXT_MODULE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -7276,7 +7413,21 @@ impl SceneScriptEngine {
                     if init_state(ctx) == "none" {
                         return Ok(s);
                     }
-                    let overran = engine.drain_jobs(ctx, Instant::now() + budget);
+                    // Drain under the EXISTING guarded deadline
+                    // (round-27 #3), not `Instant::now() + budget`:
+                    // a fresh `now + budget` here overshot the call's
+                    // budget by a full extra `budget` and kept
+                    // executing settlement reactions while the
+                    // interrupt handler's (real) deadline had already
+                    // expired. `guarded` armed `deadline` with its
+                    // `until` before invoking this closure; read that
+                    // exact instant back (the lock is only held for
+                    // the copy, never across the drain).
+                    let drain_until = match *engine.deadline.lock() {
+                        Some(d) => d,
+                        None => Instant::now() + budget,
+                    };
+                    let overran = engine.drain_jobs(ctx, drain_until);
                     if init_state(ctx) == "pending" && overran {
                         clear_pending(ctx);
                         return Err(anyhow::anyhow!("async init overran its budget"));
@@ -7587,6 +7738,11 @@ impl SceneScriptEngine {
     /// full budget on a hanging continuation before the event itself
     /// is even dispatched (the dispatch's own guarded call drains).
     pub fn has_cursor_handler(&self, kind: CursorEventKind) -> bool {
+        // Raw probe (no drain): any stale drain-counted marker from an
+        // earlier `guarded` call was already counted centrally
+        // (round-27 #2) and must not suppress THIS probe hang's own
+        // overrun strike below.
+        self.drain_strike_counted.set(false);
         let token = self.host_token.clone();
         let keys = self.dispatch_slot_keys();
         let started = Instant::now();
@@ -8115,6 +8271,15 @@ impl SceneScriptEngine {
     }
 
     fn record_overrun_for(&self, blamed: Option<String>) {
+        // A stamped drain hang in the just-finished `guarded` call was
+        // already counted in the persistent drain map (round-27 #2):
+        // consume that marker and stand down rather than double-count
+        // the same event in the consecutive frame map (which the next
+        // successful frame would clear anyway).
+        if self.drain_strike_counted.get() {
+            self.drain_strike_counted.set(false);
+            return;
+        }
         let Some(slot) = blamed else {
             return;
         };
@@ -8171,7 +8336,16 @@ impl SceneScriptEngine {
     /// [`Self::record_overrun`] for a media-idle handler (round-19 #4):
     /// blame via the same stamp/current/last read, strike the media map.
     fn record_media_overrun(&self) -> Option<String> {
+        // Stamped drain hang already counted in the persistent drain
+        // map (round-27 #2): still name the slot (the caller marks it
+        // media-bad for this dispatch) but do not double-count it in
+        // the media map.
+        let counted = self.drain_strike_counted.get();
+        self.drain_strike_counted.set(false);
         let slot = self.blamed_slot()?;
+        if counted {
+            return Some(slot);
+        }
         if self.breaker.borrow_mut().media_overrun(&slot) {
             tracing::warn!(
                 target: "scenescript",
@@ -8185,6 +8359,14 @@ impl SceneScriptEngine {
 
     /// [`Self::record_overrun`] for a cursor event handler.
     fn record_cursor_overrun(&self) {
+        // Stamped drain hang already counted in the persistent drain
+        // map (round-27 #2): do not double-count this event in the
+        // cursor map.
+        if self.drain_strike_counted.get() {
+            self.drain_strike_counted.set(false);
+            let _ = self.blamed_slot();
+            return;
+        }
         let Some(slot) = self.blamed_slot() else {
             return;
         };
@@ -8928,6 +9110,90 @@ mod tests {
         // The script's assignment attempts during its own update must not have
         // replaced the host-written value.
         assert_eq!(step(&e)["s"], "7");
+    }
+
+    #[test]
+    fn stamped_drain_hang_strikes_persist_across_successful_frames() {
+        // Round-27 #2: a stamped self-requeueing hanging microtask
+        // strikes its creator in the persistent drain map, counted
+        // centrally in `guarded`. The 1 s drain backoff lets
+        // intervening frames succeed (drain skipped) and `frame_ok`
+        // clear the consecutive frame strikes — previously that erased
+        // the drain strike every time, the creator never reached
+        // OVERRUN_STRIKES, its tombstone never engaged, and it kept
+        // re-burning the drain budget on every retry forever.
+        let e = engine();
+        e.set_frame_budget(Duration::from_millis(40));
+        e.register_property_script(
+            "chain",
+            "L",
+            r#"let started = false;
+               export function update(v) {
+                 if (!started) {
+                   started = true;
+                   const loop = () => {
+                     shared.n = (shared.n || 0) + 1;
+                     queueMicrotask(loop);
+                     while (true) {}
+                   };
+                   queueMicrotask(loop);
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return String(shared.n || 0); }",
+            "0",
+        )
+        .unwrap();
+        for attempt in 0..OVERRUN_STRIKES {
+            assert!(
+                e.step_frame_diff(&frame(&Z64, &Z64, attempt as f32))
+                    .is_err(),
+                "drain attempt {attempt} must overrun the frame budget"
+            );
+            if attempt + 1 < OVERRUN_STRIKES {
+                // Intervening successful frame under the drain
+                // backoff (the hanging job is not re-tried here).
+                step(&e);
+                let b = e.breaker.borrow();
+                assert_eq!(
+                    b.drain_strikes.get("chain"),
+                    Some(&(attempt + 1)),
+                    "drain strike must survive the intervening successful frame"
+                );
+                assert!(
+                    !b.strikes.contains_key("chain"),
+                    "frame_ok clears only the consecutive strikes: {b:?}"
+                );
+                drop(b);
+                // Force the post-backoff retry now for the next attempt.
+                e.drain_skip_until.set(Instant::now());
+            }
+        }
+        assert_eq!(
+            e.take_disabled_slots(),
+            ["chain"],
+            "creator must be disabled after OVERRUN_STRIKES drain hangs"
+        );
+        assert!(
+            !e.rust_disabled.borrow().contains("innocent"),
+            "innocent slot must not be tombstoned"
+        );
+        // Tombstoned: the queued successor is stamped with the disabled
+        // creator and must be skipped, not re-run, on the retry drain.
+        e.drain_skip_until.set(Instant::now());
+        let first = step(&e)["innocent"].clone();
+        let second = step(&e)["innocent"].clone();
+        assert_eq!(first, second, "chain must not run after disablement");
+        assert!(
+            first.parse::<u64>().unwrap() > 0,
+            "chain ran before disablement: {first}"
+        );
     }
 
     #[test]
@@ -9680,6 +9946,51 @@ export function update(v) { return v; }",
         assert_eq!(
             step(&e)["r"],
             "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T"
+        );
+    }
+
+    #[test]
+    fn regexp_bounded_variable_width_inner_quantifiers_are_rejected() {
+        // Round-27 #1: a bounded variable-width inner quantifier
+        // (`{1,3}`, `{0,2}`) inside an unbounded outer repeat is
+        // catastrophic exactly like an unbounded inner one (the outer
+        // repeat partitions the subject between the inner widths
+        // exponentially), regardless of the inner upper bound. The old
+        // checker discarded `rep` for non-group atoms and never
+        // recorded a group atom's own bounded quantifier on the parent
+        // frame, so `(a{1,3})+$`, `(a{0,2})+$` and `((a){1,3})+$`
+        // passed. Rejected cases use tiny subjects so a guard
+        // regression fails fast (small native backtracking) instead of
+        // hanging the suite. Exact-width inners and variable widths
+        // with no repeating outer quantifier stay legit.
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            r#"export function update(v) {
+             const t = (p, s) => { try { return new RegExp(p).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+             const out = [
+              t('(a{1,3})+$', 'aaaa!'),
+              t('(a{0,2})+$', 'aaaa!'),
+              t('((a){1,3})+$', 'aaaa!'),
+              t('(a{1,3})*$', 'aaaa!'),
+              t('(a{1,3}){2,}$', 'aaaa!'),
+              t('([a-z]{1,3})+$', 'aaaa!'),
+              t('((a{1,3}))+$', 'aaaa!'),
+              t('(a{2})+$', 'aaaaaa'),
+              t('(a{3})+$', 'aaaaaa'),
+              t('(a{1,3})$', 'aa'),
+              t('(a{1,3})?$', 'aa'),
+              t('(abc)+$', 'abcabc'),
+              t('^\\d{4}-\\d{2}-\\d{2}$', '2026-01-02'),
+             ];
+             return out.join('|'); }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T|T"
         );
     }
 
@@ -12406,6 +12717,93 @@ export function update(v) { return v; }",
         );
         e.register_property_script("other", "L", source, "0")
             .unwrap();
+    }
+
+    #[test]
+    fn async_init_drain_uses_the_guarded_deadline_not_a_fresh_budget() {
+        // Round-27 #3: the async-init drain inside registration used
+        // `Instant::now() + budget`, overshooting the guarded call's
+        // deadline by a full extra budget (and consuming settlement
+        // reactions while the real deadline had already expired). It
+        // must drain under the existing guarded deadline instead.
+        // Timing-shaped with wide margins: a 300 ms load budget, init
+        // busy-waits 200 ms so the drain starts ~2/3 through the
+        // budget. Sharing the guarded deadline finishes registration
+        // at ~300 ms; a fresh `now + budget` drain would finish at
+        // ~500 ms. The requeueing chain never empties the queue, so
+        // registration errors either way — only the elapsed time
+        // distinguishes the deadlines.
+        let e = engine();
+        e.begin_load(Duration::from_millis(300));
+        let started = Instant::now();
+        let res = e.register_property_script(
+            "slowchain",
+            "L",
+            r#"export async function init(v) {
+                 const t0 = Date.now();
+                 while (Date.now() - t0 < 200) {}
+                 const loop = () => { queueMicrotask(loop); };
+                 queueMicrotask(loop);
+                 await Promise.resolve();
+                 return 'done';
+               }
+               export function update(v) { return String(v); }"#,
+            "'initval'",
+        );
+        let elapsed = started.elapsed();
+        e.end_load();
+        assert!(
+            res.is_err(),
+            "the never-emptying chain must fail the drain either way, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "async-init drain must share the guarded deadline (~300ms), \
+             not a fresh budget (~500ms): {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn retained_bytes_cap_charges_only_delta_for_existing_slot() {
+        // Round-27 #4: the retained-bytes cap exempted
+        // already-registered slots entirely, so re-registering one
+        // slot with larger payloads accumulated past
+        // MAX_RETAINED_SCRIPT_BYTES unchecked. Growth of an existing
+        // slot is charged only the delta (`new - old`); an unchanged
+        // replacement costs nothing extra even at the cap.
+        let e = engine();
+        let source = "export function update(v) { return v; }";
+        e.register_property_script("s", "L", source, "0").unwrap();
+        // Simulate a near-cap retained total (as if other slots held
+        // the rest) without allocating 16 MiB of payloads.
+        e.retained_bytes.set(MAX_RETAINED_SCRIPT_BYTES - 100);
+        // Unchanged replacement: delta 0, admissible at the cap.
+        e.register_property_script_with_props("s", "L", source, "0", "{}")
+            .unwrap();
+        assert_eq!(
+            e.retained_bytes.get(),
+            MAX_RETAINED_SCRIPT_BYTES - 100,
+            "unchanged replacement must not change retained bytes"
+        );
+        // Larger replacement: delta (~600 bytes of props) exceeds the
+        // 100 bytes of headroom, so it must be refused even though
+        // the slot already exists.
+        let big_props = format!("{{\"a\":\"{}\"}}", "x".repeat(600));
+        let res = e.register_property_script_with_props("s", "L", source, "0", &big_props);
+        assert!(
+            res.is_err() && res.unwrap_err().to_string().contains("too much retained"),
+            "growing an existing slot past the cap must be refused"
+        );
+        assert_eq!(
+            e.retained_bytes.get(),
+            MAX_RETAINED_SCRIPT_BYTES - 100,
+            "refused replacement must not change retained bytes"
+        );
+        assert_eq!(
+            step(&e)["s"],
+            "0",
+            "prior registration must survive the refused replacement"
+        );
     }
 
     #[test]

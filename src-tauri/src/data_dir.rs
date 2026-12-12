@@ -796,6 +796,31 @@ fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
     }
 }
 
+/// Whether `a` and `b` name the same physical folder (canonical-or-lexical
+/// forms equal, case-insensitively on Windows): a plain/case-variant spelling,
+/// a junction or symlink, or the literal same path. `move_contents` must never
+/// run for such a pair: every entry's "destination" is itself, so the
+/// identical-copy path for the database would delete the folder's only
+/// directory entry for the DB (the copy it "keeps" is the same file).
+fn same_canonical_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let canon_a = canonical_dir_string(a);
+    let canon_b = canonical_dir_string(b);
+    if canon_a.is_empty() || canon_b.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        eq_ignore_case_unicode(&canon_a, &canon_b)
+    }
+    #[cfg(not(windows))]
+    {
+        canon_a == canon_b
+    }
+}
+
 /// Entries still sitting in the old folder that a retry would actually move (a failed move
 /// rolls its renames back). The migration marker must stay while any remain, or the next
 /// launch would never retry them — but an entry whose name already exists in the new
@@ -887,6 +912,17 @@ pub fn choose_and_migrate(
     new_dir: &Path,
     db_name: &str,
 ) -> (PathBuf, Option<PathBuf>) {
+    // Same physical folder under both spellings (junction/symlink/case variant
+    // or literally the same path): there is nothing to move and no path prefix
+    // to rewrite — stored paths under either spelling already resolve to this
+    // folder. Skip the move entirely (running it would treat the database as
+    // an identical duplicate of itself and delete its only directory entry)
+    // and clear any migration marker: its recorded old folder is this folder,
+    // so the pending move it describes is already complete by definition.
+    if same_canonical_dir(old_dir, new_dir) {
+        clear_marker(new_dir);
+        return (new_dir.to_path_buf(), None);
+    }
     // A marker means a previous launch died somewhere in the move/rewrite sequence. Resume
     // from exactly that state instead of looking only at whether the new folder has a
     // database (the crash-after-database-rename case used to skip the path rewrite). The
@@ -906,6 +942,14 @@ pub fn choose_and_migrate(
             false
         }
     }) {
+        // The marker's old folder is the new folder itself (same physical
+        // folder under another spelling): the move it records is already
+        // complete, so clear it and finish instead of moving a folder into
+        // itself (see `same_canonical_dir`).
+        if same_canonical_dir(&marker_old, new_dir) {
+            clear_marker(new_dir);
+            return (new_dir.to_path_buf(), None);
+        }
         let old_has_db = marker_old.join(db_name).is_file();
         let new_has_db = new_dir.join(db_name).is_file();
         if old_has_db && !new_has_db {
@@ -1078,6 +1122,13 @@ fn entry_rank(kind: EntryKind) -> u8 {
 /// is never overwritten. Rolls back on failure. Safe to re-run after a crash at any point:
 /// entries already moved are simply gone from `old_dir`.
 fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Result<()> {
+    // Same physical folder: a no-op. Without this guard every entry's target
+    // is itself, and the identical-copy handling below would delete the
+    // database's only directory entry (and the WAL-sidecar handling would
+    // delete live sidecars) while believing a second copy remains.
+    if same_canonical_dir(old_dir, new_dir) {
+        return Ok(());
+    }
     std::fs::create_dir_all(new_dir)?;
     // Fold the WAL into the main file while it is still in the old folder, so the database
     // rename below moves a complete file and the (now empty) sidecars can be dropped. A
@@ -1875,6 +1926,48 @@ mod tests {
         assert!(new.join("truongpaper.db").is_file());
         assert!(!new.join("other.txt").exists(), "foreign folder untouched");
         assert!(other.join("truongpaper.db").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_folder_old_and_new_is_a_noop_that_keeps_the_database() {
+        let root = temp("same-folder");
+        let dir = root.join("Data");
+        std::fs::create_dir_all(&dir).unwrap();
+        wal_db(&dir.join("truongpaper.db"));
+        write_marker(&dir, &dir).unwrap();
+
+        let (chosen, moved) = choose_and_migrate(&dir, &dir, "truongpaper.db");
+        assert_eq!(chosen, dir);
+        assert_eq!(moved, None);
+        assert!(
+            dir.join("truongpaper.db").is_file(),
+            "the database must survive a same-folder move"
+        );
+        assert!(!marker_path(&dir).exists(), "the marker is cleared");
+        // A direct move into itself is likewise a harmless no-op.
+        move_contents(&dir, &dir, "truongpaper.db").unwrap();
+        assert!(dir.join("truongpaper.db").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_aliased_old_and_new_is_a_noop_that_keeps_the_database() {
+        let root = temp("same-folder-alias");
+        let real = root.join("Real");
+        std::fs::create_dir_all(&real).unwrap();
+        wal_db(&real.join("truongpaper.db"));
+        let alias = root.join("Alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        // Marker left by a launch that migrated Real -> Alias (same folder).
+        write_marker(&alias, &real).unwrap();
+
+        let (chosen, moved) = choose_and_migrate(&real, &alias, "truongpaper.db");
+        assert_eq!(chosen, alias);
+        assert_eq!(moved, None);
+        assert!(real.join("truongpaper.db").is_file());
+        assert!(!marker_path(&alias).exists(), "the marker is cleared");
         let _ = std::fs::remove_dir_all(&root);
     }
 

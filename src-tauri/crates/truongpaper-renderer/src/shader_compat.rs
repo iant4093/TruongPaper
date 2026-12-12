@@ -130,6 +130,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 if matches!(
                     first,
                     "const"
+                        | "static"
                         | "highp"
                         | "mediump"
                         | "lowp"
@@ -139,6 +140,11 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                         | "in"
                         | "out"
                         | "inout"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
                 ) && rest.len() > first.len()
                 {
                     rest = rest[first.len()..].trim_start();
@@ -185,7 +191,19 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                 let first = rest.split_whitespace().next().unwrap_or("");
                                 if matches!(
                                     first,
-                                    "const" | "in" | "out" | "inout" | "highp" | "mediump" | "lowp"
+                                    "const"
+                                        | "static"
+                                        | "in"
+                                        | "out"
+                                        | "inout"
+                                        | "highp"
+                                        | "mediump"
+                                        | "lowp"
+                                        | "flat"
+                                        | "smooth"
+                                        | "centroid"
+                                        | "noperspective"
+                                        | "sample"
                                 ) && rest.len() > first.len()
                                 {
                                     rest = rest[first.len()..].trim_start();
@@ -326,6 +344,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 if matches!(
                     word,
                     "const"
+                        | "static"
                         | "varying"
                         | "uniform"
                         | "attribute"
@@ -442,6 +461,200 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 }
             }
             i += 1;
+        }
+    }
+    // Struct field types and struct-typed variables, for member-access
+    // assignment targets (`s.valid = flag`): the field's declared type
+    // (`bool`/`int`/`uint`/`float`, recorded from the `struct` definition)
+    // decides the conversion, never the base variable's name alone.
+    let mut struct_fields: StructFieldTypes = HashMap::new();
+    let mut struct_var_types: StructVarTypes = HashMap::new();
+    {
+        fn strip_q<'a>(mut rest: &'a str) -> &'a str {
+            loop {
+                let trimmed = rest.trim_start();
+                let word_end = trimmed
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(trimmed.len());
+                let word = &trimmed[..word_end];
+                if matches!(
+                    word,
+                    "const"
+                        | "static"
+                        | "varying"
+                        | "uniform"
+                        | "attribute"
+                        | "in"
+                        | "out"
+                        | "inout"
+                        | "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
+                ) && word_end < trimmed.len()
+                {
+                    rest = trimmed[word_end..].trim_start();
+                } else {
+                    return trimmed;
+                }
+            }
+        }
+        fn clean_sv_name(raw: &str) -> &str {
+            raw.trim()
+                .split(['=', '[', '(', ':'])
+                .next()
+                .unwrap_or("")
+                .trim()
+        }
+        fn is_sv_ident(name: &str) -> bool {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        let struct_joined: String = body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Struct definitions: field name -> raw field type.
+        for c in re!(r"\bstruct\s+(\w+)\s*\{").captures_iter(&struct_joined) {
+            let open = c.get(0).map(|m| m.end()).unwrap_or(0).saturating_sub(1);
+            let mut depth = 0i32;
+            let mut close = None;
+            for (i, ch) in struct_joined[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else {
+                continue;
+            };
+            let inner = &struct_joined[open + 1..close];
+            let mut fields: HashMap<String, String> = HashMap::new();
+            for field_decl in inner.split(';') {
+                let rest = strip_q(field_decl).trim();
+                if rest.is_empty() {
+                    continue;
+                }
+                let Some((first, after_first)) = rest.split_once(char::is_whitespace) else {
+                    continue;
+                };
+                let (raw_ty, declarators) = if first == "struct" {
+                    let after_first = after_first.trim_start();
+                    match after_first.split_once(char::is_whitespace) {
+                        Some((ty, decls)) => (ty.to_string(), decls),
+                        None => continue,
+                    }
+                } else {
+                    (first.to_string(), after_first)
+                };
+                for declarator in split_top_level(declarators.trim()) {
+                    let name = clean_sv_name(declarator);
+                    if is_sv_ident(name) {
+                        fields.insert(name.to_string(), raw_ty.clone());
+                    }
+                }
+            }
+            struct_fields.insert(c[1].to_string(), fields);
+        }
+        // Struct-typed variables from statement segments (`S s;`,
+        // `struct S a, b;` — continuators inherit the struct type).
+        for segment in struct_joined.split([';', '{', '}']) {
+            let rest = strip_q(strip_braceless_prefix(segment));
+            let rest = rest.trim();
+            let Some((first, after_first)) = rest.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let (ty, declarators) = if first == "struct" {
+                let after_first = after_first.trim_start();
+                match after_first.split_once(char::is_whitespace) {
+                    Some((sn, decls)) if struct_fields.contains_key(sn) => (sn, decls),
+                    _ => continue,
+                }
+            } else if struct_fields.contains_key(first) {
+                (first, after_first)
+            } else {
+                continue;
+            };
+            let parts = split_top_level(declarators.trim());
+            if let Some(first_decl) = parts.first() {
+                let paren_at = first_decl.find('(');
+                let eq_at = first_decl.find('=');
+                if paren_at.is_some_and(|p| eq_at.is_none_or(|e| p < e)) {
+                    continue;
+                }
+            }
+            for declarator in parts {
+                let name = clean_sv_name(declarator);
+                if is_sv_ident(name) {
+                    struct_var_types.insert(name.to_string(), ty.to_string());
+                }
+            }
+        }
+        // Struct-typed parameters (`float f(S s)`, `float f(S a, b)`).
+        let sv_bytes = struct_joined.as_bytes();
+        let mut svi = 0usize;
+        while svi < sv_bytes.len() {
+            if sv_bytes[svi] == b'(' {
+                if let Some(close) = matching_close_paren(&struct_joined, svi) {
+                    let inner = &struct_joined[svi + 1..close];
+                    let mut inherited: Option<String> = None;
+                    for seg in split_top_level(inner) {
+                        for (clause_idx, clause) in seg.split(';').enumerate() {
+                            if clause_idx > 0 {
+                                inherited = None;
+                            }
+                            let rest = strip_q(clause);
+                            let mut toks = rest.split_whitespace();
+                            let Some(first) = toks.next() else {
+                                continue;
+                            };
+                            if first == "struct" {
+                                if let (Some(sn), Some(name_tok)) = (toks.next(), toks.next()) {
+                                    if struct_fields.contains_key(sn) {
+                                        let name = clean_sv_name(name_tok);
+                                        if is_sv_ident(name) {
+                                            struct_var_types
+                                                .insert(name.to_string(), sn.to_string());
+                                        }
+                                        inherited = Some(sn.to_string());
+                                    }
+                                }
+                            } else if struct_fields.contains_key(first) {
+                                if let Some(name_tok) = toks.next() {
+                                    let name = clean_sv_name(name_tok);
+                                    if is_sv_ident(name) && !name_tok.contains('(') {
+                                        struct_var_types
+                                            .insert(name.to_string(), first.to_string());
+                                    }
+                                    inherited = Some(first.to_string());
+                                }
+                            } else if is_decl_type_name(first) {
+                                inherited = None;
+                            } else if let Some(ty) = &inherited {
+                                let name = clean_sv_name(first);
+                                if is_sv_ident(name) && !first.contains(['(', '.']) {
+                                    struct_var_types.insert(name.to_string(), ty.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            svi += 1;
         }
     }
     // Names that are never compile-time constants in a `const` initializer:
@@ -1506,6 +1719,19 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                         .chars()
                         .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
                         .collect();
+                    // Member-access targets type by their struct field,
+                    // never by the base name alone; an unknown field is
+                    // left unconverted rather than guessed (`s.valid =
+                    // flag` on a bool field must not become `float(flag)`).
+                    let member_fam = match resolve_member_target_conv(
+                        lhs,
+                        &struct_fields,
+                        &struct_var_types,
+                    ) {
+                        Some(Some("bool")) | Some(None) => return c[0].to_string(),
+                        Some(Some(fam)) => Some(fam),
+                        None => None,
+                    };
                     if !compound {
                         // Plain `=`: `==` must never read as this assignment.
                         if c[3].trim_start().starts_with('=') || head.trim_end().ends_with('=') && head.matches('=').count() > 1 && !head.contains(['*', '+', '-', '/']) {
@@ -1520,7 +1746,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             return c[0].to_string();
                         }
                     }
-                    let conv = match c
+                    let conv = if let Some(fam) = member_fam {
+                        fam
+                    } else {
+                        match c
                         .get(2)
                         .map(|m| m.as_str())
                         .or_else(|| decl_types.get(&base).copied())
@@ -1540,6 +1769,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             "uint"
                         }
                         _ => "float",
+                    }
                     };
                     format!("{}{}{conv}({}){}", &c[1], &c[3], &c[4], &c[5])
                 })
@@ -1564,13 +1794,15 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         }
         if !l.trim_start().starts_with('#') {
             let fn_headers = fn_header_types(&l);
-            l = bool_rvalue_conversion(
+            l = bool_rvalue_conversion_typed(
                 &l,
                 &bools,
                 &decl_types,
                 current_fn_is_bool.unwrap_or(false),
                 current_fn_ret_conv,
                 &fn_headers,
+                &struct_fields,
+                &struct_var_types,
             );
             l = negate_non_bool(
                 &l,
@@ -1653,7 +1885,7 @@ fn type_width(ty: &str) -> usize {
 /// widths (shadowing) are left out.
 fn vector_widths(body: &str) -> HashMap<String, usize> {
     let decl = re!(
-        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool|mat[234])\s+(\w+)\s*[;=,]"
+        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool|mat[234])\s+(\w+)\s*[;=,]"
     );
     let mut widths: HashMap<String, Option<usize>> = HashMap::new();
     let record = |name: &str, width: usize, widths: &mut HashMap<String, Option<usize>>| {
@@ -1675,7 +1907,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     }
     // Grouped declarators (`vec2 a = x, b = y;`): record every name, not just the first.
     let grouped = re!(
-        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool)\s+(.+?);\s*(?://.*)?$"
+        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool)\s+(.+?);\s*(?://.*)?$"
     );
     for c in grouped.captures_iter(body) {
         let width = type_width(&c[1]);
@@ -1776,6 +2008,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                         | "out"
                         | "attribute"
                         | "const"
+                        | "static"
                         | "highp"
                         | "mediump"
                         | "lowp"
@@ -2407,6 +2640,107 @@ fn fn_header_types(line: &str) -> Vec<(usize, bool, &'static str)> {
         .collect()
 }
 
+/// Struct name -> (field name -> raw field type spelling), recorded from
+/// `struct` definitions during the declaration scan.
+type StructFieldTypes = HashMap<String, HashMap<String, String>>;
+/// Variable name -> struct type name for `S s;` / `struct S s;` declarations.
+type StructVarTypes = HashMap<String, String>;
+
+/// Conversion family of a struct field's raw type spelling (`bool` for
+/// bool-family fields, `int`/`uint`/`float` otherwise); `None` for a
+/// field typed by another struct (non-numeric as a final member).
+fn struct_field_conv(raw: &str) -> Option<&'static str> {
+    if raw == "bool" || raw.starts_with("bvec") || (raw.starts_with("bool") && raw.len() > 4) {
+        Some("bool")
+    } else if raw == "int" || raw.starts_with("ivec") || raw.starts_with("int") {
+        Some("int")
+    } else if raw == "uint" || raw.starts_with("uvec") || raw.starts_with("uint") {
+        Some("uint")
+    } else if raw == "float" || raw.starts_with("vec") || raw.starts_with("float") {
+        Some("float")
+    } else {
+        None
+    }
+}
+
+/// Resolves a member-access assignment target (`s.valid`, `arr[i].valid`,
+/// `a.inner.x`): `None` when `seg` has no member access at bracket depth
+/// 0, `Some(None)` when the member's field type is unknown (base variable
+/// not a known struct instance, or field not declared on it), and
+/// `Some(Some(conv))` with the field's conversion family when known.
+/// Member targets must never be typed by the base name alone: `s.valid`
+/// with a bool field converted through `float(flag)` corrupts the store.
+fn resolve_member_target_conv(
+    seg: &str,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> Option<Option<&'static str>> {
+    let bytes = seg.as_bytes();
+    let mut idents: Vec<&str> = Vec::new();
+    let mut is_member: Vec<bool> = Vec::new();
+    let mut depth = 0i32;
+    let mut pending_dot = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth = (depth - 1).max(0);
+                i += 1;
+            }
+            b'.' if depth == 0 => {
+                pending_dot = true;
+                i += 1;
+            }
+            b if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                idents.push(&seg[start..i]);
+                is_member.push(pending_dot);
+                pending_dot = false;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    let base = idents.first().copied()?;
+    let members: Vec<&str> = idents
+        .iter()
+        .zip(is_member.iter())
+        .filter(|(_, m)| **m)
+        .map(|(id, _)| *id)
+        .collect();
+    if members.is_empty() {
+        return None;
+    }
+    let Some(mut cur) = var_structs.get(base).map(|s| s.as_str()) else {
+        // A swizzle target on a non-struct base (`v.xy = flag`) is not a
+        // struct member access: keep the base-name typing for it (the
+        // declared vector family decides), instead of treating it as an
+        // unknown field and leaving the bool unconverted.
+        let all_swizzle = members
+            .iter()
+            .all(|m| (1..=4).contains(&m.len()) && m.chars().all(|c| "xyzwrgba".contains(c)));
+        return if all_swizzle { None } else { Some(None) };
+    };
+    for (idx, member) in members.iter().enumerate() {
+        let Some(raw) = struct_fields.get(cur).and_then(|f| f.get(*member)) else {
+            return Some(None);
+        };
+        if idx + 1 == members.len() {
+            return Some(struct_field_conv(raw));
+        }
+        cur = raw.as_str();
+    }
+    Some(None)
+}
+
 fn bool_rvalue_conversion(
     line: &str,
     bools: &HashSet<String>,
@@ -2414,6 +2748,29 @@ fn bool_rvalue_conversion(
     fn_is_bool: bool,
     fn_ret_conv: &'static str,
     fn_headers: &[(usize, bool, &'static str)],
+) -> String {
+    bool_rvalue_conversion_typed(
+        line,
+        bools,
+        decl_types,
+        fn_is_bool,
+        fn_ret_conv,
+        fn_headers,
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bool_rvalue_conversion_typed(
+    line: &str,
+    bools: &HashSet<String>,
+    decl_types: &HashMap<String, &'static str>,
+    fn_is_bool: bool,
+    fn_ret_conv: &'static str,
+    fn_headers: &[(usize, bool, &'static str)],
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
 ) -> String {
     // Runs even with zero declared bool variables: a comparison/logical
     // rvalue needs conversion on its own (`float x = a > b;` ->
@@ -2484,6 +2841,10 @@ fn bool_rvalue_conversion(
         bitwise_compound: bool,
         bool_target: bool,
         conv: &'static str,
+        /// Member-access target whose field type is unknown (or a bool
+        /// field under a compound operator): the RHS must not be
+        /// guess-converted by the base name's family.
+        skip: bool,
     }
     let bytes = code.as_bytes();
     let mut assigns: Vec<Assign> = Vec::new();
@@ -2576,10 +2937,11 @@ fn bool_rvalue_conversion(
                 let type_tok = toks.get(type_idx).copied();
                 let declaration =
                     toks.len() - type_idx >= 2 && type_tok.is_some_and(|t| is_decl_type(t));
-                let (bool_target, conv) = if declaration {
+                let (bool_target, conv, skip) = if declaration {
                     (
                         type_tok.is_some_and(|t| is_bool_type(t)),
                         type_tok.map_or("float", conv_of_decl_type),
+                        false,
                     )
                 } else {
                     // Segment after the last top-level comma (grouped
@@ -2604,10 +2966,20 @@ fn bool_rvalue_conversion(
                         .chars()
                         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                         .collect();
-                    (
-                        bools.contains(&base),
-                        decl_types.get(&base).copied().unwrap_or("float"),
-                    )
+                    // Member-access targets type by their field, never by
+                    // the base name alone (`s.valid = flag` with a bool
+                    // field must not become `float(flag)`, and a comparison
+                    // RHS likewise); unknown fields skip conversion.
+                    match resolve_member_target_conv(seg, struct_fields, var_structs) {
+                        Some(Some("bool")) => (true, "float", compound),
+                        Some(Some(fam)) => (false, fam, false),
+                        Some(None) => (false, "float", true),
+                        None => (
+                            bools.contains(&base),
+                            decl_types.get(&base).copied().unwrap_or("float"),
+                            false,
+                        ),
+                    }
                 };
                 // RHS ends at the first top-level `;` or `,` (the comma
                 // separates grouped declarators / comma expressions).
@@ -2644,6 +3016,7 @@ fn bool_rvalue_conversion(
                         bitwise_compound,
                         bool_target,
                         conv,
+                        skip,
                     });
                 }
             }
@@ -2705,6 +3078,7 @@ fn bool_rvalue_conversion(
                     bitwise_compound: false,
                     bool_target: ret_bool,
                     conv: ret_conv,
+                    skip: false,
                 });
             }
             j = rhs_end.max(j + 6);
@@ -2715,7 +3089,7 @@ fn bool_rvalue_conversion(
     let mut last = 0usize;
     let mut changed = false;
     for a in &assigns {
-        if a.rhs_start < last || (a.bitwise_compound && a.bool_target) {
+        if a.skip || a.rhs_start < last || (a.bitwise_compound && a.bool_target) {
             continue;
         }
         let rhs = &code[a.rhs_start..a.rhs_end];
@@ -4948,8 +5322,18 @@ fn truncate_texture_calls(expr: &str, width: usize) -> String {
 /// which is still a scalar splat source for a vecN target — the bare
 /// chain/literal checks alone miss the wrapped form and leave an
 /// invalid scalar→vecN store.
-fn is_scalar_wrapped_source(core: &str, widths: &HashMap<String, usize>) -> bool {
-    let core = core.trim();
+fn is_scalar_wrapped_source(core_in: &str, widths: &HashMap<String, usize>) -> bool {
+    // A leading unary sign (from `-flag`, converted to `-float(flag)` by
+    // the bool pass) hides the conversion prefix; strip signs and whole
+    // parens until the wrapped core is exposed.
+    let mut core = core_in.trim();
+    for _ in 0..16 {
+        core = strip_whole_parens(core).trim();
+        match core.strip_prefix('-').or_else(|| core.strip_prefix('+')) {
+            Some(rest) => core = rest.trim_start(),
+            None => break,
+        }
+    }
     for conv in ["float", "int", "uint", "bool"] {
         let Some(rest) = core.strip_prefix(conv) else {
             continue;
@@ -5321,6 +5705,8 @@ fn convert_vector_statement(
                     });
                     if n > 1
                         && (is_numeric_literal
+                            || core == "true"
+                            || core == "false"
                             || is_scalar_chain
                             || is_scalar_wrapped_source(core, widths))
                     {
@@ -5388,7 +5774,11 @@ fn convert_vector_statement(
             let is_scalar_var = bare_chain_base(scalar_core).is_some_and(|base| {
                 widths.get(base) == Some(&1) || re!(r"\.[xyzwrgba]$").is_match(scalar_core)
             });
-            is_literal || is_scalar_var || is_scalar_wrapped_source(core, widths)
+            is_literal
+                || core == "true"
+                || core == "false"
+                || is_scalar_var
+                || is_scalar_wrapped_source(core, widths)
         } else {
             false
         };
@@ -5462,13 +5852,17 @@ fn call_spans_whole_expression(expr: &str) -> bool {
     false
 }
 
-/// Splits on commas that are not nested in brackets.
+/// Splits on commas that are not nested in brackets. Brace depth counts
+/// too: an array brace initializer (`float w[3]={1.0,u_x,2.0}`) is one
+/// declarator, and splitting inside its braces marked `w` constant from
+/// the `{1.0` fragment while truncating only the first element of a
+/// `vec2 d[2]={wide,wide}` declaration.
 fn split_top_level(s: &str) -> Vec<&str> {
     let (mut parts, mut depth, mut start) = (Vec::new(), 0i32, 0usize);
     for (i, ch) in s.char_indices() {
         match ch {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = (depth - 1).max(0),
             ',' if depth == 0 => {
                 parts.push(&s[start..i]);
                 start = i + 1;
@@ -8082,6 +8476,68 @@ mod tests {
             for_loop_int_bounds("for (int i; i <= hi; i++) {}"),
             "for (int i; i <= int(hi); i++) {}"
         );
+    }
+
+    #[test]
+    fn round27_brace_const_struct_fields_qualifiers_and_splats() {
+        // (1) A brace initializer whose first element is constant must
+        // not mark the array constant: `u_x` inside `{}` counts.
+        let out = fixup_hlsl_source(
+            "uniform float u_x;\nvoid main() { const float w[3] = {1.0, u_x, 2.0}; const float k = w[0]; }\n",
+        );
+        assert!(out.contains("float w[3] = {1.0, u_x, 2.0};"), "{out}");
+        assert!(out.contains("float k = w[0];"), "{out}");
+        assert!(!out.contains("const float k"), "{out}");
+        // (2) Struct member targets type by field: bool field stays
+        // bool (plain and comparison RHS), numeric fields convert by
+        // their own family, unknown members are left alone.
+        let out = fixup_hlsl_source(
+            "struct S { bool valid; float amount; int n; };\nvoid main() { bool flag; S s; s.valid = flag; s.amount = flag; s.n = flag; s.valid = (a > b); s.amount = (a > b); }\n",
+        );
+        assert!(out.contains("s.valid = flag;"), "{out}");
+        assert!(!out.contains("s.valid = float(flag)"), "{out}");
+        assert!(out.contains("s.amount = float(flag);"), "{out}");
+        assert!(out.contains("s.n = int(flag);"), "{out}");
+        assert!(out.contains("s.valid = (a > b);"), "{out}");
+        assert!(
+            out.contains("s.amount = float((a > b));") || out.contains("s.amount = float(a > b);"),
+            "{out}"
+        );
+        let out = fixup_hlsl_source("void main() { bool flag; U u; u.valid = flag; }\n");
+        assert!(out.contains("u.valid = flag;"), "{out}");
+        assert!(!out.contains("u.valid = float(flag)"), "{out}");
+        // Swizzle targets on vector variables are not struct members:
+        // they keep the base-family conversion.
+        let out = fixup_hlsl_source("void main() { bool flag; vec4 v; v.x = flag; }\n");
+        assert!(out.contains("v.x = float(flag);"), "{out}");
+        // (4) `flat`/`static` grouped bools record every declarator.
+        let out = fixup_hlsl_source("flat bool a, b;\nvoid main() { float x = a; float y = b; }\n");
+        assert!(out.contains("float(a)"), "{out}");
+        assert!(out.contains("float(b)"), "{out}");
+        let out =
+            fixup_hlsl_source("static bool c, d;\nvoid main() { float x = c; float y = d; }\n");
+        assert!(out.contains("float(c)"), "{out}");
+        assert!(out.contains("float(d)"), "{out}");
+        // (5) `static` vector declarations record widths (grouped too).
+        let widths = vector_widths("static vec3 v;\n");
+        assert_eq!(widths.get("v"), Some(&3));
+        let widths = vector_widths("static vec2 a, b;\n");
+        assert_eq!(widths.get("a"), Some(&2));
+        assert_eq!(widths.get("b"), Some(&2));
+        // (6) `static int` continuators type by the declared family.
+        let out = fixup_hlsl_source("bool flag;\nstatic int a, b;\nvoid main() { b = flag; }\n");
+        assert!(out.contains("b = int(flag);"), "{out}");
+        // (3) Every brace-initializer element truncates, not just the first.
+        let out = fixup_hlsl_source("void main() { vec4 wide; vec2 d[2] = {wide, wide}; }\n");
+        assert!(out.contains("{wide.xy, wide.xy}"), "{out}");
+        // (7) Bare bool literals splat like other scalar sources.
+        let out = fixup_hlsl_source("void main() { vec2 d = true; }\n");
+        assert!(out.contains("vec2 d = vec2(true);"), "{out}");
+        let out = fixup_hlsl_source("void main() { vec2 d; d = false; }\n");
+        assert!(out.contains("d = vec2(false);"), "{out}");
+        // (8) A signed wrapped bool still splats.
+        let out = fixup_hlsl_source("void main() { bool flag; vec2 d = -flag; }\n");
+        assert!(out.contains("vec2 d = vec2(-float(flag));"), "{out}");
     }
 
     #[test]

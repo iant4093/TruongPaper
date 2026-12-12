@@ -457,6 +457,175 @@ describe('settings and displays additions', () => {
     expect(saved.pauseHotkey).toBe(pauseBefore);
   });
 
+  it('round-27 #16: editing the PAUSE shortcut persists locally + backend and leaves Next unchanged', async () => {
+    await open('Settings');
+    const nextBefore = useAppStore.getState().settings!.nextHotkey;
+    const pause = await screen.findByPlaceholderText('CmdOrCtrl+Alt+P');
+    fireEvent.change(pause, { target: { value: 'CmdOrCtrl+Alt+U' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save shortcuts' })); });
+    expect(useAppStore.getState().settings!.pauseHotkey).toBe('CmdOrCtrl+Alt+U');
+    expect(useAppStore.getState().settings!.nextHotkey).toBe(nextBefore);
+    const { invoke } = await import('@tauri-apps/api/core');
+    const saved = await invoke<{ nextHotkey: string; pauseHotkey: string }>('settings_get');
+    expect(saved.pauseHotkey).toBe('CmdOrCtrl+Alt+U');
+    expect(saved.nextHotkey).toBe(nextBefore);
+    expect((await screen.findAllByText('Shortcuts saved')).length).toBeGreaterThan(0); // status + toast
+  });
+
+  it('round-27 #16: empty-to-disable clears BOTH shortcut fields in the backend', async () => {
+    await open('Settings');
+    const next = await screen.findByPlaceholderText('CmdOrCtrl+Alt+Right');
+    const pause = screen.getByPlaceholderText('CmdOrCtrl+Alt+P');
+    fireEvent.change(next, { target: { value: '' } });
+    fireEvent.change(pause, { target: { value: '' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save shortcuts' })); });
+    expect(useAppStore.getState().settings!.nextHotkey).toBe('');
+    expect(useAppStore.getState().settings!.pauseHotkey).toBe('');
+    const { invoke } = await import('@tauri-apps/api/core');
+    const saved = await invoke<{ nextHotkey: string; pauseHotkey: string }>('settings_get');
+    expect(saved.nextHotkey).toBe('');
+    expect(saved.pauseHotkey).toBe('');
+  });
+
+  it('round-27 #16: a DUPLICATE shortcut save fails with the error status, retains the draft, and writes nothing', async () => {
+    await open('Settings');
+    const before = useAppStore.getState().settings!;
+    const nextBefore = before.nextHotkey;
+    const pauseBefore = before.pauseHotkey;
+    const pause = await screen.findByPlaceholderText('CmdOrCtrl+Alt+P');
+    // Duplicate: pause := the exact Next accelerator.
+    fireEvent.change(pause, { target: { value: nextBefore } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save shortcuts' })); });
+    // Error status (role=alert inside the form) carrying the backend reason…
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Next and Pause cannot use the same shortcut');
+    // …the typed draft is retained for fix-and-retry (both fields still show it)…
+    expect((screen.getByPlaceholderText('CmdOrCtrl+Alt+P') as HTMLInputElement).value).toBe(nextBefore);
+    expect((screen.getByPlaceholderText('CmdOrCtrl+Alt+Right') as HTMLInputElement).value).toBe(nextBefore);
+    // …and NOTHING was written, local or backend.
+    expect(useAppStore.getState().settings!.nextHotkey).toBe(nextBefore);
+    expect(useAppStore.getState().settings!.pauseHotkey).toBe(pauseBefore);
+    const { invoke } = await import('@tauri-apps/api/core');
+    const saved = await invoke<{ nextHotkey: string; pauseHotkey: string }>('settings_get');
+    expect(saved.nextHotkey).toBe(nextBefore);
+    expect(saved.pauseHotkey).toBe(pauseBefore);
+  });
+
+  it('round-27 #15: pause-on-fullscreen / pause-on-maximized / launch-at-login toggles persist to the backend (autostart result)', async () => {
+    await open('Settings');
+    const { invoke } = await import('@tauri-apps/api/core');
+    const before = useAppStore.getState().settings!;
+    const legs = [
+      { label: 'Pause when a fullscreen app or game is active', key: 'pauseOnFullscreen' as const, before: before.pauseOnFullscreen },
+      { label: 'Pause when a window is maximized', key: 'pauseOnMaximized' as const, before: before.pauseOnMaximized },
+      { label: 'Launch TruongPaper at login', key: 'launchAtLogin' as const, before: before.launchAtLogin },
+    ];
+    try {
+      for (const leg of legs) {
+        const toggle = screen.getByRole('checkbox', { name: leg.label }) as HTMLInputElement;
+        expect(toggle.checked).toBe(leg.before);
+        await act(async () => { fireEvent.click(toggle); });
+        const flipped = !leg.before;
+        await vi.waitFor(() => expect(useAppStore.getState().settings![leg.key]).toBe(flipped));
+        await vi.waitFor(async () => {
+          const saved = await invoke<Record<string, unknown>>('settings_get');
+          expect(saved[leg.key]).toBe(flipped);
+        });
+        // Launch-at-login leg: the autostart plugin result follows the toggle.
+        if (leg.key === 'launchAtLogin') {
+          await vi.waitFor(async () => {
+            const enabled = await invoke<boolean>('plugin:autostart|is_enabled');
+            expect(enabled).toBe(flipped);
+          });
+        }
+      }
+    } finally {
+      await act(async () => {
+        await useAppStore.getState().updateSettings({
+          pauseOnFullscreen: legs[0].before,
+          pauseOnMaximized: legs[1].before,
+          launchAtLogin: legs[2].before,
+        });
+      });
+    }
+  });
+
+  it('round-27 #15: battery segmented persists; legacy switch_to_photo DISPLAYS as Freeze before any write', async () => {
+    await open('Settings');
+    const { invoke } = await import('@tauri-apps/api/core');
+    const before = useAppStore.getState().settings!.batteryPolicy;
+    try {
+      // Legacy stored value (removed policy): the segmented control must
+      // present its effective remaining choice — Freeze the picture
+      // pressed, Keep playing not — without any write having occurred.
+      await act(async () => {
+        useAppStore.setState((s) => ({ settings: { ...s.settings!, batteryPolicy: 'switch_to_photo' as never } }));
+      });
+      const freeze = screen.getByRole('button', { name: 'Freeze the picture' });
+      const keep = screen.getByRole('button', { name: 'Keep playing' });
+      expect(freeze.getAttribute('aria-pressed')).toBe('true');
+      expect(keep.getAttribute('aria-pressed')).toBe('false');
+      // Drive the segmented control itself: Keep playing persists.
+      await act(async () => { fireEvent.click(keep); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.batteryPolicy).toBe('continue_playing'));
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ batteryPolicy: string }>('settings_get');
+        expect(saved.batteryPolicy).toBe('continue_playing');
+      });
+      // …and back to Freeze.
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Freeze the picture' })); });
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ batteryPolicy: string }>('settings_get');
+        expect(saved.batteryPolicy).toBe('pause_animations');
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ batteryPolicy: before }); });
+    }
+  });
+
+  it('round-27 #15: numeric FPS options persist as NUMBERS (parseFps), not strings', async () => {
+    await open('Settings');
+    const { invoke } = await import('@tauri-apps/api/core');
+    const before = useAppStore.getState().settings!.fpsCap;
+    const [target, label] = before === 30 ? [60, 'Smooth (60)'] as const : [30, 'Battery saver (30)'] as const;
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: label })); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.fpsCap).toBe(target));
+      expect(typeof useAppStore.getState().settings!.fpsCap).toBe('number');
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ fpsCap: unknown }>('settings_get');
+        expect(typeof saved.fpsCap).toBe('number');
+        expect(saved.fpsCap).toBe(target);
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ fpsCap: before }); });
+    }
+  });
+
+  it('round-27 #15: adjustWindowsColor toggle (Windows platform) persists to the backend', async () => {
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
+    try {
+      await open('Settings');
+      const { invoke } = await import('@tauri-apps/api/core');
+      const before = useAppStore.getState().settings!.adjustWindowsColor ?? true;
+      const toggle = await screen.findByRole('checkbox', { name: 'Match the accent color to the wallpaper' }) as HTMLInputElement;
+      expect(toggle.checked).toBe(before);
+      try {
+        await act(async () => { fireEvent.click(toggle); });
+        await vi.waitFor(() => expect(useAppStore.getState().settings!.adjustWindowsColor).toBe(!before));
+        await vi.waitFor(async () => {
+          const saved = await invoke<{ adjustWindowsColor: boolean }>('settings_get');
+          expect(saved.adjustWindowsColor).toBe(!before);
+        });
+      } finally {
+        await act(async () => { await useAppStore.getState().updateSettings({ adjustWindowsColor: before }); });
+      }
+    } finally {
+      Object.defineProperty(navigator, 'platform', { value: originalPlatform, configurable: true });
+    }
+  });
+
   it('toggles span mode and writes per-display volume once after the drag', async () => {
     await open('Displays');
     const span = await screen.findByRole('checkbox', { name: /Span one wallpaper/ });

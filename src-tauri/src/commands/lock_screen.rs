@@ -17,11 +17,27 @@ mod sync {
     use super::*;
     use crate::commands::monitor::live_monitors;
     use crate::models::EVENT_WALLPAPER_CHANGED;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tauri::{Listener, Manager};
     use tokio::sync::Notify;
 
-    struct SyncRequest(Arc<Notify>);
+    /// `(notify, requested)`: `notify` wakes a loop currently parked in
+    /// `notified()`, and `requested` is the stored permit for a request that
+    /// arrived while the loop was busy (encoding/applying a still, where no
+    /// waiter exists and a plain notification can be lost — the pass then
+    /// backed off toward 60s with a stale still). The loop checks the flag at
+    /// the top of every iteration before waiting.
+    struct SyncRequest(Arc<Notify>, Arc<AtomicBool>);
+
+    /// Records one sync request: sets the pending flag (checked at the loop
+    /// top, so a request made with no waiter parked — mid-encode/mid-apply —
+    /// still fires the next wait immediately instead of sleeping through the
+    /// failure backoff) and wakes a parked waiter, if any.
+    fn mark_requested(notify: &Notify, requested: &AtomicBool) {
+        requested.store(true, Ordering::SeqCst);
+        notify.notify_one();
+    }
 
     /// What the primary display currently draws, for change detection:
     /// `(effective monitor, generation, wallpaper id, source)`.
@@ -44,8 +60,9 @@ mod sync {
     }
 
     pub fn start(app: &AppHandle) {
-        let pending = Arc::new(Notify::new());
-        app.manage(SyncRequest(pending.clone()));
+        let notify = Arc::new(Notify::new());
+        let requested = Arc::new(AtomicBool::new(false));
+        app.manage(SyncRequest(notify.clone(), requested.clone()));
         let app = app.clone();
         let on_event = app.clone();
         app.listen(EVENT_WALLPAPER_CHANGED, move |_| {
@@ -74,7 +91,17 @@ mod sync {
                 // monitor + generation + wallpaper/source identity) changes exactly
                 // when the still source would, so a changed signature runs an update
                 // pass even without a notification.
-                let _ = tokio::time::timeout(retry_wait, pending.notified()).await;
+                //
+                // A request that arrived while the previous pass was busy
+                // (encoding/applying, no waiter parked) set the pending flag:
+                // consume it here and skip the backoff wait entirely instead of
+                // sleeping toward 60s with the newer wallpaper unapplied. The
+                // flag is also cleared after a waited wake, so the pass this
+                // wake starts does not re-consume the same request next loop.
+                if !requested.swap(false, Ordering::SeqCst) {
+                    let _ = tokio::time::timeout(retry_wait, notify.notified()).await;
+                    requested.store(false, Ordering::SeqCst);
+                }
                 let state = app.state::<AppState>();
                 if !state.settings.lock().sync_lock_screen {
                     last = None;
@@ -110,8 +137,8 @@ mod sync {
     }
 
     pub fn request(app: &AppHandle) {
-        if let Some(pending) = app.try_state::<SyncRequest>() {
-            pending.0.notify_one();
+        if let Some(request) = app.try_state::<SyncRequest>() {
+            mark_requested(&request.0, &request.1);
         }
     }
 

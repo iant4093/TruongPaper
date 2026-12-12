@@ -3023,10 +3023,13 @@ fn take_manual_notes_with_snapshot_and_routed_groups(
         for id in disconnected_peek {
             push_candidate(id, &mut candidates);
         }
-        let routed_of: HashMap<String, String> = candidates
-            .iter()
-            .map(|id| (id.clone(), routed_entry_for_group(host, id)))
-            .collect();
+        // One atomic routed snapshot for the whole drain batch: sampling
+        // per candidate let a span publish mid-batch partition siblings
+        // inconsistently (an omitted sibling's manual apply could then be
+        // overwritten by the rotation planned for the group it was sampled
+        // out of). `routed_group_entries` copies the span source / connected
+        // set / monitors under a single lock hold and partitions from it.
+        let routed_of: HashMap<String, String> = host.routed_group_entries(&candidates);
         // Keys: tick monitors, noted ids, and routed source ids — so a
         // group keyed by an absent span source exists for the absent-note
         // handling in `plan_inner` (which scans every group), even when
@@ -5790,6 +5793,37 @@ mod tests {
         assert_eq!(host.route_apply("SIB", true), "SRC");
         assert_eq!(routed_entry_for_group(&host, "SIB"), "SRC");
         assert_eq!(routed_entry_for_group(&host, "SRC"), "SRC");
+    }
+
+    #[test]
+    fn routed_group_entries_partitions_a_batch_from_one_snapshot() {
+        let host = crate::host::WallpaperHost::new();
+        host.set_span_source(Some("SRC-BATCH".into()));
+        let routed = host.routed_group_entries(&["SRC-BATCH".to_string(), "SIB-BATCH".to_string()]);
+        assert_eq!(
+            routed.get("SRC-BATCH").map(String::as_str),
+            Some("SRC-BATCH")
+        );
+        assert_eq!(
+            routed.get("SIB-BATCH").map(String::as_str),
+            Some("SRC-BATCH")
+        );
+        // A pinned target still groups by where its next GPU apply lands.
+        host.set_runtime(
+            "SIB-BATCH",
+            crate::host::ActiveRuntime::Webview {
+                kind: crate::host::WebviewKind::Web,
+                label: "SIB-BATCH".into(),
+                preview_path: None,
+            },
+            crate::models::UniversalAdjustments::default(),
+            false,
+        );
+        let routed = host.routed_group_entries(&["SRC-BATCH".to_string(), "SIB-BATCH".to_string()]);
+        assert_eq!(
+            routed.get("SIB-BATCH").map(String::as_str),
+            Some("SRC-BATCH")
+        );
     }
 
     #[test]

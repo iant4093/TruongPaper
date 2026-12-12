@@ -405,6 +405,18 @@ pub struct ModelFrame {
 /// A directional light used when a scene defines none (down and slightly toward the camera).
 pub const DEFAULT_LIGHT_DIR: Vec3 = Vec3::new(-0.35, -0.6, -0.72);
 
+/// Texture source of one model material slot (diffuse slot 0 / mask
+/// slot 2), recorded by the scene renderer at load so the model's bind
+/// group can be rebuilt when a referenced layer output is replaced on a
+/// live resize (the views captured at load would otherwise go stale).
+#[derive(Clone, Debug)]
+pub enum ModelTextureSource {
+    /// Another layer's finished composite output (`_rt_imageLayerComposite_<id>`).
+    LayerOutput(i32),
+    /// A `.tex` asset path.
+    Asset(String),
+}
+
 pub struct GpuModel {
     // Arc-shared so repeated layers of one mesh can share the static buffers.
     vertex_buffer: std::sync::Arc<wgpu::Buffer>,
@@ -413,6 +425,22 @@ pub struct GpuModel {
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     pub material: ModelMaterial,
+    /// Per-slot texture sources (diffuse, mask); `None` for slots the
+    /// owner never recorded (the bind group then keeps its load views).
+    texture_sources: [Option<ModelTextureSource>; 2],
+}
+
+impl GpuModel {
+    /// Records the per-slot texture sources its bind group was built
+    /// from, so a later output replacement can rebind against fresh views.
+    pub(crate) fn set_texture_sources(&mut self, sources: [Option<ModelTextureSource>; 2]) {
+        self.texture_sources = sources;
+    }
+
+    /// The recorded per-slot texture sources (diffuse, mask).
+    pub(crate) fn texture_sources(&self) -> &[Option<ModelTextureSource>; 2] {
+        &self.texture_sources
+    }
 }
 
 struct DepthTarget {
@@ -973,6 +1001,41 @@ impl ModelResources {
         self.create_model_inner(device, Some(key), mesh, material, diffuse, mask)
     }
 
+    /// Rebuilds `model`'s bind group against fresh diffuse/mask views
+    /// (same layout, uniform buffer and sampler as at creation), used
+    /// when a referenced layer output target was replaced on a live
+    /// resize and the load-time views went stale.
+    pub fn rebind_model(
+        &self,
+        device: &wgpu::Device,
+        model: &mut GpuModel,
+        diffuse: &wgpu::TextureView,
+        mask: &wgpu::TextureView,
+    ) {
+        model.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("model3d_bind_group_rebind"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: model.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(diffuse),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(mask),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+    }
+
     fn create_model_inner(
         &mut self,
         device: &wgpu::Device,
@@ -1090,6 +1153,7 @@ impl ModelResources {
             uniform,
             bind_group,
             material,
+            texture_sources: [None, None],
         }
     }
 

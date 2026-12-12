@@ -983,9 +983,16 @@ pub fn fitted_layer_sample(
     let clamp01 = |v: f32| finite_or(v, 0.5).clamp(0.0, 1.0);
     let zoom = finite_or(u.zoom, 1.0).max(0.05);
     let screen_uv = [finite_or(screen_uv[0], 0.0), finite_or(screen_uv[1], 0.0)];
+    // Mirror `canvas_uv` in `compositor.wgsl`: span mode maps the
+    // monitor-local UV into the shared canvas sub-rectangle first
+    // (`offset + uv * scale`), and zoom/offset act in canvas space.
+    let canvas_uv = [
+        finite_or(u.span_offset_x, 0.0) + screen_uv[0] * finite_or(u.span_scale_x, 1.0),
+        finite_or(u.span_offset_y, 0.0) + screen_uv[1] * finite_or(u.span_scale_y, 1.0),
+    ];
     let centered = [
-        (screen_uv[0] - 0.5) / zoom - finite_or(u.offset_x, 0.0) * 0.5,
-        (screen_uv[1] - 0.5) / zoom - finite_or(u.offset_y, 0.0) * 0.5,
+        (canvas_uv[0] - 0.5) / zoom - finite_or(u.offset_x, 0.0) * 0.5,
+        (canvas_uv[1] - 0.5) / zoom - finite_or(u.offset_y, 0.0) * 0.5,
     ];
 
     if fit_mode == FitMode::Stretch {
@@ -1041,5 +1048,34 @@ pub fn fitted_layer_sample(
         ])
     } else {
         FittedSample::Black
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round27_fitted_layer_sample_applies_span_uniforms() {
+        // Span mode: canvas_uv = offset + uv * scale (mirrors
+        // `canvas_uv` in `compositor.wgsl` line 53) before the
+        // zoom/offset centring. monitor/img aspects are 1 and zoom 1,
+        // so Stretch maps canvas UV straight through clamped.
+        let mut u = CompositorUniforms::default();
+        u.span_offset_x = 0.25;
+        u.span_offset_y = 0.5;
+        u.span_scale_x = 0.5;
+        u.span_scale_y = 0.25;
+        let got = fitted_layer_sample([0.5, 0.5], 1.0, FitMode::Stretch, &u);
+        // canvas = (0.25 + 0.5*0.5, 0.5 + 0.5*0.25) = (0.5, 0.625)
+        assert_eq!(got, FittedSample::Sharp([0.5, 0.625]));
+        // Identity span (the default) leaves the mapping unchanged.
+        let plain = fitted_layer_sample(
+            [0.5, 0.5],
+            1.0,
+            FitMode::Stretch,
+            &CompositorUniforms::default(),
+        );
+        assert_eq!(plain, FittedSample::Sharp([0.5, 0.5]));
     }
 }

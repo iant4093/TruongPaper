@@ -419,6 +419,13 @@ export const App: React.FC = () => {
       if (cancelled || !pendingNavFocusRef.current) return true;
       const active = document.activeElement;
       const inInspector = active instanceof Node && !!inspectorSlotRef.current?.contains(active);
+      // Abort if the drawer (re)opened while the heading was loading: focus
+      // inside the reopened drawer (its Close button, focused on reopen) is
+      // live user focus, not stranded focus — stealing it to the background
+      // heading would yank focus out of the drawer.
+      const slot = inspectorSlotRef.current;
+      const drawerOpenNow = showInspector || detailsOpen || (!!slot && !slot.hasAttribute('inert'));
+      if (drawerOpenNow) { pendingNavFocusRef.current = false; return true; }
       if (active !== document.body && !inInspector) { pendingNavFocusRef.current = false; return true; }
       const target = viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], h2, [tabindex="-1"]');
       if (!target) return false;
@@ -439,7 +446,7 @@ export const App: React.FC = () => {
       pendingNavFocusRef.current = false;
     }, 3000);
     return () => { cancelled = true; cancelAnimationFrame(frame); observer?.disconnect(); window.clearTimeout(timer); };
-  }, [activeTab, detailsOpen]);
+  }, [activeTab, detailsOpen, showInspector]);
   // The drawer is a layer in the shared escape stack (under any modal
   // opened over it): its Escape handler only acts while it is the top
   // layer, so one press never closes both a modal and the drawer beneath.

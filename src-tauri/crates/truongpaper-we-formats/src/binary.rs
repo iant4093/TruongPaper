@@ -2527,6 +2527,17 @@ fn png_growth_peak(len: u64) -> u64 {
     cap.saturating_add(cap / 2)
 }
 
+/// Peak while fdeflate's `decompress_to_vec_bounded` inflates a profile
+/// of `len` bytes: it grows the output Vec in fixed 32 KiB resize steps
+/// (reallocating copy-on-grow), so at the peak the retained capacity
+/// (`next_pow2(len)`) coexists with the already-inflated `len` bytes of
+/// old buffer — old+new ≈ capacity + len, materially above the
+/// doubling-growth peak (`1.5 * capacity`) the chunk buffer charges
+/// (e.g. a 256 MiB profile peaks at 512 MiB on this model alone).
+fn iccp_inflate_peak(len: u64) -> u64 {
+    png_capacity_bound(len).saturating_add(len)
+}
+
 /// Per-entry `Info` overhead retained beyond payload bytes (text-chunk
 /// structs, Vec slots, heap-string bookkeeping): 112 B per counted
 /// ancillary entry, mirroring photo-api. Millions of minimal entries
@@ -2594,7 +2605,7 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
             // inflate; a malformed profile charges only the compressed
             // buffer peak (no profile is retained then).
             b"iCCP" => png_growth_peak(u64::from(chunk_len))
-                .saturating_add(png_growth_peak(
+                .saturating_add(iccp_inflate_peak(
                     embedded_iccp_profile_len(&raw[data_start..data_end]).unwrap_or(0),
                 ))
                 .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
@@ -3829,7 +3840,7 @@ mod tests {
         assert_eq!(
             embedded_retained_bound(&png),
             png_growth_peak(iccp.len() as u64)
-                + png_growth_peak(50_000)
+                + iccp_inflate_peak(50_000)
                 + 2 * PNG_ENTRY_OVERHEAD_BYTES
                 + png_growth_peak(1234)
                 + 1234

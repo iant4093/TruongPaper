@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const stage = readFileSync(new URL('../src-tauri/src/wallpaper-stage.js', import.meta.url), 'utf8');
 
-function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string } = {}) {
+function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean } = {}) {
   const cover = { textContent: '', remove: vi.fn() };
   const root = {
     append: vi.fn(),
@@ -48,7 +48,10 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
     }
   }
   const matchMedia = vi.fn((_query: string) => ({ matches: opts.reducedMotion ?? false }));
-  const getComputedStyle = vi.fn((_el: unknown) => ({ opacity: opts.computedOpacity ?? '1' }));
+  const getComputedStyle = vi.fn((_el: unknown) => {
+    if (opts.computedOpacityThrows) throw new Error('getComputedStyle unavailable');
+    return { opacity: opts.computedOpacity ?? '1' };
+  });
   // Queued (NOT synchronous) frame/timer clocks: the ready handshake is a
   // double-rAF raced against a 200ms fallback — firing both synchronously
   // would collapse that timing and could not prove which path sent, or
@@ -107,10 +110,15 @@ it('round-22: a throwing reveal sequence does not latch — the retry dispatches
   });
   expect(() => p.reveal()).toThrow(/animate unavailable/);
   expect(p.dispatched).toEqual([]); // dispatch skipped by the throw
+  // Round-27 #7: the cover must NOT have been removed by the throwing
+  // attempt (removing it before the fallible fade left the page uncovered
+  // at full opacity with no retry able to restore the conceal).
+  expect(p.cover.remove).not.toHaveBeenCalled();
   // Retry (the host's eval-with-retry): must run the whole reveal,
   // not return silently behind a latch set before the throw.
   p.reveal();
   expect(p.root.animate).toHaveBeenCalledTimes(2);
+  expect(p.cover.remove).toHaveBeenCalledTimes(1); // exactly once, on the retry
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
   // And now it IS latched.
   p.reveal();
@@ -125,14 +133,43 @@ it('round-22: a throwing matchMedia does not latch either', () => {
   });
   expect(() => p.reveal()).toThrow(/matchMedia unavailable/);
   expect(p.dispatched).toEqual([]);
+  expect(p.cover.remove).not.toHaveBeenCalled(); // still concealed after the throw
   p.reveal();
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-27: a throwing getComputedStyle at reveal does not remove the cover; the retry reveals and removes it once', () => {
+  // Throwing from the start: conceal's capture read fails (caught there,
+  // cover still appended), so reveal must fall back to reading
+  // getComputedStyle itself — and THAT throw must propagate before
+  // cover.remove(), leaving the page concealed for the host retry.
+  const p = page({ computedOpacityThrows: true });
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal appended despite the failed capture
+  expect(() => p.reveal()).toThrow(/getComputedStyle unavailable/);
+  expect(p.cover.remove).not.toHaveBeenCalled();
+  expect(p.dispatched).toEqual([]);
+  expect(p.root.animate).not.toHaveBeenCalled();
+  // Host retry once the platform read works again: full reveal, cover
+  // removed exactly once, fade to the now-readable opacity.
+  p.getComputedStyle.mockImplementation(() => ({ opacity: '0.42' }));
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.root.animate).toHaveBeenCalledWith(
+    [{ opacity: 0 }, { opacity: '0.42' }],
+    { id: 'truongpaper-reveal', duration: 180, easing: 'ease-out' },
+  );
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal();
+  expect(p.cover.remove).toHaveBeenCalledTimes(1); // latched: no second removal
 });
 
 it('round-22: a null root at reveal time throws without latching; reveal succeeds once the root exists', () => {
   const p = page({ nullRootAtLoad: true });
   expect(() => p.reveal()).toThrow();
   expect(p.dispatched).toEqual([]);
+  expect(p.cover.remove).not.toHaveBeenCalled(); // null-root throw keeps the cover
   // The parser creates <html>: the retry reveals for real.
   p.document.documentElement = p.root;
   p.reveal();

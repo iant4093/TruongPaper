@@ -5740,6 +5740,13 @@ fn run_renderer(
                     &geoms.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
                     &next.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
                 );
+                // Monitors known before this rebuild (target set, surface
+                // subset, or live surfaces): an empty new geometry (the last
+                // display removed) must still retain with the empty set
+                // below, or the removed display's host runtime / worker
+                // generation / connected set are never pruned.
+                let monitors_previously_known =
+                    !geoms.is_empty() || !surface_geoms.is_empty() || !monitors.is_empty();
                 // Let queued work finish before any surface is dropped, as at shutdown:
                 // destroying a swapchain with a present in flight is what the shutdown
                 // poll protects against, and the drain/`into_carry` below drops surfaces.
@@ -5926,7 +5933,7 @@ fn run_renderer(
                     partial_retry_at = Some(Instant::now() + partial_retry_delay);
                     partial_retry_delay = next_partial_retry_delay(partial_retry_delay);
                 }
-                if !geoms.is_empty() {
+                if !geoms.is_empty() || monitors_previously_known {
                     let ids: Vec<String> = geoms.iter().map(|g| g.id.clone()).collect();
                     host.retain_monitors(&ids);
                     scene_worker.retain_monitors(&ids);
@@ -5964,6 +5971,11 @@ fn run_renderer(
                 );
                 let target_changed =
                     !target_restore_ids.is_empty() || surface_geometry_changed(&geoms, &next);
+                // Known before `geoms` is overwritten with `next`: an empty
+                // new target (the last display removed, its surface never
+                // came up this session) must still retain with the empty
+                // set below so its host runtime is pruned.
+                let monitors_previously_known = !geoms.is_empty();
                 // Refresh-only pass (partial retry still backing off): do
                 // NOT overwrite the target geoms. Recording `next` here
                 // without emitting its diff stranded the change — the
@@ -5987,7 +5999,7 @@ fn run_renderer(
                     for id in &target_restore_ids {
                         crate::scheduler::note_monitor_disconnected(id);
                     }
-                    if !geoms.is_empty() {
+                    if !geoms.is_empty() || monitors_previously_known {
                         let ids: Vec<String> = geoms.iter().map(|g| g.id.clone()).collect();
                         host.retain_monitors(&ids);
                         scene_worker.retain_monitors(&ids);
@@ -6141,7 +6153,16 @@ fn run_renderer(
             }
         }
         if span_notified.len() > 64 {
-            span_notified.clear();
+            // Prune only stale entries (monitors/generations no longer in
+            // the current snapshot): clearing all dropped the
+            // per-generation dedupe for still-current monitors too, so a
+            // still-unsupported span wallpaper re-emitted roughly every
+            // 64 generations instead of once per generation.
+            let current: std::collections::HashSet<(String, u64)> = snapshot
+                .iter()
+                .map(|(id, rt)| (id.clone(), rt.generation))
+                .collect();
+            span_notified.retain(|entry| current.contains(entry));
         }
         let max_display = photo_display_cap(&geoms, span_on);
         host.set_photo_decode_cap(max_display);

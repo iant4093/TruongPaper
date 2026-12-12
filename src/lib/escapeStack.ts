@@ -38,14 +38,40 @@ const layerSeqByToken = new Map<symbol, number>();
  *  layers by TREE POSITION relative to these anchors, not blindly below
  *  every one of them. */
 const layerAnchorByToken = new Map<symbol, Element | null>();
+const composedParentOf = (node: Element): Element | null => {
+  try {
+    const slot = (node as HTMLElement).assignedSlot as Element | null | undefined;
+    if (slot) return slot;
+  } catch { /* fall through */ }
+  try { if (node.parentElement) return node.parentElement; } catch { /* fall through to host */ }
+  try {
+    const rootNode = node.getRootNode() as ShadowRoot | null;
+    return rootNode && 'host' in rootNode ? rootNode.host : null;
+  } catch { return null; }
+};
+const composedContainsEl = (ancestor: Element, el: Element): boolean => {
+  let node: Element | null = el;
+  const seen = new Set<Element>();
+  while (node && !seen.has(node)) {
+    if (node === ancestor) return true;
+    seen.add(node);
+    node = composedParentOf(node);
+  }
+  return false;
+};
 /** Tree-order comparison (negative = `a` before/below `b`); disconnected
- *  or incomparable pairs report 0 ("no opinion"). */
+ *  pairs fall back to composed-tree ancestry (shadow-host chain), and truly
+ *  incomparable pairs report 0 ("no opinion" — callers decide by seq). */
 const compareTreeOrder = (a: Element, b: Element): number => {
   if (a === b) return 0;
   try {
     const pos = a.compareDocumentPosition(b);
     const disconnected = typeof Node !== 'undefined' ? Node.DOCUMENT_POSITION_DISCONNECTED : 1;
-    if (pos & disconnected) return 0;
+    if (pos & disconnected) {
+      if (composedContainsEl(a, b)) return -1;
+      if (composedContainsEl(b, a)) return 1;
+      return 0;
+    }
     if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
     if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
   } catch { /* not comparable */ }
@@ -107,7 +133,15 @@ export const pushEscapeLayerBelowNewerThan = (batchStartSeq: number, alreadyPlac
     if (!anchor) { at = i; break; }
     const directAnchor = layerAnchorByToken.get(t) ?? null;
     if (!directAnchor) { at = i; break; }
-    if (compareTreeOrder(anchor, directAnchor) <= 0) { at = i; break; }
+    const cmp = compareTreeOrder(anchor, directAnchor);
+    if (cmp < 0) { at = i; break; }
+    if (cmp === 0) {
+      // Incomparable (disconnected) pair: seq order (earlier push below the
+      // later) instead of the old constant below-every-direct behaviour.
+      const queuedSeq = layerSeqByToken.get(token) ?? Number.POSITIVE_INFINITY;
+      const directSeq = layerSeqByToken.get(t) ?? 0;
+      if (queuedSeq < directSeq) { at = i; break; }
+    }
   }
   if (at >= 0) layers.splice(at, 0, token);
   else layers.push(token);

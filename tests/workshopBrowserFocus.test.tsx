@@ -184,6 +184,52 @@ it('installed Apply Now closes the preview and the dialog DOM unmounts (real-tim
   expect(invokeMock.mock.calls.some(([cmd]) => String(cmd).startsWith('application_'))).toBe(false);
 });
 
+it('round-27 #25: Downloading→finished→installed — focus follows Cancel → successor → Apply Now across the actions swap', async () => {
+  // The full handoff chain: progress settles completed BEFORE the library
+  // landing (installed) swaps the download actions for Apply Now. Each
+  // swap unmounts the focused button (focus → <body>); the modal must
+  // hand focus Cancel → download successor → Apply Now in turn.
+  useAppStore.setState({
+    inspectedWorkshop: item,
+    wallpapers: [],
+    monitors: [{ monitorId: 'M1' }] as never,
+    selectedMonitorId: 'M1',
+    guestAvailability: { '1234567890': 'available' },
+    downloadsById: { '1234567890': { workshopId: '1234567890', title: item.title, progressPercent: 40, state: 'downloading' } as never },
+  });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  const cancelBtn = await screen.findByRole('button', { name: 'Cancel download' });
+  await act(async () => { cancelBtn.focus(); });
+  expect(document.activeElement).toBe(cancelBtn);
+  // Download finishes (progress completed) but the item is NOT installed
+  // yet: the Cancel unmounts and the handoff lands on the download
+  // successor (the primary Download button).
+  await act(async () => {
+    useAppStore.setState({ downloadsById: { '1234567890': { workshopId: '1234567890', title: item.title, progressPercent: 100, state: 'completed' } as never } });
+  });
+  // Successor = first ENABLED download action at settle time: the GG
+  // primary remounts disabled while its availability reprobes, so the
+  // generic successor chain lands on Download with Steam.
+  const downloadBtn = await screen.findByRole('button', { name: 'Download with Steam' }, { timeout: 5000 });
+  await vi.waitFor(() => expect(document.activeElement).toBe(downloadBtn), { timeout: 5000 });
+  expect(document.activeElement).not.toBe(cancelBtn);
+  // The library landing installs the item: the download actions unmount
+  // (the focused successor with them) and Apply Now swaps in — focus
+  // must land on Apply Now, not strand on <body>.
+  await act(async () => {
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:1234567890', workshopId: item.workshopId, title: item.title, type: 'scene', userProperties: {}, adjustments: {} } as never],
+    });
+  });
+  const applyBtn = await screen.findByRole('button', { name: 'Apply Now' }, { timeout: 5000 });
+  await vi.waitFor(() => expect(document.activeElement).toBe(applyBtn), { timeout: 5000 });
+  expect(document.activeElement).not.toBe(downloadBtn);
+  expect(downloadBtn.isConnected).toBe(false);
+  expect(screen.getByText('Added to your library')).toBeTruthy();
+});
+
 it('settle-restore NOT-STEAL (inspect flight): focusing another control mid-inspect means the settle rAF must not steal it back to the tile', async () => {
   let rejectInspect!: (err: Error) => void;
   invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number }; urlOrId?: string }) => {

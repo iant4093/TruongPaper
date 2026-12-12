@@ -1324,6 +1324,14 @@ fn is_loadable_companion_name(name: &str) -> bool {
 /// host reads them beside the exe automatically; deps probing paths and
 /// runtimeconfig redirects can point loading elsewhere, so the text is
 /// fingerprint-bound like .config).
+/// Non-native code containers and interpreter scripts are bound too: .asar
+/// Electron archives and .jar Java archives (both can carry/extract code a
+/// host loads), .wasm WebAssembly modules, .pyc Python bytecode, and the
+/// text script formats an interpreter or script host can be handed by path —
+/// .py/.lua plus the other obvious interpreter scripts .rb/.pl/.php and the
+/// shells .sh/.bash/.zsh. Magic-byte probing cannot see these (text and
+/// archive payloads have no loadable-image signature), so the name-based
+/// fingerprint binding is the enforcement for them.
 /// Every name classified here is both hashed into the fingerprint by the
 /// companion walk and fail-closed when found under a skipped folder by the
 /// skipped-dir probe — the two call sites share this one classification.
@@ -1356,6 +1364,18 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".deps.json")
         || lower.ends_with(".runtimeconfig.json")
         || lower.ends_with(".runtimeconfig.dev.json")
+        || lower.ends_with(".asar")
+        || lower.ends_with(".jar")
+        || lower.ends_with(".wasm")
+        || lower.ends_with(".pyc")
+        || lower.ends_with(".py")
+        || lower.ends_with(".lua")
+        || lower.ends_with(".rb")
+        || lower.ends_with(".pl")
+        || lower.ends_with(".php")
+        || lower.ends_with(".sh")
+        || lower.ends_with(".bash")
+        || lower.ends_with(".zsh")
 }
 
 /// Whether leading `bytes` identify loadable code by magic, regardless of
@@ -4689,6 +4709,20 @@ mod tests {
         assert!(is_executable_companion_name("app.deps.json"));
         assert!(is_executable_companion_name("app.runtimeconfig.json"));
         assert!(is_executable_companion_name("app.runtimeconfig.dev.json"));
+        // Non-native containers and interpreter scripts bind by name (magic
+        // probing cannot see text/archive payloads).
+        for ext in [
+            "asar", "jar", "wasm", "pyc", "py", "lua", "rb", "pl", "php", "sh", "bash", "zsh",
+        ] {
+            assert!(
+                is_executable_companion_name(&format!("helper.{ext}")),
+                ".{ext} must be fingerprint-bound"
+            );
+            assert!(is_executable_companion_name(&format!(
+                "HELPER.{}",
+                ext.to_uppercase()
+            )));
+        }
         assert!(!is_executable_companion_name("notes.txt"));
         assert!(!is_executable_companion_name("xdeps.json"));
         assert!(!is_loadable_companion_name("readme.md"));

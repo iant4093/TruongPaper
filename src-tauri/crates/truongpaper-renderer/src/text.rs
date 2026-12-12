@@ -1215,14 +1215,26 @@ fn gvar_work_for_glyph(
     let mut work = 0u64;
     for _ in 0..tuple_count {
         // The parser walks every tuple header (`parse_variation_tuples`)
-        // whether or not its scalar ends up positive.
-        work = work.saturating_add(1);
+        // whether or not its scalar ends up positive, reading the peak
+        // coordinate set (plus start/end sets for intermediate tuples)
+        // and evaluating the scalar over every axis: at the 64-axis cap
+        // that is up to 3 coord sets × 64 reads plus the scalar pass per
+        // tuple, so charge axes × coord-sets (peak + optional
+        // intermediate pair + the scalar evaluation pass), never a flat
+        // 1 per tuple.
         let (Some(slen), Some(tidx)) = (sfnt_be_u16(d, pos), sfnt_be_u16(d, pos + 2)) else {
             return work;
         };
         pos += 4;
         let embedded = tidx & 0x8000 != 0;
         let intermediate = tidx & 0x4000 != 0;
+        let coord_sets = 2u64 + if intermediate { 2 } else { 0 };
+        work = work.saturating_add(
+            1u64.saturating_add((info.axis_count as u64).saturating_mul(coord_sets)),
+        );
+        if work > MAX_GVAR_WORK {
+            return work;
+        }
         let private_points = tidx & 0x2000 != 0;
         let index = (tidx & 0x0fff) as usize;
         let peak = if embedded {
@@ -1590,7 +1602,7 @@ fn glyph_expansion_exceeds_cap_in_face(
 struct CffIndex {
     count: usize,
     data_start: usize,
-    offsets: Vec<Option<usize>>,
+    offsets: CffOffsets,
     after: Option<usize>,
     /// Offset-table entries actually scanned while parsing this INDEX
     /// (the allocation + per-entry read work). Charged to the caller's
@@ -1600,12 +1612,52 @@ struct CffIndex {
     scan_work: u64,
 }
 
+/// How a `CffIndex`'s offset table is stored. The u16-count CFF1 path
+/// materialises (count ≤ 65535, bounded); the u32-count CFF2 path
+/// streams: only the header facts are kept and each requested entry's
+/// offset is read on demand from the table bytes in `item()`, so a
+/// crafted ~64 MB offset table no longer allocates ~1 GB of
+/// `Vec<Option<usize>>` before the memo budget caps apply.
+enum CffOffsets {
+    Materialized(Vec<Option<usize>>),
+    Streamed {
+        offsets_start: usize,
+        off_size: usize,
+        /// Entries whose bytes lie inside the buffer (≤ count + 1).
+        available: usize,
+    },
+}
+
 impl CffIndex {
+    /// Raw offset-table entry `idx` (0-based over `count + 1` entries),
+    /// read on demand for streamed indexes.
+    fn offset_at(&self, data: &[u8], idx: usize) -> Option<usize> {
+        match &self.offsets {
+            CffOffsets::Materialized(offsets) => offsets.get(idx).copied().flatten(),
+            CffOffsets::Streamed {
+                offsets_start,
+                off_size,
+                available,
+            } => {
+                if idx >= *available {
+                    return None;
+                }
+                let at = offsets_start.checked_add(idx.checked_mul(*off_size)?)?;
+                let bytes = data.get(at..at.checked_add(*off_size)?)?;
+                let mut v = 0usize;
+                for &b in bytes {
+                    v = (v << 8) | b as usize;
+                }
+                Some(v)
+            }
+        }
+    }
+
     /// Byte range of entry `idx` (absolute in the CFF table), or
     /// `None` when this entry alone is malformed.
     fn item(&self, data: &[u8], idx: usize) -> Option<(usize, usize)> {
-        let raw_start = self.offsets.get(idx).copied().flatten()?;
-        let raw_end = self.offsets.get(idx + 1).copied().flatten()?;
+        let raw_start = self.offset_at(data, idx)?;
+        let raw_end = self.offset_at(data, idx + 1)?;
         if raw_start == 0 || raw_end == 0 {
             return None;
         }
@@ -1773,7 +1825,7 @@ fn cff_index(data: &[u8], start: usize) -> Option<CffIndex> {
         return Some(CffIndex {
             count: 0,
             data_start: start.checked_add(2)?,
-            offsets: Vec::new(),
+            offsets: CffOffsets::Materialized(Vec::new()),
             after: start.checked_add(2),
             scan_work: 1,
         });
@@ -1813,7 +1865,7 @@ fn cff_index(data: &[u8], start: usize) -> Option<CffIndex> {
     Some(CffIndex {
         count,
         data_start,
-        offsets,
+        offsets: CffOffsets::Materialized(offsets),
         after,
         scan_work: count as u64 + 1,
     })
@@ -1821,11 +1873,10 @@ fn cff_index(data: &[u8], start: usize) -> Option<CffIndex> {
 
 /// CFF2 INDEX (ttf-parser `parse_index::<u32>`): the count is a `u32`
 /// instead of the CFF1 `u16`. A count of 0 or `u32::MAX` is the empty
-/// index. The offset table is materialised only for entries that lie
-/// inside the buffer — a crafted huge count must not allocate (or scan)
-/// past the bytes the parser's `read_bytes` would refuse outright; the
-/// entries beyond the buffer read as malformed (`None`) items, exactly
-/// like unreadable CFF1 entries.
+/// index. The offset table is streamed (see `CffOffsets`): entries are
+/// read on demand in `item()`, so a crafted huge count allocates
+/// nothing past the header — the entries beyond the buffer read as
+/// malformed (`None`) items, exactly like unreadable CFF1 entries.
 fn cff_index_u32(data: &[u8], start: usize) -> Option<CffIndex> {
     let count_raw = sfnt_be_u32(data, start)?;
     let after_count = start.checked_add(4)?;
@@ -1833,7 +1884,7 @@ fn cff_index_u32(data: &[u8], start: usize) -> Option<CffIndex> {
         return Some(CffIndex {
             count: 0,
             data_start: after_count,
-            offsets: Vec::new(),
+            offsets: CffOffsets::Materialized(Vec::new()),
             after: Some(after_count),
             scan_work: 1,
         });
@@ -1847,22 +1898,29 @@ fn cff_index_u32(data: &[u8], start: usize) -> Option<CffIndex> {
     let data_start = offsets_start
         .checked_add((count + 1).checked_mul(off_size)?)
         .unwrap_or(usize::MAX);
-    // Entries whose bytes lie inside the buffer (the scan actually paid).
+    // Entries whose bytes lie inside the buffer. The offsets are NOT
+    // materialised: `available` is pure arithmetic, the last entry is
+    // read on demand below, and `item()` streams each requested entry.
+    // `scan_work` keeps counting the entries in the buffer so the
+    // memo/raster budget charges exactly as before (the memo retains
+    // only the streamed header, but the charge bounds table sizes).
     let available = (data.len().saturating_sub(offsets_start) / off_size).min(count + 1);
-    let mut offsets = Vec::with_capacity(available);
-    for i in 0..available {
-        let at = offsets_start + i * off_size;
-        let bytes = &data[at..at + off_size];
-        let mut v = 0usize;
-        for &b in bytes {
-            v = (v << 8) | b as usize;
-        }
-        offsets.push(Some(v));
-    }
-    // Entries past the buffer are present in count but unreadable.
+    // Entries past the buffer are present in count but unreadable:
+    // `item()` past `available` reads as a malformed entry, matching
+    // the parser's refusal of the table.
     let scanned_all = available == count + 1;
     let after = if scanned_all {
-        match offsets.last().copied().flatten() {
+        // Only the last offset locates the following structure; read
+        // just that entry instead of scanning the whole table.
+        let last_at = offsets_start + count * off_size;
+        let last = data.get(last_at..last_at + off_size).map(|bytes| {
+            let mut v = 0usize;
+            for &b in bytes {
+                v = (v << 8) | b as usize;
+            }
+            v
+        });
+        match last {
             Some(0) => (data_start <= data.len()).then_some(data_start),
             Some(last) => data_start
                 .checked_add(last - 1)
@@ -1872,24 +1930,20 @@ fn cff_index_u32(data: &[u8], start: usize) -> Option<CffIndex> {
     } else {
         None
     };
-    if !scanned_all {
-        // Keep `offsets` short: `item()` past its end reads as a
-        // malformed entry, matching the parser's refusal of the table.
-        offsets.truncate(available);
-        return Some(CffIndex {
-            count,
-            data_start,
-            offsets,
-            after: None,
-            scan_work: available as u64,
-        });
-    }
     Some(CffIndex {
         count,
         data_start,
-        offsets,
+        offsets: CffOffsets::Streamed {
+            offsets_start,
+            off_size,
+            available,
+        },
         after,
-        scan_work: count as u64 + 1,
+        scan_work: if scanned_all {
+            count as u64 + 1
+        } else {
+            available as u64
+        },
     })
 }
 
@@ -2560,6 +2614,12 @@ struct CffExec<'a> {
     /// (after its skipped length word), for resolving a vsindex to
     /// its region scalars.
     varstore: Option<(usize, usize, usize, usize, usize, usize)>,
+    /// Work charged for region-scalar evaluations: the parser
+    /// re-evaluates `update_scalars` on every `blend` (and once per
+    /// `vsindex`), each costing regions × axes, up to thousands of
+    /// evaluations per outline — charging only the op count left that
+    /// recomputation free.
+    scalar_work: u64,
 }
 
 /// The parser's `u16::try_num_from(f32)` (vsindex/blend operands):
@@ -2852,7 +2912,19 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                     vsindex as usize,
                     exec.coords_len,
                 ) {
-                    Some(scalars) => exec.blend_scalars = Some(scalars),
+                    Some(scalars) => {
+                        // `update_scalars` runs once per vsindex: charge
+                        // regions × axes for this evaluation.
+                        let axes = exec
+                            .varstore
+                            .map(|vs| vs.4)
+                            .unwrap_or(0)
+                            .max(exec.coords_len) as u64;
+                        exec.scalar_work = exec
+                            .scalar_work
+                            .saturating_add((scalars.len() as u64).saturating_mul(axes));
+                        exec.blend_scalars = Some(scalars);
+                    }
                     None => {
                         exec.exceeded = true;
                         return;
@@ -2880,6 +2952,17 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                     return;
                 };
                 let k = scalars.len();
+                // The parser re-evaluates `update_scalars` on every
+                // blend (its scalars are recomputed for the current
+                // vsindex, up to thousands of times across subroutine
+                // visits in one outline): charge regions × axes per
+                // blend occurrence.
+                let scalar_cost = (k as u64).saturating_mul(
+                    exec.varstore
+                        .map(|vs| vs.4)
+                        .unwrap_or(0)
+                        .max(exec.coords_len) as u64,
+                );
                 let Some(raw) = st.stack.pop() else {
                     // Empty-stack blend: ttf-parser pops an empty
                     // ArgumentsStack here (length underflow panic in
@@ -2915,6 +2998,7 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                     }
                     st.stack[top + base_i] = f64::from(base);
                 }
+                exec.scalar_work = exec.scalar_work.saturating_add(scalar_cost);
                 st.stack.truncate(top + n);
                 i += 1;
             }
@@ -3246,6 +3330,7 @@ fn cff_expansion_exceeds_cap_charged_memo(
         had_vsindex: false,
         had_blend: false,
         varstore: None,
+        scalar_work: 0,
     };
     let mut state = CffExecState {
         stack: Vec::new(),
@@ -3387,6 +3472,14 @@ fn cff2_expansion_exceeds_cap_charged(
         }
     }
     let blend_scalars = varstore.and_then(|vs| cff2_varstore_scalars(cff, Some(vs), 0, coords_len));
+    // Charge the index-0 scalar evaluation itself (regions × axes):
+    // computing it here was previously free, and the parser
+    // re-evaluates `update_scalars(0)` per blend occurrence (charged
+    // per occurrence in the exec via `scalar_work`).
+    if let Some(scalars) = &blend_scalars {
+        let axes = varstore.map(|vs| vs.4).unwrap_or(0).max(coords_len) as u64;
+        index_charge = index_charge.saturating_add((scalars.len() as u64).saturating_mul(axes));
+    }
     let mut exec = CffExec {
         cff,
         charstrings: &charstrings_idx,
@@ -3407,6 +3500,7 @@ fn cff2_expansion_exceeds_cap_charged(
         had_vsindex: false,
         had_blend: false,
         varstore,
+        scalar_work: 0,
     };
     let mut state = CffExecState {
         stack: Vec::new(),
@@ -3422,7 +3516,8 @@ fn cff2_expansion_exceeds_cap_charged(
         .saturating_mul(4)
         .saturating_add(exec.visits.saturating_mul(16))
         .saturating_add(64)
-        .saturating_add(index_charge);
+        .saturating_add(index_charge)
+        .saturating_add(exec.scalar_work);
     (exec.exceeded, work)
 }
 
@@ -4866,7 +4961,7 @@ mod tests {
         let empty = CffIndex {
             count: 0,
             data_start: 0,
-            offsets: Vec::new(),
+            offsets: CffOffsets::Materialized(Vec::new()),
             after: Some(0),
             scan_work: 0,
         };
@@ -4887,6 +4982,7 @@ mod tests {
             had_vsindex: false,
             had_blend: false,
             varstore: None,
+            scalar_work: 0,
         };
         let mut st = CffExecState {
             stack: Vec::new(),
@@ -5405,7 +5501,7 @@ mod tests {
         let empty = CffIndex {
             count: 0,
             data_start: 0,
-            offsets: Vec::new(),
+            offsets: CffOffsets::Materialized(Vec::new()),
             after: Some(0),
             scan_work: 0,
         };
@@ -5427,6 +5523,7 @@ mod tests {
                 had_vsindex: false,
                 had_blend: false,
                 varstore: None,
+                scalar_work: 0,
             };
             let mut st = CffExecState {
                 stack: Vec::new(),

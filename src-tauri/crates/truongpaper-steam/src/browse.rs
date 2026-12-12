@@ -542,6 +542,16 @@ struct ForeignHtmlStack {
     /// Indices of scope-stop entries (subset of `open`, ascending): a
     /// scope-stop-above-a-target query is a binary search, not a scan.
     scope_stop_positions: Vec<usize>,
+    /// Indices of `button` entries: the extra stop for button scope
+    /// (default scope list + `button`, used when closing a `p`/`button`).
+    button_scope_positions: Vec<usize>,
+    /// Indices of `ol`/`ul` entries: the extra stops for list-item scope
+    /// (default scope list + `ol`/`ul`, used when closing an `li`).
+    list_scope_positions: Vec<usize>,
+    /// Indices of `html`/`table`/`template` entries: table scope (used
+    /// when closing a `table`; `td`/`th` and the other default stops do
+    /// NOT bound a table-scope search).
+    table_scope_positions: Vec<usize>,
     /// Per-entry push stamps (parallel to `open`): every push gets a fresh
     /// stamp, so an entry rebuilt at the same index after a truncate/pop
     /// carries a different stamp. The special-blocked cache validates its
@@ -611,6 +621,15 @@ impl ForeignHtmlStack {
         if FOREIGN_HTML_SCOPE_STOP_TAGS.contains(&name.as_str()) {
             self.scope_stop_positions.push(idx);
         }
+        if name == "button" {
+            self.button_scope_positions.push(idx);
+        }
+        if name == "ol" || name == "ul" {
+            self.list_scope_positions.push(idx);
+        }
+        if matches!(name.as_str(), "html" | "table" | "template") {
+            self.table_scope_positions.push(idx);
+        }
         self.positions.entry(name.clone()).or_default().push(idx);
         self.open.push(name);
         self.depths.push(depth);
@@ -657,6 +676,7 @@ impl ForeignHtmlStack {
         // No special_blocked clear: popping ABOVE a cached blocker cannot
         // change its verdict; popping the blocker itself (or rebuilding
         // its slot) is caught by the stamp check at lookup.
+        let removed_idx = self.open.len().checked_sub(1)?;
         let name = self.open.pop()?;
         let depth = self.depths.pop().expect("depths parallel to open");
         self.stamps.pop();
@@ -665,6 +685,18 @@ impl ForeignHtmlStack {
         Self::uncount_elem_len(&mut self.elem_len_counts, elem_len);
         if FOREIGN_HTML_SCOPE_STOP_TAGS.contains(&name.as_str()) {
             self.scope_stop_positions.pop();
+        }
+        if name == "button" && self.button_scope_positions.last() == Some(&removed_idx) {
+            self.button_scope_positions.pop();
+        }
+        if (name == "ol" || name == "ul") && self.list_scope_positions.last() == Some(&removed_idx)
+        {
+            self.list_scope_positions.pop();
+        }
+        if matches!(name.as_str(), "html" | "table" | "template")
+            && self.table_scope_positions.last() == Some(&removed_idx)
+        {
+            self.table_scope_positions.pop();
         }
         if let Some(list) = self.positions.get_mut(&name) {
             list.pop();
@@ -710,6 +742,14 @@ impl ForeignHtmlStack {
         }
         let scope_keep = self.scope_stop_positions.partition_point(|&p| p < new_len);
         self.scope_stop_positions.truncate(scope_keep);
+        for positions in [
+            &mut self.button_scope_positions,
+            &mut self.list_scope_positions,
+            &mut self.table_scope_positions,
+        ] {
+            let keep = positions.partition_point(|&p| p < new_len);
+            positions.truncate(keep);
+        }
         self.open.truncate(new_len);
         self.depths.truncate(new_len);
         self.stamps.truncate(new_len);
@@ -792,12 +832,22 @@ impl ForeignHtmlStack {
     /// depth cannot be present when this is consulted after a missed
     /// segment match, so the first hit is at/below the segment).
     fn rposition_below(&self, tag: &str, depth: usize) -> Option<usize> {
-        self.positions
-            .get(tag)?
-            .iter()
-            .rev()
-            .copied()
-            .find(|&idx| self.depths[idx] < depth)
+        let list = self.positions.get(tag)?;
+        if self.depths_sorted {
+            // Depths over this per-name list are nondecreasing (a subsequence
+            // of the sorted depth vec), so the topmost entry below `depth`
+            // is a partition-point lookup, matching `segment_rposition`:
+            // a scope-blocked pop-through performs no mutation, and the old
+            // reverse linear scan rescanned the per-name list on every
+            // repeat (quadratic over a deep stack).
+            let below = list.partition_point(|&idx| self.depths[idx] < depth);
+            below.checked_sub(1).map(|i| list[i])
+        } else {
+            list.iter()
+                .rev()
+                .copied()
+                .find(|&idx| self.depths[idx] < depth)
+        }
     }
 
     /// Topmost index named `tag` inside the segment at `depth`
@@ -820,6 +870,36 @@ impl ForeignHtmlStack {
     /// search over the scope-stop index).
     fn has_scope_stop_above(&self, idx: usize) -> bool {
         self.scope_stop_positions.partition_point(|&p| p <= idx) < self.scope_stop_positions.len()
+    }
+
+    /// Whether any scope-stop entry for `tag`'s scope list sits above
+    /// `idx`. Scope lists per the HTML standard: `p`/`button` use button
+    /// scope (default + `button`), `li` uses list-item scope (default +
+    /// `ol`/`ul`), `table` uses table scope (`html`/`table`/`template`
+    /// only), everything else the default scope list.
+    fn scope_stop_above_for(&self, tag: &str, idx: usize) -> bool {
+        let above =
+            |positions: &[usize]| positions.partition_point(|&p| p <= idx) < positions.len();
+        match tag {
+            "p" | "button" => self.has_scope_stop_above(idx) || above(&self.button_scope_positions),
+            "li" => self.has_scope_stop_above(idx) || above(&self.list_scope_positions),
+            "table" => above(&self.table_scope_positions),
+            _ => self.has_scope_stop_above(idx),
+        }
+    }
+
+    /// Tag-scoped variant of [`Self::has_scope_stop_seq_gt`].
+    fn has_scope_stop_seq_gt_for(&self, tag: &str, seq: u64) -> bool {
+        let seq_gt =
+            |positions: &[usize]| positions.last().is_some_and(|&idx| self.seqs[idx] > seq);
+        match tag {
+            "p" | "button" => {
+                self.has_scope_stop_seq_gt(seq) || seq_gt(&self.button_scope_positions)
+            }
+            "li" => self.has_scope_stop_seq_gt(seq) || seq_gt(&self.list_scope_positions),
+            "table" => seq_gt(&self.table_scope_positions),
+            _ => self.has_scope_stop_seq_gt(seq),
+        }
     }
 
     /// Whether any entry was inserted after foreign element `pos`
@@ -1319,8 +1399,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             if let Some(idx) = stack.segment_rposition(depth, tag) {
                 // Scope-bound (mirrors `html_ancestor_close_in`): a
                 // scope-stop element above the target in ancestry
-                // order stops the auto-close truncation.
-                if stack.has_scope_stop_above(idx) {
+                // order stops the auto-close truncation. The scope
+                // list is per-tag (`p` button scope, `li` list-item
+                // scope, `table` table scope, else default).
+                if stack.scope_stop_above_for(tag, idx) {
                     return false;
                 }
                 stack.truncate(idx);
@@ -1336,7 +1418,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // Returns false when the token is ignored outright (a second
         // `form` while one is open in the segment).
         fn foreign_html_auto_close(stack: &mut ForeignHtmlStack, depth: usize, eff: &str) -> bool {
-            const P_CLOSERS: [&str; 35] = [
+            const P_CLOSERS: [&str; 36] = [
                 "address",
                 "article",
                 "aside",
@@ -1362,6 +1444,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "pre",
                 "listing",
                 "section",
+                "search",
                 "summary",
                 "ul",
                 "table",
@@ -1461,8 +1544,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             tag: &str,
             special: &[&str],
         ) -> bool {
-            const SPECIFIC: [&str; 32] = [
+            const SPECIFIC: [&str; 35] = [
                 "address",
+                "applet",
                 "article",
                 "aside",
                 "blockquote",
@@ -1480,8 +1564,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "header",
                 "hgroup",
                 "main",
+                "marquee",
                 "menu",
                 "nav",
+                "object",
                 "ol",
                 "pre",
                 "listing",
@@ -1534,8 +1620,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     if let Some(pos) = stack.segment_rposition(depth, tag) {
                         // Scope-bound like the heading case above:
                         // never truncate through a scope-stop element
-                        // above the match.
-                        if stack.has_scope_stop_above(pos) {
+                        // above the match (per-tag scope list: `p`
+                        // button scope, `li` list-item, `table` table).
+                        if stack.scope_stop_above_for(tag, pos) {
                             return false;
                         }
                         stack.truncate(pos);
@@ -1624,13 +1711,37 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         const HTML_SCOPE_STOP_TAGS: [&str; 9] = [
             "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
         ];
+        // Button scope (default + `button`): bounds a `p`/`button`
+        // in-scope search (`<p><button><svg></p>` must not pop through).
+        const BUTTON_SCOPE_STOP_TAGS: [&str; 10] = [
+            "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
+            "button",
+        ];
+        // List-item scope (default + `ol`/`ul`): bounds an `li` in-scope
+        // search (`<li><ol><svg></li>` must not pop through the `ol`).
+        const LIST_ITEM_SCOPE_STOP_TAGS: [&str; 11] = [
+            "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
+            "ol", "ul",
+        ];
+        // Table scope (`html`/`table`/`template` only): bounds a `table`
+        // in-scope search (`td`/`th` above a table do not block `</table>`).
+        const TABLE_SCOPE_STOP_TAGS: [&str; 3] = ["html", "table", "template"];
+        fn scope_stop_tags_for(tag: &str) -> &'static [&'static str] {
+            match tag {
+                "p" | "button" => &BUTTON_SCOPE_STOP_TAGS,
+                "li" => &LIST_ITEM_SCOPE_STOP_TAGS,
+                "table" => &TABLE_SCOPE_STOP_TAGS,
+                _ => &HTML_SCOPE_STOP_TAGS,
+            }
+        }
         // In-body specific end tags (mirrors `handle_foreign_html_end_tag`'s
         // SPECIFIC list plus dt/headings, minus `p` whose foreign-content
         // rule is the br/p breakout above): these pop through their match
         // anywhere in scope, including an HTML ancestor below the current
         // foreign root.
-        const IN_BODY_ANCESTOR_END_TAGS: [&str; 38] = [
+        const IN_BODY_ANCESTOR_END_TAGS: [&str; 41] = [
             "address",
+            "applet",
             "article",
             "aside",
             "blockquote",
@@ -1648,8 +1759,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             "header",
             "hgroup",
             "main",
+            "marquee",
             "menu",
             "nav",
+            "object",
             "ol",
             "pre",
             "listing",
@@ -1742,7 +1855,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     // auto-closes it) stops the search — truncating
                     // through it would delete the scope ancestor and a
                     // later pop-through would miss its blocker.
-                    let scoped = HTML_SCOPE_STOP_TAGS
+                    let scoped = scope_stop_tags_for(tag)
                         .iter()
                         .filter_map(|stop| counts.rposition_from(stop, base))
                         .any(|stop_pos| stop_pos > pos);
@@ -1771,7 +1884,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             base: usize,
             eff: &str,
         ) -> bool {
-            const P_CLOSERS: [&str; 35] = [
+            const P_CLOSERS: [&str; 36] = [
                 "address",
                 "article",
                 "aside",
@@ -1797,6 +1910,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "pre",
                 "listing",
                 "section",
+                "search",
                 "summary",
                 "ul",
                 "table",
@@ -1912,6 +2026,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             // Heading end tags pop through ANY heading ancestor.
             const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
             let is_heading = HEADINGS.contains(&tag);
+            // Any-other end tags (not in the specific list, and not the
+            // `p` breakout rule) reprocess in-body here too: the spec
+            // walk stops at a SPECIAL element above the match instead
+            // of popping through it (checked per branch below), and
+            // otherwise pops through the named ancestor, foreign root
+            // included (`<span><svg><g></span>`).
+            let is_any_other = !IN_BODY_ANCESTOR_END_TAGS.contains(&tag) && tag != "p";
             // Ancestor inside foreign content (outer segment): pop
             // through it, removing the nested root(s) and foreign
             // elements inserted after it. Every query here is indexed
@@ -1947,14 +2068,28 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     .partition_point(|&p| p < elem_base)
                     < foreign_elem_integration.len();
                 let target_seq = foreign_html_stack.seq_at(idx);
-                let ordinary_stop_above = HTML_SCOPE_STOP_TAGS
+                let ordinary_stop_above = scope_stop_tags_for(tag)
                     .iter()
                     .filter_map(|stop| html_ancestor_counts.rposition(stop))
                     .any(|stop_pos| html_ancestor_seqs[stop_pos] > target_seq);
+                // Any-other walk: a SPECIAL element anywhere above the
+                // match (foreign segment(s) or the ordinary stack
+                // inserted after it) ends the search ignored.
+                let special_blocked = is_any_other
+                    && (SPECIAL_HTML_TAGS.iter().any(|name| {
+                        foreign_html_stack
+                            .positions
+                            .get(*name)
+                            .is_some_and(|list| list.partition_point(|&p| p <= idx) < list.len())
+                    }) || SPECIAL_HTML_TAGS.iter().any(|name| {
+                        html_ancestor_counts
+                            .rposition(name)
+                            .is_some_and(|stop_pos| html_ancestor_seqs[stop_pos] > target_seq)
+                    }));
                 let scope_stopped = integration_above
-                    || foreign_html_stack.has_scope_stop_above(idx)
+                    || foreign_html_stack.scope_stop_above_for(tag, idx)
                     || ordinary_stop_above;
-                if !foreign_above && !scope_stopped {
+                if !foreign_above && !scope_stopped && !special_blocked {
                     let ancestor_depth = foreign_html_stack.depths[idx];
                     foreign_html_stack.truncate(idx);
                     foreign_elem_truncate(
@@ -1998,8 +2133,21 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             // it and does not block (seq comparison, not stack-local
             // presence).
             let target_seq = html_ancestor_seqs[pos];
-            if foreign_html_stack.has_scope_stop_seq_gt(target_seq)
-                || HTML_SCOPE_STOP_TAGS
+            // Any-other walk: a SPECIAL element above the match (in the
+            // foreign HTML stack inserted after it, or in the ordinary
+            // stack above it) ends the search ignored.
+            let special_blocked = is_any_other
+                && (SPECIAL_HTML_TAGS.iter().any(|name| {
+                    foreign_html_stack.positions.get(*name).is_some_and(|list| {
+                        list.last()
+                            .is_some_and(|&i| foreign_html_stack.seqs[i] > target_seq)
+                    })
+                }) || SPECIAL_HTML_TAGS
+                    .iter()
+                    .any(|name| html_ancestor_counts.rposition_from(name, pos + 1).is_some()));
+            if special_blocked
+                || foreign_html_stack.has_scope_stop_seq_gt_for(tag, target_seq)
+                || scope_stop_tags_for(tag)
                     .iter()
                     .filter_map(|stop| html_ancestor_counts.rposition(stop))
                     .any(|stop_pos| stop_pos > pos)
@@ -2084,7 +2232,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // above (integration points + breakouts now cover specials and
         // non-specials alike).
         #[allow(dead_code)]
-        const SPECIAL_HTML_TAGS: [&str; 81] = [
+        const SPECIAL_HTML_TAGS: [&str; 82] = [
             "address",
             "applet",
             "area",
@@ -2147,6 +2295,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             "plaintext",
             "pre",
             "script",
+            "search",
             "section",
             "select",
             "source",
@@ -3077,8 +3226,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             // mirror of the main scanner).
                                             let mut popped_ancestor = false;
                                             if !matched
-                                                && IN_BODY_ANCESTOR_END_TAGS
-                                                    .contains(&tname.as_str())
+                                                && !matches!(
+                                                    tname.as_str(),
+                                                    "br" | "template"
+                                                        | "svg"
+                                                        | "math"
+                                                        | "script"
+                                                        | "style"
+                                                        | "title"
+                                                        | "textarea"
+                                                        | "xmp"
+                                                        | "iframe"
+                                                        | "noembed"
+                                                        | "noframes"
+                                                        | "noscript"
+                                                        | "plaintext"
+                                                )
                                             {
                                                 popped_ancestor = pop_through_html_ancestor(
                                                     &mut html_ancestor_stack,
@@ -3433,7 +3596,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 // ignored with the root stranded open.
                                 let mut popped_ancestor = false;
                                 if !matched
-                                    && IN_BODY_ANCESTOR_END_TAGS.contains(&tag_name.as_str())
+                                    && !matches!(
+                                        tag_name.as_str(),
+                                        "br" | "template"
+                                            | "svg"
+                                            | "math"
+                                            | "script"
+                                            | "style"
+                                            | "title"
+                                            | "textarea"
+                                            | "xmp"
+                                            | "iframe"
+                                            | "noembed"
+                                            | "noframes"
+                                            | "noscript"
+                                            | "plaintext"
+                                    )
                                 {
                                     popped_ancestor = pop_through_html_ancestor(
                                         &mut html_ancestor_stack,
@@ -4974,6 +5152,75 @@ mod tests {
             "<svg>{}</div>{}</svg>{real}",
             "<g>".repeat(60_000),
             "</div>".repeat(59_999)
+        );
+        let started = std::time::Instant::now();
+        let page = parse_browse_page(&html).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn round27_scope_any_other_table_applet_and_search_cases() {
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        let decoy = "<script id=\"valve-ssr-data\">{}</script>";
+        // List-item scope: the `ol` between `li` and the svg bounds the
+        // `li` search, so `</li>` inside the svg must not pop through
+        // (decoy inert); without the `ol` it pops through to real.
+        let li_blocked = format!("<li><ol><svg><g></li>{decoy}</g></svg></ol></li>{real}");
+        let page = parse_browse_page(&li_blocked).expect("li-scope page parses via real");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        let li_allowed = format!("<li><svg><g></li>{real}");
+        let page = parse_browse_page(&li_allowed).expect("li pop-through parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Any-other reprocess: `</span>` naming an ordinary ancestor
+        // below the foreign root pops through it (root included) when
+        // no SPECIAL element intervenes; a `div` (or `search`) special
+        // above the match blocks the walk and the decoy stays inert.
+        let span = format!("<span><svg><g></span>{real}");
+        let page = parse_browse_page(&span).expect("any-other span pop-through parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        let span_div = format!("<span><div><svg><g></span>{decoy}</g></svg></div></span>{real}");
+        let page = parse_browse_page(&span_div).expect("span/div special-blocked parses via real");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        let span_search =
+            format!("<span><search><svg><g></span>{decoy}</g></svg></search></span>{real}");
+        let page =
+            parse_browse_page(&span_search).expect("span/search special-blocked parses via real");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Template twin of the any-other reprocess.
+        let span_tpl = format!("<template><span><svg><g></span></template>{real}");
+        let page = parse_browse_page(&span_tpl).expect("template any-other parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Table scope: a `td` above the table does not bound the
+        // table-scope search, so `</table>` pops through td+svg.
+        let table = format!("<table><td><svg><g></table>{real}");
+        let page = parse_browse_page(&table).expect("table-scope pop-through parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Applet specific end tag in a foreign segment: implied ends
+        // (`p`) generate, then applet pops, so the foreignObject (and
+        // svg) close normally and the marker is real.
+        let applet =
+            format!("<svg><foreignObject><applet><p></applet></foreignObject></svg>{real}");
+        let page = parse_browse_page(&applet).expect("applet specific pop parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // `search` closes an open `p` on its start tag (P_CLOSERS): after
+        // `</search>` the segment is empty and the roots close cleanly.
+        let search_p =
+            format!("<svg><foreignObject><p><search></search></foreignObject></svg>{real}");
+        let page = parse_browse_page(&search_p).expect("search p-closer parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Repeated scope-blocked pop-throughs over a deep per-name stack
+        // stay linear via the `rposition_below` binary search.
+        let html = format!(
+            "<svg><foreignObject>{}<td><svg>{}</svg></td></foreignObject></svg>{real}",
+            "<div>".repeat(60_000),
+            "</div>".repeat(60_000)
         );
         let started = std::time::Instant::now();
         let page = parse_browse_page(&html).unwrap();

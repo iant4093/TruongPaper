@@ -1273,7 +1273,7 @@ describe('store → invoke() contract', () => {
     await useAppStore.getState().steamLogout();
     expect(invokeMock).toHaveBeenCalledWith('steam_logout', undefined);
     expect(useAppStore.getState()).toMatchObject({
-      steamAccount: null, steamSigningIn: false, qrMatrix: null, need2Fa: null,
+      steamAccount: null, steamSigningIn: false, authModalOpen: false, qrMatrix: null, need2Fa: null,
     });
     expect(useAppStore.getState().steamLoginAttempt).not.toBe(attemptBefore);
     // A late QR/2FA event from the pre-logout attempt must not resurrect the
@@ -2261,10 +2261,14 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     expect(invokeMock.mock.calls.map((c) => c[0]).sort()).toEqual(['monitors_list', 'photo_get_status']);
   });
 
-  it('a refreshLive invalidated by an event and settled before the overlapping load lands is relaunched after it', async () => {
+  it('a refreshLive invalidated by an event and settled before the overlapping load lands is relaunched by the load landing (gated relaunch)', async () => {
     await useAppStore.getState().initAppListeners();
-    // Gate the first photo/monitors batch (the load's) and the second batch
-    // (the in-flight refreshLive's); the relaunched refreshLive gets fresh data.
+    // EVERY photo/monitors batch is gated (call 1 = load, 2 = refresh A,
+    // 3 = manual refresh B, 4 = the load-landing relaunch), so neither the
+    // settle-time finally-relaunch nor the load's relaunch can deliver fresh
+    // data early and mask the other (round-27 #1: ungated relaunched calls
+    // let the finally-relaunch land 'relaunched-fresh' BEFORE the load, so
+    // deleting `relaunchInvalidatedRefreshLive` still passed).
     const gates: Array<{ resolve: () => void }> = [];
     const gateNext = () => {
       let resolve!: () => void;
@@ -2277,63 +2281,85 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'photo_get_status') {
         photoCalls += 1;
-        if (photoCalls <= 2) await gateNext();
+        const callNo = photoCalls; // capture at ENTRY: later calls advance the counter while this batch is gated
+        await gateNext();
         // DISTINCT status object per call (round-20 #92): call N carries
         // cachedBytes N*1111, so which snapshot actually landed is observable
         // in photoStatus — sharing one `status` object would let a wrongly-
         // landed invalidated snapshot pass indistinguishable.
-        return { ...status, cachedBytes: photoCalls * 1111 };
+        return { ...status, cachedBytes: callNo * 1111 };
       }
       if (cmd === 'monitors_list') {
         monitorCalls += 1;
-        if (monitorCalls === 1) { await gateNext(); return [{ monitorId: 'M1', userPaused: false, name: 'load-snapshot' }]; }
-        if (monitorCalls === 2) { await gateNext(); return [{ monitorId: 'M1', userPaused: false, name: 'invalidated-refresh' }]; }
-        return [{ monitorId: 'M1', userPaused: false, name: 'relaunched-fresh' }];
+        const callNo = monitorCalls;
+        await gateNext();
+        const names = ['load-snapshot', 'invalidated-refresh', 'manual-refresh-stale', 'relaunched-fresh'];
+        return [{ monitorId: 'M1', userPaused: false, name: names[callNo - 1] ?? `extra-${callNo}` }];
       }
       return responses[cmd] ?? null;
     });
+    // Gate index map (photo before monitors in each Promise.all batch):
+    // load = 0,1 · refresh A = 2,3 · refresh B = 4,5 · relaunch = 6,7.
     // 1) A full load starts and hangs on its gated photo/monitors reads.
     const loading = useAppStore.getState().refreshAll();
     await vi.waitFor(() => expect(photoCalls).toBe(1));
-    // 2) A refreshLive starts during the load flight (fresher than the load).
-    const refreshing = useAppStore.getState().refreshLive();
+    // 2) Refresh A starts during the load flight, then a live event
+    //    invalidates it (refreshLiveSeq bumps past A's seq).
+    const refreshingA = useAppStore.getState().refreshLive();
     await vi.waitFor(() => expect(photoCalls).toBe(2));
-    // 3) A live event invalidates that refreshLive, then it SETTLES dropped
-    //    (its fetches resolve) before the load lands: the in-flight slot is
-    //    cleared, so only the settled-invalidated record can save it.
     listeners.get('playback://pause-changed')!({ payload: { monitorId: 'M1', paused: true } });
-    // Release the refreshLive batch (gates 2 and 3: photo #2, monitors #2 in
-    // call order) while the load batch (gates 0 and 1 for photo/monitors)
-    // stays held. Promise.all order: load photo gate pushed first, load
-    // monitors gate second, refresh photo third, refresh monitors fourth.
+    expect(useAppStore.getState().monitors[0]).toMatchObject({ userPaused: true });
+    // 3) Manual refresh B starts BEFORE A settles: B is now the current
+    //    in-flight refresh, which blocks A's settle-time finally-relaunch
+    //    (its in-flight slot is occupied) — A settles dropped and leaves
+    //    only the settled-invalidated record (invalidatedRefreshLiveSeq).
+    const refreshingB = useAppStore.getState().refreshLive();
+    await vi.waitFor(() => expect(photoCalls).toBe(3));
     gates[2].resolve();
     gates[3].resolve();
-    await refreshing;
-    expect(useAppStore.getState().monitors[0]).toMatchObject({ userPaused: true });
+    await refreshingA;
+    // No relaunch has fired yet: A settled dropped under B's flight, and
+    // B's own gated batch (call 3) is still flying. Any call 4 here would
+    // be a settle-time relaunch beating the load landing — the exact
+    // round-27 #1 leak this gate exists to catch.
+    expect(photoCalls).toBe(3);
+    expect(monitorCalls).toBe(3);
     expect(useAppStore.getState().monitors[0].name).not.toBe('invalidated-refresh');
-    // The invalidated refreshLive's DISTINCT status object (call #2, 2222)
-    // must not have landed either: photoStatus still carries the init-load
-    // snapshot from before the mock was installed (the shared canned status,
-    // cachedBytes 0) — landing #2 here would prove the mid-flight guard
-    // dropped only the monitors slice. The gated load's #1 (1111) has not
-    // landed yet either.
-    expect(useAppStore.getState().photoStatus?.cachedBytes).toBe(0);
-    expect(useAppStore.getState().photoStatus?.cachedBytes).not.toBe(2222);
-    // 4) The load lands: it must relaunch the settled-invalidated refreshLive,
-    //    whose fresh data then lands over the load's snapshot.
+    expect(useAppStore.getState().photoStatus?.cachedBytes).toBe(0); // seed; neither #2 (2222) nor #1 (1111) landed
+    // 4) A second event invalidates B too (seq moves past B), then the LOAD
+    //    lands. Only the load's relaunchInvalidatedRefreshLive may now fire
+    //    the one relaunched refresh (call 4) — held gated like the :2825
+    //    pin so it cannot land before these intermediate asserts.
+    listeners.get('playback://pause-changed')!({ payload: { monitorId: 'M1', paused: true } });
     gates[0].resolve();
     gates[1].resolve();
     await loading;
+    await vi.waitFor(() => expect(photoCalls).toBe(4));
+    expect(monitorCalls).toBe(4);
+    // Intermediate: the load landed (its photo #1, 1111) but the relaunched
+    // refresh is still gated — fresh data must NOT be visible yet, and the
+    // event-landed monitors (paused, pre-load local list) still stand.
+    expect(useAppStore.getState().photoStatus?.cachedBytes).toBe(1111);
+    expect(useAppStore.getState().monitors[0]).toMatchObject({ userPaused: true });
+    expect(useAppStore.getState().monitors[0].name).not.toBe('relaunched-fresh');
+    expect(useAppStore.getState().monitors[0].name).not.toBe('invalidated-refresh');
+    // 5) Release ONLY the relaunched batch: it lands fresh over the load.
+    //    B's gates (4,5) are INTENTIONALLY never released: B remains an
+    //    invalidated in-flight refresh whose settle-time finally-relaunch
+    //    therefore can never rescue a missing load relaunch — deleting
+    //    `relaunchInvalidatedRefreshLive` strands the load snapshot here
+    //    (no call 4, waitFor below times out) instead of passing.
+    void refreshingB;
+    gates[6].resolve();
+    gates[7].resolve();
     await vi.waitFor(() => expect(useAppStore.getState().monitors[0].name).toBe('relaunched-fresh'));
-    expect(photoCalls).toBeGreaterThanOrEqual(3);
-    expect(monitorCalls).toBeGreaterThanOrEqual(3);
-    // The relaunched refreshLive's status (call #3+, cachedBytes >= 3333)
-    // landed over the load's snapshot (call #1, 1111): photoStatus carries
-    // the relaunched call's distinct object, not the load's or the dropped
-    // invalidated refresh's.
-    expect(useAppStore.getState().photoStatus?.cachedBytes).toBeGreaterThanOrEqual(3333);
-    expect(useAppStore.getState().photoStatus?.cachedBytes).not.toBe(1111);
-    expect(useAppStore.getState().photoStatus?.cachedBytes).not.toBe(2222);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).toBe(4444);
+    // Exactly one relaunch fired (call 4): no finally-relaunch chain
+    // followed it, and the settled-invalidated record alone relaunched.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(photoCalls).toBe(4);
+    expect(monitorCalls).toBe(4);
   });
 });
 

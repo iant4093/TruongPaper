@@ -175,6 +175,7 @@ pub fn poll_desktop_cursor_macos(
 pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
     use core_foundation::array::CFArray;
     use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::number::CFNumber;
     use core_foundation::string::CFString;
@@ -196,6 +197,7 @@ pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
     let arr: CFArray<CFDictionary<CFString, CFType>> =
         unsafe { CFArray::wrap_under_create_rule(arr_ptr as _) };
     let k_layer = CFString::from_static_string("kCGWindowLayer");
+    let k_onscreen = CFString::from_static_string("kCGWindowIsOnscreen");
     let k_alpha = CFString::from_static_string("kCGWindowAlpha");
     let k_bounds = CFString::from_static_string("kCGWindowBounds");
     let k_x = CFString::from_static_string("X");
@@ -212,6 +214,29 @@ pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
         };
         if layer_num.to_i32() != Some(0) {
             continue;
+        }
+        // Only windows actually ordered on screen count as covers: a
+        // minimized window or one on another Space keeps stale bounds
+        // in the list, and counting it would stick Smart Pause on and
+        // suppress click forwarding at a point nothing is covering.
+        // `kCGWindowListOptionOnScreenOnly` alone does not exclude
+        // those. Per CGWindow.h the key is a CFBoolean and "if the key
+        // is not present, then the window is not ordered on screen",
+        // so an absent key filters out too; a numeric 0 is accepted
+        // as false for the same value from number-typed listings.
+        match dict.find(&k_onscreen) {
+            None => continue,
+            Some(onscreen_ref) => {
+                if let Some(onscreen) = onscreen_ref.downcast::<CFBoolean>() {
+                    if !bool::from(onscreen) {
+                        continue;
+                    }
+                } else if let Some(onscreen) = onscreen_ref.downcast::<CFNumber>() {
+                    if onscreen.to_i64() == Some(0) {
+                        continue;
+                    }
+                }
+            }
         }
         // Fully transparent windows (alpha 0 overlays) must not count as occluding covers.
         if let Some(alpha_ref) = dict.find(&k_alpha) {

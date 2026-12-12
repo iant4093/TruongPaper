@@ -1121,8 +1121,42 @@ fn flac_metadata_lengths_dangerous(slice: &[u8]) -> bool {
 fn ogg_packet_metadata_dangerous(packet: &[u8], file_remaining: usize) -> bool {
     if packet.starts_with(b"\x03vorbis") {
         vorbis_comment_lengths_dangerous(&packet[7..], file_remaining.saturating_sub(7))
+    } else if packet.starts_with(b"OpusTags") {
+        // OpusTags carries a Vorbis comment body after the 8-byte
+        // signature; symphonia's opus mapper reads it through the same
+        // `vec![0; len]` comment readers as a Vorbis comment packet.
+        vorbis_comment_lengths_dangerous(&packet[8..], file_remaining.saturating_sub(8))
     } else if packet.starts_with(b"fLaC") {
         flac_metadata_blocks_dangerous(&packet[4..], file_remaining.saturating_sub(4))
+    } else if packet.starts_with(b"\x7FFLAC") {
+        // Legacy OggFLAC identification packet: the first metadata
+        // block header sits at offset 13 (see
+        // `ogg_packet_declares_zero_rate`); walk any type-4/6 blocks
+        // framed in the same packet.
+        packet.get(13..).is_some_and(|rest| {
+            flac_metadata_blocks_dangerous(rest, file_remaining.saturating_sub(13))
+        })
+    } else if packet.len() >= 4 && matches!(packet[0] & 0x7F, 4 | 6) {
+        // Bare OggFLAC metadata-block packet (native `fLaC` mapping and
+        // legacy mapping alike): the packet itself is one native FLAC
+        // metadata block — header byte (last-block flag | type 4
+        // VorbisComment / type 6 Picture) + 24-bit block length + body.
+        // Symphonia's FLAC mapper reads comment/picture bodies with
+        // `vec![0; len]` from the inner u32 lengths. The block-length
+        // plausibility bound (declared block fits the packet) keeps
+        // coincidental audio-packet first bytes from reaching the
+        // length checks.
+        let block_len =
+            ((packet[1] as usize) << 16) | ((packet[2] as usize) << 8) | packet[3] as usize;
+        if block_len > packet.len().saturating_sub(4) {
+            return false;
+        }
+        let remaining = file_remaining.saturating_sub(4);
+        if packet[0] & 0x7F == 4 {
+            vorbis_comment_lengths_dangerous(&packet[4..], remaining)
+        } else {
+            flac_picture_lengths_dangerous(&packet[4..], remaining)
+        }
     } else {
         false
     }
@@ -1177,6 +1211,266 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
     false
 }
 
+/// Whether a WAV (RIFF/WAVE) stream's LIST/INFO inner chunks declare
+/// a length beyond the file's remaining bytes: symphonia's WAV reader
+/// parses a LIST/INFO list during construction and allocates
+/// `vec![0; len]` for EVERY inner chunk value before reading it, so a
+/// multi-GiB inner length aborts the process on allocation at probe
+/// time. The walk mirrors `wav_any_fmt_zero_rate`'s outer-chunk
+/// advance (including the LIST finish-pad) and `ChunksReader`'s inner
+/// walk (2-byte alignment, parent-bounded header reads); a truncated
+/// header stops the walk gracefully.
+fn wav_list_info_lengths_dangerous(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
+        return false;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let Some(chunk_len_u32) = le32_at(bytes, pos + 4) else {
+            return false;
+        };
+        let chunk_len = chunk_len_u32 as usize;
+        let id = &bytes[pos..pos + 4];
+        if id == b"data" {
+            break;
+        }
+        if id == b"LIST" && chunk_len >= 4 {
+            if bytes.get(pos + 8..pos + 12) == Some(b"INFO") {
+                let inner_start = pos + 12;
+                let parent_len = u64::from(chunk_len_u32 - 4);
+                let mut consumed: u64 = 0;
+                loop {
+                    if consumed & 1 == 1 {
+                        consumed += 1;
+                    }
+                    if consumed + 8 > parent_len {
+                        break;
+                    }
+                    let inner_pos = inner_start.saturating_add(consumed as usize);
+                    let Some(inner_len) = le32_at(bytes, inner_pos + 4) else {
+                        break;
+                    };
+                    consumed += 8;
+                    let data_pos = inner_start.saturating_add(consumed as usize);
+                    if u64::from(inner_len) > bytes.len().saturating_sub(data_pos) as u64 {
+                        return true;
+                    }
+                    consumed += u64::from(inner_len);
+                }
+            }
+        }
+        // Advance like `wav_any_fmt_zero_rate`: alignment pad, plus the
+        // LIST inner reader's finish pad.
+        let mut pad = chunk_len & 1;
+        if id == b"LIST" {
+            pad += chunk_len & 1;
+        }
+        match pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(chunk_len))
+            .and_then(|p| p.checked_add(pad))
+        {
+            Some(next) => pos = next,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Syncsafe (7 bits per byte) u32 at `pos`, as symphonia's
+/// `read_syncsafe_leq32` masks it.
+fn syncsafe32_at(bytes: &[u8], pos: usize) -> Option<u64> {
+    let b = bytes.get(pos..pos + 4)?;
+    Some(
+        ((b[0] as u64 & 0x7F) << 21)
+            | ((b[1] as u64 & 0x7F) << 14)
+            | ((b[2] as u64 & 0x7F) << 7)
+            | (b[3] as u64 & 0x7F),
+    )
+}
+
+/// Whether one ID3v2.3/v2.4 tag at `tag_start` declares a frame body
+/// size beyond the remaining file bytes: symphonia's ID3v2 reader
+/// allocates `read_boxed_slice_exact(size)` for a parsed frame before
+/// any bounds check, so a ~4 GiB frame size aborts the process on
+/// allocation during the probe's metadata scan. The walk mirrors the
+/// reader: extended-header consumption (by version), frame-ID
+/// validation (padding stops the walk), unused-flag-bits rejection
+/// (errors before allocation), plain u32 sizes for v2.3 and syncsafe
+/// sizes for v2.4, and whole-body unsynchronisation decoding for
+/// v2.3- (< 4) header-flagged tags.
+fn id3v2_tag_frames_dangerous(bytes: &[u8], tag_start: usize) -> bool {
+    let Some(header) = bytes.get(tag_start..tag_start + 10) else {
+        return false;
+    };
+    if &header[0..3] != b"ID3" {
+        return false;
+    }
+    let major = header[3];
+    // Only v2.3/v2.4 size frames with a u32/syncsafe allocation hazard;
+    // v2.2 sizes are 24-bit (<= 16 MiB) and other versions error in the
+    // reader's header parse before any frame allocation.
+    if !(3..=4).contains(&major) {
+        return false;
+    }
+    let flags = header[5];
+    let Some(tag_size) = syncsafe32_at(header, 6) else {
+        return false;
+    };
+    let tag_body_start = tag_start + 10;
+    let tag_end = tag_body_start
+        .saturating_add(tag_size as usize)
+        .min(bytes.len());
+    let Some(raw_body) = bytes.get(tag_body_start..tag_end) else {
+        return false;
+    };
+    let unsync = flags & 0x80 != 0 && major < 4;
+    let mut decoded: Vec<u8> = Vec::new();
+    if unsync {
+        // Decode unsynchronisation exactly as symphonia's stream does:
+        // copy each byte, dropping a 0x00 that follows a 0xFF.
+        let mut i = 0usize;
+        while i < raw_body.len() {
+            let b = raw_body[i];
+            decoded.push(b);
+            i += 1;
+            if b == 0xFF && raw_body.get(i) == Some(&0) {
+                i += 1;
+            }
+        }
+    }
+    let body: &[u8] = if unsync { &decoded } else { raw_body };
+    let mut pos = 0usize;
+    if flags & 0x40 != 0 {
+        // Extended header, consumed as symphonia's readers consume it.
+        if major == 3 {
+            let Some(size_bytes) = body.get(pos..pos + 4) else {
+                return false;
+            };
+            let ext_size =
+                u32::from_be_bytes([size_bytes[0], size_bytes[1], size_bytes[2], size_bytes[3]]);
+            if !(ext_size == 6 || ext_size == 10) {
+                return false;
+            }
+            let Some(ext_flags) = body.get(pos + 4..pos + 6) else {
+                return false;
+            };
+            let mut consumed = 4 + ext_size as usize;
+            if ext_size == 10 && u16::from_be_bytes([ext_flags[0], ext_flags[1]]) & 0x8000 != 0 {
+                consumed += 4;
+            }
+            pos += consumed;
+        } else {
+            // v2.4: syncsafe size (value ignored by the reader), flag
+            // count byte (must be 1), flags byte, then the optional
+            // fields the reader consumes (update: length byte only;
+            // CRC: length byte + 4 syncsafe bytes; restrictions:
+            // length byte + 1 byte), each length-validated.
+            if syncsafe32_at(body, pos).is_none() {
+                return false;
+            }
+            pos += 4;
+            let Some(count) = body.get(pos).copied() else {
+                return false;
+            };
+            if count != 1 {
+                return false;
+            }
+            pos += 1;
+            let Some(ext_flags) = body.get(pos).copied() else {
+                return false;
+            };
+            pos += 1;
+            if ext_flags & 0x40 != 0 {
+                if body.get(pos).copied() != Some(1) {
+                    return false;
+                }
+                pos += 1;
+            }
+            if ext_flags & 0x20 != 0 {
+                if body.get(pos).copied() != Some(5) {
+                    return false;
+                }
+                pos += 5;
+            }
+            if ext_flags & 0x10 != 0 {
+                if body.get(pos).copied() != Some(1) {
+                    return false;
+                }
+                pos += 2;
+            }
+        }
+        if pos > body.len() {
+            return false;
+        }
+    }
+    while pos + 10 <= body.len() {
+        let frame = &body[pos..pos + 10];
+        let id = &frame[0..4];
+        // Invalid frame ID = padding: symphonia stops the walk.
+        if !id
+            .iter()
+            .all(|&b| b.is_ascii_digit() || (b'A'..=b'Z').contains(&b))
+        {
+            break;
+        }
+        let size: u64 = if major == 3 {
+            u64::from(u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]))
+        } else {
+            match syncsafe32_at(frame, 4) {
+                Some(s) => s,
+                None => break,
+            }
+        };
+        let frame_flags = u16::from_be_bytes([frame[8], frame[9]]);
+        let unused_mask: u16 = if major == 3 { 0x1f1f } else { 0x8fb0 };
+        if frame_flags & unused_mask != 0 {
+            break;
+        }
+        let body_start = pos + 10;
+        let remaining: u64 = if unsync {
+            (body.len() - body_start) as u64
+        } else {
+            bytes.len().saturating_sub(tag_body_start + body_start) as u64
+        };
+        if size > remaining {
+            return true;
+        }
+        match body_start.checked_add(size as usize) {
+            Some(next) if next > pos => pos = next,
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Whether any ID3v2 tag the probe would consume (chained-tag walk
+/// mirroring `id3_stripped_start`: a format marker before the tag
+/// wins and no ID3 reader runs) declares a dangerous frame size.
+fn id3v2_frames_dangerous(bytes: &[u8]) -> bool {
+    let mut start = 0usize;
+    loop {
+        if start >= bytes.len() {
+            return false;
+        }
+        let slice = &bytes[start..];
+        let Some(id3_pos) = find_id3v2_in_window(slice, PROBE_SEARCH_LIMIT) else {
+            return false;
+        };
+        if probe_window_marker(slice, id3_pos).is_some() {
+            return false;
+        }
+        let tag_len = id3v2_len_at(slice, id3_pos);
+        if tag_len == 0 {
+            return false;
+        }
+        if id3v2_tag_frames_dangerous(bytes, start + id3_pos) {
+            return true;
+        }
+        start += id3_pos + tag_len;
+    }
+}
+
 /// Pre-probe metadata-length gate for the FLAC/Vorbis metadata
 /// readers symphonia runs while probing (FLAC PICTURE/VORBIS_COMMENT
 /// blocks, Vorbis/Opus comment packets), which allocate
@@ -1184,6 +1478,9 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
 /// check. Recognition mirrors the probe (ID3-stripped start, then
 /// the container at offset 0 or within the search window).
 fn metadata_lengths_dangerous(bytes: &[u8]) -> bool {
+    if id3v2_frames_dangerous(bytes) {
+        return true;
+    }
     let start = id3_stripped_start(bytes);
     if start >= bytes.len() {
         return false;
@@ -1195,9 +1492,13 @@ fn metadata_lengths_dangerous(bytes: &[u8]) -> bool {
     if slice.starts_with(b"fLaC") {
         return flac_metadata_lengths_dangerous(slice);
     }
+    if slice.starts_with(b"RIFF") && slice.get(8..12) == Some(b"WAVE") {
+        return wav_list_info_lengths_dangerous(slice);
+    }
     match probe_window_marker(slice, PROBE_SEARCH_LIMIT) {
         Some((offset, ProbeKind::Flac)) => flac_metadata_lengths_dangerous(&slice[offset..]),
         Some((offset, ProbeKind::Ogg)) => ogg_metadata_lengths_dangerous(&slice[offset..]),
+        Some((offset, ProbeKind::Wav)) => wav_list_info_lengths_dangerous(&slice[offset..]),
         _ => false,
     }
 }
@@ -1288,7 +1589,12 @@ fn ogg_packet_declares_zero_rate(packet: &[u8]) -> bool {
             .any(|&rate| rate == 0);
     }
     if packet.starts_with(b"\x7FFLAC") {
-        return flac_streaminfo_rates(packet, 5)
+        // Legacy identification packet layout: 0x7F + "FLAC" (5) +
+        // major/minor version (2) + header-packet count (2) + native
+        // "fLaC" signature (4) — the first metadata block header sits
+        // at offset 13, not 5 (starting at 5 misreads the version and
+        // count bytes as a block header and misses a rate-0 STREAMINFO).
+        return flac_streaminfo_rates(packet, 13)
             .iter()
             .any(|&rate| rate == 0);
     }
@@ -4005,6 +4311,123 @@ mod tests {
             decoded_size_bound(&crafted),
             1_000_000 * 8 + aiff.len() as u64
         );
+    }
+
+    #[test]
+    fn round27_metadata_gates_wav_id3_opustags_and_legacy_flac() {
+        // WAV LIST/INFO: inner chunk length beyond the file's remaining
+        // bytes (symphonia allocates vec![0; len] per INFO value).
+        let wav = |inner_len: u32, inner_data: &[u8]| -> Vec<u8> {
+            let mut v = b"RIFF".to_vec();
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(b"WAVE");
+            let list_len = 4 + 8 + inner_data.len() as u32;
+            v.extend_from_slice(b"LIST");
+            v.extend_from_slice(&list_len.to_le_bytes());
+            v.extend_from_slice(b"INFO");
+            v.extend_from_slice(b"INAM");
+            v.extend_from_slice(&inner_len.to_le_bytes());
+            v.extend_from_slice(inner_data);
+            v
+        };
+        assert!(metadata_lengths_dangerous(&wav(0xFFFF_FFF0, b"test")));
+        assert!(!metadata_lengths_dangerous(&wav(4, b"test")));
+        // ID3v2.3 plain u32 frame size and v2.4 syncsafe frame size:
+        // both beyond the file's remaining bytes are dangerous; an
+        // in-file frame is not.
+        let id3 = |major: u8, frame_size_field: [u8; 4]| -> Vec<u8> {
+            let mut body = b"TIT2".to_vec();
+            body.extend_from_slice(&frame_size_field);
+            body.extend_from_slice(&[0, 0]); // frame flags
+            body.extend_from_slice(b"data");
+            let tag_size = body.len();
+            let mut v = b"ID3".to_vec();
+            v.push(major);
+            v.push(0);
+            v.push(0);
+            v.push(((tag_size >> 21) & 0x7F) as u8);
+            v.push(((tag_size >> 14) & 0x7F) as u8);
+            v.push(((tag_size >> 7) & 0x7F) as u8);
+            v.push((tag_size & 0x7F) as u8);
+            v.extend_from_slice(&body);
+            v.extend_from_slice(b"\xFF\xFB\x90\x00"); // trailing mp3-ish bytes
+            v
+        };
+        assert!(metadata_lengths_dangerous(&id3(
+            3,
+            0xF000_0000u32.to_be_bytes()
+        )));
+        assert!(!metadata_lengths_dangerous(&id3(3, 4u32.to_be_bytes())));
+        assert!(metadata_lengths_dangerous(&id3(
+            4,
+            [0x7F, 0x7F, 0x7F, 0x7F]
+        )));
+        assert!(!metadata_lengths_dangerous(&id3(4, [0, 0, 0, 4])));
+        // OpusTags packet: huge vendor/comment lengths are dangerous;
+        // an empty comment packet is not.
+        let opus_huge = {
+            let mut pkt = b"OpusTags".to_vec();
+            pkt.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            pkt
+        };
+        assert!(ogg_packet_metadata_dangerous(&opus_huge, opus_huge.len()));
+        let opus_empty = {
+            let mut pkt = b"OpusTags".to_vec();
+            pkt.extend_from_slice(&[0u8; 8]); // vendor len 0, comment count 0
+            pkt
+        };
+        assert!(!ogg_packet_metadata_dangerous(
+            &opus_empty,
+            opus_empty.len()
+        ));
+        // Bare OggFLAC metadata-block packets (type 4 comment / type 6
+        // picture): inner u32 lengths beyond the remaining file.
+        let bare_comment = {
+            let mut pkt = vec![0x04u8, 0, 0, 12];
+            pkt.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            pkt.extend_from_slice(&[0u8; 8]);
+            pkt
+        };
+        assert!(ogg_packet_metadata_dangerous(
+            &bare_comment,
+            bare_comment.len()
+        ));
+        let bare_picture = {
+            let mut pkt = vec![0x06u8, 0, 0, 12];
+            pkt.extend_from_slice(&3u32.to_be_bytes()); // picture type
+            pkt.extend_from_slice(&0xFFFF_FFF0u32.to_be_bytes()); // mime length
+            pkt.extend_from_slice(&[0u8; 4]);
+            pkt
+        };
+        assert!(ogg_packet_metadata_dangerous(
+            &bare_picture,
+            bare_picture.len()
+        ));
+        // Legacy `\x7FFLAC` identification: STREAMINFO block header at
+        // offset 13 — a rate-0 STREAMINFO there is detected (and a
+        // following type-4 block in the same packet is length-gated).
+        let legacy = |rate_hi: u8| -> Vec<u8> {
+            let mut pkt = vec![0x7Fu8];
+            pkt.extend_from_slice(b"FLAC");
+            pkt.extend_from_slice(&[1, 0]); // major/minor
+            pkt.extend_from_slice(&0u16.to_be_bytes()); // header packet count
+            pkt.extend_from_slice(b"fLaC");
+            pkt.extend_from_slice(&[0x00, 0, 0, 34]); // STREAMINFO block header
+            let mut streaminfo = vec![0u8; 34];
+            streaminfo[10] = rate_hi; // sample-rate field @10..13
+            pkt.extend_from_slice(&streaminfo);
+            pkt
+        };
+        assert!(ogg_packet_declares_zero_rate(&legacy(0)));
+        assert!(!ogg_packet_declares_zero_rate(&legacy(0x0A)));
+        let mut legacy_comment = legacy(0x0A);
+        legacy_comment.extend_from_slice(&[0x04, 0, 0, 8]);
+        legacy_comment.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        legacy_comment.extend_from_slice(&[0u8; 4]);
+        assert!(ogg_packet_metadata_dangerous(
+            &legacy_comment,
+            legacy_comment.len()
+        ));
     }
 
     #[test]

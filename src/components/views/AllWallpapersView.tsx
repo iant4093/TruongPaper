@@ -667,9 +667,50 @@ export const AllWallpapersView: React.FC<{
       // proves nothing: consult the pointerdown/focus had-focus records
       // for THIS card instead (set by the tracker above on the press).
       || (downloadCardHadFocusRef.current && focusedDownloadIdRef.current === workshopId);
+    if (insideCard) {
+      // Establish the had-focus record at click time (activeElement inside
+      // the card is ground truth even when a stray wheel-away had cleared
+      // the record): the away trackers clear it again on any move away
+      // between this click and the recovery frame below, which is what
+      // lets the rAF recheck distinguish a normal unmount-drop (record
+      // survives — the unmount handler only clears the focused id) from
+      // a deliberate away move after the click.
+      downloadCardHadFocusRef.current = true;
+      focusedDownloadIdRef.current = workshopId;
+    }
     dismissDownload(workshopId);
     if (insideCard) requestAnimationFrame(() => {
-      if (document.activeElement === document.body) searchRef.current?.focus();
+      if (document.activeElement !== document.body) return;
+      // Recheck the away/had-focus records AT FRAME TIME, like the sibling
+      // recoveries (recoverDownloadFocus above): an away move between the
+      // click and this frame (pointer/wheel/touch/scroll/keyboard/focusin
+      // outside the cards) cleared the had-focus record and/or set this
+      // download's away entry — focusing search now would steal focus
+      // back from wherever the user went.
+      if (!downloadCardHadFocusRef.current) return;
+      if (downloadAwayByIdRef.current.get(workshopId)) return;
+      // Same focused-id / other-in-flight guard as recoverDownloadFocus:
+      // a settle for the dismissed card must not steal focus while the
+      // user is mid-flight on another card. A focused id whose card is no
+      // longer mounted is stale (the unmount handler normally clears it)
+      // and does not block.
+      let focusedId = focusedDownloadIdRef.current;
+      if (focusedId && focusedId !== workshopId) {
+        const downloadsNow = useAppStore.getState().downloadsById;
+        const escaped = focusedId.replace(/["\\]/g, '\\$&');
+        if (!downloadsNow[focusedId] || downloadsNow[focusedId].state === 'completed'
+          || !document.querySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
+          focusedDownloadIdRef.current = null;
+          focusedId = null;
+        }
+      }
+      if (focusedId && focusedId !== workshopId
+        && downloadInFlightRef.current.has(focusedId)
+        && !downloadAwayByIdRef.current.get(focusedId)) return;
+      for (const other of downloadInFlightRef.current) {
+        if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) return;
+      }
+      searchRef.current?.focus();
     });
   }, [dismissDownload]);
   // Live card-element refresh from the event target: a virtualized remount

@@ -408,6 +408,43 @@ fn sanitize_unpaired_surrogates(text: &str) -> String {
     out
 }
 
+/// Maximum bracket nesting depth of a JSON text fragment outside
+/// strings (scalar fragments are depth 0), counted like the parser's
+/// `enter` steps. Used to check a salvaged member's depth in its
+/// assembled document without the probe wrapper's extra levels.
+fn json_value_depth(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for b in text.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+            }
+            b'[' | b'{' => {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    max_depth
+}
+
 /// Assembles a document from the top-level members of `json` whose own
 /// value parses (in assembled shape), dropping the rest — the member-drop
 /// salvage of the typed scene parser. Duplicate keys account by decoded
@@ -437,8 +474,17 @@ fn salvage_top_level_members(json: &str) -> Option<Value> {
         // a member carrying one, while this parser keeps it as U+FFFD.
         let clean_key = sanitize_unpaired_surrogates(key);
         let clean_raw = sanitize_unpaired_surrogates(raw);
-        let wrapped = format!("[{{{clean_key}:{clean_raw}}}]");
-        if Value::parse(&wrapped).is_ok() {
+        // Probe the raw value alone (plus the key), then check the
+        // assembled depth separately: wrapping in `[{key:raw}]` added
+        // two enclosing levels, so a member whose assembled depth is
+        // exactly `MAX_DEPTH` (127) read as 129-ish to the probe and
+        // was dropped despite fitting the assembled document. The
+        // assembled document adds one level (the outer object) over
+        // the value's own nesting.
+        let probe_ok = Value::parse(&clean_raw).is_ok()
+            && Value::parse(&clean_key).is_ok()
+            && json_value_depth(&clean_raw) + 1 <= MAX_DEPTH;
+        if probe_ok {
             if !first {
                 kept.push(',');
             }
@@ -980,6 +1026,25 @@ mod tests {
         assert!(v.get("bad").is_none());
         let v = Value::parse_scene_lenient(&format!("\u{FEFF}{src}")).unwrap();
         assert!(v.get("camera").is_some());
+    }
+
+    #[test]
+    fn lenient_salvage_probe_accounts_for_assembled_depth() {
+        // Raw value nested 126 deep assembles to exactly MAX_DEPTH
+        // (127 with the outer object): the old `[{key:raw}]` probe
+        // added two more levels and dropped the member.
+        let deep126 = "[".repeat(126) + &"]".repeat(126);
+        let src = format!(r#"{{"deep":{deep126},"b":1}}"#);
+        let v = Value::parse_scene_lenient(&src).unwrap();
+        assert!(v.get("deep").is_some(), "126-deep member must be kept");
+        assert_eq!(v.get("b").and_then(Value::as_i64), Some(1));
+        // One level deeper does not fit the assembled document: the
+        // member drops, but its siblings survive the salvage.
+        let deep127 = "[".repeat(127) + &"]".repeat(127);
+        let src = format!(r#"{{"bad":{deep127},"b":1}}"#);
+        let v = Value::parse_scene_lenient(&src).unwrap();
+        assert!(v.get("bad").is_none());
+        assert_eq!(v.get("b").and_then(Value::as_i64), Some(1));
     }
 
     #[test]

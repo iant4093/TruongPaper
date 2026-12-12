@@ -370,17 +370,15 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // Parked-draft seed (see parkedPlaylistDrafts above), consumed ONCE at
   // mount: the park is deleted whatever the outcome, so a lingering park
   // can never reseed edits that were later discarded (Undo / save /
-  // playlist switch) on a subsequent remount. A park reseeds only when it
-  // is genuinely dirty against BOTH its own edit base and the current
-  // store copy: a clean park (draft == baseJson) is just the old stored
-  // copy, and a stale base (the playlist changed while away) means those
-  // edits were superseded elsewhere — seeding either would resurrect a
-  // phantom-dirty draft over the current copy.
+  // playlist switch) on a subsequent remount. A park reseeds when it is
+  // genuinely dirty against its own edit base, EVEN IF the store copy
+  // changed while away (stale base): the parked base is kept, so the
+  // changed-elsewhere save guard still blocks overwriting the new copy.
+  // Only a clean park (draft == baseJson) is just the old stored copy.
   const parkedAtMount = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
   const parkSeed: { draft: Playlist; baseJson: string; stash: PlaylistModeStash | null } | null = (() => {
     if (!parkedAtMount || parkedAtMount.draft.playlistId !== playlist.playlistId) return null;
     if (JSON.stringify(parkedAtMount.draft) === parkedAtMount.baseJson) return null;
-    if (parkedAtMount.baseJson !== JSON.stringify(playlist)) return null;
     return { draft: parkedAtMount.draft, baseJson: parkedAtMount.baseJson, stash: parkedAtMount.stash ?? null };
   })();
   // Consume the park once this mount commits (not during render, so a
@@ -419,10 +417,14 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // landed (double-advance), while a never-settling invoke would leak the
   // registry claim forever — hence the 8s failsafe release.
   const nextClaimRef = useRef<{ monitorId: string; token: number; itemId: string | null; timer: ReturnType<typeof setTimeout> | null } | null>(null);
+  const nextAttemptRef = useRef(0);
   const releaseNextClaim = (expectedToken?: number): void => {
     const claim = nextClaimRef.current;
     if (!claim) return;
     if (expectedToken !== undefined && claim.token !== expectedToken) return;
+    // Invalidate any still-in-flight invoke's catch: after a release
+    // (failsafe / item change / unmount) its rejection is stale.
+    nextAttemptRef.current += 1;
     nextClaimRef.current = null;
     if (claim.timer) clearTimeout(claim.timer);
     endPlaybackNext(claim.monitorId, claim.token);
@@ -436,6 +438,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const itemId = m.activeWallpaperId ?? currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).photo?.id ?? null;
     if (itemId !== claim.itemId) releaseNextClaim(claim.token);
   }), []);
+  // Release this surface's Next claim on unmount: a selection switch unmounts
+  // the panel AND this subscription, so without this the claim (and every
+  // other surface's Next for the monitor) is held until the failsafe.
+  useEffect(() => () => { releaseNextClaim(); }, []);
   // Shared busy registry (Playlists view save/import/delete): subscribing
   // disables this panel's editor/Save/Undo/Delete while any of them is in
   // flight.
@@ -884,8 +890,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
             };
             nextClaimRef.current = claimInfo;
             claimInfo.timer = setTimeout(() => releaseNextClaim(claim), 8000);
+            const attempt = ++nextAttemptRef.current;
             playbackNext(monitorId)
               .catch((e) => {
+                // Stale-reject guard (PlaybackBar parity): the failsafe or a
+                // newer Next superseded this attempt — never toast over it.
+                if (attempt !== nextAttemptRef.current) return;
+                if (nextClaimRef.current?.token !== claim) return;
                 toast.error(e, 'Could not go to the next one');
                 // A rejected advance will not change the item: release now
                 // instead of holding the claim until the failsafe.

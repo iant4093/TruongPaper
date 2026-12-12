@@ -668,6 +668,18 @@ impl Tiff<'_> {
         })
     }
 
+    /// Signed counterpart of [`Self::u32`] for SRATIONAL (type 10) fields,
+    /// whose numerator and denominator are `i32`, not `u32`.
+    fn i32(&self, at: usize) -> Option<i32> {
+        let b = self.data.get(at..at + 4)?;
+        let b = [b[0], b[1], b[2], b[3]];
+        Some(if self.le {
+            i32::from_le_bytes(b)
+        } else {
+            i32::from_be_bytes(b)
+        })
+    }
+
     /// `(tag, type, count, entry offset)` of every entry in the IFD at `ifd`.
     fn entries(&self, ifd: usize) -> Vec<(u16, u16, u32, usize)> {
         let Some(n) = self.u16(ifd) else {
@@ -734,6 +746,16 @@ impl Tiff<'_> {
             return None;
         }
         let at = self.value_at(typ, count, entry)?;
+        if typ == 10 {
+            // SRATIONAL: both halves are signed. Reading them as `u32` turns
+            // a negative numerator into a huge positive (e.g. -1/125s exposure
+            // becomes ~34 million seconds), so read the `i32` pair and reject
+            // any negative component — a negative exposure/f-number/focal
+            // length is invalid here, like the other rejected rationals
+            // (zero denominator, zero count) rather than a downstream value.
+            let (n, d) = (self.i32(at)?, self.i32(at + 4)?);
+            return (n >= 0 && d > 0).then_some((n as u32, d as u32));
+        }
         let (n, d) = (self.u32(at)?, self.u32(at + 4)?);
         (d != 0).then_some((n, d))
     }
@@ -876,6 +898,51 @@ pub(crate) mod tests {
         assert_eq!(tiff.rational(5, 0, 10), None);
         assert_eq!(tiff.integer(4, 0, 10), None);
         assert_eq!(tiff.integer(3, 0, 10), None);
+    }
+
+    #[test]
+    fn srational_negative_components_are_rejected_not_read_as_huge() {
+        // Entry at 10 (12 bytes: tag/type/count/value); its value field at 18
+        // points at the rational pair at 30. SRATIONAL (type 10) halves are
+        // signed: -1 must not read back as a huge u32 numerator.
+        let mut data = vec![0u8; 64];
+        data[18..22].copy_from_slice(&30u32.to_le_bytes());
+        let pair = |data: &mut Vec<u8>, n: i32, d: i32| {
+            data[30..34].copy_from_slice(&n.to_le_bytes());
+            data[34..38].copy_from_slice(&d.to_le_bytes());
+        };
+        pair(&mut data, -1, 125);
+        let tiff = Tiff {
+            data: &data,
+            le: true,
+        };
+        assert_eq!(tiff.rational_pair(10, 1, 10), None);
+        assert_eq!(tiff.rational(10, 1, 10), None);
+        drop(tiff);
+        pair(&mut data, 1, -125);
+        let tiff = Tiff {
+            data: &data,
+            le: true,
+        };
+        assert_eq!(tiff.rational_pair(10, 1, 10), None);
+        drop(tiff);
+        pair(&mut data, 1, 0);
+        let tiff = Tiff {
+            data: &data,
+            le: true,
+        };
+        assert_eq!(tiff.rational_pair(10, 1, 10), None);
+        drop(tiff);
+        // A positive SRATIONAL still reads exactly.
+        pair(&mut data, 1, 125);
+        let tiff = Tiff {
+            data: &data,
+            le: true,
+        };
+        assert_eq!(tiff.rational_pair(10, 1, 10), Some((1, 125)));
+        assert_eq!(tiff.rational(10, 1, 10), Some(1.0 / 125.0));
+        // Unsigned RATIONAL (type 5) at the same bytes is unaffected.
+        assert_eq!(tiff.rational_pair(5, 1, 10), Some((1, 125)));
     }
 
     #[test]

@@ -1457,6 +1457,36 @@ describe('<SteamAuthModal />', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
+  it('round-27 #23 same-tab re-click: clicking the ACTIVE password tab keeps its error (round-26 guard)', async () => {
+    invokeMock.mockImplementationOnce(async () => { throw new Error('bad password'); });
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+    fireEvent.click(screen.getByText('Username and code'));
+    fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+    fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'wrong' } });
+    await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('bad password');
+    // Re-click the ACTIVE tab: only an actual tab CHANGE clears the shared
+    // error — the guard (next === tab → return) must leave this tab's own
+    // error standing. Deleting the guard clears it here.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Username and code' })); });
+    expect(useAppStore.getState().steamAuthError).toBe('bad password');
+    expect(screen.getByRole('alert').textContent).toContain('bad password');
+    // Still on the password tab (fields intact), so the error stays scoped here.
+    expect((screen.getByPlaceholderText('Steam Username') as HTMLInputElement).value).toBe('ian');
+  });
+
+  it('round-27 #23 twin: clicking the ACTIVE QR tab keeps its error', async () => {
+    invokeMock.mockImplementationOnce(async () => { throw new Error('QR session expired'); });
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('QR session expired');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Steam app (QR)' })); });
+    expect(useAppStore.getState().steamAuthError).toBe('QR session expired');
+    expect(screen.getByRole('alert').textContent).toContain('QR session expired');
+  });
+
   it('switch-tab-after-error: a QR failure error is gone after switching to the password tab', async () => {
     invokeMock.mockImplementationOnce(async () => { throw new Error('QR session expired'); });
     await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });

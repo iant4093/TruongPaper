@@ -122,6 +122,22 @@ where
             return bound_value_or_depth(inner, fallback, depth + 1);
         }
     }
+    // A single-key `{"value": …}` wrapper unwraps BEFORE conversion,
+    // regardless of `T`: for `T = Value` the conversion below would
+    // otherwise succeed verbatim and keep the wrapper as data, while
+    // every other resolution path (`unbound`, `resolve_json_binding`)
+    // unwraps value layers to the authored value. Multi-key objects
+    // keep the failure-path unwrap below, so a legitimately
+    // Value-typed `{"value": …, "other": …}` object is untouched.
+    if depth < 32 {
+        if let Some(obj) = value.as_object() {
+            if obj.len() == 1 {
+                if let Some(inner) = obj.get("value") {
+                    return bound_value_or_depth(inner, fallback, depth + 1);
+                }
+            }
+        }
+    }
     match serde_json::from_value::<T>(value.clone()) {
         Ok(v) if !is_nonfinite_poison(&v, value) => v,
         _ => {
@@ -159,6 +175,18 @@ where
     if depth < 32 {
         if let Some(inner) = binding_authored_value(value) {
             return authored_convertible(inner, depth + 1);
+        }
+    }
+    // Single-key `{"value": …}` unwrap before conversion, mirroring
+    // `bound_value_or_depth` (for `T = Value`, conversion alone would
+    // keep the wrapper verbatim).
+    if depth < 32 {
+        if let Some(obj) = value.as_object() {
+            if obj.len() == 1 {
+                if let Some(inner) = obj.get("value") {
+                    return authored_convertible(inner, depth + 1);
+                }
+            }
         }
     }
     match serde_json::from_value::<T>(value.clone()) {
@@ -639,11 +667,13 @@ pub fn parse_vec4_or(raw: &str, default: Vec4) -> Vec4 {
     Vec4::from_array(fill_components(raw, default.to_array()))
 }
 
-/// Strips a single leading U+FEFF (byte-order mark): scene/effect/material/
-/// model/project files are commonly written with a BOM by Windows editors,
-/// and serde_json rejects it at the very first token.
+/// Strips leading U+FEFF byte-order marks (repeatedly — a double BOM
+/// is accepted just like the renderer's twice-stripped parse):
+/// scene/effect/material/model/project files are commonly written with
+/// a BOM by Windows editors, and serde_json rejects it at the very
+/// first token.
 fn strip_bom(json: &str) -> &str {
-    json.strip_prefix('\u{FEFF}').unwrap_or(json)
+    json.trim_start_matches('\u{FEFF}')
 }
 
 /// Replaces numeric literals outside strings whose magnitude overflows f64
@@ -953,7 +983,52 @@ where
                             // object), which would then poison the whole
                             // assembled parse and lose every survivor.
                             let wrapped = format!("[{{{key}:{raw}}}]");
-                            if serde_json::from_str::<serde_json::Value>(&wrapped).is_ok() {
+                            // Depth retry: the wrapped probe adds two
+                            // container levels (array + member object),
+                            // so a legal deep member fails it on
+                            // serde_json's recursion limit alone and
+                            // would be dropped. When the wrapped probe
+                            // fails but the raw span parses alone, the
+                            // key is a valid JSON string, and the
+                            // assembled depth (root object + raw depth)
+                            // is within the limit (<= 127: an assembled
+                            // depth of 128 already trips the parser),
+                            // keep the member — the final assembled
+                            // parse re-judges it.
+                            let raw_depth = {
+                                let mut depth = 0usize;
+                                let mut max_depth = 0usize;
+                                let mut in_str = false;
+                                let mut escaped = false;
+                                for b in raw.bytes() {
+                                    if in_str {
+                                        if escaped {
+                                            escaped = false;
+                                        } else if b == b'\\' {
+                                            escaped = true;
+                                        } else if b == b'"' {
+                                            in_str = false;
+                                        }
+                                        continue;
+                                    }
+                                    match b {
+                                        b'"' => in_str = true,
+                                        b'{' | b'[' => {
+                                            depth += 1;
+                                            max_depth = max_depth.max(depth);
+                                        }
+                                        b'}' | b']' => depth = depth.saturating_sub(1),
+                                        _ => {}
+                                    }
+                                }
+                                max_depth
+                            };
+                            let keep_member = serde_json::from_str::<serde_json::Value>(&wrapped)
+                                .is_ok()
+                                || (serde_json::from_str::<String>(key).is_ok()
+                                    && raw_depth + 1 <= 127
+                                    && serde_json::from_str::<serde_json::Value>(raw).is_ok());
+                            if keep_member {
                                 if !first {
                                     kept.push(',');
                                 }
@@ -2566,6 +2641,54 @@ mod tests {
         assert!(props["b"]
             .as_f64()
             .is_some_and(|v| v.is_finite() && v < 0.0));
+    }
+
+    #[test]
+    fn round27_value_wrapper_bom_and_salvage_depth_cases() {
+        // Single-key `{"value": …}` unwraps before conversion even for
+        // T = Value (where conversion alone would keep it verbatim);
+        // multi-key objects are legitimately Value-typed and untouched.
+        let wrapped = json!({"value": {"value": 42}});
+        assert_eq!(
+            bound_value_or::<serde_json::Value, _>(&wrapped, || json!("fallback")),
+            json!(42)
+        );
+        assert_eq!(
+            authored_convertible::<serde_json::Value>(&json!({"value": [1, 2]}), 0),
+            Some(json!([1, 2]))
+        );
+        let multi = json!({"value": 1, "other": 2});
+        assert_eq!(
+            bound_value_or::<serde_json::Value, _>(&multi, || json!("fallback")),
+            multi
+        );
+        assert_eq!(
+            bound_value_or::<f32, _>(&json!({"value": 2.5}), || 0.0),
+            2.5
+        );
+        // Double BOM strips repeatedly, like the renderer's parse.
+        let bom = '\u{FEFF}';
+        let scene = parse_scene_json(&format!(
+            "{bom}{bom}{{\"camera\": {{\"center\": \"1 2 3\"}}}}"
+        ))
+        .unwrap();
+        assert_eq!(scene.camera.center, "1 2 3");
+        // Salvage depth accounting: a legal deep member (assembled
+        // depth 127) survives the wrapped probe's extra two levels,
+        // while a member at assembled depth 128 is dropped and
+        // siblings keep.
+        let deep126 = "[".repeat(126) + "1" + &"]".repeat(126);
+        let text = format!("{{\"deep\": {deep126}, \"bad\": }}");
+        let value = parse_value_first::<serde_json::Value>(&text)
+            .expect("127-deep assembled member salvages");
+        let expected: serde_json::Value = serde_json::from_str(&deep126).unwrap();
+        assert_eq!(value["deep"], expected);
+        let deep127 = "[".repeat(127) + "1" + &"]".repeat(127);
+        let text = format!("{{\"deep\": {deep127}, \"ok\": 1, \"bad\": }}");
+        let value = parse_value_first::<serde_json::Value>(&text)
+            .expect("128-deep assembled member drops only");
+        assert!(!value.as_object().unwrap().contains_key("deep"));
+        assert_eq!(value["ok"], json!(1));
     }
 
     #[test]

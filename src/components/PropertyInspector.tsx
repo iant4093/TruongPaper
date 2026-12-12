@@ -534,6 +534,62 @@ export function evaluatePropertyCondition(
   const MAX_DEPTH = 32;
   const MAX_STEPS = 4096;
   let steps = 0;
+  // Materialization budget: EVERY string-producing member/arithmetic op is
+  // charged proportionally to the length it produces BEFORE it runs (split /
+  // join / replace / case / trim / '+' concat), and total materialized chars
+  // are capped — chained `.split('').join('aa')` or `replace(x, "$'")` must
+  // fail open (PARSE_FAILURE) instead of exponentially materializing strings.
+  let materialized = 0;
+  const MAX_MATERIALIZED = MAX_STEPS * 1024;
+  const chargeProduced = (producedLength: number): boolean => {
+    const len = Number.isFinite(producedLength) && producedLength > 0 ? producedLength : 0;
+    materialized += len;
+    steps += Math.max(1, Math.ceil(len / 1024));
+    return materialized <= MAX_MATERIALIZED && steps <= MAX_STEPS;
+  };
+  const chargeScan = (inputLength: number): boolean => {
+    steps += Math.max(1, Math.ceil((Number.isFinite(inputLength) && inputLength > 0 ? inputLength : 0) / 1024));
+    return steps <= MAX_STEPS;
+  };
+  const arrayJoinLength = (arr: readonly unknown[], sepLen = 1): number =>
+    arr.reduce<number>((sum, v) => sum + String(v).length, 0) + sepLen * Math.max(0, arr.length - 1);
+  const expandReplaceLength = (replacement: string, matchLen: number, prefixLen: number, suffixLen: number): number => {
+    let out = 0;
+    for (let i = 0; i < replacement.length; i += 1) {
+      if (replacement[i] !== '$' || i + 1 >= replacement.length) { out += 1; continue; }
+      const next = replacement[i + 1];
+      if (next === '$') { out += 1; i += 1; }
+      else if (next === '&') { out += matchLen; i += 1; }
+      else if (next === '`') { out += prefixLen; i += 1; }
+      else if (next === "'") { out += suffixLen; i += 1; }
+      else { out += 1; }
+    }
+    return out;
+  };
+  // Exact produced length for String.replace with a STRING pattern (no
+  // captures: $n stays literal), computed arithmetically with early exit
+  // past the cap so "$'"-style expansion never materializes first.
+  const estimateReplaceLength = (haystack: string, pattern: string, replacement: string): number => {
+    if (pattern === '') {
+      let total = haystack.length;
+      for (let pos = 0; pos <= haystack.length; pos += 1) {
+        total += expandReplaceLength(replacement, 0, pos, haystack.length - pos);
+        if (total > MAX_MATERIALIZED) return total;
+      }
+      return total;
+    }
+    let total = haystack.length;
+    let from = 0;
+    while (from <= haystack.length) {
+      const at = haystack.indexOf(pattern, from);
+      if (at < 0) break;
+      total -= pattern.length;
+      total += expandReplaceLength(replacement, pattern.length, at, haystack.length - (at + pattern.length));
+      if (total > MAX_MATERIALIZED) return total;
+      from = at + pattern.length;
+    }
+    return total;
+  };
   // Whether the most recently parsed operand was a bare unary expression
   // (!x, -x, +x, ~x — not parenthesized): `**` rejects a unary left operand
   // in JS (`-2 ** 2` is a SyntaxError), so parsePower fails open on it.
@@ -598,10 +654,13 @@ export function evaluatePropertyCondition(
       const numArg = (i: number): number | undefined => (i >= args.length || args[i] === undefined ? undefined : Number(args[i]));
       if (member === 'join') {
         if (!Array.isArray(value)) return PARSE_FAILURE;
-        value = value.join(args[0] === undefined ? undefined : jsArg(0));
+        const sep = args[0] === undefined ? ',' : jsArg(0);
+        if (!chargeProduced(arrayJoinLength(value, sep.length))) return PARSE_FAILURE;
+        value = value.join(args[0] === undefined ? undefined : sep);
         continue;
       }
       if (Array.isArray(value) && (member === 'indexOf' || member === 'includes')) {
+        if (!chargeScan(value.length)) return PARSE_FAILURE;
         value = member === 'indexOf'
           ? value.indexOf(args[0] as unknown as string, numArg(1))
           : value.includes(args[0] as unknown as string, numArg(1));
@@ -612,24 +671,36 @@ export function evaluatePropertyCondition(
       // instead of silently stringifying the array.
       if (Array.isArray(value)) return PARSE_FAILURE;
       const haystack = value === undefined || value === null ? '' : String(value);
-      // Charge the step budget for case conversion, length-scaled: these
-      // iterations never pass through a parse entry (the only other step
-      // charges), so repeated `.toUpperCase().toLowerCase()` over a long
-      // string re-copied it per repetition, per render, unbounded. Each
-      // charge approximates ~1KB of copying actually performed.
-      if (member === 'toLowerCase' || member === 'toUpperCase') {
-        steps += Math.max(1, Math.ceil(haystack.length / 1024));
-        if (steps > MAX_STEPS) return PARSE_FAILURE;
+      // Charge by produced length BEFORE running: these iterations never
+      // pass through a parse entry, so chained split/join/replace/concat
+      // over a long string re-copied (or exponentially grew) it per render,
+      // unbounded. Each charge approximates ~1KB of copying actually done.
+      if (member === 'split') {
+        const limit = numArg(1);
+        const estParts = limit !== undefined && Number.isFinite(limit) && limit >= 0
+          ? Math.min(Math.floor(limit), haystack.length + 1) : haystack.length + 1;
+        if (!chargeProduced(haystack.length + estParts)) return PARSE_FAILURE;
+        value = haystack.split(args[0] as unknown as string, limit);
+        continue;
       }
+      if (member === 'replace') {
+        if (!chargeProduced(estimateReplaceLength(haystack, jsArg(0), jsArg(1)))) return PARSE_FAILURE;
+        value = haystack.replace(jsArg(0), jsArg(1));
+        continue;
+      }
+      if (member === 'toLowerCase' || member === 'toUpperCase' || member === 'trim') {
+        if (!chargeProduced(haystack.length)) return PARSE_FAILURE;
+        value = member === 'toLowerCase' ? haystack.toLowerCase()
+          : member === 'toUpperCase' ? haystack.toUpperCase() : haystack.trim();
+        continue;
+      }
+      // startsWith/endsWith/includes/indexOf produce no string, but the scan
+      // reads the whole input: charge it against the step budget.
+      if (!chargeScan(haystack.length + jsArg(0).length)) return PARSE_FAILURE;
       value = member === 'startsWith' ? haystack.startsWith(jsArg(0), numArg(1))
         : member === 'endsWith' ? haystack.endsWith(jsArg(0), numArg(1))
           : member === 'indexOf' ? haystack.indexOf(jsArg(0), numArg(1))
-            : member === 'split' ? haystack.split(args[0] as unknown as string, numArg(1))
-              : member === 'replace' ? haystack.replace(jsArg(0), jsArg(1))
-                : member === 'toLowerCase' ? haystack.toLowerCase()
-                  : member === 'toUpperCase' ? haystack.toUpperCase()
-                    : member === 'trim' ? haystack.trim()
-                      : haystack.includes(jsArg(0), numArg(1));
+            : haystack.includes(jsArg(0), numArg(1));
     }
     return value;
   };
@@ -694,6 +765,22 @@ export function evaluatePropertyCondition(
   // * / %, + -, shifts, &, ^, |. Comparison operands are these expressions,
   // so `a.value + 1 == 2` and `a.value * 2 > 3` parse as values, while a
   // bare arithmetic expression booleanizes at the primary level as before.
+  // '+' string concatenation (incl. array join(',') coercion) materializes a
+  // new string: charge its exact produced length before computing it.
+  const applyArithCharged = (op: string, lhs: ConditionValue, rhs: ConditionValue): ConditionValue | typeof PARSE_FAILURE => {
+    if (op === '+') {
+      let produced: number | null = null;
+      if (Array.isArray(lhs) || Array.isArray(rhs)) {
+        const lenOf = (v: ConditionValue): number => (Array.isArray(v) ? arrayJoinLength(v, 1) : String(v).length);
+        produced = lenOf(lhs) + lenOf(rhs);
+      } else if ((typeof lhs === 'string' || typeof rhs === 'string')
+        && (Number.isNaN(conditionNumber(lhs)) || Number.isNaN(conditionNumber(rhs)))) {
+        produced = String(lhs).length + String(rhs).length;
+      }
+      if (produced !== null && !chargeProduced(produced)) return PARSE_FAILURE;
+    }
+    return applyArithmetic(op, lhs, rhs);
+  };
   type ArithParseFn = (depth?: number) => ConditionValue | typeof PARSE_FAILURE;
   const parsePower: ArithParseFn = (depth = 0) => {
     const left = parseOperand(depth);
@@ -718,7 +805,9 @@ export function evaluatePropertyCondition(
       pos += 1;
       const rhs = next(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
-      lhs = applyArithmetic(op, lhs, rhs);
+      const merged = applyArithCharged(op, lhs, rhs);
+      if (merged === PARSE_FAILURE) return PARSE_FAILURE;
+      lhs = merged;
     }
     return lhs;
   };
@@ -739,6 +828,10 @@ export function evaluatePropertyCondition(
       pos += 1;
       const rhs = parseShift(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
+      if (Array.isArray(lhs) || Array.isArray(rhs)) {
+        const est = (Array.isArray(lhs) ? arrayJoinLength(lhs, 1) : 0) + (Array.isArray(rhs) ? arrayJoinLength(rhs, 1) : 0);
+        if (est > 0 && !chargeProduced(est)) return PARSE_FAILURE;
+      }
       const rel = conditionRelational(op, lhs, rhs);
       if (rel === null) return PARSE_FAILURE;
       lhs = rel;
@@ -753,6 +846,12 @@ export function evaluatePropertyCondition(
       pos += 1;
       const rhs = parseRelationalValue(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
+      if (op === '==' || op === '!=') {
+        if (Array.isArray(lhs) || Array.isArray(rhs)) {
+          const est = (Array.isArray(lhs) ? arrayJoinLength(lhs, 1) : 0) + (Array.isArray(rhs) ? arrayJoinLength(rhs, 1) : 0);
+          if (est > 0 && !chargeProduced(est)) return PARSE_FAILURE;
+        }
+      }
       // ===/!== are strict: plain JS equality on the raw values, with no
       // bool-encoding/numeric coercion (1 !== true, '1' !== 1).
       lhs = op === '==' ? conditionEquals(lhs, rhs)
@@ -769,7 +868,9 @@ export function evaluatePropertyCondition(
       pos += 1;
       const rhs = next(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
-      lhs = applyArithmetic(op, lhs, rhs);
+      const merged = applyArithCharged(op, lhs, rhs);
+      if (merged === PARSE_FAILURE) return PARSE_FAILURE;
+      lhs = merged;
     }
     return lhs;
   };
@@ -1072,6 +1173,10 @@ function markdownLinkHref(rawUrl: string): string | null {
  *  would be spoken literally: emphasis markers stripped (inner text kept),
  *  links/images reduced to their label text, backslash escapes resolved. */
 export function markdownPlainText(text: string): string {
+  // Cap input (mirroring the renderer's MARKDOWN_MAX_LENGTH, which degrades
+  // oversized text to plain verbatim): past the cap no closer searches run
+  // at all, so 100k-star floods stay bounded instead of quadratic.
+  if (text.length > 4096) return text.replace(/\s+/g, ' ').trim();
   const escapable = '*~[]()\\';
   // Paired-marker stripping with LINEAR scans: only PAIRED emphasis
   // markers strip (unpaired * / ~ are literal text — '2*3', 'a * b',
@@ -1087,22 +1192,31 @@ export function markdownPlainText(text: string): string {
       for (let b = idx - 1; b >= 0 && s[b] === '\\'; b -= 1) bs += 1;
       return bs % 2 === 1;
     };
+    // Failed-search memoization: a closer search that reached the end with
+    // no match is failed for every later start at/after it, so an unmatched
+    // '*' run costs one suffix scan total instead of one per star (O(n^2)).
+    const closeFailFrom = new Map<string, number>();
+    let strongFailFrom = Number.POSITIVE_INFINITY;
+    let singleFailFrom = Number.POSITIVE_INFINITY;
     const findCloseFrom = (needle: string, from: number): number => {
+      if ((closeFailFrom.get(needle) ?? Number.POSITIVE_INFINITY) <= from) return -1;
       let pos = from;
       while (pos < s.length) {
         const at = s.indexOf(needle[0], pos);
-        if (at < 0) return -1;
+        if (at < 0) break;
         if (!isEscapedAt(at) && s.startsWith(needle, at)) return at;
         pos = at + 1;
       }
+      closeFailFrom.set(needle, Math.min(closeFailFrom.get(needle) ?? Number.POSITIVE_INFINITY, from));
       return -1;
     };
     const findStrongClose = (from: number): number => {
+      if (strongFailFrom <= from) return -1;
       let pos = from;
       let italicOpen = false;
       while (pos < s.length) {
         const at = s.indexOf('*', pos);
-        if (at < 0) return -1;
+        if (at < 0) break;
         if (isEscapedAt(at)) { pos = at + 1; continue; }
         if (s[at + 1] === '*') {
           if (s[at + 2] === '*' && italicOpen) { italicOpen = false; pos = at + 1; continue; }
@@ -1111,13 +1225,15 @@ export function markdownPlainText(text: string): string {
         italicOpen = !italicOpen;
         pos = at + 1;
       }
+      strongFailFrom = Math.min(strongFailFrom, from);
       return -1;
     };
     const findSingleClose = (from: number): number => {
+      if (singleFailFrom <= from) return -1;
       let pos = from;
       while (pos < s.length) {
         const at = s.indexOf('*', pos);
-        if (at < 0) return -1;
+        if (at < 0) break;
         if (isEscapedAt(at)) { pos = at + 1; continue; }
         if (s[at + 1] === '*') {
           const pairClose = findCloseFrom('**', at + 2);
@@ -1126,6 +1242,7 @@ export function markdownPlainText(text: string): string {
         }
         return at;
       }
+      singleFailFrom = Math.min(singleFailFrom, from);
       return -1;
     };
     // Destination-scan failure cache: matching parens are precomputed ONCE
@@ -1666,15 +1783,20 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             const groupRefs = conditionPropNames(typeof prop.condition === 'string' ? prop.condition : undefined);
             activeGroupRefs = new Set(sortedProperties.filter((p) => groupRefs.has(p.key)).map((p) => p.key));
             if (!isVisible) return null;
+            const groupLabel = resolveLocalizedText(prop.text, project) || prop.key;
             return (
               <div key={prop.key} className="property-group">
-                {renderMarkdownLite(resolveLocalizedText(prop.text, project) || prop.key)}
+                {renderMarkdownLite(markdownPlainText(groupLabel) ? groupLabel : prop.key)}
               </div>
             );
           }
           if (!isVisible || (!activeGroupVisible && !activeGroupRefs.has(prop.key))) return null;
 
-          const label = resolveLocalizedText(prop.text, project) || prop.key;
+          const resolvedLabel = resolveLocalizedText(prop.text, project) || prop.key;
+          // Fall back to the key when the STRIPPED label is empty (`** **`,
+          // `[]()`): the pre-strip fallback above never fired for those,
+          // leaving blank names.
+          const label = markdownPlainText(resolvedLabel) ? resolvedLabel : prop.key;
           // Lazy plain label: only the aria-label branches (color, combo,
           // file/directory, usershortcut) need the markdown-stripped form;
           // computing it unconditionally rescanned every label on every
@@ -1735,7 +1857,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                   onError={() => setFailedImageSrcByKey((prev) => (prev[prop.key] === src ? prev : { ...prev, [prop.key]: src }))} />
               : <div className="property-image-placeholder" role="img" aria-label={effectiveAlt} />;
             return linkHref
-              ? <a key={prop.key} href={linkHref} target="_blank" rel="noreferrer" onClick={(e) => openExternalLink(e, linkHref)}>{imageEl}</a>
+              ? <a key={prop.key} href={linkHref} target="_blank" rel="noreferrer" onClick={(e) => openExternalLink(e, linkHref)} onAuxClick={(e) => openExternalLink(e, linkHref)}>{imageEl}</a>
               : <React.Fragment key={prop.key}>{imageEl}</React.Fragment>;
           }
 
@@ -1818,7 +1940,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
               <div key={prop.key} className="property-field">
                 <span>{renderMarkdownLite(label)}</span>
                 <Dropdown label={plainLabel} value={String(currentVal ?? '')}
-                  options={comboOptions.map((option) => [String(option.value), markdownPlainText(resolveLocalizedText(option.label, project) || String(option.value))])}
+                  options={comboOptions.map((option) => [String(option.value), markdownPlainText(resolveLocalizedText(option.label, project) || String(option.value)) || String(option.value)])}
                   onChange={(value) => {
                     // Send the option's original (often numeric) value: the backend's
                     // enum encoding is numeric for combos, not the picker's string form.

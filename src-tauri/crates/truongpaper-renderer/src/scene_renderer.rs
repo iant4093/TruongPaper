@@ -47,7 +47,9 @@ use crate::effect_chain::{
     RenderTargetId, TextureBinding, BLOOM_VERTEX_ENTRY_POINT, RT_FULL_FRAME_BUFFER, RT_SCENE,
 };
 use crate::json::Value;
-use crate::model3d::{GpuModel, ModelFrame, ModelMaterial, ModelResources, DEFAULT_LIGHT_DIR};
+use crate::model3d::{
+    GpuModel, ModelFrame, ModelMaterial, ModelResources, ModelTextureSource, DEFAULT_LIGHT_DIR,
+};
 use crate::particle_tree::{plan_draw_sets, DrawSetPlan, SetGeometry};
 use crate::particles::SpriteParticleVertex;
 use crate::puppet::{
@@ -968,7 +970,8 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
         case 1, 5: { rgb = min(b, l); }
         case 2: { rgb = b * l; }
         case 3: { rgb = 1.0 - min(vec3(1.0), (1.0 - b) / max(l, vec3(1e-4))); }
-        case 4, 20: { rgb = max(b + l - 1.0, vec3(0.0)); }
+        case 4: { rgb = max(b + l - 1.0, vec3(0.0)); }
+        case 20: { rgb = max(b - l, vec3(0.0)); }
         case 6, 10: { rgb = max(b, l); }
         case 7: { rgb = b + l - b * l; }
         case 8: { rgb = min(vec3(1.0), b / max(1.0 - l, vec3(1e-4))); }
@@ -1581,6 +1584,11 @@ struct GpuParticleSet {
     /// drawing (only the refract path used to), or it samples a
     /// blank/stale frame.
     binds_full_frame: bool,
+    /// Colour-slot sources recorded at load (`tex_path` asset / `_rt_`
+    /// slot kind), so the draw bind group can be rebuilt against fresh
+    /// views when a referenced layer output is replaced on a resize.
+    tex_path: Option<String>,
+    slot0_rt_kind: Option<RtSlotKind>,
 }
 
 /// Normal map and strength of a refracting particle material.
@@ -1593,6 +1601,10 @@ struct GpuRefract {
     params: Option<wgpu::Buffer>,
     /// `REFRACT` amount (`rp.amount.x`).
     amount: f32,
+    /// Normal-map sources recorded at load (asset path / `_rt_` slot
+    /// kind), for rebuilding `group` after a layer-output replacement.
+    normal_path: Option<String>,
+    normal_rt_kind: Option<RtSlotKind>,
 }
 
 /// A solid layer: the quad is built at load and rewritten only if the layer size changes.
@@ -4628,6 +4640,104 @@ impl SceneRenderer {
         }
     }
 
+    /// Resolves one recorded model texture slot source to its current
+    /// view (layer output / asset), falling back like the load path
+    /// (`white` for diffuse, `transparent` for mask) when unresolvable.
+    fn model_slot_view<'a>(
+        &'a self,
+        source: &'a Option<ModelTextureSource>,
+        fallback: &'a wgpu::TextureView,
+    ) -> &'a wgpu::TextureView {
+        match source {
+            Some(ModelTextureSource::LayerOutput(id)) => self
+                .layer_outputs
+                .get(id)
+                .map(|t| &t.view)
+                .unwrap_or(fallback),
+            Some(ModelTextureSource::Asset(path)) => {
+                self.textures.get(path).map(|t| &t.view).unwrap_or(fallback)
+            }
+            None => fallback,
+        }
+    }
+
+    /// Rebuilds a model layer's bind group against current views after a
+    /// referenced layer output was replaced on a live resize (the
+    /// load-time diffuse/mask views would otherwise sample the retired
+    /// target).
+    fn rebind_model_layer(&self, device: &wgpu::Device, model: &mut GpuModel) {
+        let Some(res) = &self.model3d else {
+            return;
+        };
+        let sources = model.texture_sources().clone();
+        let diffuse = self.model_slot_view(&sources[0], &self.white.view);
+        let mask = self.model_slot_view(&sources[1], &self.transparent.view);
+        res.rebind_model(device, model, diffuse, mask);
+    }
+
+    /// Rebuilds every particle set's draw bind group (and refract group)
+    /// against current views after a referenced layer output was
+    /// replaced on a live resize, mirroring the load-time resolution
+    /// (asset texture / `_rt_` slot / soft-dot fallback).
+    fn rebind_particles(&self, device: &wgpu::Device, ps: &mut GpuParticles) {
+        for set in &mut ps.sets {
+            let view = match set.tex_path.as_deref() {
+                Some(p) => self
+                    .textures
+                    .get(p)
+                    .map(|t| &t.view)
+                    .unwrap_or(&self.transparent.view),
+                None => match set.slot0_rt_kind {
+                    Some(k) => self.rt_slot_view(k).unwrap_or(&self.transparent.view),
+                    None => &self.soft_particle,
+                },
+            };
+            set.draw = Self::make_simple_draw_raw(
+                device,
+                &self.simple_layout,
+                view,
+                &self.clamp_sampler,
+                SimpleUniforms::new(Mat4::IDENTITY, Vec4::ONE),
+            );
+            if let Some(r) = set.refract.as_mut() {
+                let normal_view = match r.normal_path.as_deref() {
+                    Some(p) => self
+                        .textures
+                        .get(p)
+                        .map(|t| &t.view)
+                        .or_else(|| r.normal_rt_kind.and_then(|k| self.rt_slot_view(k))),
+                    None => r.normal_rt_kind.and_then(|k| self.rt_slot_view(k)),
+                };
+                let new_group = match (&self.particle_refract, normal_view, &r.params) {
+                    (Some((layout, _)), Some(normal_view), Some(params)) => {
+                        Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("scene_particle_refract_bg_rebind"),
+                            layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(normal_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &self.full_frame.view,
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: params.as_entire_binding(),
+                                },
+                            ],
+                        }))
+                    }
+                    _ => None,
+                };
+                r.group = new_group;
+            }
+        }
+    }
+
     /// Rebuilds a layer's plan targets, group target, layer output and
     /// quads at `new_size` after a live `transform.size` change (the
     /// baked sizes were only ever correct until reload). Returns true
@@ -4718,6 +4828,14 @@ impl SceneRenderer {
         });
         self.rebind_effect_layer(device, layer, &mut fx);
         self.layers[li] = Some(GpuLayer::Effects(fx));
+        // The model depth sub-budget is a load-time snapshot of
+        // `fbo_bytes_left`; a resize refund/charge above moves the real
+        // remainder, so refresh the snapshot or later depth growth
+        // spends against the stale (pre-resize) figure and can push the
+        // aggregate past `MAX_FBO_BYTES`.
+        if let Some(m) = &self.model3d {
+            m.set_depth_budget(self.fbo_bytes_left);
+        }
         output_replaced
     }
 
@@ -5592,6 +5710,8 @@ impl SceneRenderer {
                                 group,
                                 params: Some(params),
                                 amount,
+                                normal_path: normal_path.clone(),
+                                normal_rt_kind,
                             }
                         });
                         self.ensure_particle_pipeline(device, blending);
@@ -5672,6 +5792,8 @@ impl SceneRenderer {
                             index_count: 0,
                             refract,
                             binds_full_frame: matches!(slot0_rt_kind, Some(RtSlotKind::FullFrame)),
+                            tex_path: tex_path.clone(),
+                            slot0_rt_kind,
                         });
                         set_plan.push(pi);
                     }
@@ -5867,14 +5989,25 @@ impl SceneRenderer {
         }
         self.particle_buffer_bytes_left -= charge;
         let res = self.model3d.as_mut().expect("just created");
-        Some(res.create_model_cached(
+        let mut model = res.create_model_cached(
             device,
             mdl_path,
             &mesh,
             ModelMaterial::from_pass(&pass),
             diffuse,
             mask,
-        ))
+        );
+        // Record the slot sources the bind group was built from so a
+        // live-resize output replacement can rebind against fresh views.
+        model.set_texture_sources([
+            slot_outputs[0]
+                .map(ModelTextureSource::LayerOutput)
+                .or_else(|| slot_paths[0].clone().map(ModelTextureSource::Asset)),
+            slot_outputs[1]
+                .map(ModelTextureSource::LayerOutput)
+                .or_else(|| slot_paths[1].clone().map(ModelTextureSource::Asset)),
+        ]);
+        Some(model)
     }
 
     /// Assigns every layer to the nearest ancestor composition layer that is drawn, and gives
@@ -7228,9 +7361,26 @@ impl SceneRenderer {
         }
         if outputs_replaced {
             for li in 0..layer_count {
-                if let Some(GpuLayer::Effects(mut fx)) = self.layers[li].take() {
-                    self.rebind_effect_layer(device, &graph.layers[li], &mut fx);
-                    self.layers[li] = Some(GpuLayer::Effects(fx));
+                // Effects, models and particles can all bind a replaced
+                // layer output (model diffuse/mask composites, particle
+                // `_rt_` colour/normal slots): rebind every kind against
+                // the fresh targets, not just effect layers.
+                match self.layers[li].take() {
+                    Some(GpuLayer::Effects(mut fx)) => {
+                        self.rebind_effect_layer(device, &graph.layers[li], &mut fx);
+                        self.layers[li] = Some(GpuLayer::Effects(fx));
+                    }
+                    Some(GpuLayer::Model(mut model)) => {
+                        self.rebind_model_layer(device, &mut model);
+                        self.layers[li] = Some(GpuLayer::Model(model));
+                    }
+                    Some(GpuLayer::Particles(mut ps)) => {
+                        self.rebind_particles(device, &mut ps);
+                        self.layers[li] = Some(GpuLayer::Particles(ps));
+                    }
+                    other => {
+                        self.layers[li] = other;
+                    }
                 }
             }
         }
@@ -7462,7 +7612,47 @@ impl SceneRenderer {
                 .id
                 .is_none_or(|id| !self.layer_outputs.contains_key(&id))
         {
-            return;
+            // An invisible group whose own output is unreferenced may
+            // still hold a descendant whose composite output *is*
+            // referenced: returning here would skip `render_effect_layer`'s
+            // descendant-clear path and leave that output stale. Route
+            // such groups through the clearing path below.
+            let has_referenced_descendant = match self.layers.get(li) {
+                Some(Some(GpuLayer::Effects(fx))) if fx.group.is_some() => {
+                    let mut stack: Vec<usize> = fx
+                        .group
+                        .as_ref()
+                        .map(|g| g.members.clone())
+                        .unwrap_or_default();
+                    let mut seen: std::collections::HashSet<usize> =
+                        std::collections::HashSet::new();
+                    let mut found = false;
+                    while let Some(mi) = stack.pop() {
+                        if !seen.insert(mi) {
+                            continue;
+                        }
+                        if graph
+                            .layers
+                            .get(mi)
+                            .and_then(|l| l.id)
+                            .is_some_and(|id| self.layer_outputs.contains_key(&id))
+                        {
+                            found = true;
+                            break;
+                        }
+                        if let Some(Some(GpuLayer::Effects(mfx))) = self.layers.get(mi) {
+                            if let Some(mg) = &mfx.group {
+                                stack.extend(mg.members.iter().copied());
+                            }
+                        }
+                    }
+                    found
+                }
+                _ => false,
+            };
+            if !has_referenced_descendant {
+                return;
+            }
         }
         let mut matrices = graph.layer_pass_matrices(li, camera);
         // The un-premultiplied scene-clip MVP: composition captures sample the full-frame

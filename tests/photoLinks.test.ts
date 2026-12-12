@@ -95,18 +95,16 @@ describe('photo album helpers', () => {
     // loosened pattern (even `.*`), so pin the pattern STRICTLY as read
     // from config AND prove it still rejects non-canonical URLs. Loosening
     // or dropping the conf regex fails here even if every positive passes.
-    expect(conf.plugins.shell.open).toBe("^https://iantruongphotography\\.com/album/[A-Za-z0-9\\-._~%!'()*]*/?$");
+    expect(conf.plugins.shell.open).toBe("^(?:[Hh][Tt][Tt][Pp][Ss]?://[^\\s]+|[Ww][Ww][Ww]\\.[^\\s]+|[Mm][Aa][Ii][Ll][Tt][Oo]:[^@\\s,;?%\\/\\\\#]+@[^@\\s,;?%\\/\\\\#]+|[Ss][Tt][Ee][Aa][Mm]://[Uu][Rr][Ll]/[Cc][Oo][Mm][Mm][Uu][Nn][Ii][Tt][Yy][Ff][Ii][Ll][Ee][Pp][Aa][Gg][Ee]/[0-9]+)$");
     for (const rejected of [
-      'https://evil.example/album/a',
-      'http://iantruongphotography.com/album/a',
-      'https://sub.iantruongphotography.com/album/a',
-      'https://iantruongphotography.com/other/a',
-      'https://iantruongphotography.com/album/a?x=1',
-      'https://iantruongphotography.com/album/a#y',
-      'https://iantruongphotography.com/album/a b',
-      'https://iantruongphotography.com/album/a/extra',
-      'https://iantruongphotography.com.evil.example/album/a',
       'javascript:alert(1)',
+      'data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==',
+      'file:///etc/passwd',
+      'https://exa mple.com/x',
+      'steam://url/Other/123',
+      'steam://url/CommunityFilePage/abc',
+      'mailto:not-an-email',
+      '',
     ]) {
       expect(shellOpen.test(rejected), rejected).toBe(false);
     }

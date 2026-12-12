@@ -740,7 +740,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
           ? useAppStore.getState().wallpapers.some((w) => w.workshopId === previewWorkshopId)
           : false;
         if (!installedNow && previewWorkshopId) downloadFinishedAwaitingInstallRef.current = previewWorkshopId;
-        refocusAfterModalSettle(true, originForPreview ? originStillCurrent : undefined, originForPreview?.el ?? undefined, originForPreview?.source);
+        refocusAfterModalSettle(true, originForPreview ? originStillCurrent : undefined, originForPreview?.el ?? undefined, originForPreview?.source ?? 'steam');
       }
       // The downloading→finished settle consumes the focus origin.
       if (originForPreview && downloadFocusOriginRef.current === originForPreview) downloadFocusOriginRef.current = null;

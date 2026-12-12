@@ -571,6 +571,55 @@ it('external-retry source labelling: after a modal GG start, a pre-progress EXTE
   await vi.waitFor(() => expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false));
 });
 
+it('round-27 #26 failed-start origin clearing: failed GG start → external download progress → settle refocus is not locked to the dead GG attempt origin', async () => {
+  useAppStore.setState({ inspectedWorkshop: item, wallpapers: [], guestAvailability: { '1234567890': 'available' }, downloadsById: {} });
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_guest_availability') return { '1234567890': 'available' };
+    if (cmd === 'steam_download_workshop_item') throw new Error('GGNetwork requires its own account for this wallpaper.');
+    return {};
+  });
+  render(<WorkshopPreviewModal />);
+  const ggButton = await screen.findByRole('button', { name: 'Download via GGNetwork' });
+  await act(async () => { ggButton.focus(); });
+  expect(document.activeElement).toBe(ggButton);
+  await act(async () => { fireEvent.click(ggButton); });
+  expect(invokeMock).toHaveBeenCalledWith('steam_download_workshop_item', { urlOrId: item.workshopId, source: 'ggnetwork' });
+  // The GG start FAILS before enqueueing any progress: its recorded focus
+  // origin (button + attempt token) must be cleared at settle, and the
+  // settle refocus lands back on the (still-mounted) GG button.
+  expect(await screen.findByText(/GGNetwork requires its own account/)).toBeTruthy();
+  await vi.waitFor(() => expect(document.activeElement).toBe(ggButton));
+  // An EXTERNAL attempt (Library card / another surface) now downloads the
+  // same item: progress arrives with NO modal start behind it.
+  await act(async () => {
+    useAppStore.setState({ downloadsById: { '1234567890': { workshopId: '1234567890', title: item.title, progressPercent: 40, state: 'downloading' } as never } });
+  });
+  const cancelDownload = await screen.findByRole('button', { name: 'Cancel download' });
+  // The starting→downloading handoff lands on the downloading Cancel (the
+  // download buttons unmounted) — NOT re-locked to the dead GG origin.
+  await vi.waitFor(() => expect(document.activeElement).toBe(cancelDownload));
+  // External progress FINISHES: the downloading→finished settle must
+  // refocus to a LIVE successor (the current primary download button),
+  // never the dead GG attempt's captured (now-detached) button node and
+  // never strand focus on <body>.
+  await act(async () => {
+    useAppStore.setState({ downloadsById: { '1234567890': { workshopId: '1234567890', title: item.title, progressPercent: 100, state: 'completed' } as never } });
+  });
+  await vi.waitFor(() => {
+    const active = document.activeElement;
+    expect(active).not.toBe(document.body);
+    expect(active).not.toBe(cancelDownload);
+    expect(active).not.toBe(ggButton); // the dead origin's captured node (detached by the swap)
+    expect((active as HTMLElement)?.textContent).toMatch(/Download via GGNetwork|Download with Steam/);
+  });
+  expect(ggButton.isConnected).toBe(false); // dead origin node really is detached now
+  // The live successor is the CURRENTLY ENABLED download action: the
+  // remounted GG primary is disabled while its availability reprobes, so
+  // the generic successor chain lands on Download with Steam — crucially
+  // the live node, not the dead origin's captured GG button.
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Download with Steam' }));
+  expect((document.activeElement as HTMLElement).isConnected).toBe(true);
+});
 it('modal cancel: a found-running ack (true) keeps Cancelling… until the download finishes; false/reject clear it', async () => {
   // The modal's requestCancel mirrors the Library card semantics: the ack
   // resolving `found=true` must NOT clear the mark (the download is still
@@ -953,6 +1002,63 @@ it('browse error after multi-page success: lastGoodPager keeps the pager (Previo
   expect(await screen.findByRole('button',{name:'Preview Test mountain'})).toBeTruthy();
   expect(await screen.findByText(/wallpapers · Page 2/)).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
+  expectLastBrowse({ query: { search: '', sort: 'trending', page: 2, days: 7, tags: [] } });
+});
+it('round-27 #24 signature-keying: a filter change to a NEW query that errors shows NO pager (stale query-A total not inherited)', async () => {
+  render(<WorkshopBrowser />);
+  expect(await screen.findByRole('button',{name:'Preview Test mountain'})).toBeTruthy();
+  // Query A succeeds multi-page: its pager (total 3) is showing.
+  expect(screen.getByRole('button', { name: 'Previous Workshop page' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Next Workshop page' })).toBeTruthy();
+  expect(await screen.findByText(/wallpapers · Page 1/)).toBeTruthy();
+  // Filter change to query B (Scene type), whose browse FAILS. The retained
+  // pager is keyed by query signature (search/sort/days/tags): B never
+  // earned a total, so no pager may render for B — inheriting A's total
+  // would show a stale "Page 1 of 3" over a query it does not belong to.
+  invokeMock.mockRejectedValueOnce(new Error('Cannot reach Steam Workshop'));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Filters/ })); });
+  await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Workshop type' })); });
+  await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Scene' })); });
+  expect((await screen.findByRole('alert')).textContent).toContain('Cannot reach Steam Workshop');
+  expect(screen.queryByRole('button', { name: 'Previous Workshop page' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Next Workshop page' })).toBeNull();
+  expect(screen.queryByRole('textbox', { name: 'Workshop page number' })).toBeNull();
+  expect(document.body.textContent).not.toContain('of 3');
+  // Retry under B succeeds (default mock): B earns its own pager now.
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+  expect(await screen.findByRole('button',{name:'Preview Test mountain'})).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Next Workshop page' })).toBeTruthy();
+});
+it('round-27 #24 beyond-last: a success past the last page (totalPages=1, page>1) keeps Previous enabled and steps back from the beyond-last page', async () => {
+  // Pages 1-2 report totalPages 3; page 3+ is beyond the (shrunk) last
+  // page: the backend reports totalPages 1 with no items. The retained
+  // pager total (3, same signature) must keep Previous enabled — clamping
+  // to the reported 1 would disable it and strand the user beyond-last.
+  invokeMock.mockImplementation(async (cmd: string, args?: {query?: {page:number}}) => {
+    if (cmd === 'steam_browse_workshop') {
+      const p = args?.query?.page ?? 1;
+      return p > 2
+        ? { ...page, items: [], page: p, totalPages: 1 }
+        : { ...page, page: p };
+    }
+    if (cmd === 'steam_guest_availability') return {};
+    return { residentBytes: 32 * 1024 * 1024 };
+  });
+  render(<WorkshopBrowser />);
+  expect(await screen.findByRole('button',{name:'Preview Test mountain'})).toBeTruthy();
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next Workshop page' })); });
+  expect(await screen.findByText(/wallpapers · Page 2/)).toBeTruthy();
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next Workshop page' })); });
+  // Beyond-last success: empty results, but the pager survives on the
+  // retained total for this signature.
+  expect(await screen.findByText(/No wallpapers match these filters/)).toBeTruthy();
+  const previous = screen.getByRole('button', { name: 'Previous Workshop page' }) as HTMLButtonElement;
+  expect(previous.disabled).toBe(false); // enabled despite reported totalPages=1 (page 3 > 1)
+  expect((screen.getByRole('button', { name: 'Next Workshop page' }) as HTMLButtonElement).disabled).toBe(true);
+  // Previous steps back FROM page 3 (the beyond-last page) to page 2.
+  await act(async () => { fireEvent.click(previous); });
+  expect(await screen.findByRole('button',{name:'Preview Test mountain'})).toBeTruthy();
+  expect(await screen.findByText(/wallpapers · Page 2/)).toBeTruthy();
   expectLastBrowse({ query: { search: '', sort: 'trending', page: 2, days: 7, tags: [] } });
 });
 it('shows actual process RAM separately from disk cache and stops sampling after unmount', async () => {

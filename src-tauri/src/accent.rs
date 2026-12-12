@@ -130,13 +130,46 @@ mod imp {
     /// span-source change when span is off), so [`topology_changed`] compares
     /// against this to re-drive the accent from the new primary's wallpaper.
     static LAST_PRIMARY: Mutex<Option<String>> = Mutex::new(None);
+    /// TTL-cached primary-display snapshot (resolved identity + when): the
+    /// render loop calls `topology_changed` on every pass, and resolving the
+    /// primary through a live `live_monitors` enumeration (OS enum + a
+    /// main-thread hop) just to compare it against [`LAST_PRIMARY`] made
+    /// every pass pay that cost. Within the TTL the snapshot is a lock +
+    /// clone; on expiry the identity refreshes through the shared 5s
+    /// `live_monitors_cached` cache (which `desktop_host` invalidates on a
+    /// monitors-changed notification), and a fresh live enumeration in
+    /// `refresh` re-seeds the snapshot so the two never disagree for a pass.
+    static LAST_PRIMARY_MONITORS: Mutex<Option<(std::time::Instant, Option<String>)>> =
+        Mutex::new(None);
+    /// How long a resolved primary identity is trusted before re-resolution
+    /// (mirrors `desktop_host`'s 5s live-monitors TTL).
+    const PRIMARY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
-    /// The current primary display's id, if one is enumerated.
+    /// Records `primary` (freshly enumerated by the caller) as the cached
+    /// primary snapshot, restarting its TTL.
+    fn cache_primary_snapshot(primary: Option<String>) {
+        *LAST_PRIMARY_MONITORS.lock() = Some((std::time::Instant::now(), primary));
+    }
+
+    /// The current primary display's id, if one is enumerated. Within the
+    /// snapshot TTL this is a map-lookup-grade cache hit; only on expiry does
+    /// it re-resolve, through the shared cached monitor list rather than a
+    /// fresh OS enumeration.
     fn current_primary_id(app: &AppHandle) -> Option<String> {
-        live_monitors(app)
+        {
+            let cache = LAST_PRIMARY_MONITORS.lock();
+            if let Some((at, primary)) = cache.as_ref() {
+                if at.elapsed() < PRIMARY_CACHE_TTL {
+                    return primary.clone();
+                }
+            }
+        }
+        let primary = crate::desktop_host::live_monitors_cached(app)
             .into_iter()
             .find(|m| m.is_primary)
-            .map(|m| m.id)
+            .map(|m| m.id);
+        cache_primary_snapshot(primary.clone());
+        primary
     }
 
     /// Records `primary` as the observed primary and reports whether it
@@ -750,12 +783,17 @@ mod imp {
             // Nothing to refresh from: still supersede queued broadcasts, or one
             // lands untracked over the state this refresh just invalidated.
             note_primary(None);
+            cache_primary_snapshot(None);
             supersede_queued_broadcasts_gated(Some(seq));
             return;
         };
         // This refresh drives the accent from `primary`: record its identity
         // so a later `topology_changed` only re-drives on an actual change.
+        // The TTL snapshot is seeded from this fresh enumeration too, so a
+        // later per-pass topology check cannot disagree with it and re-drive
+        // spuriously until the snapshot expires.
         note_primary(Some(primary.id.clone()));
+        cache_primary_snapshot(Some(primary.id.clone()));
         // Capture a stable (runtime, PHOTO_SEQ) pair: read the runtime, capture
         // the sequence, then re-read the runtime; while the sequence moved
         // between the bracketing reads (a photo shown, a disable, a newer

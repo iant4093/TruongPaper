@@ -40,6 +40,8 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
   playback_set_paused: { paused: true },
   playback_next: { monitorId: 'DISPLAY-1' },
   monitor_set_volume: { monitorId: 'DISPLAY-1', volume: 0.5 },
+  wallpaper_application_approved: { wallpaperId: 'workshop:2841928371' },
+  wallpaper_approve_application: { wallpaperId: 'workshop:2841928371' },
   playlist_save: { playlist: { playlistId: 'x', name: 'X', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] } },
   settings_update: { settings: { fpsCap: 120 } },
 };

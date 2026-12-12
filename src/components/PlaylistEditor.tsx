@@ -1,10 +1,12 @@
 // The playlist form, shared by the Playlists page and the details drawer.
-import React from 'react';
+import React, { useCallback, useMemo, useRef } from 'react';
 import { Check } from 'lucide-react';
 import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
-import type { Playlist, TransitionType } from '../types/ipc';
+import { toast } from '../store/feedback';
+import type { Playlist, TransitionType, WallpaperItem } from '../types/ipc';
 import { Dropdown } from './Dropdown';
+import { VirtualGrid } from './VirtualGrid';
 import { SegmentedControl, Thumb } from './ui';
 
 /** "Same as photos" uses the Photography transition. */
@@ -20,17 +22,28 @@ export const PlaylistEditor: React.FC<{
   compact?: boolean;
 }> = ({ value: draft, onChange, compact }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
+  const approveApplication = useAppStore((s) => s.approveApplication);
   const photoSeconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
-  const workshopItems = wallpapers.filter((w) => w.type !== 'photo');
+  const workshopItems = useMemo(() => wallpapers.filter((w) => w.type !== 'photo'), [wallpapers]);
   const chosen = new Set(draft.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])));
   const photoDraws = draft.items.filter((i) => i.kind === 'photo_api_draw').length;
   const transition: TransitionChoice = draft.transition?.type ?? 'photos';
-  const toggle = (wallpaperId: string) => onChange({
-    ...draft,
-    items: chosen.has(wallpaperId)
-      ? draft.items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
-      : [...draft.items, { kind: 'workshop', wallpaperId }],
-  });
+  // The newest draft for the stable toggle below (and for an add that waited on a question).
+  const latest = useRef({ draft, onChange });
+  latest.current = { draft, onChange };
+  const toggle = useCallback((wallpaper: WallpaperItem) => {
+    const { wallpaperId } = wallpaper;
+    const isPick = (i: Playlist['items'][number]) => i.kind === 'workshop' && i.wallpaperId === wallpaperId;
+    const add = () => {
+      const { draft: now, onChange: change } = latest.current;
+      if (!now.items.some(isPick)) change({ ...now, items: [...now.items, { kind: 'workshop', wallpaperId }] });
+    };
+    const { draft: now, onChange: change } = latest.current;
+    if (now.items.some(isPick)) change({ ...now, items: now.items.filter((i) => !isPick(i)) });
+    else if (wallpaper.type !== 'application') add();
+    // A program wallpaper asks once before it can run, also from a playlist.
+    else approveApplication(wallpaperId).then((ok) => { if (ok) add(); }, (err) => toast.error(err, 'Could not add the wallpaper'));
+  }, [approveApplication]);
 
   return (
     <div className={`playlist-editor${compact ? ' is-compact' : ''}`}>
@@ -112,22 +125,12 @@ export const PlaylistEditor: React.FC<{
           {workshopItems.length === 0 ? (
             <div className="view-subtitle">No wallpapers in the library yet.</div>
           ) : (
-            <div className="playlist-picks" role="group" aria-label="Wallpapers in this playlist">
-              {workshopItems.map((w) => {
-                const on = chosen.has(w.wallpaperId);
-                return (
-                  <button key={w.wallpaperId} type="button" className={`playlist-pick${on ? ' is-on' : ''}`}
-                    aria-pressed={on} aria-label={`${on ? 'Remove' : 'Add'} ${w.title}`} title={w.title}
-                    onClick={() => toggle(w.wallpaperId)}>
-                    <span className="playlist-pick-thumb">
-                      <Thumb src={wallpaperPreviewSrc(w)} alt="" height="auto" lazy />
-                      <span className="playlist-pick-check" aria-hidden="true">{on && <Check size={12} strokeWidth={3} />}</span>
-                    </span>
-                    <span className="playlist-pick-title">{w.title}</span>
-                    <span className="playlist-pick-kind">{WALLPAPER_TYPE_LABEL[w.type]}</span>
-                  </button>
-                );
-              })}
+            <div className="playlist-picks">
+              <VirtualGrid items={workshopItems} getKey={(w) => w.wallpaperId} label="Wallpapers in this playlist"
+                minColumn={compact ? 100 : 132} rowGap={10} colGap={10} infoHeight={PICK_INFO_HEIGHT}
+                renderItem={(w, cell) => (
+                  <PlaylistPick wallpaper={w} on={chosen.has(w.wallpaperId)} tabIndex={cell.tabIndex} onToggle={toggle} />
+                )} />
             </div>
           )}
         </div>
@@ -135,6 +138,31 @@ export const PlaylistEditor: React.FC<{
     </div>
   );
 };
+
+/** Title and type lines under a pick's picture; keep in sync with .playlist-pick in theme.css. */
+const PICK_INFO_HEIGHT = 36;
+
+const PlaylistPick = React.memo<{
+  wallpaper: WallpaperItem;
+  on: boolean;
+  tabIndex: 0 | -1;
+  onToggle: (wallpaper: WallpaperItem) => void;
+}>(({ wallpaper: w, on, tabIndex, onToggle }) => {
+  const program = w.type === 'application';
+  return (
+    <button type="button" className={`playlist-pick${on ? ' is-on' : ''}`} data-grid-select tabIndex={tabIndex}
+      aria-pressed={on} aria-label={`${on ? 'Remove' : 'Add'} ${w.title}`} title={program ? `${w.title} (runs a program)` : w.title}
+      onClick={() => onToggle(w)}>
+      <span className="playlist-pick-thumb">
+        <Thumb src={wallpaperPreviewSrc(w)} alt="" height="auto" lazy />
+        <span className="playlist-pick-check" aria-hidden="true">{on && <Check size={12} strokeWidth={3} />}</span>
+      </span>
+      <span className="playlist-pick-title">{w.title}</span>
+      <span className="playlist-pick-kind">{WALLPAPER_TYPE_LABEL[w.type]}{program && ' · runs a program'}</span>
+    </button>
+  );
+});
+PlaylistPick.displayName = 'PlaylistPick';
 
 function nearestLength(seconds: number): number {
   return TRANSITION_LENGTHS.reduce((best, [s]) => (Math.abs(s - seconds) < Math.abs(best - seconds) ? s : best), 1);

@@ -409,6 +409,8 @@ pub struct AudioWorkerHandle {
     /// Ring shared with the capture backend. External PCM injectors (e.g. macOS ScreenCaptureKit
     /// `SCStreamOutputTypeAudio`) can call `push_interleaved` on it.
     pub ring: Arc<Mutex<StereoRingBuffer>>,
+    /// The capture backend is running (a device is open).
+    capturing: Arc<AtomicBool>,
     shared: Arc<WorkerShared>,
 }
 
@@ -427,6 +429,12 @@ impl AudioWorkerHandle {
     /// consumed once per rendered frame).
     pub fn set_tick_hz(&self, hz: f32) {
         self.shared.tick_hz.store(hz.to_bits(), Ordering::Relaxed);
+    }
+
+    /// `true` while system sound is being captured. Stays `false` when no capture device could
+    /// be opened (macOS without a loopback device such as BlackHole).
+    pub fn is_capturing(&self) -> bool {
+        self.capturing.load(Ordering::Relaxed)
     }
 
     /// Asks the ticker thread to exit (the capture backend is stopped with it).
@@ -459,6 +467,8 @@ where
     let stop_for_thread = Arc::clone(&stop);
     let tick_hz = Arc::new(AtomicU32::new(60.0f32.to_bits()));
     let tick_for_thread = Arc::clone(&tick_hz);
+    let capturing = Arc::new(AtomicBool::new(false));
+    let capturing_for_thread = Arc::clone(&capturing);
 
     let thread = std::thread::Builder::new()
         .name("truongpaper-audio".into())
@@ -479,6 +489,7 @@ where
                             b.stop();
                         }
                         running = false;
+                        capturing_for_thread.store(false, Ordering::Relaxed);
                     }
                     std::thread::park_timeout(PAUSED_POLL);
                     next_deadline = Instant::now();
@@ -493,6 +504,7 @@ where
                             tracing::info!("Audio loopback restarting (device or stream changed)");
                             b.stop();
                             running = false;
+                            capturing_for_thread.store(false, Ordering::Relaxed);
                             retry_at = now;
                         }
                     }
@@ -500,6 +512,7 @@ where
                         match b.start(Arc::clone(&ring_for_thread)) {
                             Ok(sr) => {
                                 running = true;
+                                capturing_for_thread.store(true, Ordering::Relaxed);
                                 warned = false;
                                 health_at = now + HEALTH_CHECK_PERIOD;
                                 if sr > 0.0 {
@@ -549,6 +562,7 @@ where
 
     Ok(AudioWorkerHandle {
         ring,
+        capturing,
         shared: Arc::new(WorkerShared {
             tick_hz,
             stop,
@@ -1136,10 +1150,12 @@ mod tests {
         wait_for("first start", || {
             counters.starts.load(Ordering::SeqCst) == 1
         });
+        wait_for("capturing", || worker.is_capturing());
         paused.store(true, Ordering::SeqCst);
         wait_for("device release", || {
             counters.stops.load(Ordering::SeqCst) == 1
         });
+        wait_for("not capturing", || !worker.is_capturing());
         assert_eq!(counters.starts.load(Ordering::SeqCst), 1);
         paused.store(false, Ordering::SeqCst);
         wait_for("restart on resume", || {

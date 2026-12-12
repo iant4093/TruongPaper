@@ -9,6 +9,7 @@ import { formatBytes, workshopTypeFromTags } from '../lib/format';
 import { Badge, Thumb } from './ui';
 import { useModalFocus } from '../lib/useModalFocus';
 import { toast } from '../store/feedback';
+import { isWindowsPlatform } from './WindowControls';
 import type { WorkshopDownloadSource } from '../types/ipc';
 
 export const WorkshopPreviewModal: React.FC = () => {
@@ -63,6 +64,8 @@ export const WorkshopPreviewModal: React.FC = () => {
   const error = downloadError ?? (!starting && progress?.state === 'error' ? progress.error : null);
   const installed = preview ? wallpapers.find((w) => w.workshopId === preview.workshopId) : undefined;
   const monitorId = selectedMonitorId ?? monitors[0]?.monitorId;
+  // Application wallpapers are Windows programs: nothing to download or apply elsewhere.
+  const windowsOnly = !!preview && workshopTypeFromTags(preview.tags) === 'Application' && !isWindowsPlatform();
 
   const downloadedBytes = preview && progress ? (preview.fileSizeBytes * progress.progressPercent) / 100 : 0;
 
@@ -118,7 +121,10 @@ export const WorkshopPreviewModal: React.FC = () => {
             )}
 
             <div style={{ marginTop: 16 }}>
-              {!installed && progress?.state !== 'downloading' && progress?.state !== 'completed' && (
+              {windowsOnly && !installed && progress?.state !== 'downloading' && progress?.state !== 'completed' && (
+                <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: 0 }}>Runs on Windows only</p>
+              )}
+              {!windowsOnly && !installed && progress?.state !== 'downloading' && progress?.state !== 'completed' && (
                 <div className="workshop-download-actions">
                   {workshopTypeFromTags(preview.tags) !== 'Application' && (
                     <button className="button button-primary" disabled={!!starting || guestStatus === 'unavailable'} onClick={() => void startDownload('ggnetwork')}>
@@ -166,7 +172,7 @@ export const WorkshopPreviewModal: React.FC = () => {
               {(installed || progress?.state === 'completed') && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                   <span style={{ fontSize: 12, color: 'var(--accent-cyan)', flex: 1 }}>Added to your library</span>
-                  {installed && monitorId && (
+                  {installed && monitorId && !installed.windowsOnly && (
                     <button
                       type="button"
                       className="button button-primary"

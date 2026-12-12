@@ -333,11 +333,27 @@ pub fn layer_vertex_attributes(decls: &[VertexAttributeDecl]) -> Vec<wgpu::Verte
         .collect()
 }
 
+/// `g_Time` wraps after this many seconds (4 hours). f32 keeps about 1 ms of precision up to
+/// it, so effects stay smooth after days of uptime; the wrap itself is a single jump.
+pub const SHADER_TIME_PERIOD: f64 = 4.0 * 3600.0;
+
+/// Scene time as the f32 `g_Time` shaders get (see [`SHADER_TIME_PERIOD`]).
+pub fn shader_time(scene_time: f64) -> f32 {
+    if scene_time.is_finite() {
+        scene_time.rem_euclid(SHADER_TIME_PERIOD) as f32
+    } else {
+        0.0
+    }
+}
+
 /// Inputs for [`pack_uniform_block`].
 #[derive(Debug, Clone)]
 pub struct UniformValues {
     pub matrices: PassMatrices,
+    /// `g_Time`: the scene time wrapped by [`shader_time`].
     pub time: f32,
+    /// Unwrapped scene time in seconds (sprite sheets).
+    pub scene_time: f64,
     pub daytime: f32,
     pub pointer: Vec2,
     pub pointer_last: Vec2,
@@ -375,6 +391,7 @@ impl Default for UniformValues {
                 view_projection: Mat4::IDENTITY,
             },
             time: 0.0,
+            scene_time: 0.0,
             daytime: 0.5,
             pointer: Vec2::splat(0.5),
             pointer_last: Vec2::splat(0.5),
@@ -833,7 +850,8 @@ struct BloomUniforms {
 /// Per-frame inputs for [`SceneRenderer::render`].
 #[derive(Debug, Clone, Copy)]
 pub struct FrameUniformInputs {
-    pub time: f32,
+    /// Scene time in seconds.
+    pub time: f64,
     /// `[0,1]` on the monitor.
     pub pointer: Vec2,
     /// `[left, right]` 64-band spectrum.
@@ -4030,7 +4048,7 @@ impl SceneRenderer {
         if let Some(sheet) = &pass.sprite {
             let time = match base.sprite_time {
                 Some(t) => sheet.wrap_time(t),
-                None => base.time,
+                None => sheet.wrap_time(base.scene_time),
             };
             let (rot, tr) = sheet.uniforms(time);
             values.texture0_rotation = rot;
@@ -4099,7 +4117,8 @@ impl SceneRenderer {
             .unwrap_or(0.5);
         let general = &graph.scene.general;
         let base_values = UniformValues {
-            time: frame.time,
+            time: shader_time(frame.time),
+            scene_time: frame.time,
             daytime,
             pointer: frame.pointer,
             pointer_last,
@@ -4560,7 +4579,7 @@ impl SceneRenderer {
                 brightness: layer.brightness.clamp(0.0, 1.0),
                 sprite_time: layer
                     .texture_anim
-                    .map(|a| a.time_at(f64::from(base_values.time))),
+                    .map(|a| a.time_at(base_values.scene_time)),
                 ..base_values.clone()
             };
             Self::write_we_uniforms(queue, base, &values, None);
@@ -4701,7 +4720,7 @@ impl SceneRenderer {
             brightness: layer.brightness,
             sprite_time: layer
                 .texture_anim
-                .map(|a| a.time_at(f64::from(base_values.time))),
+                .map(|a| a.time_at(base_values.scene_time)),
             ..base_values.clone()
         };
         // Effect passes draw a clip-space quad (`a_Position` in -1..1) with an identity
@@ -5063,6 +5082,15 @@ mod perf_tests {
         let max = sprite_quad_indices(16_000);
         assert_eq!(max.len(), 96_000);
         assert_eq!(*max.last().unwrap(), 63_999);
+    }
+
+    #[test]
+    fn shader_time_wraps_and_stays_smooth_after_days() {
+        let t = 3.0 * 86_400.0 + 1234.5;
+        let step = f64::from(shader_time(t + 1.0 / 60.0) - shader_time(t));
+        assert!((step - 1.0 / 60.0).abs() < 2e-3, "{step}");
+        assert!((shader_time(SHADER_TIME_PERIOD + 1.0) - 1.0).abs() < 1e-6);
+        assert_eq!(shader_time(f64::NAN), 0.0);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use truongpaper_audio::AudioSpectrumFrame;
 
 type FrameReader = Box<dyn Fn() -> Arc<AudioSpectrumFrame> + Send + Sync>;
@@ -14,6 +15,7 @@ struct AudioBridge {
     read: FrameReader,
     all_paused: Arc<AtomicBool>,
     gain: Arc<AtomicU32>,
+    started: Instant,
     /// Dropping the bridge drops the last handle, which stops and joins the worker.
     _worker: truongpaper_audio::AudioWorkerHandle,
 }
@@ -58,6 +60,7 @@ fn start() -> Option<AudioBridge> {
         read: Box::new(move || latest.load_full()),
         all_paused,
         gain,
+        started: Instant::now(),
         _worker: worker,
     })
 }
@@ -123,6 +126,21 @@ pub fn latest_frame() -> Option<Arc<AudioSpectrumFrame>> {
     Some((bridge.read)())
 }
 
+/// Time the worker gets to open its capture device before it counts as not capturing.
+const CAPTURE_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether system sound reaches audio-reactive wallpapers: `None` while none is playing,
+/// `Some(false)` when no capture device could be opened (Mac without a loopback device).
+#[tauri::command]
+pub fn audio_capture_status() -> Option<bool> {
+    let current = BRIDGE.lock();
+    let bridge = current.as_ref()?;
+    if bridge.all_paused.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(bridge._worker.is_capturing() || bridge.started.elapsed() < CAPTURE_GRACE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +170,6 @@ mod tests {
         set_demand(None);
         assert!(BRIDGE.lock().is_none());
         assert!(latest_frame().is_none());
+        assert_eq!(audio_capture_status(), None);
     }
 }

@@ -23,13 +23,20 @@ function scrollParent(node: HTMLElement | null): HTMLElement | null {
 
 export interface GridCell { index: number; tabIndex: 0 | -1 }
 
-export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 220, className = '' }: {
+export function VirtualGrid<T>({
+  items, getKey, renderItem, label, minColumn = 220, className = '',
+  rowGap = ROW_GAP, colGap = COL_GAP, infoHeight = INFO_HEIGHT,
+}: {
   items: readonly T[];
   getKey: (item: T) => string;
   renderItem: (item: T, cell: GridCell) => React.ReactNode;
   label: string;
   minColumn?: number;
   className?: string;
+  /** Spacing and the fixed height under each 16:10 picture, for tiles other than wallpaper cards. */
+  rowGap?: number;
+  colGap?: number;
+  infoHeight?: number;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
@@ -37,9 +44,9 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   const [focusIndex, setFocusIndex] = useState(0);
   const pendingFocus = useRef<number | null>(null);
 
-  const cols = Math.max(1, Math.floor((width + COL_GAP) / (minColumn + COL_GAP)));
-  const colWidth = width > 0 ? (width - COL_GAP * (cols - 1)) / cols : 0;
-  const rowHeight = colWidth * 0.625 + INFO_HEIGHT + ROW_GAP;
+  const cols = Math.max(1, Math.floor((width + colGap) / (minColumn + colGap)));
+  const colWidth = width > 0 ? (width - colGap * (cols - 1)) / cols : 0;
+  const rowHeight = colWidth * 0.625 + infoHeight + rowGap;
   const totalRows = Math.ceil(items.length / cols);
   const windowed = items.length > VIRTUALIZE_ABOVE && width > 0 && viewport.height > 0;
   // Before the first measure a big list shows only a first screenful, not every card.
@@ -124,10 +131,11 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
 
   const style: React.CSSProperties = {};
   if (width > 0) style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+  if (rowGap !== ROW_GAP || colGap !== COL_GAP) style.gap = `${rowGap}px ${colGap}px`;
   if (windowed) {
     style.paddingTop = startRow * rowHeight;
     style.paddingBottom = (totalRows - endRow) * rowHeight;
-    style.gridAutoRows = rowHeight - ROW_GAP;
+    style.gridAutoRows = rowHeight - rowGap;
   }
 
   return (

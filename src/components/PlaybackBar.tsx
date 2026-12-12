@@ -38,6 +38,7 @@ const LoadErrors: React.FC = () => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const dismiss = useAppStore((s) => s.dismissWallpaperError);
   const apply = useAppStore((s) => s.applyMonitorSource);
+  const approveApplication = useAppStore((s) => s.approveApplication);
   const retry = (monitorId: string, wallpaperId: string | null) => {
     const monitor = monitors.find((m) => m.monitorId === monitorId);
     // The display's own source: for a playlist that is the playlist, not the item that failed
@@ -45,7 +46,10 @@ const LoadErrors: React.FC = () => {
     const source: WallpaperSource | undefined =
       monitor?.activeSource ?? (wallpaperId ? { kind: 'workshop', wallpaperId } : undefined);
     dismiss(monitorId);
-    if (source) apply(monitorId, source).catch((err) => toast.error(err, 'Could not set wallpaper'));
+    if (!source) return;
+    // A playlist's program wallpaper that was refused asks here (a single wallpaper asks in apply).
+    const allowed = wallpaperId && source.kind === 'playlist' ? approveApplication(wallpaperId) : Promise.resolve(true);
+    allowed.then((ok) => (ok ? apply(monitorId, source) : undefined)).catch((err) => toast.error(err, 'Could not set wallpaper'));
   };
   return <>
     {Object.entries(wallpaperErrors).map(([monitorId, failure]) => (

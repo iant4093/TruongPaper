@@ -24,8 +24,8 @@ use tokio::sync::{mpsc, Notify};
 use truongpaper_steam::{
     core_assets_bootstrap_args, core_assets_bootstrapped, fetch_workshop_preview,
     find_local_we_core_assets_dir, parse_workshop_url_or_id, password_login_args,
-    pubfile_download_args, qr_login_args, run_depot_downloader_sidecar, scan_workshop_directories,
-    validate_password, write_core_assets_filelist, SidecarEvent, SidecarHandle, WorkshopPreview,
+    pubfile_download_args, qr_login_args, run_depot_downloader_sidecar, validate_password,
+    write_core_assets_filelist, SidecarEvent, SidecarHandle, WorkshopPreview,
     DEFAULT_MAX_DOWNLOADS,
 };
 
@@ -557,27 +557,115 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
 }
 
 /// Scans `<app_data>/wallpapers/workshop` + local Steam `431960` folders into the library.
+/// Rows whose folder under a scanned root is gone leave the library.
 pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String> {
     let root = state.workshop_dir();
     let local_root = crate::commands::library::local_dir(state);
-    let (found, local) = tokio::task::spawn_blocking(move || {
-        (
-            scan_workshop_directories(&root),
-            truongpaper_steam::local_import::scan_local_root(&local_root),
-        )
+    let existing: HashMap<String, db::WallpaperRow> = db::list_wallpapers(&state.db.lock())?
+        .into_iter()
+        .map(|r| (r.wallpaper_id.clone(), r))
+        .collect();
+    // Folders being (re)installed right now are briefly missing.
+    let active: HashSet<String> = state
+        .steam
+        .downloads
+        .lock()
+        .keys()
+        .map(|id| format!("workshop:{id}"))
+        .collect();
+    let (found, local, missing) = tokio::task::spawn_blocking(move || {
+        let mut roots = Vec::new();
+        if root.is_dir() {
+            roots.push(root);
+        }
+        roots.extend(truongpaper_steam::local_sync::local_workshop_content_dirs());
+        let found = truongpaper_steam::local_sync::scan_workshop_roots(&roots);
+        let local = truongpaper_steam::local_import::scan_local_root(&local_root);
+        if local_root.is_dir() {
+            roots.push(local_root);
+        }
+        let seen: HashSet<&str> = found
+            .iter()
+            .chain(&local)
+            .map(|w| w.wallpaper_id.as_str())
+            .collect();
+        let missing: Vec<String> = existing
+            .values()
+            .filter(|row| !seen.contains(row.wallpaper_id.as_str()))
+            .filter(|row| !active.contains(&row.wallpaper_id))
+            .filter(|row| {
+                let dir = Path::new(&row.install_dir);
+                dir.parent().is_some_and(|p| roots.iter().any(|r| r == p)) && !dir.exists()
+            })
+            .map(|row| row.wallpaper_id.clone())
+            .collect();
+        let found: Vec<_> = found
+            .into_iter()
+            .filter(|w| !row_matches(existing.get(&w.wallpaper_id), w, Some(&w.workshop_id)))
+            .collect();
+        let local: Vec<_> = local
+            .into_iter()
+            .filter(|w| !row_matches(existing.get(&w.wallpaper_id), w, None))
+            .collect();
+        (found, local, missing)
     })
     .await
     .map_err(|e| e.to_string())?;
-    // Downloads and Steam updates rewrite project.json files: drop the parsed copies.
-    state.library.invalidate_all();
+    // One transaction: thousands of autocommits would hold the lock for seconds.
     {
         let conn = state.db.lock();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         for w in &found {
-            db::upsert_discovered(&conn, w)?;
+            db::upsert_discovered(&tx, w)?;
         }
         for w in &local {
-            crate::commands::library::upsert_local(&conn, w)?;
+            crate::commands::library::upsert_local(&tx, w)?;
         }
+        for id in &missing {
+            db::delete_wallpaper(&tx, id)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    if !missing.is_empty() {
+        crate::scheduler::invalidate_playlist_cache();
+        for id in &missing {
+            crate::wallpaper_preview::remove_cached(&state.app_data_dir, id);
+        }
+    }
+    list_items(state).await
+}
+
+/// `true` when the stored row already says what the scan found.
+fn row_matches(
+    row: Option<&db::WallpaperRow>,
+    w: &truongpaper_steam::local_sync::DiscoveredWorkshopWallpaper,
+    workshop_id: Option<&str>,
+) -> bool {
+    row.is_some_and(|r| {
+        r.workshop_id.as_deref() == workshop_id
+            && r.title == w.title
+            && r.wallpaper_type == w.r#type
+            && r.install_dir == w.install_dir
+            && r.preview_path.as_deref() == Some(w.preview_path.as_str())
+            && r.bytes == w.bytes
+            && r.audio_reactive == w.audio_reactive
+    })
+}
+
+/// Reads the one folder a download just installed into the library, then lists it.
+async fn sync_installed_item(
+    state: &AppState,
+    dir: PathBuf,
+    folder: String,
+) -> Result<Vec<WallpaperItem>, String> {
+    let found = tokio::task::spawn_blocking(move || {
+        truongpaper_steam::local_sync::read_item_dir(&dir, &folder)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(w) = &found {
+        db::upsert_discovered(&state.db.lock(), w)?;
+        state.library.invalidate(Path::new(&w.install_dir));
     }
     list_items(state).await
 }
@@ -727,10 +815,18 @@ pub async fn steam_download_workshop_item(
         } else {
             Vec::new()
         };
+        let from_mirror = username.is_none();
         let installed = tokio::task::spawn_blocking(move || {
-            if truongpaper_steam::local_sync::read_item_dir(&staged, &folder).is_none() {
+            let Some(found) = truongpaper_steam::local_sync::read_item_dir(&staged, &folder) else {
                 return Err(
                     "Download finished but the item has no readable project.json".to_string(),
+                );
+            };
+            // Workshop tags can be wrong: a program from the third-party mirror is never installed.
+            if from_mirror && found.r#type == "application" {
+                return Err(
+                    "This wallpaper is a program. Download it with Steam instead of GGNetwork."
+                        .to_string(),
                 );
             }
             crate::commands::library::with_io_retry(|| install_staged(&staged, &target, &backup))
@@ -738,7 +834,7 @@ pub async fn steam_download_workshop_item(
         })
         .await
         .map_err(|e| e.to_string())?;
-        let items = sync_library(&state).await;
+        let items = sync_installed_item(&state, out_dir.clone(), workshop_id.clone()).await;
         crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing).await;
         installed?;
         let items = items?;

@@ -437,3 +437,34 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     expect(invokeMock.mock.calls.map((c) => c[0]).sort()).toEqual(['monitors_list', 'photo_get_status']);
   });
 });
+
+describe('Application wallpapers', () => {
+  const app = { wallpaperId: 'workshop:9', title: 'Aquarium', type: 'application', userProperties: {}, adjustments: {} };
+
+  it('asks before a program first runs and keeps the answer in the backend', async () => {
+    useAppStore.setState({ wallpapers: [app as never] });
+    invokeMock.mockImplementation(async (cmd: string) => (cmd === 'wallpaper_application_approved' ? false : responses[cmd] ?? null));
+    const applied = useAppStore.getState().applyMonitorSource('M1', { kind: 'workshop', wallpaperId: 'workshop:9' });
+    await vi.waitFor(() => expect(useFeedback.getState().confirm).not.toBeNull());
+    useFeedback.getState().answer(true);
+    await applied;
+    expect(calls().map((c) => c[0])).toEqual(['wallpaper_application_approved', 'wallpaper_approve_application', 'monitor_apply_wallpaper', 'monitors_list']);
+  });
+
+  it('does not run a program the user declined', async () => {
+    useAppStore.setState({ wallpapers: [app as never] });
+    invokeMock.mockImplementation(async (cmd: string) => (cmd === 'wallpaper_application_approved' ? false : responses[cmd] ?? null));
+    const applied = useAppStore.getState().applyMonitorSource('M1', { kind: 'workshop', wallpaperId: 'workshop:9' });
+    await vi.waitFor(() => expect(useFeedback.getState().confirm).not.toBeNull());
+    useFeedback.getState().answer(false);
+    await expect(applied).rejects.toThrow('Cancelled');
+    expect(calls().map((c) => c[0])).toEqual(['wallpaper_application_approved']);
+  });
+
+  it('moves approvals kept in localStorage to the backend once', async () => {
+    localStorage.setItem('truongpaper.trustedApplications', JSON.stringify(['workshop:9']));
+    await useAppStore.getState().refreshAll();
+    await vi.waitFor(() => expect(localStorage.getItem('truongpaper.trustedApplications')).toBeNull());
+    expect(calls()).toContainEqual(['wallpaper_approve_application', { wallpaperId: 'workshop:9' }]);
+  });
+});

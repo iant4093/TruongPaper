@@ -394,9 +394,9 @@ async fn render() -> anyhow::Result<()> {
             &FrameUniformInputs {
                 time: args
                     .get(5)
-                    .and_then(|v| v.parse::<f32>().ok())
+                    .and_then(|v| v.parse::<f64>().ok())
                     .unwrap_or_default()
-                    + i as f32 / 30.0,
+                    + f64::from(i) / 30.0,
                 audio_64: [audio, audio],
                 ..Default::default()
             },

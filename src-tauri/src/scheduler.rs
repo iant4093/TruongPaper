@@ -958,6 +958,33 @@ async fn wait_bounded<T>(
     }
 }
 
+/// `true` for a Workshop item whose wallpaper type cannot run on this OS.
+fn unsupported_here(conn: &rusqlite::Connection, item: &PlaylistItem) -> bool {
+    let PlaylistItem::Workshop { wallpaper_id } = item else {
+        return false;
+    };
+    crate::db::get_wallpaper(conn, wallpaper_id)
+        .ok()
+        .flatten()
+        .is_some_and(|row| {
+            !truongpaper_platform::is_wallpaper_type_supported_on_this_os(&row.wallpaper_type)
+        })
+}
+
+/// Whether the playlist still has an item its mode allows that runs on this OS.
+fn has_playable_item(conn: &rusqlite::Connection, playlist_id: &str) -> bool {
+    cached_playlists(conn).is_ok_and(|playlists| {
+        playlists
+            .iter()
+            .find(|p| p.playlist_id == playlist_id)
+            .is_some_and(|p| {
+                p.items
+                    .iter()
+                    .any(|i| playlist_item_allowed(p.mode, i) && !unsupported_here(conn, i))
+            })
+    })
+}
+
 /// Runs one rotation; the caller holds the monitor's apply lock.
 async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -> PlanOutcome {
     let (Some(state), Some(photo)) = (
@@ -1005,9 +1032,27 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
         RotationAction::NextPhoto => show_photo(app, state, photo, id, true).await,
         RotationAction::ShowPlaylistItem {
             playlist_id, item, ..
-        } => show_playlist_item(app, state, photo, id, playlist_id, item, true).await,
+        } => {
+            // Items that cannot run here (Windows-only programs on Mac) are skipped, not
+            // retried: move on to the next item if the playlist has one that can.
+            let skip = {
+                let conn = state.db.lock();
+                unsupported_here(&conn, item).then(|| has_playable_item(&conn, playlist_id))
+            };
+            if let Some(move_on) = skip {
+                tracing::info!("rotation scheduler: {id} skips an item this OS cannot run");
+                if move_on {
+                    request_next(id);
+                }
+                return PlanOutcome::default();
+            }
+            show_playlist_item(app, state, photo, id, playlist_id, item, true).await
+        }
     };
-    let failed = res.is_err();
+    // A program wallpaper the user has not allowed is skipped, not retried.
+    let failed = res
+        .as_ref()
+        .is_err_and(|err| !err.contains(crate::commands::monitor::APPLICATION_NOT_APPROVED));
     if let Err(err) = res {
         tracing::warn!(
             "rotation scheduler: {:?} rotation of {id} failed: {err}",

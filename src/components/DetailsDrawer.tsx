@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { Check, Star, Trash2, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { PresetBar } from './PresetBar';
@@ -14,10 +15,12 @@ import type { StudioTab } from '../App';
 
 /** The details drawer content for the selected wallpaper or the Photography source. */
 export const DetailsDrawer: React.FC<{
+  /** False while the drawer is hidden: heavy panels (the playlist wallpaper picker) stay unmounted. */
+  open?: boolean;
   closeRef: React.RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   onNavigate: (tab: StudioTab) => void;
-}> = ({ closeRef, onClose, onNavigate }) => {
+}> = ({ open = true, closeRef, onClose, onNavigate }) => {
   const photoSource = useAppStore((s) => s.selectedPhotoSource);
   const selected = useAppStore((s) => s.wallpapers.find((w) => w.wallpaperId === s.selectedWallpaperId));
   const playlist = useAppStore((s) => s.playlists.find((p) => p.playlistId === s.selectedPlaylistId));
@@ -42,6 +45,8 @@ export const DetailsDrawer: React.FC<{
   const setLocalWallpaperProperty = useAppStore((s) => s.setLocalWallpaperProperty);
   const setLocalWallpaperAdjustments = useAppStore((s) => s.setLocalWallpaperAdjustments);
   const [applying, setApplying] = useState(false);
+  const soundNote = useMacSoundCaptureMissing(Boolean(open && selected?.audioReactive
+    && monitor.sourceKind === 'workshop' && monitor.sourceWallpaperId === selected.wallpaperId));
 
   if (!photoSource && !selected && !playlist) return null;
   const title = photoSource ? 'Ian Truong Photography' : playlist ? playlist.name : selected!.title;
@@ -88,6 +93,8 @@ export const DetailsDrawer: React.FC<{
         <div className="inspector-buttons">
           {current ? (
             <span className="inspector-current"><Check size={14} /> Current on this display</span>
+          ) : selected?.windowsOnly ? (
+            <button type="button" className="button button-primary" disabled>Windows only</button>
           ) : (
             <button type="button" className="button button-primary" disabled={!monitor.id || applying} onClick={() => void apply()}>
               {applying ? 'Applying…' : 'Set as wallpaper'}
@@ -100,6 +107,7 @@ export const DetailsDrawer: React.FC<{
             </button>
           )}
         </div>
+        {soundNote && <div className="inspector-facts" role="note">Sound reaction on Mac needs a loopback device such as BlackHole.</div>}
       </div>
       {photoSource ? (
         <div className="photo-source-inspector">
@@ -107,7 +115,7 @@ export const DetailsDrawer: React.FC<{
           <PhotoSourceSettings onMore={() => onNavigate('photos')} />
         </div>
       ) : playlist ? (
-        <PlaylistDetails playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} />
+        <PlaylistDetails playlist={playlist} open={open} onClose={onClose} onMore={() => onNavigate('playlists')} />
       ) : selected && (
         <>
           <div className="inspector-preview"><Thumb src={wallpaperPreviewSrc(selected)} alt={selected.title} height={150} /></div>
@@ -128,3 +136,24 @@ export const DetailsDrawer: React.FC<{
     </aside>
   );
 };
+
+const isMac = /Mac/.test(navigator.platform);
+
+/** True while `playing` (an audio-reactive wallpaper on screen) on a Mac that captures no sound. */
+function useMacSoundCaptureMissing(playing: boolean): boolean {
+  const [missing, setMissing] = useState(false);
+  useEffect(() => {
+    setMissing(false);
+    if (!isMac || !playing) return;
+    let cancelled = false;
+    const check = () => {
+      invoke<boolean | null>('audio_capture_status')
+        .then((capturing) => { if (!cancelled) setMissing(capturing === false); })
+        .catch(() => {});
+    };
+    check();
+    const timer = window.setInterval(check, 5000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [playing]);
+  return missing;
+}

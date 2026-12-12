@@ -414,6 +414,26 @@ fn particles_step_with_cursor() {
 }
 
 #[test]
+fn particles_in_a_hidden_group_do_not_step() {
+    let t = TempDir::new("sg-particles-hidden");
+    t.write(
+        "particles/sparks.json",
+        r#"{ "maxcount": 32, "emitter": [ { "name": "boxrandom", "rate": 100 } ], "renderer": [ { "name": "sprite" } ] }"#,
+    );
+    let mut g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [
+            { "id": 1, "name": "Group", "origin": "0 0 0", "visible": false },
+            { "id": 2, "name": "Spark", "parent": 1, "particle": "particles/sparks.json", "origin": "960 540 0" } ] }"#,
+        None,
+    );
+    let li = g.find_layer("Spark").unwrap();
+    assert!(g.layers[li].visible && !g.effective_visible(li));
+    g.step_particles(0.1, Vec2::new(100.0, 100.0));
+    assert!(g.particle_system(li).unwrap().particles.is_empty());
+}
+
+#[test]
 fn parallax_smoothing_with_delay() {
     let rt = CameraRuntime {
         parallax_enabled: true,

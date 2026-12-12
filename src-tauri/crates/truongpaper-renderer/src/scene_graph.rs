@@ -2197,14 +2197,13 @@ impl SceneGraph {
     /// Steps every particle system of a visible layer. `cursor_world` is in scene units and is
     /// converted into each layer's local space for cursor-bound control points.
     pub fn step_particles(&mut self, dt: f32, cursor_world: Vec2) {
-        for (li, inst) in &mut self.particles {
-            let Some(layer) = self.layers.get(*li) else {
-                continue;
-            };
-            if !layer.visible {
+        let mut particles = std::mem::take(&mut self.particles);
+        for (li, inst) in &mut particles {
+            // Also skips layers hidden through a hidden parent group.
+            if !self.effective_visible(*li) {
                 continue;
             }
-            let inv = layer.world_matrix.inverse();
+            let inv = self.layers[*li].world_matrix.inverse();
             let local = if inv.is_finite() {
                 inv.transform_point3(cursor_world.extend(0.0))
             } else {
@@ -2212,6 +2211,7 @@ impl SceneGraph {
             };
             inst.step(dt, local);
         }
+        self.particles = particles;
     }
 
     /// Particle system of a particle layer.

@@ -307,6 +307,8 @@ pub struct SceneRuntime {
     click_target: Option<String>,
     storage: Option<ScriptStorage>,
     storage_saved: Instant,
+    /// An oversized `localStorage` save was refused (logged once).
+    storage_oversize_logged: bool,
 }
 
 /// Wall-clock cost of the per-frame script step. Printed on drop when the
@@ -415,6 +417,7 @@ impl SceneRuntime {
             click_target: None,
             storage,
             storage_saved: Instant::now(),
+            storage_oversize_logged: false,
         };
 
         rt.layer_idx = rt
@@ -563,8 +566,8 @@ impl SceneRuntime {
     }
 
     /// Seconds stepped while not paused (`engine.runtime`).
-    pub fn elapsed(&self) -> f32 {
-        self.elapsed as f32
+    pub fn elapsed(&self) -> f64 {
+        self.elapsed
     }
 
     pub fn is_paused(&self) -> bool {
@@ -1085,6 +1088,18 @@ impl SceneRuntime {
         match self.engine.take_storage() {
             Ok(changed) => {
                 for (location, json) in changed {
+                    // Never write what `read` would ignore anyway.
+                    if json.len() as u64 > STORAGE_MAX_FILE {
+                        if !self.storage_oversize_logged {
+                            self.storage_oversize_logged = true;
+                            tracing::warn!(
+                                "scene {}: localStorage too large to save ({} bytes)",
+                                self.graph.scene_path,
+                                json.len()
+                            );
+                        }
+                        continue;
+                    }
                     storage.write(&location, &json);
                 }
             }
@@ -1176,13 +1191,11 @@ impl SceneRuntime {
             SoundPlaybackMode::Random => &paths[rng.index(paths.len())],
             SoundPlaybackMode::Loop | SoundPlaybackMode::Single => &paths[0],
         };
-        let bytes = match vfs.read_bytes(rel) {
-            Ok(b) => b,
-            Err(err) => {
-                tracing::warn!("Sound layer '{}': cannot read {rel}: {err}", obj.name);
-                return None;
-            }
-        };
+        // The player reads (and caches) the file; only check that it exists here.
+        if let Err(err) = vfs.open_asset(rel) {
+            tracing::warn!("Sound layer '{}': cannot read {rel}: {err}", obj.name);
+            return None;
+        }
         let key = l.key();
         let layer_volume = match self.sound_ctl.get(&key).and_then(|c| c.volume) {
             Some(v) => v,
@@ -1195,7 +1208,6 @@ impl SceneRuntime {
         Some(SoundLayerPlan {
             object_name: key,
             path: rel.clone(),
-            bytes,
             mode,
             volume: effective_volume(layer_volume, master_volume),
         })

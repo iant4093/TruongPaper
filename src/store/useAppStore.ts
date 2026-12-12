@@ -164,6 +164,8 @@ export interface AppState {
   /** Next photo or next playlist item on a display. */
   playbackNext: (monitorId: string) => Promise<void>;
   applyMonitorSource: (monitorId: string, source: WallpaperSource) => Promise<void>;
+  /** Asks before an Application wallpaper first runs (or after its program changed). False when declined. */
+  approveApplication: (wallpaperId: string) => Promise<boolean>;
   updateWallpaperProperty: (wallpaperId: string, key: string, value: string | number | boolean) => Promise<void>;
   updateWallpaperAdjustments: (wallpaperId: string, adjustments: UniversalAdjustments) => Promise<void>;
   /** Local-only optimistic updates (used by PropertyInspector, which invokes the backend itself). */
@@ -178,15 +180,10 @@ export interface AppState {
 }
 
 // Albums and presets live in the backend (`photo_list_albums`, `wallpaper_list_presets`).
-/** Application wallpapers the user agreed to run (asked once per wallpaper). */
-const TRUSTED_APPS_KEY = 'truongpaper.trustedApplications';
-const trustedApplications = (): string[] => {
-  try { return JSON.parse(localStorage.getItem(TRUSTED_APPS_KEY) ?? '[]') as string[]; } catch { return []; }
-};
-const isTrustedApplication = (id: string) => trustedApplications().includes(id);
-const trustApplication = (id: string) => {
-  try { localStorage.setItem(TRUSTED_APPS_KEY, JSON.stringify([...new Set([...trustedApplications(), id])])); } catch { /* asked again next time */ }
-};
+/** Older builds kept the Application wallpapers the user agreed to run only here. */
+const LEGACY_TRUSTED_APPS_KEY = 'truongpaper.trustedApplications';
+/** The tray popover has no confirm dialog; there the backend's refusal is the answer. */
+let canAskToRunPrograms = true;
 
 // These localStorage keys are older mirrors, read once to move albums the backend lacks.
 const LEGACY_ALBUMS_KEY = 'truongpaper.savedAlbums';
@@ -320,9 +317,22 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   };
 
+  /** One-time move of the "Run program?" answers kept in localStorage into the backend. */
+  const migrateTrustedApplications = async () => {
+    let ids: string[];
+    try { ids = JSON.parse(localStorage.getItem(LEGACY_TRUSTED_APPS_KEY) ?? '[]') as string[]; } catch { return; }
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    for (const wallpaperId of ids) {
+      // A wallpaper no longer in the library has nothing to approve.
+      try { await invoke('wallpaper_approve_application', { wallpaperId }); } catch { /* skipped */ }
+    }
+    try { localStorage.removeItem(LEGACY_TRUSTED_APPS_KEY); } catch { /* storage unavailable */ }
+  };
+
   /** Studio loads everything; the tray popover (`light`) only what it shows. */
   const loadAll = async (light: boolean) => {
       if (light) {
+        canAskToRunPrograms = false;
         const [photoStatus, monitors, wallpapers, settings] = await Promise.all([
           invoke<PhotoStatus>('photo_get_status'),
           invoke<MonitorInfo[]>('monitors_list'),
@@ -368,6 +378,7 @@ export const useAppStore = create<AppState>((set, get) => {
         playlists,
       }));
       if (savedAlbums) void migrateLegacyLists(savedAlbums);
+      void migrateTrustedApplications();
   };
 
   return {
@@ -875,20 +886,23 @@ export const useAppStore = create<AppState>((set, get) => {
       await invoke('playback_next', { monitorId });
     },
 
+    approveApplication: async (wallpaperId) => {
+      const wallpaper = get().wallpapers.find((w) => w.wallpaperId === wallpaperId);
+      // A program that cannot run on this OS is refused by the backend; nothing to approve.
+      if (wallpaper?.type !== 'application' || wallpaper.windowsOnly || !canAskToRunPrograms) return true;
+      if (await invoke<boolean>('wallpaper_application_approved', { wallpaperId })) return true;
+      const ok = await confirmAction(
+        `Run “${wallpaper.title}”?`,
+        'Run program',
+        'This wallpaper is a program from the Workshop and runs with your account’s access to files. Only run wallpapers you trust.',
+      );
+      if (ok) await invoke('wallpaper_approve_application', { wallpaperId });
+      return ok;
+    },
+
     applyMonitorSource: async (monitorId, source) => {
-      if (source.kind === 'workshop') {
-        const wallpaper = get().wallpapers.find((w) => w.wallpaperId === source.wallpaperId);
-        const monitor = get().monitors.find((m) => m.monitorId === monitorId);
-        const alreadyHere = monitor?.activeSource.kind === 'workshop' && monitor.activeSource.wallpaperId === source.wallpaperId;
-        if (wallpaper?.type === 'application' && !alreadyHere && !isTrustedApplication(wallpaper.wallpaperId)) {
-          const ok = await confirmAction(
-            `Run “${wallpaper.title}”?`,
-            'Run program',
-            'This wallpaper is a program from the Workshop and runs with your account’s access to files. Only run wallpapers you trust.',
-          );
-          if (!ok) throw new CancelledError();
-          trustApplication(wallpaper.wallpaperId);
-        }
+      if (source.kind === 'workshop' && !(await get().approveApplication(source.wallpaperId))) {
+        throw new CancelledError();
       }
       const seq = ++applySeq;
       const showList = async () => {

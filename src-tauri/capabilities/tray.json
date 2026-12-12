@@ -25,6 +25,7 @@
     "allow-playback-next",
     "allow-playlist-list",
     "allow-settings-get",
-    "allow-settings-update"
+    "allow-settings-update",
+    "allow-show-studio"
   ]
 }

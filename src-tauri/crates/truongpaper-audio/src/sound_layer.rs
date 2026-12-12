@@ -126,24 +126,48 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
 
 /// Plays a scene's sound layers. Defaults to the cpal output backend; any kira [`Backend`]
 /// (e.g. `MockBackend`) can be supplied through [`SceneSoundPlayer::from_manager`].
+///
+/// The audio output is opened only when there is something audible to play and closed again
+/// by [`Self::stop_all`], so a silent, muted or paused scene keeps no output stream running.
 pub struct SceneSoundPlayer<B: Backend = DefaultBackend> {
-    manager: AudioManager<B>,
-    active_handles: Vec<StaticSoundHandle>,
+    manager: Option<AudioManager<B>>,
+    /// Opening the output failed once; not retried for this player.
+    unavailable: bool,
+    /// Playing handles with their own layer volume (before the master volume).
+    active_handles: Vec<(StaticSoundHandle, f64)>,
+    master_volume: f64,
 }
 
-impl SceneSoundPlayer<DefaultBackend> {
-    /// Opens the default audio output device.
-    pub fn new() -> anyhow::Result<Self> {
-        let manager = AudioManager::<DefaultBackend>::new(AudioManagerSettings::default())?;
-        Ok(Self::from_manager(manager))
+impl<B: Backend> Default for SceneSoundPlayer<B>
+where
+    B::Settings: Default,
+{
+    fn default() -> Self {
+        Self {
+            manager: None,
+            unavailable: false,
+            active_handles: Vec::new(),
+            master_volume: 1.0,
+        }
     }
 }
 
-impl<B: Backend> SceneSoundPlayer<B> {
+impl SceneSoundPlayer<DefaultBackend> {
+    /// A player that opens the default audio output device on first playback.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl<B: Backend> SceneSoundPlayer<B>
+where
+    B::Settings: Default,
+    B::Error: std::fmt::Debug,
+{
     pub fn from_manager(manager: AudioManager<B>) -> Self {
         Self {
-            manager,
-            active_handles: Vec::new(),
+            manager: Some(manager),
+            ..Self::default()
         }
     }
 
@@ -177,9 +201,27 @@ impl<B: Backend> SceneSoundPlayer<B> {
         self.play_plans(plans)
     }
 
-    /// Decodes and plays each plan. Returns the number of sounds that started.
+    /// Decodes and plays each plan at its own volume. Returns the number of sounds that started.
     pub fn play_plans(&mut self, plans: Vec<SoundLayerPlan>) -> usize {
-        let mut started = 0;
+        self.play_plans_with_master(plans, 1.0)
+    }
+
+    /// Decodes and plays each plan at `plan.volume * master_volume`; the master volume can be
+    /// changed later with [`Self::set_master_volume`]. Returns the number of sounds that started.
+    pub fn play_plans_with_master(
+        &mut self,
+        plans: Vec<SoundLayerPlan>,
+        master_volume: f32,
+    ) -> usize {
+        let master = effective_volume(master_volume, 1.0);
+        self.master_volume = master;
+        if !plans.iter().any(|p| p.volume * self.master_volume > 0.0) {
+            return 0;
+        }
+        let Some(manager) = self.manager() else {
+            return 0;
+        };
+        let mut started_handles = Vec::new();
         for plan in plans {
             let mut sound_data = match StaticSoundData::from_cursor(Cursor::new(plan.bytes)) {
                 Ok(d) => d,
@@ -195,20 +237,30 @@ impl<B: Backend> SceneSoundPlayer<B> {
             if plan.mode.is_loop() {
                 sound_data = sound_data.loop_region(..);
             }
-            sound_data = sound_data.volume(plan.volume);
-            match self.manager.play(sound_data) {
-                Ok(handle) => {
-                    self.active_handles.push(handle);
-                    started += 1;
-                }
+            sound_data = sound_data.volume(plan.volume * master);
+            match manager.play(sound_data) {
+                Ok(handle) => started_handles.push((handle, plan.volume)),
                 Err(e) => tracing::warn!("Sound layer '{}': play failed: {e}", plan.object_name),
             }
+        }
+        let started = started_handles.len();
+        self.active_handles.extend(started_handles);
+        if self.active_handles.is_empty() {
+            self.manager = None;
         }
         started
     }
 
+    /// Changes the master volume of the playing sounds in place (no restart, no re-decode).
+    pub fn set_master_volume(&mut self, master_volume: f32) {
+        self.master_volume = effective_volume(master_volume, 1.0);
+        for (handle, layer_volume) in &mut self.active_handles {
+            handle.set_volume(*layer_volume * self.master_volume, Tween::default());
+        }
+    }
+
     pub fn set_paused(&mut self, paused: bool) {
-        for handle in &mut self.active_handles {
+        for (handle, _) in &mut self.active_handles {
             if paused {
                 handle.pause(Tween::default());
             } else {
@@ -217,16 +269,31 @@ impl<B: Backend> SceneSoundPlayer<B> {
         }
     }
 
-    /// Stops and releases every active sound.
+    /// Stops and releases every active sound and closes the audio output.
     pub fn stop_all(&mut self) {
-        for handle in &mut self.active_handles {
+        for (handle, _) in &mut self.active_handles {
             handle.stop(Tween::default());
         }
         self.active_handles.clear();
+        self.manager = None;
     }
 
     pub fn active_sound_count(&self) -> usize {
         self.active_handles.len()
+    }
+
+    /// The audio output, opened on first use.
+    fn manager(&mut self) -> Option<&mut AudioManager<B>> {
+        if self.manager.is_none() && !self.unavailable {
+            match AudioManager::<B>::new(AudioManagerSettings::default()) {
+                Ok(manager) => self.manager = Some(manager),
+                Err(e) => {
+                    tracing::warn!("scene sounds disabled (audio output unavailable): {e:?}");
+                    self.unavailable = true;
+                }
+            }
+        }
+        self.manager.as_mut()
     }
 }
 
@@ -433,7 +500,7 @@ mod tests {
         assert!(player
             .active_handles
             .iter()
-            .all(|h| h.state() == PlaybackState::Playing));
+            .all(|(h, _)| h.state() == PlaybackState::Playing));
 
         player.set_paused(true);
         player.set_paused(false);
@@ -449,5 +516,37 @@ mod tests {
 
         player.stop_all();
         assert_eq!(player.active_sound_count(), 0);
+    }
+
+    #[test]
+    fn output_opens_only_for_audible_sounds_and_closes_on_stop() {
+        let tmp = TempDir::new("lazy");
+        let vfs = mount_sounds(&tmp);
+        let scene = parse_scene_json(SCENE).unwrap();
+        let plans = |seed| {
+            let mut rng = StdRng::seed_from_u64(seed);
+            plan_scene_sounds(&vfs, &scene.objects, &UserPropertyMap::new(), 1.0, &mut rng)
+        };
+        let mut player = SceneSoundPlayer::<MockBackend>::default();
+
+        assert_eq!(player.play_plans_with_master(plans(1), 0.0), 0);
+        assert!(player.manager.is_none(), "muted: no output opened");
+        assert_eq!(player.play_plans_with_master(Vec::new(), 1.0), 0);
+        assert!(
+            player.manager.is_none(),
+            "no sound layers: no output opened"
+        );
+
+        assert_eq!(player.play_plans_with_master(plans(1), 0.5), 2);
+        assert!(player.manager.is_some());
+        player.set_master_volume(1.0);
+        assert_eq!(
+            player.active_sound_count(),
+            2,
+            "volume changes keep the sounds"
+        );
+
+        player.stop_all();
+        assert!(player.manager.is_none(), "stop closes the output");
     }
 }

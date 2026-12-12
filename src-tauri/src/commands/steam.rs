@@ -25,7 +25,7 @@ use truongpaper_steam::{
     core_assets_bootstrap_args, core_assets_bootstrapped, fetch_workshop_preview,
     find_local_we_core_assets_dir, parse_workshop_url_or_id, password_login_args,
     pubfile_download_args, qr_login_args, run_depot_downloader_sidecar, scan_workshop_directories,
-    validate_password, write_core_assets_filelist, SidecarEvent, WorkshopPreview,
+    validate_password, write_core_assets_filelist, SidecarEvent, SidecarHandle, WorkshopPreview,
     DEFAULT_MAX_DOWNLOADS,
 };
 
@@ -39,9 +39,11 @@ pub struct SteamSession {
     working_dir: PathBuf,
     downloads: Mutex<HashMap<String, Arc<Notify>>>,
     two_fa_tx: Mutex<Option<(u64, mpsc::Sender<String>)>>,
-    tasks: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    tasks: Mutex<HashMap<u64, (tokio::task::AbortHandle, SidecarHandle)>>,
     /// Task ids of sign-in runs, so a closed sign-in window can stop its QR session.
     logins: Mutex<HashSet<u64>>,
+    /// A core assets bootstrap is running.
+    bootstrapping: std::sync::atomic::AtomicBool,
     /// Whether the old keychain copy of the account name has been looked up this launch.
     legacy_checked: std::sync::atomic::AtomicBool,
     next_id: AtomicU64,
@@ -162,10 +164,11 @@ impl SteamSession {
     fn register(
         &self,
         handle: tokio::task::AbortHandle,
+        child: SidecarHandle,
         two_fa: Option<mpsc::Sender<String>>,
     ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.tasks.lock().insert(id, handle);
+        self.tasks.lock().insert(id, (handle, child));
         if let Some(two_fa) = two_fa {
             *self.two_fa_tx.lock() = Some((id, two_fa));
             self.logins.lock().insert(id);
@@ -178,7 +181,7 @@ impl SteamSession {
         let ids: Vec<u64> = self.logins.lock().drain().collect();
         let mut tasks = self.tasks.lock();
         for id in ids {
-            if let Some(handle) = tasks.remove(&id) {
+            if let Some((handle, _)) = tasks.remove(&id) {
                 handle.abort();
             }
         }
@@ -202,9 +205,11 @@ impl SteamSession {
         self.tasks.lock().len()
     }
 
-    /// Kills every sidecar (`kill_on_drop`) by aborting its task.
+    /// Kills every sidecar process right away and aborts its task. The kill does not wait for
+    /// the async runtime, which may not get to drop an aborted task when the app exits.
     pub fn abort_all(&self) {
-        for (_, handle) in self.tasks.lock().drain() {
+        for (_, (handle, child)) in self.tasks.lock().drain() {
+            child.kill();
             handle.abort();
         }
         self.logins.lock().clear();
@@ -298,6 +303,8 @@ async fn run_sidecar(
     let working_dir = session.working_dir.clone();
     let (two_fa_tx, two_fa_rx) = mpsc::channel::<String>(4);
     let (event_tx, mut event_rx) = mpsc::channel::<SidecarEvent>(64);
+    let child = SidecarHandle::default();
+    let task_child = child.clone();
     let task = tokio::spawn(async move {
         run_depot_downloader_sidecar(
             &bin,
@@ -307,11 +314,12 @@ async fn run_sidecar(
             password,
             signing_in.then_some(SIGN_IN_TIMEOUT + std::time::Duration::from_secs(5)),
             event_tx,
+            task_child,
         )
         .await
         .map_err(|e| e.to_string())
     });
-    let id = session.register(task.abort_handle(), signing_in.then_some(two_fa_tx));
+    let id = session.register(task.abort_handle(), child, signing_in.then_some(two_fa_tx));
     let mut activity = watch_activity(limits.watch_dir.as_deref()).await;
     loop {
         let next = tokio::select! {
@@ -509,6 +517,21 @@ fn recover_install_leftovers(workshop_root: &Path, active: &[String]) {
     }
 }
 
+/// Runs once at launch, before any download or import can start. Besides
+/// [`recover_install_leftovers`], it deletes the hidden `.guest-*` folders of GGNetwork
+/// downloads and the temp folders of local imports that a quit or crash left behind (the
+/// per-download cleanup must keep them, as they may belong to a running download).
+pub fn recover_leftovers_at_launch(workshop_root: &Path, local_root: &Path) {
+    recover_install_leftovers(workshop_root, &[]);
+    let staging = std::fs::read_dir(sibling_dir(workshop_root, "workshop-staging"));
+    for entry in staging.into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".guest-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    truongpaper_steam::local_import::recover_leftovers(local_root);
+}
+
 /// Replaces `target` with the finished `staged` folder. The old `target` is kept in `backup`
 /// until the swap succeeds and restored if it does not.
 fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Result<()> {
@@ -561,6 +584,17 @@ pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String
 
 /// First-run Wallpaper Engine core `assets/` bootstrap (skipped when a local WE install exists).
 async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathBuf, user: String) {
+    // Several downloads can finish while one bootstrap is still running.
+    if session.bootstrapping.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _done = Done(&session.bootstrapping);
     let needed = {
         let root = root.clone();
         tokio::task::spawn_blocking(move || {
@@ -582,17 +616,18 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
             return;
         }
     };
-    if let Err(err) = run_sidecar(
-        &session,
-        args,
-        false,
-        None,
-        SidecarLimits::default(),
-        |_| {},
-    )
-    .await
-    {
-        tracing::warn!("core assets bootstrap failed: {err}");
+    let limits = SidecarLimits {
+        inactivity: Some(DOWNLOAD_INACTIVITY),
+        watch_dir: Some(root.clone()),
+        cancel: None,
+    };
+    match run_sidecar(&session, args, false, None, limits, |_| {}).await {
+        Ok(()) => {
+            if let Err(err) = truongpaper_steam::mark_core_assets_bootstrapped(&root) {
+                tracing::warn!("could not record the finished core assets bootstrap: {err}");
+            }
+        }
+        Err(err) => tracing::warn!("core assets bootstrap failed: {err}"),
     }
 }
 
@@ -996,6 +1031,19 @@ mod tests {
     }
 
     #[test]
+    fn launch_cleanup_removes_hidden_guest_folders() {
+        let base = std::env::temp_dir().join(format!("tp-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workshop");
+        std::fs::create_dir_all(base.join("workshop-staging/.guest-x1/a")).unwrap();
+        std::fs::create_dir_all(base.join("workshop-staging/12")).unwrap();
+        recover_leftovers_at_launch(&root, &base.join("local"));
+        assert!(!base.join("workshop-staging/.guest-x1").exists());
+        assert!(!base.join("workshop-staging/12").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn staged_install_replaces_and_keeps_old_on_failure() {
         let root = std::env::temp_dir().join(format!("tp-install-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1087,7 +1135,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         });
         let (tx, mut rx) = mpsc::channel(1);
-        let id = session.register(task.abort_handle(), Some(tx));
+        let id = session.register(task.abort_handle(), SidecarHandle::default(), Some(tx));
         assert_eq!(session.running_count(), 1);
         session
             .two_fa_sender()
@@ -1112,9 +1160,9 @@ mod tests {
             })
         };
         let (download, login) = (sleep(), sleep());
-        session.register(download.abort_handle(), None);
+        session.register(download.abort_handle(), SidecarHandle::default(), None);
         let (tx, _rx) = mpsc::channel(1);
-        session.register(login.abort_handle(), Some(tx));
+        session.register(login.abort_handle(), SidecarHandle::default(), Some(tx));
         session.cancel_logins();
         assert!(login.await.unwrap_err().is_cancelled());
         assert!(session.two_fa_sender().is_none());

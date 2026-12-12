@@ -98,19 +98,23 @@ mod sync {
         }
         *last = Some(key);
         // Keep the image Windows currently references; replace it with a new filename each time.
-        if let Ok(mut files) = tokio::fs::read_dir(folder).await {
-            while let Ok(Some(file)) = files.next_entry().await {
-                let path = file.path();
-                if path != output && is_generated_still(&path) {
-                    let _ = tokio::fs::remove_file(path).await;
-                }
-            }
-        }
+        remove_other_stills(&folder, &output).await;
         Ok(())
     }
 }
 
-#[cfg(target_os = "windows")]
+/// Deletes the stills in `folder` made before `keep`, the one the system now references.
+async fn remove_other_stills(folder: &Path, keep: &Path) {
+    if let Ok(mut files) = tokio::fs::read_dir(folder).await {
+        while let Ok(Some(file)) = files.next_entry().await {
+            let path = file.path();
+            if path != keep && is_generated_still(&path) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+    }
+}
+
 fn is_generated_still(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -155,11 +159,13 @@ pub async fn wallpaper_set_lock_screen(
     validate_monitor_id(&monitor_id)?;
     let _setting = SET_LOCK_SCREEN.lock().await;
     let (_, source) = capture_source(&state, &monitor_id).await?;
-    let output = prepare_output(source, state.app_data_dir.join("lock-screen")).await?;
+    let folder = state.app_data_dir.join("lock-screen");
+    let output = prepare_output(source, folder.clone()).await?;
     if let Err(error) = apply_still(app, output.clone()).await {
         let _ = tokio::fs::remove_file(&output).await;
         return Err(error);
     }
+    remove_other_stills(&folder, &output).await;
     Ok(())
 }
 

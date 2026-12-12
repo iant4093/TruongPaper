@@ -2,6 +2,7 @@
 // public Ian Truong Photography album API, only on the CI runner. Never committed to main.
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 const root = process.cwd();
 const outAll = path.join(root, 'shots-out', 'all');
@@ -50,16 +51,23 @@ for (const k of ['scene', 'video', 'web', 'app']) {
 }
 
 const shots = {};
-const local = async (a, big) => {
-  const file = `${a.slug}${big ? '-big' : ''}.jpg`;
-  if (!fs.existsSync(path.join(pub, file))) await save(big ? a.coverImageUrl : a.coverThumbnailUrl, path.join(pub, file));
-  return `/shots/${file}`;
+const cache = new Map();
+const local = async (a, width) => {
+  const key = `${a.slug}-${width}`;
+  if (cache.has(key)) return cache.get(key);
+  const raw = path.join(pub, `${a.slug}-orig.jpg`);
+  if (!fs.existsSync(raw)) await save(a.coverImageUrl, raw);
+  const out = path.join(pub, `${key}.jpg`);
+  execFileSync('convert', [raw, '-auto-orient', '-resize', `${width}x${width}>`, '-strip', '-quality', '86', out]);
+  const uri = `data:image/jpeg;base64,${fs.readFileSync(out).toString('base64')}`;
+  cache.set(key, uri);
+  return uri;
 };
 for (const a of [...photos, ...catalog]) {
-  shots[a.slug] = await local(a, true);
-  shots[a.title] = await local(a, false);
+  shots[a.slug] = await local(a, 1800);
+  shots[a.title] = await local(a, 1000);
 }
-for (const w of Object.values(walls)) shots[w.title] = await local(w.album, false);
+for (const w of Object.values(walls)) shots[w.title] = await local(w.album, 1000);
 fs.writeFileSync(path.join(root, 'src', 'dev', 'shots.json'), JSON.stringify(shots, null, 1));
 
 const mockPath = path.join(root, 'src', 'dev', 'mockTauri.ts');

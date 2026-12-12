@@ -683,22 +683,19 @@ pub fn photo_deck_count(conn: &Connection, filter_key: &str) -> CoreResult<usize
     Ok(n.max(0) as usize)
 }
 
-/// Drops the decks of `filter`'s photo pool fetched at other width tiers (or without one), after
-/// the deck for `filter.deck_key()` was synced: the displays changed and those image links are
-/// no longer used. Shown history and cached files are keyed by photo id and stay.
-pub fn prune_other_width_decks(conn: &Connection, filter: &PhotoFilter) -> CoreResult<usize> {
-    let pool = filter.pool_key();
+/// Drops every deck other than `filter.deck_key()` after that deck was synced: only one filter
+/// and width tier is in use at a time, so decks of an earlier album or featured choice, or of
+/// another width tier, would only take up space. Shown history and cached files are keyed by
+/// photo id and stay.
+pub fn prune_other_decks(conn: &Connection, filter: &PhotoFilter) -> CoreResult<usize> {
     let keep = filter.deck_key();
-    // Pool keys hold only `f=`, `a=`, digits, lower-case letters, `-`, `,` and `;`, so `LIKE`
-    // has no wildcard to escape.
-    let pattern = format!("{pool};w=%");
     let removed = conn.execute(
-        "DELETE FROM photo_deck WHERE (filter_key = ?1 OR filter_key LIKE ?2) AND filter_key <> ?3",
-        params![pool, pattern, keep],
+        "DELETE FROM photo_deck WHERE filter_key <> ?1",
+        params![keep],
     )?;
     conn.execute(
-        "DELETE FROM photo_deck_meta WHERE (filter_key = ?1 OR filter_key LIKE ?2) AND filter_key <> ?3",
-        params![pool, pattern, keep],
+        "DELETE FROM photo_deck_meta WHERE filter_key <> ?1",
+        params![keep],
     )?;
     Ok(removed)
 }
@@ -1096,7 +1093,9 @@ pub fn cached_bytes_total(conn: &Connection) -> CoreResult<u64> {
 }
 
 /// Chooses which files must go to fit `incoming_bytes` under `max_cache_bytes`: oldest
-/// already-shown, non-favorite, non-displayed first. Unshown (queued) photos are never chosen.
+/// already-shown, non-favorite, non-displayed first. Then photos shown before whose history was
+/// cleared (an exhausted filter starting over, possibly since switched away from), oldest first.
+/// Never-shown (queued) photos are never chosen.
 pub fn plan_cache_eviction(
     conn: &Connection,
     app_data_dir: &Path,
@@ -1117,8 +1116,7 @@ pub fn plan_cache_eviction(
          WHERE file_present = 1
            AND is_favorite = 0
            AND last_shown_at IS NOT NULL
-           AND id IN (SELECT photo_id FROM photos_history)
-         ORDER BY last_shown_at ASC",
+         ORDER BY id NOT IN (SELECT photo_id FROM photos_history), last_shown_at ASC",
     )?;
     let candidates = stmt
         .query_map([], |r| {
@@ -1857,6 +1855,39 @@ mod tests {
     }
 
     #[test]
+    fn eviction_falls_back_to_shown_photos_whose_history_was_reset() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        for (i, id) in ["reset_old", "in_history", "reset_new", "queued"]
+            .iter()
+            .enumerate()
+        {
+            add(&conn, &dir, &photo(id, "s", 4000, 3000, 100, i as i64));
+        }
+        for id in ["reset_old", "in_history", "reset_new"] {
+            mark_photo_shown(&mut conn, id).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // As after an exhausted filter started over.
+        conn.execute(
+            "DELETE FROM photos_history WHERE photo_id IN ('reset_old', 'reset_new')",
+            [],
+        )
+        .unwrap();
+
+        // Evictable 400, budget 200 => free 200: the history entry first, then the oldest reset one.
+        let evicted =
+            evict_old_cached_files_preserving_history(&conn, &dir.0, 0, 200, &[]).unwrap();
+        assert_eq!(
+            evicted,
+            vec!["in_history".to_string(), "reset_old".to_string()]
+        );
+        for id in ["reset_new", "queued"] {
+            assert!(get_cached_photo(&conn, id).unwrap().unwrap().file_present);
+        }
+    }
+
+    #[test]
     fn unlocked_eviction_matches_locked_behavior() {
         let mut conn = db();
         let dir = TempDir::new();
@@ -2017,7 +2048,7 @@ mod tests {
     }
 
     #[test]
-    fn deck_key_includes_the_width_tier_and_other_tiers_are_pruned() {
+    fn deck_key_includes_the_width_tier_and_other_decks_are_pruned() {
         let mut conn = db();
         let mut f = filter();
         f.album_slugs = vec!["b-2".into(), "a-1".into()];
@@ -2036,13 +2067,13 @@ mod tests {
         ] {
             sync_photo_deck(&mut conn, key, &entries, 1).unwrap();
         }
-        assert_eq!(prune_other_width_decks(&conn, &f).unwrap(), 4);
+        assert_eq!(prune_other_decks(&conn, &f).unwrap(), 8);
         for (key, kept) in [
             ("f=0;a=a-1,b-2", false),
             ("f=0;a=a-1,b-2;w=2560", false),
             ("f=0;a=a-1,b-2;w=3840", true),
-            ("f=0;a=a-1,b-2,c-3;w=2560", true),
-            ("f=1;a=a-1,b-2;w=2560", true),
+            ("f=0;a=a-1,b-2,c-3;w=2560", false),
+            ("f=1;a=a-1,b-2;w=2560", false),
         ] {
             assert_eq!(photo_deck_count(&conn, key).unwrap() == 2, kept, "{key}");
             assert_eq!(photo_deck_refreshed_at(&conn, key).unwrap().is_some(), kept);

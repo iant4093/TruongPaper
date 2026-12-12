@@ -577,7 +577,12 @@ export function createMockBackend(
         { ...previewFor('3800000003'), title: 'Minimal orbit', tags: ['Web', 'Abstract', 'Wallpaper'], author: 'Orbit', subscribers: 4100, rating: 4 },
       ];
       const items = samples.filter((item) => (!query.search || item.title.toLowerCase().includes(query.search.toLowerCase())) && (query.tags ?? []).every((t) => item.tags.includes(t)));
-      return { items: page === 1 ? items : [...items].reverse(), page, totalPages: items.length ? 3 : 1, totalItems: items.length * 3,
+      // 28 results a page, each with its own ID, as on Steam (which leaves out a few of its 30).
+      const paged = items.length ? Array.from({ length: 28 }, (_, i) => {
+        const item = items[i % items.length];
+        return page === 1 && i < items.length ? item : { ...item, workshopId: String(Number(item.workshopId) + page * 1000 + i) };
+      }) : [];
+      return { items: page === 1 ? paged : [...paged].reverse(), page, totalPages: items.length ? 3 : 1, totalItems: items.length ? 84 : 0,
         tagGroups: [{name: 'Type', tags: ['Scene','Video','Web','Application'].map((tag) => ({tag, label: tag}))}, {name:'Genre', tags:['Nature','City','Abstract'].map((tag) => ({tag,label:tag}))}, {name:'Resolution', tags:[{tag:'1920 x 1080',label:'1920 x 1080'}]}, {name:'Miscellaneous', tags:[{tag:'Audio responsive',label:'Audio responsive'}]}, {name:'Age Rating', tags:[{tag:'Everyone',label:'Everyone'}]}] };
     },
     steam_guest_availability: (args) => {

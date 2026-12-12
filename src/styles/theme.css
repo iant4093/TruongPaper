@@ -296,9 +296,6 @@ input.button { cursor: text; }
 .workshop-empty { padding: 40px 0; color: var(--text-muted); font-size: 13px; text-align: center; }
 .workshop-installed-summary { color: var(--text-muted); font-size: 12px; margin-bottom: 14px; }
 .workshop-skeleton { height: 264px; overflow: hidden; }
-.workshop-next-tile { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 120px; cursor: pointer; color: var(--text-secondary); font: inherit; font-size: 13px; background: transparent; border-style: dashed; transition: border-color .15s, color .15s; }
-.workshop-next-tile:hover { border-color: var(--text-muted); color: var(--text-primary); }
-.workshop-next-tile:focus-visible { outline: 2px solid var(--text-secondary); outline-offset: 3px; }
 .workshop-skeleton > div { height: 150px; background: rgba(255,255,255,.025); }
 .workshop-skeleton > span { display: block; height: 12px; margin: 22px 14px; width: 55%; background: rgba(255,255,255,.04); border-radius: 4px; }
 

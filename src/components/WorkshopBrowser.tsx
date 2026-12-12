@@ -6,9 +6,11 @@ import type { WorkshopBrowsePage, WorkshopBrowseQuery, WorkshopSort } from '../t
 import { useAppStore } from '../store/useAppStore';
 import { parseImportLink } from '../lib/importLinks';
 import { Thumb } from './ui';
-import { workshopThumbUrl, workshopTypeFromTags } from '../lib/format';
+import { toAssetUrl, workshopThumbUrl, workshopTypeFromTags } from '../lib/format';
+import { WorkshopPager, preloadImages } from '../lib/workshopPager';
 
 const DEFAULT_QUERY: WorkshopBrowseQuery = { search: '', sort: 'trending', page: 1, days: 7, tags: [] };
+const thumbUrl = (item: { previewUrl: string }) => toAssetUrl(workshopThumbUrl(item.previewUrl)) ?? '';
 const count = (value: number) => new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(value);
 
 export const WorkshopBrowser: React.FC = () => {
@@ -38,10 +40,17 @@ export const WorkshopBrowser: React.FC = () => {
     return () => clearTimeout(timer);
   }, [input]);
 
+  // Hands out 30 results a page even when Steam's own pages come up short, and reads ahead.
+  const pager = useMemo(() => new WorkshopPager(
+    (q) => invoke<WorkshopBrowsePage>('steam_browse_workshop', { query: q }),
+    (items) => { void preloadImages(items.map(thumbUrl), 0); },
+  ), []);
   useEffect(() => {
     let cancelled = false;
     setLoading(true); setError(null);
-    void invoke<WorkshopBrowsePage>('steam_browse_workshop', { query }).then((page) => {
+    void pager.load(query).then(async (page) => {
+      // Keep the current grid until the new page's thumbnails are ready, so nothing flashes.
+      await preloadImages(page.items.map(thumbUrl), 1500);
       if (!cancelled) { setData(page); setLoading(false); }
     }, (err) => {
       if (!cancelled) { setError(String(err)); setLoading(false); }
@@ -70,8 +79,7 @@ export const WorkshopBrowser: React.FC = () => {
     setQuery((q) => (q.page === page ? q : { ...q, page }));
     scrollToTop(top.current);
   };
-  // Steam pages usually hold 30 results, so use a column count that divides 30. Steam leaves some
-  // out of a page (hidden or removed items); a Next page tile then fills the short last row.
+  // Every page holds 30 results, so use a column count that divides 30 (rows always come out even).
   const gridRef = useRef<HTMLDivElement>(null);
   const [cols, setCols] = useState(3);
   useEffect(() => {
@@ -132,7 +140,7 @@ export const WorkshopBrowser: React.FC = () => {
       {/^(sign in to steam|steam login required)/i.test(previewError) && <button className="button" onClick={openAuth}>Sign in</button>}</div>}
     <div ref={gridRef} className="wallpaper-grid workshop-browse-grid" aria-busy={loading}
       style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
-      {!loading && !error && data?.items.map((item) => <button key={item.workshopId} type="button" className="workshop-result card" aria-label={`Preview ${item.title}`} onClick={() => void preview(item.workshopId)} disabled={!!previewing}>
+      {!error && data?.items.map((item) => <button key={item.workshopId} type="button" className="workshop-result card" aria-label={`Preview ${item.title}`} onClick={() => void preview(item.workshopId)} disabled={!!previewing}>
         <Thumb src={workshopThumbUrl(item.previewUrl)} alt={item.title} height={150} lazy />
         <div className="workshop-result-body"><div className="workshop-result-type"><span>{workshopTypeFromTags(item.tags)}</span><span>{guest[item.workshopId] === 'available' && <span className="workshop-mirror-badge" title="Available on GGNetwork, a third-party mirror">GGNetwork</span>}{installedIds.has(item.workshopId) ? 'Installed' : previewing === item.workshopId ? 'Opening…' : ''}</span></div>
           <div className="workshop-result-title" title={item.title}>{item.title}</div>
@@ -140,10 +148,7 @@ export const WorkshopBrowser: React.FC = () => {
           <div className="workshop-result-stats"><span>{count(item.subscribers)} subscribers</span>{item.rating > 0 ? <span aria-label={`${item.rating} out of 5 stars`}><Star size={11} fill="currentColor" />{item.rating}/5</span> : <span className="workshop-result-unrated">Not rated</span>}</div>
         </div>
       </button>)}
-      {!loading && !error && data && emptyCells(data.items.length, cols) > 0 && data.page < data.totalPages &&
-        <button type="button" className="workshop-next-tile card" style={{ gridColumn: `span ${emptyCells(data.items.length, cols)}` }}
-          onClick={() => changePage(data.page + 1)}>Next page<ChevronRight size={15} /></button>}
-      {loading && Array.from({ length: cols * 2 }, (_, i) => <div className="workshop-skeleton card" key={i}><div /><span /></div>)}
+      {loading && !data && Array.from({ length: cols * 2 }, (_, i) => <div className="workshop-skeleton card" key={i}><div /><span /></div>)}
     </div>
     {!loading && !error && data?.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
     {data && data.totalPages > 1 && <div className="workshop-pagination">
@@ -181,11 +186,6 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
 /** Largest column count dividing a 30-result page that keeps tiles at least 200 px wide. */
 export function columnsFor(width: number): number {
   return [6, 5, 3, 2].find((n) => width / n - 16 >= 200) ?? 1;
-}
-
-/** Cells left empty in the last row of `count` items laid out in `cols` columns. */
-export function emptyCells(count: number, cols: number): number {
-  return count > 0 && cols > 1 ? (cols - (count % cols)) % cols : 0;
 }
 
 /** Scrolls the nearest scrolling container so the top of `node` is visible. */

@@ -11,15 +11,18 @@ import { useAppStore } from '../src/store/useAppStore';
 import type { WorkshopBrowsePage } from '../src/types/ipc';
 const item = { workshopId: '1234567890', title: 'Test mountain', author: 'Artist', subscribers: 2000, rating: 4, tags: ['Scene'], previewUrl: '', description: '', fileSizeBytes: 1, timeUpdated: 0 };
 const page: WorkshopBrowsePage = { items: [item], page: 1, totalPages: 3, totalItems: 90, tagGroups: [{name:'Type',tags:[{tag:'Scene',label:'Scene'}]}] };
+// Like Steam: 3 pages that each come up short (28 of 30), 84 results in all.
+const steamPage = (n: number): WorkshopBrowsePage => ({ ...page, page: n, totalItems: 84,
+  items: Array.from({ length: 28 }, (_, i) => n === 1 && i === 0 ? item : { ...item, workshopId: String(2000 + n * 100 + i), title: `Steam ${n}.${i}` }) });
+const shown = () => screen.getAllByRole('button', { name: /^Preview / }).map((b) => b.getAttribute('aria-label')!.slice(8));
 const initial = useAppStore.getState();
-const expectLastBrowse = (args: unknown) => {
-  const browses = invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop');
-  expect(browses[browses.length - 1]).toEqual(['steam_browse_workshop', args]);
+const expectBrowsed = (args: unknown) => {
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toContainEqual(['steam_browse_workshop', args]);
 };
 beforeEach(() => {
   useAppStore.setState(initial, true);
   invokeMock.mockReset();
-  invokeMock.mockImplementation(async (cmd: string, args?: {query?: {page:number}}) => cmd === 'steam_browse_workshop' ? { ...page, page: args?.query?.page ?? 1 } : cmd === 'steam_inspect_url' ? item : {residentBytes: 32 * 1024 * 1024});
+  invokeMock.mockImplementation(async (cmd: string, args?: {query?: {page:number}}) => cmd === 'steam_browse_workshop' ? steamPage(args?.query?.page ?? 1) : cmd === 'steam_inspect_url' ? item : {residentBytes: 32 * 1024 * 1024});
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 it('browses, filters, and pages without a login or download', async () => {
@@ -29,12 +32,18 @@ it('browses, filters, and pages without a login or download', async () => {
   fireEvent.click(screen.getByRole('button', { name: /^Filters/ }));
   fireEvent.click(screen.getByRole('combobox', { name: 'Workshop type' }));
   await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Scene' })); });
-  expectLastBrowse({query:expect.objectContaining({page:1,tags:['Scene']})});
+  expectBrowsed({query:expect.objectContaining({page:1,tags:['Scene']})});
+  expect(shown()).toHaveLength(30);
   await act(async () => { fireEvent.click(screen.getByLabelText('Next Workshop page')); });
-  expectLastBrowse({query:expect.objectContaining({page:2})});
+  // Steam's pages hold 28 here, yet every page but the last shows exactly 30.
+  expect(shown()).toHaveLength(30);
+  expect(shown()[0]).toBe('Steam 2.2');
+  await act(async () => { fireEvent.click(screen.getByLabelText('Next Workshop page')); });
+  expect(shown()).toHaveLength(24);
+  expect(shown()[0]).toBe('Steam 3.4');
   fireEvent.click(screen.getByRole('combobox', { name: 'Workshop sort' }));
   await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Newest' })); });
-  expectLastBrowse({query:expect.objectContaining({page:1,sort:'newest'})});
+  expectBrowsed({query:expect.objectContaining({page:1,sort:'newest'})});
 });
 it('previews a result and downloads only after the explicit button', async () => {
   render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
@@ -68,7 +77,7 @@ it('supports a direct Workshop link inside Discover and keyword search', async (
   await screen.findByRole('button', {name:'Preview Test mountain'});
   fireEvent.change(input,{target:{value:'mountain'}});
   await act(async () => {fireEvent.submit(input.closest('form')!);});
-  expectLastBrowse({query:expect.objectContaining({search:'mountain',page:1})});
+  expectBrowsed({query:expect.objectContaining({search:'mountain',page:1})});
   fireEvent.change(input,{target:{value:'https://steamcommunity.com/sharedfiles/filedetails/?id=1234567890'}});
   await act(async () => {fireEvent.submit(input.closest('form')!);});
   expect(invokeMock).toHaveBeenLastCalledWith('steam_inspect_url',{urlOrId:'1234567890'});
@@ -166,29 +175,14 @@ it('goes straight to a typed page number, kept within the page count', async () 
   expect(screen.getByText(/of 3/)).toBeTruthy();
   fireEvent.change(box, { target: { value: '3' } });
   await act(async () => { fireEvent.submit(box.form!); });
-  expectLastBrowse({ query: expect.objectContaining({ page: 3 }) });
+  expect(shown()[0]).toBe('Steam 3.4');
   expect((screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement).value).toBe('3');
   fireEvent.change(box, { target: { value: '99' } });
   await act(async () => { fireEvent.submit(box.form!); });
-  // Already on the last page: no new request, and the box shows the last page.
-  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toHaveLength(2);
+  // Already on the last page: no new request, and the box shows the last page. Steam pages 1-3 were read once.
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toHaveLength(3);
   expect(box.value).toBe('3');
   fireEvent.change(box, { target: { value: '' } });
   fireEvent.blur(box);
   expect(box.value).toBe('3');
-});
-it('fills a short last row with a Next page tile', async () => {
-  const { emptyCells } = await import('../src/components/WorkshopBrowser');
-  expect(emptyCells(28, 3)).toBe(2);
-  expect(emptyCells(30, 3)).toBe(0);
-  expect(emptyCells(29, 5)).toBe(1);
-  expect(emptyCells(0, 3)).toBe(0);
-  const items = Array.from({ length: 28 }, (_, i) => ({ ...item, workshopId: String(1000 + i), title: `Item ${i}` }));
-  invokeMock.mockImplementation(async (cmd: string, args?: {query?: {page:number}}) => cmd === 'steam_browse_workshop'
-    ? { ...page, items, page: args?.query?.page ?? 1 } : {});
-  render(<WorkshopBrowser />);
-  const tile = await screen.findByRole('button', { name: 'Next page' });
-  expect(tile.style.gridColumn).toBe('span 2');
-  await act(async () => { fireEvent.click(tile); });
-  expectLastBrowse({query:expect.objectContaining({page:2})});
 });

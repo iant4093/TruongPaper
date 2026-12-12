@@ -42,9 +42,12 @@ const FILTERS = [
 export const sanitizedProjectTags = (tags: unknown): string[] =>
   Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string') : [];
 
-/** Items synced from the local Steam client live under `steamapps/workshop/content/431960`. */
+/** Items synced from the local Steam client live under `steamapps/workshop/content/431960`.
+ *  Path boundaries on both ends: `steamapps` must start a path segment (so
+ *  `notsteamapps/…` does not count) and `431960` must not continue into a
+ *  longer app id (so `…/4319600/…` does not count). */
 export const isLocalSteamItem = (w: WallpaperItem) =>
-  /steamapps[\\/]workshop[\\/]content[\\/]431960/i.test(w.installDir);
+  /(?:^|[\\/])steamapps[\\/]workshop[\\/]content[\\/]431960(?![0-9])/i.test(w.installDir);
 
 export function filterWorkshopItems(
   items: WallpaperItem[],
@@ -251,7 +254,12 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       // effect below: this flight's late recovery must not yank focus to
       // search out from under ANOTHER download the user is still with
       // (its own settle owns that recovery). A focused id whose card is
-      // no longer mounted is stale and does not block.
+      // no longer mounted is stale and does not block, and neither does a
+      // merely-focused other card that is not itself in flight (Library
+      // twin semantics): its focus was already lost to <body> (e.g. its
+      // own Cancel unmounted on an error flip), so blocking on it would
+      // strand THIS settle forever — only an other card that is itself
+      // in flight and not away blocks.
       if (workshopId !== undefined) {
         let focusedId = focusedDownloadIdRef.current;
         if (focusedId && focusedId !== workshopId) {
@@ -261,7 +269,9 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
             focusedId = null;
           }
         }
-        if (focusedId && focusedId !== workshopId) return;
+        if (focusedId && focusedId !== workshopId
+          && downloadInFlightRef.current.has(focusedId)
+          && !downloadAwayByIdRef.current.get(focusedId)) return;
         for (const other of downloadInFlightRef.current) {
           if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) return;
         }
@@ -339,9 +349,31 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     }
   }, [downloadsById]);
   const active = Object.values(downloadsById).filter((d) => d.state !== 'completed');
+  // Had-focus at activation, ground-truthed like the Library's dismiss
+  // twin: the global downloadHadFocusRef alone is cleared by the away
+  // tracker on a wheel/scroll even while the button stays focused, so a
+  // click/Enter captured from it alone reads false and recoverFocus
+  // early-returns, stranding focus on <body>. The active element inside
+  // THIS card at click time is proof regardless of that record; the
+  // pointerdown/focus record for this card covers WKWebView clicks that
+  // never focus. Establishing the record here also lets the away tracker
+  // cancel recovery on any genuine move away during the flight.
+  const hadFocusInDownloadCardAtActivation = (workshopId: string): boolean => {
+    const activeEl = document.activeElement;
+    const activeCard = activeEl instanceof Element ? activeEl.closest?.('.download-card') : null;
+    const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? null;
+    const insideThisCard = !!activeCard && (activeCardId === workshopId || activeCardId === null);
+    const recordedForThisCard = downloadHadFocusRef.current && focusedDownloadIdRef.current === workshopId;
+    if (insideThisCard || recordedForThisCard) {
+      downloadHadFocusRef.current = true;
+      focusedDownloadIdRef.current = workshopId;
+      return true;
+    }
+    return false;
+  };
   const cancel = (workshopId: string) => {
     if (isDownloadCancelling(workshopId)) return;
-    const hadFocusAtInitiation = downloadHadFocusRef.current;
+    const hadFocusAtInitiation = hadFocusInDownloadCardAtActivation(workshopId);
     beginDownloadFlight(workshopId);
     markDownloadCancelling(workshopId);
     const clear = () => clearDownloadCancelling(workshopId);
@@ -356,7 +388,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); recoverFocus(hadFocusAtInitiation, workshopId); endDownloadFlight(workshopId); });
   };
   const dismiss = (workshopId: string) => {
-    const hadFocusAtInitiation = downloadHadFocusRef.current;
+    const hadFocusAtInitiation = hadFocusInDownloadCardAtActivation(workshopId);
     beginDownloadFlight(workshopId);
     dismissDownload(workshopId);
     recoverFocus(hadFocusAtInitiation, workshopId);
@@ -378,7 +410,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
               <div className="download-actions">
                 <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Retry download: ${d.title}`} aria-busy={retrying.has(d.workshopId)} onClick={() => {
                   if (isDownloadRetrying(d.workshopId)) return;
-                  const hadFocusAtInitiation = downloadHadFocusRef.current;
+                  const hadFocusAtInitiation = hadFocusInDownloadCardAtActivation(d.workshopId);
                   beginDownloadFlight(d.workshopId);
                   markDownloadRetrying(d.workshopId);
                   // Keep the failed card until the retry makes progress (or fails again):
@@ -630,7 +662,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       {loadFailed && workshopCount > 0 && (
         <div role="alert" className="offline-notice" style={{ marginBottom: 12 }} data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
           <span>Could not refresh your installed wallpapers — showing the last loaded list.</span>
-          <button type="button" className="button" onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+          <button type="button" className="button" onClick={(event) => { loadRetryHadFocusRef.current = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; void refreshAll().catch(() => {}); }}>Retry</button>
         </div>
       )}
       <VirtualGrid items={items} getKey={(w) => w.wallpaperId} label="Installed Workshop wallpapers"
@@ -659,7 +691,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             <button type="button" className="button button-primary" onClick={onBrowse}>Browse Discover</button>
             {/* Single Retry: with a stale list the banner above already carries
                 it, so the empty state only retries when there is no banner. */}
-            {loadFailed && workshopCount === 0 && <button type="button" className="button" onClick={() => void refreshAll().catch(() => {})}>Retry</button>}
+            {loadFailed && workshopCount === 0 && <button type="button" className="button" onClick={(event) => { loadRetryHadFocusRef.current = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; void refreshAll().catch(() => {}); }}>Retry</button>}
           </div>
         </div>
       )}

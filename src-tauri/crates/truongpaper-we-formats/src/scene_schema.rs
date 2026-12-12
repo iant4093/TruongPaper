@@ -444,6 +444,32 @@ fn resolve_json_binding_depth(
     user_props: &UserPropertyMap,
     depth: usize,
 ) -> serde_json::Value {
+    // Top-level `{"value": …}` / `{"script": …, "value": …}` layers
+    // unwrap first (mirroring the nested-default unwrap below and
+    // `bound_value_or_depth`'s typed-path unwrap): scriptproperties
+    // entries authored that way resolve to their scalar authored
+    // value instead of the wrapper object verbatim. A value-wrapped
+    // user binding then resolves through the `user` check below.
+    {
+        let mut unwrapped = raw.clone();
+        loop {
+            let inner = match unwrapped.as_object() {
+                Some(o) if !o.contains_key("user") => o.get("value").cloned(),
+                _ => None,
+            };
+            match inner {
+                Some(v) => unwrapped = v,
+                None => break,
+            }
+        }
+        if unwrapped != *raw {
+            return if depth < 32 {
+                resolve_json_binding_depth(&unwrapped, user_props, depth + 1)
+            } else {
+                unwrapped
+            };
+        }
+    }
     let Some(obj) = raw.as_object().filter(|o| o.contains_key("user")) else {
         return raw.clone();
     };
@@ -1184,7 +1210,7 @@ macro_rules! string_default_field {
         where
             D: Deserializer<'de>,
         {
-            let v = serde_json::Value::deserialize(deserializer)?;
+            let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
             Ok(match v {
                 serde_json::Value::String(s) => s,
                 _ => $def.to_string(),
@@ -1208,7 +1234,7 @@ macro_rules! f32_default_field {
         where
             D: Deserializer<'de>,
         {
-            let v = serde_json::Value::deserialize(deserializer)?;
+            let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
             Ok(match serde_json::from_value::<f32>(v.clone()) {
                 Ok(x) if !is_nonfinite_poison(&x, &v) => x,
                 _ => $def,
@@ -1223,7 +1249,7 @@ fn de_ortho_auto<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let v = serde_json::Value::deserialize(deserializer)?;
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(serde_json::from_value::<bool>(v).unwrap_or(false))
 }
 
@@ -1336,6 +1362,19 @@ fn tolerant_int_value<T>(v: &serde_json::Value) -> Option<T>
 where
     T: serde::de::DeserializeOwned + FloatIntegralInt + std::str::FromStr,
 {
+    // Route through authored-value unwrapping (mirroring `unbound`):
+    // a binding/wrapper object (`{"user":…,"value":12}`,
+    // `{"value":{"value":12}}`) contributes its innermost `value`
+    // instead of failing conversion to the field default. This
+    // covers every tolerant-int caller (macro fields, scale, combos,
+    // bind indices), including ones that already unwrapped.
+    let mut v = v;
+    loop {
+        match v.as_object().and_then(|o| o.get("value")) {
+            Some(inner) => v = inner,
+            None => break,
+        }
+    }
     serde_json::from_value::<T>(v.clone())
         .ok()
         .or_else(|| v.as_f64().and_then(T::from_integral_f64))
@@ -1384,7 +1423,7 @@ fn de_bool_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let v = serde_json::Value::deserialize(deserializer)?;
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(serde_json::from_value::<bool>(v).unwrap_or(false))
 }
 
@@ -1395,9 +1434,12 @@ fn texture_slots<'de, D>(deserializer: D) -> Result<Vec<Option<String>>, D::Erro
 where
     D: Deserializer<'de>,
 {
-    let v = serde_json::Value::deserialize(deserializer)?;
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
-        serde_json::Value::Array(arr) => arr.iter().map(|e| e.as_str().map(String::from)).collect(),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .map(|e| unwrap_authored_value(e.clone()).as_str().map(String::from))
+            .collect(),
         _ => Vec::new(),
     })
 }
@@ -1413,6 +1455,9 @@ where
         serde_json::Value::Object(obj) => obj
             .into_iter()
             .filter_map(|(k, val)| {
+                // Authored binding/wrapper objects contribute their
+                // innermost `value` (like `unbound`).
+                let val = unwrap_authored_value(val);
                 // Booleans map 0/1 (mirroring the renderer's combo parser):
                 // dropping them lost the combo entirely and let the
                 // material's own combos win the merge.
@@ -1433,11 +1478,11 @@ fn de_sound_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Erro
 where
     D: Deserializer<'de>,
 {
-    let v = serde_json::Value::deserialize(deserializer)?;
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
         serde_json::Value::Array(arr) => Some(
             arr.iter()
-                .filter_map(|e| e.as_str().map(String::from))
+                .filter_map(|e| unwrap_authored_value(e.clone()).as_str().map(String::from))
                 .collect(),
         ),
         _ => None,

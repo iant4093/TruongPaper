@@ -615,6 +615,28 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const dirtyVsPrev = draftJson !== prevJson;
     const dirtyVsIncoming = draftJson !== json;
     const samePlaylist = prevPlaylist.playlistId === playlist.playlistId && currentDraft.playlistId === playlist.playlistId;
+    // Different-playlist switch on a REUSED instance (no key/remount —
+    // the drawer now keys by id, but a direct prop switch reuses):
+    // reseed from the INCOMING playlist's parked dirty draft+stash
+    // instead of resetting to its stored copy and ignoring the park
+    // (which the old draft's unmount park would then overwrite).
+    if (!samePlaylist && prevPlaylist.playlistId !== playlist.playlistId) {
+      const incomingPark = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
+      if (incomingPark && incomingPark.draft.playlistId === playlist.playlistId
+        && JSON.stringify(incomingPark.draft) !== incomingPark.baseJson) {
+        if (dirtyVsPrev && dirtyVsIncoming) {
+          toast.error(new Error(`Your unsaved edits to “${currentDraft.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
+          parkedPlaylistDrafts.delete(currentDraft.playlistId);
+        }
+        parkedPlaylistDrafts.delete(playlist.playlistId);
+        pendingResetRef.current = null;
+        baseJsonRef.current = incomingPark.baseJson;
+        setEditorStashBoth(incomingPark.stash && incomingPark.stash.playlistId === playlist.playlistId
+          ? clonePlaylistStash(incomingPark.stash) : null);
+        setDraft(clonePlaylistDraft(incomingPark.draft));
+        return;
+      }
+    }
     if (samePlaylist && dirtyVsPrev && dirtyVsIncoming) {
       toast.error(new Error('This playlist was changed elsewhere. Your unsaved edits are kept — compare before saving, or use Undo changes to discard them.'), 'Playlist changed elsewhere');
       return;

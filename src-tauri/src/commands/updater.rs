@@ -276,7 +276,7 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                                       nohup \"$exe\" >/dev/null 2>&1 & \
                                     fi; \
                                   fi; \
-                                  exit \"$rc\"";
+                                  rm -f \"$status\"; exit \"$rc\"";
                     match Command::new("/bin/sh")
                         .arg("-c")
                         .arg(script)
@@ -296,7 +296,12 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                             // Wait briefly for the helper's `ready` status
                             // before cleanup/exit (bounded: a helper that
                             // never signals is killed and the direct-spawn
-                            // fallback below runs instead).
+                            // fallback below runs instead). Poll the child
+                            // every iteration: a dead helper (spawn raced,
+                            // lsregister/`printf ready` failed) must fall
+                            // back immediately instead of burning the whole
+                            // readiness window.
+                            let mut helper_exited = false;
                             for _ in 0..100 {
                                 if std::fs::read_to_string(&status_path)
                                     .is_ok_and(|text| text.trim() == "ready")
@@ -304,15 +309,43 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                                     helper_ready = true;
                                     break;
                                 }
+                                match helper.try_wait() {
+                                    Ok(Some(_status)) => {
+                                        helper_exited = true;
+                                        break;
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        helper_exited = true;
+                                        break;
+                                    }
+                                }
                                 std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            if !helper_ready {
+                                // Final status recheck after the last sleep,
+                                // before any kill: a helper that became ready
+                                // in the final interval must take the
+                                // LaunchServices path, not be killed here.
+                                if std::fs::read_to_string(&status_path)
+                                    .is_ok_and(|text| text.trim() == "ready")
+                                {
+                                    helper_ready = true;
+                                }
                             }
                             if !helper_ready {
                                 tracing::warn!(
                                     "macOS relaunch helper did not signal readiness; \
                                      falling back to spawning the binary directly"
                                 );
-                                let _ = helper.kill();
+                                if !helper_exited {
+                                    let _ = helper.kill();
+                                }
                                 let _ = helper.wait();
+                                // The helper is gone (killed or already
+                                // exited): remove its status file here — no
+                                // later path of the helper's can.
+                                let _ = std::fs::remove_file(&status_path);
                             }
                         }
                         Err(err) => {
@@ -320,10 +353,19 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                                 "could not spawn the macOS relaunch helper ({err}); \
                                  falling back to spawning the binary directly"
                             );
+                            let _ = std::fs::remove_file(&status_path);
                         }
                     }
                 }
                 if helper_ready {
+                    // Parent exit path: remove the status file we created
+                    // (the helper removes it again before its own exit —
+                    // it recreates it briefly writing the open rc — and in
+                    // the kill/fallback paths above this removal is the
+                    // only one, the helper being gone).
+                    if status_created {
+                        let _ = std::fs::remove_file(&status_path);
+                    }
                     app.cleanup_before_exit();
                     std::process::exit(0);
                 }
@@ -338,6 +380,9 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                     .process_group(0)
                     .spawn();
                 if direct_spawned.is_ok() {
+                    if status_created {
+                        let _ = std::fs::remove_file(&status_path);
+                    }
                     app.cleanup_before_exit();
                     std::process::exit(0);
                 }
@@ -345,6 +390,9 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                     "macOS relaunch fallback spawn failed: {:?}; using app.restart()",
                     direct_spawned.err()
                 );
+                if status_created {
+                    let _ = std::fs::remove_file(&status_path);
+                }
             }
         }
     }

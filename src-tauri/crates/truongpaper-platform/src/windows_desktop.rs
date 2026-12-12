@@ -215,6 +215,23 @@ pub(crate) fn window_class_is(hwnd: HWND, expected: &str) -> bool {
     name == expected
 }
 
+/// Whether `hwnd` may be trusted as the *cached* desktop handle `cached`:
+/// handle equality alone is never enough, because Explorer restarts recycle
+/// HWND values — a recycled handle compares equal to a stale cached
+/// `Progman`/`WorkerW`/`SHELLDLL_DefView` while its actual class is some
+/// unrelated window, which equality-trusting callers would then treat as
+/// the desktop forever. The cached handle's expected class must still
+/// match (`GetClassNameW` via [`window_class_is`]); on mismatch the caller
+/// falls through to its by-class recognition, which finds the genuine
+/// (new) desktop windows by class instead of the stale handle set.
+pub(crate) fn cached_desktop_handle_matches(
+    hwnd: HWND,
+    cached: HWND,
+    expected_class: &str,
+) -> bool {
+    !cached.0.is_null() && hwnd == cached && window_class_is(hwnd, expected_class)
+}
+
 fn desktop_handles_valid(handles: &DesktopHandles) -> bool {
     if !window_class_is(handles.progman, "Progman") || !window_class_is(handles.worker_w, "WorkerW")
     {

@@ -546,12 +546,39 @@ fn is_confined_cached_photo_path(path: &Path, app_data_dir: &Path) -> bool {
     canon.parent() == Some(root.as_path())
 }
 
+/// Confinement for a MISSING final file (canonicalize fails): the
+/// canonical parent directory must be exactly the canonical photos
+/// root and the path must carry a plain filename, so the derived
+/// preview/`.fp`/`.kept` siblings (same parent, names derived from
+/// that filename) are confined to the cache root even though the
+/// final file itself is gone.
+fn is_confined_missing_cached_photo_path(path: &Path, app_data_dir: &Path) -> bool {
+    let Some(root) = canonical_photos_root(app_data_dir) else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if path
+        .file_name()
+        .is_none_or(|n| n.is_empty() || n == ".." || n == ".")
+    {
+        return false;
+    }
+    std::fs::canonicalize(parent).is_ok_and(|canon| canon == root)
+}
+
 /// [`try_remove_cached_photo_files`] behind the cache-root confinement
 /// gate: unconfined paths are skipped (reported as a failed removal, so
 /// the evictors' existing failure handling keeps/excludes the row without
-/// marking it evicted over a file that still exists).
+/// marking it evicted over a file that still exists). A missing final
+/// file still clears its confined siblings (parent-canonicalized gate
+/// above) and reports success when they are gone, so sidecar bytes are
+/// not stranded outside every budget forever.
 fn try_remove_confined_cached_photo_files(path: &Path, app_data_dir: &Path) -> bool {
-    is_confined_cached_photo_path(path, app_data_dir) && try_remove_cached_photo_files(path)
+    (is_confined_cached_photo_path(path, app_data_dir)
+        || is_confined_missing_cached_photo_path(path, app_data_dir))
+        && try_remove_cached_photo_files(path)
 }
 
 /// Total bytes of derived preview sidecars (`*.preview-v1.jpg` plus the

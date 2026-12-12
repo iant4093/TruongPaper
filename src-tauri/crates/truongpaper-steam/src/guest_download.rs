@@ -613,9 +613,16 @@ fn read_span_at(file: &File, offset: u64, n: usize) -> Option<Vec<u8>> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt as _;
-        let read = file.seek_read(offset, &mut buf).ok()?;
-        if read != n {
-            return None;
+        // `seek_read(buf, offset)` may short-read; loop to pread semantics.
+        let mut filled = 0usize;
+        while filled < n {
+            let read = file
+                .seek_read(&mut buf[filled..], offset + filled as u64)
+                .ok()?;
+            if read == 0 {
+                return None;
+            }
+            filled += read;
         }
     }
     #[cfg(not(any(unix, windows)))]

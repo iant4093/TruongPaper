@@ -4,8 +4,30 @@
 use crate::commands::photo::PhotoServiceState;
 use crate::state::AppState;
 use crate::state::{merge_settings_patch, overlay_photo_keys, persist_settings, sanitize_settings};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager, State};
 use truongpaper_core::AppSettings;
+
+/// Generation of quiet-filter clears, bumped on every photo-download budget
+/// change (see the quiet-filter clear in `settings_update`). A refill that
+/// started under the old budget inserts its quiet-filter entry on completion
+/// (`PhotoServiceState::refill`), which used to resurrect the entry this
+/// clear had just removed — the clear was lost whenever a refill was in
+/// flight. Tagging the clear with a generation and re-applying it once no
+/// refill from before the bump can still be running (serialized on the
+/// refill mutex, which every refill holds across its completion insert)
+/// makes the clear stick: the deferred clear lands after any in-flight
+/// refill's insert, and only while its generation is still current.
+static QUIET_FILTER_CLEAR_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Current quiet-filter clear generation.
+pub(crate) fn quiet_filter_clear_generation() -> u64 {
+    QUIET_FILTER_CLEAR_GENERATION.load(Ordering::SeqCst)
+}
+
+fn bump_quiet_filter_clear_generation() -> u64 {
+    QUIET_FILTER_CLEAR_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+}
 
 /// Whether the live settings still match this update's `after` values for the
 /// fields `matches` selects. Used only for effects that re-read live settings
@@ -292,7 +314,23 @@ pub async fn settings_update(
             && current.exhaustion_auto_reset == after.exhaustion_auto_reset
         {
             if let Some(photo) = app.try_state::<PhotoServiceState>() {
+                // Generation-tagged clear: bump first, clear now, and queue a
+                // second clear behind the refill mutex. A refill in flight
+                // under the old budget inserts its quiet entry on completion
+                // (inside `refill`, while holding that mutex), so the
+                // deferred clear — which can only acquire the mutex after
+                // the in-flight refill finished inserting — removes it
+                // again, provided no newer budget change superseded this
+                // generation meanwhile (the newer change queues its own).
+                let generation = bump_quiet_filter_clear_generation();
                 photo.quiet_filters.lock().clear();
+                let photo_state = (*photo).clone();
+                tauri::async_runtime::spawn(async move {
+                    let _refill = photo_state.refill_mutex.lock().await;
+                    if quiet_filter_clear_generation() == generation {
+                        photo_state.quiet_filters.lock().clear();
+                    }
+                });
             }
         }
     }
@@ -343,6 +381,15 @@ pub async fn gpu_list_adapters(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_filter_clear_generation_bumps_monotonically() {
+        let first = bump_quiet_filter_clear_generation();
+        assert_eq!(quiet_filter_clear_generation(), first);
+        let second = bump_quiet_filter_clear_generation();
+        assert!(second > first, "each budget change tags a fresh generation");
+        assert_eq!(quiet_filter_clear_generation(), second);
+    }
 
     #[test]
     fn patch_hotkey_detection_matches_the_applied_spellings() {

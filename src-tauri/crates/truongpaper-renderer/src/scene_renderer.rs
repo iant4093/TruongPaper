@@ -1734,6 +1734,12 @@ pub struct SceneRenderer {
     diagnostics: DiagnosticsLog,
     /// Bytes of render targets this scene may still allocate.
     fbo_bytes_left: u64,
+    /// Live model extra-depth charges already deducted from
+    /// `fbo_bytes_left` by [`Self::sync_model_depth_charges`]: the
+    /// model allocates those depth targets lazily inside its own draw
+    /// path, so the renderer folds the delta into its aggregate budget
+    /// before any further allocation reads it.
+    model_depth_live_synced: u64,
     /// Bytes of particle vertex/index buffers this scene may still allocate
     /// (charged per draw set at load, so the aggregate is bounded).
     particle_buffer_bytes_left: u64,
@@ -4110,6 +4116,7 @@ impl SceneRenderer {
             last_pointer: Vec2::splat(0.5),
             diagnostics: DiagnosticsLog::default(),
             fbo_bytes_left: MAX_FBO_BYTES,
+            model_depth_live_synced: 0,
             particle_buffer_bytes_left: MAX_FBO_BYTES,
             puppet_cache: HashMap::new(),
         };
@@ -4398,6 +4405,45 @@ impl SceneRenderer {
         self.particle_pipelines.insert(blend, pipeline);
     }
 
+    /// Folds the model resources' live extra-depth charges into the
+    /// aggregate FBO budget: allocations/evictions inside model draws
+    /// move only the model's own live total, so before any allocation
+    /// here reads `fbo_bytes_left`, deduct (or refund) the delta since
+    /// the last sync. Without this, retained depth targets sat outside
+    /// `MAX_FBO_BYTES` while other targets spent the same bytes again.
+    fn sync_model_depth_charges(&mut self) {
+        let live = self
+            .model3d
+            .as_ref()
+            .map(|m| m.depth_charged_live())
+            .unwrap_or(0);
+        if live > self.model_depth_live_synced {
+            self.fbo_bytes_left = self
+                .fbo_bytes_left
+                .saturating_sub(live - self.model_depth_live_synced);
+        } else if live < self.model_depth_live_synced {
+            self.fbo_bytes_left = self
+                .fbo_bytes_left
+                .saturating_add(self.model_depth_live_synced - live)
+                .min(MAX_FBO_BYTES);
+        }
+        self.model_depth_live_synced = live;
+    }
+
+    /// Refreshes the model depth sub-budget from the aggregate remainder
+    /// after syncing live charges in: `fbo_bytes_left` is net of the
+    /// live charges at this point, and `set_depth_budget` expects the
+    /// external gross remainder (it subtracts the live total itself),
+    /// so pass `net + live`. The model's remaining allowance then
+    /// equals the aggregate remainder — never forgiving retained depth.
+    fn refresh_model_depth_budget(&mut self) {
+        self.sync_model_depth_charges();
+        if let Some(m) = &self.model3d {
+            let live = m.depth_charged_live();
+            m.set_depth_budget(self.fbo_bytes_left.saturating_add(live));
+        }
+    }
+
     /// Takes `w x h` of `format` from the scene's render-target byte budget, scaling it down
     /// when the budget runs short. Returns the size to allocate, or `None` when the
     /// budget is exhausted — funding a 1px target at zero budget would allocate
@@ -4409,6 +4455,7 @@ impl SceneRenderer {
         h: u32,
         format: wgpu::TextureFormat,
     ) -> Option<(u32, u32)> {
+        self.sync_model_depth_charges();
         if self.fbo_bytes_left == 0 {
             return None;
         }
@@ -4450,6 +4497,7 @@ impl SceneRenderer {
     /// the scene total), so a live resize re-charges only the delta
     /// instead of draining the budget on every size change.
     fn refund_fbo_bytes(&mut self, w: u32, h: u32, format: wgpu::TextureFormat) {
+        self.sync_model_depth_charges();
         let bpp = u64::from(format.block_copy_size(None).unwrap_or(8)).max(1);
         let bytes = u64::from(w) * u64::from(h) * bpp;
         self.fbo_bytes_left = self.fbo_bytes_left.saturating_add(bytes).min(MAX_FBO_BYTES);
@@ -4830,12 +4878,13 @@ impl SceneRenderer {
         self.layers[li] = Some(GpuLayer::Effects(fx));
         // The model depth sub-budget is a load-time snapshot of
         // `fbo_bytes_left`; a resize refund/charge above moves the real
-        // remainder, so refresh the snapshot or later depth growth
-        // spends against the stale (pre-resize) figure and can push the
-        // aggregate past `MAX_FBO_BYTES`.
-        if let Some(m) = &self.model3d {
-            m.set_depth_budget(self.fbo_bytes_left);
-        }
+        // remainder, so refresh it or later depth growth spends against
+        // the stale (pre-resize) figure and can push the aggregate past
+        // `MAX_FBO_BYTES`. The refresh syncs live model depth charges
+        // into the aggregate first (and `set_depth_budget` subtracts
+        // them again on its side), so retained depth targets are never
+        // forgiven by the overwrite.
+        self.refresh_model_depth_budget();
         output_replaced
     }
 
@@ -5349,6 +5398,7 @@ impl SceneRenderer {
         self.layer_outputs.clear();
         self.bloom = None;
         self.model3d = None;
+        self.model_depth_live_synced = 0;
         self.puppet_cache.clear();
         self.diagnostics = DiagnosticsLog::default();
 
@@ -5850,9 +5900,7 @@ impl SceneRenderer {
         }
         // Extra model depth targets (group sizes / later targets) draw from what is
         // left of the FBO budget now that every load-time allocation is charged.
-        if let Some(m) = &self.model3d {
-            m.set_depth_budget(self.fbo_bytes_left);
-        }
+        self.refresh_model_depth_budget();
         warnings
     }
 

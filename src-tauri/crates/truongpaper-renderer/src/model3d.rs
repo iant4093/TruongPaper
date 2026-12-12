@@ -449,6 +449,12 @@ struct DepthTarget {
     texture: wgpu::Texture,
     width: u32,
     height: u32,
+    /// Whether this target's bytes were charged against `depth_budget`
+    /// (extra lazy allocations) as opposed to the pre-created scene-size
+    /// target the renderer charged itself at load. Eviction refunds only
+    /// charged targets — refunding the adopted initial target inflated
+    /// the budget by bytes it never took.
+    charged: bool,
 }
 
 /// Most depth targets retained at once (the initial scene size plus a
@@ -494,6 +500,12 @@ pub struct ModelResources {
     /// one (set from the renderer's remaining FBO budget at load end; checked before
     /// every lazy depth allocation in `depth_for`).
     depth_budget: RefCell<u64>,
+    /// Bytes currently charged against `depth_budget` by retained extra
+    /// depth targets. `set_depth_budget` subtracts this live charge from
+    /// the caller's external remainder so a refresh never forgives
+    /// spending that is still retained, and the renderer syncs the same
+    /// live total into its aggregate FBO budget.
+    depth_live_charges: RefCell<u64>,
     /// Vertex/index buffers by mesh cache key (model path): repeated layers of the same
     /// `.mdl` share the static buffers; each instance keeps its own uniform/bind group.
     mesh_cache: RefCell<
@@ -652,9 +664,10 @@ impl ModelResources {
         // Key 0 = the pre-created scene-size target, adopted by the first real colour
         // target of that size in `depth_for`.
         let initial_key: DepthKey = (0, initial_depth_size.0, initial_depth_size.1);
-        depth_cache
-            .targets
-            .insert(initial_key, Self::create_depth(device, width, height));
+        depth_cache.targets.insert(
+            initial_key,
+            Self::create_depth(device, width, height, false),
+        );
         depth_cache.order.push(initial_key);
         Self {
             bgl,
@@ -664,11 +677,12 @@ impl ModelResources {
             initial_depth_size,
             depth_cache: RefCell::new(depth_cache),
             depth_budget: RefCell::new(u64::MAX),
+            depth_live_charges: RefCell::new(0),
             mesh_cache: RefCell::new(HashMap::new()),
         }
     }
 
-    fn create_depth(device: &wgpu::Device, width: u32, height: u32) -> DepthTarget {
+    fn create_depth(device: &wgpu::Device, width: u32, height: u32, charged: bool) -> DepthTarget {
         let (width, height) = (width.max(1), height.max(1));
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("model3d_depth"),
@@ -688,6 +702,7 @@ impl ModelResources {
             texture: tex,
             width,
             height,
+            charged,
         }
     }
 
@@ -705,11 +720,28 @@ impl ModelResources {
         }
     }
 
+    /// Bytes currently charged by retained extra depth targets.
+    pub fn depth_charged_live(&self) -> u64 {
+        self.depth_live_charges
+            .try_borrow()
+            .map(|c| *c)
+            .unwrap_or(0)
+    }
+
     /// Sets the byte budget for extra (non-scene-size / non-first-target) depth
-    /// allocations; the renderer passes its remaining FBO budget at load end.
+    /// allocations from the caller's external remainder (the renderer's
+    /// remaining FBO budget at load end / on a live-resize refresh).
+    ///
+    /// Additive-aware: `bytes` is the external remainder *before* the
+    /// live internal charges are subtracted, so the remaining allowance
+    /// becomes `bytes - live_charged` (saturating). Overwriting the
+    /// allowance with the bare external figure forgave every retained
+    /// extra target's charge on each refresh, letting retained depth
+    /// memory accumulate outside the aggregate cap.
     pub fn set_depth_budget(&self, bytes: u64) {
+        let live = self.depth_charged_live();
         if let Ok(mut b) = self.depth_budget.try_borrow_mut() {
-            *b = bytes;
+            *b = bytes.saturating_sub(live);
         }
     }
 
@@ -815,11 +847,21 @@ impl ModelResources {
                     break;
                 };
                 let evicted = cache.order.remove(at);
-                cache.targets.remove(&evicted);
+                let was_charged = cache.targets.remove(&evicted).is_some_and(|t| t.charged);
                 cache.cleared.remove(&evicted);
-                let refund = u64::from(evicted.1) * u64::from(evicted.2) * 4;
+                // Only internally charged targets refund the budget (and
+                // the live-charge total): the adopted pre-created target
+                // was charged by the renderer, never against this budget.
+                let refund = if was_charged {
+                    u64::from(evicted.1) * u64::from(evicted.2) * 4
+                } else {
+                    0
+                };
                 if let Ok(mut budget) = self.depth_budget.try_borrow_mut() {
                     *budget = budget.saturating_add(refund);
+                }
+                if let Ok(mut live) = self.depth_live_charges.try_borrow_mut() {
+                    *live = live.saturating_sub(refund);
                 }
             }
             // Charge before allocating: an extra depth target the budget
@@ -832,9 +874,12 @@ impl ModelResources {
                 }
                 *budget -= bytes;
             }
+            if let Ok(mut live) = self.depth_live_charges.try_borrow_mut() {
+                *live = live.saturating_add(bytes);
+            }
             cache
                 .targets
-                .insert(key, Self::create_depth(device, size.0, size.1));
+                .insert(key, Self::create_depth(device, size.0, size.1, true));
             cache.order.push(key);
             true
         };

@@ -2012,6 +2012,11 @@ fn embedded_iccp_profile_len(chunk_data: &[u8]) -> Option<u64> {
     let nul = chunk_data[..chunk_data.len().min(81)]
         .iter()
         .position(|&b| b == 0)?;
+    // Empty profile name (NUL at 0): png rejects InvalidKeywordSize
+    // (swallowed, no profile retained) — no inflate, compressed only.
+    if nul == 0 {
+        return None;
+    }
     if chunk_data.get(nul + 1) != Some(&0) {
         return None;
     }
@@ -2583,6 +2588,10 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
     // of a flat per-entry charge that undercounts the Vec capacity
     // by up to ~44 MiB at 524289 entries.
     let mut itxt_entries: u64 = 0;
+    // png accepts only the FIRST iCCP (first wins, duplicates are
+    // benign-rejected pre-inflate): duplicates charge their compressed
+    // growth peak only, never inflated/retained.
+    let mut seen_iccp = false;
     // Chunk-count cap mirroring photo-api's walk budget: past 1<<20
     // pre-IDAT chunks the scan fails closed at the cap instead of
     // walking (and charging entry-by-entry) an unbounded chunk list.
@@ -2604,11 +2613,18 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
             // retained profile growth peak coexist through the
             // inflate; a malformed profile charges only the compressed
             // buffer peak (no profile is retained then).
-            b"iCCP" => png_growth_peak(u64::from(chunk_len))
-                .saturating_add(iccp_inflate_peak(
-                    embedded_iccp_profile_len(&raw[data_start..data_end]).unwrap_or(0),
-                ))
-                .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
+            b"iCCP" => {
+                if seen_iccp {
+                    png_growth_peak(u64::from(chunk_len))
+                } else {
+                    seen_iccp = true;
+                    png_growth_peak(u64::from(chunk_len))
+                        .saturating_add(iccp_inflate_peak(
+                            embedded_iccp_profile_len(&raw[data_start..data_end]).unwrap_or(0),
+                        ))
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
+                }
+            }
             // Raw chunk buffer growth peak + retained compressed copy
             // + string capacities (next-pow2) + entry overhead.
             b"zTXt" => png_growth_peak(u64::from(chunk_len))

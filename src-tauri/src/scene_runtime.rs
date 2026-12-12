@@ -325,6 +325,25 @@ pub struct SceneRuntime {
     /// names for longest-prefix slot-owner resolution, mirroring the
     /// engine's host-registered layer names.
     group_layers: Vec<String>,
+    /// `(scene object index, registered key)` for each pseudo-group in
+    /// `group_layers`: the mapping back to the graph node whose live
+    /// transform `push_layers` re-reads for group states.
+    group_objects: Vec<(usize, String)>,
+    /// Last pseudo-group state pushed to (or registered with) the script
+    /// context, per group key: `push_layers` compares the node's current
+    /// transform against this so host/user-property group transform
+    /// changes are pushed instead of leaving scripts reading the
+    /// registration-time origin/scale/angles forever.
+    group_synced: HashMap<String, LayerState>,
+    /// Indexed candidate layer names for longest-prefix slot-owner
+    /// resolution (`script_layers` + `group_layers` + `synced` keys),
+    /// rebuilt by `refresh_slot_candidates` only when one of those sets
+    /// changes size — never rescanned per slot/slot-query. The counts are
+    /// `(script_layers.len(), group_layers.len(), synced.len())` at build
+    /// time (initially all `usize::MAX`, forcing the first build);
+    /// `synced` only ever gains keys, so its length tracks its key set.
+    slot_candidates: HashSet<String>,
+    slot_candidate_counts: (usize, usize, usize),
     /// Graph layer index each `script_layers` entry resolves to (`find_layer`, fixed at load).
     layer_idx: Vec<Option<usize>>,
     /// Layer state the script context currently holds (last push or pull).
@@ -475,6 +494,10 @@ impl SceneRuntime {
             camera: CameraState::new(),
             script_layers,
             group_layers: Vec::new(),
+            group_objects: Vec::new(),
+            group_synced: HashMap::new(),
+            slot_candidates: HashSet::new(),
+            slot_candidate_counts: (usize::MAX, usize::MAX, usize::MAX),
             layer_idx: Vec::new(),
             synced: HashMap::new(),
             wedged_layers: Vec::new(),
@@ -1522,6 +1545,8 @@ impl SceneRuntime {
             keys.entry(l.object_index).or_insert(k);
         }
         let mut groups = Vec::new();
+        let mut group_objects: Vec<(usize, String)> = Vec::new();
+        let mut group_synced: HashMap<String, LayerState> = HashMap::new();
         let mut parents = Vec::new();
         // Child keys already emitted into `parents`, for the O(1) cycle check
         // below (the old linear scan over `parents` made registration
@@ -1554,7 +1579,7 @@ impl SceneRuntime {
                             key.push('#');
                         }
                     }
-                    layers.push(LayerState {
+                    let group_state = LayerState {
                         name: key.clone(),
                         origin: t.origin.to_array(),
                         scale: t.scale.to_array(),
@@ -1564,8 +1589,11 @@ impl SceneRuntime {
                         alpha: 1.0,
                         visible: true,
                         text: String::new(),
-                    });
+                    };
+                    group_synced.insert(key.clone(), group_state.clone());
+                    layers.push(group_state);
                     groups.push(key.clone());
+                    group_objects.push((p, key.clone()));
                     keys.insert(p, key);
                 }
                 let child_key = keys[&child].clone();
@@ -1581,6 +1609,8 @@ impl SceneRuntime {
         parents.sort();
         parents.dedup();
         self.group_layers = groups.clone();
+        self.group_objects = group_objects;
+        self.group_synced = group_synced;
         let ids: Vec<(String, i32)> = self
             .graph
             .layers
@@ -1626,6 +1656,80 @@ impl SceneRuntime {
         }
     }
 
+    /// Current state of the pseudo-group `key` (scene object
+    /// `object_index`): its live node transform — the same fields
+    /// registration pushed — with the script-side `text` scratch carried
+    /// over from the last synced state, exactly like script layers in
+    /// `push_layers` (a group's text is never graph state).
+    fn group_layer_state(&self, object_index: usize, key: &str) -> LayerState {
+        let mut state = match self.graph.object_node(object_index) {
+            Some((_, t)) => LayerState {
+                name: key.to_string(),
+                origin: t.origin.to_array(),
+                scale: t.scale.to_array(),
+                angles: t.angles.to_array(),
+                size: [0.0; 2],
+                color: [1.0; 3],
+                alpha: 1.0,
+                visible: true,
+                text: String::new(),
+            },
+            None => LayerState {
+                name: key.to_string(),
+                origin: [0.0; 3],
+                scale: [1.0; 3],
+                angles: [0.0; 3],
+                size: [0.0; 2],
+                color: [1.0; 3],
+                alpha: 1.0,
+                visible: true,
+                text: String::new(),
+            },
+        };
+        if let Some(prev) = self.group_synced.get(key).or_else(|| self.synced.get(key)) {
+            state.text = prev.text.clone();
+        }
+        state
+    }
+
+    /// Records `state` as script-context-synced, in both tracking maps
+    /// when it names a pseudo-group (groups are tracked in `group_synced`
+    /// for change detection and also land in `synced` on a confirmed
+    /// push, like script layers).
+    fn record_synced(&mut self, state: &LayerState) {
+        self.synced.insert(state.name.clone(), state.clone());
+        if self.group_synced.contains_key(&state.name) {
+            self.group_synced.insert(state.name.clone(), state.clone());
+        }
+    }
+
+    /// Rebuilds the slot-owner candidate index when the candidate sets
+    /// changed size since the last build (see `slot_candidates`): built
+    /// once per push/pull round in which layers actually change, then
+    /// served from the cache for every subsequent slot query.
+    fn refresh_slot_candidates(&mut self) {
+        let counts = (
+            self.script_layers.len(),
+            self.group_layers.len(),
+            self.synced.len(),
+        );
+        if self.slot_candidate_counts == counts {
+            return;
+        }
+        let mut candidates = HashSet::with_capacity(counts.0 + counts.1 + counts.2);
+        for (_, key) in &self.script_layers {
+            candidates.insert(key.clone());
+        }
+        for key in &self.group_layers {
+            candidates.insert(key.clone());
+        }
+        for key in self.synced.keys() {
+            candidates.insert(key.clone());
+        }
+        self.slot_candidates = candidates;
+        self.slot_candidate_counts = counts;
+    }
+
     /// The layer a slot key belongs to, resolved exactly as the engine
     /// resolves owners: the LONGEST candidate layer name that is an
     /// exact match for the slot key or a `name + '/'` prefix of it.
@@ -1637,26 +1741,28 @@ impl SceneRuntime {
     /// owner disabled and `a/b`'s slot enabled, `a` would falsely
     /// count as owned, `push_layers` would fail its read-back every
     /// frame, and `step_scripts` would bail forever.
-    fn longest_slot_owner<'a>(&'a self, slot: &str, name: &'a str) -> Option<&'a str> {
-        let mut best: Option<&'a str> = None;
-        let mut consider = |cand: &'a str| {
-            if slot == cand || slot.strip_prefix(cand).is_some_and(|r| r.starts_with('/')) {
-                if best.is_none_or(|b| cand.len() > b.len()) {
-                    best = Some(cand);
-                }
+    ///
+    /// Indexed lookup instead of rescanning every candidate per query
+    /// (which made each query O(layers), i.e. O(changed×slots×layers)
+    /// per frame): the only strings that can qualify are the slot's own
+    /// slash-boundary prefixes, longest first — the whole slot, then
+    /// each prefix cut at a `/` from the right. The first boundary
+    /// prefix found in the candidate index (or equal to the queried
+    /// `name`, itself a candidate) is the longest-prefix owner. Callers
+    /// refresh the index first (`layer_has_enabled_owner` /
+    /// `layer_owner_slot` do).
+    fn longest_slot_owner<'s>(&self, slot: &'s str, name: &str) -> Option<&'s str> {
+        let mut end = slot.len();
+        loop {
+            let cand = &slot[..end];
+            if cand == name || self.slot_candidates.contains(cand) {
+                return Some(cand);
             }
-        };
-        for (_, key) in &self.script_layers {
-            consider(key);
+            match slot[..end].rfind('/') {
+                Some(pos) => end = pos,
+                None => return None,
+            }
         }
-        for key in &self.group_layers {
-            consider(key);
-        }
-        for key in self.synced.keys() {
-            consider(key);
-        }
-        consider(name);
-        best
     }
 
     /// Whether any *enabled* slot owns `name`, by the engine's
@@ -1670,7 +1776,8 @@ impl SceneRuntime {
     /// layer with no enabled owner has no script-side state to land:
     /// pushes to it are accepted-and-synced host-side instead of failing
     /// read-back forever (see `push_layers`).
-    fn layer_has_enabled_owner(&self, name: &str) -> bool {
+    fn layer_has_enabled_owner(&mut self, name: &str) -> bool {
+        self.refresh_slot_candidates();
         self.registered_slots
             .iter()
             .any(|slot| self.longest_slot_owner(slot, name) == Some(name))
@@ -1681,7 +1788,8 @@ impl SceneRuntime {
     /// layer is `name`, else the identity slot. Captured before a
     /// re-strike loop drains anything, so the wedger attribution can
     /// exclude exactly this slot (see `wedger_disabled_for`).
-    fn layer_owner_slot(&self, name: &str) -> Option<String> {
+    fn layer_owner_slot(&mut self, name: &str) -> Option<String> {
+        self.refresh_slot_candidates();
         self.registered_slots
             .iter()
             .find(|slot| slot.as_str() != name && self.longest_slot_owner(slot, name) == Some(name))
@@ -1706,7 +1814,7 @@ impl SceneRuntime {
 
     /// Sends host-side changes (script outputs, user properties) to the script context.
     fn push_layers(&mut self) -> anyhow::Result<()> {
-        let changed: Vec<LayerState> = (0..self.script_layers.len())
+        let mut changed: Vec<LayerState> = (0..self.script_layers.len())
             .filter(|&i| {
                 self.synced
                     .get(&self.script_layers[i].1)
@@ -1730,6 +1838,19 @@ impl SceneRuntime {
                 state
             })
             .collect();
+        // Pseudo-group transforms changed host-side (user properties bound
+        // to a group node, animations, script writes pulled into the node):
+        // `script_layers` never includes groups, so without this scripts
+        // read the registration-time group origin/scale/angles forever.
+        // Compared against the last-pushed group state (`group_synced`);
+        // confirmed pushes below update it via `record_synced`, and a
+        // failed/trapped read-back leaves the group dirty for the next push.
+        for (object_index, key) in &self.group_objects {
+            let state = self.group_layer_state(*object_index, key);
+            if self.group_synced.get(key).is_none_or(|st| st != &state) {
+                changed.push(state);
+            }
+        }
         if changed.is_empty() {
             return Ok(());
         }
@@ -1783,7 +1904,7 @@ impl SceneRuntime {
                 // graph state as synced instead: the layer is dirty no
                 // longer, and if the owner is re-enabled later its writes
                 // pull fresh.
-                self.synced.insert(s.name.clone(), s.clone());
+                self.record_synced(s);
             } else if readback_struck {
                 // This exchange already struck its trap: no re-read (a
                 // second engine strike for the same trap would halve the
@@ -1794,7 +1915,7 @@ impl SceneRuntime {
             } else {
                 match self.engine.layer_state(&s.name) {
                     Ok(Some(st)) if st == *s => {
-                        self.synced.insert(s.name.clone(), s.clone());
+                        self.record_synced(s);
                     }
                     Ok(_) => {
                         failed.push(s.name.clone());
@@ -1943,7 +2064,7 @@ impl SceneRuntime {
                     if owner_enabled && wedger_disabled && !self.wedged_layers.contains(name) {
                         self.wedged_layers.push(name.clone());
                     }
-                    self.synced.insert(name.clone(), s.clone());
+                    self.record_synced(s);
                 }
             }
             failed = still_failed;
@@ -1995,14 +2116,19 @@ impl SceneRuntime {
         // after every identity owner, is still only reached by the crate's
         // collect/sync loops (the exact fix lives in the engine's owner
         // resolution, outside this module).
-        for (_, key) in &self.script_layers {
+        for i in 0..self.script_layers.len() {
+            // Owned key: the owner check refreshes the candidate index
+            // (`&mut self`), which cannot run under a `&self.script_layers`
+            // iteration borrow. This is a trap-only path, so the clone is
+            // off the frame hot path.
+            let key = self.script_layers[i].1.clone();
             // Disabled-owner layers are skipped everywhere (collect
             // semantics): reading them only re-traps on a tombstoned
             // owner's `thisLayer`, wasting the recovery budget.
-            if !self.layer_has_enabled_owner(key) {
+            if !self.layer_has_enabled_owner(&key) {
                 continue;
             }
-            if self.engine.layer_state(key).is_err() {
+            if self.engine.layer_state(&key).is_err() {
                 break;
             }
         }
@@ -2028,11 +2154,14 @@ impl SceneRuntime {
     /// the same trap a second time and halve the frames-to-disable.
     fn partial_pull_layers(&mut self) {
         let mut partial: Vec<LayerState> = Vec::new();
-        for (_, key) in &self.script_layers {
-            if !self.layer_has_enabled_owner(key) {
+        for i in 0..self.script_layers.len() {
+            // Owned key for the `&mut self` owner check (see
+            // `strike_layer_exchange`); trap-salvage path only.
+            let key = self.script_layers[i].1.clone();
+            if !self.layer_has_enabled_owner(&key) {
                 continue;
             }
-            match self.engine.layer_state(key) {
+            match self.engine.layer_state(&key) {
                 Ok(Some(state)) => {
                     if self.synced.get(&state.name) != Some(&state) {
                         partial.push(state);
@@ -2155,6 +2284,13 @@ impl SceneRuntime {
                 None => {
                     self.synced.insert(s.name.clone(), s.clone());
                 }
+            }
+            // A pulled pseudo-group write landed on the node (and in
+            // `synced` above): keep the last-pushed group state in step so
+            // the next push does not re-push the pre-pull transform over
+            // the script's own group state.
+            if self.group_synced.contains_key(&s.name) {
+                self.group_synced.insert(s.name.clone(), s.clone());
             }
             // Sync only the fields this pull changed, from the graph values just applied.
             for prop in changed_props {
@@ -2481,6 +2617,75 @@ mod tests {
             .contains(&"Bg/effect.0.0.color".to_string()));
         step(&mut rt);
         assert_eq!(layer(&rt, "Reader").color.to_array(), [0.25, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn longest_slot_owner_uses_indexed_longest_boundary_prefix() {
+        let t = scene_dir("slotowner");
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        // Slash-named candidates pulled into `synced` (the engine's
+        // candidate set beyond the registered script/group layers).
+        for name in ["a", "a/b"] {
+            let mut st = rt.graph_layer_state("Hero");
+            st.name = name.to_string();
+            rt.synced.insert(name.to_string(), st);
+        }
+        rt.refresh_slot_candidates();
+        // Longest boundary prefix wins over the shorter prefix layer.
+        assert_eq!(rt.longest_slot_owner("a/b/text", "a"), Some("a/b"));
+        assert_eq!(rt.longest_slot_owner("a/text", "a"), Some("a"));
+        assert_eq!(rt.longest_slot_owner("a/b", "a"), Some("a/b"));
+        assert_eq!(rt.longest_slot_owner("Hero/origin", "Hero"), Some("Hero"));
+        // The queried layer is itself a candidate even when unregistered.
+        assert_eq!(rt.longest_slot_owner("zz/prop", "zz"), Some("zz"));
+        assert_eq!(rt.longest_slot_owner("zz/prop", "yy"), None);
+        assert!(rt.layer_has_enabled_owner("Hero"));
+        assert!(!rt.layer_has_enabled_owner("a"));
+    }
+
+    #[test]
+    fn host_group_transform_changes_are_pushed_to_scripts() {
+        let t = TempDir::new("grouppush");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+                { "id": 1, "name": "Group", "origin": "10 20 0", "scale": "1 1 1", "angles": "0 0 0" },
+                { "id": 2, "name": "Child", "image": "models/solid.json", "parent": 1, "origin": "0 0 0" }
+            ] }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        assert_eq!(
+            rt.engine.layer_state("Group").unwrap().unwrap().origin,
+            [10.0, 20.0, 0.0],
+            "registration pushed the group transform"
+        );
+        // Host-side group transform change (where user-property
+        // re-resolution of a bound group transform lands): the node moves.
+        assert!(rt.graph.apply_layer_state(
+            "Group",
+            [110.0, 20.0, 0.0].into(),
+            [2.0, 1.0, 1.0].into(),
+            [0.0, 0.0, 0.5].into(),
+            [0.0, 0.0].into(),
+            [1.0, 1.0, 1.0].into(),
+            1.0,
+            true,
+        ));
+        assert!(rt.push_layers().is_ok());
+        let st = rt.engine.layer_state("Group").unwrap().unwrap();
+        assert_eq!(st.origin, [110.0, 20.0, 0.0]);
+        assert_eq!(st.scale, [2.0, 1.0, 1.0]);
+        assert_eq!(st.angles, [0.0, 0.0, 0.5]);
+        assert_eq!(
+            rt.group_synced["Group"].origin,
+            [110.0, 20.0, 0.0],
+            "last-pushed group state tracks the confirmed push"
+        );
     }
 
     #[test]

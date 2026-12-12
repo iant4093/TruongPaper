@@ -424,7 +424,31 @@ export const DetailsDrawer: React.FC<{
       const ownScrub = !now.selectedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId
         && selectionAtStart.wallpaperId === capturedWallpaperId;
       if (stillCaptured || ownScrub) onClose();
-    } catch (err) { toast.error(err, 'Could not remove'); }
+    } catch (err) {
+      // Post-row backend failure ("Removed from library but deleting
+      // files …" — the library row is already gone and the store already
+      // scrubbed local state before rethrowing): the wallpaper WAS
+      // removed, so treat it as deleted (info toast + close decision,
+      // settle outcome success) like the playlist post-row handling —
+      // a plain "Could not remove" would mislead and strand the outcome
+      // as failure. Row-gone in the store is the other proof (the store
+      // scrubs only on a confirmed post-row deletion).
+      const message = err instanceof Error ? err.message : String(err);
+      let rowGone = false;
+      try { rowGone = !useAppStore.getState().wallpapers.some((w) => w.wallpaperId === capturedWallpaperId); }
+      catch { rowGone = false; }
+      if (message.startsWith('Removed from library but') || rowGone) {
+        removeOutcomeRef.current = 'success';
+        toast.info(message);
+        const now = useAppStore.getState();
+        const stillCaptured = now.selectedWallpaperId === capturedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId;
+        const ownScrub = !now.selectedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId
+          && selectionAtStart.wallpaperId === capturedWallpaperId;
+        if (stillCaptured || ownScrub) onClose();
+      } else {
+        toast.error(err, 'Could not remove');
+      }
+    }
     finally {
       endWallpaperRemoving(capturedWallpaperId);
       removingRef.current = false;
@@ -491,7 +515,7 @@ export const DetailsDrawer: React.FC<{
           <PhotoSourceSettings onMore={() => onNavigate('photos')} />
         </div>
       ) : playlist ? (
-        <PlaylistDetails playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} onPlaylistDeleted={onPlaylistDeleted} active={active} />
+        <PlaylistDetails key={playlist.playlistId} playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} onPlaylistDeleted={onPlaylistDeleted} active={active} />
       ) : selected && (
         <>
           <div className="inspector-preview"><Thumb src={wallpaperPreviewSrc(selected)} alt={selected.title} height={150} /></div>

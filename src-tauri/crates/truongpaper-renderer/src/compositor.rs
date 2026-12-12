@@ -811,6 +811,12 @@ pub fn load_rgba_image(
     if needs_resize {
         // `resize` allocates its output while the decoded image lives.
         peak_bytes = peak_bytes.saturating_add(native_bytes);
+    } else if orientation != image::metadata::Orientation::NoTransforms {
+        // `apply_orientation` allocates a second native-format buffer
+        // while the decoded image lives: with no resize copy already
+        // charged, the peak needs the orientation copy too (an RGBA8
+        // input was charged only its single buffer).
+        peak_bytes = peak_bytes.saturating_add(native_bytes);
     }
     let webp_retained =
         truongpaper_we_formats::binary::webp_retained_peak(&bytes, w, h).unwrap_or(u64::MAX);

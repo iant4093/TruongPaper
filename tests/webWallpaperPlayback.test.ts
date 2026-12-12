@@ -380,7 +380,19 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       queueMicrotask(() => { this.dispatchEvent(new Event('emptied')); });
     }
     outputLevel() { return this.level; }
-    pause() { this.paused = true; }
+    // Realistic pause() (round-28 #5): native pause flips `paused` AND
+    // fires a `pause` event — synchronously, like the real platform (on
+    // an actual playing→paused transition). Without the event the
+    // preload's pause-event listener never ran in this harness, so a
+    // mutant clearing deferred intent from that listener passed every
+    // host-pause/thaw leg. The host's own pauseMedia records intent
+    // BEFORE calling this native pause, so the event it fires must not
+    // clear that intent (pinned by the round-28 #5 leg below).
+    pause() {
+      const wasPaused = this.paused;
+      this.paused = true;
+      if (!wasPaused) this.dispatchEvent(new Event('pause'));
+    }
     // Set by the rejected-play() pin: the native play rejects (autoplay
     // policy style) and leaves the element paused.
     failPlay = false;
@@ -1903,6 +1915,28 @@ it("an element's own pause() after a suppressed play removes it from the resume 
   // Resume replays the still-deferred element but NOT the withdrawn one.
   expect(playing.paused).toBe(false);
   expect(idle.paused).toBe(true);
+});
+
+it('round-28 #5: a pause EVENT does not clear a host-paused deferred intent (contrast the own-pause() wrapper leg above)', async () => {
+  const { win, idle, playing } = page();
+  win.__truongpaper_set_paused(true);
+  // Both plays suppressed (deferred onto playingMedia) while paused.
+  await idle.play();
+  await playing.play();
+  expect(idle.paused).toBe(true); // suppressed: native play never ran
+  expect(playing.paused).toBe(true);
+  // The page fires a bare pause EVENT at idle (no pause() call, so the
+  // preload's page-pause WRAPPER — which legitimately clears intent,
+  // see the leg above — never runs). The preload's own pause-event
+  // listener (activeMedia drop only) must NOT clear the deferred play:
+  // the host's pauseMedia fires exactly this event right after
+  // recording intent (now realistic in the fake). Control: a second
+  // event on the control at thaw proves the thaw path below is live.
+  idle.dispatchEvent(new Event('pause'));
+  expect(idle.paused).toBe(true);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // still resumes at thaw despite the pause event
+  expect(playing.paused).toBe(false); // control replayed
 });
 
 it('round-27 #10: a NON-document element\'s own pause() drops it from activeMedia (volume pin — the document sweep cannot reach it)', async () => {
@@ -3998,10 +4032,20 @@ it('suspends contexts that connect while paused, bypasses offline rendering, ded
   expect(context.resume).toHaveBeenCalledTimes(1);
   expect(master.gain.value).toBe(0.5);
   // A second node on the same context reuses the one master gain node.
+  // Round-28 #6: clear the connect spies first so the asserts below pin
+  // the SECOND node's connect specifically — the bare
+  // toHaveBeenCalledWith(master) was already satisfied by node1's
+  // connect, so a mutant routing node2 straight to the destination
+  // (or re-connecting master→destination) passed. Now: exactly one
+  // fresh native connect, to the EXISTING master, received on node2.
+  AudioNode.nativeConnect.mockClear();
+  AudioNode.connectReceivers.length = 0;
   const node2 = new AudioNode(context);
   node2.connect(context.destination);
   expect(gainCreations).toBe(1);
+  expect(AudioNode.nativeConnect).toHaveBeenCalledTimes(1);
   expect(AudioNode.nativeConnect).toHaveBeenCalledWith(master);
+  expect(AudioNode.connectReceivers).toEqual([node2]);
   // Offline rendering bypasses master routing entirely.
   const offline = {
     destination: {},
@@ -4568,6 +4612,30 @@ it('shadow-tree media: play inside a shadow root pauses and rate-syncs (attachSh
   expect(playing.paused).toBe(true);
   expect(playing.playbackRate).toBe(2);
   win.__truongpaper_set_paused(false);
+});
+
+it('round-28 #2: onPlay rate-sync isolated — a fresh element\'s play dispatch syncs the rate with NO playbackRate poke', async () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  // A FRESH, never-tracked element at its constructor-default native
+  // rate 1. The shadow legs above poke `playbackRate = 1` before
+  // dispatching — while paused at host rate 2 that assignment runs
+  // through the preload's rate-setter TRAP, which re-syncs to 2 before
+  // the play event ever fires, so those legs pass with onPlay's
+  // syncRate deleted. Here NOTHING assigns playbackRate: the pre-dispatch
+  // assert proves the native rate is still the untouched default, so
+  // rate 2 after dispatch can only come from onPlay alone.
+  const fresh = new p.Media();
+  expect(fresh.playbackRate).toBe(1);
+  fresh.paused = false; // the browser starting it natively (autoplay)
+  p.fire('play', fresh);
+  expect(fresh.paused).toBe(true); // onPlay re-paused it while host-paused
+  expect(fresh.playbackRate).toBe(2); // onPlay syncRate applied the host rate
+  // The onPlay track also recorded the deferred intent: thaw replays it.
+  win.__truongpaper_set_paused(false);
+  expect(fresh.paused).toBe(false);
 });
 
 it('shadow-tree animationstart/transitionrun dispatch pauses shadow animations while paused and rate-syncs them otherwise', () => {
@@ -5994,13 +6062,39 @@ it('round-24: detached-withdrawal at NS/attr reset sites while detached+unpaused
   expect(playing.src).toBe('ns-detached.mp4');
   reinsert();
   expect(playing.paused).toBe(true); // NOT played
-  // Leg B — removeAttribute('src') while detached+unpaused.
-  await parkDetachedResume();
-  playing.setAttribute('src', 'to-remove.mp4');
-  playing.removeAttribute('src');
-  expect(playing.src).toBe('');
-  reinsert();
-  expect(playing.paused).toBe(true); // NOT played
+  // Leg B — removeAttribute('src') while detached+unpaused, ISOLATED
+  // (round-28 #4): a FRESH element that never had a src attribute set,
+  // parked by pause+removal, then removeAttribute('src') is the ONLY
+  // resource reset after the park. The old leg seeded
+  // setAttribute('src', …) first — that set itself withdraws the park,
+  // so deleting the removeAttribute withdrawal still passed. Here the
+  // precondition assert (no src attribute present) proves no seeding
+  // happened; only the removeAttribute wrap can clear this park. The
+  // control repack below proves the park was live.
+  const fresh = new p.Media();
+  const parkFresh = async () => {
+    win.__truongpaper_set_paused(true);
+    await fresh.play();
+    expect(fresh.paused).toBe(true); // suppressed play recorded the intent
+    fresh.isConnected = false;
+    fireRecords([{ target: p.root, removedNodes: [fresh], addedNodes: [] }]);
+    win.__truongpaper_set_paused(false);
+    expect(fresh.paused).toBe(true); // park kept through thaw
+  };
+  const reinsertFresh = () => {
+    fresh.isConnected = true;
+    fireRecords([{ target: p.root, addedNodes: [fresh], removedNodes: [] }]);
+  };
+  await parkFresh();
+  expect(fresh.getAttribute('src')).toBeNull(); // precondition: no src ever set
+  fresh.removeAttribute('src'); // the ONLY reset after the park
+  expect(fresh.src).toBe('');
+  reinsertFresh();
+  expect(fresh.paused).toBe(true); // NOT played: removeAttribute withdrew the park
+  // Control: the same park WITHOUT removeAttribute replays on reinsert.
+  await parkFresh();
+  reinsertFresh();
+  expect(fresh.paused).toBe(false); // played: the park was live
   // Leg C — <source> setAttributeNS while its parent is detached+unpaused.
   await parkDetachedResume();
   const source = new p.FakeSourceElement();

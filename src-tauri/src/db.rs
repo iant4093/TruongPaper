@@ -448,6 +448,83 @@ pub const MAX_PLAYLIST_ITEMS: usize = 1000;
 /// dozen characters; local-import ids embed a folder name, so this stays generous.
 pub const MAX_PLAYLIST_ID_LEN: usize = 512;
 
+/// One `playlists` row mapped to a [`Playlist`], with the same read-time
+/// sanitizing [`list_playlists`] applies (shared so [`get_playlist`] parses
+/// and sanitizes exactly one row the same way).
+fn playlist_from_row(
+    playlist_id: String,
+    name: String,
+    mode: String,
+    interval: i64,
+    items: String,
+    transition: String,
+) -> Playlist {
+    // Corrupt rows are logged with their id instead of silently degrading: a
+    // re-save from the editor would otherwise permanently overwrite the original
+    // items/mode with the empty fallback.
+    let mode: crate::models::PlaylistMode =
+        match serde_json::from_value(Value::String(mode.clone())) {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(
+                    playlist_id = %playlist_id,
+                    mode = %mode,
+                    "playlist has unreadable mode, treating as mixed: {err}"
+                );
+                Default::default()
+            }
+        };
+    let items = match serde_json::from_str(&items) {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::warn!(
+                playlist_id = %playlist_id,
+                "playlist has unreadable items_json, treating as empty: {err}"
+            );
+            Vec::new()
+        }
+    };
+    let mut transition: Option<crate::models::PlaylistTransition> =
+        match serde_json::from_str(&transition) {
+            Ok(t) => t,
+            Err(_) if transition.is_empty() => None,
+            Err(err) => {
+                tracing::warn!(
+                    playlist_id = %playlist_id,
+                    "playlist has unreadable transition_json, treating as none: {err}"
+                );
+                None
+            }
+        };
+    // Sanitize at read (mirroring `save_playlist`) so a degraded/out-of-range row
+    // handed to the editor or scheduler is already valid: re-saving it then persists
+    // the same values instead of silently changing mode/transition/interval, and a
+    // too-short interval cannot drive rotation faster than the minimum.
+    if let Some(t) = transition.as_mut() {
+        t.transition_type = crate::models::IpcTransitionType::from_setting(&t.transition_type)
+            .as_str()
+            .to_string();
+        t.duration_seconds = if t.duration_seconds.is_finite() {
+            t.duration_seconds.clamp(0.3, 3.0)
+        } else {
+            1.2
+        };
+    }
+    let raw_interval = interval.max(0) as u64;
+    Playlist {
+        playlist_id,
+        name,
+        mode,
+        interval_seconds: if raw_interval == 0 {
+            0
+        } else {
+            raw_interval.clamp(MIN_PLAYLIST_INTERVAL_SECONDS, MAX_PLAYLIST_INTERVAL_SECONDS)
+        },
+        items,
+        transition,
+    }
+}
+
 pub fn list_playlists(conn: &Connection) -> DbResult<Vec<Playlist>> {
     let mut stmt = conn
         .prepare(
@@ -472,79 +549,40 @@ pub fn list_playlists(conn: &Connection) -> DbResult<Vec<Playlist>> {
     Ok(rows
         .into_iter()
         .map(|(playlist_id, name, mode, interval, items, transition)| {
-            // Corrupt rows are logged with their id instead of silently degrading: a
-            // re-save from the editor would otherwise permanently overwrite the original
-            // items/mode with the empty fallback.
-            let mode: crate::models::PlaylistMode =
-                match serde_json::from_value(Value::String(mode.clone())) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        tracing::warn!(
-                            playlist_id = %playlist_id,
-                            mode = %mode,
-                            "playlist has unreadable mode, treating as mixed: {err}"
-                        );
-                        Default::default()
-                    }
-                };
-            let items = match serde_json::from_str(&items) {
-                Ok(items) => items,
-                Err(err) => {
-                    tracing::warn!(
-                        playlist_id = %playlist_id,
-                        "playlist has unreadable items_json, treating as empty: {err}"
-                    );
-                    Vec::new()
-                }
-            };
-            let mut transition: Option<crate::models::PlaylistTransition> =
-                match serde_json::from_str(&transition) {
-                    Ok(t) => t,
-                    Err(_) if transition.is_empty() => None,
-                    Err(err) => {
-                        tracing::warn!(
-                            playlist_id = %playlist_id,
-                            "playlist has unreadable transition_json, treating as none: {err}"
-                        );
-                        None
-                    }
-                };
-            // Sanitize at read (mirroring `save_playlist`) so a degraded/out-of-range row
-            // handed to the editor or scheduler is already valid: re-saving it then persists
-            // the same values instead of silently changing mode/transition/interval, and a
-            // too-short interval cannot drive rotation faster than the minimum.
-            if let Some(t) = transition.as_mut() {
-                t.transition_type =
-                    crate::models::IpcTransitionType::from_setting(&t.transition_type)
-                        .as_str()
-                        .to_string();
-                t.duration_seconds = if t.duration_seconds.is_finite() {
-                    t.duration_seconds.clamp(0.3, 3.0)
-                } else {
-                    1.2
-                };
-            }
-            let raw_interval = interval.max(0) as u64;
-            Playlist {
-                playlist_id,
-                name,
-                mode,
-                interval_seconds: if raw_interval == 0 {
-                    0
-                } else {
-                    raw_interval.clamp(MIN_PLAYLIST_INTERVAL_SECONDS, MAX_PLAYLIST_INTERVAL_SECONDS)
-                },
-                items,
-                transition,
-            }
+            playlist_from_row(playlist_id, name, mode, interval, items, transition)
         })
         .collect())
 }
 
+/// The one playlist `playlist_id` names, by primary-key lookup: hot paths
+/// (transition/rotation resolution, playlist-delete rechecks) run under the
+/// global DB lock and must not load + parse every playlist's `items_json`
+/// just to find one row. Only the matching row is read and sanitized
+/// (via [`playlist_from_row`], exactly as [`list_playlists`] does).
 pub fn get_playlist(conn: &Connection, playlist_id: &str) -> DbResult<Option<Playlist>> {
-    Ok(list_playlists(conn)?
-        .into_iter()
-        .find(|p| p.playlist_id == playlist_id))
+    let row = conn
+        .query_row(
+            "SELECT playlist_id, name, mode, interval_seconds, items_json, transition_json
+             FROM playlists WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(e)?;
+    Ok(
+        row.map(|(playlist_id, name, mode, interval, items, transition)| {
+            playlist_from_row(playlist_id, name, mode, interval, items, transition)
+        }),
+    )
 }
 
 /// Upserts a playlist; assigns an id when empty and clamps the interval.

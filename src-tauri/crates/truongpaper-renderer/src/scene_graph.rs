@@ -2218,7 +2218,15 @@ impl SceneGraph {
                 Vec2::ZERO,
             ));
         }
-        if let Some(path) = obj.particle.as_deref() {
+        // `"None"`/empty is the editor's no-particle placeholder, not a
+        // path: reading a file named `None` fails and the early return
+        // kept a text/sound payload on the same object from ever
+        // becoming a layer. Treat it as absent and fall through.
+        if let Some(path) = obj
+            .particle
+            .as_deref()
+            .filter(|p| !p.trim().is_empty() && p.trim() != "None")
+        {
             let spec = vfs
                 .read_string(path)
                 .map_err(|e| format!("cannot read particle {path}: {e}"))

@@ -1666,24 +1666,85 @@ pub async fn show(
                     }
                 }
             }
-            if !scripts_delivered {
-                tracing::warn!(
-                    "page load on {} finished but its load scripts could not be delivered; \
-                     marking it not loaded and reloading home",
-                    window.label()
-                );
-                page_loaded.store(false, Ordering::Release);
-                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
-                    w.loaded = false;
-                    w.paused_sent = None;
-                    w.audio_sent = None;
-                    w.os_suspended = false;
-                    w.last_cursor = None;
-                    w.load_generation = w.load_generation.wrapping_add(1);
+            // Forward a spec stored *during* the delivery above, then mark
+            // loaded — atomically. A reuse landing after the last re-read
+            // (or during the final capped round's evals) updates the stored
+            // scripts and returns Ok expecting this handler to deliver them
+            // on the fresh page; marking loaded with the snapshot set would
+            // strand the newest spec's scripts until the next reload. The
+            // check-and-mark therefore happens under the `WINDOWS` lock the
+            // reuse store also takes: a store landing before the mark is
+            // caught here and forwarded (bounded rounds; at the cap the
+            // reload-home path below re-reads the newest store on a fresh
+            // load instead of marking loaded on a stale set), while a store
+            // landing after the mark is re-delivered by the reuse itself,
+            // which adopts the loaded generation and evals directly.
+            let mut forward_rounds = 0u32;
+            loop {
+                if !scripts_delivered {
+                    tracing::warn!(
+                        "page load on {} finished but its load scripts could not be delivered; \
+                         marking it not loaded and reloading home",
+                        window.label()
+                    );
+                    page_loaded.store(false, Ordering::Release);
+                    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                        w.loaded = false;
+                        w.paused_sent = None;
+                        w.audio_sent = None;
+                        w.os_suspended = false;
+                        w.last_cursor = None;
+                        w.load_generation = w.load_generation.wrapping_add(1);
+                    }
+                    wake_bridge();
+                    home_after_finished_failure(&window, &home_url);
+                    return;
                 }
-                wake_bridge();
-                home_after_finished_failure(&window, &home_url);
-                return;
+                let mut newest_scripts: Option<Vec<String>> = None;
+                {
+                    let mut windows = WINDOWS.lock();
+                    match windows.values_mut().find(|w| w.label == load_label) {
+                        Some(w) if w.on_load_scripts != handler_scripts => {
+                            newest_scripts = Some(w.on_load_scripts.clone());
+                        }
+                        Some(w) => {
+                            w.loaded = true;
+                            // Fresh page: its stage cover is up again (reveal pending) and
+                            // no bridge home navigation is owed for it any more. This
+                            // load-finish is where `awaiting_home` clears (never at
+                            // navigation-queue time).
+                            w.revealed = false;
+                            w.awaiting_home = false;
+                            w.home_queued_generation = None;
+                            w.home_queued_at = None;
+                            w.finished_home_failures = 0;
+                            w.finished_home_at = None;
+                            // The bridge re-sends the pause and audio state for the fresh page.
+                            w.paused_sent = None;
+                            w.audio_sent = None;
+                            w.os_suspended = false;
+                            // Fresh page: cursor transitions restart from no known position, or
+                            // the enter edge is computed against the previous page's cursor.
+                            w.last_cursor = None;
+                            w.load_generation = w.load_generation.wrapping_add(1);
+                        }
+                        None => {}
+                    }
+                }
+                let Some(newest) = newest_scripts else {
+                    break;
+                };
+                forward_rounds += 1;
+                if forward_rounds > 8 {
+                    scripts_delivered = false;
+                    continue;
+                }
+                handler_scripts = newest;
+                let mut delivered = true;
+                for js in &handler_scripts {
+                    delivered &= eval_with_retry(&window, js);
+                }
+                scripts_delivered = delivered;
             }
             // Ready means token *and* load scripts delivered: only now may the
             // non-macOS gate in `show` (and anything reading this flag) treat the
@@ -1698,27 +1759,6 @@ pub async fn show(
             // a page that had since loaded fine.
             HOME_FAILURE_STREAK.lock().remove(&load_label);
             clear_suspend_backoff(&load_label);
-            if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
-                w.loaded = true;
-                // Fresh page: its stage cover is up again (reveal pending) and
-                // no bridge home navigation is owed for it any more. This
-                // load-finish is where `awaiting_home` clears (never at
-                // navigation-queue time).
-                w.revealed = false;
-                w.awaiting_home = false;
-                w.home_queued_generation = None;
-                w.home_queued_at = None;
-                w.finished_home_failures = 0;
-                w.finished_home_at = None;
-                // The bridge re-sends the pause and audio state for the fresh page.
-                w.paused_sent = None;
-                w.audio_sent = None;
-                w.os_suspended = false;
-                // Fresh page: cursor transitions restart from no known position, or
-                // the enter edge is computed against the previous page's cursor.
-                w.last_cursor = None;
-                w.load_generation = w.load_generation.wrapping_add(1);
-            }
             wake_bridge();
             // A recovered load of an already-registered window (the reuse and
             // token/scripts failure paths above navigate home and land here):

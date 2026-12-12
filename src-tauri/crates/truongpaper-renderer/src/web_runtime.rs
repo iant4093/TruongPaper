@@ -483,18 +483,22 @@ pub fn cursor_event_js(kind: WebCursorEventKind, x_px: f64, y_px: f64) -> Result
     }
     let ty = kind.dom_event_type();
     Ok(format!(
-        "(function(){{var x={x:.2},y={y:.2};var b=window.__truongpaper_cursor_buttons|0;\
+        "(function(){{var x={x:.2},y={y:.2};var sx=x,sy=y;var b=window.__truongpaper_cursor_buttons|0;\
 if('{ty}'==='mousedown')b|=1;else if('{ty}'==='mouseup')b&=~1;\
 window.__truongpaper_cursor_buttons=b;\
 var t=document.elementFromPoint(x,y)||document;var win=window;\
 try{{while(t&&t.shadowRoot){{var inner=t.shadowRoot.elementFromPoint(x,y);if(!inner)break;t=inner;}}}}catch(e){{}}\
 try{{var g=0;while(t&&g++<32){{var tag=t.tagName;if(tag!=='IFRAME'&&tag!=='FRAME')break;\
 var fd=null;try{{fd=t.contentDocument;}}catch(e){{fd=null;}}if(!fd)break;\
-var r=t.getBoundingClientRect();var nx=x-r.left,ny=y-r.top;\
+var r=t.getBoundingClientRect();\
+var cw=(fd.documentElement?fd.documentElement.clientWidth:0)||(fd.defaultView?fd.defaultView.innerWidth:0);\
+var ch=(fd.documentElement?fd.documentElement.clientHeight:0)||(fd.defaultView?fd.defaultView.innerHeight:0);\
+var scx=(r.width>0&&cw>0)?r.width/cw:1;var scy=(r.height>0&&ch>0)?r.height/ch:1;\
+var nx=(x-r.left)/scx,ny=(y-r.top)/scy;\
 var inn=null;try{{inn=fd.elementFromPoint(nx,ny);}}catch(e){{inn=null;}}if(!inn)break;\
 t=inn;win=fd.defaultView||win;x=nx;y=ny;\
 try{{while(t&&t.shadowRoot){{var si=t.shadowRoot.elementFromPoint(x,y);if(!si)break;t=si;}}}}catch(e){{}}}}}}catch(e){{}}\
-t.dispatchEvent(new MouseEvent('{ty}',{{clientX:x,clientY:y,screenX:x,screenY:y,\
+t.dispatchEvent(new MouseEvent('{ty}',{{clientX:x,clientY:y,screenX:sx,screenY:sy,\
 button:0,buttons:b,bubbles:true,composed:true,cancelable:true,view:win}}));}})();",
         x = x_px,
         y = y_px,

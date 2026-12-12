@@ -364,6 +364,14 @@ fn parse_mdla(
     // O(clips²) scan steps in parse.
     let mut exact_resyncs: std::collections::BTreeMap<usize, usize> =
         std::collections::BTreeMap::new();
+    // Non-exact resync results (empty/unknown-mode successors found
+    // ahead of a far anchored clip) as ranges, mirroring the exact map:
+    // a scan from `from` resolving to `q` certifies that any start in
+    // `[from, q)` resolves to the same successor, so a later clip
+    // starting inside that range reuses `q` instead of re-scanning the
+    // distance to the far anchored clip per clip (O(clips × distance)).
+    let mut nonexact_resyncs: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
     // Certified no-anchor ranges `[start, end)` (merged, in order): a
     // scan whose anchored pass exhausted its whole window without
     // meeting one mode anchor proves no anchor starts in that range, so
@@ -451,6 +459,12 @@ fn parse_mdla(
                 {
                     exact_resyncs.pop_first();
                 }
+                while nonexact_resyncs
+                    .first_entry()
+                    .is_some_and(|e| *e.get() < tracks_end)
+                {
+                    nonexact_resyncs.pop_first();
+                }
                 // Earliest remaining entry covers iff its range includes
                 // `tracks_end` (its start precedes every later start, and
                 // covering ranges found the same next header).
@@ -459,9 +473,16 @@ fn parse_mdla(
                     .next()
                     .filter(|(&scan_start, &found)| scan_start <= tracks_end && tracks_end <= found)
                     .map(|(_, &p)| p);
+                let nonexact_hit = nonexact_resyncs
+                    .iter()
+                    .next()
+                    .filter(|(&scan_start, &found)| scan_start <= tracks_end && tracks_end <= found)
+                    .map(|(_, &p)| p);
                 let next = if let Some(v) = resync_memo.get(&tracks_end) {
                     *v
                 } else if let Some(p) = exact_hit {
+                    Some(p)
+                } else if let Some(p) = nonexact_hit {
                     Some(p)
                 } else {
                     let skip_until = no_anchor_ranges
@@ -484,6 +505,8 @@ fn parse_mdla(
                         if let Some(p) = found {
                             exact_resyncs.insert(tracks_end, p);
                         }
+                    } else if let Some(p) = found {
+                        nonexact_resyncs.insert(tracks_end, p);
                     }
                     found
                 };

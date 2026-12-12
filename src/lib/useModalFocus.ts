@@ -2,7 +2,7 @@
 // Keyboard behaviour shared by modal dialogs: focus moves in, Tab stays inside,
 // Escape closes, and focus returns to the opener.
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
-import { captureEscapeLayerBatchStart, escapeLayerOrder, hasNewerEscapeLayer, insertEscapeLayerBefore, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer, pushEscapeLayerBelowNewerThan, setEscapeLayerPrePushFlush } from './escapeStack';
+import { captureEscapeLayerBatchStart, escapeLayerOrder, hasNewerEscapeLayer, insertEscapeLayerBefore, isTopEscapeLayer, mintEscapeLayerPushSeq, popEscapeLayer, pushEscapeLayer, pushEscapeLayerBelowNewerThan, setEscapeLayerPrePushFlush } from './escapeStack';
 
 const FOCUSABLE =
   'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], area[href], [tabindex]:not([tabindex="-1"]), summary, details, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls], iframe';
@@ -265,7 +265,18 @@ function explicitReadingOrderOf(el: Element | null): number | null {
     if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
       const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingOrder?: string }).readingOrder;
       const value = raw ? stripImportantPriority(raw) : raw;
-      if (value && /^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
+      if (value && /^[+-]?\d+$/.test(value)) {
+        const parsed = Number.parseInt(value, 10);
+        // A computed "0" in a supporting engine is the DEFAULT for every
+        // element, indistinguishable from an explicit stylesheet 0: treat
+        // it as UNSET and keep walking ancestors (a wrapper's non-zero
+        // reading-order must position its descendants). Only an INLINE
+        // 0 (handled above) is authoritative here. If the whole chain
+        // is computed-zero, effectiveReadingOrderOf falls back to the
+        // element's own readingOrderOf — 0 either way.
+        if (parsed !== 0) return parsed;
+        return null;
+      }
     }
   } catch { /* no computed value */ }
   return null;
@@ -690,7 +701,30 @@ function hasInertAncestorOrSelf(el: Element): boolean {
   // win there and misjudge the real top as inert). Only when it is this
   // element's NEAREST modal ancestor does the inert above it not apply.
   const stackTop = topmostModalDialogElementFromStack();
-  if (stackTop) return modalStops[0] !== stackTop;
+  if (stackTop) {
+    // Resolve the stack top (a dialogRef element) to its associated
+    // dialog STOP: the ref is often an INNER panel whose role=dialog
+    // ancestor (e.g. the backdrop) is the stop — comparing the raw ref
+    // element never equalled modalStops[0], marking every control inert
+    // under an inert ancestor above the backdrop. Walk up from the ref
+    // to the first modal-dialog ancestor-or-self; failing that, a stop
+    // containing (or contained by) the ref is its associated stop.
+    let resolvedTop: Element = stackTop;
+    let node: Element | null = stackTop;
+    const seenTop = new Set<Element>();
+    while (node && !seenTop.has(node)) {
+      seenTop.add(node);
+      if (isModalDialogStop(node)) { resolvedTop = node; break; }
+      node = composedParent(node);
+    }
+    if (resolvedTop === stackTop) {
+      const associated = modalStops.find((stop) => {
+        try { return composedContains(stop, stackTop) || composedContains(stackTop, stop); } catch { return false; }
+      });
+      if (associated) resolvedTop = associated;
+    }
+    return modalStops[0] !== resolvedTop;
+  }
   let topmost: Element | null = null;
   try {
     const rootEl = el.ownerDocument?.documentElement;
@@ -1030,6 +1064,14 @@ function isProgrammaticallyFocusable(el: HTMLElement | null | undefined): el is 
     }
     if ((tag === 'AUDIO' || tag === 'VIDEO') && el.hasAttribute('controls')) return true;
     if (el.getAttribute('contenteditable') !== null && isEditingHost(el)) return true;
+    // A summaryless <details> stands in for its synthesized default
+    // summary as a tab/programmatic stop (mirroring isTabbable); a
+    // details WITH a summary contributes its first summary instead.
+    if (tag === 'DETAILS' && ![...el.children].some((child) => child.tagName === 'SUMMARY')) return true;
+    // Scroll-container stops that isTabbable admits (overflow + actual
+    // overflow + no tabbable descendants, via the shared check) are
+    // programmatically focusable restore targets too.
+    if (isScrollContainerStop(el)) return true;
   } catch { return false; }
   return false;
 }
@@ -1514,6 +1556,9 @@ interface PendingEscapeLayer {
    *  began: the flush slots the token below direct layers pushed after it
    *  (same-commit descendant direct layers), above everything pre-batch. */
   batchStartSeq: number;
+  /** Escape-stack push seq minted at QUEUE time (not flush time), so the
+   *  flush's seq comparison against same-batch direct layers is meaningful. */
+  queuedSeq: number;
   dialogRef: RefObject<HTMLElement | null>;
   assign: (token: symbol) => void;
   cancelled: boolean;
@@ -1530,7 +1575,31 @@ function compareElementsTreeOrder(a: Element, b: Element): number {
   try {
     const pos = a.compareDocumentPosition(b);
     const disconnected = typeof Node !== 'undefined' ? Node.DOCUMENT_POSITION_DISCONNECTED : 1;
-    if (pos & disconnected) return 0;
+    if (pos & disconnected) {
+      // Shadow-disconnected pairs have no document position, but composed
+      // ancestry still orders ancestor/descendant pairs across shadow
+      // boundaries (host chain): an ancestor direct pusher MUST slot
+      // below a descendant modal living in its shadow tree — returning
+      // 0 ("no opinion") here left the ancestor on top, so Escape
+      // closed the wrong layer.
+      try { if (composedContains(a, b)) return -1; } catch { /* keep resolving */ }
+      try { if (composedContains(b, a)) return 1; } catch { /* keep resolving */ }
+      // Non-ancestor shadow pairs (siblings in different shadow trees):
+      // resolve by flat-tree position under their shared composed root
+      // (the host chain's top), which orders shadow contents by their
+      // hosts' document positions.
+      try {
+        const topA = topmostComposedAncestor(a);
+        const topB = topmostComposedAncestor(b);
+        if (topA === topB) {
+          const flat = flatElements(topA);
+          const ia = flat.indexOf(a);
+          const ib = flat.indexOf(b);
+          if (ia >= 0 && ib >= 0 && ia !== ib) return ia < ib ? -1 : 1;
+        }
+      } catch { /* truly incomparable */ }
+      return 0;
+    }
     if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1; // b precedes a
     if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1; // b follows a
   } catch { /* not comparable */ }
@@ -1654,7 +1723,7 @@ function flushPendingEscapeLayers(): Array<{ entry: PendingEscapeLayer; token: s
       // commit owns Escape before this ancestor modal, but a direct layer
       // preceding this modal in tree order stays below it) instead of
       // appending above every pre-existing layer.
-      const token = pushEscapeLayerBelowNewerThan(entry.batchStartSeq, placed, entry.dialogRef.current ?? null);
+      const token = pushEscapeLayerBelowNewerThan(entry.batchStartSeq, placed, entry.dialogRef.current ?? null, entry.queuedSeq);
       placed.add(token);
       entry.assign(token);
       flushed.push({ entry, token });
@@ -1687,7 +1756,12 @@ function queueEscapeLayer(
   dialogRef: RefObject<HTMLElement | null>,
   assign: (token: symbol) => void,
 ): PendingEscapeLayer {
-  const entry: PendingEscapeLayer = { seq: pendingEscapeSeq++, batchStartSeq: captureEscapeLayerBatchStart(), dialogRef, assign, cancelled: false };
+  const batchStartSeq = captureEscapeLayerBatchStart();
+  // Mint at queue (push-attempt) time, AFTER capturing the batch start:
+  // direct layers pushed later in this batch then carry higher seqs, so
+  // an incomparable-anchor queued modal correctly slots below them.
+  const queuedSeq = mintEscapeLayerPushSeq();
+  const entry: PendingEscapeLayer = { seq: pendingEscapeSeq++, batchStartSeq, queuedSeq, dialogRef, assign, cancelled: false };
   pendingEscapeLayers.push(entry);
   if (!escapeFlushScheduled) {
     escapeFlushScheduled = true;
@@ -1740,14 +1814,35 @@ export function useModalFocus(
   // token). A queued-but-unflushed registration is cancelled on cleanup
   // so a dialog unmounted before the flush never lands a phantom layer.
   const layerRef = useRef<symbol | null>(null);
+  // Layout-effect capture of the pre-modal focused element: passive
+  // effects run child-before-parent, so in a SAME-COMMIT nested mount
+  // the child's passive effect focuses inside the child FIRST and the
+  // parent's passive capture would record that (soon-unmounting) child
+  // element as ITS previous — on the parent's later close the restore
+  // target is disconnected and focus strands on <body>. Layout effects
+  // run during the commit, before any passive initial-focus, so the
+  // capture here predates the child's focus. A re-run capture that
+  // lands INSIDE this dialog (focus already moved in) keeps the earlier
+  // outside capture instead of recording our own element.
+  const previousLayoutRef = useRef<{ captured: boolean; element: HTMLElement | null }>({ captured: false, element: null });
   useLayoutEffect(() => {
     if (!active) return;
+    try {
+      const el = deepActiveElement(document) as HTMLElement | null;
+      const dialog = dialogRef.current;
+      const insideOwn = !!el && !!dialog && composedContains(dialog, el);
+      if (!(previousLayoutRef.current.captured && insideOwn)) {
+        previousLayoutRef.current = { captured: true, element: el };
+      }
+    } catch { /* passive capture below remains the fallback */ }
     const pending = queueEscapeLayer(dialogRef, (token) => { layerRef.current = token; });
     return () => { if (!layerRef.current) pending.cancelled = true; };
   }, [active, dialogRef, initialFocusRef]);
   useEffect(() => {
     if (!active) return;
-    const previous = deepActiveElement(document) as HTMLElement | null;
+    const previous = (previousLayoutRef.current.captured
+      ? previousLayoutRef.current.element
+      : deepActiveElement(document) as HTMLElement | null);
     flushPendingEscapeLayers();
     const layer = layerRef.current ?? pushEscapeLayer(dialogRef.current);
     // Register this scope for nested close-restore resolution (see
@@ -2028,6 +2123,14 @@ export function useModalFocus(
     const iframeCleanups: Array<() => void> = [];
     const attachedIframeDocs = new Set<Document>();
     const inaccessibleIframes = new Set<HTMLIFrameElement>();
+    const loadWatchedFrames = new Set<HTMLIFrameElement>();
+    const watchFrameLoad = (frame: HTMLIFrameElement) => {
+      if (loadWatchedFrames.has(frame)) return;
+      loadWatchedFrames.add(frame);
+      const onLoad = () => attachIframeListeners(frame);
+      frame.addEventListener('load', onLoad);
+      iframeCleanups.push(() => frame.removeEventListener('load', onLoad));
+    };
     const attachIframeListeners = (iframe: HTMLIFrameElement) => {
       let doc: Document | null = null;
       try { doc = iframe.contentDocument; } catch { doc = null; }
@@ -2041,8 +2144,23 @@ export function useModalFocus(
         doc.removeEventListener('keydown', handler, true);
         attachedIframeDocs.delete(doc);
       });
+      // Recurse into same-origin SUBFRAMES: a frame nested inside this
+      // frame's document never appears in the dialog's flat tree, so its
+      // keydowns (Escape/Tab) need their own listener, attached the same
+      // way (and load-watched for navigations). Cross-origin subdocs
+      // throw on access and are skipped — the boundary guard covers them.
+      try {
+        const subRoot = doc.documentElement;
+        if (subRoot) {
+          for (const el of flatElements(subRoot)) {
+            if (!isIframeElement(el as HTMLElement)) continue;
+            const sub = el as HTMLIFrameElement;
+            watchFrameLoad(sub);
+            attachIframeListeners(sub);
+          }
+        }
+      } catch { /* cross-origin subframe tree: boundary guard covers it */ }
     };
-    const loadWatchedFrames = new Set<HTMLIFrameElement>();
     // Shadow roots discovered by flat-tree scans are observed too (the dialog-root
     // observer cannot see inside them), so frames inserted into a shadow tree
     // later are still found and attached.
@@ -2063,19 +2181,60 @@ export function useModalFocus(
       // Flat-tree discovery: iframes inside shadow trees (or slotted) are found too,
       // not just light-DOM descendants.
       const flat = flatElements(root);
-      const frames = flat.filter((el) => isIframeElement(el as HTMLElement)) as HTMLIFrameElement[];
+      const frames = new Set<HTMLIFrameElement>();
       for (const el of flat) {
+        if (isIframeElement(el as HTMLElement)) frames.add(el as HTMLIFrameElement);
         let shadow: ShadowRoot | null = null;
         try { shadow = (el as HTMLElement).shadowRoot ?? null; } catch { shadow = null; }
         if (shadow) observeShadowRoot(shadow);
       }
+      // Body-portaled popover iframes: a popover moved to <body> is
+      // outside the dialog's flat tree, but tabbableIn GATHERS its items
+      // (trigger in scope) — every iframe in that gathered set needs a
+      // keydown listener too, or Escape/Tab inside it escapes the trap.
+      try {
+        for (const item of tabbableIn(root)) {
+          if (isIframeElement(item)) frames.add(item as HTMLIFrameElement);
+        }
+      } catch { /* gathered-set scan is best-effort */ }
+      // Same for popover frames tabbableIn excludes (e.g. tabindex=-1):
+      // scan the document for popovers OWNED by this scope (trigger in
+      // scope, iterated to a fixpoint for nested popovers) and gather
+      // their iframes directly.
+      try {
+        const docEl = root.ownerDocument?.documentElement;
+        if (docEl) {
+          const popovers = allTreeElements(docEl).filter((el) => isPopoverElement(el));
+          if (popovers.length > 0) {
+            const includedScopes: Element[] = [root];
+            let progressed = true;
+            while (progressed) {
+              progressed = false;
+              for (const pop of popovers) {
+                if (includedScopes.includes(pop)) continue;
+                let include = false;
+                try { include = includedScopes.some((s) => composedContains(s, pop)); } catch { include = false; }
+                if (!include) {
+                  try {
+                    const trig = findPopoverTrigger(pop);
+                    if (trig && includedScopes.some((s) => s === trig || composedContains(s, trig))) include = true;
+                  } catch { include = false; }
+                }
+                if (include) {
+                  includedScopes.push(pop);
+                  progressed = true;
+                  for (const el of allTreeElements(pop)) {
+                    if (isIframeElement(el as HTMLElement)) frames.add(el as HTMLIFrameElement);
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch { /* document popover scan is best-effort */ }
       for (const frame of frames) {
+        watchFrameLoad(frame);
         attachIframeListeners(frame);
-        if (loadWatchedFrames.has(frame)) continue;
-        loadWatchedFrames.add(frame);
-        const onLoad = () => attachIframeListeners(frame);
-        frame.addEventListener('load', onLoad);
-        iframeCleanups.push(() => frame.removeEventListener('load', onLoad));
       }
     };
     scanIframes();

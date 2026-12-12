@@ -86,7 +86,7 @@ impl MappedPkg {
                 .read_to_end(&mut bytes)?;
             if bytes.len() as u64 > OWNED_PKG_MAX_BYTES {
                 None
-            } else if file.metadata()?.len() != bytes.len() as u64 {
+            } else if file.metadata()?.len() != len || bytes.len() as u64 != len {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
                     "package changed size while reading",
@@ -104,6 +104,16 @@ impl MappedPkg {
             // wrapper on Windows and may be dropped on Unix without unmapping.
             PkgBacking::Mmap(unsafe { Mmap::map(&file)? })
         };
+        // Fail closed when the file changed size since the initial
+        // metadata (grow/shrink-stabilize torn snapshot): the backing
+        // may mix bytes from before and after the change even when its
+        // own length looks self-consistent.
+        if file.metadata()?.len() != len {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "package changed size while reading",
+            ));
+        }
         let mut cursor = Cursor::new(backing.as_slice());
         let index = parse_pkg_index(&mut cursor)?;
         Ok(Self { backing, index })

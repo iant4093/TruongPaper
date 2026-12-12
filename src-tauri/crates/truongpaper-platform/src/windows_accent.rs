@@ -388,14 +388,31 @@ pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
     // below: the apply attempt may already have exhausted this deadline, and
     // reusing it would skip reloading the restored accent.
     let broadcast_deadline = std::time::Instant::now() + BROADCAST_BUDGET;
-    let attempt = || -> Result<(), String> {
-        for entry in &entries {
-            entry.write_new()?;
+    // Track the touched prefix: an entry is touched only once its write
+    // succeeds (round-28). Rolling back the whole snapshot would issue a
+    // spurious, failing `RegDeleteKeyValueW` for never-written `Missing`
+    // values and clobber interim external changes to values this call
+    // never wrote — the doc contract above promises only touched values
+    // are rolled back.
+    let mut touched_count: usize = 0;
+    let mut attempt: Result<(), String> = Ok(());
+    for entry in &entries {
+        match entry.write_new() {
+            Ok(()) => touched_count += 1,
+            Err(err) => {
+                attempt = Err(err);
+                break;
+            }
         }
-        broadcast_setting_change(broadcast_deadline)
-    };
-    if let Err(err) = attempt() {
-        for (entry, prev) in entries.iter().zip(&previous) {
+    }
+    if attempt.is_ok() {
+        attempt = broadcast_setting_change(broadcast_deadline);
+    }
+    if let Err(err) = attempt {
+        for (entry, prev) in entries[..touched_count]
+            .iter()
+            .zip(previous[..touched_count].iter())
+        {
             entry.rollback(prev);
         }
         // Rollback changed the values back: tell Explorer/apps to reload the

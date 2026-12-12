@@ -737,10 +737,74 @@ fn strip_qualifier_words<'a>(mut rest: &'a str, quals: &[&str]) -> &'a str {
 /// the old per-physical-line scans recorded `w1` and silently dropped
 /// the continuation declarator `w2`.
 fn joined_declaration_code(src: &str) -> String {
-    src.lines()
-        .map(|line| line.split("//").next().unwrap_or(line))
-        .collect::<Vec<_>>()
-        .join("\n")
+    // Strip `//` line comments and `/* … */` block comments (string-aware:
+    // comment openers inside a string literal are data, and a `;`/`{`
+    // inside a block comment must not split a declaration segment).
+    // Newlines inside a block comment are preserved so wrapped
+    // declarations still join across lines; a block comment otherwise
+    // collapses to one space so neighbouring tokens cannot glue.
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                // Copy the string literal verbatim (escapes honoured).
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 1;
+                            if i < bytes.len() {
+                                i += src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                            }
+                        }
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        b'\n' => break,
+                        _ => {
+                            i += src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                        }
+                    }
+                }
+                out.push_str(&src[start..i]);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                // Line comment: skip to (but keep) the newline.
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                out.push(' ');
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                        i += 1;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        i += 2;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b if b < 0x80 => {
+                out.push(b as char);
+                i += 1;
+            }
+            _ => {
+                let ch_len = src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                out.push_str(&src[i..i + ch_len]);
+                i += ch_len;
+            }
+        }
+    }
+    out
 }
 
 /// Declared vector/scalar widths in `src` (line- and statement-scoped declarations,
@@ -3214,19 +3278,11 @@ fn texcoord_left_operand_width(
         return texcoord_ctor_width(word).or_else(|| fn_returns.get(word).copied());
     }
     if last == b']' {
-        let open = matching_open_before(bytes, bytes.len() - 1, b'[', b']')?;
-        let before = t[..open].trim_end();
-        let mut start = before.len();
-        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
-            start -= 1;
-        }
-        if start == before.len() {
-            return None;
-        }
-        // Indexing a call result (`f(x)[i]`) ends in `)` before the `[`:
-        // the trailing identifier found is the last of the call name chain
-        // only when the `[` follows it directly; widths lookup decides.
-        return widths.get(&before[start..]).copied();
+        // Indexing scalarizes (mirroring `postfix_chain_width` on the
+        // right operand): `g_V[0]` over a vec4 base reads width 1, not
+        // the base width. Validate the bracket pairs up first.
+        let _open = matching_open_before(bytes, bytes.len() - 1, b'[', b']')?;
+        return Some(1);
     }
     if !(last.is_ascii_alphanumeric() || last == b'_') {
         return None;
@@ -6312,13 +6368,24 @@ fn rewrite_modulo_typed_dims(
             rw,
             right_int || operand_is_int_vector_ctor(right_op),
         );
-        s = format!(
+        let candidate = format!(
             "{}mod({}, {}){}",
             &l[..lstart],
             left_wrapped,
             right_wrapped,
             &r[rlen..]
         );
+        // Chained `%` nests `mod(float(mod(…)))` one level per operator:
+        // a few hundred chained operators would push the rewritten
+        // expression past `MAX_SHADER_NESTING` and into naga's recursive
+        // parser. Cap the rewrite here — past the depth the remaining
+        // `%`s stay unwrapped (a parse error downstream, never a stack
+        // overflow); the strict-pair guard below re-checks the whole
+        // rewritten shader as a backstop.
+        if max_bracket_depth(&candidate) > MAX_SHADER_NESTING {
+            break;
+        }
+        s = candidate;
         searched = 0;
     }
     s
@@ -6443,6 +6510,18 @@ fn translate_we_shader_pair_strict(
 
     let (vert_450, frag_450, uniform_fields, ubo_size) =
         upgrade_to_naga_glsl450(&linked_vert, &linked_frag);
+
+    // Re-run the nesting guard on the *rewritten* output: the raw-input
+    // check in `translate_we_shader_pair` cannot see nesting introduced
+    // by the rewrites above (e.g. `mod(float(mod(…)))` per chained `%`),
+    // and naga's parser recurses per bracket level.
+    for (stage, src) in [("Vertex", &vert_450), ("Fragment", &frag_450)] {
+        if max_bracket_depth(src) > MAX_SHADER_NESTING {
+            return Err(format!(
+                "{stage} shader in {label} nests brackets more than {MAX_SHADER_NESTING} deep after rewriting"
+            ));
+        }
+    }
 
     let mut frontend = naga::front::glsl::Frontend::default();
 
@@ -6682,7 +6761,9 @@ fn wrap_fragment_output_clamp(wgsl: &str, src_min: f32, src_max: f32) -> String 
                             .unwrap_or(rest.len());
                         let mut tail = rest[name_end..].trim_start();
                         if let Some(args) = tail.strip_prefix('(') {
-                            let mut d = 0i32;
+                            // The stripped `(` is already consumed, so
+                            // its matching `)` closes depth 1 -> 0.
+                            let mut d = 1i32;
                             let mut consumed = None;
                             for (i, c) in args.char_indices() {
                                 match c {
@@ -6917,12 +6998,14 @@ fn is_opaque_sampler_or_image_type(ty: &str) -> bool {
 /// attribute/varying location per column.
 fn matrix_columns(ty: &str) -> u32 {
     let ty = ty.trim();
-    if let Some(rest) = ty.strip_prefix("mat") {
-        if let Some(d) = rest.chars().next().and_then(|c| c.to_digit(10)) {
-            return d;
+    for mat_prefix in ["mat", "imat", "umat", "bmat"] {
+        if let Some(rest) = ty.strip_prefix(mat_prefix) {
+            if let Some(d) = rest.chars().next().and_then(|c| c.to_digit(10)) {
+                return d;
+            }
         }
     }
-    for prefix in ["float", "int", "uint"] {
+    for prefix in ["float", "int", "uint", "bool"] {
         if let Some(rest) = ty.strip_prefix(prefix) {
             if let Some((cols, _rows)) = rest.split_once('x') {
                 if let Ok(n) = cols.parse::<u32>() {
@@ -8507,6 +8590,64 @@ fn upgrade_to_naga_glsl450(
                 out.push_str("layout(location = 0) out vec4 out_FragColor;\n");
                 continue;
             }
+            // Same-line statement split (regardless of any uniform on
+            // the line): `float g; varying vec4 v_X;` — the
+            // attribute/varying branches below match only at line
+            // start, so a declaration after a `;` leaked its keyword
+            // verbatim. Split at `;` boundaries and requeue each chunk
+            // as its own logical line (like the uniform/attribute
+            // remainders) so every chunk re-enters the converting
+            // branches in order. Only a brace-balanced prefix splits:
+            // a `varying` inside a function body is not a global
+            // declaration and must not be lifted out of it.
+            let midline_decl = {
+                let mut found = false;
+                let mut seg_start = 0usize;
+                for seg in t.split(';') {
+                    if seg_start > 0 {
+                        let prefix = &t[..seg_start];
+                        if prefix.matches('{').count() == prefix.matches('}').count() {
+                            let mut rest = seg.trim();
+                            loop {
+                                let first = rest.split_whitespace().next().unwrap_or("");
+                                if matches!(
+                                    first,
+                                    "highp"
+                                        | "mediump"
+                                        | "lowp"
+                                        | "flat"
+                                        | "smooth"
+                                        | "centroid"
+                                        | "noperspective"
+                                        | "sample"
+                                ) && rest.len() > first.len()
+                                {
+                                    rest = rest[first.len()..].trim_start();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let first = rest.split_whitespace().next().unwrap_or("");
+                            let is_start = first == "attribute"
+                                || first == "varying"
+                                || (is_vert && (first == "in" || first == "out"))
+                                || (!is_vert && first == "in");
+                            if is_start && rest.split_whitespace().count() >= 2 {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    seg_start += seg.len() + 1;
+                }
+                found
+            };
+            if midline_decl {
+                for chunk in line.split_inclusive(';') {
+                    pending_lines.push_back((chunk.to_string(), logical_start, false));
+                }
+                continue;
+            }
             // Precision qualifiers may precede the `attribute` keyword
             // (`highp attribute vec4 …`): skip them before the keyword
             // check, or the declaration leaks `attribute` into GLSL 450.
@@ -9109,8 +9250,10 @@ pub(crate) fn parse_matrix_dims(glsl_type: &str) -> Option<(usize, usize)> {
         let n: usize = rest.parse().ok()?;
         ((1..=4).contains(&n)).then_some((n, n))
     };
-    if let Some(rest) = ty.strip_prefix("mat") {
-        return dims(rest);
+    for mat_prefix in ["mat", "imat", "umat", "bmat"] {
+        if let Some(rest) = ty.strip_prefix(mat_prefix) {
+            return dims(rest);
+        }
     }
     for prefix in ["float", "int", "uint", "bool"] {
         if let Some(rest) = ty.strip_prefix(prefix) {
@@ -9137,6 +9280,74 @@ fn normalize_glsl_type(ty: &str) -> &str {
         "bool2" => "bvec2",
         "bool3" => "bvec3",
         "bool4" => "bvec4",
+        // HLSL matrix aliases (`floatCxR`/`intCxR`/`uintCxR`/`boolCxR`)
+        // emitted into the UBO (which precedes the preamble's `#define`
+        // aliases, so they must already be GLSL spellings): map each to
+        // its `matCxR`/`imatCxR`/`umatCxR`/`bmatCxR` form.
+        "float1x1" => "mat1x1",
+        "float1x2" => "mat1x2",
+        "float1x3" => "mat1x3",
+        "float1x4" => "mat1x4",
+        "float2x1" => "mat2x1",
+        "float2x2" => "mat2x2",
+        "float2x3" => "mat2x3",
+        "float2x4" => "mat2x4",
+        "float3x1" => "mat3x1",
+        "float3x2" => "mat3x2",
+        "float3x3" => "mat3x3",
+        "float3x4" => "mat3x4",
+        "float4x1" => "mat4x1",
+        "float4x2" => "mat4x2",
+        "float4x3" => "mat4x3",
+        "float4x4" => "mat4x4",
+        "int1x1" => "imat1x1",
+        "int1x2" => "imat1x2",
+        "int1x3" => "imat1x3",
+        "int1x4" => "imat1x4",
+        "int2x1" => "imat2x1",
+        "int2x2" => "imat2x2",
+        "int2x3" => "imat2x3",
+        "int2x4" => "imat2x4",
+        "int3x1" => "imat3x1",
+        "int3x2" => "imat3x2",
+        "int3x3" => "imat3x3",
+        "int3x4" => "imat3x4",
+        "int4x1" => "imat4x1",
+        "int4x2" => "imat4x2",
+        "int4x3" => "imat4x3",
+        "int4x4" => "imat4x4",
+        "uint1x1" => "umat1x1",
+        "uint1x2" => "umat1x2",
+        "uint1x3" => "umat1x3",
+        "uint1x4" => "umat1x4",
+        "uint2x1" => "umat2x1",
+        "uint2x2" => "umat2x2",
+        "uint2x3" => "umat2x3",
+        "uint2x4" => "umat2x4",
+        "uint3x1" => "umat3x1",
+        "uint3x2" => "umat3x2",
+        "uint3x3" => "umat3x3",
+        "uint3x4" => "umat3x4",
+        "uint4x1" => "umat4x1",
+        "uint4x2" => "umat4x2",
+        "uint4x3" => "umat4x3",
+        "uint4x4" => "umat4x4",
+        "bool1x1" => "bmat1x1",
+        "bool1x2" => "bmat1x2",
+        "bool1x3" => "bmat1x3",
+        "bool1x4" => "bmat1x4",
+        "bool2x1" => "bmat2x1",
+        "bool2x2" => "bmat2x2",
+        "bool2x3" => "bmat2x3",
+        "bool2x4" => "bmat2x4",
+        "bool3x1" => "bmat3x1",
+        "bool3x2" => "bmat3x2",
+        "bool3x3" => "bmat3x3",
+        "bool3x4" => "bmat3x4",
+        "bool4x1" => "bmat4x1",
+        "bool4x2" => "bmat4x2",
+        "bool4x3" => "bmat4x3",
+        "bool4x4" => "bmat4x4",
         other => other,
     }
 }
@@ -9895,6 +10106,43 @@ mod compat_tests {
         assert!(!out.contains("tp_rgb == tp_rgb"), "{out}");
         let out = wrap_fragment_output_clamp(wgsl, 0.0, 1.0);
         assert!(out.contains("vec3<f32>(0.0), vec3<f32>(1.0)"), "{out}");
+    }
+
+    #[test]
+    fn round28_fragment_wrap_attribute_args_and_matrix_aliases() {
+        // Attribute-arg depth starts at the consumed `(`: params with
+        // `@location(...)`/`@builtin(...)` still wrap (the old depth-0
+        // scan decremented past the close and returned unwrapped).
+        let wgsl = "@fragment\nfn main(@location(0) uv: vec2<f32>, @builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {\n    return vec4<f32>(1.0);\n}\n";
+        let out = wrap_fragment_output_clamp(wgsl, 0.0, 1.0);
+        assert!(out.contains("tp_main_clamped_impl(uv, pos)"), "{out}");
+        assert!(out.contains("clamp(tp_c.rgb"), "{out}");
+        // GLSL imat/umat/bmat matrix dims and columns.
+        assert_eq!(parse_matrix_dims("imat4"), Some((4, 4)));
+        assert_eq!(parse_matrix_dims("umat2x3"), Some((2, 3)));
+        assert_eq!(parse_matrix_dims("bmat4x2"), Some((4, 2)));
+        assert_eq!(matrix_columns("imat2x3"), 2);
+        assert_eq!(matrix_columns("bmat4"), 4);
+        assert_eq!(std140_scalar_align_and_size("imat2x3"), (16, 32));
+        // HLSL matrix aliases normalize to GLSL spellings for the UBO.
+        assert_eq!(normalize_glsl_type("float4x3"), "mat4x3");
+        assert_eq!(normalize_glsl_type("int2x4"), "imat2x4");
+        assert_eq!(normalize_glsl_type("uint3x3"), "umat3x3");
+        assert_eq!(normalize_glsl_type("bool4x4"), "bmat4x4");
+        // Indexed left operand scalarizes (vector indexing yields 1).
+        let widths: HashMap<String, usize> = [("g_V".to_string(), 4)].into_iter().collect();
+        assert_eq!(
+            texcoord_left_operand_width("g_V[0]", &widths, &HashMap::new()),
+            Some(1)
+        );
+        // Block comments are stripped before segmenting: the fake
+        // declaration inside the comment is invisible and the `;`
+        // inside it does not split the real declaration.
+        let joined = joined_declaration_code("/* vec4 fake; { */ vec4 real;\nvec2 w; // tail\n");
+        let widths = declared_vector_widths("/* vec4 fake; */ vec4 real;\nvec2 w;\n");
+        assert_eq!(widths.get("real"), Some(&4), "{joined}");
+        assert_eq!(widths.get("w"), Some(&2));
+        assert!(!widths.contains_key("fake"), "{joined}");
     }
 
     #[test]

@@ -9,6 +9,7 @@ import { App } from '../src/App';
 import { TrayApp } from '../src/tray/TrayApp';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
+import { getSettingsBusyState, setSettingsBusy } from '../src/components/settingsBusy';
 import { OFFLINE_NOTICE } from '../src/lib/format';
 import { WriteQueue } from '../src/lib/writeQueue';
 
@@ -16,6 +17,14 @@ import { WriteQueue } from '../src/lib/writeQueue';
 const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-grid-select]'));
 
 const initial = useAppStore.getState();
+
+/** Module-registry snapshot at load (round-28 #9): snapshots are swapped
+ *  immutably by setSettingsBusy, so this reference stays the pristine
+ *  baseline. afterEach restores it wholesale — savingCount, hotkeyDraft,
+ *  hotkeyStatus (the draft/error surface), busy flags and summaries are
+ *  module state that Zustand reset + cleanup cannot reach, and a leaked
+ *  draft/status from the shortcuts tests poisoned later Settings renders. */
+const initialSettingsBusy = getSettingsBusyState();
 
 const NEON_REF = 'workshop:2841928371';
 
@@ -49,6 +58,11 @@ beforeAll(async () => {
 afterEach(async () => {
   cleanup();
   localStorage.clear();
+  // Round-28 #9: reset the settingsBusy registry (hotkeyDraft/error
+  // status included above) and feedback toasts — both are module state
+  // surviving cleanup()/Zustand reset across tests in this file.
+  setSettingsBusy({ ...initialSettingsBusy });
+  useFeedback.setState({ toasts: [] });
   useAppStore.setState(initial, true);
   // Restore the shared mock backend, not just Zustand state (see above).
   // Each op is guarded INDIVIDUALLY: one rejected restore must neither
@@ -469,7 +483,13 @@ describe('settings and displays additions', () => {
     const saved = await invoke<{ nextHotkey: string; pauseHotkey: string }>('settings_get');
     expect(saved.pauseHotkey).toBe('CmdOrCtrl+Alt+U');
     expect(saved.nextHotkey).toBe(nextBefore);
-    expect((await screen.findAllByText('Shortcuts saved')).length).toBeGreaterThan(0); // status + toast
+    // Round-28 #9: the STATUS line itself (role=status span in the form),
+    // not merely any 'Shortcuts saved' text — a toast-only pass (status
+    // write deleted) must fail. The toast is asserted separately.
+    const statusEl = (await screen.findAllByRole('status')).find((el) => el.textContent === 'Shortcuts saved');
+    expect(statusEl).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    await vi.waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message)).toContain('Shortcuts saved'));
   });
 
   it('round-27 #16: empty-to-disable clears BOTH shortcut fields in the backend', async () => {

@@ -5,9 +5,18 @@ import { expect, it, vi } from 'vitest';
 const stage = readFileSync(new URL('../src-tauri/src/wallpaper-stage.js', import.meta.url), 'utf8');
 
 function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean } = {}) {
-  const cover = { textContent: '', remove: vi.fn() };
+  // Stateful cover presence (round-28 #3): the conceal CSS zeroes the
+  // root's opacity while the cover is appended AND ACTIVE, so a
+  // faithful getComputedStyle fake must return 0 in exactly that
+  // window — a reveal reading under the active cover (the old
+  // capture-after-append mutant) reads 0 where the natural value
+  // belongs, and the fade pin below fails. Reveal's live read is only
+  // faithful while the cover is temporarily neutralized
+  // (`style.display = 'none'`), hence the display check.
+  let coverAppended = false;
+  const cover = { textContent: '', style: { display: '' }, remove: vi.fn(() => { coverAppended = false; }) };
   const root = {
-    append: vi.fn(),
+    append: vi.fn((el: unknown) => { if (el === cover) coverAppended = true; }),
     animate: vi.fn(() => ({})),
   };
   const dispatched: string[] = [];
@@ -50,7 +59,11 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   const matchMedia = vi.fn((_query: string) => ({ matches: opts.reducedMotion ?? false }));
   const getComputedStyle = vi.fn((_el: unknown) => {
     if (opts.computedOpacityThrows) throw new Error('getComputedStyle unavailable');
-    return { opacity: opts.computedOpacity ?? '1' };
+    // While the cover is appended and active the root computes to
+    // opacity 0 (`:root { opacity: 0 !important; }`) — keyed on cover
+    // presence + neutralization state.
+    const covered = coverAppended && cover.style.display !== 'none';
+    return { opacity: covered ? '0' : (opts.computedOpacity ?? '1') };
   });
   // Queued (NOT synchronous) frame/timer clocks: the ready handshake is a
   // double-rAF raced against a 200ms fallback — firing both synchronously
@@ -140,12 +153,12 @@ it('round-22: a throwing matchMedia does not latch either', () => {
 });
 
 it('round-27: a throwing getComputedStyle at reveal does not remove the cover; the retry reveals and removes it once', () => {
-  // Throwing from the start: conceal's capture read fails (caught there,
-  // cover still appended), so reveal must fall back to reading
-  // getComputedStyle itself — and THAT throw must propagate before
-  // cover.remove(), leaving the page concealed for the host retry.
+  // Throwing from the start: conceal appends unconditionally; reveal
+  // reads getComputedStyle itself (cover neutralized) — and THAT throw
+  // must propagate before cover.remove(), leaving the page concealed
+  // (cover display restored) for the host retry.
   const p = page({ computedOpacityThrows: true });
-  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal appended despite the failed capture
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal appended despite the unreadable style
   expect(() => p.reveal()).toThrow(/getComputedStyle unavailable/);
   expect(p.cover.remove).not.toHaveBeenCalled();
   expect(p.dispatched).toEqual([]);
@@ -270,6 +283,12 @@ it('round-25: reveal under prefers-reduced-motion skips the fade but still remov
 
 it("round-25: reveal fade animates from 0 to the root's computed opacity with the pinned id/duration/easing", () => {
   const p = page({ computedOpacity: '0.42' });
+  // Round-28 #3: the stateful fake returns 0 while the cover is
+  // appended and active (asserted here so a fake that always returned
+  // the natural value could not pass) — the fade target below must be
+  // read with the cover neutralized, and a mutant reading under the
+  // active cover (capture-after-append; reads this 0) fails the 0.42 pin.
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
   p.reveal();
   expect(p.getComputedStyle).toHaveBeenCalledWith(p.root);
   expect(p.matchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)');

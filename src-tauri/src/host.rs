@@ -465,11 +465,16 @@ impl SpanSourceSnapshot {
                 && self.wallpaper_id.is_none())
     }
 
-    /// Whether this snapshot is a photo snapshot (live or pending): a photo draw by
-    /// its source fields (see [`Self::is_photo_draw`]), or a snapshot whose landed
-    /// runtime is a photo.
+    /// Whether this snapshot is a photo snapshot (live or pending), by its
+    /// *source* fields only (see [`Self::is_photo_draw`]): the snapshot's
+    /// `active` must never qualify it. A pending scene write captured while
+    /// the span source still shows a landed photo carries exactly that
+    /// pairing (source = Workshop, `active` still Photo), and classifying it
+    /// as a photo snapshot installs the photo fit/transition globals on the
+    /// scene's snapshot. Landed photos qualify through their source fields
+    /// (PhotoApi, or Playlist with the photo `wallpaper_id: None` fields).
     fn is_photo_snapshot(&self) -> bool {
-        self.is_photo_draw() || matches!(self.active, ActiveRuntime::Photo { .. })
+        self.is_photo_draw()
     }
 }
 
@@ -4889,6 +4894,65 @@ mod tests {
                 .to_fit_mode,
             scene_fit,
             "a superseded pending scene entry targeting an affected photo monitor keeps its own fit"
+        );
+    }
+
+    #[test]
+    fn photo_defaults_do_not_inject_into_a_pending_scene_write_still_showing_a_photo() {
+        use crate::models::{IpcFitMode, IpcTransitionType};
+        // A pending *scene* write captured on a span source that still shows
+        // a landed photo: source fields = Workshop, `active` still Photo.
+        // The snapshot must classify by its source fields, not the landed
+        // runtime, or the photo globals overwrite the scene's fit.
+        let host = WallpaperHost::new();
+        host.set_photo("S", PathBuf::from("/s.jpg"), None);
+        host.set_photo("T", PathBuf::from("/t.jpg"), None);
+        host.set_source(
+            "X",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-id".into(),
+            },
+            Some("scene-id".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("X", scene(), UniversalAdjustments::default(), false);
+        let mut written = SpanSourceSnapshot::of(&host.monitor("X").unwrap());
+        // The lingering landed photo runtime a pending scene write carries.
+        written.active = ActiveRuntime::Photo {
+            path: Some(PathBuf::from("/s.jpg")),
+        };
+        assert!(!written.is_photo_snapshot());
+        let scene_fit = written.uniforms.to_fit_mode;
+        host.clobbered_span_source.lock().insert(
+            ("S".to_string(), "T".to_string()),
+            ClobberedSpanSource {
+                previous: Some(written.clone()),
+                written,
+                landed: false,
+                seq: 1,
+            },
+        );
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        assert_eq!(
+            host.monitor("T").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "the photo target itself takes the new defaults"
+        );
+        let stash = host.clobbered_span_source.lock();
+        let entry = &stash[&("S".to_string(), "T".to_string())];
+        assert_eq!(
+            entry.written.uniforms.to_fit_mode, scene_fit,
+            "a pending scene write (Workshop source, Photo active) keeps its own fit"
+        );
+        assert_eq!(
+            entry
+                .previous
+                .as_ref()
+                .expect("previous snapshot")
+                .uniforms
+                .to_fit_mode,
+            scene_fit,
+            "its previous snapshot keeps the scene fit too"
         );
     }
 

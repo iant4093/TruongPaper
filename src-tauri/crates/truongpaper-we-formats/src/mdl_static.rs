@@ -58,7 +58,7 @@ fn plausible_vertex_header(b: &[u8], at: usize) -> bool {
     }
     let idx_at = at + 8 + len as usize;
     match u32_at(b, idx_at) {
-        Some(ilen) => ilen.is_multiple_of(6) && idx_at + 4 + ilen as usize <= b.len(),
+        Some(ilen) => ilen > 0 && ilen.is_multiple_of(6) && idx_at + 4 + ilen as usize <= b.len(),
         None => false,
     }
 }

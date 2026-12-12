@@ -409,6 +409,25 @@ pub fn text_px_scale<F: Font>(font: &F, pointsize: f32) -> f32 {
     (em * ratio).clamp(1.0, 4096.0)
 }
 
+/// Whether outlining this glyph would pay more than
+/// [`MAX_GVAR_WORK`] of `gvar` tuple×point work, by the same
+/// raw-table precheck `cached_outline_glyph` runs before `outline()`
+/// — but *before* `ScaledFont::h_advance`, which on a variable font
+/// without `hvar` recomputes the glyph's phantom points (the same
+/// tuple×point work) with no budget gate at all. A crafted face
+/// could freeze every fresh `FontMetrics` for ~1e8 steps per char
+/// there, long before any raster budget existed; the precheck walks
+/// only headers and charges the estimate without executing it.
+fn glyph_gvar_work_over_budget<F: Font>(font: &F, glyph_id: u32) -> bool {
+    let data = font.font_data();
+    if data.is_empty() {
+        return false;
+    }
+    let (exceeds, work) =
+        glyph_expansion_exceeds_cap_charged_memo(data, glyph_id, &mut CffIndexMemo::default());
+    exceeds && work > MAX_GVAR_WORK
+}
+
 impl TextMetrics for FontMetrics<'_> {
     fn advance(&self, c: char) -> f32 {
         if let Some(&adv) = self.advance_cache.borrow().get(&c) {
@@ -417,10 +436,20 @@ impl TextMetrics for FontMetrics<'_> {
         let f = self.font.as_scaled(self.scale);
         let (gid, fallback) = self.cached_glyph(c);
         let adv = if let Some((fb, fb_id)) = fallback {
-            let fs = fb.as_scaled(PxScale::from(
-                text_px_scale(fb, self.base_pointsize) * self.scale_factor,
-            ));
-            fs.h_advance(fb_id)
+            let fscale = PxScale::from(text_px_scale(fb, self.base_pointsize) * self.scale_factor);
+            if glyph_gvar_work_over_budget(fb, u32::from(fb_id.0)) {
+                // Fail-soft nominal one-em advance (one `units_per_em`
+                // of advance at this scale is exactly `scale.x` px):
+                // the glyph's own outline is refused by the same
+                // budget in the raster path, so layout keeps a sane
+                // placeholder width instead of paying the phantom work.
+                fscale.x
+            } else {
+                let fs = fb.as_scaled(fscale);
+                fs.h_advance(fb_id)
+            }
+        } else if glyph_gvar_work_over_budget(self.font, u32::from(gid.0)) {
+            self.scale.x
         } else {
             f.h_advance(gid)
         };
@@ -5239,6 +5268,121 @@ mod tests {
             "truncated-loca gvar work must be charged: {work}"
         );
         assert!(!glyph_expansion_exceeds_cap(&build(1, 100), 0));
+    }
+
+    #[test]
+    fn round28_advance_prechecks_gvar_work_before_h_advance() {
+        // Same crafted shape as the round21 outline bomb (100 active
+        // peak-0 tuples over a ~1000-point glyph, no hvar): a fresh
+        // `FontMetrics` must fail soft to the nominal one-em advance
+        // instead of paying the phantom-point `gvar` work in
+        // `h_advance` on every instance, while the bounded 1-tuple
+        // face still takes the real `h_advance` path.
+        let build = |tuples: u16| -> Vec<u8> {
+            let mut var = Vec::new();
+            var.extend((0x8000u16 | tuples).to_be_bytes());
+            var.extend(((4 + 4 * tuples as usize) as u16).to_be_bytes());
+            for _ in 0..tuples {
+                var.extend(2u16.to_be_bytes());
+                var.extend(0u16.to_be_bytes());
+            }
+            var.extend([1u8, 0x00, 0x00]);
+            var.extend(vec![0u8; 2 * tuples as usize]);
+            if var.len() % 2 == 1 {
+                var.push(0);
+            }
+            let mut gvar = Vec::new();
+            gvar.extend(0x0001_0000u32.to_be_bytes());
+            gvar.extend(1u16.to_be_bytes());
+            gvar.extend(1u16.to_be_bytes());
+            gvar.extend(24u32.to_be_bytes());
+            gvar.extend(1u16.to_be_bytes());
+            gvar.extend(0u16.to_be_bytes());
+            let data_off = 26u32;
+            gvar.extend(data_off.to_be_bytes());
+            gvar.extend(0u16.to_be_bytes());
+            gvar.extend(((var.len() / 2) as u16).to_be_bytes());
+            gvar.extend(0i16.to_be_bytes());
+            assert_eq!(gvar.len(), data_off as usize);
+            gvar.extend(&var);
+            let mut fvar = Vec::new();
+            fvar.extend(0x0001_0000u32.to_be_bytes());
+            fvar.extend(16u16.to_be_bytes());
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend(1u16.to_be_bytes());
+            fvar.extend(20u16.to_be_bytes());
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend([0u8; 20]);
+            let mut head = vec![0u8; 54];
+            head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+            head[18..20].copy_from_slice(&2048u16.to_be_bytes()); // unitsPerEm
+            head[50..52].copy_from_slice(&0i16.to_be_bytes());
+            let mut maxp = vec![0u8; 32];
+            maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+            let mut hhea = vec![0u8; 36];
+            hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+            hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+            hhea[34..36].copy_from_slice(&1u16.to_be_bytes()); // numberOfHMetrics
+            let mut hmtx = Vec::new();
+            hmtx.extend(500u16.to_be_bytes());
+            hmtx.extend(0i16.to_be_bytes());
+            // cmap format 4: 'A' (65) -> glyph 0 (delta -65), sentinel seg.
+            let mut cmap = Vec::new();
+            cmap.extend(0u16.to_be_bytes()); // version
+            cmap.extend(1u16.to_be_bytes()); // numTables
+            cmap.extend(3u16.to_be_bytes()); // platformID
+            cmap.extend(1u16.to_be_bytes()); // encodingID
+            cmap.extend(12u32.to_be_bytes()); // offset to subtable
+            cmap.extend(4u16.to_be_bytes()); // format
+            cmap.extend(32u16.to_be_bytes()); // length
+            cmap.extend(0u16.to_be_bytes()); // language
+            cmap.extend(4u16.to_be_bytes()); // segCountX2
+            cmap.extend(4u16.to_be_bytes()); // searchRange
+            cmap.extend(1u16.to_be_bytes()); // entrySelector
+            cmap.extend(0u16.to_be_bytes()); // rangeShift
+            cmap.extend(65u16.to_be_bytes());
+            cmap.extend(0xFFFFu16.to_be_bytes()); // endCodes
+            cmap.extend(0u16.to_be_bytes()); // reservedPad
+            cmap.extend(65u16.to_be_bytes());
+            cmap.extend(0xFFFFu16.to_be_bytes()); // startCodes
+            cmap.extend((-65i16).to_be_bytes());
+            cmap.extend(1i16.to_be_bytes()); // idDeltas
+            cmap.extend(0u16.to_be_bytes());
+            cmap.extend(0u16.to_be_bytes()); // idRangeOffsets
+            let glyf = simple_glyph(999);
+            let mut loca = Vec::new();
+            loca.extend(0u16.to_be_bytes());
+            loca.extend(((glyf.len() / 2) as u16).to_be_bytes());
+            build_sfnt(&[
+                (b"glyf", glyf),
+                (b"loca", loca),
+                (b"head", head),
+                (b"maxp", maxp),
+                (b"hhea", hhea),
+                (b"hmtx", hmtx),
+                (b"cmap", cmap),
+                (b"gvar", gvar),
+                (b"fvar", fvar),
+            ])
+        };
+        let bomb = FontVec::try_from_vec(build(100)).expect("bomb face parses");
+        assert!(glyph_gvar_work_over_budget(&bomb, 0));
+        let metrics = FontMetrics::new(&bomb, 20.0);
+        let adv = metrics.advance('A');
+        assert!(adv.is_finite() && adv > 0.0, "fail-soft advance: {adv}");
+        assert_eq!(adv, metrics.scale.x);
+        let calm = FontVec::try_from_vec(build(1)).expect("calm face parses");
+        assert!(!glyph_gvar_work_over_budget(&calm, 0));
+        let metrics = FontMetrics::new(&calm, 20.0);
+        let calm_adv = metrics.advance('A');
+        assert!(
+            calm_adv > 0.0 && calm_adv != metrics.scale.x,
+            "calm advance: {calm_adv}"
+        );
     }
 
     #[test]

@@ -235,6 +235,16 @@ export const LocalImport: React.FC<{
       menuItemPressRef.current = !!item;
       pressedPointerIdRef.current = pid;
       pressTokenRef.current += 1;
+      // Popover-PADDING press (inside the popover, not on an item, not
+      // the trigger): outside-ish. It blurs the focused item to <body>
+      // with no item click to follow, stranding the open menu — close
+      // now and restore focus to the trigger (the focusOut/pointerUp
+      // guards below cover engines where the blur lands instead).
+      if (!item && insideEl?.classList?.contains('menu-popover')) {
+        clearItemPress();
+        setChoosing(false);
+        triggerRef.current?.focus();
+      }
     };
     const pointerUp = (event: Event) => {
       const pe = event as PointerEvent;
@@ -262,6 +272,17 @@ export const LocalImport: React.FC<{
           setChoosing(false);
           return;
         }
+      }
+      // Padding press (inside the popover, not on an item): the press
+      // blurred the focused item to <body>, stranding an open menu with
+      // no focus inside it (it would capture Escape later). Treat it as
+      // outside-ish: close and restore focus to the trigger.
+      const pressedInsideEarly = pressedInsideRef.current;
+      if (pressedInsideEarly && !menuItemPressRef.current && pressedInsideEarly.classList?.contains('menu-popover')) {
+        clearItemPress();
+        setChoosing(false);
+        triggerRef.current?.focus();
+        return;
       }
       // Drag-off release for trigger/padding-origin presses too: pressed
       // inside the root (not on an item), released outside the pressed
@@ -306,8 +327,29 @@ export const LocalImport: React.FC<{
       // A null-relatedTarget blur caused by a pointerdown on a menu item is
       // internal (WebKit menuitem press, see menuPointerDownRef): ignore it so
       // the click still lands and picks instead of unmounting the menu first.
-      if (!event.relatedTarget && menuPointerDownRef.current) return;
+      // A popover-PADDING press is outside-ish, though: it blurs the
+      // focused item to <body> with no item click to follow, stranding
+      // the open menu — close it and restore focus to the trigger.
+      if (!event.relatedTarget && menuPointerDownRef.current) {
+        const pressedEl = pressedInsideRef.current;
+        if (pressedEl && !menuItemPressRef.current && pressedEl.classList?.contains('menu-popover')) {
+          clearItemPress();
+          setChoosing(false);
+          triggerRef.current?.focus();
+        }
+        return;
+      }
       if (root.current && !(event.relatedTarget instanceof Node && root.current.contains(event.relatedTarget))) {
+        clearItemPress();
+        setChoosing(false);
+      }
+    };
+    // Focusin-outside dismissal for the stranded-open state: if focus
+    // lands anywhere outside the root while the menu is open (e.g. after
+    // a padding press dropped it to <body>), close instead of leaving a
+    // stale menu that captures Escape later.
+    const focusIn = (event: Event) => {
+      if (!(event.target instanceof Node && root.current?.contains(event.target))) {
         clearItemPress();
         setChoosing(false);
       }
@@ -318,6 +360,7 @@ export const LocalImport: React.FC<{
     document.addEventListener('pointercancel', pointerCancel, true);
     document.addEventListener('keydown', key, true);
     document.addEventListener('focusout', focusOut);
+    document.addEventListener('focusin', focusIn);
     window.addEventListener('blur', windowBlur);
     document.addEventListener('visibilitychange', visibility);
     return () => {
@@ -327,6 +370,7 @@ export const LocalImport: React.FC<{
       document.removeEventListener('pointercancel', pointerCancel, true);
       document.removeEventListener('keydown', key, true);
       document.removeEventListener('focusout', focusOut);
+      document.removeEventListener('focusin', focusIn);
       window.removeEventListener('blur', windowBlur);
       document.removeEventListener('visibilitychange', visibility);
       clearItemPress();

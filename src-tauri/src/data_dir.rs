@@ -354,6 +354,83 @@ fn canonical_dir_string(path: &Path) -> String {
     }
 }
 
+/// Physical-spelling variants of `path` obtained by resolving its deepest
+/// symlink/junction component through `read_link` — including when the
+/// link's target folder is already *gone* (a dangling link whose
+/// `canonicalize` fails, so the canonical form collapses back to the
+/// supplied spelling and loses the physical name entirely). The resolved
+/// candidate (target + the remaining tail) names the same folder under its
+/// physical spelling, which is the form stored marker suffixes / deleting
+/// keys under a junction alias carry.
+fn symlink_target_variants(path: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, value: String| {
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    };
+    for ancestor in path.ancestors() {
+        let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(target) = std::fs::read_link(ancestor) else {
+            continue;
+        };
+        let base = if target.is_absolute() {
+            target
+        } else {
+            ancestor
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .join(target)
+        };
+        let mut candidate = base;
+        if let Ok(rest) = path.strip_prefix(ancestor) {
+            candidate.push(rest);
+        }
+        push(&mut out, candidate.to_string_lossy().into_owned());
+        push(&mut out, canonical_dir_string(&candidate));
+        // Only the deepest symlink component: any alias still left in the
+        // candidate is resolved by the canonical form pushed above when it
+        // exists, and by `expanded_dir_variants` on the caller side.
+        break;
+    }
+    out
+}
+
+/// Every spelling of each root in `roots`: as supplied, canonicalized, in
+/// OS-separator form (so a `\`-spelling canonicalizes on Unix too), and
+/// with symlink/junction components resolved to their physical target via
+/// `read_link` — the last matters when the aliased folder is already gone
+/// and canonicalization collapses to the supplied spelling, losing the
+/// physical variant stored paths/marker suffixes still carry.
+fn expanded_dir_variants(roots: &[String]) -> Vec<String> {
+    fn push(out: &mut Vec<String>, value: String) {
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for root in roots {
+        push(&mut out, root.clone());
+        push(&mut out, canonical_dir_string(Path::new(root)));
+        let os_form = root.replace('\\', &std::path::MAIN_SEPARATOR.to_string());
+        if os_form != *root {
+            push(&mut out, canonical_dir_string(Path::new(&os_form)));
+        }
+        for variant in symlink_target_variants(Path::new(root)) {
+            push(&mut out, variant);
+        }
+        for variant in symlink_target_variants(Path::new(&os_form)) {
+            push(&mut out, variant);
+        }
+    }
+    out
+}
+
 /// `value` with a leading `old` root prefix replaced by `new`, trying every
 /// supplied/canonicalized spelling of the old root — and the canonical form
 /// of `value` itself: stored paths under a junction/physical spelling of
@@ -368,28 +445,69 @@ fn canonical_dir_string(path: &Path) -> String {
 /// the old root, so it stays untouched verbatim instead of being
 /// prefix-rewritten to `<new>\..\other\w` and later normalized onto a
 /// sibling of the new root that was never under the old one.
+///
+/// The physical-spelling pass runs regardless of whether the canonical
+/// form collapsed to the input (`canonical == value`): with a junction-
+/// alias old root whose folder is already gone, canonicalizing the suffix
+/// yields the suffix itself (its longest existing ancestor is the alias's
+/// parent), so gating on `canonical != value` skipped the very pass that
+/// could match — the suffix then neither rewrote nor counted as uncovered
+/// in the migration coverage check, the marker cleared, and markers stayed
+/// stranded at the deleted root (generation reads 0). Both spellings —
+/// supplied and physical (via `read_link` on the suffix and on each old
+/// root) — are therefore tried unconditionally here, which is also what
+/// the coverage scan at the end of `rewrite_moved_paths` relies on.
 fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
-    let lexical = lexical_normalize_dir(value);
-    if olds.iter().any(|old| dir_is_under_root(&lexical, old)) {
-        for old in olds {
+    let expanded_olds = expanded_dir_variants(olds);
+    // Try a candidate spelling: rewrite it iff its lexically-normalized
+    // form sits under an expanded old root (the `..`-escape guard above).
+    let try_rewrite = |candidate: &str| -> Option<String> {
+        let lexical = lexical_normalize_dir(candidate);
+        if !expanded_olds
+            .iter()
+            .any(|old| dir_is_under_root(&lexical, old))
+        {
+            return None;
+        }
+        for old in &expanded_olds {
             let rewritten = path_with_new_prefix(&lexical, old, new);
             if rewritten != lexical {
-                return rewritten;
+                return Some(rewritten);
             }
         }
+        None
+    };
+    if let Some(rewritten) = try_rewrite(value) {
+        return rewritten;
     }
+    // Canonical form of the value itself — tried even when it equals the
+    // input (see above): equality must not skip the pass.
     let canonical_value = canonical_dir_string(Path::new(value));
-    if canonical_value != value {
-        let canonical_lexical = lexical_normalize_dir(&canonical_value);
-        if olds
-            .iter()
-            .any(|old| dir_is_under_root(&canonical_lexical, old))
-        {
-            for old in olds {
-                let rewritten = path_with_new_prefix(&canonical_lexical, old, new);
-                if rewritten != canonical_lexical {
-                    return rewritten;
-                }
+    if let Some(rewritten) = try_rewrite(&canonical_value) {
+        return rewritten;
+    }
+    // OS-separator canonical form: a `\`-spelling suffix only resolves its
+    // symlinked ancestors on Unix through the OS form (see
+    // `same_dir_suffix_canonical`).
+    let os_form = value.replace('\\', &std::path::MAIN_SEPARATOR.to_string());
+    if os_form != value {
+        let canonical_os = canonical_dir_string(Path::new(&os_form));
+        if let Some(rewritten) = try_rewrite(&canonical_os) {
+            return rewritten;
+        }
+    }
+    // Physical-spelling pass: resolve a symlink/junction component of the
+    // suffix itself to its target (works even when the target folder is
+    // gone and canonicalization collapsed).
+    for candidate in symlink_target_variants(Path::new(value)) {
+        if let Some(rewritten) = try_rewrite(&candidate) {
+            return rewritten;
+        }
+    }
+    if os_form != value {
+        for candidate in symlink_target_variants(Path::new(&os_form)) {
+            if let Some(rewritten) = try_rewrite(&candidate) {
+                return rewritten;
             }
         }
     }
@@ -448,7 +566,9 @@ fn marker_suffix_after_rewrite(
 /// The final value when `candidate` (the value being renamed, or an
 /// already-merged accumulation) merges with an existing new-root value:
 /// truthiness for live-row markers, max for completed-delete generations,
-/// and a non-empty owner token wins for owner markers.
+/// and for owner markers the `existing` (higher-precedence) value wins
+/// whenever it is *present* as a string — including an explicit cleared
+/// `""` (see the owner branch below).
 fn merged_marker_value(marker: &str, candidate: &str, existing: &str) -> String {
     if marker == "pending_delete_live_row" {
         let candidate_true = serde_json::from_str::<serde_json::Value>(candidate)
@@ -465,14 +585,21 @@ fn merged_marker_value(marker: &str, candidate: &str, existing: &str) -> String 
         let existing_gen = serde_json::from_str::<u64>(existing).unwrap_or(0);
         serde_json::json!(candidate_gen.max(existing_gen)).to_string()
     } else {
-        let existing_token = serde_json::from_str::<serde_json::Value>(existing)
+        // Owner token: the higher-precedence row's value wins whenever it is
+        // present as a string — *including* an explicit cleared `""`. A
+        // cleared canonical token is a tombstone clear: letting a stale
+        // legacy/variant token resurrect it (the old empty-check fell back
+        // to `candidate`) made rollback-adopt refuse that session's clear.
+        // Only an *absent* existing value (not present as a JSON string —
+        // e.g. the empty sentinel, or an unparseable/non-string row) falls
+        // back to the candidate; present-but-empty is distinguished from
+        // absent here and wins.
+        match serde_json::from_str::<serde_json::Value>(existing)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default();
-        if existing_token.is_empty() {
-            candidate.to_string()
-        } else {
-            existing.to_string()
+        {
+            Some(_cleared_or_token) => existing.to_string(),
+            None => candidate.to_string(),
         }
     }
 }
@@ -1333,22 +1460,14 @@ pub fn rewrite_moved_paths(
     // predicate, so it cleared the migration marker while completed-delete
     // generation markers stayed stranded under the old physical root
     // (readers then saw generation 0 for the moved folder).
-    let old_variants: Vec<String> = {
-        let mut variants = vec![old.clone()];
-        let canon = canonical_dir_string(old_dir);
-        if !canon.is_empty() && !variants.contains(&canon) {
-            variants.push(canon);
-        }
-        variants
-    };
-    let new_variants: Vec<String> = {
-        let mut variants = vec![new.clone()];
-        let canon = canonical_dir_string(new_dir);
-        if !canon.is_empty() && !variants.contains(&canon) {
-            variants.push(canon);
-        }
-        variants
-    };
+    // Physical (symlink-target) spellings included via
+    // `expanded_dir_variants`: when the old folder is already gone its
+    // canonical form collapses to the supplied spelling, but a dangling
+    // junction/symlink still names the physical root through `read_link` —
+    // without that variant, physical-spelling suffixes neither rewrite nor
+    // count in the coverage check below.
+    let old_variants: Vec<String> = expanded_dir_variants(std::slice::from_ref(&old));
+    let new_variants: Vec<String> = expanded_dir_variants(std::slice::from_ref(&new));
     // Leftover check BEFORE committing any path: when the leftover move
     // rolled back (entries back in the old folder), rewriting the pending
     // deletes / stored paths to the new root now would point them at
@@ -2126,6 +2245,61 @@ mod tests {
     }
 
     #[test]
+    fn canonical_cleared_owner_token_wins_marker_merge() {
+        // An explicit canonical "" (a tombstone clear) is *present*, not
+        // absent: it must win over stale legacy/variant tokens instead of
+        // falling back to the candidate, or the resurrected token makes
+        // rollback-adopt refuse that session's clear.
+        let conn = crate::state::test_db();
+        let old = r"C:\Users\me\AppData\Roaming\app";
+        let new = r"C:\Users\me\AppData\Local\app";
+        let dir_suffix = |root: &str| format!(r"{root}\wallpapers\w");
+        let token = |value: &str| serde_json::json!(value).to_string();
+        for (key, value) in [
+            (
+                format!("legacy:pending_delete_owner:{}", dir_suffix(old)),
+                token("stale-token"),
+            ),
+            (
+                format!("pending_delete_owner:{}", dir_suffix(new)),
+                token(""),
+            ),
+            (
+                format!("other:pending_delete_owner:{}", dir_suffix(new)),
+                token("variant-token"),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+        rewrite_moved_paths(&conn, Path::new(old), Path::new(new)).unwrap();
+        let canonical_key = format!("pending_delete_owner:{}", dir_suffix(new));
+        let merged: String = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                [&canonical_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<String>(&merged).unwrap(),
+            "",
+            "the cleared canonical token must win, not resurrect a stale token"
+        );
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key LIKE '%pending_delete_owner%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1, "all spellings merge into the canonical key");
+    }
+
+    #[test]
     fn canonical_head_variant_suffix_wins_owner_token_merge() {
         // The canonical-head row's suffix is a verbatim spelling of the new
         // root, so its key is NOT the exact canonical key readers look up.
@@ -2367,6 +2541,57 @@ mod tests {
             "physical-suffix generation must move to the new root, got {key:?}"
         );
         assert_eq!(value, "5");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewrite_matches_physical_and_alias_suffixes_when_old_folder_gone() {
+        // The aliased old folder is already *gone* (its symlink dangles):
+        // canonicalizing a suffix collapses to the suffix itself, so the
+        // old `canonical != value` gate skipped the physical pass — physical
+        // and alias spellings alike neither rewrote nor counted as uncovered,
+        // the migration marker cleared, and generations stranded at the
+        // deleted root read as 0. Both spellings must rewrite here.
+        let conn = crate::state::test_db();
+        let root = temp("physical-suffix-gone");
+        let real_old = root.join("real-old");
+        let link_old = root.join("link-old");
+        let new_dir = root.join("new");
+        std::fs::create_dir_all(&real_old).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::os::unix::fs::symlink(&real_old, &link_old).unwrap();
+        for (wall, gen) in [("w1", "5"), ("w2", "7")] {
+            let host = if wall == "w1" { &real_old } else { &link_old };
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![
+                    format!("completed_delete_gen:{}/wallpapers/{wall}", host.display()),
+                    gen
+                ],
+            )
+            .unwrap();
+        }
+        // Old folder gone: only the dangling alias link remains.
+        std::fs::remove_dir_all(&real_old).unwrap();
+        rewrite_moved_paths(&conn, &link_old, &new_dir).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT key, value_json FROM settings WHERE key LIKE '%completed_delete_gen%'")
+            .unwrap();
+        let mut rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows.sort();
+        assert_eq!(rows.len(), 2, "both generations must move: {rows:?}");
+        for (key, _) in &rows {
+            let normalized = key.replace('\\', "/");
+            assert!(
+                normalized.contains("/new/wallpapers/"),
+                "generation must move to the new root, got {key:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

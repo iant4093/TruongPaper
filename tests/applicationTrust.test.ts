@@ -22,9 +22,12 @@ const app = (id: string) => ({ wallpaperId: id, title: 'Desktop Aquarium (EXE)',
 type Script = {
   trusted: boolean[]; // consumed in order; the last value repeats
   fingerprints: Array<string | null>; // consumed in order; the last repeats
+  // Round-28 #7: when true, application_set_trusted rejects like the
+  // backend's atomic fingerprint-mismatch refusal.
+  setTrustedRejects?: boolean;
 };
 
-function scriptBackend({ trusted, fingerprints }: Script) {
+function scriptBackend({ trusted, fingerprints, setTrustedRejects }: Script) {
   let trustedIdx = 0;
   let fpIdx = 0;
   const calls: Array<[string, unknown]> = [];
@@ -41,7 +44,10 @@ function scriptBackend({ trusted, fingerprints }: Script) {
       if (v === null) throw new Error('fingerprint unreadable');
       return v;
     }
-    if (cmd === 'application_set_trusted') return null;
+    if (cmd === 'application_set_trusted') {
+      if (setTrustedRejects) throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
+      return null;
+    }
     throw new Error(`unexpected command ${cmd}`);
   });
   return calls;
@@ -61,9 +67,11 @@ describe('applicationTrust (round-27 #20)', () => {
     const calls = scriptBackend({ trusted: [false, false, true], fingerprints: ['fp-reviewed'] });
     let resolveConfirm!: (ok: boolean) => void;
     confirmMock.mockImplementation(() => new Promise<boolean>((resolve) => { resolveConfirm = resolve; }));
-    const w = app('workshop:app-dedup');
-    const first = ensureApplicationTrusted(w);
-    const second = ensureApplicationTrusted(w);
+    // Round-28 #8: DISTINCT object instances for the same wallpaperId —
+    // dedup keys on the id, not object identity, so a second caller
+    // holding its own wallpaper object must still share the flight.
+    const first = ensureApplicationTrusted(app('workshop:app-dedup'));
+    const second = ensureApplicationTrusted(app('workshop:app-dedup'));
     // The second concurrent call returns the IDENTICAL in-flight promise.
     expect(second).toBe(first);
     await vi.waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(1));
@@ -80,6 +88,8 @@ describe('applicationTrust (round-27 #20)', () => {
     expect(calls.find(([c]) => c === 'application_set_trusted')?.[1]).toEqual({
       wallpaperId: 'workshop:app-dedup', expectedFingerprint: 'fp-reviewed',
     });
+    // The final post-write is_trusted verdict was consumed (3rd read).
+    expect(countCmd(calls, 'application_is_trusted')).toBe(3);
     await vi.waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(1));
   });
 
@@ -118,8 +128,12 @@ describe('applicationTrust (round-27 #20)', () => {
     // Not trusted at recheck either: the write goes out bound to the
     // prompt-time fingerprint, then the post-write fingerprint re-read
     // shows a swap — the result must be false despite the accepted write.
+    // Round-28 #7: the final verdict is scripted TRUE — with the re-read
+    // deleted the verdict would be consumed and resolve true, failing
+    // here; only the re-read aborting first (is_trusted stays at 2)
+    // keeps this false.
     const calls = scriptBackend({
-      trusted: [false, false],
+      trusted: [false, false, true],
       fingerprints: ['fp-reviewed', 'fp-swapped'],
     });
     confirmMock.mockResolvedValue(true);
@@ -127,6 +141,52 @@ describe('applicationTrust (round-27 #20)', () => {
     expect(calls.find(([c]) => c === 'application_set_trusted')?.[1]).toEqual({
       wallpaperId: 'workshop:app-swapped2', expectedFingerprint: 'fp-reviewed',
     });
+    expect(countCmd(calls, 'application_is_trusted')).toBe(2); // re-read aborted before the verdict
+  });
+
+  it('round-28 #7 post-write verdict: final is_trusted DISAGREES after the set → false (verdict consumed)', async () => {
+    // Sequence: false (pre) → true (post-confirm recheck, but the
+    // shortcut fingerprint read FAILS, so it falls through to the write)
+    // → false (final post-write verdict). Deleting the verdict
+    // (`return isApplicationTrusted(...)`) and returning true instead
+    // would resolve true here — only consuming the third read fails.
+    const calls = scriptBackend({
+      trusted: [false, true, false],
+      fingerprints: ['fp-reviewed', null],
+    });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted(app('workshop:app-verdict'))).resolves.toBe(false);
+    expect(calls.find(([c]) => c === 'application_set_trusted')?.[1]).toEqual({
+      wallpaperId: 'workshop:app-verdict', expectedFingerprint: 'fp-reviewed',
+    });
+    expect(countCmd(calls, 'application_is_trusted')).toBe(3); // final verdict consumed
+    expect(calls.map(([c]) => c)).toEqual([
+      'application_is_trusted', 'application_fingerprint',
+      'application_is_trusted', 'application_fingerprint',
+      'application_set_trusted', 'application_fingerprint',
+      'application_is_trusted',
+    ]);
+  });
+
+  it('round-28 #7: application_set_trusted rejection propagates as failure (backend atomic refusal)', async () => {
+    // The backend rejects the write atomically (fingerprint changed
+    // since review): the rejection must propagate to the caller — a
+    // catch-and-continue mutant would resolve from the verdict instead.
+    const calls = scriptBackend({
+      trusted: [false, false],
+      fingerprints: ['fp-reviewed'],
+      setTrustedRejects: true,
+    });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted(app('workshop:app-rejected'))).rejects.toThrow(
+      'changed since it was reviewed; refusing to trust it',
+    );
+    expect(countCmd(calls, 'application_set_trusted')).toBe(1);
+    expect(calls.find(([c]) => c === 'application_set_trusted')?.[1]).toEqual({
+      wallpaperId: 'workshop:app-rejected', expectedFingerprint: 'fp-reviewed',
+    });
+    // Rejection propagates before any post-write re-read/verdict.
+    expect(countCmd(calls, 'application_is_trusted')).toBe(2);
   });
 
   it('declined prompt returns false and records nothing', async () => {

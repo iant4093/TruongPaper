@@ -34,6 +34,53 @@ function hasSelection(field: Editable): boolean {
   }
 }
 
+/** Build-time snapshot of the window selection for the non-field Copy path:
+ *  the captured string PLUS its range, so a selection changed behind an
+ *  open menu (Ctrl+A, a new drag/range) is detected at activation instead
+ *  of silently overwriting the clipboard with no-longer-selected text. */
+interface SelectionSnapshot {
+  text: string;
+  startContainer: Node | null;
+  startOffset: number | null;
+  endContainer: Node | null;
+  endOffset: number | null;
+}
+const snapshotWindowSelection = (textOverride?: string): SelectionSnapshot | null => {
+  try {
+    const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
+    if (!sel) return null;
+    const text = textOverride ?? sel.toString() ?? '';
+    let startContainer: Node | null = null;
+    let startOffset: number | null = null;
+    let endContainer: Node | null = null;
+    let endOffset: number | null = null;
+    try {
+      if (sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        startContainer = range.startContainer;
+        startOffset = range.startOffset;
+        endContainer = range.endContainer;
+        endOffset = range.endOffset;
+      }
+    } catch { startContainer = null; startOffset = null; endContainer = null; endOffset = null; }
+    return { text, startContainer, startOffset, endContainer, endOffset };
+  } catch { return null; }
+};
+const windowSelectionMatches = (snap: SelectionSnapshot): boolean => {
+  try {
+    const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
+    if (!sel) return false;
+    if ((sel.toString() ?? '') !== snap.text) return false;
+    if (snap.startContainer) {
+      if (!sel.rangeCount) return false;
+      const range = sel.getRangeAt(0);
+      return range.startContainer === snap.startContainer && range.startOffset === snap.startOffset
+        && range.endContainer === snap.endContainer && range.endOffset === snap.endOffset;
+    }
+    return true;
+  } catch { return false; }
+};
+
 /** Replaces the field's selection with `text` the way typing would (React sees the change). */
 function insertText(field: Editable, text: string) {
   field.focus();
@@ -107,7 +154,9 @@ export function contextMenuItems(
       // Stale-build guard: the field changed since the menu was built (typing
       // behind a mouse-opened menu) — clipboard content would be wrong.
       if (fieldDriftedSinceBuild()) return;
-      if (command === 'cut' && (field.readOnly || field.disabled)) return;
+      // Disabled-drift aborts ALL field commands (Copy included — it used
+      // to check only Cut, so Copy proceeded from a disabled field).
+      if (field.disabled || (command === 'cut' && field.readOnly)) return;
       field.focus();
       // Intent snapshot at start (same pattern as Paste below): after the
       // clipboard await, a detached field, a focus the user has since
@@ -130,7 +179,7 @@ export function contextMenuItems(
       } catch { selAtStart = null; }
       const intentLost = (): boolean => {
         if (!field.isConnected) return true;
-        if (command === 'cut' && (field.readOnly || field.disabled)) return true;
+        if (field.disabled || (command === 'cut' && field.readOnly)) return true;
         if (valueAtStart !== null) {
           try { if (field.value !== valueAtStart) return true; } catch { /* unreadable: skip */ }
         }
@@ -220,12 +269,21 @@ export function contextMenuItems(
           }
         },
       },
-      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled, run: () => { field.focus(); field.select(); } },
+      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled, run: () => { if (!field.isConnected || field.disabled) return; field.focus(); field.select(); } },
     );
   } else if (selected) {
+    // Build-time selection snapshot (string + range): revalidated at
+    // activation below, so a selection changed behind the open menu
+    // (Ctrl+A / a new range) aborts instead of copying the stale text.
+    const buildSelectionSnap = snapshotWindowSelection(selected);
     items.push({
       label: 'Copy', icon: <Copy size={14} />,
       run: async () => {
+        if (buildSelectionSnap) {
+          if (!windowSelectionMatches(buildSelectionSnap)) return;
+        } else {
+          try { if ((window.getSelection()?.toString() ?? '') !== selected) return; } catch { /* snapshot already captured */ }
+        }
         // `navigator.clipboard` may be undefined (WebKitGTK/WKWebView
         // without the async clipboard API): accessing `.writeText` threw
         // synchronously and escaped uncaught instead of reaching the
@@ -272,6 +330,10 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   const swallowerCleanupRef = useRef<(() => void) | null>(null);
   // Opener field snapshot at menu-build time (item: live Cut/Copy refresh).
   const buildFieldSnapshotRef = useRef<{ field: Editable; value: string; start: number | null; end: number | null } | null>(null);
+  // Non-field selection snapshot at menu-build time: selectionchange drift
+  // (Ctrl+A behind the menu) refreshes the Copy item from this, instead of
+  // bailing just because there is no field snapshot.
+  const buildSelectionSnapshotRef = useRef<SelectionSnapshot | null>(null);
   const close = useCallback(() => setMenu(null), []);
   /** Close and give keyboard focus back to whatever opened the menu. */
   const closeAndRestore = useCallback(() => {
@@ -300,7 +362,32 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   // (drifted => disabled) and return whether drifted (activation must abort).
   const refreshMenuForFieldDrift = useCallback((): boolean => {
     const snap = buildFieldSnapshotRef.current;
-    if (!snap) return false;
+    if (!snap) {
+      // Non-field menus: drift is the WINDOW selection moving away from
+      // the build snapshot (Ctrl+A behind the menu, a new range). Refresh
+      // the Copy item (disabled on drift) and report drift so activation
+      // aborts instead of copying the stale build-time text.
+      const selSnap = buildSelectionSnapshotRef.current;
+      if (!selSnap) return false;
+      const drifted = !windowSelectionMatches(selSnap);
+      const currentSel = menuRef.current;
+      if (currentSel) {
+        let changed = false;
+        const nextItems = currentSel.items.map((it) => {
+          if (it.label !== 'Copy') return it;
+          const disabled = drifted;
+          if (it.disabled === disabled) return it;
+          changed = true;
+          return { ...it, disabled };
+        });
+        if (changed) {
+          setMenu({ ...currentSel, items: nextItems });
+          const h = highlightRef.current;
+          if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
+        }
+      }
+      return drifted;
+    }
     const field = snap.field;
     let drifted = !field.isConnected;
     try { if (field.isConnected && field.value !== snap.value) drifted = true; } catch { /* unreadable */ }
@@ -308,13 +395,22 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       if (snap.start !== null && field.selectionStart !== snap.start) drifted = true;
       if (snap.end !== null && field.selectionEnd !== snap.end) drifted = true;
     } catch { /* selection API unavailable */ }
+    // Disabled-drift counts as drift for EVERY field command: a field
+    // merely disabled after build must abort (Copy included), not just
+    // value/selection/connection changes.
+    let disabledDrift = false;
+    try { disabledDrift = !!field.isConnected && !!field.disabled; } catch { disabledDrift = false; }
     const current = menuRef.current;
     if (current && field.isConnected) {
       const hasSel = hasSelection(field);
       let changed = false;
       const nextItems = current.items.map((it) => {
-        if (it.label !== 'Cut' && it.label !== 'Copy') return it;
-        const disabled = drifted || field.disabled || !hasSel || field.type === 'password' || (it.label === 'Cut' && field.readOnly);
+        let disabled: boolean;
+        if (it.label === 'Cut') disabled = drifted || field.disabled || !hasSel || field.type === 'password' || field.readOnly;
+        else if (it.label === 'Copy') disabled = drifted || field.disabled || !hasSel || field.type === 'password';
+        else if (it.label === 'Paste') disabled = field.readOnly || field.disabled;
+        else if (it.label === 'Select all') disabled = field.disabled;
+        else return it;
         if (it.disabled === disabled) return it;
         changed = true;
         return { ...it, disabled };
@@ -325,10 +421,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
       }
     } else if (current && !field.isConnected) {
-      const nextItems = current.items.map((it) => (it.label === 'Cut' || it.label === 'Copy') ? { ...it, disabled: true } : it);
+      const fieldLabels = ['Cut', 'Copy', 'Paste', 'Select all'];
+      const nextItems = current.items.map((it) => fieldLabels.includes(it.label) ? { ...it, disabled: true } : it);
       if (nextItems.some((it, i) => it.disabled !== current.items[i].disabled)) setMenu({ ...current, items: nextItems });
     }
-    return drifted;
+    return drifted || disabledDrift;
   }, []);
 
   // Held-key repeat swallower, armed when an Enter/Space press ACTIVATES a
@@ -398,6 +495,18 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   }, []);
   // Unmount cleanup for an armed swallower (listeners live on window).
   useEffect(() => () => { swallowerCleanupRef.current?.(); }, []);
+  // Single verify-first activation path shared by clicks, the list's own
+  // Enter/Space and DOCUMENT-level navigation: drift (field value/
+  // selection/disabled, or a moved window selection) refreshes the item
+  // and aborts BEFORE any close/restore, so the menu stays open with the
+  // item disabled — never a silent vanish or a stale clipboard write.
+  const activateMenuItem = useCallback((item: ContextMenuItem, activationKey?: string) => {
+    if (item.disabled) return;
+    if ((item.label === 'Cut' || item.label === 'Copy') && refreshMenuForFieldDrift()) return;
+    closeAndRestore();
+    if (activationKey) armRepeatSwallower(activationKey);
+    void item.run();
+  }, [closeAndRestore, refreshMenuForFieldDrift, armRepeatSwallower]);
 
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
@@ -451,9 +560,19 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       // <body> "succeeds" (activeElement === opener) while stranding
       // focus there — closeAndRestore must fall through to the heading.
       const usableFromTarget = fromTarget && fromTarget !== document.body && fromTarget !== document.documentElement ? fromTarget : null;
+      // The open menu <ul> itself (or a descendant) is NEVER an opener:
+      // reopening via contextmenu on a non-focusable target while the
+      // list holds focus would otherwise capture the unmounting list and
+      // strand focus on <body> at closeAndRestore.
+      const activeInOwnMenu = !!activeEl && !!listRef.current && listRef.current.contains(activeEl);
       const usableActive = activeEl && activeEl !== document.body && activeEl !== document.documentElement
+        && !activeInOwnMenu
         && (activeEl as HTMLButtonElement).disabled !== true ? activeEl : null;
-      openerRef.current = inOwnMenu
+      // Keep the previous opener when the only capture would be the open
+      // menu itself (inOwnMenu, or the list holding focus on a reopen
+      // over a non-focusable target): excluding the menu from capture
+      // must not erase the restore target either.
+      openerRef.current = inOwnMenu || (activeInOwnMenu && !usableFromTarget)
         ? openerRef.current
         : usableFromTarget ?? usableActive;
       const s = useAppStore.getState();
@@ -493,8 +612,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           }
         } catch { snapStart = null; snapEnd = null; }
         buildFieldSnapshotRef.current = { field: buildField, value: snapValue, start: snapStart, end: snapEnd };
+        buildSelectionSnapshotRef.current = null;
       } else {
         buildFieldSnapshotRef.current = null;
+        const selSnap = snapshotWindowSelection();
+        buildSelectionSnapshotRef.current = selSnap && selSnap.text ? selSnap : null;
       }
       setHighlight(-1);
       setKeyboardActive(false);
@@ -583,11 +705,9 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       if (isActivation) {
         if (event.repeat) return;
         const item = currentMenu.items[highlightRef.current];
-        if (item && !item.disabled) {
-          closeAndRestore();
-          armRepeatSwallower(key);
-          void item.run();
-        }
+        // Same verify-first path as a click (activateMenuItem): drift
+        // refreshes + aborts with the menu OPEN, never close-then-run.
+        if (item) activateMenuItem(item, key);
         return;
       }
       setKeyboardActive(true);
@@ -601,6 +721,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         : enabledNow[(at + step + enabledNow.length) % enabledNow.length]);
     };
     const capturedSnap = buildFieldSnapshotRef.current;
+    const capturedSelSnap = buildSelectionSnapshotRef.current;
     const onFieldDriftEvent = () => { refreshMenuForFieldDrift(); };
     document.addEventListener('input', onFieldDriftEvent, true);
     document.addEventListener('selectionchange', onFieldDriftEvent);
@@ -616,6 +737,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       document.removeEventListener('input', onFieldDriftEvent, true);
       document.removeEventListener('selectionchange', onFieldDriftEvent);
       if (buildFieldSnapshotRef.current === capturedSnap) buildFieldSnapshotRef.current = null;
+      if (buildSelectionSnapshotRef.current === capturedSelSnap) buildSelectionSnapshotRef.current = null;
       window.removeEventListener('pointerdown', onPointer, true);
       window.removeEventListener('keydown', onKey, true);
       document.removeEventListener('keydown', onNavKey, true);
@@ -623,23 +745,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       window.removeEventListener('resize', close);
       document.removeEventListener('scroll', close, true);
     };
-  }, [menuInstance, close, closeAndRestore, armRepeatSwallower, refreshMenuForFieldDrift]);
+  }, [menuInstance, close, closeAndRestore, armRepeatSwallower, refreshMenuForFieldDrift, activateMenuItem]);
 
   if (!menu) return null;
   const enabled = menu.items.map((item, i) => (item.disabled ? -1 : i)).filter((i) => i >= 0);
-  const run = (item: ContextMenuItem, activationKey?: string) => {
-    if (item.disabled) return;
-    // Verify-and-abort: field drifted since build — refresh items and don't
-    // act on stale Cut/Copy state.
-    if ((item.label === 'Cut' || item.label === 'Copy') && refreshMenuForFieldDrift()) return;
-    // Restore focus like Escape/Tab do; the action itself may move focus on (e.g. paste
-    // into a field), which then wins because it runs after the restore.
-    closeAndRestore();
-    // Keyboard activation: swallow this held press's repeats (and its
-    // Space keyup) if they land on the restored opener.
-    if (activationKey) armRepeatSwallower(activationKey);
-    void item.run();
-  };
+  // Clicks and in-list Enter/Space share the document-nav verify-first
+  // path (activateMenuItem above): drift aborts before close/restore.
+  const run = activateMenuItem;
   const onKeyDown = (event: React.KeyboardEvent) => {
     // Every key this handler acts on is escape-layer-gated: while a newer
     // layer owns the keyboard, Arrow/Home/End navigation and Enter/Space

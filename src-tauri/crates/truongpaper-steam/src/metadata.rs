@@ -26,48 +26,144 @@ pub struct WorkshopPreview {
     pub time_updated: u64,
 }
 
-fn u64_field(details: &serde_json::Value, key: &str) -> Option<u64> {
-    fn float_int(f: f64) -> Option<u64> {
-        // Strict < 2^64: u64::MAX as f64 rounds up to exactly 2^64.
-        (f >= 0.0 && f.fract() == 0.0 && f < 18446744073709551616.0).then_some(f as u64)
+/// Exact decimal spelling parse: an optional sign, mantissa digits with
+/// at most one `.`, and an optional exponent. `nonzero` is exact (any
+/// nonzero mantissa digit, so `1e-999` is nonzero even though it
+/// underflows f64 to 0); `uint` is `Some` only when the spelling is
+/// mathematically a nonnegative integer fitting u64 (`431960.0`,
+/// `4.3196e5`), never for near-integers f64 would round to one
+/// (`431960.0000000001`, `0.9999999999999999`).
+struct ExactDecimal {
+    nonzero: bool,
+    uint: Option<u64>,
+}
+
+fn parse_exact_decimal(raw: &str) -> Option<ExactDecimal> {
+    let t = raw.trim();
+    let bytes = t.as_bytes();
+    let (negative, mut i) = match bytes.first() {
+        Some(b'-') => (true, 1),
+        Some(b'+') => (false, 1),
+        _ => (false, 0),
+    };
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
     }
+    let int_digits = &t[int_start..i];
+    let mut frac_digits = "";
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        frac_digits = &t[frac_start..i];
+    }
+    if int_digits.is_empty() && frac_digits.is_empty() {
+        return None;
+    }
+    let mut exponent: i64 = 0;
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        let exp_negative = match bytes.get(i) {
+            Some(b'-') => {
+                i += 1;
+                true
+            }
+            Some(b'+') => {
+                i += 1;
+                false
+            }
+            _ => false,
+        };
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            // Saturate far past any shift a u64 could absorb.
+            exponent = (exponent * 10 + (bytes[i] - b'0') as i64).min(10_000_000);
+            i += 1;
+        }
+        if exp_start == i {
+            return None;
+        }
+        if exp_negative {
+            exponent = -exponent;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    let digits = format!("{int_digits}{frac_digits}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some(ExactDecimal {
+            nonzero: false,
+            uint: Some(0),
+        });
+    }
+    if negative {
+        return Some(ExactDecimal {
+            nonzero: true,
+            uint: None,
+        });
+    }
+    let shift = exponent - frac_digits.len() as i64;
+    let uint = if shift >= 0 {
+        let total = significant.len() as i64 + shift;
+        if total > 20 {
+            None
+        } else {
+            let mut s = significant.to_string();
+            s.extend(std::iter::repeat_n('0', shift as usize));
+            s.parse::<u64>().ok()
+        }
+    } else {
+        let keep = significant.len() as i64 + shift;
+        if keep <= 0
+            || !significant[significant.len() - (-shift as usize)..]
+                .bytes()
+                .all(|b| b == b'0')
+        {
+            None
+        } else {
+            significant[..keep as usize].parse::<u64>().ok()
+        }
+    };
+    Some(ExactDecimal {
+        nonzero: true,
+        uint,
+    })
+}
+
+fn exact_u64_spelling(raw: &str) -> Option<u64> {
+    parse_exact_decimal(raw).and_then(|d| d.uint)
+}
+
+fn u64_field(details: &serde_json::Value, key: &str) -> Option<u64> {
     details.get(key).and_then(|v| {
-        v.as_u64()
-            .or_else(|| v.as_f64().and_then(float_int))
-            .or_else(|| {
-                let s = v.as_str()?.trim();
-                s.parse::<u64>()
-                    .ok()
-                    .or_else(|| s.parse::<f64>().ok().and_then(float_int))
+        v.as_u64().or_else(|| {
+            v.as_str().and_then(exact_u64_spelling).or_else(|| {
+                v.as_number()
+                    .and_then(|n| exact_u64_spelling(&n.to_string()))
             })
+        })
     })
 }
 
 /// Recognized `banned` encodings: bool, any nonzero number (`1`, `1.0`, `-1`), or a
 /// trimmed string (`"true"`/`"false"`/`"1"`/`"0"`/numeric). Anything else is `None`.
+/// Numeric nonzero is decided by exact decimal spelling, so `1e-999`
+/// (f64-underflows to 0) is banned and `0.0`/`-0e5` are not.
 fn recognized_banned_flag(value: &serde_json::Value) -> Option<bool> {
     match value {
         serde_json::Value::Bool(b) => Some(*b),
-        serde_json::Value::Number(n) => n
-            .as_f64()
-            .map(|f| f != 0.0)
-            .filter(|_| n.as_f64().is_some_and(|f| f.is_finite())),
+        serde_json::Value::Number(n) => parse_exact_decimal(&n.to_string()).map(|d| d.nonzero),
         serde_json::Value::String(s) => {
             let t = s.trim().to_ascii_lowercase();
             match t.as_str() {
-                "true" | "1" => Some(true),
-                "false" | "0" => Some(false),
-                _ => t
-                    .parse::<i64>()
-                    .ok()
-                    .map(|n| n != 0)
-                    // Float spellings ("0.0"/"1.0"/"-1.0") are numeric too.
-                    .or_else(|| {
-                        t.parse::<f64>()
-                            .ok()
-                            .filter(|f| f.is_finite())
-                            .map(|f| f != 0.0)
-                    }),
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => parse_exact_decimal(&t).map(|d| d.nonzero),
             }
         }
         _ => None,
@@ -108,8 +204,10 @@ pub fn parse_published_file_details(
     }
 
     // The response must describe the item that was asked for. A float-spelled
-    // string id ("2841928371.0") is canonicalized through the float-int parse
-    // first, so it compares equal to the requested digit id below.
+    // string/number id ("2841928371.0", "2.841928371e9") is canonicalized by
+    // EXACT decimal parse first, so it compares equal to the requested digit
+    // id below — a near-integer spelling within half an f64 ulp
+    // ("2841928371.0000001") is not mathematically that integer and fails.
     let returned_id = details.get("publishedfileid").and_then(|v| {
         v.as_str()
             .map(|s| {
@@ -117,18 +215,16 @@ pub fn parse_published_file_details(
                 if crate::workshop_id::normalize_workshop_id(t).is_some() {
                     t.to_string()
                 } else {
-                    t.parse::<f64>()
-                        .ok()
-                        .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
-                        .map(|f| (f as u64).to_string())
+                    exact_u64_spelling(t)
+                        .map(|n| n.to_string())
                         .unwrap_or_else(|| t.to_string())
                 }
             })
             .or_else(|| v.as_u64().map(|n| n.to_string()))
             .or_else(|| {
-                v.as_f64()
-                    .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
-                    .map(|f| (f as u64).to_string())
+                v.as_number()
+                    .and_then(|n| exact_u64_spelling(&n.to_string()))
+                    .map(|n| n.to_string())
             })
     });
     // Normalize both sides (leading zeros differ between spellings of the same id).

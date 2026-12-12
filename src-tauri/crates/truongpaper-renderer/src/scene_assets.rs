@@ -385,8 +385,14 @@ const MAX_CONDITIONS: usize = 64;
 
 fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
     let mut out: Vec<EffectCondition> = Vec::new();
+    // Duplicate keys keep only the last condition (last-wins, matching
+    // the rest of the parsers): two conditions on one key with different
+    // values can never both hold.
     let push = |c: Option<EffectCondition>, out: &mut Vec<EffectCondition>| {
         if let Some(c) = c {
+            if let Some(pos) = out.iter().position(|e| e.name == c.name) {
+                out.remove(pos);
+            }
             if out.len() < MAX_CONDITIONS {
                 out.push(c);
             }

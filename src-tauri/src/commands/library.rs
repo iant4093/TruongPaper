@@ -1554,7 +1554,14 @@ pub async fn library_import_local(
                             .duration_since(created)
                             .is_ok_and(|age| age > Duration::from_secs(3600))
                     });
-                    if stale {
+                    // Never clean up when the destination is missing: a failed
+                    // earlier restore may have left this aside as the *sole*
+                    // copy of the folder a live row denotes, and deleting it
+                    // here — before this import's own aside-move below can
+                    // restore anything — would lose that copy permanently.
+                    // The aside stays for the startup sweep / a retry once a
+                    // destination exists again for it to be superseded by.
+                    if stale && std::fs::symlink_metadata(dest).is_ok() {
                         let _ = std::fs::remove_dir_all(entry.path());
                         let _ = std::fs::remove_file(import_backup_marker_path(&entry.path()));
                         let _ =
@@ -2591,10 +2598,26 @@ pub async fn library_delete_wallpaper(
 /// the in-process stale cleanup instead. Runs *before* the pending-delete
 /// sweep below, so a restored folder under a pending delete is then removed
 /// by that sweep rather than resurrected after it.
+///
+/// Multiple retained asides for one folder are ONE recovery decision, not
+/// independent per-aside restores: processed entry-by-entry, the
+/// last-enumerated aside won — it could delete the just-restored good copy
+/// at `dest` and rename its own (possibly uncommitted) copy over it, so the
+/// live row ended up denoting the wrong content. Instead the newest valid
+/// aside (discard-marked ones are never candidates; newest by creation
+/// marker, markerless legacy asides oldest) is the only one restored, and
+/// the others are deleted only after the destination has been validated
+/// (present as a directory and, when the selected marker recorded an
+/// origin identity, still that folder). A failed restore retains every
+/// other aside for a later sweep.
 fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
     let Ok(entries) = std::fs::read_dir(local_root) else {
         return;
     };
+    // Group asides by the folder they belong to first (orphan-marker litter
+    // cleared on the way): the recovery decision below is per folder.
+    let mut by_folder: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
@@ -2618,33 +2641,75 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
+        by_folder.entry(folder).or_default().push(path);
+    }
+    for (folder, asides) in by_folder {
         let dest = local_root.join(folder);
         let _deleting = register_wallpaper_deleting(&dest.to_string_lossy());
-        if std::fs::symlink_metadata(import_backup_discard_marker_path(&path)).is_ok() {
-            // Explicitly discarded aside (completed-delete rollback): never
-            // restore it, however the removal itself fared last time.
-            if std::fs::remove_dir_all(&path).is_ok() || std::fs::symlink_metadata(&path).is_err() {
-                let _ = std::fs::remove_file(import_backup_marker_path(&path));
-                let _ = std::fs::remove_file(import_backup_discard_marker_path(&path));
+        // Discard-marked asides are never restore candidates (explicit
+        // completed-delete rollback instruction): remove them now and keep
+        // them out of the newest-valid selection below.
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for path in asides {
+            if std::fs::symlink_metadata(import_backup_discard_marker_path(&path)).is_ok() {
+                if std::fs::remove_dir_all(&path).is_ok()
+                    || std::fs::symlink_metadata(&path).is_err()
+                {
+                    let _ = std::fs::remove_file(import_backup_marker_path(&path));
+                    let _ = std::fs::remove_file(import_backup_discard_marker_path(&path));
+                }
+                continue;
             }
+            candidates.push(path);
+        }
+        if candidates.is_empty() {
             continue;
         }
+        // Newest valid aside first: creation-marker time (a markerless
+        // legacy aside sorts oldest), path as a deterministic tie-break.
+        candidates.sort_by(|a, b| {
+            let created_a = import_backup_created_at(a).unwrap_or(SystemTime::UNIX_EPOCH);
+            let created_b = import_backup_created_at(b).unwrap_or(SystemTime::UNIX_EPOCH);
+            created_b.cmp(&created_a).then_with(|| b.cmp(a))
+        });
+        let selected = candidates[0].clone();
+        let others: Vec<PathBuf> = candidates[1..].to_vec();
+        // Whether `dest` verifiably holds the folder just renamed there:
+        // present as a directory and, when the selected aside's marker
+        // recorded its origin folder's identity, still that same folder
+        // (the rename preserves it; anything else landing there fails).
+        let dest_validated = |aside: &Path| -> bool {
+            std::fs::symlink_metadata(&dest).is_ok_and(|meta| meta.is_dir())
+                && match import_backup_origin_identity(aside) {
+                    Some(origin) => dir_identity_string(&dest).as_deref() == Some(origin.as_str()),
+                    None => true,
+                }
+        };
+        let discard_asides = |paths: &[PathBuf]| {
+            for path in paths {
+                if std::fs::remove_dir_all(path).is_ok() || std::fs::symlink_metadata(path).is_err()
+                {
+                    let _ = std::fs::remove_file(import_backup_marker_path(path));
+                    let _ = std::fs::remove_file(import_backup_discard_marker_path(path));
+                }
+            }
+        };
         if std::fs::symlink_metadata(&dest).is_ok() {
             // Distinguish a tombstoned stranded destination from a
             // legitimately swapped-in copy: when a tombstone covers
             // `dest` *and* a live row still denotes it, the folder at
             // `dest` is normally the refused copy a failed rollback could
             // not restore over (the live row is the previous copy's), so
-            // the aside is restored OVER it (dest removed first) instead
-            // of being discarded as superseded. Two identity checks keep
-            // a legitimately committed copy at `dest` from being mistaken
-            // for that refused copy: a live-row override marker covering
-            // `dest` (set by a commit whose tombstone clear failed, which
-            // asserts the folder at `dest` is the live row's own copy),
-            // and the aside marker's recorded origin identity matching
-            // `dest` itself (the folder at `dest` *is* the original copy
-            // the aside was made from). Any read failure leaves the
-            // aside for a later sweep rather than guessing.
+            // the selected aside is restored OVER it (dest removed first)
+            // instead of being discarded as superseded. Two identity
+            // checks keep a legitimately committed copy at `dest` from
+            // being mistaken for that refused copy: a live-row override
+            // marker covering `dest` (set by a commit whose tombstone
+            // clear failed, which asserts the folder at `dest` is the live
+            // row's own copy), and the selected aside marker's recorded
+            // origin identity matching `dest` itself (the folder at
+            // `dest` *is* the original copy the aside was made from). Any
+            // read failure leaves every aside for a later sweep.
             let dest_string = dest.to_string_lossy().into_owned();
             let stranded = match (
                 db::pending_delete_dirs(conn),
@@ -2652,7 +2717,7 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
             ) {
                 (Ok(pending), Ok(live_rows)) => {
                     let dest_is_origin =
-                        import_backup_origin_identity(&path).is_some_and(|origin| {
+                        import_backup_origin_identity(&selected).is_some_and(|origin| {
                             dir_identity_string(&dest).as_deref() == Some(origin.as_str())
                         });
                     let override_present =
@@ -2666,7 +2731,7 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                     tracing::warn!(
                         "startup sweep could not read pending deletes for aside {} ({err}); \
                          leaving it for a later sweep",
-                        path.display()
+                        selected.display()
                     );
                     continue;
                 }
@@ -2674,21 +2739,32 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                     tracing::warn!(
                         "startup sweep could not verify live rows for aside {} ({err}); \
                          leaving it for a later sweep",
-                        path.display()
+                        selected.display()
                     );
                     continue;
                 }
             };
             if stranded {
                 if remove_dir_all_retry(&dest) {
-                    match std::fs::rename(&path, &dest) {
+                    match std::fs::rename(&selected, &dest) {
                         Ok(()) => {
-                            let _ = std::fs::remove_file(import_backup_marker_path(&path));
+                            if dest_validated(&selected) {
+                                let _ = std::fs::remove_file(import_backup_marker_path(&selected));
+                                discard_asides(&others);
+                            } else {
+                                tracing::warn!(
+                                    "startup sweep restored aside {} over {} but could not \
+                                     validate the destination; leaving the other asides \
+                                     for a later sweep",
+                                    selected.display(),
+                                    dest.display()
+                                );
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
                                 "startup sweep could not restore the stranded import aside {} over {}: {err}",
-                                path.display(),
+                                selected.display(),
                                 dest.display()
                             );
                         }
@@ -2696,13 +2772,16 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                 } else {
                     tracing::warn!(
                         "startup sweep could not remove the stranded destination {} to restore aside {}; \
-                         leaving the aside for a later sweep",
+                         leaving the asides for a later sweep",
                         dest.display(),
-                        path.display()
+                        selected.display()
                     );
                 }
-            } else if std::fs::remove_dir_all(&path).is_ok() {
-                let _ = std::fs::remove_file(import_backup_marker_path(&path));
+            } else {
+                // `dest` is present — the validated, legitimately
+                // swapped-in copy — so every aside for this folder is
+                // superseded and goes together.
+                discard_asides(&candidates);
             }
         } else {
             // Never resurrect a deleted folder from its aside: a live row
@@ -2710,9 +2789,10 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
             // sweep exists for — the aside *is* that row's folder); a
             // tombstone covering `dest`, or a completed-delete generation
             // for it with no live row, proves the user deleted the folder
-            // and the aside is a deleted-aside to discard (with its markers),
-            // not to rename back into a discoverable orphan. A live-row read
-            // failure fails closed: leave the aside for a later sweep.
+            // and the asides are deleted-asides to discard (with their
+            // markers), not to rename back into discoverable orphans. A
+            // live-row read failure fails closed: leave the asides for a
+            // later sweep.
             let dest_string = dest.to_string_lossy().into_owned();
             let live_rows = match live_row_dirs_covering(conn, &dest_string) {
                 Ok(rows) => rows,
@@ -2720,21 +2800,21 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                     tracing::warn!(
                         "startup sweep could not verify live rows for aside {} ({err}); \
                          leaving it for a later sweep",
-                        path.display()
+                        selected.display()
                     );
                     continue;
                 }
             };
             // A pending-delete read failure defers the sweep for this
-            // aside (fail closed, keep it): reading it as "no tombstone"
-            // could restore a deleted folder from its aside below.
+            // folder (fail closed, keep the asides): reading it as "no
+            // tombstone" could restore a deleted folder from an aside below.
             let pending_dirs = match db::pending_delete_dirs(conn) {
                 Ok(pending) => pending,
                 Err(err) => {
                     tracing::warn!(
                         "startup sweep could not read pending deletes for aside {} ({err}); \
                          leaving it for a later sweep",
-                        path.display()
+                        selected.display()
                     );
                     continue;
                 }
@@ -2743,22 +2823,27 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                 && (tombstone_covers(&pending_dirs, &dest_string)
                     || wallpaper_completed_delete_generation(&dest_string) != 0);
             if deleted {
-                if std::fs::remove_dir_all(&path).is_ok()
-                    || std::fs::symlink_metadata(&path).is_err()
-                {
-                    let _ = std::fs::remove_file(import_backup_marker_path(&path));
-                    let _ = std::fs::remove_file(import_backup_discard_marker_path(&path));
-                }
+                discard_asides(&candidates);
                 continue;
             }
-            match std::fs::rename(&path, &dest) {
+            match std::fs::rename(&selected, &dest) {
                 Ok(()) => {
-                    let _ = std::fs::remove_file(import_backup_marker_path(&path));
+                    if dest_validated(&selected) {
+                        let _ = std::fs::remove_file(import_backup_marker_path(&selected));
+                        discard_asides(&others);
+                    } else {
+                        tracing::warn!(
+                            "startup sweep restored aside {} to {} but could not validate \
+                             the destination; leaving the other asides for a later sweep",
+                            selected.display(),
+                            dest.display()
+                        );
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
                         "startup sweep could not restore the import aside {} to {}: {err}",
-                        path.display(),
+                        selected.display(),
                         dest.display()
                     );
                 }
@@ -3790,6 +3875,49 @@ mod tests {
             !import_backup_marker_path(&aside).exists(),
             "marker removed after restore"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn startup_aside_sweep_picks_newest_aside_per_folder() {
+        // Two retained asides for one folder are one recovery decision: the
+        // newest valid aside is restored, the older is deleted only after
+        // the destination validates. Processing them independently let the
+        // last-enumerated aside win over the just-restored copy.
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-aside-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let local = root.join("wallpapers").join("local");
+        std::fs::create_dir_all(&local).unwrap();
+        let older = local.join(".truongpaper-backup-multi-restore-9-9");
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::write(older.join("project.json"), "older").unwrap();
+        // Older creation marker (2 h ago) with its own origin identity.
+        let old_secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 7200;
+        std::fs::write(
+            import_backup_marker_path(&older),
+            format!("{old_secs}\n{}\n", dir_identity_string(&older).unwrap()),
+        )
+        .unwrap();
+        let newer = local.join(".truongpaper-backup-multi-restore-1-0");
+        std::fs::create_dir_all(&newer).unwrap();
+        std::fs::write(newer.join("project.json"), "newer").unwrap();
+        write_import_backup_marker(&newer);
+        let conn = crate::state::test_db();
+        sweep_pending_deletes(&conn, &root);
+        assert_eq!(
+            std::fs::read_to_string(local.join("multi").join("project.json")).unwrap(),
+            "newer",
+            "the newest valid aside must be the restored copy"
+        );
+        assert!(!older.exists(), "older aside deleted after dest validated");
+        assert!(!newer.exists(), "selected aside renamed to dest");
+        assert!(!import_backup_marker_path(&older).exists());
+        assert!(!import_backup_marker_path(&newer).exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

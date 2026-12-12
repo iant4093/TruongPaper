@@ -1233,8 +1233,34 @@ impl ParticleSystemInstance {
                 (dmin.y as f64).abs(),
                 (dmin.z as f64).abs(),
             );
+            // Zero-range axes are automatically satisfied: a 2D emitter
+            // (`distancemax "100 100 0"`, `distancemin` z = 0) has an
+            // empty interval on z, so requiring `|z| < 0` there made
+            // `inside` false for every sample and the exclusion dead.
+            // An axis participates only when it has both a positive
+            // inner half-extent and a positive outer range; with no
+            // participating axis the inner box is empty.
+            let axis_abs = [
+                (dmax.x as f64).abs(),
+                (dmax.y as f64).abs(),
+                (dmax.z as f64).abs(),
+            ];
             let inside = |x: f32, y: f32, z: f32| {
-                (x as f64).abs() < mx && (y as f64).abs() < my && (z as f64).abs() < mz
+                let mut any = false;
+                let mut all = true;
+                for (c, m, ax) in [
+                    (x, mx, axis_abs[0]),
+                    (y, my, axis_abs[1]),
+                    (z, mz, axis_abs[2]),
+                ] {
+                    if m > 0.0 && ax > 0.0 {
+                        any = true;
+                        if !((c as f64).abs() < m) {
+                            all = false;
+                        }
+                    }
+                }
+                any && all
             };
             if inside(rx, ry, rz) {
                 for _ in 0..16 {
@@ -1245,17 +1271,29 @@ impl ParticleSystemInstance {
                         break;
                     }
                 }
+                // Push-out only on axes with range: a positive inner
+                // half-extent strictly inside the outer range. Other
+                // axes (zero-range) keep their sample and are treated
+                // as infinitely far from their inner face below.
+                let eligible = |m: f64, ax: f64| m > 0.0 && m < ax;
                 if inside(rx, ry, rz)
-                    && mx < (dmax.x as f64).abs()
-                    && my < (dmax.y as f64).abs()
-                    && mz < (dmax.z as f64).abs()
+                    && (eligible(mx, axis_abs[0])
+                        || eligible(my, axis_abs[1])
+                        || eligible(mz, axis_abs[2]))
                 {
                     // Push the component closest to its inner face (as a
                     // fraction of the inner half-extent) out to that face.
+                    let frac = |c: f32, m: f64, ax: f64| {
+                        if eligible(m, ax) {
+                            (c as f64).abs() / m
+                        } else {
+                            f64::INFINITY
+                        }
+                    };
                     let (fx, fy, fz) = (
-                        (rx as f64).abs() / mx.max(f64::MIN_POSITIVE),
-                        (ry as f64).abs() / my.max(f64::MIN_POSITIVE),
-                        (rz as f64).abs() / mz.max(f64::MIN_POSITIVE),
+                        frac(rx, mx, axis_abs[0]),
+                        frac(ry, my, axis_abs[1]),
+                        frac(rz, mz, axis_abs[2]),
                     );
                     if fx <= fy && fx <= fz {
                         rx = if rx < 0.0 { -mx as f32 } else { mx as f32 };

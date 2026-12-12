@@ -360,6 +360,11 @@ pub struct IdleState {
     /// the retry (its due time is wall-clock only, no host change reopens
     /// the gate for it).
     pub photo_retry_due: bool,
+    /// An embedded-video pause/settings dispatch timed out and is not yet
+    /// confirmed applied (`SceneState::video_sync_pending`): skipping would
+    /// strand it — a paused scene is otherwise idle, so no animating/retry
+    /// term reopens the gate and the decoder keeps playing audibly.
+    pub video_sync_pending: bool,
 }
 
 /// `true` when the pass can be skipped entirely (no snapshot clone, no settings lookups).
@@ -375,6 +380,7 @@ pub fn can_skip_idle_pass(s: IdleState) -> bool {
         && !s.fault_blocked
         && !s.preview_retry_pending
         && !s.photo_retry_due
+        && !s.video_sync_pending
 }
 
 /// The current minute while some display's caption shows the clock (`None` otherwise); the
@@ -3305,6 +3311,13 @@ struct SceneState {
     /// [`TrackedVideoSource`]), so a timed-out dispatch is retried on the
     /// next `apply_adjustments` instead of being cached as applied.
     video_settings: Option<VideoPlaybackSettings>,
+    /// The latest desired settings whose tracked dispatch failed (see
+    /// [`TrackedVideoSource`]): `video_settings` alone cannot express this
+    /// (it still holds the previously confirmed settings), so the render
+    /// loop's idle gate keys off this flag as well — a timed-out settings
+    /// dispatch on an otherwise idle/paused scene must retry next pass
+    /// instead of stranding the decoder at the old volume/mute/speed.
+    video_settings_unapplied: bool,
     /// Paused state the embedded videos are known to have applied (`None` =
     /// not yet confirmed): like `video_settings`, recorded only on a
     /// successful tracked dispatch, and `set_paused` retries the videos
@@ -3545,6 +3558,19 @@ impl SceneState {
         out
     }
 
+    /// Whether an embedded-video pause/settings dispatch is still
+    /// unconfirmed (a timed-out tracked dispatch, or never-yet-applied
+    /// state): the next sync pass must run to retry it, so the render
+    /// loop's idle gate and pass-end idle accounting treat it as pending
+    /// work — a paused scene has nothing animating, and without this the
+    /// loop idles with the decoder still playing audibly / unmuted.
+    fn video_sync_pending(&self) -> bool {
+        !self.videos.is_empty()
+            && (self.video_paused != Some(self.paused)
+                || self.video_settings_unapplied
+                || self.video_settings.is_none())
+    }
+
     fn set_paused(&mut self, paused: bool) {
         // A video dispatch that timed out (see `TrackedVideoSource`) must be
         // retried on the next sync even though the scene's own paused state
@@ -3728,7 +3754,10 @@ impl SceneState {
             // timed-out dispatch (see `TrackedVideoSource`) leaves the
             // previous settings in effect, so record nothing and retry on
             // the next sync instead of stranding the video muted/audible
-            // at the old volume.
+            // at the old volume. The failure is also flagged unapplied so
+            // the idle gate/pass-end accounting keeps a pass coming to
+            // retry it (`video_sync_pending`): `video_settings` still
+            // holding the old confirmed value cannot express "pending".
             let mut applied = true;
             for v in &mut self.videos {
                 let ok = v.source.apply_settings_tracked(settings);
@@ -3736,7 +3765,14 @@ impl SceneState {
             }
             if applied {
                 self.video_settings = Some(settings);
+                self.video_settings_unapplied = false;
+            } else {
+                self.video_settings_unapplied = true;
             }
+        } else {
+            // Desired settings are the confirmed ones again (e.g. a volume
+            // drag reverted after a timed-out dispatch): nothing pending.
+            self.video_settings_unapplied = false;
         }
     }
 }
@@ -5198,6 +5234,7 @@ fn finish_scene_gpu(
         sound_vis_snapshot: Vec::new(),
         videos,
         video_settings: None,
+        video_settings_unapplied: false,
         video_paused: None,
         speed: 1.0,
         rng: SoundRng::from_time(),
@@ -6109,6 +6146,14 @@ fn run_renderer(
             photo_retry_due: monitors
                 .iter()
                 .any(|m| m.load_failed && m.photo_retry_at.is_some_and(|at| Instant::now() >= at)),
+            // A timed-out embedded-video pause/settings dispatch retries on
+            // the next pass: its due-ness is wall-clock/dispatch state only,
+            // so nothing else reopens the gate for a paused (idle) scene.
+            // Hidden monitors (system wallpaper showing) skip the sync
+            // loops entirely, so they never hold the gate open.
+            video_sync_pending: monitors.iter().any(|m| {
+                matches!(&m.content, Content::Scene(scene) if !m.hidden && scene.video_sync_pending())
+            }),
         }) {
             host.wait_for_change(epoch, IDLE_WAIT);
             continue;
@@ -6511,7 +6556,14 @@ fn run_renderer(
         // (its gate term above would reopen anyway, but the long idle wait
         // would delay the submit past the reveal window) nor frame-paced.
         let preview_pending = monitors.iter().any(|m| m.preview_retry_pending);
-        let retry = stalled || preview_pending;
+        // A failed tracked video dispatch (see `TrackedVideoSource`) likewise
+        // retries soon like a stall: neither idle (the pass-end accounting
+        // must not mark the loop idle over unconfirmed pause/settings) nor
+        // frame-paced.
+        let video_pending = monitors.iter().any(|m| {
+            matches!(&m.content, Content::Scene(scene) if !m.hidden && scene.video_sync_pending())
+        });
+        let retry = stalled || preview_pending || video_pending;
         was_idle = !animating && !retry;
         // Pass-end, not `loop_start`: a hitch inside the pass must re-anchor
         // against when the pass actually finished, or the grid deadline is
@@ -7393,6 +7445,7 @@ mod tests {
             fault_blocked: false,
             preview_retry_pending: false,
             photo_retry_due: false,
+            video_sync_pending: false,
         };
         assert!(can_skip_idle_pass(idle));
         for changed in [
@@ -7438,6 +7491,10 @@ mod tests {
             },
             IdleState {
                 photo_retry_due: true,
+                ..idle
+            },
+            IdleState {
+                video_sync_pending: true,
                 ..idle
             },
         ] {

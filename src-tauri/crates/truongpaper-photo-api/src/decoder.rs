@@ -265,6 +265,160 @@ fn jpeg_read_to_end_peak(len: u64) -> u64 {
 /// payload bytes while retaining hundreds of MiB of entry structs.
 const PNG_ENTRY_OVERHEAD_BYTES: u64 = 112;
 
+/// Structural validity of a pre-IDAT text chunk payload, mirroring
+/// vendored png's `split_keyword`/`parse_text`/`parse_ztxt`/
+/// `parse_itxt` + `*Chunk::decode` gates (whose format errors the
+/// decoder benignly ignores for ancillary chunks, retaining no text):
+/// keyword NUL with length 1..=79, zTXt method byte 0, iTXt
+/// compression flag 0/1 with method 0 when compressed plus the
+/// language-tag and translated-keyword NUL separators (language tag
+/// ASCII). `Unknown` means the declared chunk extends past the
+/// available stream before validity could be decided — the caller
+/// then keeps the full fail-closed charge.
+#[derive(Clone, Copy, PartialEq)]
+enum PngTextValidity {
+    Valid,
+    Invalid,
+    Unknown,
+}
+
+#[allow(unused_assignments)]
+fn png_text_chunk_validity<R: BufRead + Seek>(
+    reader: &mut R,
+    payload_abs: u64,
+    chunk_len: u64,
+    ty: &[u8],
+) -> PngTextValidity {
+    #[derive(Clone, Copy)]
+    enum ByteOutcome {
+        Byte(u8),
+        ChunkEnded,
+        Truncated,
+    }
+    #[derive(Clone, Copy)]
+    enum ScanOutcome {
+        Found(bool),
+        Ended,
+        Truncated,
+    }
+    if reader.seek(SeekFrom::Start(payload_abs)).is_err() {
+        return PngTextValidity::Unknown;
+    }
+    let mut remaining = chunk_len;
+    macro_rules! next_byte {
+        () => {{
+            if remaining == 0 {
+                ByteOutcome::ChunkEnded
+            } else {
+                let mut b = [0u8; 1];
+                match reader.read_exact(&mut b) {
+                    Ok(()) => {
+                        remaining -= 1;
+                        ByteOutcome::Byte(b[0])
+                    }
+                    Err(_) => ByteOutcome::Truncated,
+                }
+            }
+        }};
+    }
+    macro_rules! scan_to_nul {
+        ($check_ascii:expr) => {{
+            let mut ascii = true;
+            let mut outcome = ScanOutcome::Ended;
+            loop {
+                if remaining == 0 {
+                    outcome = ScanOutcome::Ended;
+                    break;
+                }
+                let want = remaining.min(8192) as usize;
+                let mut buf = [0u8; 8192];
+                if reader.read_exact(&mut buf[..want]).is_err() {
+                    outcome = ScanOutcome::Truncated;
+                    break;
+                }
+                remaining -= want as u64;
+                if let Some(pos) = buf[..want].iter().position(|&b| b == 0) {
+                    if $check_ascii {
+                        ascii = buf[..pos].iter().all(|&b| b < 128);
+                    }
+                    let extra = (want - pos - 1) as i64;
+                    if extra > 0 {
+                        if reader.seek(SeekFrom::Current(-extra)).is_err() {
+                            outcome = ScanOutcome::Truncated;
+                            break;
+                        }
+                        remaining += extra as u64;
+                    }
+                    outcome = ScanOutcome::Found(ascii);
+                    break;
+                }
+            }
+            outcome
+        }};
+    }
+    // Keyword: first NUL at length 1..=79 (`split_keyword`).
+    let mut keyword_done = false;
+    for i in 0..80u64 {
+        match next_byte!() {
+            ByteOutcome::ChunkEnded => return PngTextValidity::Invalid,
+            ByteOutcome::Truncated => return PngTextValidity::Unknown,
+            ByteOutcome::Byte(0) => {
+                if i == 0 {
+                    return PngTextValidity::Invalid;
+                }
+                keyword_done = true;
+                break;
+            }
+            ByteOutcome::Byte(_) => {
+                if i == 79 {
+                    return PngTextValidity::Invalid;
+                }
+            }
+        }
+    }
+    if !keyword_done {
+        return PngTextValidity::Invalid;
+    }
+    match ty {
+        b"tEXt" => PngTextValidity::Valid,
+        b"zTXt" => match next_byte!() {
+            ByteOutcome::ChunkEnded => PngTextValidity::Invalid,
+            ByteOutcome::Truncated => PngTextValidity::Unknown,
+            ByteOutcome::Byte(0) => PngTextValidity::Valid,
+            ByteOutcome::Byte(_) => PngTextValidity::Invalid,
+        },
+        b"iTXt" => {
+            let flag = match next_byte!() {
+                ByteOutcome::ChunkEnded => return PngTextValidity::Invalid,
+                ByteOutcome::Truncated => return PngTextValidity::Unknown,
+                ByteOutcome::Byte(b @ (0 | 1)) => b,
+                ByteOutcome::Byte(_) => return PngTextValidity::Invalid,
+            };
+            match next_byte!() {
+                ByteOutcome::ChunkEnded => return PngTextValidity::Invalid,
+                ByteOutcome::Truncated => return PngTextValidity::Unknown,
+                ByteOutcome::Byte(m) => {
+                    if flag == 1 && m != 0 {
+                        return PngTextValidity::Invalid;
+                    }
+                }
+            }
+            match scan_to_nul!(true) {
+                ScanOutcome::Found(true) => {}
+                ScanOutcome::Found(false) => return PngTextValidity::Invalid,
+                ScanOutcome::Ended => return PngTextValidity::Invalid,
+                ScanOutcome::Truncated => return PngTextValidity::Unknown,
+            }
+            match scan_to_nul!(false) {
+                ScanOutcome::Found(_) => PngTextValidity::Valid,
+                ScanOutcome::Ended => PngTextValidity::Invalid,
+                ScanOutcome::Truncated => PngTextValidity::Unknown,
+            }
+        }
+        _ => PngTextValidity::Valid,
+    }
+}
+
 /// Retained-size bound for the PNG decoder's ancillary handling, counting
 /// only PRE-IDAT chunks (the decoder reads those while reading its header;
 /// an `iCCP` after IDAT is a format error it rejects, and header-bound
@@ -304,6 +458,9 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
     // peak — measuring/inflating it too would double-charge a large
     // profile the decoder discards and falsely reject the image.
     let mut seen_iccp = false;
+    // png's `parse_exif` accepts only the FIRST eXIf chunk (a duplicate
+    // is a benign DuplicateChunk error, never cloned/retained).
+    let mut seen_exif = false;
     for _ in 0..(1 << 20) {
         if stream_len_rel.is_some_and(|len| rel.saturating_add(8) > len) {
             return bound.min(MAX_DECODE_BYTES);
@@ -362,41 +519,68 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 }
             }
             b"zTXt" | b"iTXt" => {
-                // Raw chunk buffer growth peak + the retained compressed
-                // copy (`to_vec`, exact length) + keyword/string
-                // capacities (next-pow2 bound) + entry overhead.
-                if charge(
-                    &mut bound,
+                // Structurally invalid text (bad keyword/NUL, zTXt
+                // method, iTXt flag/method/separators) is benignly
+                // rejected by png before retention: compressed chunk
+                // buffer growth peak only. Otherwise: raw chunk buffer
+                // growth peak + the retained compressed copy (`to_vec`,
+                // exact length) + keyword/string capacities
+                // (next-pow2 bound) + entry overhead.
+                let validity = png_text_chunk_validity(
+                    reader,
+                    start.saturating_add(rel).saturating_add(8),
+                    chunk_len,
+                    ty,
+                );
+                let extra = if validity == PngTextValidity::Invalid {
+                    png_growth_peak(chunk_len)
+                } else {
                     png_growth_peak(chunk_len)
                         .saturating_add(chunk_len)
                         .saturating_add(png_capacity_bound(chunk_len))
-                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
-                ) {
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
+                };
+                if charge(&mut bound, extra) {
                     return MAX_DECODE_BYTES;
                 }
             }
             b"tEXt" => {
-                // Raw chunk buffer growth peak + the retained Latin-1
-                // `String` (up to 2 B/byte expanded, doubling-growth
-                // peak on the expanded length) + entry overhead.
-                if charge(
-                    &mut bound,
+                // Invalid keyword/NUL: compressed growth peak only
+                // (see the zTXt/iTXt arm). Otherwise raw chunk buffer
+                // growth peak + the retained Latin-1 `String` (up to
+                // 2 B/byte expanded, doubling-growth peak on the
+                // expanded length) + entry overhead.
+                let validity = png_text_chunk_validity(
+                    reader,
+                    start.saturating_add(rel).saturating_add(8),
+                    chunk_len,
+                    ty,
+                );
+                let extra = if validity == PngTextValidity::Invalid {
+                    png_growth_peak(chunk_len)
+                } else {
                     png_growth_peak(chunk_len)
                         .saturating_add(png_growth_peak(chunk_len.saturating_mul(2)))
-                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
-                ) {
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
+                };
+                if charge(&mut bound, extra) {
                     return MAX_DECODE_BYTES;
                 }
             }
             b"eXIf" => {
-                // Raw chunk buffer growth peak + cloned retained copy
-                // (exact length) + entry overhead.
-                if charge(
-                    &mut bound,
+                // First eXIf only: raw chunk buffer growth peak +
+                // cloned retained copy (exact length) + entry
+                // overhead. Duplicates are benignly rejected
+                // pre-clone: compressed growth peak only.
+                let extra = if seen_exif {
+                    png_growth_peak(chunk_len)
+                } else {
+                    seen_exif = true;
                     png_growth_peak(chunk_len)
                         .saturating_add(chunk_len)
-                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
-                ) {
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
+                };
+                if charge(&mut bound, extra) {
                     return MAX_DECODE_BYTES;
                 }
             }
@@ -1539,18 +1723,19 @@ fn jpeg_exif_orientation<R: BufRead + Seek>(
         if u16_at(&entry[0..2]) != 0x0112 {
             continue;
         }
-        // SHORT (3) count-1 values sit in the first two value bytes;
-        // LONG (4) in all four. Anything else is not an orientation.
-        let value = match u16_at(&entry[2..4]) {
-            3 => u32::from(u16_at(&entry[8..10])),
-            4 => u32_at(&entry[8..12]),
-            _ => return None,
-        };
-        return if (1..=8).contains(&value) {
-            Some(value as u8)
-        } else {
-            None
-        };
+        // Only SHORT (format 3) count-1 entries are an orientation
+        // (mirroring `Orientation::from_exif_chunk_inner` in the image
+        // crate, which zune's retained EXIF chunk feeds): the value
+        // sits in the first two value bytes. Any other format/count
+        // is not an orientation entry — keep scanning later entries.
+        if u16_at(&entry[2..4]) == 3 && u32_at(&entry[4..8]) == 1 {
+            let value = u32::from(u16_at(&entry[8..10]));
+            return if (1..=8).contains(&value) {
+                Some(value as u8)
+            } else {
+                None
+            };
+        }
     }
     None
 }
@@ -1588,6 +1773,16 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         sof_num_components: usize,
         sof_sampling: Vec<(u32, u32)>,
         orientation: Option<u8>,
+        // A malformed or duplicate SOF0/1/2 (zune rejects it): sticky —
+        // no dims are recorded from it or any later SOF.
+        sof_rejected: bool,
+        // Retained-entry counts for zune's per-segment Vec pushes
+        // (ICC chunks, gain-map infos, Extended-XMP segments): their
+        // outer Vecs grow by doubling, charged capacity-bound at the
+        // end of the prescan.
+        icc_entries: u64,
+        gainmap_entries: u64,
+        ext_xmp_entries: u64,
     }
     const EXT_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
     const HDR_META_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
@@ -1743,7 +1938,13 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             }
             match marker {
                 0xE1 => {
-                    if acc.orientation.is_none() && peek.starts_with(b"Exif\0\0") {
+                    // Orientation comes from the LAST pre-SOS Exif APP1
+                    // (zune overwrites `exif_data` per header APP1, and
+                    // the image crate derives orientation from that
+                    // final chunk): a later Exif segment replaces an
+                    // earlier orientation even when it yields none.
+                    // Inter-scan APP1 segments never contribute.
+                    if !acc.saw_sos && payload_len > 6 && peek.starts_with(b"Exif\0\0") {
                         acc.orientation = jpeg_exif_orientation(reader, payload_start, payload_len);
                     }
                     acc.info.header_metadata_bytes = acc
@@ -1755,13 +1956,29 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                             acc.info.header_metadata_bytes.saturating_add(
                                 payload_len.saturating_sub(EXT_XMP_PREFIX.len() as u64),
                             );
+                        // zune pushes an ExtendedXmpSegment only with a
+                        // full 40-byte segment header (guid+total+offset)
+                        // after the prefix.
+                        if payload_len.saturating_sub(EXT_XMP_PREFIX.len() as u64) >= 40 {
+                            acc.ext_xmp_entries = acc.ext_xmp_entries.saturating_add(1);
+                        }
                     }
                 }
                 0xE2 => {
                     let extra = if peek.starts_with(b"ICC_PROFILE\0") {
-                        payload_len.saturating_sub(14)
+                        let extra = payload_len.saturating_sub(14);
+                        if extra > 0 {
+                            acc.icc_entries = acc.icc_entries.saturating_add(1);
+                        }
+                        extra
                     } else if peek.starts_with(HDR_META_PREFIX) {
-                        payload_len.saturating_sub(HDR_META_PREFIX.len() as u64)
+                        let extra = payload_len.saturating_sub(HDR_META_PREFIX.len() as u64);
+                        // zune pushes a GainMapInfo only for a 4-byte
+                        // versions-only remainder or longer.
+                        if extra >= 4 {
+                            acc.gainmap_entries = acc.gainmap_entries.saturating_add(1);
+                        }
+                        extra
                     } else if peek.starts_with(b"MPF\0") {
                         payload_len.saturating_sub(4)
                     } else {
@@ -1783,38 +2000,70 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                 }
                 _ => {}
             }
-            if matches!(marker, 0xC0 | 0xC1 | 0xC2) && acc.sof_marker.is_none() {
+            if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
                 // SOF payload: precision(1) height(2 BE) width(2 BE)
                 // num_components(1), then per component id/sampling/qt.
                 // Only SOF0/SOF1/SOF2 record a frame in zune: an earlier
                 // fake SOF3.. segment must not shadow the real SOF2 dims
-                // or its coefficient charge.
-                if seg_len < 7 {
-                    return Some(acc);
+                // or its coefficient charge. The recorded frame is
+                // validated the way zune's `parse_frame_header` +
+                // `Components::from` validate it, so the oversized
+                // prescan path cannot answer dims from a frame the
+                // decoder itself would reject: precision == 8, nonzero
+                // dims, 1 <= num_components <= 4, seg_len ==
+                // 8 + 3*num_components, horizontal sampling a power of
+                // two <= 4, vertical sampling in 1..=4, quantization
+                // table < 4 — and no second SOF (zune's `seen_sof`).
+                if acc.sof_marker.is_some() {
+                    acc.sof_rejected = true;
+                } else if !acc.sof_rejected {
+                    if seg_len < 7 {
+                        return Some(acc);
+                    }
+                    reader.seek(SeekFrom::Start(payload_start)).ok()?;
+                    let mut sof = [0u8; 6];
+                    if reader.read_exact(&mut sof).is_err() {
+                        return Some(acc);
+                    }
+                    let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
+                    let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+                    let num_components = sof[5] as usize;
+                    let header_valid = sof[0] == 8
+                        && width > 0
+                        && height > 0
+                        && (1..=4).contains(&num_components)
+                        && seg_len == 8 + 3 * num_components as u64;
+                    if !header_valid {
+                        acc.sof_rejected = true;
+                    } else {
+                        let want = num_components * 3;
+                        let mut comps = vec![0u8; want];
+                        if reader.read_exact(&mut comps).is_err() {
+                            return Some(acc);
+                        }
+                        let sampling: Vec<(u32, u32)> = comps
+                            .chunks_exact(3)
+                            .map(|c| (u32::from(c[1] >> 4), u32::from(c[1] & 0x0F)))
+                            .collect();
+                        let comps_valid = comps.chunks_exact(3).all(|c| {
+                            let hs = u32::from(c[1] >> 4);
+                            let vs = u32::from(c[1] & 0x0F);
+                            matches!(hs, 1 | 2 | 4) && (1..=4).contains(&vs) && c[2] < 4
+                        });
+                        if !comps_valid {
+                            acc.sof_rejected = true;
+                        } else {
+                            if marker == 0xC2 {
+                                acc.info.coeff_bytes =
+                                    progressive_coeff_bytes(width, height, &sampling);
+                            }
+                            acc.sof_sampling = sampling;
+                            acc.sof_marker = Some(marker);
+                            acc.sof_num_components = num_components;
+                            acc.info.dims = Some((width, height));
+                        }
+                    }
                 }
-                reader.seek(SeekFrom::Start(payload_start)).ok()?;
-                let mut sof = [0u8; 6];
-                if reader.read_exact(&mut sof).is_err() {
-                    return Some(acc);
-                }
-                let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
-                let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
-                let num_components = sof[5] as usize;
-                let want = (num_components * 3).min(payload_len.saturating_sub(6) as usize);
-                let mut comps = vec![0u8; want];
-                if reader.read_exact(&mut comps).is_ok() {
-                    acc.sof_sampling = comps
-                        .chunks_exact(3)
-                        .map(|c| (u32::from(c[1] >> 4), u32::from(c[1] & 0x0F)))
-                        .collect();
-                }
-                if marker == 0xC2 {
-                    acc.info.coeff_bytes =
-                        progressive_coeff_bytes(width, height, &acc.sof_sampling);
-                }
-                acc.sof_marker = Some(marker);
-                acc.sof_num_components = num_components;
-                acc.info.dims = Some((width, height));
             }
             // Skip this segment's payload by seek (bounded header read).
             if reader
@@ -1844,7 +2093,21 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
     .unwrap_or_default();
     let _ = reader.seek(SeekFrom::Start(start));
     let mut info = acc.info;
-    info.num_components = acc.sof_num_components;
+    // Per-entry overhead for zune's doubling entry Vecs (ICCChunk /
+    // GainMapInfo / ExtendedXmpSegment pushes), capacity-bound per Vec
+    // like the png iTXt Vec charge: `png_capacity_bound(count)` slots
+    // at the per-entry overhead floor.
+    for entries in [acc.icc_entries, acc.gainmap_entries, acc.ext_xmp_entries] {
+        info.header_metadata_bytes = info
+            .header_metadata_bytes
+            .saturating_add(png_capacity_bound(entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
+    }
+    if acc.sof_rejected {
+        info.dims = None;
+        info.num_components = 0;
+    } else {
+        info.num_components = acc.sof_num_components;
+    }
     info.orientation = acc.orientation.unwrap_or(1);
     if !acc.finished {
         // Segment/scan budget exhausted (or the walk broke down) before
@@ -2673,7 +2936,9 @@ mod tests {
         png.extend(png_chunk(b"IHDR", &[0u8; 13]));
         png.extend(png_chunk(b"iCCP", &iccp_data));
         png.extend(png_chunk(b"zTXt", &ztxt_data));
-        png.extend(png_chunk(b"tEXt", &vec![b'a'; 1000]));
+        let mut text_data = b"k\0".to_vec();
+        text_data.extend_from_slice(&vec![b'a'; 998]);
+        png.extend(png_chunk(b"tEXt", &text_data));
         png.extend(png_chunk(b"eXIf", &vec![b'b'; 2000]));
         png.extend(png_chunk(b"IDAT", &[]));
         // Post-IDAT chunks are not counted (the walk stops at IDAT).
@@ -2984,8 +3249,9 @@ mod tests {
         assert_eq!(info.dims, Some((800, 800)));
         // Y: 100x100 blocks; Cb/Cr: 50x50 each -> 15000 blocks * 128 B.
         assert_eq!(info.coeff_bytes, 15_000 * 128);
-        // APP1 XMP copy 1000 B + APP2 ICC copy 2000 B + APP13 IPTC copy 500 B.
-        assert_eq!(info.header_metadata_bytes, 3500);
+        // APP1 XMP copy 1000 B + APP2 ICC copy 2000 B + APP13 IPTC copy
+        // 500 B + one capacity-bound ICC entry overhead (112 B).
+        assert_eq!(info.header_metadata_bytes, 3500 + PNG_ENTRY_OVERHEAD_BYTES);
         // Baseline SOF0 with a FULL first scan (SOS Ns=3 = frame
         // components) charges no coefficients.
         let mut baseline = jpeg.clone();
@@ -3080,7 +3346,12 @@ mod tests {
         prog.extend_from_slice(&[0xFF, 0xD9]);
         let info = jpeg_prescan(&mut Cursor::new(&prog), 0);
         assert_eq!(info.dims, Some((800, 800)));
-        assert_eq!(info.header_metadata_bytes, 500 + 2 * 300);
+        // One ICC entry + one Extended-XMP entry: capacity-bound
+        // per-entry overhead (112 B each) on top of the copies.
+        assert_eq!(
+            info.header_metadata_bytes,
+            500 + 2 * 300 + 2 * PNG_ENTRY_OVERHEAD_BYTES
+        );
         // Baseline: same walk after its single SOS (advance_to_next_sos
         // restart): the inter-scan APP2 is counted too.
         let mut base = vec![0xFF, 0xD8];
@@ -3092,7 +3363,7 @@ mod tests {
         let info = jpeg_prescan(&mut Cursor::new(&base), 0);
         assert_eq!(info.dims, Some((800, 800)));
         assert_eq!(info.coeff_bytes, 0);
-        assert_eq!(info.header_metadata_bytes, 700);
+        assert_eq!(info.header_metadata_bytes, 700 + PNG_ENTRY_OVERHEAD_BYTES);
     }
 
     #[test]

@@ -683,6 +683,14 @@ describe('Displays: clone to all displays and lock screen', () => {
       // once trusted. The trust prompt + fingerprint binding above are the
       // real MonitorsView/store path; only the final DISPLAY-2 landing is
       // simulated at the store seam (exactly what a landed apply writes).
+      // Round-28 #10: the simulated landing must not bypass the gate
+      // silently — capture the reviewed fingerprint and spy the IPC seam
+      // so the asserts after the click prove the REAL trust path ran
+      // (application_set_trusted bound to that fingerprint, and
+      // application_is_trusted true afterwards).
+      const reviewedFingerprint = await invoke<string>('application_fingerprint', { wallpaperId: APP });
+      const trustInternals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+      const invokeSpy = vi.spyOn(trustInternals, 'invoke');
       const landingApply = vi.fn(async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
         if (monitorId === 'DISPLAY-2' && source.kind === 'workshop' && source.wallpaperId === APP) {
           useAppStore.setState((state) => ({
@@ -699,6 +707,18 @@ describe('Displays: clone to all displays and lock screen', () => {
       await waitFor(() => expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource)
         .toEqual({ kind: 'workshop', wallpaperId: APP }));
       expect(await screen.findByText(/Showing Desktop Aquarium \(EXE\) on all displays/)).toBeTruthy();
+      // Round-28 #10: the trust gate really ran despite the simulated
+      // landing — exactly one set_trusted bound to the reviewed
+      // fingerprint, and the backend now reports the wallpaper trusted.
+      try {
+        const setTrustedCalls = invokeSpy.mock.calls.filter(([cmd]) => cmd === 'application_set_trusted');
+        expect(setTrustedCalls).toHaveLength(1);
+        expect(setTrustedCalls[0][1]).toEqual({ wallpaperId: APP, expectedFingerprint: reviewedFingerprint });
+        expect(invokeSpy.mock.calls.filter(([cmd]) => cmd === 'application_is_trusted').length).toBeGreaterThanOrEqual(1);
+      } finally {
+        invokeSpy.mockRestore();
+      }
+      await expect(invoke<boolean>('application_is_trusted', { wallpaperId: APP })).resolves.toBe(true);
     } finally {
       await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
       await act(async () => { await realApply('DISPLAY-1', before1); });
@@ -889,10 +909,19 @@ describe('Settings: backup & restore', () => {
     const downloads: string[] = [];
     const real = useAppStore.getState().downloadWorkshopItem;
     useAppStore.setState({ downloadWorkshopItem: async (id, source) => { downloads.push(id); return real(id, source); } });
+    // Round-28 #11: EXACT summary counts (playlists, favorites AND
+    // wallpapers), computed from the shared backend immediately before
+    // the restore — the \d+ regexes passed any numbers at all, favorites
+    // included in the count or not. The mock's backup_import reports
+    // playlists.length / isFavorite-count / wallpapers.length verbatim.
+    const wallpapersBeforeRestore = await invoke<Array<{ isFavorite: boolean }>>('library_list_wallpapers');
+    const playlistsBeforeRestore = await invoke<unknown[]>('playlist_list');
+    const favoritesBeforeRestore = wallpapersBeforeRestore.filter((w) => w.isFavorite).length;
+    const expectedRestoreSummary = `Restored settings, ${playlistsBeforeRestore.length} ${playlistsBeforeRestore.length === 1 ? 'playlist' : 'playlists'}, ${favoritesBeforeRestore} ${favoritesBeforeRestore === 1 ? 'favorite' : 'favorites'} and ${wallpapersBeforeRestore.length} ${wallpapersBeforeRestore.length === 1 ? 'wallpaper' : 'wallpapers'}.`;
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
     const summary = await screen.findByText(/Restored settings, \d+ playlists?/);
-    expect(summary.textContent).toMatch(/\d+ wallpapers?/);
+    expect(summary.textContent).toBe(expectedRestoreSummary);
     try {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download missing (2)' })); });
       expect(downloads).toEqual(['3800000001', '3800000002']);
@@ -1210,15 +1239,22 @@ describe('Photography page', () => {
     await goto('Photography', /^Ian Truong Photography$/);
     expect(screen.getByRole('button', { name: /Clear watch history/ })).toBeTruthy();
     expect(screen.queryByText(/API requests/)).toBeNull();
-    const bytesBefore = useAppStore.getState().photoStatus!.cachedBytes;
+    let bytesBefore = useAppStore.getState().photoStatus!.cachedBytes;
     const queueLengthBefore = useAppStore.getState().photoStatus!.unusedQueue.length;
     expect(bytesBefore).toBeGreaterThan(0);
     let clearedBytes = bytesBefore;
     // Clear cache is disabled while a refill is in flight (isRefilling):
     // clicking through that window is a silent no-op, so wait for the
     // ENABLED button before each click (subset/shuffle runs race refills).
+    // Round-28 #12: RE-CAPTURE bytesBefore after the wait, immediately
+    // before the click — a refill landing during the wait changes
+    // cachedBytes, and the Cancel assert below (bytes unchanged by the
+    // cancelled dialog) must compare against the post-wait baseline,
+    // not the stale pre-wait capture that broke in subset runs.
     const clickClearCacheWhenEnabled = async () => {
       await waitFor(() => expect((screen.getByRole('button', { name: /Clear cache/ }) as HTMLButtonElement).disabled).toBe(false), { timeout: 5000 });
+      bytesBefore = useAppStore.getState().photoStatus!.cachedBytes;
+      clearedBytes = bytesBefore;
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
     };
     try {

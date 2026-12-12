@@ -41,10 +41,11 @@ impl std::error::Error for JsonError {}
 impl Value {
     /// Parses a complete JSON document (trailing whitespace allowed).
     pub fn parse(src: &str) -> Result<Value, JsonError> {
-        // A leading UTF-8 BOM (common in WE effect/material/particle
-        // files) is stripped here so every `from_json_str` entry point
-        // accepts it, mirroring the scene lenient path.
-        let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+        // Leading UTF-8 BOMs (common in WE effect/material/particle
+        // files) are stripped here so every `from_json_str` entry point
+        // accepts them, mirroring the scene lenient path. Repeated BOMs
+        // strip too (`trim_start_matches`), unbounded like we-formats.
+        let src = src.trim_start_matches('\u{FEFF}');
         let mut p = Parser {
             bytes: src.as_bytes(),
             pos: 0,
@@ -69,7 +70,7 @@ impl Value {
     /// silently falling back to defaults over one BOM or one huge
     /// scalar.
     pub fn parse_scene_lenient(src: &str) -> Result<Value, JsonError> {
-        let text = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+        let text = src.trim_start_matches('\u{FEFF}');
         match Self::parse(text) {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -481,7 +482,16 @@ fn salvage_top_level_members(json: &str) -> Option<Value> {
         // was dropped despite fitting the assembled document. The
         // assembled document adds one level (the outer object) over
         // the value's own nesting.
-        let probe_ok = Value::parse(&clean_raw).is_ok()
+        //
+        // The probe verdict must match the assembled form for BOMs:
+        // `Value::parse` strips a leading FEFF standalone, but
+        // assembled mid-document a BOM is not JSON whitespace and the
+        // assembled parse fails — keeping such a member verbatim lost
+        // every sibling (`salvage … None`), not just this member.
+        // Reject BOM-prefixed spans here so only that member drops.
+        let probe_ok = !clean_raw.starts_with('\u{FEFF}')
+            && !clean_key.starts_with('\u{FEFF}')
+            && Value::parse(&clean_raw).is_ok()
             && Value::parse(&clean_key).is_ok()
             && json_value_depth(&clean_raw) + 1 <= MAX_DEPTH;
         if probe_ok {

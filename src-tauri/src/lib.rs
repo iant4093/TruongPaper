@@ -282,21 +282,22 @@ pub fn tray_reopenable() -> bool {
 }
 
 /// A critical startup step failed: log it, show it to the user (release GUI builds have no
-/// console to print to), then exit the process directly. Never return an `Err` for the
-/// setup hook to propagate: Tauri 2.12.5 panics on a setup-hook `Err` in its Ready
+/// console to print to), then exit the process with a nonzero code. Never return an `Err`
+/// for the setup hook to propagate: Tauri 2.12.5 panics on a setup-hook `Err` in its Ready
 /// handler, so the `Builder::build` exit(1) path in [`run`] never sees these failures
 /// and the user gets a panic after the dialog instead of a clean nonzero exit.
-fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) -> ! {
+///
+/// This runs inside the setup hook, which Tauri invokes from its Ready handler on the
+/// main/event-loop thread — the very loop that must dispatch the dialog show
+/// (`run_on_main_thread` queues there). The setup thread therefore must NOT wait for
+/// the dialog (no join, no blocking show): parking it would deadlock against a main
+/// loop its own thread is blocking. Instead this spawns a dedicated dialog thread and
+/// returns immediately; `setup_app` early-returns `Ok(())` so Tauri proceeds into its
+/// event loop, which dispatches the queued show. The dialog thread sleeps a short
+/// grace so the queued show is presented, then exits the process with code 1.
+fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) {
     tracing::error!("startup failed while {what}: {err}");
     eprintln!("TruongPaper could not start ({what}): {err}");
-    // Show the dialog off the setup/main thread: this runs inside the setup
-    // hook, and the macOS sheet behind `blocking_show` needs the main thread's
-    // runloop to service it — parking that thread in the blocking show waits
-    // for a dialog its own runloop can never present, so a critical startup
-    // failure would hang forever instead of informing the user. A dedicated
-    // thread owns the dialog and exits the process once it is dismissed; this
-    // thread only joins it (which returns only if the dialog thread panics or
-    // cannot be spawned) and then exits, preserving show-then-exit semantics.
     let handle = app.handle().clone();
     let what = what.to_string();
     let err = err.to_string();
@@ -305,20 +306,33 @@ fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) -> ! 
         .spawn(move || {
             {
                 use tauri_plugin_dialog::DialogExt;
-                let _ = handle
+                // Non-blocking show: queues the dialog onto the main loop and
+                // returns at once. Setup has already returned by the time the
+                // loop runs, so the queued show dispatches normally.
+                handle
                     .dialog()
                     .message(format!(
                         "TruongPaper could not start because it could not {what}:\n\n{err}\n\nPlease free up space / check permissions for its data folder, then try again."
                     ))
                     .title("TruongPaper")
-                    .blocking_show();
+                    .show(|_| {});
             }
+            // Short grace for the main loop to dispatch/present the queued
+            // dialog, then exit: startup failed critically, so the process
+            // must not linger in its half-initialized state.
+            std::thread::sleep(std::time::Duration::from_millis(2_000));
             std::process::exit(1);
         });
-    if let Ok(dialog_thread) = spawned {
-        let _ = dialog_thread.join();
+    match spawned {
+        Ok(dialog_thread) => {
+            // Detach: dropping the handle lets the dialog thread run (and
+            // exit the process) while setup returns and the event loop runs.
+            drop(dialog_thread);
+        }
+        // No dialog thread could be spawned: exit directly rather than
+        // proceeding half-initialized with nothing to end the process.
+        Err(_) => std::process::exit(1),
     }
-    std::process::exit(1);
 }
 
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -334,12 +348,28 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // the tray setup below). Installing this before tray creation would strand a
     // tray-less process with no visible window when tray creation fails.
     register_bundled_core_assets(app);
-    let (app_data_dir, moved_from) =
-        data_dir(app).unwrap_or_else(|e| startup_fail(app, "find its data folder", e));
-    std::fs::create_dir_all(&app_data_dir)
-        .unwrap_or_else(|e| startup_fail(app, "create its data folder", e));
-    let conn = truongpaper_core::open_and_initialize_db(&app_data_dir.join(DB_FILE_NAME))
-        .unwrap_or_else(|e| startup_fail(app, "open its database", e));
+    // On a critical failure `startup_fail` spawns the dialog thread and returns
+    // (never joins/blocks this main-loop setup thread); returning `Ok(())` here
+    // lets Tauri enter its event loop so the queued dialog dispatches, and the
+    // dialog thread exits the process. Propagating an `Err` would panic instead.
+    let (app_data_dir, moved_from) = match data_dir(app) {
+        Ok(dirs) => dirs,
+        Err(err) => {
+            startup_fail(app, "find its data folder", err);
+            return Ok(());
+        }
+    };
+    if let Err(err) = std::fs::create_dir_all(&app_data_dir) {
+        startup_fail(app, "create its data folder", err);
+        return Ok(());
+    }
+    let conn = match truongpaper_core::open_and_initialize_db(&app_data_dir.join(DB_FILE_NAME)) {
+        Ok(conn) => conn,
+        Err(err) => {
+            startup_fail(app, "open its database", err);
+            return Ok(());
+        }
+    };
     if let Some(old) = &moved_from {
         match data_dir::rewrite_moved_paths(&conn, old, &app_data_dir) {
             Ok(n) => tracing::info!(
@@ -384,8 +414,14 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 attempt.stop()
             }
         }))
-        .build()
-        .unwrap_or_else(|e| startup_fail(app, "build its HTTP client", e));
+        .build();
+    let http = match http {
+        Ok(client) => client,
+        Err(err) => {
+            startup_fail(app, "build its HTTP client", err);
+            return Ok(());
+        }
+    };
     clock.mark("http client ready");
 
     let state = AppState::new(conn, app_data_dir.clone(), http.clone());

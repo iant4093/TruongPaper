@@ -431,11 +431,34 @@ describe('Main studio window', () => {
     const display2WasFavorite = beforeDisplay2
       ? (useAppStore.getState().photoStatus!.favoritePhotos ?? []).some((fav) => fav.id === beforeDisplay2.id)
       : false;
+    // Round-28 #1: DISPLAY-2's ORIGINAL source, captured before this leg
+    // seeds it as photo_api (below) so a dropped-monitorId rotate-all
+    // regression would actually move it — with DISPLAY-2 left on its
+    // seeded workshop source the unchanged pin was vacuous (rotate-all
+    // only targets photo_api monitors). finally restores this source.
+    const display2SourceBefore = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource;
+    const display2SourceBeforeCopy = display2SourceBefore ? { ...display2SourceBefore } : undefined;
     // The favorite + rotation this test performs hit the shared preview
     // backend: whatever failed below, finally restores the photo's
     // original favorite flag, puts it back on screen, and restores the
     // other cleared favorites, so later tests see the seed state.
     try {
+    // Round-28 #1: seed DISPLAY-2 as a photo_api monitor in the BACKEND
+    // (local-only setState would leave rotate-all's backend target list
+    // untouched and the pin vacuous again), then capture its seeded
+    // on-screen photo — the unchanged assert below keys on this id and
+    // on the backend source kind, so a seeding failure fails loudly
+    // instead of passing silently.
+    await act(async () => {
+      await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'photo_api' });
+    });
+    await vi.waitFor(async () => {
+      const backendMonitors = await invoke<Array<{ monitorId: string; activeSource: { kind: string } }>>('monitors_list');
+      expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource.kind).toBe('photo_api');
+    });
+    const seededDisplay2 = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2'];
+    expect(seededDisplay2).toBeTruthy();
+    const seededDisplay2Id = seededDisplay2!.id;
     await act(async () => {
       // Clear any pre-existing sample favorites first: the shared preview
       // backend persists across tests in this file, and leftover favorites
@@ -484,10 +507,11 @@ describe('Main studio window', () => {
     await act(async () => { fireEvent.click(within(document.querySelector('.view-content') as HTMLElement).getByRole('button', { name: 'Next photo' })); });
     expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).not.toBe(before.id);
     // DISPLAY-2 unchanged by DISPLAY-1's Next (a rotate-all regression
-    // would move both and pass the DISPLAY-1-only pin above).
-    if (beforeDisplay2) {
-      expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(beforeDisplay2.id);
-    }
+    // would move both and pass the DISPLAY-1-only pin above). Seeded
+    // photo_api above, so rotate-all WOULD have moved it: assert the
+    // seeded source kind and photo id unconditionally (round-28 #1).
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource.kind).toBe('photo_api');
+    expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(seededDisplay2Id);
     } finally {
       await act(async () => {
         // Re-apply the pre-test photo (it must still be a favorite to apply),
@@ -496,12 +520,26 @@ describe('Main studio window', () => {
         await invoke('photo_set_favorite', { photoId: before.id, favorite: true }).catch(() => {});
         await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: before.id }).catch(() => {});
         await invoke('photo_set_favorite', { photoId: before.id, favorite: beforeWasFavorite }).catch(() => {});
-        // Restore DISPLAY-2 too (round-27 #6): same favorite→apply→
-        // restore-flag sequence, each step guarded independently.
-        if (beforeDisplay2) {
-          await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: true }).catch(() => {});
-          await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-2', photoId: beforeDisplay2.id }).catch(() => {});
-          await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: display2WasFavorite }).catch(() => {});
+        // Restore DISPLAY-2 too (round-27 #6, adjusted round-28 #1 for
+        // the photo_api seeding): when its ORIGINAL source was photo_api,
+        // the same favorite→apply→restore-flag sequence puts its original
+        // photo back. When it was NOT (the seeded case here), applying a
+        // favorite would flip its source back to photo_api — so restore
+        // only the favorite flag, then restore the original source via
+        // the real apply path (each step guarded independently).
+        if (display2SourceBeforeCopy?.kind === 'photo_api') {
+          if (beforeDisplay2) {
+            await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: true }).catch(() => {});
+            await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-2', photoId: beforeDisplay2.id }).catch(() => {});
+            await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: display2WasFavorite }).catch(() => {});
+          }
+        } else {
+          if (beforeDisplay2) {
+            await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: display2WasFavorite }).catch(() => {});
+          }
+          if (display2SourceBeforeCopy) {
+            await useAppStore.getState().applyMonitorSource('DISPLAY-2', display2SourceBeforeCopy).catch(() => {});
+          }
         }
         // Restore the other favorites cleared at the top of this test, each
         // guarded so one failure cannot skip the rest. (`before` itself is

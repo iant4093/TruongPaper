@@ -1195,6 +1195,14 @@ const PRE_IMPORT_PREFIX: &str = "truongpaper.db.pre-import-";
 /// `keep`: sorting by the embedded stamp alone would delete the fresh snapshot when the
 /// wall clock steps backwards between imports, before the import it protects even runs.
 pub fn prune_backups(dir: &Path, keep: usize, preserve: Option<&Path>) {
+    // A bare relative snapshot filename has an empty parent (""): reading
+    // "" fails silently and snapshots would accumulate in the cwd forever.
+    // "." names that same directory as a real, readable path.
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1254,7 +1262,14 @@ fn vacuum_snapshot_path(dir: &Path, filename: &str) -> Option<PathBuf> {
                 .join(filename),
         );
     }
-    candidates.push(PathBuf::from(filename));
+    // Working-directory fallback, cwd-joined first so the snapshot's parent
+    // is a real directory (`prune_backups` on that parent works), then an
+    // explicit `./` form: a bare relative filename's parent is "" and
+    // pruning "" silently did nothing, accumulating snapshots in the cwd.
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(filename));
+    }
+    candidates.push(PathBuf::from(".").join(filename));
     candidates.into_iter().find(|path| path.to_str().is_some())
 }
 
@@ -1518,10 +1533,14 @@ pub async fn backup_import(
             // A non-UTF-8 app-data path puts the snapshot in the temp
             // fallback directory instead (see `vacuum_snapshot_path`): prune
             // there too, or those snapshots accumulate unbounded.
-            if let Some(snapshot_dir) = snapshot.parent() {
-                if snapshot_dir != dir.as_path() {
-                    prune_backups(snapshot_dir, KEEP_PRE_IMPORT_BACKUPS, Some(&snapshot));
-                }
+            // An empty parent (bare relative snapshot) means "." — pruning
+            // "" would silently fail and accumulate cwd snapshots.
+            let snapshot_dir = snapshot
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            if snapshot_dir != dir.as_path() {
+                prune_backups(snapshot_dir, KEEP_PRE_IMPORT_BACKUPS, Some(&snapshot));
             }
             apply_backup_atomic(&conn, &backup)
         })
@@ -1945,6 +1964,13 @@ mod tests {
             path.parent(),
             Some(bad_dir.as_path()),
             "a non-UTF-8 app-data dir must not be used verbatim"
+        );
+        // The fallback's parent must be a real directory prune_backups can
+        // read — never the empty parent of a bare relative filename.
+        assert!(
+            path.parent()
+                .is_some_and(|parent| !parent.as_os_str().is_empty()),
+            "fallback snapshot parent must be a real dir, got {path:?}"
         );
     }
 

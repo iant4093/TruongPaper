@@ -1146,11 +1146,22 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
         if let Ok(entries) = fs::read_dir(local_root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let Some(folder) = name
+                // Also enumerate the `.previous.new` temp slot: a crash (or
+                // failed cleanup) mid-swap can strand a copy there, invisible
+                // to the `.previous`-only recovery below. It gets stranded
+                // aside handling, with a validity gate on adoption.
+                let (folder, is_new) = match name
                     .strip_prefix('.')
-                    .and_then(|n| n.strip_suffix(".previous"))
-                else {
-                    continue;
+                    .and_then(|n| n.strip_suffix(".previous.new"))
+                {
+                    Some(f) => (f, true),
+                    None => match name
+                        .strip_prefix('.')
+                        .and_then(|n| n.strip_suffix(".previous"))
+                    {
+                        Some(f) => (f, false),
+                        None => continue,
+                    },
                 };
                 let aside = entry.path();
                 // The folder is filename-derived and untrusted (`..previous`
@@ -1194,24 +1205,35 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     // the broken copy and restore the aside copy. Any
                     // failure keeps the aside copy AND the marker so the
                     // next scan retries the restore instead of discarding
-                    // the only surviving copy.
-                    match remove_entry_tree(&dest) {
-                        Ok(()) => {
-                            if let Err(err) = fs::rename(&aside, &dest) {
+                    // the only surviving copy. A `.previous.new` copy is
+                    // adopted only when it validates — the broken dest is
+                    // not removed for an invalid temp copy.
+                    if is_new && finish(&aside, folder).is_err() {
+                        tracing::warn!(
+                            "keeping stranded previous.new import {} because it is not a valid import and destination {} is broken",
+                            aside.display(),
+                            dest.display()
+                        );
+                        keep_marker = true;
+                    } else {
+                        match remove_entry_tree(&dest) {
+                            Ok(()) => {
+                                if let Err(err) = fs::rename(&aside, &dest) {
+                                    tracing::warn!(
+                                        "could not restore stranded previous import {}: {err}",
+                                        aside.display()
+                                    );
+                                    keep_marker = true;
+                                }
+                            }
+                            Err(err) => {
                                 tracing::warn!(
-                                    "could not restore stranded previous import {}: {err}",
+                                    "could not remove broken destination {} to restore {}: {err}",
+                                    dest.display(),
                                     aside.display()
                                 );
                                 keep_marker = true;
                             }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                "could not remove broken destination {} to restore {}: {err}",
-                                dest.display(),
-                                aside.display()
-                            );
-                            keep_marker = true;
                         }
                     }
                 } else if dest.exists() {
@@ -1225,7 +1247,16 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                         dest.display()
                     );
                 } else if marker_present {
-                    if let Err(err) = fs::rename(&aside, &dest) {
+                    if is_new && finish(&aside, folder).is_err() {
+                        // Adopt a `.previous.new` copy only when it
+                        // validates; an invalid temp copy is retained
+                        // with its marker rather than renamed onto dest.
+                        tracing::warn!(
+                            "keeping stranded previous.new import {} because it is not a valid import",
+                            aside.display()
+                        );
+                        keep_marker = true;
+                    } else if let Err(err) = fs::rename(&aside, &dest) {
                         // Restore failed: keep the `.installing` marker (and the aside copy)
                         // so the next scan retries the restore instead of discarding the
                         // only surviving copy as an unmarked stranded folder.
@@ -1274,6 +1305,10 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                         .is_ok_and(|m| !(m.file_type().is_symlink() && !dest_path.exists()));
                     let aside_present =
                         fs::symlink_metadata(local_root.join(format!(".{folder}.previous")))
+                            .is_ok()
+                            || fs::symlink_metadata(
+                                local_root.join(format!(".{folder}.previous.new")),
+                            )
                             .is_ok();
                     // Clear only when the recovery classification says the
                     // marker is truly orphaned: no aside copy to restore,

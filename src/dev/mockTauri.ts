@@ -760,13 +760,23 @@ export function createMockBackend(
    *  applied source on the requested entry internally; that persisted
    *  source is only for restore after un-spanning, never reported while
    *  routed.) */
-  const monitorsForRead = (): MonitorInfo[] => monitors.map((m) => {
-    const routedId = routedDrawId(m.monitorId);
-    if (routedId === m.monitorId) return m;
-    const source = monitors.find((x) => x.monitorId === routedId);
-    if (!source) return m;
-    return { ...m, activeSource: source.activeSource, activeWallpaperId: source.activeWallpaperId, volume: source.volume };
-  });
+  const monitorsForRead = (): MonitorInfo[] => {
+    // Rust `monitors_list` (monitor.rs) has no per-display refresh rate: it
+    // reports the PRIMARY display's measured rate for EVERY monitor, so the
+    // fixtures' differing rates (DISPLAY-2's 75) must normalize to the
+    // primary's (60) on read — the internal fixture values stay untouched.
+    const primaryRefreshRateHz = (monitors.find((m) => m.isPrimary) ?? monitors[0])?.refreshRateHz;
+    return monitors.map((m) => {
+      const base = primaryRefreshRateHz !== undefined && m.refreshRateHz !== primaryRefreshRateHz
+        ? { ...m, refreshRateHz: primaryRefreshRateHz }
+        : m;
+      const routedId = routedDrawId(m.monitorId);
+      if (routedId === m.monitorId) return base;
+      const source = monitors.find((x) => x.monitorId === routedId);
+      if (!source) return base;
+      return { ...base, activeSource: source.activeSource, activeWallpaperId: source.activeWallpaperId, volume: source.volume };
+    });
+  };
 
   /** Whether a photo matches the active featured/albums filter (backend
    *  `list_unused_queue` scoping; orientation is not part of the status filter). */
@@ -2084,7 +2094,13 @@ export function createMockBackend(
       }
       const shown = { ...photo, lastShownAt: Date.now() };
       const source: WallpaperSource = { kind: 'photo_api' };
-      retireDisplayPhoto(effectiveMonitorId);
+      // Retire the REQUESTED carrier's photo — the assignment this apply
+      // overwrites (`currentByMonitor[monitorId]` below, like rotation's
+      // carrier at `rotate`), never the routed span source's own assignment:
+      // span routing moves the install, not the carrier row, so retiring the
+      // routed entry would pool the source's photo while leaving the
+      // requested monitor's overwritten photo leaked out of every pool.
+      retireDisplayPhoto(monitorId);
       shownPool.delete(photo.id);
       // Assignment records under the REQUESTED monitor (Rust
       // `assign_photo_to_monitor(&monitor_id, …)`), like rotation's carrier.
@@ -3562,16 +3578,16 @@ export function createMockBackend(
       // Backend db::delete_playlist: deleting an unknown id is a success no-op
       // (zero rows), except displays still sourced to that id fall back to Photos.
       // Capture each affected display's pre-delete state first: Rust's
-      // `apply_source(PhotoApi)` -> `show_photo` rollback restores the
-      // previous source when no replacement photo can be drawn AND the
-      // display was showing a Workshop item (a non-Photo runtime), and
-      // `playlist_delete` then surfaces
+      // `apply_source(PhotoApi)` -> `show_photo` rollback transiently restores
+      // the previous source when no replacement photo can be drawn AND the
+      // display was showing a Workshop item (a non-Photo runtime), but
+      // `playlist_delete` then re-persists the safe PhotoApi fallback (the
+      // deleted playlist must not stay persisted) and surfaces
       // `Playlist deleted, but a display could not switch to photos: …`
-      // (the playlist ROW stays deleted; the monitor source is restored).
+      // (the playlist ROW stays deleted; the monitor source ends PhotoApi).
       const affectedMonitors = monitors
         .filter((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === args.playlistId);
       const affectedMonitorIds = affectedMonitors.map((m) => m.monitorId);
-      const previousByMonitor = new Map(affectedMonitors.map((m) => [m.monitorId, m]));
       const wasShowingWorkshop = new Map(affectedMonitors.map((m) => [m.monitorId, m.activeWallpaperId !== null]));
       playlists = playlists.filter((p) => p.playlistId !== args.playlistId);
       // Displays that played it go back to photos — applied for real like the
@@ -3598,11 +3614,18 @@ export function createMockBackend(
         } catch (error) {
           if (wasShowingWorkshop.get(monitorId)) {
             // No replacement and the deleted playlist was showing a
-            // Workshop item: restore the previous monitor source (Rust
-            // persists it back) and record the refresh failure instead of
-            // swallowing it into a success that leaves PhotoApi behind.
-            const previous = previousByMonitor.get(monitorId);
-            if (previous) monitors = monitors.map((m) => (m.monitorId === monitorId ? previous : m));
+            // Workshop item: the fallback failed, but Rust does NOT leave
+            // the restored previous (`Playlist{deleted}`) source persisted —
+            // `playlist_delete` re-persists the safe PhotoApi fallback after
+            // a failed `show_photo` rollback resurrects it (playlist.rs), so
+            // no later restore/playback chases a deleted playlist forever.
+            // Mirror that on the mock entry (the mock's single per-monitor
+            // entry is both the persisted source and the drawn entry):
+            // keep/persist PhotoApi + no wallpaper, and record the refresh
+            // failure instead of swallowing it into a success.
+            monitors = monitors.map((m) => (m.monitorId === monitorId
+              ? { ...m, activeSource: { kind: 'photo_api' } as WallpaperSource, activeWallpaperId: null }
+              : m));
             if (!firstError) {
               firstError = `a display could not switch to photos: ${error instanceof Error ? error.message : String(error)}`;
             }

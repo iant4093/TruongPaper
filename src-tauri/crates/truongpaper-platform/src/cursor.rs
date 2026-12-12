@@ -52,6 +52,102 @@ pub fn is_point_covered_by_any(px: f64, py: f64, window_rects: &[ScreenRect]) ->
     window_rects.iter().any(|r| r.contains_inclusive(px, py))
 }
 
+/// Whether `hwnd` is a fully transparent layered window (`WS_EX_LAYERED` +
+/// `LWA_ALPHA` with alpha 0 — the Win32 twin of the macOS `kCGWindowAlpha
+/// == 0` skip in [`query_normal_window_bounds_macos`] and of
+/// `policy::is_ignored_desktop_window`'s exemption). `WindowFromPoint`
+/// still returns such a window, so without this check a transparent
+/// topmost overlay blocks cursor forwarding to the desktop beneath it.
+///
+/// # Safety
+/// Calls raw Win32 APIs; `hwnd` may be any handle value.
+#[cfg(target_os = "windows")]
+unsafe fn window_is_fully_transparent_layered(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetLayeredWindowAttributes, GetWindowLongPtrW, GWL_EXSTYLE,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, WS_EX_LAYERED,
+    };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    // SAFETY: read-only style/layered-attribute queries on `hwnd`.
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+    if ex_style & WS_EX_LAYERED.0 == 0 {
+        return false;
+    }
+    let mut alpha: u8 = 0;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+    // SAFETY: `alpha`/`flags` outlive the call and are passed alongside.
+    unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }.is_ok()
+        && crate::policy::layered_window_fully_transparent(ex_style, flags.0, alpha)
+}
+
+/// The top-level window the cursor effectively hovers: `hovered` itself,
+/// unless its top-level root is a fully transparent layered window
+/// (round-28), in which case the transparent window does not cover the
+/// point and the first visible, non-transparent window *below* it in
+/// z-order whose rect contains `pt` — skipping any further transparent
+/// layered windows the same way. A transparent *child* inside an opaque
+/// root needs no skip: the ancestor walk classifies by that root either
+/// way. Returns `hovered` unchanged when nothing underneath qualifies,
+/// so the walk below then (conservatively) reports not-desktop.
+///
+/// # Safety
+/// Calls raw Win32 APIs; handles come from `WindowFromPoint` /
+/// `GetWindow(GW_HWNDNEXT)` z-order queries.
+#[cfg(target_os = "windows")]
+unsafe fn effective_hovered_window(
+    hovered: windows::Win32::Foundation::HWND,
+    pt: windows::Win32::Foundation::POINT,
+) -> windows::Win32::Foundation::HWND {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowRect, IsWindowVisible, GW_HWNDNEXT,
+    };
+    if hovered.0.is_null() {
+        return hovered;
+    }
+    // Top-level root of the hovered chain (true parents only, so an owned
+    // popup's owner is never mistaken for its root).
+    let mut root = hovered;
+    for _ in 0..32 {
+        match crate::win_desktop::true_window_parent(root) {
+            Some(parent) if !parent.0.is_null() && parent != root => root = parent,
+            _ => break,
+        }
+    }
+    if !window_is_fully_transparent_layered(root) {
+        return hovered;
+    }
+    // Skip the transparent root (and any transparent windows below it):
+    // walk the top-level z-order downward from `root`.
+    let mut cur = match GetWindow(root, GW_HWNDNEXT) {
+        Ok(next) => next,
+        Err(_) => return hovered,
+    };
+    for _ in 0..512 {
+        if cur.0.is_null() {
+            return hovered;
+        }
+        if !window_is_fully_transparent_layered(cur) && IsWindowVisible(cur).as_bool() {
+            let mut rect = RECT::default();
+            if GetWindowRect(cur, &mut rect).is_ok()
+                && pt.x >= rect.left
+                && pt.x < rect.right
+                && pt.y >= rect.top
+                && pt.y < rect.bottom
+            {
+                return cur;
+            }
+        }
+        match GetWindow(cur, GW_HWNDNEXT) {
+            Ok(next) if !next.0.is_null() && next != cur => cur = next,
+            _ => return hovered,
+        }
+    }
+    hovered
+}
+
 /// Windows: returns `(norm_x, norm_y, is_desktop_visible_under_cursor)` for the monitor that
 /// contains the cursor, or `None` if the cursor is on another monitor.
 ///
@@ -77,7 +173,10 @@ pub unsafe fn poll_desktop_cursor_win32(
     );
     let (norm_x, norm_y) = normalize_point_top_left(pt.x as f64, pt.y as f64, monitor)?;
 
-    let hovered_hwnd = WindowFromPoint(pt);
+    // A fully transparent layered topmost window does not cover the
+    // cursor (see `effective_hovered_window`): skip it to the window
+    // beneath before classifying, so it cannot block desktop forwarding.
+    let hovered_hwnd = effective_hovered_window(WindowFromPoint(pt), pt);
     // `WindowFromPoint` returns the deepest child: over the desktop that is the icon list view
     // (`SysListView32`) inside *that monitor's* `SHELLDLL_DefView` (each monitor has its own
     // under its WorkerW), or our wallpaper surface child. Walking ancestors and matching by
@@ -104,10 +203,24 @@ pub unsafe fn poll_desktop_cursor_win32(
             if cur.0.is_null() {
                 break;
             }
-            if cur == desktop.shell_dll_defview
-                || cur == desktop.worker_w
-                || cur == desktop.progman
-                || crate::win_desktop::window_class_is(cur, "SHELLDLL_DefView")
+            // Cached-handle terms validate the expected class (round-28):
+            // a recycled HWND equal to a stale cached handle is an
+            // unrelated window, not the desktop — handle equality alone
+            // must never mark `saw_desktop_class`. Genuine desktop
+            // windows are still recognized by the by-class terms.
+            if crate::win_desktop::cached_desktop_handle_matches(
+                cur,
+                desktop.shell_dll_defview,
+                "SHELLDLL_DefView",
+            ) || crate::win_desktop::cached_desktop_handle_matches(
+                cur,
+                desktop.worker_w,
+                "WorkerW",
+            ) || crate::win_desktop::cached_desktop_handle_matches(
+                cur,
+                desktop.progman,
+                "Progman",
+            ) || crate::win_desktop::window_class_is(cur, "SHELLDLL_DefView")
                 || crate::win_desktop::window_class_is(cur, "WorkerW")
                 || crate::win_desktop::window_class_is(cur, "Progman")
             {
@@ -125,8 +238,11 @@ pub unsafe fn poll_desktop_cursor_win32(
             }
         }
         let root_is_desktop = root.is_some_and(|r| {
-            r == desktop.progman
-                || r == desktop.worker_w
+            // Validated cached terms, as in the ancestor walk above: a
+            // recycled handle equal to the stale cache is not a desktop
+            // root unless its class still says so.
+            crate::win_desktop::cached_desktop_handle_matches(r, desktop.progman, "Progman")
+                || crate::win_desktop::cached_desktop_handle_matches(r, desktop.worker_w, "WorkerW")
                 || crate::win_desktop::window_class_is(r, "Progman")
                 || crate::win_desktop::window_class_is(r, "WorkerW")
         });

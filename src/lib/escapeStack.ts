@@ -110,14 +110,24 @@ export const captureEscapeLayerBatchStart = (): number => {
   return layerBatchStartSeq;
 };
 
+/** Mints the next push seq WITHOUT placing a token: queued layers claim
+ *  their seq at QUEUE time (the push attempt), interleaved correctly with
+ *  direct pushes that land before the flush — a seq minted at flush would
+ *  always exceed every direct seq, making the incomparable-anchor seq
+ *  comparison in `pushEscapeLayerBelowNewerThan` dead and landing the
+ *  queued modal above same-batch direct layers it should sit below. */
+export const mintEscapeLayerPushSeq = (): number => ++layerPushSeq;
+
 /** Places a token created by a queued-layer flush (useModalFocus): below the
  *  first pre-existing layer pushed after `batchStartSeq` (same-batch direct
  *  layers), above everything older; `alreadyPlaced` (tokens this same flush
  *  already placed) never counts as the boundary, so the batch's tokens keep
- *  their sorted relative order while all landing below the boundary. */
-export const pushEscapeLayerBelowNewerThan = (batchStartSeq: number, alreadyPlaced: ReadonlySet<symbol>, anchor?: Element | null): symbol => {
+ *  their sorted relative order while all landing below the boundary.
+ *  `queuedSeq` is the seq minted at queue time (see above); callers that
+ *  omit it keep the legacy flush-time mint. */
+export const pushEscapeLayerBelowNewerThan = (batchStartSeq: number, alreadyPlaced: ReadonlySet<symbol>, anchor?: Element | null, queuedSeq?: number): symbol => {
   const token = Symbol('escape-layer');
-  layerSeqByToken.set(token, ++layerPushSeq);
+  layerSeqByToken.set(token, queuedSeq !== undefined && Number.isFinite(queuedSeq) ? queuedSeq : ++layerPushSeq);
   layerAnchorByToken.set(token, anchor ?? null);
   layerBatchFlushed = true;
   // Slot by TREE POSITION against same-batch direct layers: below the

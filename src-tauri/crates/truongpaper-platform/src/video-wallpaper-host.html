@@ -165,6 +165,13 @@
       video.addEventListener('loadeddata', () => {
         errorBox.hidden = true;
         if (!hasFrame) rememberFrame();
+        // Refresh the fit_blur backdrop here too (round-28): the
+        // applyAdjustments snapshot ran pre-data and failed, and the
+        // timeupdate refresh is paused-gated, so a paused start showed
+        // black bars around the contained video until resume.
+        if (adjustments.fitMode === 'fit_blur' && snapshot(backdrop, 192)) {
+          lastBackdrop = performance.now();
+        }
         if (hostPaused || hiddenBySpace) {
           showHeldFrame();
         } else {

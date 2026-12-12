@@ -622,6 +622,54 @@ pub(crate) fn persist_monitor_source_checked_with_photo(
     Ok(chosen)
 }
 
+/// Persists the `Playlist` source for a PhotoApiDraw show while preserving
+/// the monitor's current photo assignment, in ONE DB-lock hold / transaction
+/// (playlist-existence check, source write, and photo restore together or
+/// not at all). `set_monitor_source` clears `current_photo_id` for every
+/// non-PhotoApi source, so the plain checked persist before
+/// `show_photo(draw_new = false)` erased the very photo the resume was about
+/// to re-show (it then drew fresh instead). Reordering show-before-persist
+/// is not safe either: `set_photo_host_source` inside `show_photo` reads the
+/// persisted source to install the host source/transition, so the Playlist
+/// source must already be persisted when the show runs. Preserving the
+/// assignment across this persist is the sound order. A missing playlist
+/// fails closed (nothing persisted), matching
+/// [`persist_monitor_source_checked`].
+fn persist_playlist_source_preserving_photo(
+    state: &AppState,
+    monitor_id: &str,
+    playlist_id: &str,
+) -> Result<(), String> {
+    use rusqlite::OptionalExtension as _;
+    let source = WallpaperSource::Playlist {
+        playlist_id: playlist_id.to_string(),
+    };
+    let mut conn = state.db.lock();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    if db::get_playlist(&tx, playlist_id)?.is_none() {
+        return Err(format!("Playlist '{playlist_id}' not found"));
+    }
+    let previous_photo_id: Option<String> = tx
+        .query_row(
+            "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = ?1",
+            rusqlite::params![monitor_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    db::set_monitor_source(&tx, monitor_id, &source)?;
+    if let Some(photo_id) = previous_photo_id {
+        tx.execute(
+            "UPDATE monitor_assignments SET current_photo_id = ?1 WHERE monitor_id = ?2",
+            rusqlite::params![photo_id, monitor_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Persists one monitor volume (and its routed span-source entry, when it
 /// draws through a different entry) in ONE transaction, so a failure of
 /// the routed write cannot leave the target persisted while the routed
@@ -1329,7 +1377,9 @@ fn is_loadable_companion_name(name: &str) -> bool {
 /// host loads), .wasm WebAssembly modules, .pyc Python bytecode, and the
 /// text script formats an interpreter or script host can be handed by path —
 /// .py/.lua plus the other obvious interpreter scripts .rb/.pl/.php and the
-/// shells .sh/.bash/.zsh. Magic-byte probing cannot see these (text and
+/// shells .sh/.bash/.zsh, plus the game/interpreter containers .pck (Godot
+/// packs), .pak/.win (game archives/data bundles) and .pm/.luac (Perl
+/// modules and compiled Lua chunks — both loadable by path). Magic-byte probing cannot see these (text and
 /// archive payloads have no loadable-image signature), so the name-based
 /// fingerprint binding is the enforcement for them.
 /// Every name classified here is both hashed into the fingerprint by the
@@ -1376,6 +1426,11 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".sh")
         || lower.ends_with(".bash")
         || lower.ends_with(".zsh")
+        || lower.ends_with(".pck")
+        || lower.ends_with(".pak")
+        || lower.ends_with(".win")
+        || lower.ends_with(".pm")
+        || lower.ends_with(".luac")
 }
 
 /// Whether leading `bytes` identify loadable code by magic, regardless of
@@ -3218,9 +3273,26 @@ async fn start_wallpaper_runtime(
                 // never the memo — and compare against the trusted
                 // fingerprint immediately before spawning. The remaining
                 // window is the spawn call itself.
-                let (final_current, _final_identity) =
+                let (final_current, final_identity) =
                     hash_open_exe_inner(&spawn_exe, Some(&spawn_root), false)?;
                 if final_current != trusted {
+                    return Err(
+                        "Application wallpaper executable changed since it was trusted".to_string(),
+                    );
+                }
+                // The final hash is another long read of the *canonical*
+                // target it opened at pass start: a symlink retarget during
+                // it leaves `final_current == trusted` for the hashed file
+                // while `spawn(spawn_exe)` below would launch the new target.
+                // Re-canonicalize the lexical spawn path now and require it
+                // to still resolve to the hashed file's identity (the first
+                // pass rechecked this; the final pass must too, immediately
+                // before spawning).
+                let respawn_identity = {
+                    let canon = spawn_exe.canonicalize().map_err(|e| e.to_string())?;
+                    file_identity_for_path(&canon)?
+                };
+                if respawn_identity != final_identity {
                     return Err(
                         "Application wallpaper executable changed since it was trusted".to_string(),
                     );
@@ -4097,8 +4169,15 @@ pub(crate) async fn show_playlist_item(
             // Recheck at the persist point (single choke point, under one
             // DB-lock hold with the write): a playlist deleted while this
             // show was being prepared must not be persisted as a dangling
-            // source (bail under the caller's apply lock).
-            persist_monitor_source_checked(state, monitor_id, &source)?;
+            // source (bail under the caller's apply lock). The persist must
+            // precede `show_photo` (`set_photo_host_source` reads the
+            // persisted source), but it preserves `current_photo_id` across
+            // the write: the plain persist cleared it for this non-PhotoApi
+            // source, so a resume (`draw_new_photo = false`) could no longer
+            // re-show the persisted photo and drew fresh instead. The
+            // scheduler's PhotoApiDraw path delegates here
+            // (`show_playlist_item`), so this one arm covers it too.
+            persist_playlist_source_preserving_photo(state, monitor_id, playlist_id)?;
             show_photo(app, state, photo, monitor_id, draw_new_photo).await
         }
     }
@@ -4713,6 +4792,7 @@ mod tests {
         // probing cannot see text/archive payloads).
         for ext in [
             "asar", "jar", "wasm", "pyc", "py", "lua", "rb", "pl", "php", "sh", "bash", "zsh",
+            "pck", "pak", "win", "pm", "luac",
         ] {
             assert!(
                 is_executable_companion_name(&format!("helper.{ext}")),
@@ -4895,6 +4975,69 @@ mod tests {
                 .unwrap();
             assert_eq!(current, "photo-2");
         }
+    }
+
+    #[test]
+    fn playlist_persist_for_photo_draw_preserves_current_photo() {
+        let state = AppState::new(
+            crate::state::test_db(),
+            std::env::temp_dir(),
+            reqwest::Client::new(),
+        );
+        {
+            let conn = state.db.lock();
+            db::save_playlist(
+                &conn,
+                Playlist {
+                    playlist_id: "pl-draw".into(),
+                    name: "P".into(),
+                    mode: crate::models::PlaylistMode::Mixed,
+                    interval_seconds: 900,
+                    transition: None,
+                    items: vec![PlaylistItem::PhotoApiDraw],
+                },
+            )
+            .unwrap();
+            // A PhotoApi source currently showing photo-9 (the resume case).
+            db::set_monitor_source(&conn, "MON-1", &WallpaperSource::PhotoApi).unwrap();
+            conn.execute(
+                "UPDATE monitor_assignments SET current_photo_id = 'photo-9' WHERE monitor_id = 'MON-1'",
+                [],
+            )
+            .unwrap();
+        }
+        persist_playlist_source_preserving_photo(&state, "MON-1", "pl-draw").unwrap();
+        {
+            let conn = state.db.lock();
+            let sources = db::monitor_sources(&conn).unwrap();
+            assert_eq!(
+                sources.get("MON-1"),
+                Some(&WallpaperSource::Playlist {
+                    playlist_id: "pl-draw".into()
+                })
+            );
+            let current: String = conn
+                .query_row(
+                    "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = 'MON-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                current, "photo-9",
+                "the persisted photo must survive the Playlist persist so resume re-shows it"
+            );
+        }
+        // A missing playlist fails closed and persists nothing.
+        assert!(persist_playlist_source_preserving_photo(&state, "MON-1", "pl-gone").is_err());
+        let conn = state.db.lock();
+        let sources = db::monitor_sources(&conn).unwrap();
+        assert_eq!(
+            sources.get("MON-1"),
+            Some(&WallpaperSource::Playlist {
+                playlist_id: "pl-draw".into()
+            })
+        );
     }
 
     #[test]

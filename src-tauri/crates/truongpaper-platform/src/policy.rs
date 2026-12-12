@@ -401,7 +401,20 @@ unsafe fn is_ignored_desktop_window(
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    if hwnd == desktop.progman || hwnd == desktop.worker_w || hwnd == desktop.shell_dll_defview {
+    // Cached-handle equality is trusted only with the expected class
+    // still validating (round-28): a recycled HWND from a dead Explorer
+    // generation compares equal to the stale cache but is an unrelated
+    // window, and must not be permanently ignored as "desktop". On
+    // class mismatch this falls through to the by-class checks below,
+    // which recognize the genuine new desktop windows by class.
+    if crate::win_desktop::cached_desktop_handle_matches(hwnd, desktop.progman, "Progman")
+        || crate::win_desktop::cached_desktop_handle_matches(hwnd, desktop.worker_w, "WorkerW")
+        || crate::win_desktop::cached_desktop_handle_matches(
+            hwnd,
+            desktop.shell_dll_defview,
+            "SHELLDLL_DefView",
+        )
+    {
         return true;
     }
     let mut class = [0u16; 64];
@@ -418,7 +431,11 @@ unsafe fn is_ignored_desktop_window(
     // windows, never desktop. (The class check above already returned for
     // a genuine root; this keeps the DefView test from ever firing for a
     // non-root host if that check changes.)
-    let is_desktop_root = hwnd == desktop.progman || hwnd == desktop.worker_w;
+    // Same validated-cache rule as the early return above: a recycled
+    // handle equal to the cached root must not unlock the DefView probe.
+    let is_desktop_root =
+        crate::win_desktop::cached_desktop_handle_matches(hwnd, desktop.progman, "Progman")
+            || crate::win_desktop::cached_desktop_handle_matches(hwnd, desktop.worker_w, "WorkerW");
     if is_desktop_root {
         if let Ok(def_view) =
             FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null())

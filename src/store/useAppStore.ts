@@ -841,6 +841,40 @@ export const useAppStore = create<AppState>((set, get) => {
    *  slow. The optimistic apply still happens immediately at call time; only
    *  the invoke is chained. Never rejects (tails swallow), drained freely. */
   let settingsUpdateChain: Promise<void> = Promise.resolve();
+  /** Dedicated cache-mirror seq domain: mirrors note/patch the confirmed cache
+   *  limit under THEIR OWN seq, never under the current settings write seq.
+   *  `confirmedSettingsSeq` advances only on a real settings-write confirmation
+   *  (or a backend re-read attributed to a settled write), so a mirror landing
+   *  while writes are in flight cannot advance it past a predecessor write and
+   *  reject that predecessor's later confirmation. */
+  let cacheMirrorSeq = 0;
+  /** Latest cache-mirror seq already patched into `confirmedSettings`. */
+  let confirmedCacheMirrorSeq = 0;
+  /** Global chain serializing `photo_set_cache_limit` calls (like
+   *  `settingsUpdateChain`): each call's invoke + mirror/converge waits for the
+   *  previous call to settle, so backend commits and mirror landings happen in
+   *  call order even when an older invoke is slow. Never rejects. */
+  let cacheLimitChain: Promise<void> = Promise.resolve();
+  /** Latest-started `setCacheLimit` seq: only it may apply its mirror. */
+  let cacheLimitSeq = 0;
+  /** A cache-limit converge was deferred because a settings write (including
+   *  its settle-time queued-consumption re-read) was still running; the retry
+   *  loop below re-reads once that write fully settles instead of dropping
+   *  the converge permanently. */
+  let pendingCacheLimitConverge = false;
+  let cacheLimitConvergeRetrying = false;
+  /** Full `updateSettings` runs still executing (the optimistic write through
+   *  its `finally` settle/consumption), unlike `settingsInFlight`, which drops
+   *  to 0 before the settle-time consumption re-read. The converge retry waits
+   *  for this to drain so its re-read cannot race that consumption read. */
+  let settingsWriteRuns = 0;
+  let settingsWriteIdleWaiters: Array<() => void> = [];
+  const notifySettingsWritesIdle = (): void => {
+    if (settingsWriteRuns !== 0) return;
+    const waiters = settingsWriteIdleWaiters;
+    settingsWriteIdleWaiters = [];
+    for (const resolve of waiters) resolve();
+  };
   const noteConfirmedSettings = (seq: number, settings: AppSettings): void => {
     if (seq >= confirmedSettingsSeq) {
       confirmedSettings = settings;
@@ -860,47 +894,93 @@ export const useAppStore = create<AppState>((set, get) => {
       && settings.maxPhotoCacheBytes !== latestConfirmedCacheLimitBytes
       ? { ...settings, maxPhotoCacheBytes: latestConfirmedCacheLimitBytes }
       : settings);
-  /** Land a backend-committed cache limit locally through the SAME seq discipline as
-   *  every other settings publish: capture the current write seq for the confirmed
-   *  note, bump both landed epochs (so load snapshots / consumption re-reads begun
-   *  before the change see it as landed during their flight), update the confirmed
-   *  rollback target, and publish the mirrored local settings. The mirrored value is
-   *  the backend-clamped one (`canonicalizeSettingsPatchValue`: 100 MB–10 GB), never
-   *  the caller's raw `maxBytes`. */
+  /** Land a backend-committed cache limit locally: bump both landed epochs (so
+   *  load snapshots / consumption re-reads begun before the change see it as
+   *  landed during their flight), patch ONLY the cache field of the confirmed
+   *  rollback target, and publish the mirrored local settings. The confirmed
+   *  patch is noted under the dedicated cache-mirror seq domain above — it
+   *  must NOT advance `confirmedSettingsSeq` to the current (possibly
+   *  in-flight, unconfirmed) write seq: doing so would reject a predecessor
+   *  write's later confirmation (`seq < confirmedSettingsSeq`) and, if the
+   *  newest write then double-failed, its rollback would publish this
+   *  mirror's pre-predecessor fields. Keeping the confirmed seq untouched lets
+   *  the predecessor confirm afterwards (its guarded read merges this clamped
+   *  limit), while the cache-field patch alone keeps a double-failure
+   *  rollback from republishing the pre-commit limit. The mirrored value is
+   *  the backend-clamped one (`canonicalizeSettingsPatchValue`: 100 MB–10 GB),
+   *  never the caller's raw `maxBytes`. */
   const landPhotoCacheLimitMirror = (maxBytes: number): void => {
     const clamped = canonicalizeSettingsPatchValue('maxPhotoCacheBytes', maxBytes);
     if (typeof clamped !== 'number' || !Number.isFinite(clamped)) return;
-    const writeSeqAtMirror = settingsSeq;
+    cacheMirrorSeq += 1;
+    const mirrorSeq = cacheMirrorSeq;
     settingsCacheLandedSeq += 1;
     settingsLandedSeq += 1;
     latestConfirmedCacheLimitBytes = clamped;
-    if (confirmedSettings) {
-      // Seq-ordered like every confirmed publish: captured at mirror time, so an
-      // older-seq stale read completing afterwards cannot overwrite this mirror.
-      noteConfirmedSettings(writeSeqAtMirror, { ...confirmedSettings, maxPhotoCacheBytes: clamped });
+    if (confirmedSettings && mirrorSeq >= confirmedCacheMirrorSeq) {
+      confirmedCacheMirrorSeq = mirrorSeq;
+      confirmedSettings = { ...confirmedSettings, maxPhotoCacheBytes: clamped };
     }
     const currentSettings = get().settings;
     if (currentSettings) {
       set({ settings: { ...currentSettings, maxPhotoCacheBytes: clamped } });
     }
   };
+  /** Retry a deferred cache-limit converge once every settings write has fully
+   *  settled (including its settle-time consumption re-read, tracked by
+   *  `settingsWriteRuns`). Coalesced through `pendingCacheLimitConverge`: the
+   *  loop re-reads afresh on each pass, and a pass that again finds a write in
+   *  flight re-arms the pending flag (via the converge entry guard) and waits
+   *  for the next settle instead of returning permanently. Background-only:
+   *  the original `setCacheLimit` caller surfaces its invoke error without
+   *  waiting for the in-flight write. */
+  function scheduleCacheLimitConvergeRetry(): void {
+    pendingCacheLimitConverge = true;
+    if (cacheLimitConvergeRetrying) return;
+    cacheLimitConvergeRetrying = true;
+    void (async () => {
+      try {
+        for (;;) {
+          while (settingsWriteRuns > 0 || settingsInFlight > 0) {
+            await new Promise<void>((resolve) => { settingsWriteIdleWaiters.push(resolve); });
+          }
+          if (!pendingCacheLimitConverge) return;
+          pendingCacheLimitConverge = false;
+          await convergeSettingsAfterCacheLimitError();
+          if (!pendingCacheLimitConverge) return;
+        }
+      } finally {
+        cacheLimitConvergeRetrying = false;
+        if (pendingCacheLimitConverge) scheduleCacheLimitConvergeRetry();
+      }
+    })();
+  }
   /** Best-effort settings converge after a `photo_set_cache_limit` invoke error: the
    *  backend commits the DB row + in-memory limit BEFORE the eviction step that can
    *  fail (and before its status emit), so an error return can still mean the limit
    *  landed backend-side while local settings stay stale. Re-read `settings_get` and
    *  land it only when nothing fresher landed during the read (no write owns the
-   *  settings, write/cache/landed seqs unchanged) — an in-flight write's own re-read
-   *  sees the committed limit and owns the publish. Never throws: the caller still
-   *  surfaces the original invoke error. */
+   *  settings, write/cache/landed seqs unchanged). If a settings write is in flight
+   *  (at entry, or started during the read), its own re-read may predate the cache
+   *  commit — or it may double-fail and roll back to the pre-commit confirmed
+   *  settings — so the converge must not drop permanently: it retries after that
+   *  write settles (see `scheduleCacheLimitConvergeRetry`). Never throws: the
+   *  caller still surfaces the original invoke error. */
   const convergeSettingsAfterCacheLimitError = async (): Promise<void> => {
-    if (settingsInFlight > 0) return;
+    if (settingsInFlight > 0 || settingsWriteRuns > 0) {
+      scheduleCacheLimitConvergeRetry();
+      return;
+    }
     const writeSeqAtReadStart = settingsSeq;
     const cacheLandedAtReadStart = settingsCacheLandedSeq;
     const landedAtReadStart = settingsLandedSeq;
     try {
       const settings = await invoke<AppSettings>('settings_get');
-      if (settingsInFlight > 0 || settingsSeq !== writeSeqAtReadStart
-        || settingsCacheLandedSeq !== cacheLandedAtReadStart
+      if (settingsInFlight > 0 || settingsWriteRuns > 0 || settingsSeq !== writeSeqAtReadStart) {
+        scheduleCacheLimitConvergeRetry();
+        return;
+      }
+      if (settingsCacheLandedSeq !== cacheLandedAtReadStart
         || settingsLandedSeq !== landedAtReadStart) return;
       settingsCacheLandedSeq += 1;
       settingsLandedSeq += 1;
@@ -2712,29 +2792,44 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     setCacheLimit: async (maxBytes) => {
-      try {
-        await invoke('photo_set_cache_limit', { maxBytes });
-      } catch (error) {
-        // The backend commits the DB row + in-memory limit BEFORE the eviction
-        // step that can fail (and before its status emit), so an invoke error
-        // does not mean the limit stayed unchanged: converge local status and
-        // settings best-effort (the re-read also covers pre-commit errors,
-        // which simply re-land the unchanged backend value), then surface the
-        // ORIGINAL failure — never swallow it into a false success.
+      const seq = ++cacheLimitSeq;
+      // Serialized like `settings_update`: this call's invoke (and its
+      // mirror/converge + status refresh) waits for the previous call to
+      // settle, so concurrent calls commit backend-side in call order and an
+      // earlier mirror can never land after a later one. The chain tail never
+      // rejects, so a failed predecessor does not block this call.
+      const run = cacheLimitChain.then(async () => {
+        try {
+          await invoke('photo_set_cache_limit', { maxBytes });
+        } catch (error) {
+          // The backend commits the DB row + in-memory limit BEFORE the eviction
+          // step that can fail (and before its status emit), so an invoke error
+          // does not mean the limit stayed unchanged: converge local status and
+          // settings best-effort (the re-read also covers pre-commit errors,
+          // which simply re-land the unchanged backend value), then surface the
+          // ORIGINAL failure — never swallow it into a false success.
+          await refreshPhotoStatusBestEffort();
+          await convergeSettingsAfterCacheLimitError();
+          throw error;
+        }
+        // Mirror into the local settings copy on success: this command emits
+        // no `settings://changed`, so without the mirror the local
+        // `maxPhotoCacheBytes` (and the confirmed rollback target) stay stale
+        // and a later settings rollback would republish the old limit over
+        // the backend's new one. Landed through the landed/cache epochs
+        // (backend-clamped value) so a concurrent write's re-read predating
+        // this change cannot publish or note its stale limit over the mirror
+        // either. Seq-ordered: only the latest-started call applies its
+        // mirror — a superseded call's mirror is skipped because the newer
+        // call (serialized behind this one) lands the final value, or its
+        // error-path converge re-reads the backend value this call committed.
+        if (seq === cacheLimitSeq) {
+          landPhotoCacheLimitMirror(maxBytes);
+        }
         await refreshPhotoStatusBestEffort();
-        await convergeSettingsAfterCacheLimitError();
-        throw error;
-      }
-      // Mirror into the local settings copy on success: this command emits
-      // no `settings://changed`, so without the mirror the local
-      // `maxPhotoCacheBytes` (and the confirmed rollback target) stay stale
-      // and a later settings rollback would republish the old limit over
-      // the backend's new one. Landed through the settings seq discipline
-      // (write-seq capture + landed/cache epochs, backend-clamped value) so
-      // a concurrent write's re-read predating this change cannot publish or
-      // note its stale limit over the mirror either.
-      landPhotoCacheLimitMirror(maxBytes);
-      await refreshPhotoStatusBestEffort();
+      });
+      cacheLimitChain = run.then(() => undefined, () => undefined);
+      await run;
     },
 
     clearPhotoCache: async () => {
@@ -3811,6 +3906,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // still-unconfirmed optimistic one.
       if (settingsInFlight === 0) { confirmedSettings = before; confirmedSettingsSeq = seq; }
       settingsInFlight++;
+      settingsWriteRuns++;
       // Show the change at once; the backend value replaces it when the write returns.
       if (before) set({ settings: { ...before, ...partial } });
       // Set once THIS write's `settings_update` invoke has resolved: only
@@ -3998,6 +4094,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // write's settle / the newer event's landing to reconsume, instead of
         // being dropped with the superseded re-read. Cleared only on publish, or
         // when a newer published seq already covers it.
+        try {
         if (settingsInFlight === 0 && queuedSettingsChangedSeq > 0
           && (queuedSettingsChangedSeq > startChangedSeq || queuedSettingsChangedSeq > publishedSettingsSeq)) {
           const consumedSeq = queuedSettingsChangedSeq;
@@ -4071,6 +4168,14 @@ export const useAppStore = create<AppState>((set, get) => {
             // Read failed and not superseded by a publish: keep the queue for the
             // next settler to retry instead of losing the arrival.
           }
+        }
+        } finally {
+          // The full run (write + this settle consumption) is over: wake a
+          // cache-limit converge deferred while this write was in flight so it
+          // can re-read the backend-committed limit now that nothing owns the
+          // settings (and a rollback above cannot republish the old limit).
+          settingsWriteRuns -= 1;
+          notifySettingsWritesIdle();
         }
       }
     },

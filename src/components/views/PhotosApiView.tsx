@@ -91,7 +91,12 @@ export const CaptionControls: React.FC<{
   settings: AppSettings | null;
   monitors: MonitorInfo[];
   onChange: (patch: Partial<AppSettings>) => void;
-}> = ({ settings, monitors, onChange }) => {
+  // Records the "Use All displays setting" activation in the host view's
+  // settle-focus machinery (its settings save is a pending photo action):
+  // the button unmounts when the landed patch clears the override, which
+  // would otherwise strand its focus on <body>.
+  onUseAllDisplaysActivate?: () => void;
+}> = ({ settings, monitors, onChange, onUseAllDisplaysActivate }) => {
   const [scope, setScope] = useState<string>(ALL_DISPLAYS);
   // With exactly one display there is no picker: scope to that display
   // only while it HAS its own override (patching the All-displays default
@@ -115,6 +120,32 @@ export const CaptionControls: React.FC<{
       onChange={(next) => onChange(captionPatch(settings, current, part, next))}
     />
   );
+  // "Use All displays setting" unmounts on activation (the landed patch
+  // clears this display's own override): without a settle record its focus
+  // strands on <body>. The host view records the activation too (its save
+  // is a pending action whose settle lands on the heading); this local
+  // record mirrors the view's unmount-on-activation rescue so the controls
+  // also settle standalone — consumed on the first commit after the click,
+  // only from the stranded-<body> state.
+  const useAllDisplaysFocusKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const key = useAllDisplaysFocusKeyRef.current;
+    if (!key) return;
+    useAllDisplaysFocusKeyRef.current = null;
+    if (document.activeElement !== document.body) return;
+    const el = document.querySelector<HTMLElement>(`[data-settle-key="${key}"]`);
+    if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) el.focus();
+    else {
+      const heading = document.querySelector<HTMLElement>('h2[tabindex="-1"]');
+      if (heading) heading.focus();
+      else document.querySelector<HTMLElement>('input[type="checkbox"]:not(:disabled)')?.focus();
+    }
+  });
+  const useAllDisplays = () => {
+    useAllDisplaysFocusKeyRef.current = 'use-all-displays';
+    onUseAllDisplaysActivate?.();
+    onChange(followDefaultCaptionPatch(settings, current));
+  };
   return (
     <>
       <div style={{ fontSize: 13, fontWeight: 600, margin: '14px 0 4px' }}>On the wallpaper</div>
@@ -138,8 +169,8 @@ export const CaptionControls: React.FC<{
           </span>
           {own && (
             <div>
-              <button type="button" className="button" style={{ marginTop: 6 }}
-                onClick={() => onChange(followDefaultCaptionPatch(settings, current))}>
+              <button type="button" className="button" style={{ marginTop: 6 }} data-settle-key="use-all-displays"
+                onClick={useAllDisplays}>
                 Use All displays setting
               </button>
             </div>
@@ -148,8 +179,8 @@ export const CaptionControls: React.FC<{
       )}
       {monitors.length === 1 && own && (
         <div>
-          <button type="button" className="button" style={{ marginTop: 6 }}
-            onClick={() => onChange(followDefaultCaptionPatch(settings, current))}>
+          <button type="button" className="button" style={{ marginTop: 6 }} data-settle-key="use-all-displays"
+            onClick={useAllDisplays}>
             Use All displays setting
           </button>
         </div>
@@ -963,6 +994,7 @@ export const PhotosApiView: React.FC = () => {
           settings={settings}
           monitors={monitors}
           onChange={(patch) => void runPhotoAction(() => saveSettings(patch))}
+          onUseAllDisplaysActivate={() => { settleFocusKeyRef.current = 'use-all-displays'; }}
         />
         {isWindowsPlatform() && (
           <PhotoSchemeColorControls

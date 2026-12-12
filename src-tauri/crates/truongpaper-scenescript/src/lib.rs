@@ -992,10 +992,14 @@ globalThis.__WEColor = {
     // @@replace/@@search/@@split methods (all String methods delegate to
     // those) — pre-checks pattern length + subject length and rejects
     // catastrophic shapes (a quantified group whose body itself contains
-    // an unbounded quantifier or an alternation, and adjacent unbounded
+    // an unbounded or variable-width quantifier or an alternation — a
+    // mandatory fixed-width token in every iteration delimits a merely
+    // variable-width body and exempts it — and adjacent unbounded
     // quantifiers on the same/overlapping atom — zero-repeat atoms such as
     // `a{0}` between them do not break adjacency, since they match empty)
-    // before calling native.
+    // before calling native. Unicode-mode braced escapes (`\u{...}`,
+    // `\p{...}`) are parsed as single atoms when the pattern carries
+    // the u/v flag (read via the captured proto flags getter).
     // Precise residual: shapes outside this heuristic (differently-spelled
     // overlapping classes, backreference-driven backtracking) can still be
     // slow on a bounded 64 KiB subject; the interrupt handler alone does
@@ -1054,9 +1058,23 @@ globalThis.__WEColor = {
         if (typeof prim === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
         return __StringFn(prim);
     };
-    const __reCheckCatastrophic = (src) => {
-        const stack = [{ unb: false, nested: false, alt: false, varWidth: false }];
+    const __reCheckCatastrophic = (src, unicode) => {
+        const stack = [{ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: false }];
         const top = () => stack[stack.length - 1];
+        const isHexDigit = (c) => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        // Fixed consumptive atom (round-28 #2): a literal or character
+        // class (class escapes such as `\d` included) matching exactly
+        // one unit when unquantified / exactly quantified. Anchors and
+        // assertions (`^`, `$`, `\b`), the `.` wildcard, and
+        // backreferences are not fixed tokens.
+        const isFixedTok = (tok) => {
+            if (tok[0] === '[') return true;
+            if (tok[0] === '\\') {
+                const c = tok[1];
+                return !(c === 'b' || c === 'B' || c === 'k' || (c >= '0' && c <= '9'));
+            }
+            return tok !== '.' && tok !== '^' && tok !== '$';
+        };
         let prevQuant = null;
         let i = 0;
         const parseQuantAt = (pos) => {
@@ -1105,6 +1123,7 @@ globalThis.__WEColor = {
                 i = q.end;
                 if (src[i] === '?') i++;
             }
+            const fixedAtom = group ? group.fixed === true : isFixedTok(tok);
             if (hasQ) {
                 if (group) {
                     if ((unb || rep) && (group.dangerous || group.alt)) {
@@ -1124,6 +1143,14 @@ globalThis.__WEColor = {
                 // recorded for group atoms, so bounded inner widths
                 // (`(a{1,3})+$`, `(a{0,2})+$`) slipped past entirely.
                 if (variable) top().varWidth = true;
+                // Round-28 #2: an atom guaranteed fixed-width in every
+                // iteration of this frame (unquantified, or exactly
+                // quantified with min >= 1) marks the frame `fixed`;
+                // a variable-width quantifier is then suppressed at
+                // group close (`(ab?)+$`, `(\r?\n)+$` delimit each
+                // iteration with a mandatory token). The atom's own
+                // variable quantifier (`a{1,3}`) never sets `fixed`.
+                if (fixedAtom && !unb && !variable && !zero) top().fixed = true;
                 if (unb) {
                     top().unb = true;
                     prevQuant = { tok: group ? '(group)' : tok, depth: stack.length };
@@ -1132,13 +1159,48 @@ globalThis.__WEColor = {
                 // it must NOT reset adjacency tracking, or `.*a{0}.*…`
                 // would slip past the adjacent-unbounded check and hang in
                 // native backtracking on a mismatch subject.
-            } else prevQuant = null;
+            } else {
+                if (fixedAtom) top().fixed = true;
+                prevQuant = null;
+            }
         };
         while (i < src.length) {
             const ch = src[i];
             if (ch === '\\') {
-                const tok = src.slice(i, i + 2);
-                i += 2;
+                // Round-28 #1: in unicode mode `\u{...}` is ONE
+                // code-point atom. Consuming only `\u` misparsed
+                // `{61}` as a quantifier on `\u`, leaving the real
+                // following quantifier stray, so `(\u{61}+)+$` and
+                // `(\u{61}{1,3})+$` passed as if `(a+)+`/`(a{1,3})+`.
+                // Without the u/v flag `\u{` is literal `u` plus a
+                // genuine `{61}` quantifier, so the braced form is
+                // consumed only in unicode mode. Fixed-length
+                // `\uXXXX`/`\xXX`/`\cL` and unicode `\p{...}`/`\k<name>`
+                // are likewise single atoms (their following digits /
+                // name letters are not separate literal atoms).
+                let end = i + 2;
+                const e = src[i + 1];
+                if (unicode && e === 'u' && src[i + 2] === '{') {
+                    let j = i + 3;
+                    while (j < src.length && isHexDigit(src[j])) j++;
+                    if (j > i + 3 && src[j] === '}') end = j + 1;
+                } else if (e === 'u' && i + 5 < src.length && isHexDigit(src[i + 2]) && isHexDigit(src[i + 3]) && isHexDigit(src[i + 4]) && isHexDigit(src[i + 5])) {
+                    end = i + 6;
+                } else if (e === 'x' && i + 3 < src.length && isHexDigit(src[i + 2]) && isHexDigit(src[i + 3])) {
+                    end = i + 4;
+                } else if (unicode && (e === 'p' || e === 'P') && src[i + 2] === '{') {
+                    let j = i + 3;
+                    while (j < src.length && src[j] !== '}') j++;
+                    if (src[j] === '}') end = j + 1;
+                } else if (unicode && e === 'k' && src[i + 2] === '<') {
+                    let j = i + 3;
+                    while (j < src.length && src[j] !== '>') j++;
+                    if (src[j] === '>') end = j + 1;
+                } else if (e === 'c' && ((src[i + 2] >= 'A' && src[i + 2] <= 'Z') || (src[i + 2] >= 'a' && src[i + 2] <= 'z'))) {
+                    end = i + 3;
+                }
+                const tok = src.slice(i, end);
+                i = end;
                 afterAtom(tok, null);
             } else if (ch === '[') {
                 let j = i + 1;
@@ -1153,8 +1215,10 @@ globalThis.__WEColor = {
                 afterAtom(tok, null);
             } else if (ch === '(') {
                 let j = i + 1;
+                let isAssert = false;
                 if (src[j] === '?') {
                     let k = j + 1;
+                    if (src[k] === '=' || src[k] === '!') isAssert = true;
                     if (src[k] === '<' && (src[k + 1] === '=' || src[k + 1] === '!')) {
                         // Lookbehind `(?<=` / `(?<!`: a fixed 4-char prefix.
                         // ONLY the prefix is consumed; the body after it must
@@ -1163,15 +1227,28 @@ globalThis.__WEColor = {
                         // (the named-group rule) blinded the guard to a
                         // catastrophic tail such as `(?<=a)(b+)+$`, which
                         // then backtracked uninterruptibly in native code.
+                        isAssert = true;
                         j = k + 2;
                     } else if (src[k] === '<') {
                         // Named capture `(?<name>`: skip to the closing `>`.
                         while (k < src.length && src[k] !== '>') k++;
                         j = Math.min(k + 1, src.length);
+                    } else if ((src[k] >= 'a' && src[k] <= 'z') || (src[k] >= 'A' && src[k] <= 'Z') || src[k] === '-') {
+                        // Inline-flag modifier `(?flags:` / `(?flags)`:
+                        // skip the whole flag run so its letters/`:` are
+                        // not scanned as literal body atoms (they would
+                        // otherwise spuriously mark the frame `fixed`).
+                        // For the standalone form, `j` lands on `)` and
+                        // the pushed frame pops empty on the next step.
+                        let t = k;
+                        while (t < src.length && ((src[t] >= 'a' && src[t] <= 'z') || (src[t] >= 'A' && src[t] <= 'Z') || src[t] === '-')) t++;
+                        if (src[t] === ':') j = t + 1;
+                        else if (src[t] === ')') j = t;
+                        else j = k + 1;
                     } else j = k + 1;
                 }
                 if (j > src.length) j = src.length;
-                stack.push({ unb: false, nested: false, alt: false, varWidth: false });
+                stack.push({ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: isAssert });
                 prevQuant = null;
                 i = j;
             } else if (ch === ')') {
@@ -1181,8 +1258,22 @@ globalThis.__WEColor = {
                     continue;
                 }
                 const fr = stack.pop();
-                const group = { dangerous: fr.unb || fr.nested || fr.varWidth, alt: fr.alt };
-                top().nested = top().nested || group.dangerous;
+                // Round-28 #2: this group's variable-width danger is
+                // suppressed when its body guarantees a fixed token in
+                // every iteration (`fr.fixed`); unbounded/nested danger
+                // and alternation are not suppressed. Raw `varWidth`
+                // propagates to the parent frame, whose own fixed token
+                // can suppress it at its close; a consuming group's
+                // fixed token propagates via `group.fixed`, but an
+                // assertion group's does not (it consumes nothing in
+                // the parent iteration).
+                const group = {
+                    dangerous: fr.unb || fr.nested || (fr.varWidth && !fr.fixed),
+                    alt: fr.alt,
+                    fixed: fr.fixed && !fr.assert && !fr.alt,
+                };
+                top().nested = top().nested || fr.unb || fr.nested;
+                top().varWidth = top().varWidth || fr.varWidth;
                 top().alt = top().alt || fr.alt;
                 afterAtom('(group)', group);
             } else if (ch === '|') {
@@ -1205,8 +1296,18 @@ globalThis.__WEColor = {
         // is IGNORED (the old ownSlot read took its value, and the
         // `self.source` fallback would have invoked its getter).
         let src = undefined;
+        let unicode = false;
         if (__reSourceGet) {
             try { src = __callVia(__reSourceGet, self, []); } catch {}
+        }
+        if (typeof src === 'string' && __reFlagsGet) {
+            // Round-28 #1: parsing `\u{...}` as one atom depends on
+            // the u/v flag, read via the captured proto getter (an
+            // own `flags` shadow is never consulted).
+            try {
+                const fl = __callVia(__reFlagsGet, self, []);
+                if (typeof fl === 'string' && (fl.indexOf('u') !== -1 || fl.indexOf('v') !== -1)) unicode = true;
+            } catch {}
         }
         let subj = subject;
         let subjLen = undefined;
@@ -1220,7 +1321,7 @@ globalThis.__WEColor = {
         if (typeof src === 'string') {
             if (src.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
             if (typeof subjLen === 'number' && subjLen > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
-            __reCheckCatastrophic(src);
+            __reCheckCatastrophic(src, unicode);
         } else if (self !== null && (typeof self === 'object' || typeof self === 'function')) {
             // Non-genuine `this` (a RegExp-like fake the proto-source getter
             // rejects): measure its `source` with a SINGLE read converted
@@ -1237,7 +1338,15 @@ globalThis.__WEColor = {
             if (typeof fakeSrc === 'string') {
                 if (fakeSrc.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
                 if (typeof subjLen === 'number' && subjLen > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
-                __reCheckCatastrophic(fakeSrc);
+                let fakeUnicode = false;
+                try {
+                    const rawFlags = self.flags;
+                    if (rawFlags !== undefined && rawFlags !== null) {
+                        const ff = __reToStringOnce(rawFlags);
+                        if (typeof ff === 'string' && (ff.indexOf('u') !== -1 || ff.indexOf('v') !== -1)) fakeUnicode = true;
+                    }
+                } catch {}
+                __reCheckCatastrophic(fakeSrc, fakeUnicode);
             }
         }
         return subj;
@@ -9991,6 +10100,89 @@ export function update(v) { return v; }",
         assert_eq!(
             step(&e)["r"],
             "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T|T"
+        );
+    }
+
+    #[test]
+    fn regexp_unicode_braced_escape_atoms_are_not_split_for_checker() {
+        // Round-28 #1: with the u flag, `\u{61}` is ONE atom (`a`).
+        // The old checker consumed only `\u`, misparsed `{61}` as a
+        // quantifier on it, and left the real following quantifier
+        // stray, so `/(\u{61}+)+$/u` and `/(\u{61}{1,3})+$/u` passed
+        // the guard — the `(a+)+` / `(a{1,3})+` shapes that hang
+        // native backtracking. Both are now rejected (literal and
+        // constructed forms); a legit non-repeated or singly
+        // repeated `\u{61}` passes. Without u, `\u{2,3}` is literal
+        // `u` with a genuine variable quantifier and stays rejected,
+        // and `\u{61}` matches 61 literal `u`s. Rejected cases use
+        // tiny subjects so a regression fails fast.
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            r#"export function update(v) {
+             const t = (p, s, f) => { try { return new RegExp(p, f).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+             const lit = () => { try { return /(\u{61}+)+$/u.test('aaaa!') ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+             const out = [
+              lit(),
+              t('(\\u{61}+)+$', 'aaaa!', 'u'),
+              t('(\\u{61}{1,3})+$', 'aaaa!', 'u'),
+              t('\\u{61}', 'a', 'u'),
+              t('(\\u{61})+$', 'aaa', 'u'),
+              t('\\u{61}+', 'aaa', 'u'),
+              t('(\\u{2,3})+$', 'uuu!', ''),
+              t('\\u{61}', 'u'.repeat(61), ''),
+             ];
+             return out.join('|'); }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "XRangeError|XRangeError|XRangeError|T|T|T|XRangeError|T"
+        );
+    }
+
+    #[test]
+    fn regexp_variable_width_with_fixed_delimiter_is_allowed() {
+        // Round-28 #2: a variable-width inner quantifier is only
+        // dangerous when the repeated body can vary at every
+        // position. `(ab?)+$` and `(\r?\n)+$` guarantee a mandatory
+        // fixed-width token (`a` / `\n`) in EVERY iteration, so each
+        // iteration is delimited and execution is linear; the old
+        // checker marked any variable-width inner quantifier and
+        // rejected them. The fixed token may follow the variable
+        // part (`(a{1,3}b)+$`, nested `((a{1,3})b)+$`) or be a class
+        // (`([a-z]\d?)+$`). With no mandatory fixed token
+        // (`(a?b?)+$`, `(a{1,3})+$`) the pattern stays rejected; an
+        // assertion group does not count as a fixed token
+        // (`((?=a)b?)+$`), and the refinement does not exempt an
+        // unbounded inner quantifier (`(a*b)+$`). Rejected cases
+        // use tiny subjects.
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            r#"export function update(v) {
+             const t = (p, s) => { try { return new RegExp(p).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+             const out = [
+              t('(ab?)+$', 'abab'),
+              t('(\\r?\\n)+$', '\r\n\r\n'),
+              t('((a{1,3})b)+$', 'aaabaaab'),
+              t('([a-z]\\d?)+$', 'a1b2c'),
+              t('(a?b?)+$', 'abba!'),
+              t('(a{1,3})+$', 'aaaa!'),
+              t('((?=a)b?)+$', 'ab!'),
+              t('(a*b)+$', 'aab!'),
+              t('(ab?)+$', 'ababa!'),
+             ];
+             return out.join('|'); }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "T|T|T|T|XRangeError|XRangeError|XRangeError|XRangeError|F"
         );
     }
 

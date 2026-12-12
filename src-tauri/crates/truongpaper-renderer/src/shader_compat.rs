@@ -1060,10 +1060,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 if matches!(
                     first,
                     "const"
+                        | "static"
                         | "varying"
                         | "uniform"
                         | "in"
                         | "out"
+                        | "inout"
                         | "attribute"
                         | "highp"
                         | "mediump"
@@ -1139,6 +1141,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                     if matches!(
                                         first,
                                         "const"
+                                            | "static"
                                             | "varying"
                                             | "uniform"
                                             | "attribute"
@@ -1804,17 +1807,25 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 &struct_fields,
                 &struct_var_types,
             );
-            l = negate_non_bool(
+            l = negate_non_bool_typed(
                 &l,
                 &bools,
                 current_fn_is_bool,
                 current_fn_ret_conv,
                 &fn_headers,
                 &decl_types,
+                &struct_fields,
+                &struct_var_types,
             );
             l = ternary_condition_bool(&l, &bools);
             l = for_loop_int_bounds_typed(&l, &decl_types);
-            l = convert_vector_statement(&l, &widths, &decl_types);
+            l = convert_vector_statement_typed(
+                &l,
+                &widths,
+                &decl_types,
+                &struct_fields,
+                &struct_var_types,
+            );
         }
                 l
             })
@@ -2375,12 +2386,102 @@ fn bare_chain_base(s: &str) -> Option<&str> {
     }
 }
 
+/// Whether `t` (already whole-paren-stripped) is exactly one negation
+/// expression — a run of `!`s whose operand (a parenthesised group, a
+/// call, or an identifier chain) spans the whole RHS. A mere `!` prefix
+/// does not qualify: `bool b = !h * 2.0;` is numeric arithmetic over a
+/// negated operand, not a bool rvalue, and keeping it verbatim left the
+/// invalid `!bool(h) * 2.0` form for the negation pass to emit.
+fn is_whole_negation_expr(t: &str) -> bool {
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    let mut negs = 0usize;
+    while i < bytes.len() && bytes[i] == b'!' {
+        if bytes.get(i + 1) == Some(&b'=') {
+            return false; // `!=` is a comparison, not a negation run
+        }
+        negs += 1;
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    if negs == 0 || i >= bytes.len() {
+        return false;
+    }
+    // Operand primary: a balanced paren group or an identifier, then any
+    // member/index/call postfix chain must reach the end of the RHS.
+    if bytes[i] == b'(' {
+        let Some(close) = matching_close_paren(t, i) else {
+            return false;
+        };
+        i = close + 1;
+    } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return true;
+        }
+        match bytes[i] {
+            b'.' => {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                    return false;
+                }
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
+            b'[' => {
+                let mut depth = 0i32;
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                closed = true;
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'(' => {
+                let Some(close) = matching_close_paren(t, i) else {
+                    return false;
+                };
+                i = close + 1;
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// Whether an rvalue already has bool type (comparison/logical,
 /// negation, ternary with a bool branch, bool literal/variable):
 /// bool targets keep it verbatim.
 fn rhs_is_bool_producing(s: &str, bools: &HashSet<String>) -> bool {
     let t = strip_whole_parens(s);
-    if t.starts_with('!') && !t.starts_with("!=") {
+    if is_whole_negation_expr(t) {
         return true;
     }
     if matches!(t, "true" | "false") {
@@ -2523,6 +2624,8 @@ fn fix_mixed_ternary_for_bool(
     s: &str,
     bools: &HashSet<String>,
     decl_types: &HashMap<String, &'static str>,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
 ) -> Option<String> {
     let t = s.trim();
     let mut negs = 0usize;
@@ -2565,10 +2668,12 @@ fn fix_mixed_ternary_for_bool(
             // A nested mixed ternary inside a bool-producing branch is
             // itself fixed recursively; a plain bool branch keeps form.
             BranchKind::Bool(
-                fix_mixed_ternary_for_bool(b, bools, decl_types).unwrap_or_else(|| b.to_string()),
+                fix_mixed_ternary_for_bool(b, bools, decl_types, struct_fields, var_structs)
+                    .unwrap_or_else(|| b.to_string()),
             )
         } else if rhs_is_numeric_rvalue(b, bools, decl_types) {
-            let converted = convert_bool_rvalue(b, bools, "float");
+            let converted =
+                convert_bool_rvalue_typed(b, bools, "float", struct_fields, var_structs);
             let ct = converted.trim();
             if ct.starts_with("bool(") && call_spans_whole_expression(ct) {
                 BranchKind::Numeric(converted)
@@ -2932,7 +3037,7 @@ fn bool_rvalue_conversion_typed(
                 let toks: Vec<&str> = stripped.split_whitespace().collect();
                 let type_idx = toks
                     .iter()
-                    .position(|t| !matches!(*t, "const" | "highp" | "mediump" | "lowp"))
+                    .position(|t| !matches!(*t, "const" | "static" | "highp" | "mediump" | "lowp"))
                     .unwrap_or(toks.len());
                 let type_tok = toks.get(type_idx).copied();
                 let declaration =
@@ -3105,14 +3210,21 @@ fn bool_rvalue_conversion_typed(
                 // ternary whose branches mismatch (`c ? flag : 1.0`):
                 // its numeric branch wraps `bool(...)` so the branches
                 // unify as bool.
-                match fix_mixed_ternary_for_bool(trimmed, bools, decl_types) {
+                match fix_mixed_ternary_for_bool(
+                    trimmed,
+                    bools,
+                    decl_types,
+                    struct_fields,
+                    var_structs,
+                ) {
                     Some(fixed) => fixed,
                     None => continue,
                 }
             } else if !rhs_is_numeric_rvalue(trimmed, bools, decl_types) {
                 continue;
             } else {
-                let inner = convert_bool_rvalue(rhs, bools, "float");
+                let inner =
+                    convert_bool_rvalue_typed(rhs, bools, "float", struct_fields, var_structs);
                 let inner_trim = inner.trim();
                 if inner_trim.starts_with("bool(") && call_spans_whole_expression(inner_trim) {
                     inner
@@ -3121,7 +3233,7 @@ fn bool_rvalue_conversion_typed(
                 }
             }
         } else {
-            convert_bool_rvalue(rhs, bools, a.conv)
+            convert_bool_rvalue_typed(rhs, bools, a.conv, struct_fields, var_structs)
         };
         if converted == rhs.trim() {
             continue;
@@ -3229,7 +3341,18 @@ fn wrap_bool_producing_bracket_indices(s: &str) -> String {
 
 /// Converts one rvalue: comparison/logical groups via [`wrap_compound_rhs`],
 /// then bare known-bool operands in arithmetic position.
+#[allow(dead_code)] // test/entry compat wrapper
 fn convert_bool_rvalue(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
+    convert_bool_rvalue_typed(rhs, bools, conv, &HashMap::new(), &HashMap::new())
+}
+
+fn convert_bool_rvalue_typed(
+    rhs: &str,
+    bools: &HashSet<String>,
+    conv: &str,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> String {
     let trimmed = rhs.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -3239,14 +3362,24 @@ fn convert_bool_rvalue(rhs: &str, bools: &HashSet<String>, conv: &str) -> String
         out = wrap_compound_rhs(&out, bools, conv);
     }
     out = wrap_bool_producing_bracket_indices(&out);
-    wrap_bare_bool_operands(&out, bools, conv)
+    wrap_bare_bool_operands_typed(&out, bools, conv, struct_fields, var_structs)
 }
 
 /// Rescans the index brackets inside an already-wrapped bool chain
 /// (`flags[flag]` -> the inner `flag` becomes `int(flag)`): wrapping the
 /// whole chain verbatim left a bool index inside `float(flags[flag])`.
 /// The base word itself is left alone (the caller wraps it).
+#[allow(dead_code)] // test/entry compat wrapper
 fn wrap_bool_chain_indices(chain: &str, bools: &HashSet<String>) -> String {
+    wrap_bool_chain_indices_typed(chain, bools, &HashMap::new(), &HashMap::new())
+}
+
+fn wrap_bool_chain_indices_typed(
+    chain: &str,
+    bools: &HashSet<String>,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> String {
     let bytes = chain.as_bytes();
     let mut out = String::with_capacity(chain.len() + 8);
     let mut last = 0usize;
@@ -3270,10 +3403,12 @@ fn wrap_bool_chain_indices(chain: &str, bools: &HashSet<String>) -> String {
             }
             if let Some(close) = close {
                 out.push_str(&chain[last..=i]);
-                out.push_str(&wrap_bare_bool_operands(
+                out.push_str(&wrap_bare_bool_operands_typed(
                     &chain[i + 1..close - 1],
                     bools,
                     "int",
+                    struct_fields,
+                    var_structs,
                 ));
                 out.push(']');
                 last = close;
@@ -3296,7 +3431,18 @@ fn wrap_bool_chain_indices(chain: &str, bools: &HashSet<String>) -> String {
 /// bracket a bare bool also converts to `int(...)` (`arr[flag]` ->
 /// `arr[int(flag)]`). Logical/comparison operands, ternary conditions
 /// and `!`-operands keep their bool form (handled by the other passes).
+#[allow(dead_code)] // test/entry compat wrapper
 fn wrap_bare_bool_operands(s: &str, bools: &HashSet<String>, conv: &str) -> String {
+    wrap_bare_bool_operands_typed(s, bools, conv, &HashMap::new(), &HashMap::new())
+}
+
+fn wrap_bare_bool_operands_typed(
+    s: &str,
+    bools: &HashSet<String>,
+    conv: &str,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> String {
     #[derive(Clone, Copy, PartialEq)]
     enum Frame {
         Call,
@@ -3424,20 +3570,26 @@ fn wrap_bare_bool_operands(s: &str, bools: &HashSet<String>, conv: &str) -> Stri
                     }
                     (in_call, bracket_index)
                 };
-                if !bools.contains(word) {
-                    // Descend into an index bracket (`arr[flag]`,
-                    // `f(arr[flag])`): the base word is not itself a bool,
-                    // but its index may hold a bare bool operand —
-                    // skipping the whole chain here made the documented
-                    // index conversion unreachable for non-bool bases.
-                    let mut j = i;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if j < bytes.len() && bytes[j] == b'[' {
-                        continue;
-                    }
-                    i = chain_end;
+                // A bare bool operand is a known-bool base (`flag`,
+                // `flags[i]`) or a member chain whose final struct field
+                // is bool-typed (`s.valid`, `arr[i].valid`): resolve the
+                // whole chain from its base word via the struct-field
+                // maps, never by the base name alone.
+                let is_bool_chain = bools.contains(word)
+                    || resolve_member_target_conv(&s[start..chain_end], struct_fields, var_structs)
+                        == Some(Some("bool"));
+                if !is_bool_chain {
+                    // Descend into the chain instead of jumping it
+                    // (`arr[flag]`, `arr[s.valid]`, `f(arr[flag])`): the
+                    // base word is not itself a bool, but an index inside
+                    // the chain may hold a bare bool operand — jumping
+                    // the whole member chain here made the documented
+                    // index conversion unreachable for non-bool bases,
+                    // and left bool struct-field operands (`s.valid` in
+                    // a numeric context) unconverted. `i` already sits
+                    // at the end of the base word, so continuing lets the
+                    // loop walk the `.`/`[` postfixes and process any
+                    // bracket interior as its own operand.
                     continue;
                 }
                 let imm_next = s[chain_end..].trim_start().chars().next();
@@ -3459,8 +3611,9 @@ fn wrap_bare_bool_operands(s: &str, bools: &HashSet<String>, conv: &str) -> Stri
                 if before_trim.ends_with('.') {
                     // Member name (`arr[0].flag` reached by descending into
                     // the bracket): the bool-name match is a field access,
-                    // not a bare operand.
-                    i = chain_end;
+                    // not a bare operand. Descend past this name only
+                    // (`i` is already at its end) so a bracket after it
+                    // (`s.items[s.valid]`) still converts its interior.
                     continue;
                 }
                 // Neighbours skipping grouping parens.
@@ -3560,7 +3713,12 @@ fn wrap_bare_bool_operands(s: &str, bools: &HashSet<String>, conv: &str) -> Stri
                     conv
                 });
                 out.push('(');
-                out.push_str(&wrap_bool_chain_indices(&s[start..chain_end], bools));
+                out.push_str(&wrap_bool_chain_indices_typed(
+                    &s[start..chain_end],
+                    bools,
+                    struct_fields,
+                    var_structs,
+                ));
                 out.push(')');
                 last = chain_end;
                 i = chain_end;
@@ -4531,6 +4689,7 @@ fn direct_or_ternary_branch(s: &str) -> bool {
 
 /// HLSL converts a float to bool for `!x`; GLSL requires a bool operand. In value positions
 /// (call arguments, ternary branches, arithmetic) the result is a float again, as in HLSL.
+#[allow(dead_code)] // test/entry compat wrapper
 fn negate_non_bool(
     line: &str,
     bools: &HashSet<String>,
@@ -4539,6 +4698,29 @@ fn negate_non_bool(
     fn_headers: &[(usize, bool, &'static str)],
     decl_types: &HashMap<String, &'static str>,
 ) -> String {
+    negate_non_bool_typed(
+        line,
+        bools,
+        fn_return_is_bool,
+        fn_return_conv,
+        fn_headers,
+        decl_types,
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn negate_non_bool_typed(
+    line: &str,
+    bools: &HashSet<String>,
+    fn_return_is_bool: Option<bool>,
+    fn_return_conv: &'static str,
+    fn_headers: &[(usize, bool, &'static str)],
+    decl_types: &HashMap<String, &'static str>,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> String {
     negate_non_bool_inner(
         line,
         bools,
@@ -4546,6 +4728,8 @@ fn negate_non_bool(
         fn_return_conv,
         fn_headers,
         decl_types,
+        struct_fields,
+        var_structs,
         0,
     )
 }
@@ -4558,6 +4742,8 @@ fn negate_non_bool_inner(
     fn_return_conv: &'static str,
     fn_headers: &[(usize, bool, &'static str)],
     decl_types: &HashMap<String, &'static str>,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
     depth: usize,
 ) -> String {
     // Cap the per-`!()`-nesting recursion: `!(!(!…))` thousands deep
@@ -4703,6 +4889,8 @@ fn negate_non_bool_inner(
                     "float",
                     &[],
                     decl_types,
+                    struct_fields,
+                    var_structs,
                     depth + 1,
                 );
                 &operand_owned
@@ -4873,7 +5061,7 @@ fn negate_non_bool_inner(
                 let tokens: Vec<&str> = lhs_stripped.split_whitespace().collect();
                 let type_idx = tokens
                     .iter()
-                    .position(|t| !matches!(*t, "const" | "highp" | "mediump" | "lowp"))
+                    .position(|t| !matches!(*t, "const" | "static" | "highp" | "mediump" | "lowp"))
                     .unwrap_or(tokens.len());
                 let type_tok = tokens.get(type_idx).copied();
                 let is_decl_type = |t: &str| {
@@ -4945,20 +5133,45 @@ fn negate_non_bool_inner(
                         }
                     }
                     let seg = strip_braceless_prefix(lhs[seg_start..].trim());
-                    let base: String = seg
-                        .trim_start_matches("const ")
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    let is_bool = bools.contains(&base);
-                    // A previously declared integer target types the
-                    // negation (`x = !h` with `int x` -> `int(!bool(h))`).
-                    let declared_conv = decl_types.get(&base).copied();
-                    (
-                        is_bool,
-                        declared_conv.is_some(),
-                        declared_conv.unwrap_or("float"),
-                    )
+                    // Member-access targets type by their struct field,
+                    // never by the base name alone (`s.valid = !h` on a
+                    // bool field keeps `!bool(h)`, `s.n = !h` on an int
+                    // field takes `int(!bool(h))`, not the float form
+                    // naga rejects on those stores).
+                    let seg_member = {
+                        let mut rest = seg.trim_start();
+                        loop {
+                            let first = rest.split_whitespace().next().unwrap_or("");
+                            if matches!(first, "const" | "static" | "highp" | "mediump" | "lowp")
+                                && rest.len() > first.len()
+                            {
+                                rest = rest[first.len()..].trim_start();
+                            } else {
+                                break rest;
+                            }
+                        }
+                    };
+                    match resolve_member_target_conv(seg_member, struct_fields, var_structs) {
+                        Some(Some("bool")) => (true, false, "float"),
+                        Some(Some(fam)) => (false, true, fam),
+                        Some(None) => (false, false, "float"),
+                        None => {
+                            let base: String = seg_member
+                                .chars()
+                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                .collect();
+                            let is_bool = bools.contains(&base);
+                            // A previously declared integer target types
+                            // the negation (`x = !h` with `int x` ->
+                            // `int(!bool(h))`).
+                            let declared_conv = decl_types.get(&base).copied();
+                            (
+                                is_bool,
+                                declared_conv.is_some(),
+                                declared_conv.unwrap_or("float"),
+                            )
+                        }
+                    }
                 }
             } else if trimmed.starts_with("return")
                 && trimmed[6..]
@@ -5432,15 +5645,136 @@ fn expr_starts_with_float_builtin(expr: &str) -> bool {
     FLOAT_BUILTINS.contains(&&s[..word_end]) && s[word_end..].trim_start().starts_with('(')
 }
 
+/// Identifier segments of a member/index assignment target
+/// (`arr[i].pos`, `s.inner.pos`, `v.xy`): split at top-level `.`
+/// (dots inside brackets belong to the index), each segment stripped
+/// of its bracket suffixes.
+fn target_chain_idents(target: &str) -> Vec<&str> {
+    let target = target.trim();
+    let bytes = target.as_bytes();
+    let mut idents = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    fn push_seg<'t>(seg: &'t str, idents: &mut Vec<&'t str>) {
+        let ident = seg.split('[').next().unwrap_or(seg).trim();
+        if !ident.is_empty() {
+            idents.push(ident);
+        }
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => depth = (depth - 1).max(0),
+            b'.' if depth <= 0 => {
+                push_seg(&target[start..i], &mut idents);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    push_seg(&target[start..], &mut idents);
+    idents
+}
+
+fn is_swizzle_ident(s: &str) -> bool {
+    (1..=4).contains(&s.len()) && s.chars().all(|c| "xyzwrgba".contains(c))
+}
+
+/// Width of an assignment target: a bare/indexed variable's declared
+/// width, a swizzle target's component count, or a struct-field
+/// target's field width resolved through the struct maps
+/// (`s.pos` on a `vec3` field -> 3, `s.pos.xy` -> 2). An unknown
+/// field (base not a known struct variable, or field not declared)
+/// yields `None` so truncation is skipped exactly as before.
+fn member_target_width(
+    target: &str,
+    widths: &HashMap<String, usize>,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> Option<usize> {
+    let idents = target_chain_idents(target);
+    let base = idents.first().copied()?;
+    if idents.len() == 1 {
+        return widths.get(base).copied();
+    }
+    if let Some(start_struct) = var_structs.get(base) {
+        let mut cur: String = start_struct.clone();
+        for (idx, member) in idents[1..].iter().enumerate() {
+            let last = idx + 2 == idents.len();
+            match struct_fields.get(cur.as_str()).and_then(|f| f.get(*member)) {
+                Some(raw) => {
+                    if last {
+                        return (type_width(raw) > 0).then(|| type_width(raw));
+                    }
+                    cur = raw.clone();
+                }
+                None => {
+                    if last && idx > 0 && is_swizzle_ident(member) {
+                        return Some(member.len());
+                    }
+                    return None;
+                }
+            }
+        }
+        return None;
+    }
+    let last = idents.last().copied()?;
+    if is_swizzle_ident(last) {
+        Some(last.len())
+    } else {
+        None
+    }
+}
+
+/// Raw declared type of a struct-field assignment target's final
+/// field, when the whole chain resolves through the struct maps.
+fn member_target_raw_type(
+    target: &str,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> Option<String> {
+    let idents = target_chain_idents(target);
+    let base = idents.first().copied()?;
+    if idents.len() < 2 {
+        return None;
+    }
+    let mut cur: String = var_structs.get(base)?.clone();
+    for (idx, member) in idents[1..].iter().enumerate() {
+        let last = idx + 2 == idents.len();
+        let raw = struct_fields
+            .get(cur.as_str())
+            .and_then(|f| f.get(*member))?;
+        if last {
+            return Some(raw.clone());
+        }
+        cur = raw.clone();
+    }
+    None
+}
+
 /// Statement-level HLSL conversions around vector widths:
 ///
 /// - `vec2 a = 0.0, b = x;` -> a scalar literal initialising a vector gets its constructor;
 /// - `vec2 da = v4 * s;` / `da = v4 * s;` / `da.xy *= v4;` -> a wider vector variable used
 ///   directly as an operand is truncated to the target width.
+#[allow(dead_code)] // test/entry compat wrapper
 fn convert_vector_statement(
     line: &str,
     widths: &HashMap<String, usize>,
     decl_types: &HashMap<String, &'static str>,
+) -> String {
+    convert_vector_statement_typed(line, widths, decl_types, &HashMap::new(), &HashMap::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_vector_statement_typed(
+    line: &str,
+    widths: &HashMap<String, usize>,
+    decl_types: &HashMap<String, &'static str>,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
 ) -> String {
     // `float v = texSample2D(...)` keeps the first channel; `int bar = step(...)` is a float in
     // HLSL terms (it later multiplies vectors).
@@ -5449,9 +5783,13 @@ fn convert_vector_statement(
     // line verbatim (`void main() { float x = …; }` converts the inner decl).
     // Every return below recurses into the text after the statement it just
     // handled, so a line carrying several inline statements converts all of
-    // them instead of returning after the first.
+    // them instead of returning after the first. It also recurses into
+    // the matched prefix (`c[1]`, which ends before the matched statement
+    // at a `;`/`{`/`}` boundary): a later statement's pattern would
+    // otherwise swallow an earlier convertible one into its prefix
+    // verbatim (`vec2 d = v4; vec3 c = texture(…);` kept `d` wide).
     let sampled = re!(
-        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*(?:(?:const|lowp|mediump|highp)\s+)*)(float[234]?|vec[234])\s+(\w+)\s*=\s*((?:texSample2D|texture|texSample2DLod|textureLod)\s*\(.*?\))\s*;(.*)$"
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*(?:(?:const|static|lowp|mediump|highp)\s+)*)(float[234]?|vec[234])\s+(\w+)\s*=\s*((?:texSample2D|texture|texSample2DLod|textureLod)\s*\(.*?\))\s*;(.*)$"
     );
     if let Some(c) = sampled.captures(line) {
         if call_spans_whole_expression(&c[4]) {
@@ -5466,11 +5804,23 @@ fn convert_vector_statement(
             let call = truncate_texture_calls(&c[4], width);
             return format!(
                 "{}{} {} = {};{}",
-                &c[1],
+                &convert_vector_statement_typed(
+                    &c[1],
+                    widths,
+                    decl_types,
+                    struct_fields,
+                    var_structs
+                ),
                 ty,
                 &c[3],
                 call,
-                convert_vector_statement(&c[5], widths, decl_types)
+                convert_vector_statement_typed(
+                    &c[5],
+                    widths,
+                    decl_types,
+                    struct_fields,
+                    var_structs
+                )
             );
         }
     }
@@ -5482,26 +5832,36 @@ fn convert_vector_statement(
     // closing paren or `else`/`do` ends it, not a `;`/`{`/`}` — otherwise
     // the assignment was read as the header itself and never got its `.x`.
     let sampled_plain = re!(
-        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+)(\[[^\]]*\])?(\.[xyzwrgba])?\s*=\s*((?:texSample2DLod|texSample2D|textureLod|texture)\s*\(.*?\))\s*;(.*)$"
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+(?:\s*(?:\.\s*\w+|\[[^\]]*\])*))\s*=\s*((?:texSample2DLod|texSample2D|textureLod|texture)\s*\(.*?\))\s*;(.*)$"
     );
     if let Some(c) = sampled_plain.captures(line) {
-        // Target width: a swizzle target's component count, else the
-        // declared variable width. Any width below 4 truncates the
-        // sample (`.x` / `.xy` / `.xyz`), not just scalars.
-        let target_width = match c.get(4) {
-            Some(sw) => Some(sw.as_str().len() - 1),
-            None => widths.get(&c[2]).copied(),
-        };
+        // Target width: a swizzle target's component count, a struct
+        // field target's field width (`s.color = texture(…)` on a vec3
+        // field truncates to `.xyz`), else the declared variable width.
+        // An unknown field yields no width and the sample is left alone.
+        // Any width below 4 truncates the sample (`.x` / `.xy` / `.xyz`),
+        // not just scalars.
+        let target_width = member_target_width(&c[2], widths, struct_fields, var_structs);
         if let Some(w) = target_width.filter(|&w| (1..4).contains(&w)) {
-            if call_spans_whole_expression(&c[5]) {
+            if call_spans_whole_expression(&c[3]) {
                 return format!(
-                    "{}{}{}{} = {};{}",
-                    &c[1],
-                    &c[2],
-                    c.get(3).map(|m| m.as_str()).unwrap_or(""),
-                    c.get(4).map(|m| m.as_str()).unwrap_or(""),
-                    truncate_texture_calls(&c[5], w),
-                    convert_vector_statement(&c[6], widths, decl_types)
+                    "{}{} = {};{}",
+                    &convert_vector_statement_typed(
+                        &c[1],
+                        widths,
+                        decl_types,
+                        struct_fields,
+                        var_structs
+                    ),
+                    c[2].trim_end(),
+                    truncate_texture_calls(&c[3], w),
+                    convert_vector_statement_typed(
+                        &c[4],
+                        widths,
+                        decl_types,
+                        struct_fields,
+                        var_structs
+                    )
                 );
             }
         }
@@ -5514,7 +5874,7 @@ fn convert_vector_statement(
     // arguments WE authors pass); an all-int `clamp` keeps its value
     // through the float declaration, matching the step/mix shapes.
     let int_float = re!(
-        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*(?:(?:const|lowp|mediump|highp)\s+)*)((?:int|uint))(\s+.+)$"
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*(?:(?:const|static|lowp|mediump|highp)\s+)*)((?:int|uint))(\s+.+)$"
     );
     if let Some(c) = int_float.captures(line) {
         // Only a declaration whose first declarator initialises from a
@@ -5559,7 +5919,13 @@ fn convert_vector_statement(
                 return format!(
                     "{}{}",
                     &line[..=brace],
-                    convert_vector_statement(&line[brace + 1..], widths, decl_types)
+                    convert_vector_statement_typed(
+                        &line[brace + 1..],
+                        widths,
+                        decl_types,
+                        struct_fields,
+                        var_structs,
+                    )
                 );
             }
             // Prototype-shaped: never convert the type token.
@@ -5601,7 +5967,16 @@ fn convert_vector_statement(
             // The line prefix (preceding text / qualifiers) belongs to
             // the first emitted declaration only.
             let joined = if let Some((first, tail)) = pieces.split_first() {
-                let mut s = format!("{}{first}", &c[1]);
+                let mut s = format!(
+                    "{}{first}",
+                    &convert_vector_statement_typed(
+                        &c[1],
+                        widths,
+                        decl_types,
+                        struct_fields,
+                        var_structs
+                    )
+                );
                 for p in tail {
                     s.push(' ');
                     s.push_str(p);
@@ -5614,7 +5989,13 @@ fn convert_vector_statement(
                 Some(s) => format!(
                     "{}{}",
                     joined,
-                    convert_vector_statement(&rest[s + 1..], widths, decl_types)
+                    convert_vector_statement_typed(
+                        &rest[s + 1..],
+                        widths,
+                        decl_types,
+                        struct_fields,
+                        var_structs,
+                    )
                 ),
                 None => joined,
             };
@@ -5631,12 +6012,14 @@ fn convert_vector_statement(
     // `if (c) x = wideVec;`, `for (…) vec4 d = …`) must not read its header
     // as the statement start and skip the conversion.
     let decl = re!(
-        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)((?:(?:const|lowp|mediump|highp)\s+)*)(vec[234]|float[234]?|ivec[234]|uvec[234]|bvec[234]|int[234]|uint[234]|bool[234]|int|uint|bool)\s+(.+?)\s*;(.*)$"
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)((?:(?:const|static|lowp|mediump|highp)\s+)*)(vec[234]|float[234]?|ivec[234]|uvec[234]|bvec[234]|int[234]|uint[234]|bool[234]|int|uint|bool)\s+(.+?)\s*;(.*)$"
     );
-    // LHS may be bare, indexed (`arr[i] = ...`, width from the array's declaration) or
-    // carry a 1–4 component swizzle (`da.x = ...` truncates to a scalar).
+    // LHS may be bare, indexed (`arr[i] = ...`, width from the array's declaration),
+    // carry a 1–4 component swizzle (`da.x = ...` truncates to a scalar), or be a
+    // struct-field member target (`s.pos`, `arr[i].color`, `s.pos.xy` — width from
+    // the field's declared type via the struct maps; unknown fields skip).
     let assign = re!(
-        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+)(\[[^\]]*\])?(\.[xyzwrgba]{1,4})?\s*(\+=|-=|\*=|/=|&=|\|=|\^=|<<=|>>=|%=|=)\s*([^=].*?)\s*;(.*)$"
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+(?:\s*(?:\.\s*\w+|\[[^\]]*\])*))\s*(\+=|-=|\*=|/=|&=|\|=|\^=|<<=|>>=|%=|=)\s*([^=].*?)\s*;(.*)$"
     );
     if let Some(c) = decl.captures(line) {
         if !c[4].contains('=') {
@@ -5644,7 +6027,13 @@ fn convert_vector_statement(
             return format!(
                 "{}{}",
                 &line[..cut],
-                convert_vector_statement(&c[5], widths, decl_types)
+                convert_vector_statement_typed(
+                    &c[5],
+                    widths,
+                    decl_types,
+                    struct_fields,
+                    var_structs
+                )
             );
         }
         // A function definition/pointer declarator (`float BlendFoo(float b)
@@ -5658,7 +6047,13 @@ fn convert_vector_statement(
             return format!(
                 "{}{}",
                 &line[..cut],
-                convert_vector_statement(&c[5], widths, decl_types)
+                convert_vector_statement_typed(
+                    &c[5],
+                    widths,
+                    decl_types,
+                    struct_fields,
+                    var_structs
+                )
             );
         }
         let ty = c[3].to_string();
@@ -5722,8 +6117,19 @@ fn convert_vector_statement(
                 _ => d.trim().to_string(),
             })
             .collect();
-        return format!("{}{}{} {};", &c[1], &c[2], ty, declarators.join(", "))
-            + &convert_vector_statement(&c[5], widths, decl_types);
+        return format!(
+            "{}{}{} {};",
+            &convert_vector_statement_typed(&c[1], widths, decl_types, struct_fields, var_structs),
+            &c[2],
+            ty,
+            declarators.join(", ")
+        ) + &convert_vector_statement_typed(
+            &c[5],
+            widths,
+            decl_types,
+            struct_fields,
+            var_structs,
+        );
     }
     if let Some(c) = assign.captures(line) {
         let tail = |line: &str, tail: &str| -> String {
@@ -5731,19 +6137,24 @@ fn convert_vector_statement(
             format!(
                 "{}{}",
                 &line[..cut],
-                convert_vector_statement(tail, widths, decl_types)
+                convert_vector_statement_typed(
+                    tail,
+                    widths,
+                    decl_types,
+                    struct_fields,
+                    var_structs
+                )
             )
         };
-        let n_opt = match c.get(4) {
-            Some(sw) => Some(sw.as_str().len() - 1),
-            None => widths.get(&c[2]).copied(),
-        };
+        let target_idents = target_chain_idents(&c[2]);
+        let target_base = target_idents.first().copied().unwrap_or("");
+        let n_opt = member_target_width(&c[2], widths, struct_fields, var_structs);
         let n = n_opt.unwrap_or(1);
         let rhs = if n_opt.is_some() {
-            let rhs = truncate_texture_calls(&c[6], n);
+            let rhs = truncate_texture_calls(&c[4], n);
             truncate_operands(&rhs, n, widths)
         } else {
-            c[6].to_string()
+            c[4].to_string()
         };
         // Scalar → vector assignment splats through the target's
         // constructor (`vec2 d; d = 0.0;` / `d.xy = 0.0;` /
@@ -5751,7 +6162,7 @@ fn convert_vector_statement(
         // while declarations already splat literals (the `=` guard
         // keeps compound assignments, valid component-wise, bare).
         // The constructor family follows the target's declared type.
-        let rhs_splat = if c[5] == *"=" && n > 1 {
+        let rhs_splat = if c[3] == *"=" && n > 1 {
             let core = {
                 let mut t = rhs.trim();
                 while t.starts_with('(')
@@ -5787,11 +6198,15 @@ fn convert_vector_statement(
         // target wraps in the target constructor (`b = uint(step(…));`):
         // a float→uint store is rejected by naga, and the declaration
         // conversion above only covers `uint b = step(…)` initialisers.
-        let int_wrap = if c[5] == *"="
-            && c.get(4).is_none_or(|sw| sw.as_str().len() == 2)
-            && matches!(decl_types.get(&c[2]).copied(), Some("int" | "uint"))
+        let bare_or_single_swizzle = target_idents.len() == 1
+            || (target_idents.len() == 2
+                && target_idents[1].len() == 1
+                && is_swizzle_ident(target_idents[1]));
+        let int_wrap = if c[3] == *"="
+            && bare_or_single_swizzle
+            && matches!(decl_types.get(target_base).copied(), Some("int" | "uint"))
         {
-            let fam = decl_types.get(&c[2]).copied().unwrap_or("float");
+            let fam = decl_types.get(target_base).copied().unwrap_or("float");
             let t = rhs.trim();
             if expr_starts_with_float_builtin(t) && !t.starts_with(&format!("{fam}(")) {
                 Some(format!("{fam}({t})"))
@@ -5802,30 +6217,46 @@ fn convert_vector_statement(
             None
         };
         if n_opt.is_none() && int_wrap.is_none() {
-            return tail(line, &c[7]);
+            return tail(line, &c[5]);
         }
         let rhs = if let Some(wrapped) = int_wrap {
             wrapped
         } else if rhs_splat {
-            let vec_ty = match decl_types.get(&c[2]).copied() {
-                Some("int") => format!("ivec{n}"),
-                Some("uint") => format!("uvec{n}"),
-                _ => format!("vec{n}"),
+            let vec_ty = match member_target_raw_type(&c[2], struct_fields, var_structs) {
+                Some(raw)
+                    if raw.starts_with("ivec") || (raw.starts_with("int") && raw.len() > 3) =>
+                {
+                    format!("ivec{n}")
+                }
+                Some(raw)
+                    if raw.starts_with("uvec") || (raw.starts_with("uint") && raw.len() > 4) =>
+                {
+                    format!("uvec{n}")
+                }
+                Some(raw)
+                    if raw.starts_with("bvec") || (raw.starts_with("bool") && raw.len() > 4) =>
+                {
+                    format!("bvec{n}")
+                }
+                Some(_) => format!("vec{n}"),
+                None => match decl_types.get(target_base).copied() {
+                    Some("int") => format!("ivec{n}"),
+                    Some("uint") => format!("uvec{n}"),
+                    _ => format!("vec{n}"),
+                },
             };
             format!("{vec_ty}({})", rhs.trim())
-        } else if rhs == c[6] {
-            return tail(line, &c[7]);
+        } else if rhs == c[4] {
+            return tail(line, &c[5]);
         } else {
             rhs
         };
         return format!(
-            "{}{}{}{} {} {rhs};{}",
-            &c[1],
-            &c[2],
-            c.get(3).map(|m| m.as_str()).unwrap_or(""),
-            c.get(4).map(|m| m.as_str()).unwrap_or(""),
-            &c[5],
-            convert_vector_statement(&c[7], widths, decl_types)
+            "{}{} {} {rhs};{}",
+            &convert_vector_statement_typed(&c[1], widths, decl_types, struct_fields, var_structs),
+            c[2].trim_end(),
+            &c[3],
+            convert_vector_statement_typed(&c[5], widths, decl_types, struct_fields, var_structs)
         );
     }
     line.to_string()

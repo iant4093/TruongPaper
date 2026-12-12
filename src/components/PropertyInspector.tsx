@@ -92,21 +92,49 @@ type ConditionValue = string | number | boolean | string[] | undefined;
  *  with that property as a plain (falsy) value. */
 const PARSE_FAILURE: unique symbol = Symbol('property-condition-parse-failure');
 
+/** Per-evaluation memo for `asBool` string operands (installed by
+ *  `evaluatePropertyCondition` for the duration of one parse): a 1MB
+ *  numeric string rescanned (trim/toLowerCase/Number) at every use in a
+ *  400-term chain cost ~471ms — memoizing by the operand string itself
+ *  collapses that to one scan per distinct operand within the evaluation.
+ *  Null outside an evaluation (plain single calls compute directly). */
+let asBoolStringCache: Map<string, boolean | null> | null = null;
+
 /** Bool encodings Wallpaper Engine mixes freely: true, 1, '1', 'true' (and their falses),
  *  with strings compared trimmed and case-folded (' True ', 'FALSE'). */
 function asBool(value: ConditionValue): boolean | null {
   if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    if (normalized === 'true' || normalized === '1') return true;
-    if (normalized === 'false' || normalized === '0') return false;
-    // Numeric spellings of 0/1 ('0.0', '1.00', …) and the empty string take the
-    // numeric path (Number('') === 0): '0.0' is a false, not a non-empty truthy
-    // string. Other numbers ('2') are NOT bool encodings and stay null here.
-    if (normalized === '') return false;
-    const numeric = Number(normalized);
-    if (numeric === 0) return false;
-    if (numeric === 1) return true;
-    return null;
+    const cache = asBoolStringCache;
+    if (cache) {
+      const hit = cache.get(value);
+      if (hit !== undefined || cache.has(value)) return hit ?? null;
+    }
+    let result: boolean | null;
+    const trimmed = value.trim();
+    if (trimmed === '') {
+      result = false;
+    } else if (trimmed.length <= 5) {
+      // Only short strings can be the word spellings ('true'/'false');
+      // case-fold just those instead of lowercasing a megabyte operand.
+      const normalized = trimmed.toLowerCase();
+      if (normalized === 'true' || normalized === '1') result = true;
+      else if (normalized === 'false' || normalized === '0') result = false;
+      else {
+        // Numeric spellings of 0/1 ('0.0', '1.00', …) take the numeric
+        // path: '0.0' is a false, not a non-empty truthy string. Other
+        // numbers ('2') are NOT bool encodings and stay null here.
+        const numeric = Number(normalized);
+        result = numeric === 0 ? false : numeric === 1 ? true : null;
+      }
+    } else {
+      // Long strings can only be bool encodings via the numeric path
+      // ('1.000…', '0e0…'): Number() is case-insensitive for the 0/1
+      // spellings that matter, so skip the toLowerCase copy entirely.
+      const numeric = Number(trimmed);
+      result = numeric === 0 ? false : numeric === 1 ? true : null;
+    }
+    if (cache && cache.size < 1024) cache.set(value, result);
+    return result;
   }
   if (value === true || value === 1) return true;
   if (value === false || value === 0) return false;
@@ -556,6 +584,11 @@ export function evaluatePropertyCondition(
   const expandReplaceLength = (replacement: string, matchLen: number, prefixLen: number, suffixLen: number): number => {
     let out = 0;
     for (let i = 0; i < replacement.length; i += 1) {
+      // Scan-work budget: examining more replacement characters than the
+      // materialization cap fails open (the >cap return makes
+      // chargeProduced reject) WITHOUT scanning the rest — an estimator
+      // must never do unbounded work just to price a replacement.
+      if (i > MAX_MATERIALIZED) return MAX_MATERIALIZED + 1;
       if (replacement[i] !== '$' || i + 1 >= replacement.length) { out += 1; continue; }
       const next = replacement[i + 1];
       if (next === '$') { out += 1; i += 1; }
@@ -563,32 +596,28 @@ export function evaluatePropertyCondition(
       else if (next === '`') { out += prefixLen; i += 1; }
       else if (next === "'") { out += suffixLen; i += 1; }
       else { out += 1; }
+      if (out > MAX_MATERIALIZED) return out;
     }
     return out;
   };
   // Exact produced length for String.replace with a STRING pattern (no
   // captures: $n stays literal), computed arithmetically with early exit
   // past the cap so "$'"-style expansion never materializes first.
+  // FIRST-MATCH-ONLY semantics, mirroring the actual
+  // `haystack.replace(pattern, replacement)` below (a string pattern
+  // replaces only the first occurrence): the old replace-all model
+  // overcharged `$'`/`$`` expansions into false PARSE_FAILUREs, and for
+  // an empty pattern rescanned replacement×haystack uncharged
+  // (3.9s on a 20k haystack × 50k `$&` replacement).
   const estimateReplaceLength = (haystack: string, pattern: string, replacement: string): number => {
     if (pattern === '') {
-      let total = haystack.length;
-      for (let pos = 0; pos <= haystack.length; pos += 1) {
-        total += expandReplaceLength(replacement, 0, pos, haystack.length - pos);
-        if (total > MAX_MATERIALIZED) return total;
-      }
-      return total;
+      // Empty pattern matches once at index 0 ($& = '', $` = '', $' = all).
+      return haystack.length + expandReplaceLength(replacement, 0, 0, haystack.length);
     }
-    let total = haystack.length;
-    let from = 0;
-    while (from <= haystack.length) {
-      const at = haystack.indexOf(pattern, from);
-      if (at < 0) break;
-      total -= pattern.length;
-      total += expandReplaceLength(replacement, pattern.length, at, haystack.length - (at + pattern.length));
-      if (total > MAX_MATERIALIZED) return total;
-      from = at + pattern.length;
-    }
-    return total;
+    const at = haystack.indexOf(pattern);
+    if (at < 0) return haystack.length;
+    return haystack.length - pattern.length
+      + expandReplaceLength(replacement, pattern.length, at, haystack.length - (at + pattern.length));
   };
   // Whether the most recently parsed operand was a bare unary expression
   // (!x, -x, +x, ~x — not parenthesized): `**` rejects a unary left operand
@@ -1036,12 +1065,16 @@ export function evaluatePropertyCondition(
     if (alternate === PARSE_FAILURE) return PARSE_FAILURE;
     return alternate;
   };
+  const prevAsBoolCache = asBoolStringCache;
+  asBoolStringCache = new Map();
   try {
     const result = parseConditional();
     if (result === PARSE_FAILURE || pos !== tokens.length) return true;
     return conditionTruthy(result);
   } catch {
     return true;
+  } finally {
+    asBoolStringCache = prevAsBoolCache;
   }
 }
 
@@ -1288,7 +1321,13 @@ export function markdownPlainText(text: string): string {
             if (s[k] === ']') { j = k; break; }
             k += 1;
           }
-          if (j < 0) { out += s.slice(i); i = s.length; break; }
+          // Unmatched '[': emit it literally and CONTINUE parsing the
+          // remainder (mirroring the renderer's recovery) instead of
+          // aborting to the literal rest — later emphasis/links after
+          // the '[' still strip. failedLinkClose=∞ records that no ']'
+          // exists from here on, so a '[' flood stays O(n) (each later
+          // '[' emits literally without rescanning the suffix).
+          if (j < 0) { failedLinkClose = Number.POSITIVE_INFINITY; out += '['; i += 1; continue; }
         }
         if (s[j + 1] === '(') {
           const end = destEndFor(j + 1);

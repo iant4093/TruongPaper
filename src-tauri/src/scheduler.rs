@@ -562,7 +562,18 @@ impl RotationScheduler {
     /// `note_outcome`): when the superseding manual action was on the routed
     /// span source or a sibling, the next tick's manual handling matches
     /// only that monitor's own id and would never clean this monitor.
-    fn discard_superseded_advance(&mut self, plan: &PlannedRotation) {
+    ///
+    /// A pause/suspend supersede (`pause_superseded`) additionally re-marks
+    /// the monitor overdue via `wake_pending`: `plan` already consumed the
+    /// timer when it emitted the plan (`last_rotation = now`), so without
+    /// this the monitor would wait a full fresh interval after unpausing —
+    /// unlike the paused-suppressed path, where `plan` never consumed the
+    /// timer and the overdue rotation fires on the next visible tick. The
+    /// wake-pending mark is preserved while the monitor stays unrenderable
+    /// (the timer branch skips unrenderable monitors before consuming it)
+    /// and fires as a wake rotation once it renders again; a manual/source
+    /// supersede instead clears it when that note is drained, as before.
+    fn discard_superseded_advance(&mut self, plan: &PlannedRotation, pause_superseded: bool) {
         if self.is_stale(plan) {
             return;
         }
@@ -617,6 +628,18 @@ impl RotationScheduler {
         if still_on_playlist {
             let prev = prev.expect("still-on-playlist implies a prev");
             self.positions.insert(monitor_id.clone(), prev);
+        }
+        if pause_superseded {
+            // Re-mark overdue (see the doc comment): the consumed timer is
+            // restored as a pending wake rotation, fired on the next tick
+            // that sees the monitor renderable instead of a full interval
+            // after the dropped plan. Prompt the next tick so the mark is
+            // re-evaluated (and parked) promptly rather than at the idle
+            // safety tick; while still paused it simply stays pending.
+            if let Some(s) = self.monitors.get_mut(monitor_id) {
+                s.wake_pending = true;
+            }
+            request_replan();
         }
     }
 
@@ -862,6 +885,54 @@ impl RotationScheduler {
         self.revision_deferred_positions.remove(monitor_id);
         self.deferred_tags.retain(|(id, _, _), _| id != monitor_id);
         self.position_changes.retain(|(id, _, _)| id != monitor_id);
+    }
+
+    /// Discards `monitor_id`'s deferred position entries tagged with a
+    /// superseded plan's `seq` that do not name `keep_slot` (the slot the
+    /// superseding emission actually shows): the superseded advance never
+    /// reached the display, and its dead-seq tag can never be released by a
+    /// later success — `note_succeeded` stays blocked by it and the entry
+    /// strands queued forever. Scoped by seq+slot, like the no-fallback
+    /// retry discard ([`Self::discard_deferred_position`] drops the whole
+    /// monitor): entries owned by other plans, and the entry for the slot
+    /// being shown, are untouched. `keep_slot == None` keeps every entry
+    /// (a non-playlist emission retags all of the predecessor's entries).
+    fn discard_superseded_deferred_slot(
+        &mut self,
+        monitor_id: &str,
+        superseded_seq: u64,
+        keep_slot: Option<(&str, usize)>,
+    ) {
+        if superseded_seq == 0 {
+            return;
+        }
+        let stale: Vec<(String, String, usize)> = self
+            .deferred_tags
+            .iter()
+            .filter(|(change, tag)| {
+                change.0 == monitor_id
+                    && **tag == superseded_seq
+                    && keep_slot.is_some_and(|(playlist_id, index)| {
+                        change.1 != playlist_id || change.2 != index
+                    })
+            })
+            .map(|(change, _)| change.clone())
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        for change in &stale {
+            self.deferred_tags.remove(change);
+        }
+        self.position_changes
+            .retain(|change| !stale.contains(change));
+        if !self
+            .deferred_tags
+            .keys()
+            .any(|change| change.0 == monitor_id)
+        {
+            self.revision_deferred_positions.remove(monitor_id);
+        }
     }
 
     /// When the next timed rotation (or a visibility re-check) is due after the last plan.
@@ -1510,7 +1581,16 @@ impl RotationScheduler {
                 continue;
             }
             if due <= now {
-                if m.renderable {
+                // "Never" (interval 0) suppresses a due retry like the
+                // timer branch above: a retry left pending from before the
+                // user set Never must not execute once on the next tick.
+                // The retry stays queued (rechecked like a non-renderable
+                // monitor) in case an interval is set again; retries that
+                // run despite suspension (forced presses, restores, photo
+                // draw retries) are user/launcher intent rather than timer
+                // rotations and still fire, exactly as the timer guard
+                // sits after the restore/forced branches in `plan`.
+                if m.renderable && (m.interval_secs != 0 || plan_runs_despite_suspended(&retry)) {
                     let playable_ids = self.playable_workshop_ids.as_ref();
                     // The retry was planned against an older snapshot: revalidate it
                     // against the current playlist (mode + playability + item identity)
@@ -1562,6 +1642,26 @@ impl RotationScheduler {
                                 }
                                 continue;
                             };
+                            // Fallback to a different slot than the failed
+                            // advance showed: that advance's deferred entry
+                            // (tagged with the retry's seq) names a slot
+                            // nobody will show, and no later success can
+                            // release it (the stamp-time retag below is
+                            // slot-scoped too) — discard it now, scoped by
+                            // the superseded seq+slot, like the no-fallback
+                            // discard above. A fallback to the same slot
+                            // keeps (and retags) its entry.
+                            let keep_slot = match &action {
+                                RotationAction::ShowPlaylistItem {
+                                    playlist_id, index, ..
+                                } => Some((playlist_id.as_str(), *index)),
+                                _ => None,
+                            };
+                            self.discard_superseded_deferred_slot(
+                                &retry.monitor_id,
+                                retry.seq,
+                                keep_slot,
+                            );
                             PlannedRotation {
                                 action,
                                 resumed: true,
@@ -1816,6 +1916,18 @@ impl RotationScheduler {
                         *tag = seq;
                     }
                 }
+                // Predecessor-tagged entries the slot-scoped retag above
+                // did not adopt (a fallback to a different slot) carry a
+                // dead seq: no success will ever release them and they
+                // block `note_succeeded`'s mark release. Discard them
+                // (already done at the fallback emission site; this keeps
+                // the invariant for any other slot-changing re-emission).
+                self.discard_superseded_deferred_slot(
+                    &monitor_id,
+                    predecessor_seq,
+                    slot.as_ref()
+                        .map(|(playlist_id, index)| (playlist_id.as_str(), *index)),
+                );
             }
             out[i].manual_generation = manual_generation;
             out[i].manual_global_generation = manual_global_generation;
@@ -2188,6 +2300,45 @@ pub(crate) struct LiveResetSnapshot {
     pub manual_revert_index: Option<usize>,
 }
 
+/// `monitor_id`'s routed (span) group from ONE atomic host snapshot
+/// ([`crate::host::WallpaperHost::routed_group_entries`]): sampling each
+/// candidate with separate `routed_entry_for_group` calls let a span
+/// publish land mid-batch and mix pre-/post-publish routing into a hybrid
+/// group that could coincidentally equal the previous group, returning a
+/// stale `manual_revert_index` decision from it. Candidates are every
+/// host-entry id plus `extra_ids` (and `monitor_id` itself).
+fn routed_group_for(
+    host: &crate::host::WallpaperHost,
+    monitor_id: &str,
+    extra_ids: &[String],
+) -> Vec<String> {
+    let mut candidates: Vec<String> = host
+        .monitors_snapshot()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    for id in extra_ids {
+        if !candidates.contains(id) {
+            candidates.push(id.clone());
+        }
+    }
+    if !candidates.iter().any(|id| id == monitor_id) {
+        candidates.push(monitor_id.to_string());
+    }
+    let routed_of = host.routed_group_entries(&candidates);
+    let routed_now = routed_of
+        .get(monitor_id)
+        .cloned()
+        .unwrap_or_else(|| monitor_id.to_string());
+    let mut group = vec![monitor_id.to_string(), routed_now.clone()];
+    for id in candidates {
+        if routed_of.get(&id) == Some(&routed_now) && !group.contains(&id) {
+            group.push(id);
+        }
+    }
+    group
+}
+
 /// Snapshot of `monitor_id`'s pending-reset state (see [`LiveResetSnapshot`]).
 pub(crate) fn live_reset_snapshot(
     host: &crate::host::WallpaperHost,
@@ -2250,23 +2401,10 @@ pub(crate) fn live_reset_snapshot(
             // Revalidate the routed group under this final hold: host
             // routing may have moved since the between-holds computation
             // even though the note ids are unchanged.
-            let routed_now = routed_entry_for_group(host, monitor_id);
-            let mut fresh_group = vec![monitor_id.to_string(), routed_now.clone()];
-            let mut fresh_candidates: Vec<String> = host
-                .monitors_snapshot()
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            for id in &ids {
-                if !fresh_candidates.contains(id) {
-                    fresh_candidates.push(id.clone());
-                }
-            }
-            for id in fresh_candidates {
-                if routed_entry_for_group(host, &id) == routed_now && !fresh_group.contains(&id) {
-                    fresh_group.push(id);
-                }
-            }
+            // Atomic routed snapshot (one host hold for the whole batch):
+            // per-candidate sampling could mix routing from before/after a
+            // span publish into a hybrid group equal to the previous one.
+            let fresh_group = routed_group_for(host, monitor_id, &ids);
             let mut sorted_fresh = fresh_group.clone();
             sorted_fresh.sort();
             sorted_fresh.dedup();
@@ -2327,23 +2465,7 @@ pub(crate) fn live_reset_snapshot(
         drop(entryless);
         drop(live);
         if grouped_ids.as_deref() != Some(ids.as_slice()) {
-            let routed = routed_entry_for_group(host, monitor_id);
-            routed_group = vec![monitor_id.to_string(), routed.clone()];
-            let mut group_candidates: Vec<String> = host
-                .monitors_snapshot()
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            for id in &ids {
-                if !group_candidates.contains(id) {
-                    group_candidates.push(id.clone());
-                }
-            }
-            for id in group_candidates {
-                if routed_entry_for_group(host, &id) == routed && !routed_group.contains(&id) {
-                    routed_group.push(id);
-                }
-            }
+            routed_group = routed_group_for(host, monitor_id, &ids);
             grouped_ids = Some(ids);
         }
     }
@@ -3590,7 +3712,7 @@ fn note_outcome(
         // source or a sibling, the next tick's own-monitor manual
         // handling never matches this monitor, so its
         // retry/deferred/`position_prev` would linger.
-        scheduler.discard_superseded_advance(&plan);
+        scheduler.discard_superseded_advance(&plan, outcome.pause_superseded);
     } else if outcome.failed {
         scheduler.note_failed(plan, now);
     } else if !playlist_revision_current(&plan) {
@@ -3628,6 +3750,12 @@ struct PlanOutcome {
     /// change, or shutdown superseded it. Neither a success (the advance
     /// was never shown) nor a retry.
     superseded: bool,
+    /// Dropped without executing because the monitor became suspended or
+    /// unrenderable after emission (`execute_plan`'s recheck): the plan's
+    /// timer was already consumed at emission, so its discard must
+    /// re-mark the monitor overdue instead of waiting a full interval
+    /// after unpause (see `discard_superseded_advance`).
+    pause_superseded: bool,
 }
 
 const PLAN_FAILED: PlanOutcome = PlanOutcome {
@@ -3636,6 +3764,7 @@ const PLAN_FAILED: PlanOutcome = PlanOutcome {
     still_running: false,
     revision_dropped: false,
     superseded: false,
+    pause_superseded: false,
 };
 
 const PLAN_STILL_RUNNING: PlanOutcome = PlanOutcome {
@@ -3644,6 +3773,7 @@ const PLAN_STILL_RUNNING: PlanOutcome = PlanOutcome {
     still_running: true,
     revision_dropped: false,
     superseded: false,
+    pause_superseded: false,
 };
 
 const PLAN_REVISION_DROPPED: PlanOutcome = PlanOutcome {
@@ -3652,6 +3782,7 @@ const PLAN_REVISION_DROPPED: PlanOutcome = PlanOutcome {
     still_running: false,
     revision_dropped: true,
     superseded: false,
+    pause_superseded: false,
 };
 
 const PLAN_SUPERSEDED: PlanOutcome = PlanOutcome {
@@ -3660,6 +3791,16 @@ const PLAN_SUPERSEDED: PlanOutcome = PlanOutcome {
     still_running: false,
     revision_dropped: false,
     superseded: true,
+    pause_superseded: false,
+};
+
+const PLAN_PAUSE_SUPERSEDED: PlanOutcome = PlanOutcome {
+    cloned_draw: false,
+    failed: false,
+    still_running: false,
+    revision_dropped: false,
+    superseded: true,
+    pause_superseded: true,
 };
 
 /// Runs the planned rotations of different monitors in parallel. Each plan's wait is bounded so
@@ -3880,6 +4021,7 @@ async fn execute(
                     still_running: false,
                     revision_dropped: false,
                     superseded: false,
+                    pause_superseded: false,
                 },
                 Ok(Ok(Ok(None))) => PLAN_SUPERSEDED,
                 Ok(Ok(Err(err))) => {
@@ -3893,6 +4035,7 @@ async fn execute(
                         still_running: false,
                         revision_dropped: false,
                         superseded: false,
+                        pause_superseded: false,
                     }
                 }
                 Ok(Err(err)) => {
@@ -3906,6 +4049,7 @@ async fn execute(
                         still_running: false,
                         revision_dropped: false,
                         superseded: false,
+                        pause_superseded: false,
                     }
                 }
                 Err(_) => {
@@ -3925,6 +4069,7 @@ async fn execute(
                                 still_running: false,
                                 revision_dropped: false,
                                 superseded: false,
+                                pause_superseded: false,
                             },
                             // Skipped under the apply lock as superseded:
                             // same superseded outcome as the pre-spawn skip.
@@ -3940,6 +4085,7 @@ async fn execute(
                                     still_running: false,
                                     revision_dropped: false,
                                     superseded: false,
+                                    pause_superseded: false,
                                 }
                             }
                             Err(err) => {
@@ -3953,6 +4099,7 @@ async fn execute(
                                     still_running: false,
                                     revision_dropped: false,
                                     superseded: false,
+                                    pause_superseded: false,
                                 }
                             }
                         };
@@ -3964,6 +4111,7 @@ async fn execute(
                         still_running: true,
                         revision_dropped: false,
                         superseded: false,
+                        pause_superseded: false,
                     }
                 }
             };
@@ -4206,7 +4354,11 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
         tracing::debug!(
             "rotation scheduler: {id} became suspended or unrenderable since this rotation was planned; rotation dropped"
         );
-        return PLAN_SUPERSEDED;
+        // Pause-superseded, not a plain supersede: `plan` consumed this
+        // rotation's timer at emission, so the discard at outcome time
+        // re-marks the monitor overdue (see `discard_superseded_advance`)
+        // instead of waiting a full interval after unpause.
+        return PLAN_PAUSE_SUPERSEDED;
     }
     if stopped() {
         return PLAN_SUPERSEDED;
@@ -4270,6 +4422,7 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
         still_running: false,
         revision_dropped: false,
         superseded: false,
+        pause_superseded: false,
     }
 }
 
@@ -4374,7 +4527,11 @@ mod tests {
         let _guard = MANUAL_NOTES_TEST_LOCK.lock();
         let t0 = Instant::now();
         let mut s = RotationScheduler::new(0);
-        let monitors = [retry_tick("m")];
+        // Nonzero interval: a due timer retry under "Never" (0) is skipped
+        // instead (see `due_retry_is_skipped_when_interval_turns_never`).
+        let mut tick = retry_tick("m");
+        tick.interval_secs = 60;
+        let monitors = [tick];
         assert_eq!(s.plan(t0, &monitors, 0, false).len(), 1, "launch restore");
         s.note_failed(photo_plan("m"), t0);
         assert_eq!(s.next_wake(), Some(t0 + RETRY_DELAY));
@@ -6608,6 +6765,131 @@ mod tests {
         );
         assert!(sch.retries.is_empty());
         assert!(sch.failures.is_empty());
+    }
+
+    #[test]
+    fn retry_fallback_to_different_slot_discards_superseded_deferred_entry() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut sch = RotationScheduler::new(0);
+        sch.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        sch.plan(t0, &ticks, 0, false); // launch advance 0 -> 1
+        sch.take_position_changes();
+        sch.note_force_next("A");
+        let plans = sch.plan(secs(t0, 1), &ticks, 0, false); // advance 1 -> 2
+        assert!(sch.take_persistable_position_changes(&plans).is_empty());
+        let superseded_tag = plans[0].seq;
+        assert_eq!(
+            sch.deferred_tags
+                .get(&("A".to_string(), "p1".to_string(), 2)),
+            Some(&superseded_tag)
+        );
+        sch.note_failed(plans[0].clone(), secs(t0, 2));
+
+        // The failed advance's slot is edited away: the retry cannot
+        // revalidate and falls back to a different slot (first playable).
+        let edited = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b")]);
+        let edited_ticks = [playlist_tick("A", &edited)];
+        let due = secs(t0, 2) + RETRY_DELAY;
+        let recovered = sch.plan(due, &edited_ticks, 0, false);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(
+            recovered[0].action,
+            RotationAction::ShowPlaylistItem {
+                playlist_id: "p1".into(),
+                index: 0,
+                item: ws("a"),
+            }
+        );
+        assert!(
+            !sch.deferred_tags
+                .contains_key(&("A".to_string(), "p1".to_string(), 2)),
+            "the superseded advance's deferred entry must be discarded, not left dead-tagged"
+        );
+        assert!(sch.take_persistable_position_changes(&recovered).is_empty());
+        assert_eq!(
+            sch.position_changes,
+            vec![("A".to_string(), "p1".to_string(), 0)],
+            "only the fallback slot's change stays queued"
+        );
+        // The fallback's success is not blocked by the dead tag.
+        sch.note_succeeded(&recovered[0]);
+        assert!(!sch.revision_deferred_positions.contains("A"));
+        assert_eq!(
+            sch.take_deferred_position_changes("A", recovered[0].seq, false),
+            vec![(("A".to_string(), "p1".to_string(), 0), recovered[0].seq)]
+        );
+    }
+
+    #[test]
+    fn due_retry_is_skipped_when_interval_turns_never() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut sch = RotationScheduler::new(0);
+        sch.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = sch.plan(t0, &ticks, 0, false); // launch advance 0 -> 1
+        sch.note_failed(launch[0].clone(), secs(t0, 1));
+
+        // The user sets the playlist to "Never" before the retry is due:
+        // the pending retry must not execute once.
+        let mut never = playlist_tick("A", &p);
+        never.interval_secs = 0;
+        let due = secs(t0, 1) + RETRY_DELAY;
+        assert!(sch.plan(due, &[never], 0, false).is_empty());
+        assert_eq!(sch.retries.len(), 1, "the retry stays queued, not executed");
+
+        // Restoring an interval lets the still-pending retry fire.
+        let recovered = sch.plan(secs(t0, 61), &ticks, 0, false);
+        assert_eq!(recovered.len(), 1);
+        assert!(matches!(
+            recovered[0].action,
+            RotationAction::ShowPlaylistItem { index: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn pause_superseded_timer_re_marks_overdue_instead_of_waiting_full_interval() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let mut monitors = vec![photo_tick("A", 30)];
+        let mut s = RotationScheduler::new(0);
+        s.plan(t0, &monitors, 0, false);
+        assert!(s.plan(secs(t0, 29), &monitors, 0, false).is_empty());
+        let timer = s.plan(secs(t0, 30), &monitors, 0, false);
+        assert_eq!(timer.len(), 1);
+        assert_eq!(timer[0].trigger, RotationTrigger::Timer);
+
+        // The monitor is paused between emission and execution: the plan
+        // is dropped as pause-superseded. Its timer was already consumed
+        // at emission, so the discard re-marks it overdue.
+        note_outcome(
+            &mut s,
+            timer[0].clone(),
+            PLAN_PAUSE_SUPERSEDED,
+            secs(t0, 30),
+            true,
+        );
+        monitors[0].renderable = false;
+        assert!(
+            s.plan(secs(t0, 31), &monitors, 0, false).is_empty(),
+            "still paused: suppressed, mark preserved"
+        );
+        monitors[0].renderable = true;
+        let plans = s.plan(secs(t0, 32), &monitors, 0, false);
+        assert_eq!(
+            summary(&plans),
+            vec![(
+                "A".into(),
+                RotationTrigger::DisplayWake,
+                RotationAction::NextPhoto
+            )],
+            "fires on unpause instead of waiting until t0+60"
+        );
+        assert!(s.plan(secs(t0, 33), &monitors, 0, false).is_empty());
     }
 
     #[test]

@@ -1654,6 +1654,23 @@ describe('<SteamAuthModal />', () => {
       // (same position/type), so blur the code input to <body> here —
       // the same drop the verify-ACK pin replays inside its submit stub.
       // The ack effect (prev need2Fa -> null) is then the ONLY parker.
+      //
+      // Round-28 #13 isolation: on the PASSWORD tab that claim was false —
+      // the password mid-flight heading-fallback effect (condition:
+      // tab=password && steamSigningIn && !need2Fa && focus on <body>)
+      // re-runs on the need2Fa→null change and parks the heading itself,
+      // so deleting the ack effect still passed. Neutralize every other
+      // parker before the ack: end the signing-in flag (password
+      // fallback needs steamSigningIn) and switch to the QR tab (its
+      // fallback effect does not depend on need2Fa, so the ack change
+      // cannot re-trigger it; the tab-switch effect already ran at the
+      // switch). Focus is then stranded on <body> on the QR panel with
+      // the ack effect as the only remaining parker.
+      await act(async () => { useAppStore.setState({ steamSigningIn: false }); });
+      expect(document.activeElement).toBe(codeInput); // no parker fired on the flag change
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Steam app (QR)' })); });
+      expect(screen.queryByPlaceholderText('Authenticator 2FA Code')).toBeNull(); // 2FA form unmounted
+      expect(screen.getByRole('button', { name: 'Show QR code' })).toBeTruthy(); // QR panel showing
       await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
       expect(document.activeElement).toBe(document.body);
       await act(async () => { useAppStore.setState({ need2Fa: null }); });

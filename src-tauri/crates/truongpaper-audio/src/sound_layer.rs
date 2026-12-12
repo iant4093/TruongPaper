@@ -102,9 +102,13 @@ fn le16(b: &[u8]) -> u16 {
     u16::from_le_bytes([b[0], b[1]])
 }
 
-/// Length of the ID3v2 tag at `pos` (10-byte header + synchsafe size +
-/// optional 10-byte footer), or 0 when no complete tag header sits
-/// there. Symphonia's probe treats ID3v2 as chained METADATA: scanning
+/// Length of the ID3v2 tag at `pos` (10-byte header + synchsafe size),
+/// or 0 when no complete tag header sits there. The footer-present
+/// flag does NOT extend the consumed length: symphonia's metadata
+/// reader ends the stream at the tag body end (its `has_footer` is
+/// unused), so chained scans resume at the body end and the footer
+/// bytes themselves are scanned as a potential next tag/format
+/// start. Symphonia's probe treats ID3v2 as chained METADATA: scanning
 /// byte-by-byte it finds the FIRST marker within its 1 MiB search
 /// window — junk included — and when that is an ID3v2 metadata reader
 /// it consumes the tag and RESTARTS the search (fresh 1 MiB window)
@@ -124,10 +128,7 @@ fn id3v2_len_at(bytes: &[u8], pos: usize) -> usize {
         + ((hdr[7] as usize & 0x7F) << 14)
         + ((hdr[8] as usize & 0x7F) << 7)
         + (hdr[9] as usize & 0x7F);
-    let mut len = 10 + size;
-    if hdr[5] & 0x10 != 0 {
-        len += 10; // footer present flag
-    }
+    let len = 10 + size;
     len.min(bytes.len() - pos)
 }
 
@@ -995,6 +996,73 @@ fn be32_at(bytes: &[u8], pos: usize) -> Option<u32> {
         .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
+/// Whether a `METADATA_BLOCK_PICTURE=<base64>` comment's decoded
+/// FLAC picture block declares mime/description/data lengths beyond
+/// the decoded block: symphonia base64-decodes the value and runs
+/// `read_picture_block` over it, whose `vec![0; len]` allocations
+/// take inner u32 lengths untrusted — a tiny decoded block can
+/// declare multi-GiB lengths. The decode is bounded by the comment
+/// length itself (already checked against the remaining file by the
+/// caller), mirroring symphonia's RFC4648 decoder (trailing `=`
+/// padding trimmed, invalid symbols reject the whole comment).
+fn metadata_block_picture_comment_dangerous(comment: &[u8]) -> bool {
+    let Some(eq) = comment.iter().position(|&b| b == b'=') else {
+        return false;
+    };
+    if !comment[..eq].eq_ignore_ascii_case(b"METADATA_BLOCK_PICTURE") {
+        return false;
+    }
+    let mut encoded = &comment[eq + 1..];
+    while encoded.last() == Some(&b'=') {
+        encoded = &encoded[..encoded.len() - 1];
+    }
+    const BAD_SYM: u8 = 0xFF;
+    const fn sym_value(b: u8) -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => BAD_SYM,
+        }
+    }
+    let mut decoded: Vec<u8> = Vec::with_capacity(encoded.len() * 3 / 4);
+    let mut chunks = encoded.chunks_exact(4);
+    for enc in &mut chunks {
+        let (v0, v1, v2, v3) = (
+            sym_value(enc[0]),
+            sym_value(enc[1]),
+            sym_value(enc[2]),
+            sym_value(enc[3]),
+        );
+        if [v0, v1, v2, v3].contains(&BAD_SYM) {
+            return false;
+        }
+        decoded.push(((v0 & 0x3F) << 2) | (v1 >> 4));
+        decoded.push(((v1 & 0x0F) << 4) | (v2 >> 2));
+        decoded.push(((v2 & 0x03) << 6) | v3);
+    }
+    let rem = chunks.remainder();
+    if rem.len() >= 2 {
+        let (v0, v1) = (sym_value(rem[0]), sym_value(rem[1]));
+        if v0 == BAD_SYM || v1 == BAD_SYM {
+            return false;
+        }
+        decoded.push(((v0 & 0x3F) << 2) | (v1 >> 4));
+        if rem.len() >= 3 {
+            let v2 = sym_value(rem[2]);
+            if v2 == BAD_SYM {
+                return false;
+            }
+            decoded.push(((v1 & 0x0F) << 4) | (v2 >> 2));
+        }
+    } else if rem.len() == 1 {
+        return false;
+    }
+    flac_picture_lengths_dangerous(&decoded, decoded.len())
+}
+
 /// Whether a Vorbis comment body (starting at the vendor-length
 /// field) declares a length beyond the file's remaining bytes:
 /// symphonia reads each comment as `vec![0; comment_length]` from
@@ -1031,6 +1099,13 @@ fn vorbis_comment_lengths_dangerous(data: &[u8], file_remaining: usize) -> bool 
         else {
             return false;
         };
+        // A present `METADATA_BLOCK_PICTURE` comment is base64-decoded
+        // and picture-parsed by symphonia: validate its inner lengths.
+        if let Some(comment) = data.get(pos + 4..next) {
+            if metadata_block_picture_comment_dangerous(comment) {
+                return true;
+            }
+        }
         pos = next;
         if pos > data.len() {
             return false;
@@ -1114,11 +1189,132 @@ fn flac_metadata_lengths_dangerous(slice: &[u8]) -> bool {
     flac_metadata_blocks_dangerous(&slice[4..], slice.len() - 4)
 }
 
+/// Ogg CRC-32 table (polynomial 0x04c11db7, MSB-first, init 0, no
+/// reflection or final XOR — the page checksum): generated here so
+/// the page walks below can mirror symphonia's PageReader, which
+/// rejects CRC-bad pages and retries synchronization after them.
+const OGG_CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u32) << 24;
+        let mut j = 0;
+        while j < 8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn ogg_page_crc(bytes: &[u8], pos: usize, body_end: usize) -> u32 {
+    let mut crc = 0u32;
+    // Header with the CRC field (bytes 22..26) zeroed, then segment
+    // table and body contiguously from 26.
+    for (idx, &b) in bytes[pos..body_end].iter().enumerate() {
+        let b = if (22..26).contains(&idx) { 0 } else { b };
+        crc = OGG_CRC_TABLE[(((crc >> 24) ^ u32::from(b)) & 0xFF) as usize] ^ (crc << 8);
+    }
+    crc
+}
+
+/// One valid Ogg page located by [`ogg_next_valid_page`].
+struct OggPage {
+    pos: usize,
+    flags: u8,
+    continued: bool,
+    seg_start: usize,
+    body_start: usize,
+}
+
+/// Finds the next valid Ogg page at or after `*pos`, mirroring
+/// symphonia's PageReader (`sync_page` + CRC retry): scan forward
+/// for the `OggS` capture pattern past junk bytes between pages
+/// (the scan advances monotonically, so skipped junk is bounded by
+/// the input), validate version/flag bits and the segment/body
+/// bounds, and verify the page CRC — a bad capture or CRC-bad page
+/// is skipped by resuming the sync search just past its capture
+/// start. On return `*pos` is just past the page body.
+fn ogg_next_valid_page(bytes: &[u8], pos: &mut usize) -> Option<OggPage> {
+    loop {
+        if *pos + 4 > bytes.len() {
+            return None;
+        }
+        let rel = bytes[*pos..].windows(4).position(|w| w == b"OggS")?;
+        let cand = *pos + rel;
+        *pos = cand;
+        if cand + 27 > bytes.len() {
+            return None;
+        }
+        let version = bytes[cand + 4];
+        let flags = bytes[cand + 5];
+        if version != 0 || flags & 0xF8 != 0 {
+            *pos = cand + 1;
+            continue;
+        }
+        let seg_count = bytes[cand + 26] as usize;
+        let seg_start = cand + 27;
+        let body_start = seg_start + seg_count;
+        if body_start > bytes.len() {
+            *pos = cand + 1;
+            continue;
+        }
+        let page_len: usize = bytes[seg_start..body_start]
+            .iter()
+            .map(|&n| n as usize)
+            .sum();
+        let Some(body_end) = body_start.checked_add(page_len) else {
+            *pos = cand + 1;
+            continue;
+        };
+        if body_end > bytes.len() {
+            *pos = cand + 1;
+            continue;
+        }
+        let stored = u32::from_be_bytes([
+            bytes[cand + 22],
+            bytes[cand + 23],
+            bytes[cand + 24],
+            bytes[cand + 25],
+        ]);
+        if ogg_page_crc(bytes, cand, body_end) != stored {
+            // CRC-bad page: symphonia seeks back to just after the
+            // capture pattern and resynchronizes; approximate by
+            // resuming the search just past this capture start.
+            *pos = cand + 1;
+            continue;
+        }
+        *pos = body_end;
+        return Some(OggPage {
+            pos: cand,
+            flags,
+            continued: flags & 0x01 != 0,
+            seg_start,
+            body_start,
+        });
+    }
+}
+
 /// Whether one reassembled Ogg packet carries a dangerous metadata
 /// length (Vorbis/Opus comment packet, or a native-mapped FLAC
 /// metadata packet). `file_remaining` bounds declarations by the
 /// bytes remaining in the file from the packet's page.
-fn ogg_packet_metadata_dangerous(packet: &[u8], file_remaining: usize) -> bool {
+/// `ogg_flac_stream` gates the bare metadata-block interpretation:
+/// it applies only once the stream was identified as OggFLAC (its
+/// first packet was a `fLaC` native-mapping or legacy `\x7FFLAC`
+/// identification packet), so a Vorbis audio packet whose first
+/// byte happens to read as block type 4/6 is never misread.
+fn ogg_packet_metadata_dangerous(
+    packet: &[u8],
+    file_remaining: usize,
+    ogg_flac_stream: bool,
+) -> bool {
     if packet.starts_with(b"\x03vorbis") {
         vorbis_comment_lengths_dangerous(&packet[7..], file_remaining.saturating_sub(7))
     } else if packet.starts_with(b"OpusTags") {
@@ -1136,16 +1332,16 @@ fn ogg_packet_metadata_dangerous(packet: &[u8], file_remaining: usize) -> bool {
         packet.get(13..).is_some_and(|rest| {
             flac_metadata_blocks_dangerous(rest, file_remaining.saturating_sub(13))
         })
-    } else if packet.len() >= 4 && matches!(packet[0] & 0x7F, 4 | 6) {
+    } else if ogg_flac_stream && packet.len() >= 4 && matches!(packet[0] & 0x7F, 4 | 6) {
         // Bare OggFLAC metadata-block packet (native `fLaC` mapping and
         // legacy mapping alike): the packet itself is one native FLAC
         // metadata block — header byte (last-block flag | type 4
         // VorbisComment / type 6 Picture) + 24-bit block length + body.
         // Symphonia's FLAC mapper reads comment/picture bodies with
-        // `vec![0; len]` from the inner u32 lengths. The block-length
-        // plausibility bound (declared block fits the packet) keeps
-        // coincidental audio-packet first bytes from reaching the
-        // length checks.
+        // `vec![0; len]` from the inner u32 lengths. Reached only in
+        // an identified OggFLAC stream (see `ogg_flac_stream`); the
+        // block-length plausibility bound (declared block fits the
+        // packet) is a second guard.
         let block_len =
             ((packet[1] as usize) << 16) | ((packet[2] as usize) << 8) | packet[3] as usize;
         if block_len > packet.len().saturating_sub(4) {
@@ -1170,43 +1366,41 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
     let mut pos = 0usize;
     let mut packet: Vec<u8> = Vec::new();
     let mut packet_start = 0usize;
-    while pos + 27 <= slice.len() && &slice[pos..pos + 4] == b"OggS" {
-        let continued = slice[pos + 5] & 0x01 != 0;
-        let seg_count = slice[pos + 26] as usize;
-        let seg_start = pos + 27;
-        let body_start = seg_start + seg_count;
-        if body_start > slice.len() {
-            return false;
-        }
-        let page_len: usize = slice[seg_start..body_start]
-            .iter()
-            .map(|&n| n as usize)
-            .sum();
-        let Some(body_end) = body_start.checked_add(page_len) else {
-            return false;
-        };
-        if body_end > slice.len() {
-            return false;
-        }
-        if !continued {
+    // OggFLAC identification state (per stream; reset at BOS pages):
+    // the first completed packet of a stream decides it.
+    let mut ogg_flac_stream = false;
+    let mut first_packet = true;
+    while let Some(page) = ogg_next_valid_page(slice, &mut pos) {
+        if page.flags & 0x02 != 0 {
+            // BOS: a new (chained) stream starts here.
+            ogg_flac_stream = false;
+            first_packet = true;
             packet.clear();
-            packet_start = pos;
         }
-        let mut p = body_start;
-        for &seg in &slice[seg_start..body_start] {
+        if !page.continued {
+            packet.clear();
+            packet_start = page.pos;
+        }
+        let mut p = page.body_start;
+        for &seg in &slice[page.seg_start..page.body_start] {
             let seg = seg as usize;
             packet.extend_from_slice(&slice[p..p + seg]);
             p += seg;
             if seg < 255 {
                 let remaining = slice.len().saturating_sub(packet_start);
-                if ogg_packet_metadata_dangerous(&packet, remaining) {
+                if ogg_packet_metadata_dangerous(&packet, remaining, ogg_flac_stream) {
                     return true;
                 }
+                if first_packet {
+                    first_packet = false;
+                    if packet.starts_with(b"fLaC") || packet.starts_with(b"\x7FFLAC") {
+                        ogg_flac_stream = true;
+                    }
+                }
                 packet.clear();
-                packet_start = pos;
+                packet_start = page.pos;
             }
         }
-        pos = body_end;
     }
     false
 }
@@ -1608,36 +1802,21 @@ fn ogg_packet_declares_zero_rate(packet: &[u8]) -> bool {
 /// packet past the cap is abandoned unexamined (identification and
 /// FLAC-metadata packets are far below it; symphonia reads the rate
 /// from those first packets, so what it would panic on is what this
-/// scan sees). Malformed/truncated pages end the scan.
+/// scan sees). Pages are located with the PageReader sync/CRC-retry
+/// walk ([`ogg_next_valid_page`]): junk between pages and CRC-bad
+/// pages are skipped, then the scan continues.
 fn ogg_declared_zero_rate(bytes: &[u8]) -> bool {
     const MAX_PACKET_BYTES: usize = 1024 * 1024;
     let mut pos = 0usize;
     let mut packet: Vec<u8> = Vec::new();
     let mut abandon_packet = false;
-    while pos + 27 <= bytes.len() && &bytes[pos..pos + 4] == b"OggS" {
-        let continued = bytes[pos + 5] & 0x01 != 0;
-        let seg_count = bytes[pos + 26] as usize;
-        let seg_start = pos + 27;
-        let body_start = seg_start + seg_count;
-        if body_start > bytes.len() {
-            break;
-        }
-        let page_len: usize = bytes[seg_start..body_start]
-            .iter()
-            .map(|&n| n as usize)
-            .sum();
-        let Some(body_end) = body_start.checked_add(page_len) else {
-            break;
-        };
-        if body_end > bytes.len() {
-            break;
-        }
-        if !continued {
+    while let Some(page) = ogg_next_valid_page(bytes, &mut pos) {
+        if !page.continued {
             packet.clear();
             abandon_packet = false;
         }
-        let mut p = body_start;
-        for &seg in &bytes[seg_start..body_start] {
+        let mut p = page.body_start;
+        for &seg in &bytes[page.seg_start..page.body_start] {
             let seg = seg as usize;
             if !abandon_packet {
                 if packet.len() + seg > MAX_PACKET_BYTES {
@@ -1656,7 +1835,6 @@ fn ogg_declared_zero_rate(bytes: &[u8]) -> bool {
                 abandon_packet = false;
             }
         }
-        pos = body_end;
     }
     false
 }
@@ -1729,29 +1907,12 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
     let mut pos = 0usize;
     let mut packet: Vec<u8> = Vec::new();
     let mut setup_packets = 0usize;
-    while pos + 27 <= bytes.len() && &bytes[pos..pos + 4] == b"OggS" {
-        let continued = bytes[pos + 5] & 0x01 != 0;
-        let seg_count = bytes[pos + 26] as usize;
-        let seg_start = pos + 27;
-        let body_start = seg_start + seg_count;
-        if body_start > bytes.len() {
-            break;
-        }
-        let page_len: usize = bytes[seg_start..body_start]
-            .iter()
-            .map(|&n| n as usize)
-            .sum();
-        let Some(body_end) = body_start.checked_add(page_len) else {
-            break;
-        };
-        if body_end > bytes.len() {
-            break;
-        }
-        if !continued {
+    while let Some(page) = ogg_next_valid_page(bytes, &mut pos) {
+        if !page.continued {
             packet.clear();
         }
-        let mut p = body_start;
-        for &seg in &bytes[seg_start..body_start] {
+        let mut p = page.body_start;
+        for &seg in &bytes[page.seg_start..page.body_start] {
             let seg = seg as usize;
             packet.extend_from_slice(&bytes[p..p + seg]);
             p += seg;
@@ -1767,7 +1928,6 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
                 packet.clear();
             }
         }
-        pos = body_end;
     }
     false
 }
@@ -2223,22 +2383,19 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     let mut packet_count: u64 = 0;
     let mut channels: u64 = 0;
     let mut is_opus = false;
-    while pos + 27 <= bytes.len() {
-        if &bytes[pos..pos + 4] != b"OggS" {
-            break;
-        }
-        let granule = i64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().ok()?);
+    while let Some(page) = ogg_next_valid_page(bytes, &mut pos) {
+        let granule = i64::from_le_bytes(
+            bytes[page.pos + 6..page.pos + 14]
+                .try_into()
+                .expect("page header is 27 bytes"),
+        );
         if granule > 0 {
             max_granule = max_granule.max(granule as u64);
         }
-        let seg_count = bytes[pos + 26] as usize;
-        let body_start = pos + 27 + seg_count;
-        if body_start > bytes.len() {
-            break;
-        }
+        let body_start = page.body_start;
         // Packet terminators (segment < 255) on this page.
         packet_count = packet_count.saturating_add(
-            bytes[pos + 27..body_start]
+            bytes[page.seg_start..body_start]
                 .iter()
                 .filter(|&&seg| seg < 255)
                 .count() as u64,
@@ -2254,14 +2411,6 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
                 channels = u64::from(body[9]);
                 is_opus = true;
             }
-        }
-        let page_len: usize = bytes[body_start - seg_count..body_start]
-            .iter()
-            .map(|&n| n as usize)
-            .sum();
-        match body_start.checked_add(page_len) {
-            Some(next) if next > pos => pos = next,
-            _ => break,
         }
     }
     // Last-page granule (+1s slack for the final partial page) at the
@@ -4370,7 +4519,11 @@ mod tests {
             pkt.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
             pkt
         };
-        assert!(ogg_packet_metadata_dangerous(&opus_huge, opus_huge.len()));
+        assert!(ogg_packet_metadata_dangerous(
+            &opus_huge,
+            opus_huge.len(),
+            false
+        ));
         let opus_empty = {
             let mut pkt = b"OpusTags".to_vec();
             pkt.extend_from_slice(&[0u8; 8]); // vendor len 0, comment count 0
@@ -4378,7 +4531,8 @@ mod tests {
         };
         assert!(!ogg_packet_metadata_dangerous(
             &opus_empty,
-            opus_empty.len()
+            opus_empty.len(),
+            false
         ));
         // Bare OggFLAC metadata-block packets (type 4 comment / type 6
         // picture): inner u32 lengths beyond the remaining file.
@@ -4390,7 +4544,15 @@ mod tests {
         };
         assert!(ogg_packet_metadata_dangerous(
             &bare_comment,
-            bare_comment.len()
+            bare_comment.len(),
+            true
+        ));
+        // Without an identified OggFLAC stream the same bytes are a
+        // plain audio packet, never a bare metadata block.
+        assert!(!ogg_packet_metadata_dangerous(
+            &bare_comment,
+            bare_comment.len(),
+            false
         ));
         let bare_picture = {
             let mut pkt = vec![0x06u8, 0, 0, 12];
@@ -4401,7 +4563,8 @@ mod tests {
         };
         assert!(ogg_packet_metadata_dangerous(
             &bare_picture,
-            bare_picture.len()
+            bare_picture.len(),
+            true
         ));
         // Legacy `\x7FFLAC` identification: STREAMINFO block header at
         // offset 13 — a rate-0 STREAMINFO there is detected (and a
@@ -4426,7 +4589,8 @@ mod tests {
         legacy_comment.extend_from_slice(&[0u8; 4]);
         assert!(ogg_packet_metadata_dangerous(
             &legacy_comment,
-            legacy_comment.len()
+            legacy_comment.len(),
+            false
         ));
     }
 
@@ -4446,6 +4610,8 @@ mod tests {
             page.push(1); // one segment
             page.push(body.len() as u8);
             page.extend_from_slice(&body);
+            let crc = ogg_page_crc(&page, 0, page.len());
+            page[22..26].copy_from_slice(&crc.to_be_bytes());
             page.resize(total_len, 0);
             page
         }
@@ -4721,6 +4887,8 @@ mod tests {
             p.push(segs.len() as u8);
             p.extend_from_slice(&segs);
             p.extend_from_slice(payload);
+            let crc = ogg_page_crc(&p, 0, p.len());
+            p[22..26].copy_from_slice(&crc.to_be_bytes());
             p
         }
         fn setup_packet(dimensions: u16, entries: u32) -> Vec<u8> {
@@ -4967,7 +5135,7 @@ mod tests {
             p.extend_from_slice(&0i64.to_le_bytes()); // granule
             p.extend_from_slice(&1234u32.to_le_bytes()); // serial
             p.extend_from_slice(&0u32.to_le_bytes()); // sequence
-            p.extend_from_slice(&0u32.to_le_bytes()); // crc (not verified)
+            p.extend_from_slice(&0u32.to_le_bytes()); // crc (stamped below)
             let mut segs = Vec::new();
             let mut rem = payload.len();
             while rem >= 255 {
@@ -4978,6 +5146,8 @@ mod tests {
             p.push(segs.len() as u8);
             p.extend_from_slice(&segs);
             p.extend_from_slice(payload);
+            let crc = ogg_page_crc(&p, 0, p.len());
+            p[22..26].copy_from_slice(&crc.to_be_bytes());
             p
         }
         fn vorbis_id(rate: u32) -> Vec<u8> {

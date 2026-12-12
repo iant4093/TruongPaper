@@ -400,6 +400,16 @@ const confirmPromotionFromQueue = (queue: unknown): { confirm: ConfirmRequest; c
     return { confirm: valid[0], confirmQueue: valid.slice(1) };
   } catch { return null; }
 };
+/** Queue/occupant snapshots captured BEFORE a setState attempt, guarded:
+ *  a fallback catch inside the zustand updater must never re-read the
+ *  throwing state (a throwing `confirmQueue` getter would escape the
+ *  updater and strand the malformed occupant) — it promotes from these. */
+const capturedConfirmQueue = (): unknown => {
+  try { return safeFeedbackState()?.confirmQueue; } catch { return undefined; }
+};
+const capturedConfirmOccupant = (): unknown => {
+  try { return safeFeedbackState()?.confirm; } catch { return undefined; }
+};
 
 const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }) => {
   // Seeded-store guard: read `answer` fresh through guarded getState() (never
@@ -427,13 +437,23 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
       } catch { verifiedGone = false; }
       if (verifiedGone) return;
     }
+    const capturedQueue = capturedConfirmQueue();
+    const capturedOccupant = capturedConfirmOccupant();
     try {
       useFeedback.setState((state) => {
         try {
           if (snapshotConfirmEntry(state.confirm).id !== id) return state;
-          return confirmPromotionFromQueue(state.confirmQueue) ?? { confirm: null };
+          let queue: unknown;
+          try { queue = state.confirmQueue; } catch { queue = capturedQueue; }
+          return confirmPromotionFromQueue(queue) ?? { confirm: null };
         }
-        catch { return state; }
+        catch {
+          // Never re-read the throwing state: only the captured occupant
+          // (taken before the attempt) decides whether this prompt is
+          // still the occupant, and the captured queue drives promotion.
+          if (capturedOccupant !== undefined && snapshotConfirmEntry(capturedOccupant).id !== id) return state;
+          return confirmPromotionFromQueue(capturedQueue) ?? { confirm: null };
+        }
       });
     } catch { /* fallback dismissal guarded */ }
   }, []);
@@ -467,6 +487,12 @@ const ConfirmDialog: React.FC = () => {
   // otherwise block every later confirm and the untrusted prompt).
   const { snapshot, id: snapshotId } = snapshotConfirmEntry(request);
   const evictedRef = useRef<unknown>(null);
+  // Reset the evicted mark when the slot identity clears or changes: the
+  // SAME malformed object re-seeded later must be evictable again instead
+  // of being guard-blocked by a stale mark and squatting forever.
+  useEffect(() => {
+    if (!request || request !== evictedRef.current) evictedRef.current = null;
+  }, [request]);
   useEffect(() => {
     if (!request || snapshot || evictedRef.current === request) return;
     // Retry-safe eviction: the authoritative id is the one from the render
@@ -486,13 +512,24 @@ const ConfirmDialog: React.FC = () => {
     // malformed entry evicted, squatting in the slot forever.
     try { const state = safeFeedbackState(); cleared = state ? state.confirm !== request : false; } catch { cleared = false; }
     if (!cleared) {
+      // Capture the queue (and occupant) BEFORE the setState attempt: the
+      // updater catch must not re-read a throwing `state.confirmQueue`
+      // getter — that re-read escaped the updater, skipped eviction, and
+      // blocked the queue/trust prompts behind the malformed occupant.
+      const capturedQueue = capturedConfirmQueue();
+      const capturedOccupant = capturedConfirmOccupant();
       try {
         useFeedback.setState((state) => {
           try {
             if (state.confirm !== request) return state;
-            return confirmPromotionFromQueue(state.confirmQueue) ?? { confirm: null };
+            let queue: unknown;
+            try { queue = state.confirmQueue; } catch { queue = capturedQueue; }
+            return confirmPromotionFromQueue(queue) ?? { confirm: null };
           }
-          catch { return confirmPromotionFromQueue(state.confirmQueue) ?? { confirm: null }; }
+          catch {
+            if (capturedOccupant !== undefined && capturedOccupant !== request) return state;
+            return confirmPromotionFromQueue(capturedQueue) ?? { confirm: null };
+          }
         });
       } catch { /* fallback guarded */ }
       try { const state = safeFeedbackState(); cleared = state ? state.confirm !== request : false; } catch { cleared = false; }
@@ -533,6 +570,41 @@ const trustCoreIdentity = (p: PendingUntrustedApplication): string => {
     const extra = 'wallpaperId' in source ? source.wallpaperId : 'playlistId' in source ? source.playlistId : '';
     return `${p?.wallpaperId ?? ''}|${p?.monitorId ?? ''}|${String(source.kind ?? '')}|${String(extra ?? '')}`;
   } catch { return 'invalid'; }
+};
+/** Queue-head promotion for the trust fallbacks: first valid queued entry
+ *  (identity different from `excludeIdentity` when given) becomes the slot
+ *  and is spliced out of the queue. Never throws — a foreign/throwing
+ *  queue degrades to null so the caller clears the slot instead. */
+const trustPromotionFromQueue = (rawQueue: unknown, excludeIdentity: string | null): { pendingUntrustedApplication: PendingUntrustedApplication; queuedUntrustedApplications: unknown[] } | null => {
+  try {
+    if (!Array.isArray(rawQueue)) return null;
+    for (let qi = 0; qi < rawQueue.length; qi += 1) {
+      let head: PendingUntrustedApplication | null = null;
+      try {
+        const entry = rawQueue[qi] as { pending?: unknown } | null;
+        head = snapshotPending(entry && typeof entry === 'object' && 'pending' in entry ? entry.pending : entry);
+      } catch { continue; }
+      if (!head) continue;
+      if (excludeIdentity !== null && trustIdentity(head) === excludeIdentity) continue;
+      return {
+        pendingUntrustedApplication: head,
+        queuedUntrustedApplications: rawQueue.filter((_, i) => i !== qi),
+      };
+    }
+    return null;
+  } catch { return null; }
+};
+/** Guarded queue/occupant snapshots captured BEFORE a setState attempt, so
+ *  a fallback catch never re-reads the throwing state and never clears a
+ *  slot whose occupant changed underneath it. */
+const capturedTrustQueue = (): unknown => {
+  try {
+    const s = safeAppState() as unknown as { queuedUntrustedApplications?: unknown } | null;
+    return s ? s.queuedUntrustedApplications : undefined;
+  } catch { return undefined; }
+};
+const capturedTrustOccupant = (): unknown => {
+  try { return safeAppState()?.pendingUntrustedApplication; } catch { return undefined; }
 };
 
 const UntrustedApplicationPromptContent: React.FC<{
@@ -620,11 +692,18 @@ const UntrustedApplicationPromptContent: React.FC<{
       } catch { /* unverified: treat as not landed and run the fallback */ }
       if (landedElsewhere) return;
     }
+    // Capture slot + queue BEFORE the setState attempt: on a transient
+    // throw inside the updater, re-derive from these guarded snapshots —
+    // only clear when the captured occupant is still this prompt, then
+    // promote the queue head instead of stranding it behind an empty slot.
+    const capturedQueue = capturedTrustQueue();
+    const capturedSlot = safePendingSlot();
+    const myIdentity = trustIdentity(pending);
     try {
       useAppStore.setState((state) => {
         try {
           const cur = snapshotPending(state.pendingUntrustedApplication);
-          if (cur && trustIdentity(cur) !== trustIdentity(pending)) return state;
+          if (cur && trustIdentity(cur) !== myIdentity) return state;
           // Mirror the store's dismiss promotion: clearing the slot must
           // surface the next QUEUED park, not strand it behind an empty
           // slot until some unrelated landing promotes it. The queue is
@@ -633,20 +712,16 @@ const UntrustedApplicationPromptContent: React.FC<{
           // first valid entry for a DIFFERENT identity becomes the slot,
           // and the queue splices it out. When no queue is exposed there
           // is nothing reachable to promote, so the slot simply clears.
-          const rawQueue = (state as unknown as { queuedUntrustedApplications?: unknown }).queuedUntrustedApplications;
-          if (Array.isArray(rawQueue)) {
-            for (let qi = 0; qi < rawQueue.length; qi += 1) {
-              const entry = rawQueue[qi] as { pending?: unknown } | null;
-              const head = snapshotPending(entry && typeof entry === 'object' && 'pending' in entry ? entry.pending : entry);
-              if (!head || trustIdentity(head) === trustIdentity(pending)) continue;
-              return {
-                pendingUntrustedApplication: head,
-                queuedUntrustedApplications: rawQueue.filter((_, i) => i !== qi),
-              } as unknown as typeof state;
-            }
-          }
-          return { pendingUntrustedApplication: null };
-        } catch { return { pendingUntrustedApplication: null }; }
+          let rawQueue: unknown;
+          try { rawQueue = (state as unknown as { queuedUntrustedApplications?: unknown }).queuedUntrustedApplications; }
+          catch { rawQueue = capturedQueue; }
+          const promotion = trustPromotionFromQueue(rawQueue, myIdentity);
+          return (promotion ?? { pendingUntrustedApplication: null }) as unknown as typeof state;
+        } catch {
+          if (capturedSlot && trustIdentity(capturedSlot) !== myIdentity) return state;
+          const promotion = trustPromotionFromQueue(capturedQueue, myIdentity);
+          return (promotion ?? { pendingUntrustedApplication: null }) as unknown as typeof state;
+        }
       });
     } catch { /* fallback dismissal guarded */ }
   };
@@ -782,27 +857,35 @@ export const UntrustedApplicationPrompt: React.FC = () => {
   // (the trust-dismiss fallback shape), guarded so a throwing/foreign
   // store can never crash render or loop.
   const malformedEvictedRef = useRef<unknown>(null);
+  // Reset the evicted mark when the slot identity clears or changes: the
+  // SAME malformed object re-seeded later must be evictable again instead
+  // of being guard-blocked by a stale mark and squatting forever.
+  useEffect(() => {
+    if (!pendingRaw || pendingRaw !== malformedEvictedRef.current) malformedEvictedRef.current = null;
+  }, [pendingRaw]);
   useEffect(() => {
     if (!pendingRaw || pending || malformedEvictedRef.current === pendingRaw) return;
     let cleared = false;
+    // Capture queue + occupant BEFORE the setState attempt: on a transient
+    // throw, only clear when the captured occupant is still this exact raw
+    // entry, then promote the captured queue head (never a bare null that
+    // strands the next queued park behind an empty slot).
+    const capturedQueue = capturedTrustQueue();
+    const capturedOccupant = capturedTrustOccupant();
     try {
       useAppStore.setState((state) => {
         try {
           if (state.pendingUntrustedApplication !== pendingRaw) return state;
-          const rawQueue = (state as unknown as { queuedUntrustedApplications?: unknown }).queuedUntrustedApplications;
-          if (Array.isArray(rawQueue)) {
-            for (let qi = 0; qi < rawQueue.length; qi += 1) {
-              const entry = rawQueue[qi] as { pending?: unknown } | null;
-              const head = snapshotPending(entry && typeof entry === 'object' && 'pending' in entry ? entry.pending : entry);
-              if (!head) continue;
-              return {
-                pendingUntrustedApplication: head,
-                queuedUntrustedApplications: rawQueue.filter((_, i) => i !== qi),
-              } as unknown as typeof state;
-            }
-          }
-          return { pendingUntrustedApplication: null };
-        } catch { return { pendingUntrustedApplication: null }; }
+          let rawQueue: unknown;
+          try { rawQueue = (state as unknown as { queuedUntrustedApplications?: unknown }).queuedUntrustedApplications; }
+          catch { rawQueue = capturedQueue; }
+          const promotion = trustPromotionFromQueue(rawQueue, null);
+          return (promotion ?? { pendingUntrustedApplication: null }) as unknown as typeof state;
+        } catch {
+          if (capturedOccupant !== undefined && capturedOccupant !== pendingRaw) return state;
+          const promotion = trustPromotionFromQueue(capturedQueue, null);
+          return (promotion ?? { pendingUntrustedApplication: null }) as unknown as typeof state;
+        }
       });
     } catch { /* guarded below */ }
     // Unknown state (null/throwing getState) is NOT cleared — mirror ConfirmDialog:
@@ -955,8 +1038,11 @@ export const StatusBanner: React.FC = () => {
       if (Array.isArray(raw)) {
         gone = true;
         for (const entry of raw) {
-          const entryId = safeToastId(entry);
-          if (entryId === id || entryId === null || !isValidToast(entry)) { gone = false; break; }
+          // Single snapshot: id AND validity come from the SAME read, so a
+          // per-read-varying entry cannot falsely read as gone (skipping
+          // the local dismissal while its timer/undo latch already ran).
+          const snap = snapshotToast(entry);
+          if (!snap || snap.id === id) { gone = false; break; }
         }
       }
     } catch { gone = false; }

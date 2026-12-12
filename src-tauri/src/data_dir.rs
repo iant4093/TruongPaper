@@ -570,7 +570,7 @@ fn marker_suffix_after_rewrite(
 /// whenever it is *present* as a string — including an explicit cleared
 /// `""` (see the owner branch below).
 fn merged_marker_value(marker: &str, candidate: &str, existing: &str) -> String {
-    if marker == "pending_delete_live_row" {
+    if marker == "pending_delete_live_row" || marker == "completed_delete_seen" {
         let candidate_true = serde_json::from_str::<serde_json::Value>(candidate)
             .ok()
             .and_then(|v| v.as_bool())
@@ -1527,7 +1527,8 @@ pub fn rewrite_moved_paths(
         // Per-dir pending-delete marker keys embed the folder path in the
         // key itself (`pending_delete_live_row:<dir>` /
         // `pending_delete_owner:<dir>`, and the persisted
-        // `completed_delete_gen:<dir>` counters): rename each key whose dir
+        // `completed_delete_gen:<dir>` counters, and the persisted
+        // `completed_delete_seen:<dir>` proof markers): rename each key whose dir
         // suffix moves to the new root (same prefix rules), or exact-key
         // lookups under the new root miss a live-row override / owner token
         // (the sweep can delete a live folder or resurrect a tombstone)
@@ -1540,6 +1541,7 @@ pub fn rewrite_moved_paths(
             "pending_delete_live_row",
             "pending_delete_owner",
             "completed_delete_gen",
+            "completed_delete_seen",
         ] {
             // Match by the `:marker:` suffix anywhere in the key (see
             // `marker_key_suffix`), not a lexical canonical prefix: keys
@@ -1805,6 +1807,7 @@ pub fn rewrite_moved_paths(
             "pending_delete_live_row",
             "pending_delete_owner",
             "completed_delete_gen",
+            "completed_delete_seen",
         ] {
             let mut stmt = conn.prepare("SELECT key FROM settings")?;
             let mapped = stmt.query_map([], |r| r.get::<_, String>(0))?;

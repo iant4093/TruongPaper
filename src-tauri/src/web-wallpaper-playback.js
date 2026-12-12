@@ -156,7 +156,9 @@
   // episode at detection time (the `emptied` listener, the
   // `<source>`-observer callback/drain — i.e. event/callback time): all
   // legs of the SAME episode (until the source switches again and a
-  // new synchronous reset opens the next episode) share one stale
+  // new synchronous reset — or an observer-detected pure `<source>`
+  // reset with no unhandled synchronous episode preceding it in this
+  // toggle period, round-30 — opens the next episode) share one stale
   // budget, deduped by element+episode (`handledResetEpisode`). The
   // first leg of a live episode (same `hostToggleSeq` period) marks
   // the episode handled: if `gen` has advanced since `resetGen`, the
@@ -229,15 +231,36 @@
     state.resetToggle = hostToggleSeq;
     clearDeferredPlay(element);
   }
-  function scheduleAsyncResetClear(element) {
+  function scheduleAsyncResetClear(element, observerDetected) {
     if (!element) return;
     const state = mediaIntentState(element);
     // Episode captured at detection time (this call runs in the
     // `emptied` listener / observer callback / observer drain, so the
     // capture is the event time for every leg).
-    const episode = state.resetEpisode;
+    let episode = state.resetEpisode;
     const liveEpisode = episode > 0 && state.resetToggle === hostToggleSeq;
-    if (liveEpisode) {
+    if (observerDetected && (!liveEpisode || state.handledResetEpisode === episode)) {
+      // Observer-detected pure `<source>` add/remove (round-30): no
+      // unhandled synchronous reset in this toggle period precedes it
+      // (there is no live episode, or the live episode's async leg
+      // already landed and marked it handled), so this detection is an
+      // INDEPENDENT reset, not another leg of the earlier sync swap.
+      // Open a fresh episode stamped with the current intent
+      // generation/toggle and mark it handled, then fall through to
+      // the single deferred clear below keyed on that generation —
+      // the paired `emptied` for this swap then dedupes against the
+      // new handled episode instead of being swallowed by the old
+      // one (which left the post-sync intent to replay the swapped
+      // source at thaw). An observer leg that arrives while a sync
+      // episode is still UNHANDLED takes the live-episode path below
+      // instead (it is a leg of that sync reset: spare-or-clear by
+      // `gen` vs `resetGen`, exactly as before).
+      state.resetEpisode += 1;
+      episode = state.resetEpisode;
+      state.resetGen = state.gen;
+      state.resetToggle = hostToggleSeq;
+      state.handledResetEpisode = episode;
+    } else if (liveEpisode) {
       // Dedupe by element+episode: only the first async leg of this
       // reset acts (spare or schedule the single clear below);
       // subsequent legs of the same reset are no-ops, however many
@@ -278,6 +301,47 @@
   }
   function flushAllAsyncResetClears() {
     for (const element of [...pendingAsyncResetMedia]) flushAsyncResetClear(element);
+  }
+  // Attribute-presence probes for the no-op remove/toggle wraps below
+  // (round-30): a spec no-op — `removeAttribute` for an absent attribute,
+  // or `toggleAttribute` whose `force` already matches current
+  // presence — performs no resource reset, so it must not discard a
+  // deferred play (the wraps call `resetDeferredPlay` only when the
+  // native call will actually change attribute state). Presence is
+  // probed through whatever surface the element exposes
+  // (`hasAttributeNS`/`hasAttribute` first, then the `getAttribute`
+  // forms); a foreign-namespace attribute no surface can report (an
+  // engine/fake without the NS getters) is assumed present, preserving
+  // the previous clear for that undetectable case.
+  function attributePresence(element, name, namespace, useNamespace) {
+    try {
+      if (!element) return true;
+      if (useNamespace) {
+        if (typeof element.hasAttributeNS === 'function') {
+          return !!element.hasAttributeNS(namespace, name);
+        }
+        if (typeof element.getAttributeNS === 'function') {
+          return element.getAttributeNS(namespace, name) != null;
+        }
+        if (namespace) return true; // foreign NS, undetectable here
+      } else if (typeof element.hasAttribute === 'function') {
+        return !!element.hasAttribute(name);
+      }
+      if (typeof element.getAttribute === 'function') {
+        return element.getAttribute(name) != null;
+      }
+      if (typeof element.hasAttribute === 'function') {
+        return !!element.hasAttribute(name);
+      }
+    } catch {}
+    return true;
+  }
+  function attributeRemovalChanges(element, name, namespace, useNamespace) {
+    return attributePresence(element, name, namespace, useNamespace);
+  }
+  function attributeToggleChanges(element, name, force) {
+    if (force === undefined) return true; // a bare toggle always flips
+    return Boolean(force) !== attributePresence(element, name, null, false);
   }
   const runningAnimations = new Set();
   const activeMedia = new Set();
@@ -948,7 +1012,8 @@
       const nativeRemoveAttribute = media.removeAttribute;
       media.removeAttribute = function (name) {
         const attr = String(name).toLowerCase();
-        if (attr === 'src' || attr === 'srcobject') resetDeferredPlay(this);
+        if ((attr === 'src' || attr === 'srcobject')
+            && attributeRemovalChanges(this, name, null, false)) resetDeferredPlay(this);
         return nativeRemoveAttribute.call(this, name);
       };
     }
@@ -963,7 +1028,7 @@
     if (typeof media.removeAttributeNS === 'function') {
       const nativeRemoveAttributeNS = media.removeAttributeNS;
       media.removeAttributeNS = function (namespace, name) {
-        if (nsResets(name)) resetDeferredPlay(this);
+        if (nsResets(name) && attributeRemovalChanges(this, name, namespace, true)) resetDeferredPlay(this);
         return nativeRemoveAttributeNS.apply(this, arguments);
       };
     }
@@ -978,7 +1043,8 @@
       const nativeToggleAttribute = media.toggleAttribute;
       media.toggleAttribute = function (name, force) {
         const attr = String(name).toLowerCase();
-        if (attr === 'src' || attr === 'srcobject') resetDeferredPlay(this);
+        if ((attr === 'src' || attr === 'srcobject')
+            && attributeToggleChanges(this, name, force)) resetDeferredPlay(this);
         return nativeToggleAttribute.apply(this, arguments);
       };
     }
@@ -1103,7 +1169,8 @@
       if (typeof sourceProto.removeAttribute === 'function') {
         const nativeSourceRemoveAttribute = sourceProto.removeAttribute;
         sourceProto.removeAttribute = function (name) {
-          if (String(name).toLowerCase() === 'src') clearParentMedia(this);
+          if (String(name).toLowerCase() === 'src'
+              && attributeRemovalChanges(this, name, null, false)) clearParentMedia(this);
           return nativeSourceRemoveAttribute.call(this, name);
         };
       }
@@ -1138,14 +1205,15 @@
       if (typeof sourceProto.removeAttributeNS === 'function') {
         const nativeSourceRemoveAttributeNS = sourceProto.removeAttributeNS;
         sourceProto.removeAttributeNS = function (namespace, name) {
-          if (sourceNsResets(name)) clearParentMedia(this);
+          if (sourceNsResets(name) && attributeRemovalChanges(this, name, namespace, true)) clearParentMedia(this);
           return nativeSourceRemoveAttributeNS.apply(this, arguments);
         };
       }
       if (typeof sourceProto.toggleAttribute === 'function') {
         const nativeSourceToggleAttribute = sourceProto.toggleAttribute;
         sourceProto.toggleAttribute = function (name, force) {
-          if (String(name).toLowerCase() === 'src') clearParentMedia(this);
+          if (String(name).toLowerCase() === 'src'
+              && attributeToggleChanges(this, name, force)) clearParentMedia(this);
           return nativeSourceToggleAttribute.apply(this, arguments);
         };
       }
@@ -1654,7 +1722,7 @@
               && record.target instanceof HTMLMediaElement) {
             for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
               if (node instanceof HTMLSourceElement) {
-                scheduleAsyncResetClear(record.target);
+                scheduleAsyncResetClear(record.target, true);
                 wrapSourceAttrMap(node, record.target);
               }
             }
@@ -2429,7 +2497,7 @@
           if (!(record.target instanceof HTMLMediaElement)) continue;
           for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
             if (node instanceof HTMLSourceElement) {
-              scheduleAsyncResetClear(record.target);
+              scheduleAsyncResetClear(record.target, true);
               // Map-form resets on this (possibly newly inserted) source
               // child must clear its parent media too (see wrapSourceAttrMap).
               wrapSourceAttrMap(node, record.target);

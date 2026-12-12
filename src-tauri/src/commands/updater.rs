@@ -371,7 +371,20 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                 }
                 // Fallback (helper unavailable or never ready): spawn the
                 // current binary directly, as Tauri's `restart_macos_app`
-                // does, then exit into it.
+                // does, then exit into it. Release the singleton lock
+                // (`cleanup_before_exit`) BEFORE spawning the child: the
+                // child connects to the live singleton socket during its
+                // setup, and against this still-live parent it would be
+                // told another instance is running and exit — leaving
+                // nothing relaunched once this parent then exits. The
+                // helper path above avoids the race by waiting for this
+                // parent's exit; the direct spawn cannot, so the lock
+                // goes first (a failed spawn falls through to
+                // `app.restart()` below, which relaunches regardless).
+                if status_created {
+                    let _ = std::fs::remove_file(&status_path);
+                }
+                app.cleanup_before_exit();
                 let direct_spawned = Command::new(&exe)
                     .args(&args)
                     .stdin(Stdio::null())
@@ -380,10 +393,6 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                     .process_group(0)
                     .spawn();
                 if direct_spawned.is_ok() {
-                    if status_created {
-                        let _ = std::fs::remove_file(&status_path);
-                    }
-                    app.cleanup_before_exit();
                     std::process::exit(0);
                 }
                 tracing::warn!(

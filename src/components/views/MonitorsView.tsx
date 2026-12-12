@@ -237,8 +237,13 @@ export const MonitorsView: React.FC = () => {
   // running. The replay landing afterwards changes only `monitors`, which
   // retriggered nothing — the stale untrusted label stuck until the
   // wallpaper list changed or a remount. The monitors effect below watches
-  // landings while this ref is set and rechecks that one id.
-  const trustRecheckRef = useRef<string | null>(null);
+  // landings while this ref is non-empty and rechecks every id it holds.
+  // A SET, not a single id: two parks can be awaiting recheck at once (a
+  // second confirm flights while the first park's timed recheck was
+  // seq-aborted by the superseding check) — overwriting one id would drop
+  // the earlier park's landing watch and its "(Application — not trusted)"
+  // label would stick when its grant lands.
+  const trustRecheckRef = useRef<Set<string>>(new Set());
   // The pending slot as of the last trust check: a clear (non-null → null)
   // at confirm START is pre-trust (the store clears the slot before it
   // records trust), so that pass's false verdict must not stick — see the
@@ -295,7 +300,7 @@ export const MonitorsView: React.FC = () => {
       observedPendingRef.current = pendingAtStart;
       committedPendingSeqRef.current = seq;
       observedPendingSeqRef.current = seq;
-      trustRecheckRef.current = null;
+      trustRecheckRef.current.clear();
       setUntrustedApps(new Set());
       return;
     }
@@ -310,9 +315,12 @@ export const MonitorsView: React.FC = () => {
         const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false;
       }).map((w) => w.wallpaperId));
       setUntrustedApps(next);
-      // An authoritative commit that no longer lists the recheck target as
-      // untrusted retires the landing watch for it.
-      if (trustRecheckRef.current && !next.has(trustRecheckRef.current)) trustRecheckRef.current = null;
+      // An authoritative commit that no longer lists a recheck target as
+      // untrusted retires the landing watch for it (per id: other parks
+      // still awaiting recheck keep their watches).
+      for (const pendingId of [...trustRecheckRef.current]) {
+        if (!next.has(pendingId)) trustRecheckRef.current.delete(pendingId);
+      }
       // The slot cleared at confirm START, before trust was recorded, so
       // this pass may have read the pre-trust false for the cleared item.
       // Recheck THAT item (bounded, backing off) until trust is recorded —
@@ -320,7 +328,10 @@ export const MonitorsView: React.FC = () => {
       // "(Application — not trusted)" forever. A dismiss also clears the
       // slot; the retries then simply keep answering false and stop.
       if (clearedPendingId && next.has(clearedPendingId)) {
-        trustRecheckRef.current = clearedPendingId;
+        // Add to the watch set rather than overwriting a single target: an
+        // earlier park whose timed recheck was seq-aborted keeps its
+        // landing watch below until its own grant lands.
+        trustRecheckRef.current.add(clearedPendingId);
         void (async () => {
           for (const delay of [0, 100, 250, 500, 1000, 2000]) {
             await new Promise((resolve) => { setTimeout(resolve, delay); });
@@ -328,29 +339,41 @@ export const MonitorsView: React.FC = () => {
             try {
               if (await isApplicationTrusted(clearedPendingId)) {
                 if (!alive || seq !== trustCheckSeq.current) return;
+                trustRecheckRef.current.delete(clearedPendingId);
                 forgetUntrusted(clearedPendingId);
                 return;
               }
             } catch { /* keep rechecking within the bound */ }
           }
+          // Bound exhausted (a dismiss keeps answering false): retire this
+          // id's landing watch. Leaving it set would keep the full hash IPC
+          // running on EVERY monitors change — including per-tick volume
+          // drags — indefinitely. A seq-aborted exit above deliberately
+          // does NOT retire it: the landing watch is then the remaining
+          // retrigger for a grant still in flight.
+          if (alive && seq === trustCheckSeq.current) trustRecheckRef.current.delete(clearedPendingId);
         })();
       }
     });
     return () => { alive = false; };
   }, [wallpapers, pendingUntrustedApplication]);
-  // Watch MONITOR landings too (bounded to the recheck target): the
+  // Watch MONITOR landings too (bounded to the recheck targets): the
   // confirm's replay landing is the event that proves trust was recorded,
   // and it changes only `monitors` — with the timed recheck above aborted
   // by a superseding run, this landing is the remaining retrigger that
-  // clears the stale "(Application — not trusted)" label.
+  // clears the stale "(Application — not trusted)" label. Every pending
+  // park id is checked: an earlier park dropped here would stick forever
+  // when its grant lands after a later park overwrote a single target.
   const trustRecheckSeqRef = useRef(0);
   useEffect(() => {
-    const id = trustRecheckRef.current;
-    if (!id) return;
-    if (!useAppStore.getState().wallpapers.some((w) => w.wallpaperId === id)) {
-      trustRecheckRef.current = null;
-      return;
-    }
+    if (trustRecheckRef.current.size === 0) return;
+    const wallpapersNow = useAppStore.getState().wallpapers;
+    const ids = [...trustRecheckRef.current].filter((id) => {
+      if (wallpapersNow.some((w) => w.wallpaperId === id)) return true;
+      trustRecheckRef.current.delete(id);
+      return false;
+    });
+    if (ids.length === 0) return;
     // Seq/token guard: capture BOTH the main-check sequence and this
     // recheck's token. A wallpaper-list swap bumps the main sequence (and
     // its fresh commit judges the NEW list); a newer landing bumps the
@@ -360,13 +383,15 @@ export const MonitorsView: React.FC = () => {
     const token = ++trustRecheckSeqRef.current;
     const mainSeq = trustCheckSeq.current;
     let alive = true;
-    void isApplicationTrusted(id).then((ok) => {
-      if (!alive || !ok) return;
-      if (token !== trustRecheckSeqRef.current || mainSeq !== trustCheckSeq.current) return;
-      if (!useAppStore.getState().wallpapers.some((w) => w.wallpaperId === id)) return;
-      if (trustRecheckRef.current === id) trustRecheckRef.current = null;
-      forgetUntrusted(id);
-    }).catch(() => { /* keep watching until a landing reads trusted */ });
+    for (const id of ids) {
+      void isApplicationTrusted(id).then((ok) => {
+        if (!alive || !ok) return;
+        if (token !== trustRecheckSeqRef.current || mainSeq !== trustCheckSeq.current) return;
+        if (!useAppStore.getState().wallpapers.some((w) => w.wallpaperId === id)) return;
+        trustRecheckRef.current.delete(id);
+        forgetUntrusted(id);
+      }).catch(() => { /* keep watching until a landing reads trusted */ });
+    }
     return () => { alive = false; };
   }, [monitors]);
   const showsOptions = useMemo(() => [

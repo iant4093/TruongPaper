@@ -338,16 +338,22 @@ pub fn parse_mdl_skeleton_or_rest(
 /// clip at `found` advanced `tracks_end` past `found`.
 fn prune_resync_watermark(map: &mut std::collections::BTreeMap<usize, usize>, current: usize) {
     while map.len() > 1 {
-        let Some((&first_from, _)) = map.iter().next() else {
+        let Some((&first_from, &first_found)) = map.iter().next() else {
             break;
         };
         if first_from >= current {
             break;
         }
         // Drop the oldest start only when a newer entry also starts
-        // at or before `current` (the predecessor that supersedes it).
-        let second_from = *map.keys().nth(1).unwrap_or(&usize::MAX);
-        if second_from > current {
+        // at or before `current` (the predecessor that supersedes it)
+        // AND the predecessor's successor reaches at least as far:
+        // an older entry whose `found` extends past the predecessor's
+        // can still cover a later start the predecessor cannot, so it
+        // is kept (the lookup probes covering entries, newest first).
+        let Some((&pred_from, &pred_found)) = map.range(..=current).next_back() else {
+            break;
+        };
+        if pred_from == first_from || pred_found < first_found {
             break;
         }
         map.pop_first();
@@ -488,16 +494,17 @@ fn parse_mdla(
                 // has `tracks_end > found` by construction).
                 prune_resync_watermark(&mut exact_resyncs, tracks_end);
                 prune_resync_watermark(&mut nonexact_resyncs, tracks_end);
+                // Newest covering entry wins; an older entry kept by
+                // the watermark prune because its successor reaches
+                // farther can cover a start its predecessor cannot.
                 let exact_hit = exact_resyncs
                     .range(..=tracks_end)
-                    .next_back()
-                    .filter(|(_, &found)| tracks_end <= found)
-                    .map(|(_, &p)| p);
+                    .rev()
+                    .find_map(|(_, &found)| (tracks_end <= found).then_some(found));
                 let nonexact_hit = nonexact_resyncs
                     .range(..=tracks_end)
-                    .next_back()
-                    .filter(|(_, &found)| tracks_end <= found)
-                    .map(|(_, &p)| p);
+                    .rev()
+                    .find_map(|(_, &found)| (tracks_end <= found).then_some(found));
                 let next = if let Some(v) = resync_memo.get(&tracks_end) {
                     *v
                 } else if let Some(p) = exact_hit {
@@ -2638,6 +2645,29 @@ mod resync_tests {
         // result is not memo-reused across scan starts.
         let junk = vec![b'A'; 4096];
         assert_eq!(find_next_header_inner(&junk, 0), (None, false));
+    }
+
+    #[test]
+    fn round30_resync_watermark_prune_keeps_covering_entries() {
+        // (19) Pruning is by scan-start (`from`) watermark: superseded
+        // entries drop, but an older entry whose successor reaches
+        // farther than the predecessor's is kept (it can still cover
+        // a later start the predecessor cannot).
+        let mut map: std::collections::BTreeMap<usize, usize> =
+            [(0, 10), (100, 20), (300, 400)].into_iter().collect();
+        prune_resync_watermark(&mut map, 500);
+        assert_eq!(map.len(), 1, "{map:?}");
+        assert_eq!(map.get(&300), Some(&400));
+        let mut map: std::collections::BTreeMap<usize, usize> =
+            [(0, 1000), (100, 200), (300, 400)].into_iter().collect();
+        prune_resync_watermark(&mut map, 500);
+        assert_eq!(map.len(), 3, "{map:?}");
+        // The kept covering entry is what the lookup probes.
+        let hit = map
+            .range(..=500)
+            .rev()
+            .find_map(|(_, &found)| (500 <= found).then_some(found));
+        assert_eq!(hit, Some(1000));
     }
 }
 

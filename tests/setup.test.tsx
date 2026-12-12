@@ -11,14 +11,23 @@ afterEach(() => {
 
 describe('vitest jsdom storage globals', () => {
   it('global localStorage IS the jsdom window localStorage and works', () => {
-    expect(globalThis.localStorage).toBe(window.localStorage);
+    // Round-30 #26: identity vs window.localStorage is tautological here
+    // (vitest's populateGlobal copies the jsdom window's globals onto
+    // globalThis by design, so the equality holds even for a swapped-in
+    // plain storage). The distinguishing pin is the jsdom Storage class:
+    // a Node-side storage (or plain object) is not an instance of it.
+    expect(window.Storage).toBeTypeOf('function');
+    expect(localStorage).toBeInstanceOf(window.Storage);
+    expect(globalThis.localStorage).toBeInstanceOf(window.Storage);
     localStorage.setItem('probe-key', 'probe-value');
     expect(window.localStorage.getItem('probe-key')).toBe('probe-value');
     expect(localStorage.getItem('probe-key')).toBe('probe-value');
   });
 
   it('global sessionStorage IS the jsdom window sessionStorage and works', () => {
-    expect(globalThis.sessionStorage).toBe(window.sessionStorage);
+    // Round-30 #26: same non-tautological pin as localStorage above.
+    expect(sessionStorage).toBeInstanceOf(window.Storage);
+    expect(globalThis.sessionStorage).toBeInstanceOf(window.Storage);
     sessionStorage.setItem('probe-key', 'probe-value');
     expect(window.sessionStorage.getItem('probe-key')).toBe('probe-value');
     expect(sessionStorage.getItem('probe-key')).toBe('probe-value');

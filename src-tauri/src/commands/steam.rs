@@ -553,8 +553,11 @@ impl SteamSession {
         self.quiesce_gate.fetch_add(1, Ordering::SeqCst);
         let guard = QuiesceGuard(self);
         // Guest downloads (no registered sidecar task) stop at their next poll; the
-        // guest branch drains for up to 35s, so bound the whole drain the same way.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
+        // guest branch drains for up to 35s, so bound the whole drain with slack
+        // beyond that: the guest can use its full 35s and still need cleanup time
+        // (unregistering, the caller's guard-drop deadline) before this quiesce
+        // reports timeout — an exactly-equal bound failed spuriously there.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
         loop {
             // Re-notify every pass: a download that registered before the gate closed
             // but after an earlier snapshot must still be cancelled, not run free.
@@ -2297,7 +2300,7 @@ pub async fn sync_library(app: &AppHandle, state: &AppState) -> Result<Vec<Wallp
         let conn = state.db.lock();
         upsert_synced(&conn, &found, &local)?;
     }
-    let items = list_items(state).await?;
+    let items = list_items(Some(app), state).await?;
     // Newly discovered wallpapers are returned to the UI by this sync, so
     // grant their previews here too (the same helper `library_list_wallpapers`
     // uses) — otherwise previews outside the asset scope show broken until a
@@ -2777,7 +2780,7 @@ pub async fn steam_download_workshop_item(
             );
         }
         let items = match commit_result {
-            Ok(()) => list_items(&state).await,
+            Ok(()) => list_items(Some(&app), &state).await,
             Err(err) => Err(err),
         };
         if download_cancelled.load(Ordering::SeqCst) {

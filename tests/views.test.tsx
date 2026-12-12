@@ -133,6 +133,21 @@ describe('Main studio window', () => {
     expect(after.selectedWallpaperId).toBe(selectionBefore.selectedWallpaperId);
     expect(after.selectedPhotoSource).toBe(selectionBefore.selectedPhotoSource);
     expect(after.selectedPlaylistId).toBe(selectionBefore.selectedPlaylistId);
+    // Round-30 #7: the top 'Current wallpaper' button leg from the CLOSED
+    // drawer state (the drawer is closed right now — asserted above, and
+    // the tile click changed nothing). Clicking it must OPEN the current
+    // wallpaper's details on its own; the old leg pre-opened via the
+    // i-button first, so a dead top-button onClick (or one that only
+    // toggles a pre-opened drawer) would have passed.
+    const topClosed = () => screen.getByRole('button', { name: /^(Current wallpaper|Hide details)$/ });
+    expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
+    expect(topClosed().textContent).toBe('Current wallpaper');
+    await act(async () => { fireEvent.click(topClosed()); });
+    expect(screen.getByRole('complementary', { name: 'Wallpaper details' })).toBeTruthy();
+    expect(topClosed().textContent).toBe('Hide details');
+    await act(async () => { fireEvent.click(topClosed()); });
+    expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
+    expect(topClosed().textContent).toBe('Current wallpaper');
     // The i button opens that wallpaper; the top button then offers the current one.
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
     expect(screen.getByRole('complementary', { name: 'Wallpaper details' })).toBeTruthy();
@@ -386,18 +401,49 @@ describe('Main studio window', () => {
       render(<App />);
     });
     await screen.findByRole('combobox', { name: 'Active display' });
-    const before = useAppStore.getState().photoStatus!.historyCount;
     // Capture the on-screen photo + its favorite state up front: the shared
     // preview backend persists across tests in this file, so finally must
     // put THIS photo back on screen (not merely stop asserting) and restore
     // its original favorite flag, whatever failed above.
     const beforePhoto = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!;
     const wasFavorite = (useAppStore.getState().photoStatus!.favoritePhotos ?? []).some((p) => p.id === beforePhoto.id);
+    // Round-30 #6: DISPLAY-2's ORIGINAL source/photo captured before this
+    // leg seeds it as photo_api (below) — with DISPLAY-2 left on its
+    // seeded workshop source, an unchanged-photo pin would be vacuous
+    // (rotate-all only targets photo_api monitors). finally restores it.
+    const display2SourceBefore = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource;
+    const display2SourceBeforeCopy = display2SourceBefore ? { ...display2SourceBefore } : undefined;
+    const beforeDisplay2 = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2'];
+    const display2WasFavorite = beforeDisplay2
+      ? (useAppStore.getState().photoStatus!.favoritePhotos ?? []).some((fav) => fav.id === beforeDisplay2.id)
+      : false;
     try {
+      // Seed DISPLAY-2 as photo_api in the BACKEND (local-only setState
+      // would leave rotate-all's backend target list untouched), then
+      // capture its seeded on-screen photo for the unchanged pin below.
+      await act(async () => {
+        await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'photo_api' });
+      });
+      await vi.waitFor(async () => {
+        const backendMonitors = await invoke<Array<{ monitorId: string; activeSource: { kind: string } }>>('monitors_list');
+        expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource.kind).toBe('photo_api');
+        expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']).toBeTruthy();
+      });
+      const seededDisplay2Id = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']!.id;
+      // Capture AFTER the DISPLAY-2 seeding: applying photo_api there
+      // shows a photo and bumps historyCount itself, so the Next pin is
+      // relative to the post-seed count.
+      const historyBeforeNext = useAppStore.getState().photoStatus!.historyCount;
       await act(async () => {
         fireEvent.click(screen.getByRole('button', { name: /^Next/ }));
       });
-      await vi.waitFor(() => expect(useAppStore.getState().photoStatus!.historyCount).toBe(before + 1));
+      await vi.waitFor(() => expect(useAppStore.getState().photoStatus!.historyCount).toBe(historyBeforeNext + 1));
+      // Round-30 #6: DISPLAY-1 actually MOVED (not just the history
+      // counter) and DISPLAY-2 — seeded photo_api above, so a rotate-all
+      // regression WOULD have moved it — kept its seeded photo.
+      expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).not.toBe(beforePhoto.id);
+      expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource.kind).toBe('photo_api');
+      expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(seededDisplay2Id);
     } finally {
       const cleanupOp = async (op: () => Promise<void>) => {
         try { await act(async () => { await op(); }); } catch { /* keep cleaning up the rest */ }
@@ -407,6 +453,24 @@ describe('Main studio window', () => {
       await cleanupOp(async () => { await invoke('photo_set_favorite', { photoId: beforePhoto.id, favorite: true }); });
       await cleanupOp(async () => { await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: beforePhoto.id }); });
       await cleanupOp(async () => { await invoke('photo_set_favorite', { photoId: beforePhoto.id, favorite: wasFavorite }); });
+      // Round-30 #6: restore DISPLAY-2 as well (seeded photo_api above):
+      // when its ORIGINAL source was photo_api, favorite→apply→restore-flag
+      // puts its original photo back; otherwise restore only the flag,
+      // then the original source via the real apply path.
+      if (display2SourceBeforeCopy?.kind === 'photo_api') {
+        if (beforeDisplay2) {
+          await cleanupOp(async () => { await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: true }); });
+          await cleanupOp(async () => { await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-2', photoId: beforeDisplay2.id }); });
+          await cleanupOp(async () => { await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: display2WasFavorite }); });
+        }
+      } else {
+        if (beforeDisplay2) {
+          await cleanupOp(async () => { await invoke('photo_set_favorite', { photoId: beforeDisplay2.id, favorite: display2WasFavorite }); });
+        }
+        if (display2SourceBeforeCopy) {
+          await cleanupOp(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', display2SourceBeforeCopy).catch(() => {}); });
+        }
+      }
     }
   });
 
@@ -562,7 +626,23 @@ describe('Tray popover', () => {
     expect(await screen.findByText(/MB cached$/)).toBeTruthy();
     expect(screen.queryByText(/photos? ready offline/)).toBeNull();
     expect(screen.queryByRole('textbox')).toBeNull();
-    expect(screen.getByRole('button', { name: /Favorite/ })).toBeTruthy();
+    // Round-30 #8: EXACT tray favorite label — '☆ Favorite' (not
+    // favorited) vs '★ Favorited' are distinct states; the old /Favorite/
+    // name regex matched either, so swapped labels would have passed.
+    // The expected label is derived from the store's isFavorite flag for
+    // the tray's active monitor photo, then both labels are pinned by
+    // toggling (and toggling back to restore the shared backend flag).
+    const trayState = useAppStore.getState();
+    const trayActive = trayState.monitors.find((m) => m.monitorId === trayState.selectedMonitorId) ?? trayState.monitors[0];
+    const trayPhoto = trayState.photoStatus!.currentPhotoByMonitor[trayActive.monitorId]!;
+    const favBtn = screen.getByRole('button', { name: /Favorite/ });
+    const favLabel = trayPhoto.isFavorite ? '★ Favorited' : '☆ Favorite';
+    const otherFavLabel = trayPhoto.isFavorite ? '☆ Favorite' : '★ Favorited';
+    expect(favBtn.textContent).toBe(favLabel);
+    await act(async () => { fireEvent.click(favBtn); });
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(otherFavLabel));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Favorite/ })); });
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(favLabel));
   });
 
   it('updates an open popover when Studio applies a video and can switch back to photos', async () => {

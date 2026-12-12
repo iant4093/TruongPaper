@@ -334,6 +334,9 @@ export const LocalImport: React.FC<{
       if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
       clearItemPress();
       setChoosing(false);
+      // Escape/click/drag-off parity: the focused item unmounts with the
+      // menu, so hand focus back to the trigger when it was inside/stranded.
+      restoreTriggerFocusIfInside();
     };
     // Padding mousedown companion to the pointerdown preventDefault above:
     // cancel the compat mousedown default itself so it cannot move focus
@@ -346,9 +349,12 @@ export const LocalImport: React.FC<{
       event.preventDefault();
     };
     // Release outside the window may never reach the document: window
-    // blur / page hide closes and clears the press state.
-    const windowBlur = () => { clearItemPress(); setChoosing(false); };
-    const visibility = () => { if (document.hidden) { clearItemPress(); setChoosing(false); } };
+    // blur / page hide closes and clears the press state. Like Escape/
+    // click/drag-off, restore the trigger when focus was inside the menu
+    // (or stranded on <body>) — otherwise the focused item unmounts and
+    // focus is dropped with no recovery.
+    const windowBlur = () => { clearItemPress(); setChoosing(false); restoreTriggerFocusIfInside(); };
+    const visibility = () => { if (document.hidden) { clearItemPress(); setChoosing(false); restoreTriggerFocusIfInside(); } };
     const focusOut = (event: FocusEvent) => {
       // Tabbing past the last item (or focus leaving the popover any other way) closes it,
       // so aria-expanded never reports an open menu that focus has already left.

@@ -448,6 +448,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const fieldLabels = ['Cut', 'Copy', 'Paste', 'Select all'];
       const nextItems = current.items.map((it) => fieldLabels.includes(it.label) ? { ...it, disabled: true } : it);
       if (nextItems.some((it, i) => it.disabled !== current.items[i].disabled)) setMenu({ ...current, items: nextItems });
+      // Repair the highlight in this branch too (parity with the selection /
+      // connected-field branches above): activedescendant must never keep
+      // pointing at a now-disabled item, or Enter dead-ends on it.
+      const h = highlightRef.current;
+      if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
     }
     return drifted || disabledDrift;
   }, []);

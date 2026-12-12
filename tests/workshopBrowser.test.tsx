@@ -1282,12 +1282,19 @@ it('jumps back to the top of the results on Next', async () => {
   document.body.appendChild(scroller);
   Object.defineProperty(scroller, 'scrollHeight', { value: 3000 });
   Object.defineProperty(scroller, 'clientHeight', { value: 600 });
-  render(<WorkshopBrowser />, { container: scroller.appendChild(document.createElement('div')) });
-  await screen.findByRole('button', { name: 'Preview Test mountain' });
-  scroller.scrollTop = 2200;
-  await act(async () => { fireEvent.click(screen.getByLabelText('Next Workshop page')); });
-  expect(scroller.scrollTop).toBe(0);
-  scroller.remove();
+  // Round-30 #9: the scroller is appended to <body> by hand (outside
+  // RTL's container tracking), so cleanup must run even on failure —
+  // wrap the leg in try/finally or a failing assert leaks the stray
+  // scroll container into later tests.
+  try {
+    render(<WorkshopBrowser />, { container: scroller.appendChild(document.createElement('div')) });
+    await screen.findByRole('button', { name: 'Preview Test mountain' });
+    scroller.scrollTop = 2200;
+    await act(async () => { fireEvent.click(screen.getByLabelText('Next Workshop page')); });
+    expect(scroller.scrollTop).toBe(0);
+  } finally {
+    scroller.remove();
+  }
 });
 
 it('goes straight to a typed page number, kept within the page count', async () => {

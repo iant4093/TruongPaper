@@ -140,12 +140,27 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // reset by every initiation erased another flight's recorded away.
   const downloadAwayByIdRef = useRef(new Map<string, boolean>());
   const downloadInFlightRef = useRef(new Set<string>());
+  // Settle-time snapshot for recoverFocus's deferred frame, keyed by
+  // workshop id (mirroring AllWallpapersView): minted when a settle
+  // schedules its recovery and cleared by any away move after that
+  // scheduling. Call sites end the flight right after scheduling, so a
+  // move between scheduling and the frame no longer reaches the per-id
+  // away map (the tracker iterates in-flight flights only) — the frame
+  // rechecks this snapshot instead. Focusin is exempt (a focusin+blur is
+  // how a disable-drop is experienced/simulated); pointer/wheel/touch/
+  // scroll/keyboard moves clear it via clearIfOutside below.
+  const downloadSettleHadFocusByIdRef = useRef(new Map<string, boolean>());
   const downloadCardElRef = useRef(new Map<string, Element | null>());
   useEffect(() => {
     const insideCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.download-card');
     const clearIfOutside = (event: Event) => {
-      if (!insideCard(event.target)) { downloadHadFocusRef.current = false; focusedDownloadIdRef.current = null; return; }
+      if (!insideCard(event.target)) {
+        downloadHadFocusRef.current = false;
+        focusedDownloadIdRef.current = null;
+        downloadSettleHadFocusByIdRef.current.clear();
+        return;
+      }
       // A pointer PRESS inside a card (no focusin may follow for a press on
       // a non-focusable part, or in WKWebView) re-establishes the
       // had-focus/focused-id records and clears that card's stale away
@@ -248,8 +263,27 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   }, []);
   const recoverFocus = useCallback((hadFocusAtInitiation?: boolean, workshopId?: string) => {
     if (hadFocusAtInitiation !== undefined && !hadFocusAtInitiation) return;
+    // Settle-time snapshot (mirroring AllWallpapersView's recoverDownloadFocus):
+    // re-establish the had-focus records at settle — the initiation capture
+    // above is the snapshot, and a focusin-outside + blur before the settle
+    // (the disable-drop itself) must not cancel this recovery. The frame
+    // below rechecks the settle-time record: call sites end the flight
+    // right after scheduling, so an away move between scheduling and the
+    // frame never lands in the per-id away map — it only clears this
+    // snapshot (via clearIfOutside in the tracker above).
+    const settleKey = workshopId ?? '';
+    downloadHadFocusRef.current = true;
+    downloadSettleHadFocusByIdRef.current.set(settleKey, true);
+    const clearMinted = () => {
+      downloadSettleHadFocusByIdRef.current.delete(settleKey);
+      if (workshopId === undefined || focusedDownloadIdRef.current === null || focusedDownloadIdRef.current === workshopId) {
+        downloadHadFocusRef.current = false;
+      }
+    };
     requestAnimationFrame(() => {
-      if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) return;
+      if (!downloadSettleHadFocusByIdRef.current.get(settleKey)) { clearMinted(); return; }
+      downloadSettleHadFocusByIdRef.current.delete(settleKey);
+      if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) { clearMinted(); return; }
       // Consult the focused-id / other-in-flight records like the settle
       // effect below: this flight's late recovery must not yank focus to
       // search out from under ANOTHER download the user is still with
@@ -374,18 +408,30 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   const cancel = (workshopId: string) => {
     if (isDownloadCancelling(workshopId)) return;
     const hadFocusAtInitiation = hadFocusInDownloadCardAtActivation(workshopId);
-    beginDownloadFlight(workshopId);
+    // A retry flight for this download may already be tracked here (the
+    // retry makes progress, the card swaps to downloading and its Cancel
+    // shows while the retry promise is still pending): the cancel shares
+    // that flight record, so beginning a fresh one must not erase its
+    // recorded away state.
+    const retryFlightShared = downloadInFlightRef.current.has(workshopId) && isDownloadRetrying(workshopId);
+    if (!retryFlightShared) beginDownloadFlight(workshopId);
     markDownloadCancelling(workshopId);
     const clear = () => clearDownloadCancelling(workshopId);
+    // The cancel settle must not end a flight a still-pending retry owns:
+    // away moves after the ack would stop being recorded, and the retry
+    // settle would then steal focus back. The retry's own settle ends it.
+    const endFlightUnlessRetrying = () => {
+      if (!isDownloadRetrying(workshopId)) endDownloadFlight(workshopId);
+    };
     cancelWorkshopDownload(workshopId)
       .then((found) => {
-        if (found) { endDownloadFlight(workshopId); return; }
+        if (found) { endFlightUnlessRetrying(); return; }
         clear();
         toast.info('That download is not running yet. Try again in a moment.');
         recoverFocus(hadFocusAtInitiation, workshopId);
-        endDownloadFlight(workshopId);
+        endFlightUnlessRetrying();
       })
-      .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); recoverFocus(hadFocusAtInitiation, workshopId); endDownloadFlight(workshopId); });
+      .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); recoverFocus(hadFocusAtInitiation, workshopId); endFlightUnlessRetrying(); });
   };
   const dismiss = (workshopId: string) => {
     const hadFocusAtInitiation = hadFocusInDownloadCardAtActivation(workshopId);
@@ -411,7 +457,12 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                 <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Retry download: ${d.title}`} aria-busy={retrying.has(d.workshopId)} onClick={() => {
                   if (isDownloadRetrying(d.workshopId)) return;
                   const hadFocusAtInitiation = hadFocusInDownloadCardAtActivation(d.workshopId);
-                  beginDownloadFlight(d.workshopId);
+                  // Symmetric with cancel above: a still-tracked cancelling
+                  // flight for this id owns the away record — don't erase it
+                  // by beginning a fresh flight, and don't end the flight
+                  // from this settle while the cancel is still pending.
+                  const cancelFlightShared = downloadInFlightRef.current.has(d.workshopId) && isDownloadCancelling(d.workshopId);
+                  if (!cancelFlightShared) beginDownloadFlight(d.workshopId);
                   markDownloadRetrying(d.workshopId);
                   // Keep the failed card until the retry makes progress (or fails again):
                   // the store replaces it with the downloading state on the first progress event.
@@ -420,7 +471,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                     .finally(() => {
                       clearDownloadRetrying(d.workshopId);
                       recoverFocus(hadFocusAtInitiation, d.workshopId);
-                      endDownloadFlight(d.workshopId);
+                      if (!isDownloadCancelling(d.workshopId)) endDownloadFlight(d.workshopId);
                     });
                 }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>
                 <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Dismiss download: ${d.title}`} onClick={() => dismiss(d.workshopId)}>Dismiss</button>
@@ -500,6 +551,14 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const syncAwayRef = useRef(false);
   const syncInFlightRef = useRef(false);
   const loadRetryHadFocusRef = useRef(false);
+  // Initiation snapshot for the load-retry readers below: captured at the
+  // Retry click (had-focus at activation, like the Downloads recoveries),
+  // because the live record above is cleared by the tracker's focusin-outside
+  // handling — and a focusin+blur is how a focused control's disable-drop /
+  // unmount-drop is experienced, so judging by the live record alone strands
+  // focus on <body>. Genuine away moves (pointer/wheel/touch/scroll/keyboard
+  // scroll) still clear the snapshot in the tracker; focusin does not.
+  const loadRetryInitiationHadFocusRef = useRef(false);
   // Away tracking for the load-retry / refresh recoveries below (mirroring
   // AllWallpapersView): a pointer/wheel/focus/keyboard-scroll move outside
   // the owning control during the flight (or before a background settle)
@@ -515,10 +574,22 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       // handlers' activeElement test alone would strand focus on <body>
       // when the block unmounts (mirrors the Downloads tracker at :158).
       if (event.type === 'pointerdown' && insideRetryBlock(event.target)) loadRetryHadFocusRef.current = true;
-      else if (!insideRetryBlock(event.target)) loadRetryHadFocusRef.current = false;
+      else if (!insideRetryBlock(event.target)) {
+        loadRetryHadFocusRef.current = false;
+        // The initiation snapshot is exempt from focusin clearing (a
+        // focusin+blur is how a disable-drop is experienced/simulated):
+        // genuine away moves still clear it, the disable-drop must not
+        // self-cancel the very recovery the settle exists to perform.
+        if (event.type !== 'focusin') loadRetryInitiationHadFocusRef.current = false;
+      }
       if (event.type === 'pointerdown' && insideSyncBtn(event.target)) syncPointerHadFocusRef.current = true;
       else if (!insideSyncBtn(event.target)) syncPointerHadFocusRef.current = false;
-      if (syncInFlightRef.current && !insideSyncBtn(event.target)) syncAwayRef.current = true;
+      // Focusin deliberately does NOT mark sync away (Library design): the
+      // keyboard Refresh disables its focused button, and the resulting
+      // focus drop is experienced as a focusin+blur — marking it away would
+      // self-cancel the settle recovery and strand focus on <body>.
+      // Pointer/wheel/touch/scroll/keyboard moves are the away signals.
+      if (event.type !== 'focusin' && syncInFlightRef.current && !insideSyncBtn(event.target)) syncAwayRef.current = true;
     };
     const onScrollKey = (event: Event) => {
       const key = (event as KeyboardEvent).key;
@@ -526,6 +597,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
         && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
       if (document.activeElement !== document.body && event.target !== document.body) return;
       loadRetryHadFocusRef.current = false;
+      loadRetryInitiationHadFocusRef.current = false;
       syncPointerHadFocusRef.current = false;
       if (syncInFlightRef.current) syncAwayRef.current = true;
     };
@@ -600,8 +672,11 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       // e.g. Browse Discover still focused inside it.
       const activeEl = document.activeElement;
       const focusStillInBlock = activeEl instanceof Element && !!activeEl.closest?.('[data-focus-block="load-retry"]');
-      if (loadRetryHadFocusRef.current && active && document.activeElement === document.body) searchRef.current?.focus();
-      if (!focusStillInBlock) loadRetryHadFocusRef.current = false;
+      // Judge by the initiation snapshot OR the live record: the live record
+      // is cleared by a focusin-outside (the disable/unmount drop itself),
+      // which must not self-cancel a Retry-initiated recovery.
+      if ((loadRetryInitiationHadFocusRef.current || loadRetryHadFocusRef.current) && active && document.activeElement === document.body) searchRef.current?.focus();
+      if (!focusStillInBlock) { loadRetryHadFocusRef.current = false; loadRetryInitiationHadFocusRef.current = false; }
     }
     wasLoadFailed.current = loadFailed;
   }, [loadFailed, active]);
@@ -633,7 +708,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     if (prevKey === key && prevRetryKind === retryKind) return;
     const blockGone = (prevKey[0] === '1' && !banner) || (prevKey[2] === '1' && !emptyBlock);
     const retrySwapped = !!prevRetryKind && prevRetryKind !== retryKind;
-    if ((!blockGone && !retrySwapped) || !loadRetryHadFocusRef.current) return;
+    if ((!blockGone && !retrySwapped) || !(loadRetryInitiationHadFocusRef.current || loadRetryHadFocusRef.current)) return;
     // Only clear the record when the focused control ACTUALLY unmounted:
     // a Retry swap (empty-state <-> banner) can leave the block that held
     // focus mounted with its other control (e.g. Browse Discover) still
@@ -643,12 +718,16 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     const activeEl = document.activeElement;
     if (activeEl instanceof Element && activeEl.closest?.('[data-focus-block="load-retry"]')) return;
     loadRetryHadFocusRef.current = false;
+    loadRetryInitiationHadFocusRef.current = false;
     if (active && document.activeElement === document.body) searchRef.current?.focus();
   }, [loadFailed, workshopCount, items.length, loaded, active]);
   // Refresh library is disabled while syncing, which drops its focus to
   // <body>: on settle, mirror the Retry recovery above and land on search —
   // only when the flight started from the focused button and the user did
-  // not move away during it.
+  // not move away during it. syncHadFocusRef is the initiation snapshot
+  // (captured in runSync before the disable-drop, never touched by the
+  // tracker); syncAwayRef is exempt from focusin marking above, so the
+  // drop itself cannot cancel this recovery.
   const wasSyncing = useRef(false);
   useEffect(() => {
     if (wasSyncing.current && !syncing) {
@@ -679,7 +758,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       {loadFailed && workshopCount > 0 && (
         <div role="alert" className="offline-notice" style={{ marginBottom: 12 }} data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
           <span>Could not refresh your installed wallpapers — showing the last loaded list.</span>
-          <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { loadRetryHadFocusRef.current = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; void refreshAll().catch(() => {}); }}>Retry</button>
+          <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; loadRetryHadFocusRef.current = hadFocusAtInitiation; loadRetryInitiationHadFocusRef.current = hadFocusAtInitiation; void refreshAll().catch(() => {}); }}>Retry</button>
         </div>
       )}
       <VirtualGrid items={items} getKey={(w) => w.wallpaperId} label="Installed Workshop wallpapers"
@@ -708,7 +787,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             <button type="button" className="button button-primary" onClick={onBrowse}>Browse Discover</button>
             {/* Single Retry: with a stale list the banner above already carries
                 it, so the empty state only retries when there is no banner. */}
-            {loadFailed && workshopCount === 0 && <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { loadRetryHadFocusRef.current = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; void refreshAll().catch(() => {}); }}>Retry</button>}
+            {loadFailed && workshopCount === 0 && <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; loadRetryHadFocusRef.current = hadFocusAtInitiation; loadRetryInitiationHadFocusRef.current = hadFocusAtInitiation; void refreshAll().catch(() => {}); }}>Retry</button>}
           </div>
         </div>
       )}

@@ -561,7 +561,8 @@ fn resolve_json_binding_depth(
     } else {
         default
     };
-    let spec: Option<UserConditionSpec> = serde_json::from_value(obj["user"].clone()).ok();
+    let spec: Option<UserConditionSpec> =
+        serde_json::from_value(unwrap_value_wrapper(obj["user"].clone())).ok();
     match spec {
         Some(UserConditionSpec::PropertyName(key))
         | Some(UserConditionSpec::Conditional {
@@ -1198,13 +1199,34 @@ pub fn parse_user_properties(json: &str) -> serde_json::Result<UserPropertyMap> 
 /// nested `{"user":…,"value":{"user":…,"value":…}}`) down to the
 /// innermost authored value. The old single unwrap left a nested
 /// binding object behind, which then failed conversion to `None`.
+///
+/// Only single-key `{"value": …}` wrappers and binding-shaped objects
+/// (a `user`/`script` key present, keys drawn only from
+/// `user`/`script`/`value`/`scriptproperties`) unwrap — mirroring
+/// [`value_wrapper_inner`]'s protection: a legitimately multi-key
+/// object that merely carries a `value` member alongside keys beyond
+/// the binding keys is data, not a wrapper, and must not collapse to
+/// that member.
 fn unwrap_authored_value(mut v: serde_json::Value) -> serde_json::Value {
     loop {
-        let inner = match v.as_object_mut().and_then(|o| o.remove("value")) {
-            Some(inner) => inner,
-            None => break,
+        let inner = match &v {
+            serde_json::Value::Object(obj) => {
+                let is_single_key = obj.len() == 1;
+                let is_binding_shaped = obj.contains_key("value")
+                    && (obj.contains_key("user") || obj.contains_key("script"))
+                    && obj.keys().all(|k| {
+                        matches!(k.as_str(), "user" | "script" | "value" | "scriptproperties")
+                    });
+                (is_single_key || is_binding_shaped)
+                    .then(|| obj.get("value").cloned())
+                    .flatten()
+            }
+            _ => None,
         };
-        v = inner;
+        match inner {
+            Some(inner) => v = inner,
+            None => break,
+        }
     }
     v
 }

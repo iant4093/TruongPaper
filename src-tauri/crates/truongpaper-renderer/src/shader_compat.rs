@@ -220,6 +220,83 @@ fn strip_comments_line_stateful(text: &str, in_block_comment: &mut bool) -> Stri
     out
 }
 
+/// Byte-preserving masked variant of [`strip_comments_line_stateful`]:
+/// comment and string-literal bytes become spaces (newlines kept), code
+/// bytes verbatim, so regex match offsets on the mask are valid offsets
+/// into the original line. Used where a scan both ignores comments and
+/// slices the raw line at match positions (function-header detection).
+fn mask_comments_line_stateful(text: &str, in_block_comment: &mut bool) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let (mut i, mut in_line_comment, mut in_string) = (0usize, false, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if *in_block_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                out.push(b' ');
+                out.push(b' ');
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                out.push(if b == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+            continue;
+        }
+        if in_line_comment {
+            out.push(if b == b'\n' { b'\n' } else { b' ' });
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            out.push(b' ');
+            match b {
+                b'\\' => {
+                    if i + 1 < bytes.len() {
+                        out.push(b' ');
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'"' | b'\n' => {
+                    in_string = false;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                out.push(b' ');
+                in_string = true;
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                out.push(b' ');
+                out.push(b' ');
+                in_line_comment = true;
+                i += 2;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                out.push(b' ');
+                out.push(b' ');
+                *in_block_comment = true;
+                i += 2;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Preamble macros that a shader may legitimately re-define as functions.
 const PREAMBLE_NAMES: &[&str] = &[
     "log10", "saturate", "fmod", "mul", "ddx", "ddy", "atan2", "frac", "lerp",
@@ -228,11 +305,18 @@ const PREAMBLE_NAMES: &[&str] = &[
 /// Applies every source-level fix to an include-expanded shader body.
 pub fn fixup_hlsl_source(body: &str) -> String {
     let uniforms: HashSet<String> = uniform_names(body);
-    let widths = vector_widths(body);
+    let mut widths = vector_widths(body);
     // Comment-stripped body for the initial declaration scans (both
     // `//` and `/* */`, string-aware): declarations inside block
     // comments previously counted as code.
     let comment_stripped_body = strip_comments(body);
+    // Scalar-returning function names at width 1 in the widths map
+    // (consumed only by `convert_vector_statement_typed` below, whose
+    // splat classification reads a width-1 callee as a scalar call):
+    // `vec2 d = getS();` splats through `vec2(getS())`.
+    for name in scalar_returning_fn_names(&comment_stripped_body) {
+        widths.entry(name).or_insert(1);
+    }
     let mut bools: HashSet<String> = re!(r"\bbool\s+(\w+)")
         .captures_iter(&comment_stripped_body)
         .map(|c| c[1].to_string())
@@ -428,6 +512,17 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             "bvec3"
         } else if ty == "bvec4" || ty == "bool4" {
             "bvec4"
+        } else if ty == "vec2" || ty == "float2" {
+            // Float-vector declarators/returns record their (normalized)
+            // `vec{n}` family like the bool vectors above: a scalar
+            // return/assignment splats through `vec{n}(…)` instead of
+            // collapsing to a scalar `float(…)` store naga rejects.
+            // Consumers that only read int/uint explicitly are unaffected.
+            "vec2"
+        } else if ty == "vec3" || ty == "float3" {
+            "vec3"
+        } else if ty == "vec4" || ty == "float4" {
+            "vec4"
         } else if ty.starts_with("ivec") || ty.starts_with("int") {
             "int"
         } else if ty.starts_with("uvec") || ty.starts_with("uint") {
@@ -1338,7 +1433,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         let defines_function = Regex::new(&format!(
             r"(?m)(?:^|[;{{}}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(?:float|int|uint|bool|void|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|bool[234]|mat[234])\s+{name}\s*\("
         ))
-        .map(|r| r.is_match(body))
+        .map(|r| r.is_match(&comment_stripped_body))
         .unwrap_or(false);
         if defines_function {
             out_lines.push(format!("#undef {name}"));
@@ -1391,14 +1486,23 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // matched. The brace depth at that header (line-start
             // depth plus braces before it on the line) is its stack
             // entry, so the end-of-line pop stays correct.
+            // Header scan (and the entry-depth brace count below) on
+            // the comment-masked line: a `/* { */` before the header
+            // inflated the entry depth by the comment's braces (the
+            // old `//`-only strip), popping the function at its own
+            // opening line and losing its return typing inside. The
+            // mask is byte-preserving, so match offsets still index
+            // the raw line.
+            let mut header_in_block = depth_in_block_comment;
+            let masked_line = mask_comments_line_stateful(line, &mut header_in_block);
             let header = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool[234]|bvec[234]|bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
-                .captures_iter(line)
+                .captures_iter(&masked_line)
                 .last();
             if let Some(h) = header {
                 let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
                 let is_bool_ret = is_bool_type_name(ty);
                 let ret_conv = conv_of_type(ty);
-                let after = &line[h.get(0).map(|m| m.end()).unwrap_or(0)..];
+                let after = &masked_line[h.get(0).map(|m| m.end()).unwrap_or(0)..];
                 let brace_at = after.find('{');
                 let semi_at = after.find(';');
                 let opens_body = brace_at.is_some_and(|b| semi_at.is_none_or(|s| b < s));
@@ -1408,10 +1512,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     // line matched starting at that `}`, and excluding
                     // it put the entry one deep, popping the function
                     // at the end of its opening line.
-                    let before = line[..h.get(1).map(|m| m.start()).unwrap_or(0)]
-                        .split("//")
-                        .next()
-                        .unwrap_or("");
+                    let before = &masked_line[..h.get(1).map(|m| m.start()).unwrap_or(0)];
                     let entry = depth + before.matches('{').count() as i32
                         - before.matches('}').count() as i32;
                     fn_stack.push((entry, is_bool_ret, ret_conv));
@@ -1422,10 +1523,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     pending_fn_is_bool = Some((is_bool_ret, ret_conv));
                 }
             } else if let Some((is_bool_ret, ret_conv)) = pending_fn_is_bool {
-                if line.contains('{') {
+                if masked_line.contains('{') {
                     fn_stack.push((depth, is_bool_ret, ret_conv));
                     pending_fn_is_bool = None;
-                } else if line.contains(';') {
+                } else if masked_line.contains(';') {
                     pending_fn_is_bool = None;
                 }
             }
@@ -1916,7 +2017,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 .into_owned();
         }
         if let Some(c) =
-            re!(r"^((?:.*?[;{}])?\s*)(\w+(?:\.\w+|\[[^\]]*\])*)\s*(\*=|\+=|-=|/=)\s*(.+?)\s*;(.*)$")
+            re!(r"^((?:.*?[;{}])?\s*)(\w+(?:\.\w+|\[(?:[^\[\]]|\[(?:[^\[\]]|\[[^\[\]]*\])*\])*\])*)\s*(\*=|\+=|-=|/=)\s*(.+?)\s*;(.*)$")
                 .captures(&l.clone())
         {
             // `bar *= a > 0.0 && b < 1.0;` multiplies by a bool in HLSL. Only the
@@ -2032,6 +2133,10 @@ fn type_width(ty: &str) -> usize {
 /// Width of every vector variable declared in the shader; names declared with two different
 /// widths (shadowing) are left out.
 fn vector_widths(body: &str) -> HashMap<String, usize> {
+    // Every scan in this fn runs on the comment-stripped body: a
+    // commented declaration (`// vec2 v;` cancelling a real `vec4 v;`
+    // as an ambiguous width, a `/* … */` parameter list) is not code.
+    let stripped_body = strip_comments(body);
     let decl = re!(
         r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool|mat[234])\s+(\w+)\s*[;=,]"
     );
@@ -2046,7 +2151,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
             })
             .or_insert(Some(width));
     };
-    for c in decl.captures_iter(body) {
+    for c in decl.captures_iter(&stripped_body) {
         // Scalars and matrices are recorded too so a shadowing declaration cancels the entry.
         // Every `*vecN`/`floatN` type takes its width from the trailing digit; the previous
         // match only recognised float vectors, leaving ivec/bvec/uvec at width 0.
@@ -2057,7 +2162,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     let grouped = re!(
         r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool)\s+(.+?);\s*(?://.*)?$"
     );
-    for c in grouped.captures_iter(body) {
+    for c in grouped.captures_iter(&stripped_body) {
         let width = type_width(&c[1]);
         for declarator in split_top_level(&c[2]) {
             let declarator = declarator.trim();
@@ -2233,19 +2338,19 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     // previous segment's width); call arguments carry no type tokens, so
     // they are not mistaken for declarations.
     {
-        let bytes = body.as_bytes();
+        let bytes = stripped_body.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] != b'(' {
                 i += 1;
                 continue;
             }
-            let Some(close) = matching_close_paren(body, i) else {
+            let Some(close) = matching_close_paren(&stripped_body, i) else {
                 i += 1;
                 continue;
             };
             let mut inherited: Option<usize> = None;
-            for segment in split_top_level(&body[i + 1..close]) {
+            for segment in split_top_level(&stripped_body[i + 1..close]) {
                 // Only the first `;` clause of a segment can declare (a
                 // for-header's init); later clauses are cond/increment.
                 let clause = segment.split(';').next().unwrap_or(segment).trim();
@@ -2632,6 +2737,18 @@ fn is_whole_negation_expr(t: &str) -> bool {
 /// negation, ternary with a bool branch, bool literal/variable):
 /// bool targets keep it verbatim.
 fn rhs_is_bool_producing(s: &str, bools: &HashSet<String>) -> bool {
+    rhs_is_bool_producing_depth(s, bools, 0)
+}
+
+/// Depth-capped form of [`rhs_is_bool_producing`]: deeply nested
+/// ternaries (`c ? c ? c ? … : …`) recursed once per nesting level and
+/// overflowed the stack on crafted input. Past the cap the answer is
+/// fail-soft `false` (the caller then treats the rvalue as
+/// unclassified numeric/unknown, never a crash).
+fn rhs_is_bool_producing_depth(s: &str, bools: &HashSet<String>, depth: usize) -> bool {
+    if depth >= 64 {
+        return false;
+    }
     let t = strip_whole_parens(s);
     if is_whole_negation_expr(t) {
         return true;
@@ -2643,7 +2760,8 @@ fn rhs_is_bool_producing(s: &str, bools: &HashSet<String>) -> bool {
         return true;
     }
     if let Some((then_b, else_b)) = split_top_level_ternary(t) {
-        return rhs_is_bool_producing(then_b, bools) || rhs_is_bool_producing(else_b, bools);
+        return rhs_is_bool_producing_depth(then_b, bools, depth + 1)
+            || rhs_is_bool_producing_depth(else_b, bools, depth + 1);
     }
     bare_chain_base(t).is_some_and(|base| bools.contains(base))
 }
@@ -2656,10 +2774,46 @@ fn rhs_is_numeric_rvalue(
     bools: &HashSet<String>,
     decl_types: &HashMap<String, &'static str>,
 ) -> bool {
+    rhs_is_numeric_rvalue_depth(s, bools, decl_types, 0)
+}
+
+/// Depth-capped form of [`rhs_is_numeric_rvalue`]: ternary branches
+/// recurse (capped fail-soft `false` past 64, like the bool classifier),
+/// while a leading unary-sign chain (`bool b = ---strength;`) is stripped
+/// ITERATIVELY — it previously recursed once per `-` and overflowed the
+/// stack on a crafted long sign run.
+fn rhs_is_numeric_rvalue_depth(
+    s: &str,
+    bools: &HashSet<String>,
+    decl_types: &HashMap<String, &'static str>,
+    depth: usize,
+) -> bool {
+    if depth >= 64 {
+        return false;
+    }
     if rhs_is_bool_producing(s, bools) {
         return false;
     }
-    let t = strip_whole_parens(s);
+    let mut t = strip_whole_parens(s);
+    loop {
+        let stripped = strip_whole_parens(t);
+        match stripped
+            .strip_prefix('-')
+            .or_else(|| stripped.strip_prefix('+'))
+        {
+            Some(rest) => t = rest.trim_start(),
+            None => {
+                t = stripped;
+                break;
+            }
+        }
+    }
+    // A bool-producing core under the signs (`-!flag`, `-(a < b)`,
+    // `-true`) is not numeric — the old per-sign recursion re-checked
+    // this at every level.
+    if rhs_is_bool_producing(t, bools) {
+        return false;
+    }
     if re!(r"^[-+]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[fFuU]?$")
         .is_match(t)
     {
@@ -2673,13 +2827,6 @@ fn rhs_is_numeric_rvalue(
         // bare (`bool b = strength;` with an untracked `strength`) is
         // invalid GLSL.
         return !bools.contains(base);
-    }
-    // Unary sign over a numeric rvalue (`bool b = -strength;`).
-    if let Some(rest) = t.strip_prefix('-').or_else(|| t.strip_prefix('+')) {
-        let rest = rest.trim_start();
-        if !rest.is_empty() && rhs_is_numeric_rvalue(rest, bools, decl_types) {
-            return true;
-        }
     }
     // A whole-expression call (`bool b = g();` for a float-returning
     // `g`): `bool(...)` around a scalar bool/numeric call result is
@@ -2732,8 +2879,8 @@ fn rhs_is_numeric_rvalue(
         }
     }
     if let Some((then_b, else_b)) = split_top_level_ternary(t) {
-        return rhs_is_numeric_rvalue(then_b, bools, decl_types)
-            && rhs_is_numeric_rvalue(else_b, bools, decl_types);
+        return rhs_is_numeric_rvalue_depth(then_b, bools, decl_types, depth + 1)
+            && rhs_is_numeric_rvalue_depth(else_b, bools, decl_types, depth + 1);
     }
     // Arithmetic over a top-level binary operator (exponent signs are
     // part of a numeric token, not operators).
@@ -2779,6 +2926,20 @@ fn fix_mixed_ternary_for_bool(
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> Option<String> {
+    fix_mixed_ternary_for_bool_depth(s, bools, decl_types, struct_fields, var_structs, 0)
+}
+
+fn fix_mixed_ternary_for_bool_depth(
+    s: &str,
+    bools: &HashSet<String>,
+    decl_types: &HashMap<String, &'static str>,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+    nest_depth: usize,
+) -> Option<String> {
+    if nest_depth >= 64 {
+        return None;
+    }
     let t = s.trim();
     let mut negs = 0usize;
     let mut core = t;
@@ -2820,8 +2981,15 @@ fn fix_mixed_ternary_for_bool(
             // A nested mixed ternary inside a bool-producing branch is
             // itself fixed recursively; a plain bool branch keeps form.
             BranchKind::Bool(
-                fix_mixed_ternary_for_bool(b, bools, decl_types, struct_fields, var_structs)
-                    .unwrap_or_else(|| b.to_string()),
+                fix_mixed_ternary_for_bool_depth(
+                    b,
+                    bools,
+                    decl_types,
+                    struct_fields,
+                    var_structs,
+                    nest_depth + 1,
+                )
+                .unwrap_or_else(|| b.to_string()),
             )
         } else if rhs_is_numeric_rvalue(b, bools, decl_types) {
             let converted =
@@ -2889,6 +3057,15 @@ fn fn_header_types(line: &str) -> Vec<(usize, bool, &'static str)> {
                 "bvec3"
             } else if ty == "bvec4" || ty == "bool4" {
                 "bvec4"
+            } else if ty == "vec2" || ty == "float2" {
+                // Float-vector returns keep their `vec{n}` family (like
+                // the bool vectors): scalar returns splat through
+                // `vec{n}(…)` instead of collapsing to `float(…)`.
+                "vec2"
+            } else if ty == "vec3" || ty == "float3" {
+                "vec3"
+            } else if ty == "vec4" || ty == "float4" {
+                "vec4"
             } else if ty.starts_with("ivec") || ty.starts_with("int") {
                 "int"
             } else if ty.starts_with("uvec") || ty.starts_with("uint") {
@@ -3348,7 +3525,11 @@ fn bool_rvalue_conversion_typed(
                     bitwise_compound: false,
                     bool_target: ret_bool,
                     conv: ret_conv,
-                    ret_cast: matches!(ret_conv, "bvec2" | "bvec3" | "bvec4").then_some(ret_conv),
+                    ret_cast: matches!(
+                        ret_conv,
+                        "bvec2" | "bvec3" | "bvec4" | "vec2" | "vec3" | "vec4"
+                    )
+                    .then_some(ret_conv),
                     skip: false,
                 });
             }
@@ -3385,7 +3566,19 @@ fn bool_rvalue_conversion_typed(
                     var_structs,
                 ) {
                     Some(fixed) => format!("{cast}({fixed})"),
-                    None => format!("{cast}({trimmed})"),
+                    // Rescan call/bracket interiors (`isEnabled(flag *
+                    // 2.0) && ok` in a bvec-returning fn) before the
+                    // cast wraps the whole rvalue.
+                    None => format!(
+                        "{cast}({})",
+                        wrap_bool_chain_indices_conv(
+                            trimmed,
+                            bools,
+                            "float",
+                            struct_fields,
+                            var_structs,
+                        )
+                    ),
                 }
             } else if rhs_is_numeric_rvalue(trimmed, bools, decl_types) {
                 let inner =
@@ -3399,7 +3592,16 @@ fn bool_rvalue_conversion_typed(
                     format!("{cast}({inner})")
                 }
             } else {
-                format!("{cast}({trimmed})")
+                format!(
+                    "{cast}({})",
+                    wrap_bool_chain_indices_conv(
+                        trimmed,
+                        bools,
+                        "float",
+                        struct_fields,
+                        var_structs,
+                    )
+                )
             }
         } else if a.bool_target && !a.compound {
             // Bool target: bool-producing rvalues stay verbatim
@@ -3421,10 +3623,44 @@ fn bool_rvalue_conversion_typed(
                     var_structs,
                 ) {
                     Some(fixed) => fixed,
-                    None => continue,
+                    None => {
+                        // Verbatim except for rescanning call/bracket
+                        // interiors: `isEnabled(flag * 2.0) && ok` keeps
+                        // its bool form, but the arithmetic inside the
+                        // call arguments still converts (`flag` ->
+                        // `float(flag)`). A bare bool operand (no
+                        // interior to rescan) stays verbatim.
+                        if !(trimmed.contains('(') || trimmed.contains('[')) {
+                            continue;
+                        }
+                        let rescanned = wrap_bare_bool_operands_typed(
+                            trimmed,
+                            bools,
+                            "float",
+                            struct_fields,
+                            var_structs,
+                        );
+                        if rescanned.trim() == trimmed {
+                            continue;
+                        }
+                        rescanned
+                    }
                 }
             } else if !rhs_is_numeric_rvalue(trimmed, bools, decl_types) {
-                continue;
+                if !(trimmed.contains('(') || trimmed.contains('[')) {
+                    continue;
+                }
+                let rescanned = wrap_bare_bool_operands_typed(
+                    trimmed,
+                    bools,
+                    "float",
+                    struct_fields,
+                    var_structs,
+                );
+                if rescanned.trim() == trimmed {
+                    continue;
+                }
+                rescanned
             } else {
                 let inner =
                     convert_bool_rvalue_typed(rhs, bools, "float", struct_fields, var_structs);
@@ -3590,11 +3826,65 @@ fn wrap_bool_chain_indices_typed(
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> String {
+    wrap_bool_chain_indices_conv(chain, bools, "float", struct_fields, var_structs)
+}
+
+/// [`wrap_bool_chain_indices_typed`] with the caller's conversion for
+/// call-argument interiors: a bool-returning call in a wrapped chain
+/// (`isEnabled(flag * 2.0) * 2.0`) jumped past its arguments unscanned,
+/// leaving the inner bool operand bare inside the wrapping conversion.
+/// Both bracket interiors (through `int`) and call interiors (through
+/// `conv`, in call context so a bare bool argument stays bool) are
+/// rescanned recursively before the caller wraps the whole chain.
+fn wrap_bool_chain_indices_conv(
+    chain: &str,
+    bools: &HashSet<String>,
+    conv: &str,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> String {
     let bytes = chain.as_bytes();
     let mut out = String::with_capacity(chain.len() + 8);
     let mut last = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
+        if bytes[i] == b'(' {
+            if let Some(close) = matching_close_paren(chain, i) {
+                let prev_sig = chain[..i].trim_end().chars().next_back();
+                let is_call = prev_sig.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                out.push_str(&chain[last..=i]);
+                if is_call {
+                    // Rescan in (synthetic) call context: the bare
+                    // argument itself stays bool, arithmetic inside
+                    // converts through `conv`.
+                    let synthetic = format!("__tp_bool_call__({})", &chain[i + 1..close]);
+                    let wrapped = wrap_bare_bool_operands_typed(
+                        &synthetic,
+                        bools,
+                        conv,
+                        struct_fields,
+                        var_structs,
+                    );
+                    let inner = wrapped
+                        .strip_prefix("__tp_bool_call__(")
+                        .and_then(|w| w.strip_suffix(')'))
+                        .unwrap_or(&wrapped);
+                    out.push_str(inner);
+                } else {
+                    out.push_str(&wrap_bool_chain_indices_conv(
+                        &chain[i + 1..close],
+                        bools,
+                        conv,
+                        struct_fields,
+                        var_structs,
+                    ));
+                }
+                out.push(')');
+                last = close + 1;
+                i = close + 1;
+                continue;
+            }
+        }
         if bytes[i] == b'[' {
             let mut depth = 0i32;
             let mut close = None;
@@ -3876,14 +4166,41 @@ fn wrap_bare_bool_operands_typed(
                         }
                     }
                 }
+                // Rescan any call/bracket interiors inside the extended
+                // chain (`isEnabled(flag * 2.0)`, `flags[flag]`) before
+                // the neighbour checks below jump over the chain: every
+                // `continue` path emits this rescanned text instead of
+                // leaving the interiors unscanned, and the wrapping
+                // path wraps the rescanned chain.
+                let extended_rescan = if chain_end > i {
+                    Some(wrap_bool_chain_indices_conv(
+                        &s[start..chain_end],
+                        bools,
+                        conv,
+                        struct_fields,
+                        var_structs,
+                    ))
+                } else {
+                    None
+                };
                 let before_trim = s[..start].trim_end();
                 if before_trim.ends_with("&&") || before_trim.ends_with("||") {
+                    if let Some(rescanned) = &extended_rescan {
+                        out.push_str(&s[last..start]);
+                        out.push_str(rescanned);
+                        last = chain_end;
+                    }
                     i = chain_end;
                     continue;
                 }
                 if s[chain_end..].trim_start().starts_with("&&")
                     || s[chain_end..].trim_start().starts_with("||")
                 {
+                    if let Some(rescanned) = &extended_rescan {
+                        out.push_str(&s[last..start]);
+                        out.push_str(rescanned);
+                        last = chain_end;
+                    }
                     i = chain_end;
                     continue;
                 }
@@ -3893,6 +4210,12 @@ fn wrap_bare_bool_operands_typed(
                     // not a bare operand. Descend past this name only
                     // (`i` is already at its end) so a bracket after it
                     // (`s.items[s.valid]`) still converts its interior.
+                    if let Some(rescanned) = &extended_rescan {
+                        out.push_str(&s[last..start]);
+                        out.push_str(rescanned);
+                        last = chain_end;
+                        i = chain_end;
+                    }
                     continue;
                 }
                 // Neighbours skipping grouping parens.
@@ -3965,6 +4288,11 @@ fn wrap_bare_bool_operands_typed(
                     || matches!(prev_ch, Some('<' | '>'));
                 let comparison_operand_guarded = prev_is_comparison && next_closed_parens > 0;
                 if next_guarded || prev_guarded || comparison_operand_guarded {
+                    if let Some(rescanned) = &extended_rescan {
+                        out.push_str(&s[last..start]);
+                        out.push_str(rescanned);
+                        last = chain_end;
+                    }
                     i = chain_end;
                     continue;
                 }
@@ -3982,6 +4310,11 @@ fn wrap_bare_bool_operands_typed(
                     whole || prev_arith || next_arith || integral
                 };
                 if !convertible {
+                    if let Some(rescanned) = &extended_rescan {
+                        out.push_str(&s[last..start]);
+                        out.push_str(rescanned);
+                        last = chain_end;
+                    }
                     i = chain_end;
                     continue;
                 }
@@ -3992,12 +4325,15 @@ fn wrap_bare_bool_operands_typed(
                     conv
                 });
                 out.push('(');
-                out.push_str(&wrap_bool_chain_indices_typed(
-                    &s[start..chain_end],
-                    bools,
-                    struct_fields,
-                    var_structs,
-                ));
+                match &extended_rescan {
+                    Some(rescanned) => out.push_str(rescanned),
+                    None => out.push_str(&wrap_bool_chain_indices_typed(
+                        &s[start..chain_end],
+                        bools,
+                        struct_fields,
+                        var_structs,
+                    )),
+                }
                 out.push(')');
                 last = chain_end;
                 i = chain_end;
@@ -5968,6 +6304,205 @@ fn truncate_texture_calls(expr: &str, width: usize) -> String {
     out
 }
 
+/// Splits `core` at top-level binary arithmetic operators (`+ - * / %`,
+/// exponent signs excluded): the operand segments of an arithmetic
+/// expression, for scalar-operand classification.
+fn split_top_level_arithmetic(core: &str) -> Vec<&str> {
+    let bytes = core.as_bytes();
+    let (mut parts, mut depth, mut start, mut prev_sig) = (Vec::new(), 0i32, 0usize, None::<u8>);
+    for (i, &ch) in bytes.iter().enumerate() {
+        match ch {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'+' | b'-' | b'*' | b'/' | b'%' if depth <= 0 => {
+                let exponent_sign = matches!(ch, b'+' | b'-')
+                    && matches!(prev_sig, Some(b'e' | b'E'))
+                    && i >= 2
+                    && (bytes[i - 2].is_ascii_digit() || bytes[i - 2] == b'.')
+                    && bytes.get(i + 1).is_some_and(|d| d.is_ascii_digit());
+                let binary = prev_sig.is_some_and(|p| {
+                    p.is_ascii_alphanumeric() || p == b'_' || p == b')' || p == b']'
+                });
+                if binary && !exponent_sign {
+                    parts.push(&core[start..i]);
+                    start = i + 1;
+                }
+            }
+            _ => {}
+        }
+        if !ch.is_ascii_whitespace() {
+            prev_sig = Some(ch);
+        }
+    }
+    parts.push(&core[start..]);
+    parts
+}
+
+/// Whether `expr` is a scalar-typed expression usable as a splat source
+/// for a `vecN` target: a scalar literal/bool, a width-1 chain or
+/// single-component swizzle, a scalar conversion wrap, a comparison, a
+/// ternary of scalars, a scalar-returning call (a callee recorded at
+/// width 1 in `widths` — the caller encodes scalar-returning function
+/// names there — or a scalar math builtin applied to scalar arguments),
+/// or arithmetic over scalar operands (`s * 2.0`, `a + b.y`). Width is
+/// judged against `widths`; vector operands disqualify.
+fn is_scalar_typed_expr(expr: &str, widths: &HashMap<String, usize>) -> bool {
+    is_scalar_typed_expr_depth(expr, widths, 0)
+}
+
+fn is_scalar_typed_expr_depth(expr: &str, widths: &HashMap<String, usize>, depth: usize) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    let mut core = expr.trim();
+    loop {
+        let stripped = strip_whole_parens(core).trim();
+        match stripped
+            .strip_prefix('-')
+            .or_else(|| stripped.strip_prefix('+'))
+        {
+            Some(rest) => core = rest.trim_start(),
+            None => {
+                core = stripped;
+                break;
+            }
+        }
+    }
+    if core.is_empty() {
+        return false;
+    }
+    if matches!(core, "true" | "false") {
+        return true;
+    }
+    if re!(r"^[-+]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[fFuU]?$")
+        .is_match(core)
+    {
+        return true;
+    }
+    if bare_chain_base(core)
+        .is_some_and(|base| widths.get(base) == Some(&1) || re!(r"\.[xyzwrgba]$").is_match(core))
+    {
+        return true;
+    }
+    if is_scalar_wrapped_source(core, widths) {
+        return true;
+    }
+    if has_top_level_comparison(core) {
+        return true;
+    }
+    if let Some((then_b, else_b)) = split_top_level_ternary(core) {
+        return is_scalar_typed_expr_depth(then_b, widths, depth + 1)
+            && is_scalar_typed_expr_depth(else_b, widths, depth + 1);
+    }
+    if call_spans_whole_expression(core) {
+        if let Some(open) = core.find('(') {
+            let callee = core[..open].trim();
+            if !callee.is_empty()
+                && callee
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                if matches!(callee, "float" | "int" | "uint" | "bool")
+                    || widths.get(callee) == Some(&1)
+                {
+                    return true;
+                }
+                const SCALAR_BUILTINS: &[&str] = &[
+                    "step",
+                    "smoothstep",
+                    "sign",
+                    "saturate",
+                    "clamp",
+                    "min",
+                    "max",
+                    "pow",
+                    "lerp",
+                    "mix",
+                    "fmod",
+                    "frac",
+                    "mod",
+                ];
+                if SCALAR_BUILTINS.contains(&callee) {
+                    // Generic-math overloads follow their arguments: a
+                    // vector-typed argument (wide bare chain without a
+                    // single-component swizzle, vector constructor, or
+                    // texture sample) makes the call vector-typed.
+                    let args = &core[open + 1..core.len() - 1];
+                    let vec_arg = split_top_level(args).iter().any(|a| {
+                        let a = a.trim();
+                        a.starts_with("vec2(")
+                            || a.starts_with("vec3(")
+                            || a.starts_with("vec4(")
+                            || a.starts_with("float2(")
+                            || a.starts_with("float3(")
+                            || a.starts_with("float4(")
+                            || a.starts_with("texture")
+                            || a.starts_with("texSample")
+                            || (bare_chain_base(a)
+                                .is_some_and(|b| widths.get(b).is_some_and(|w| *w > 1))
+                                && !re!(r"\.[xyzwrgba]$").is_match(a))
+                    });
+                    if !vec_arg {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let operands = split_top_level_arithmetic(core);
+    operands.len() >= 2
+        && operands
+            .iter()
+            .all(|o| is_scalar_typed_expr_depth(o, widths, depth + 1))
+}
+
+/// Names of functions declared (defined or prototyped) in the
+/// comment-stripped `body` with a scalar return type (`float`/`int`/
+/// `uint`/`bool`): a name also declared with a vector/matrix return is
+/// excluded as ambiguous. The caller encodes these at width 1 in the
+/// widths map handed to `convert_vector_statement_typed`, whose splat
+/// classification reads a width-1 callee as a scalar call (a variable
+/// can never be called, so the encoding cannot alias a variable use).
+fn scalar_returning_fn_names(body: &str) -> HashSet<String> {
+    let collect = |pat: &str, set: &mut HashSet<String>| {
+        if let Ok(re) = Regex::new(pat) {
+            for c in re.captures_iter(body) {
+                set.insert(c[1].to_string());
+            }
+        }
+    };
+    let quals =
+        r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*";
+    let mut scalar = HashSet::new();
+    let mut other = HashSet::new();
+    collect(
+        &format!(r"{quals}(?:float|int|uint|bool)\s+(\w+)\s*\("),
+        &mut scalar,
+    );
+    collect(
+        &format!(
+            r"{quals}(?:vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|bool[234]|mat[234])\s+(\w+)\s*\("
+        ),
+        &mut other,
+    );
+    scalar.retain(|n| {
+        !other.contains(n)
+            && !matches!(
+                n.as_str(),
+                "if" | "while"
+                    | "for"
+                    | "switch"
+                    | "return"
+                    | "float"
+                    | "int"
+                    | "uint"
+                    | "bool"
+                    | "void"
+            )
+    });
+    scalar
+}
+
 /// Whether `core` (whole-parens-stripped) is a scalar conversion wrap
 /// (`float(flag)`, `float(true)`, `int(s)`) of a scalar source: the
 /// bare-bool pass rewrites `vec2 d = flag` to `vec2 d = float(flag)`,
@@ -6038,6 +6573,16 @@ fn is_scalar_wrapped_source(core_in: &str, widths: &HashMap<String, usize>) -> b
             r"^[-+]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[fFuU]?$"
         )
         .is_match(scalar_core)
+        {
+            return true;
+        }
+        // Scalar-typed expressions inside the wrap: comparisons
+        // (`float(a < b)` from the bool pass), arithmetic over scalars
+        // (`float(s * 2.0)`), and scalar-returning calls — the wrapped
+        // source only exists because an earlier pass already typed the
+        // inner expression as a scalar operand.
+        if has_top_level_comparison(scalar_core)
+            || is_scalar_typed_expr_depth(scalar_core, widths, 1)
         {
             return true;
         }
@@ -6271,7 +6816,7 @@ fn convert_vector_statement_typed(
     // closing paren or `else`/`do` ends it, not a `;`/`{`/`}` — otherwise
     // the assignment was read as the header itself and never got its `.x`.
     let sampled_plain = re!(
-        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+(?:\s*(?:\.\s*\w+|\[[^\]]*\])*))\s*=\s*((?:texSample2DLod|texSample2D|textureLod|texture)\s*\(.*?\))\s*;(.*)$"
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+(?:\s*(?:\.\s*\w+|\[(?:[^\[\]]|\[(?:[^\[\]]|\[[^\[\]]*\])*\])*\])*))\s*=\s*((?:texSample2DLod|texSample2D|textureLod|texture)\s*\(.*?\))\s*;(.*)$"
     );
     if let Some(c) = sampled_plain.captures(line) {
         // Target width: a swizzle target's component count, a struct
@@ -6458,7 +7003,7 @@ fn convert_vector_statement_typed(
     // struct-field member target (`s.pos`, `arr[i].color`, `s.pos.xy` — width from
     // the field's declared type via the struct maps; unknown fields skip).
     let assign = re!(
-        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+(?:\s*(?:\.\s*\w+|\[[^\]]*\])*))\s*(\+=|-=|\*=|/=|&=|\|=|\^=|<<=|>>=|%=|=)\s*([^=].*?)\s*;(.*)$"
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+(?:\s*(?:\.\s*\w+|\[(?:[^\[\]]|\[(?:[^\[\]]|\[[^\[\]]*\])*\])*\])*))\s*(\+=|-=|\*=|/=|&=|\|=|\^=|<<=|>>=|%=|=)\s*([^=].*?)\s*;(.*)$"
     );
     if let Some(c) = decl.captures(line) {
         if !c[4].contains('=') {
@@ -6542,7 +7087,8 @@ fn convert_vector_statement_typed(
                             || core == "true"
                             || core == "false"
                             || is_scalar_chain
-                            || is_scalar_wrapped_source(core, widths))
+                            || is_scalar_wrapped_source(core, widths)
+                            || is_scalar_typed_expr(core, widths))
                     {
                         format!("{} = {vec_ty}({init})", name.trim())
                     } else {
@@ -6629,6 +7175,7 @@ fn convert_vector_statement_typed(
                 || core == "false"
                 || is_scalar_var
                 || is_scalar_wrapped_source(core, widths)
+                || is_scalar_typed_expr(core, widths)
         } else {
             false
         };
@@ -9935,5 +10482,75 @@ mod tests {
         );
         let out = fixup_hlsl_source(&deep);
         assert!(out.contains("arr["), "{out}");
+    }
+
+    #[test]
+    fn round30_compat_depth_vec_returns_splats_and_comment_scans() {
+        // (8) Deep ternary nesting and long sign chains terminate
+        // (depth-capped classifiers, iterative sign stripping).
+        let mut e = "flag".to_string();
+        for _ in 0..2000 {
+            e = format!("c ? {e} : flag");
+        }
+        let src = format!(
+            "bool c;\nbool flag;\nbool b = {e};\nfloat strength;\nbool b2 = {}strength;\n",
+            "-".repeat(5000)
+        );
+        let out = fixup_hlsl_source(&src);
+        assert!(out.contains("bool b2"), "{out}");
+        // (9) Bool-fn call arguments rescan before the result wraps;
+        // a guarded (logical) call keeps its form with inner args fixed.
+        let out = fixup_hlsl_source(
+            "bool flag;\nbool isEnabled(float x) { return x > 0.0; }\nvoid main() { float x = isEnabled(flag * 2.0) * 2.0; }\n",
+        );
+        assert!(out.contains("isEnabled(float(flag) * 2.0)"), "{out}");
+        assert!(out.contains("float(isEnabled(float(flag) * 2.0))"), "{out}");
+        let out = fixup_hlsl_source(
+            "bool flag;\nbool ok;\nbool isEnabled(float x) { return x > 0.0; }\nbool g() { return isEnabled(flag * 2.0) && ok; }\n",
+        );
+        assert!(out.contains("isEnabled(float(flag) * 2.0) && ok"), "{out}");
+        assert!(!out.contains("float(isEnabled("), "{out}");
+        // (10) Vec/floatN returns splat scalar returns through vec{n}.
+        let out = fixup_hlsl_source(
+            "bool flag;\nvec4 f() { return flag; }\nvec2 g() { return !flag; }\nfloat4 h() { return flag; }\n",
+        );
+        assert!(out.contains("return vec4(flag);"), "{out}");
+        assert!(out.contains("return vec2("), "{out}");
+        assert!(!out.contains("return float(flag)"), "{out}");
+        assert!(!out.contains("return float(!"), "{out}");
+        // (11) Scalar-expression splats: comparisons, arithmetic on
+        // scalars, and scalar-returning calls wrap vec{n}(...) on both
+        // declarations and assignments; vector arithmetic stays bare.
+        let out = fixup_hlsl_source(
+            "bool a;\nbool b;\nfloat s;\nfloat getS() { return s; }\nvec4 wide;\nvoid main() { vec2 d1 = a < b; vec2 d2 = s * 2.0; vec2 d3 = getS(); vec2 d4 = wide * 2.0; }\n",
+        );
+        assert!(out.contains("vec2(float(a < b))"), "{out}");
+        assert!(out.contains("vec2(s * 2.0)"), "{out}");
+        assert!(out.contains("vec2(getS())"), "{out}");
+        assert!(!out.contains("vec2(wide * 2.0)"), "{out}");
+        let out = fixup_hlsl_source("float s;\nvec2 d;\nvoid main() { d = s * 2.0; }\n");
+        assert!(out.contains("d = vec2(s * 2.0);"), "{out}");
+        // (12) Nested-index assignment/sample targets convert.
+        let out = fixup_hlsl_source(
+            "vec2 arr[4];\nfloat idx[4];\nvec4 wide;\nvoid main() { arr[idx[0]] = wide; }\n",
+        );
+        assert!(out.contains("arr[idx[0]] = wide.xy"), "{out}");
+        let out = fixup_hlsl_source(
+            "vec2 arr[4];\nfloat idx[4];\nvoid main() { arr[idx[0]] = texture(t, uv); }\n",
+        );
+        assert!(out.contains("arr[idx[0]] = texture(t, uv).xy"), "{out}");
+        // (13) Commented declarations do not cancel real widths, and a
+        // commented preamble-named fn emits no spurious #undef.
+        let widths = vector_widths("// vec2 v;\nvec4 v;\n/* vec2 w; */\nvec3 w;\nvoid m() {}\n");
+        assert_eq!(widths.get("v"), Some(&4), "{widths:?}");
+        assert_eq!(widths.get("w"), Some(&3), "{widths:?}");
+        let out = fixup_hlsl_source("// float saturate(float x) { return x; }\nvoid main() {}\n");
+        assert!(!out.contains("#undef saturate"), "{out}");
+        let out = fixup_hlsl_source("float saturate(float x) { return x; }\nvoid main() {}\n");
+        assert!(out.contains("#undef saturate"), "{out}");
+        // (14) A block-comment brace before a header does not inflate
+        // fn_stack entry depth (the bool return typing survives).
+        let out = fixup_hlsl_source("float strength;\n/* { */ bool f() {\nreturn strength;\n}\n");
+        assert!(out.contains("return bool(strength);"), "{out}");
     }
 }

@@ -597,16 +597,24 @@ where
                                     prompt: prompt.prompt.clone(),
                                 })
                                 .await;
+                            enum StdoutWait {
+                                Code(String),
+                                Closed,
+                                Eof,
+                            }
                             let received = loop {
                                 tokio::select! {
                                     biased;
                                     code = async {
                                         let mut guard = rx.lock().await;
                                         guard.recv().await
-                                    } => break code,
+                                    } => break match code {
+                                        Some(text) => StdoutWait::Code(text),
+                                        None => StdoutWait::Closed,
+                                    },
                                     r = stdout.read(&mut buf) => {
                                         match r {
-                                            Ok(0) | Err(_) => break None,
+                                            Ok(0) | Err(_) => break StdoutWait::Eof,
                                             Ok(m) => {
                                                 pending.extend_from_slice(&buf[..m]);
                                                 while let Some(pos) =
@@ -642,15 +650,25 @@ where
                                 }
                             };
                             match received {
-                                None => {
+                                StdoutWait::Eof => {
                                     eof_while_waiting = true;
                                     break;
                                 }
-                                Some(text) if is_valid_guard_code(text.trim()) => {
+                                StdoutWait::Closed => {
+                                    // Code channel closed (not EOF): shut
+                                    // stdin down like the stderr pump so
+                                    // the blocked child unblocks/exits,
+                                    // then keep draining stdout to EOF
+                                    // instead of hanging in this wait.
+                                    shutdown_stdin(stdin).await;
+                                    stdout_drain_only = true;
+                                    break 'stdout_prompt;
+                                }
+                                StdoutWait::Code(text) if is_valid_guard_code(text.trim()) => {
                                     code_received = Some(text.trim().to_string());
                                     break;
                                 }
-                                Some(_) => continue,
+                                StdoutWait::Code(_) => continue,
                             }
                         }
                         if eof_while_waiting {

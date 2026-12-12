@@ -1003,6 +1003,9 @@ globalThis.__WEColor = {
     // before calling native. Unicode-mode braced escapes (`\u{...}`,
     // `\p{...}`) are parsed as single atoms when the pattern carries
     // the u/v flag (read via the captured proto flags getter).
+    // Round-30: character sets are mode-aware — `.` matches line
+    // terminators under s, non-u legacy-octal/`\c<digit>`/`{` literals
+    // decode per Annex B, and u-mode surrogate pairs are one atom.
     // Precise residual: shapes outside this heuristic (differently-spelled
     // overlapping classes, backreference-driven backtracking) can still be
     // slow on a bounded 64 KiB subject; the interrupt handler alone does
@@ -1061,8 +1064,8 @@ globalThis.__WEColor = {
         if (typeof prim === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
         return __StringFn(prim);
     };
-    const __reCheckCatastrophic = (src, unicode, icase) => {
-        const stack = [{ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: false, fixedToks: [], varToks: [], consume: { neg: false, ranges: [] } }];
+    const __reCheckCatastrophic = (src, unicode, icase, dotAll) => {
+        const stack = [{ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: false, fixedToks: [], varToks: [], dotAll: dotAll === true, consume: { neg: false, ranges: [] } }];
         const top = () => stack[stack.length - 1];
         const isHexDigit = (c) => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
         // Fixed consumptive atom (round-28 #2): a literal or character
@@ -1154,7 +1157,15 @@ globalThis.__WEColor = {
                     return v === null ? __rxAny() : __rxCodeSet(v);
                 }
                 const v = tok.length >= 6 ? __rxHexVal(tok.slice(2, 6)) : null;
-                return v === null ? __rxCodeSet(117) : __rxCodeSet(v);
+                if (v === null) return __rxCodeSet(117);
+                // Round-30 #3: a u-mode surrogate-pair escape token
+                // (`\uD83D\uDE00`) is one astral code point, not the
+                // high unit alone.
+                if (unicode && v >= 55296 && v <= 56319 && tok.length >= 12 && tok[6] === '\\' && tok[7] === 'u') {
+                    const v2 = __rxHexVal(tok.slice(8, 12));
+                    if (v2 !== null && v2 >= 56320 && v2 <= 57343) return __rxAny();
+                }
+                return __rxCodeSet(v);
             }
             if (c === 'c' && tok.length >= 3 && ((tok[2] >= 'A' && tok[2] <= 'Z') || (tok[2] >= 'a' && tok[2] <= 'z'))) {
                 return __rxCodeSet(tok[2].charCodeAt(0) & 31);
@@ -1162,7 +1173,19 @@ globalThis.__WEColor = {
             if ((c === 'p' || c === 'P') && tok[2] === '{') return __rxAny();
             if (c === 'k' && tok[2] === '<') return __rxAny();
             if (c >= '1' && c <= '9') return __rxAny();
-            if (c === '0') return __rxCodeSet(0);
+            if (c === '0') {
+                // Round-30 #4: a non-u legacy-octal token (`\01`, `\012`)
+                // is the single code point of its octal value, not NUL
+                // followed by literal digits (the tokenizer consumes it
+                // whole; in u-mode the token is just `\0`).
+                let v = 0;
+                for (let k = 1; k < tok.length; k++) {
+                    const d = tok[k];
+                    if (d < '0' || d > '7') break;
+                    v = v * 8 + (tok.charCodeAt(k) - 48);
+                }
+                return __rxCodeSet(v);
+            }
             return __rxCodeSet(c.charCodeAt(0));
         };
         const __rxClassSet = (tok) => {
@@ -1187,7 +1210,11 @@ globalThis.__WEColor = {
                     if (e === 'x' && p + 3 < tok.length && isHexDigit(tok[p + 2]) && isHexDigit(tok[p + 3])) {
                         items.push({ ch: __rxHexVal(tok.slice(p + 2, p + 4)), esc: true }); p += 4; continue;
                     }
-                    if (e === 'u' && tok[p + 2] === '{') {
+                    // Round-30 #2: `\u{...}` is one code point only in
+                    // unicode mode; in non-u the class items are the
+                    // literal `u`, `{`, hex digits and `}` separately
+                    // (fall through to the generic escape handling).
+                    if (unicode && e === 'u' && tok[p + 2] === '{') {
                         let j = p + 3;
                         while (j < tok.length && tok[j] !== '}') j++;
                         const v = j < tok.length ? __rxHexVal(tok.slice(p + 3, j)) : null;
@@ -1199,8 +1226,20 @@ globalThis.__WEColor = {
                     if (e === 'u' && p + 5 < tok.length && isHexDigit(tok[p + 2]) && isHexDigit(tok[p + 3]) && isHexDigit(tok[p + 4]) && isHexDigit(tok[p + 5])) {
                         items.push({ ch: __rxHexVal(tok.slice(p + 2, p + 6)), esc: true }); p += 6; continue;
                     }
-                    if (e === 'c' && p + 2 < tok.length && ((tok[p + 2] >= 'A' && tok[p + 2] <= 'Z') || (tok[p + 2] >= 'a' && tok[p + 2] <= 'z'))) {
+                    // Round-30 #6: in non-u class decoding `\c` also takes
+                    // a digit or `_` (Annex B): `\c0` = U+0010, `\c_` =
+                    // U+001F — the control char is `code & 31` in all cases.
+                    if (e === 'c' && p + 2 < tok.length && ((tok[p + 2] >= 'A' && tok[p + 2] <= 'Z') || (tok[p + 2] >= 'a' && tok[p + 2] <= 'z') || (!unicode && ((tok[p + 2] >= '0' && tok[p + 2] <= '9') || tok[p + 2] === '_')))) {
                         items.push({ ch: tok[p + 2].charCodeAt(0) & 31, esc: true }); p += 3; continue;
+                    }
+                    if (!unicode && e === 'c') {
+                        // Round-30 #6 (cont.): a non-u `\c` with no valid
+                        // control char after it is not a control escape;
+                        // the class items are a literal `\` and `c` (the
+                        // following char is parsed separately).
+                        items.push({ ch: 92, esc: true });
+                        items.push({ ch: 99, esc: true });
+                        p += 2; continue;
                     }
                     if ((e === 'p' || e === 'P') && tok[p + 2] === '{') {
                         let j = p + 3;
@@ -1210,6 +1249,20 @@ globalThis.__WEColor = {
                         continue;
                     }
                     if (e >= '0' && e <= '9') {
+                        if (e === '0' && !unicode) {
+                            // Round-30 #5: non-u `\0` plus up to two octal
+                            // digits is one legacy-octal class item
+                            // (`\012` = \n), not {0} plus literal digits.
+                            let v = 0;
+                            let q = p + 1;
+                            let n = 0;
+                            while (n < 3 && q < tok.length - 1 && tok[q] >= '0' && tok[q] <= '7') {
+                                v = v * 8 + (tok.charCodeAt(q) - 48);
+                                q++; n++;
+                            }
+                            items.push({ ch: v, esc: true });
+                            p = q; continue;
+                        }
                         if (e === '0') items.push({ ch: 0, esc: true });
                         else items.push({ complex: true });
                         p += 2; continue;
@@ -1243,10 +1296,19 @@ globalThis.__WEColor = {
         };
         const __rxTokSet = (tok) => {
             if (!tok) return __rxEmpty();
-            if (tok === '.') return __rxNeg([[10, 10], [13, 13], [8232, 8232], [8233, 8233]]);
+            // Round-30 #1: `.` excludes line terminators only without the
+            // s (dotAll) flag (global, or an enclosing inline `(?s)` /
+            // `(?s:...)` frame); with s it matches any code point.
+            if (tok === '.') return top().dotAll === true ? __rxAny() : __rxNeg([[10, 10], [13, 13], [8232, 8232], [8233, 8233]]);
             if (tok === '^' || tok === '$') return __rxEmpty();
             if (tok[0] === '[') return __rxClassSet(tok);
             if (tok[0] === '\\') return __rxEscapeSet(tok, false);
+            // Round-30 #3: a u-mode raw surrogate-pair literal is one
+            // astral code point.
+            if (unicode && tok.length >= 2) {
+                const u0 = tok.charCodeAt(0), u1 = tok.charCodeAt(1);
+                if (u0 >= 55296 && u0 <= 56319 && u1 >= 56320 && u1 <= 57343) return __rxAny();
+            }
             return __rxCodeSet(tok.charCodeAt(0));
         };
         const __rxRangeCovered = (cover, lo, hi) => {
@@ -1475,6 +1537,26 @@ globalThis.__WEColor = {
                     if (src[j] === '>') end = j + 1;
                 } else if (e === 'c' && ((src[i + 2] >= 'A' && src[i + 2] <= 'Z') || (src[i + 2] >= 'a' && src[i + 2] <= 'z'))) {
                     end = i + 3;
+                } else if (!unicode && e === '0') {
+                    // Round-30 #4: in non-u mode `\0` followed by up to two
+                    // octal digits is one legacy-octal atom (`\01`, `\012`);
+                    // in u-mode `\0` is a lone atom (a digit after it is
+                    // invalid there), so it keeps the default length.
+                    let j = i + 2;
+                    let n = 0;
+                    while (n < 2 && j < src.length && src[j] >= '0' && src[j] <= '7') { j++; n++; }
+                    end = j;
+                }
+                // Round-30 #3: in u-mode a `\uXXXX` high surrogate
+                // immediately followed by a `\uXXXX` low-surrogate escape
+                // is one astral code-point atom, not two code-unit atoms.
+                if (unicode && e === 'u' && end === i + 6 && end < src.length) {
+                    const hi = __rxHexVal(src.slice(i + 2, i + 6));
+                    if (hi !== null && hi >= 55296 && hi <= 56319
+                        && src[end] === '\\' && src[end + 1] === 'u' && end + 5 < src.length && isHexDigit(src[end + 2]) && isHexDigit(src[end + 3]) && isHexDigit(src[end + 4]) && isHexDigit(src[end + 5])) {
+                        const lo = __rxHexVal(src.slice(end + 2, end + 6));
+                        if (lo !== null && lo >= 56320 && lo <= 57343) end += 6;
+                    }
                 }
                 const tok = src.slice(i, end);
                 i = end;
@@ -1493,6 +1575,7 @@ globalThis.__WEColor = {
             } else if (ch === '(') {
                 let j = i + 1;
                 let isAssert = false;
+                let frameDotAll = top().dotAll === true;
                 if (src[j] === '?') {
                     let k = j + 1;
                     if (src[k] === '=' || src[k] === '!') isAssert = true;
@@ -1519,13 +1602,24 @@ globalThis.__WEColor = {
                         // the pushed frame pops empty on the next step.
                         let t = k;
                         while (t < src.length && ((src[t] >= 'a' && src[t] <= 'z') || (src[t] >= 'A' && src[t] <= 'Z') || src[t] === '-')) t++;
-                        if (src[t] === ':') j = t + 1;
-                        else if (src[t] === ')') j = t;
+                        // Round-30 #1: track an inline s modifier for `.`
+                        // modelling — scoped `(?s:...)` sets it only on the
+                        // pushed frame; standalone `(?s)` (whose pushed
+                        // frame pops empty) sets it on the enclosing frame
+                        // for the remainder of that frame. `-s` clears it.
+                        let fDot = frameDotAll;
+                        let removingS = false;
+                        for (let f = k; f < t; f++) {
+                            if (src[f] === '-') removingS = true;
+                            else if (src[f] === 's') fDot = !removingS;
+                        }
+                        if (src[t] === ':') { j = t + 1; frameDotAll = fDot; }
+                        else if (src[t] === ')') { j = t; frameDotAll = fDot; top().dotAll = fDot; }
                         else j = k + 1;
                     } else j = k + 1;
                 }
                 if (j > src.length) j = src.length;
-                stack.push({ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: isAssert, fixedToks: [], varToks: [], consume: { neg: false, ranges: [] } });
+                stack.push({ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: isAssert, fixedToks: [], varToks: [], dotAll: frameDotAll, consume: { neg: false, ranges: [] } });
                 prevQuant = null;
                 i = j;
             } else if (ch === ')') {
@@ -1570,11 +1664,34 @@ globalThis.__WEColor = {
                 i++;
                 prevQuant = null;
             } else if (ch === '*' || ch === '+' || ch === '?' || ch === '{') {
-                i++;
-                prevQuant = null;
+                // Round-30 #7: in non-u mode a `{` with no atom to quantify
+                // (or left over after an atom because it is not valid
+                // quantifier syntax) is a literal `{` atom that a following
+                // quantifier can apply to (`{?{`, `a{?`) — record it as an
+                // atom instead of dropping it, or `({?{)+$` scans as an
+                // empty, harmless frame. Other stray quantifiers (and `{`
+                // in u-mode) are syntax errors in a genuine pattern and
+                // keep the old drop.
+                if (ch === '{' && !unicode) {
+                    i++;
+                    afterAtom('{', null);
+                } else {
+                    i++;
+                    prevQuant = null;
+                }
             } else {
-                const tok = ch;
+                // Round-30 #3: in u-mode a raw high-surrogate literal
+                // followed by a raw low-surrogate literal is one astral
+                // code-point atom.
+                let tok = ch;
                 i++;
+                if (unicode && ch.charCodeAt(0) >= 55296 && ch.charCodeAt(0) <= 56319 && i < src.length) {
+                    const u2 = src.charCodeAt(i);
+                    if (u2 >= 56320 && u2 <= 57343) {
+                        tok += src[i];
+                        i++;
+                    }
+                }
                 afterAtom(tok, null);
             }
         }
@@ -1587,6 +1704,7 @@ globalThis.__WEColor = {
         let src = undefined;
         let unicode = false;
         let icase = false;
+        let dotAll = false;
         if (__reSourceGet) {
             try { src = __callVia(__reSourceGet, self, []); } catch {}
         }
@@ -1595,11 +1713,14 @@ globalThis.__WEColor = {
             // the u/v flag, read via the captured proto getter (an
             // own `flags` shadow is never consulted). Round-29: the i
             // flag likewise folds letter sets in both cases when the
-            // disjoint-delimiter check compares them.
+            // disjoint-delimiter check compares them. Round-30 #1: the
+            // s (dotAll) flag likewise decides whether `.` can consume
+            // line terminators in that comparison.
             try {
                 const fl = __callVia(__reFlagsGet, self, []);
                 if (typeof fl === 'string' && (fl.indexOf('u') !== -1 || fl.indexOf('v') !== -1)) unicode = true;
                 if (typeof fl === 'string' && fl.indexOf('i') !== -1) icase = true;
+                if (typeof fl === 'string' && fl.indexOf('s') !== -1) dotAll = true;
             } catch {}
         }
         let subj = subject;
@@ -1614,7 +1735,7 @@ globalThis.__WEColor = {
         if (typeof src === 'string') {
             if (src.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
             if (typeof subjLen === 'number' && subjLen > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
-            __reCheckCatastrophic(src, unicode, icase);
+            __reCheckCatastrophic(src, unicode, icase, dotAll);
         } else if (self !== null && (typeof self === 'object' || typeof self === 'function')) {
             // Non-genuine `this` (a RegExp-like fake the proto-source getter
             // rejects): measure its `source` with a SINGLE read converted
@@ -1633,15 +1754,17 @@ globalThis.__WEColor = {
                 if (typeof subjLen === 'number' && subjLen > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
                 let fakeUnicode = false;
                 let fakeIcase = false;
+                let fakeDotAll = false;
                 try {
                     const rawFlags = self.flags;
                     if (rawFlags !== undefined && rawFlags !== null) {
                         const ff = __reToStringOnce(rawFlags);
                         if (typeof ff === 'string' && (ff.indexOf('u') !== -1 || ff.indexOf('v') !== -1)) fakeUnicode = true;
                         if (typeof ff === 'string' && ff.indexOf('i') !== -1) fakeIcase = true;
+                        if (typeof ff === 'string' && ff.indexOf('s') !== -1) fakeDotAll = true;
                     }
                 } catch {}
-                __reCheckCatastrophic(fakeSrc, fakeUnicode, fakeIcase);
+                __reCheckCatastrophic(fakeSrc, fakeUnicode, fakeIcase, fakeDotAll);
             }
         }
         return subj;
@@ -10532,6 +10655,64 @@ export function update(v) { return v; }",
         assert_eq!(
             step(&e)["r"],
             "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T|T|T|T|T|F"
+        );
+    }
+
+    #[test]
+    fn regexp_dotall_octal_surrogate_and_literal_brace_bypasses_are_rejected() {
+        // Round-30: the disjoint-delimiter exemption compared character
+        // sets decoded without regard to mode, so each shape below was
+        // modelled with a disjoint delimiter it does not really have —
+        // `(x?x)+$` shapes that backtrack exponentially in native code:
+        // #1 `.` under s also matches \n; #2 a non-u class `\u{61}` is
+        // the literal items {u,{,6,1,}}, not {a}; #3 a u-mode surrogate
+        // pair is one code-point atom, not a fixed high unit plus a
+        // variable low unit (escape and raw-literal spellings); #4/#5
+        // non-u legacy octal `\01`/`[\012]` is one code point, not NUL
+        // plus literal digits; #6 a non-u class `\c0` is U+0010, not
+        // {c,0} (and a non-u `[\c-]` contains a literal backslash);
+        // #7 a non-u stray `{` is a literal atom, so `{?{` is an
+        // optional `{` plus a mandatory `{`, not an empty frame. The
+        // legit counterparts (disjoint delimiter in the same spelling,
+        // no-s `.`, a fixed surrogate pair alone) still pass. Rejected
+        // cases use tiny subjects so a guard regression fails fast
+        // instead of hanging in native backtracking.
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            r#"export function update(v) {
+             const t = (p, s, f) => { try { return new RegExp(p, f).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+             const emoji = '\uD83D\uDE00';
+             const bs = String.fromCharCode(92);
+             const out = [
+              t('(\\n.?)+$', '\n\n!', 's'),
+              t('([\\u{61}]?1)+$', '111!', ''),
+              t('(\\uD83D\\uDE00?\\uD83D\\uDE00)+$', emoji + emoji + '!', 'u'),
+              t('(' + emoji + '?' + emoji + ')+$', emoji + emoji + '!', 'u'),
+              t('(\\01?\\x01)+$', '\x01\x01!', ''),
+              t('([\\012]?\\n)+$', '\n\n!', ''),
+              t('([\\c0]?\\x10)+$', '\x10\x10!', ''),
+              t('([\\c-]?'+bs+bs+')+$', bs + bs + '!', ''),
+              t('({?{)+$', '{{!', ''),
+              t('(\\n.?)+$', '\na\nb', ''),
+              t('([\\u{61}]?1)+$', 'a1a1', 'u'),
+              t('(\\uD83D\\uDE00)+$', emoji + emoji, 'u'),
+              t('(\\01?\\n)+$', '\x01\n\n', ''),
+              t('([\\012]?\\r)+$', '\n\r\r', ''),
+              t('([\\c0]?\\n)+$', '\x10\n\n', ''),
+              t('({?a)+$', '{aa', ''),
+              t('(ab?)+$', 'abab', ''),
+              t('(\\r?\\n)+$', '\r\n\r\n', ''),
+              t('(\\u{61})+$', 'aaa', 'u'),
+             ];
+             return out.join('|'); }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T|T|T|T|T|T"
         );
     }
 

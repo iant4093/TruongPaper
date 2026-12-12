@@ -573,6 +573,16 @@ fn cursor_events_dispatch_on_element_under_point() {
     assert!(js.contains("innerWidth"), "{js}");
     assert!(js.contains("getComputedStyle"), "{js}");
     assert!(js.contains("matrix"), "{js}");
+    // Round 30: content-box descent (padding subtracted, scaled by
+    // clientWidth-padding), matrix3d parsing, and the individual
+    // translate/rotate/scale properties composed into the affine.
+    assert!(js.contains("paddingLeft"), "{js}");
+    assert!(js.contains("paddingRight"), "{js}");
+    assert!(js.contains("innerW"), "{js}");
+    assert!(js.contains("matrix3d"), "{js}");
+    assert!(js.contains("st.translate"), "{js}");
+    assert!(js.contains("st.rotate"), "{js}");
+    assert!(js.contains("st.scale"), "{js}");
 
     for (kind, ty) in [
         (WebCursorEventKind::Down, "mousedown"),

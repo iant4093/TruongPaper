@@ -9,10 +9,27 @@ fn main() {
     let default_filter =
         "truongpaper=info,truongpaper_platform=info,truongpaper_audio=info,scenescript=warn";
     let env_filter = match std::env::var("RUST_LOG") {
-        Ok(raw) if raw.split(',').all(|directive| directive.trim().is_empty()) => {
-            tracing_subscriber::EnvFilter::new(default_filter)
+        // Normalize per-directive before parsing: padded directives
+        // (`" info"`, `"info "`) must not reach the parser un-trimmed (they
+        // become never-matching targets and silently turn logging off),
+        // and empty/whitespace-only segments mixed with valid ones
+        // (`"debug, "`) must be dropped instead of failing the whole parse
+        // and losing the requested level to the default fallback.
+        Ok(raw) => {
+            let normalized = raw
+                .split(',')
+                .map(|directive| directive.trim())
+                .filter(|directive| !directive.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            if normalized.is_empty() {
+                tracing_subscriber::EnvFilter::new(default_filter)
+            } else {
+                tracing_subscriber::EnvFilter::try_new(normalized)
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter))
+            }
         }
-        _ => tracing_subscriber::EnvFilter::try_from_default_env()
+        Err(_) => tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)),
     };
     let _ = tracing_subscriber::fmt()

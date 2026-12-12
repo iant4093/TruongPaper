@@ -803,7 +803,23 @@ impl ModelResources {
         {
             // First real target at the scene size adopts the pre-created initial
             // depth buffer (already charged by the renderer at load).
-            let target = cache.targets.remove(&(0, size.0, size.1))?;
+            let mut target = cache.targets.remove(&(0, size.0, size.1))?;
+            if !target.charged {
+                // Adoption marks the target charged in the external
+                // sync accounting: the pre-created target's bytes are
+                // in `depth_live_charges` from creation, so a target
+                // carrying `charged = false` here would refund 0 when
+                // the adopted (renamed) target is later evicted and
+                // strand its charge. Mark it (and count it live) so
+                // eviction refunds through the sync delta.
+                target.charged = true;
+                let bytes = u64::from(target.width)
+                    .saturating_mul(u64::from(target.height))
+                    .saturating_mul(4);
+                if let Ok(mut live) = self.depth_live_charges.try_borrow_mut() {
+                    *live = live.saturating_add(bytes);
+                }
+            }
             cache.cleared.remove(&(0, size.0, size.1));
             if let Some(at) = cache.order.iter().position(|k| *k == (0, size.0, size.1)) {
                 cache.order.remove(at);

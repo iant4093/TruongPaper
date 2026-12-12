@@ -250,11 +250,18 @@ const sliceBooleanFlag = (rec: Record<string, unknown>, names: readonly string[]
  */
 const albumsPresetsLoadReady = (s: SliceStateLike): boolean => {
   const sliceReady = (loadedNames: readonly string[], failedNames: readonly string[]): boolean => {
+    // The store's per-slice flags win conjunctively when present: a slice
+    // that loaded-with-failure (`savedAlbumsLoaded`/`presetsLoaded` true
+    // alongside its `*LoadFailed` flag) is NOT ready, so a present failed
+    // flag vetoes a present loaded flag instead of being ignored. The
+    // general `loaded && !loadFailed` gate is only the fallback for when
+    // NEITHER per-slice flag is exposed (both undefined).
     const loadedFlag = sliceBooleanFlag(s, loadedNames);
-    if (loadedFlag !== undefined) return loadedFlag;
     const failedFlag = sliceBooleanFlag(s, failedNames);
-    if (failedFlag !== undefined) return !failedFlag;
-    return s.loaded && !s.loadFailed;
+    if (loadedFlag === undefined && failedFlag === undefined) return s.loaded && !s.loadFailed;
+    if (failedFlag === true) return false;
+    if (loadedFlag !== undefined) return loadedFlag;
+    return !failedFlag;
   };
   return s.playlistsLoaded
     && sliceReady(
@@ -691,15 +698,33 @@ export const PlaylistsView: React.FC<{
     const referenced = new Set(
       playlists.flatMap((p) => p.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])))
     );
+    const exportPresets = Object.entries(presetsByWallpaper)
+      .filter(([id]) => referenced.has(id))
+      .flatMap(([, list]) => list);
+    const exportAlbumSlugs = savedAlbums.map((a) => a.albumSlug);
+    // Fail closed at the import caps (reused verbatim from parsePlaylistExport):
+    // writing a full library past them would produce a file the import itself
+    // rejects wholesale — a silent unimportable backup. Refuse with the reason
+    // instead of opening the save dialog.
+    if (playlists.length > MAX_IMPORT_PLAYLISTS) {
+      toast.error(new Error(`Too many playlists to export (${playlists.length}, limit ${MAX_IMPORT_PLAYLISTS}): this file could not be loaded back. Remove some playlists first.`), 'Could not save the playlists');
+      return;
+    }
+    if (exportPresets.length > MAX_IMPORT_PRESETS) {
+      toast.error(new Error(`Too many presets to export (${exportPresets.length}, limit ${MAX_IMPORT_PRESETS}): this file could not be loaded back. Remove some presets first.`), 'Could not save the playlists');
+      return;
+    }
+    if (exportAlbumSlugs.length > MAX_IMPORT_ALBUMS) {
+      toast.error(new Error(`Too many albums to export (${exportAlbumSlugs.length}, limit ${MAX_IMPORT_ALBUMS}): this file could not be loaded back. Remove some albums first.`), 'Could not save the playlists');
+      return;
+    }
     const file: PlaylistExportFile = {
       format: 'truongpaper-playlists',
       version: 1,
       exportedAt: Date.now(),
       playlists,
-      presets: Object.entries(presetsByWallpaper)
-        .filter(([id]) => referenced.has(id))
-        .flatMap(([, list]) => list),
-      albumSlugs: savedAlbums.map((a) => a.albumSlug),
+      presets: exportPresets,
+      albumSlugs: exportAlbumSlugs,
     };
     // Reserve the in-flight flag BEFORE the dialog await: the Export
     // button disables from it and a concurrent click re-enters nothing.

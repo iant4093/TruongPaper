@@ -512,15 +512,26 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // progress has not landed yet also counts as starting here: without it
   // the buttons re-enable mid-retry and a duplicate start can fire.
   const retryingDownloads = useRetryingDownloads();
-  // Actual source of an external/pre-progress attempt: the progress entry's
-  // own source when it carries one, else the last source this modal started
-  // for this item, else Steam (the store's retry default).
+  // Actual source of an external/pre-progress attempt. The backend progress
+  // payload (`SteamDownloadProgress`: workshopId/title/progressPercent/state/
+  // error, plus the store-added previewUrl) carries NO source field, so a
+  // payload `source` read is always null in production and must not be the
+  // primary signal (a stale entry carrying one would also mislabel the
+  // current attempt). Derive the source from the LOCAL start records for
+  // this workshop instead: the in-flight starting record, else the last
+  // source this modal started for it (`lastStartSourceByWorkshop` — the
+  // store's own external retry replays exactly that source, since its
+  // `downloadSources` record was written by the same start). A payload
+  // `source`, when a payload ever carries one, is only a fallback after the
+  // local records; Steam (the store's retry default) is last.
   const entrySource: WorkshopDownloadSource | null = (() => {
     const raw = (downloadsById[preview?.workshopId ?? ''] as unknown as { source?: unknown } | undefined)?.source;
     return raw === 'ggnetwork' || raw === 'steam' ? raw : null;
   })();
-  const externalAttemptSource: WorkshopDownloadSource = entrySource
+  const externalAttemptSource: WorkshopDownloadSource =
+    (preview ? startingById.get(preview.workshopId) : undefined)
     ?? (preview ? lastStartSourceByWorkshop.get(preview.workshopId) : undefined)
+    ?? entrySource
     ?? 'steam';
   const startingForPreview: WorkshopDownloadSource | null = preview
     ? startingById.get(preview.workshopId)

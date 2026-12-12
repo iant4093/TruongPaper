@@ -1368,6 +1368,52 @@ it('SMIL: SVGs from document.querySelectorAll(\'svg\') are host-paused and resum
   expect(pagePaused.setTimeCalls).toEqual([]);
 });
 
+it('round-30 #21: an animation whose play() THROWS at thaw does not abort the thaw — remaining animations play, SMIL resumes, pause wraps unwrap', () => {
+  const p = page();
+  const { win, animation } = p;
+  // A second, well-behaved document animation pushed AFTER `animation`
+  // in getAnimations() order, plus an SMIL svg: if the thaw loop aborted
+  // at the throwing entry, these (and unwrapping) never happen.
+  const otherAnim = {
+    id: 'thaw-other-anim',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  (p.document.getAnimations() as unknown[]).push(otherAnim);
+  const svg = p.makeSvg(3.5);
+  p.documentSvgs.push(svg);
+  const origPlay = animation.play;
+  const origPause = animation.pause;
+  const origOtherPause = otherAnim.pause;
+  // The stale entry: play() throws at thaw (e.g. timeline === null).
+  animation.play = () => { throw new Error('play() rejected: timeline is null'); };
+  win.__truongpaper_set_paused(true);
+  expect(animation.playState).toBe('paused'); // host-paused + tracked
+  expect(otherAnim.playState).toBe('paused');
+  expect(svg.animationsPaused()).toBe(true);
+  win.__truongpaper_set_paused(false);
+  // Thaw continued past the throwing entry:
+  expect(otherAnim.playState).toBe('running'); // remaining animation played
+  expect(svg.setTimeCalls).toEqual([3.5]); // SMIL resumed at captured time
+  expect(svg.unpauseCalls).toBe(1);
+  expect(svg.animationsPaused()).toBe(false);
+  // Pause wraps unwrapped (original own pause methods restored):
+  expect(animation.pause).toBe(origPause);
+  expect(otherAnim.pause).toBe(origOtherPause);
+  // The stale entry is dropped, not a permanent wedge: with a working
+  // play() restored and the page running it again, a fresh pause/thaw
+  // cycle tracks and replays it normally.
+  animation.play = origPlay;
+  animation.play();
+  expect(animation.playState).toBe('running');
+  win.__truongpaper_set_paused(true);
+  expect(animation.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(animation.playState).toBe('running');
+});
+
 it('SMIL insertion while paused: a newly inserted <svg> is paused by the observer callback and resumed with the rest', () => {
   const p = page();
   const { win } = p;
@@ -6197,15 +6243,14 @@ it('round-24: detached-withdrawal at NS/attr reset sites while detached+unpaused
   reinsert();
   expect(playing.paused).toBe(true); // NOT played
   // Leg B — removeAttribute('src') while detached+unpaused, ISOLATED
-  // (round-28 #4): a FRESH element that never had a src attribute set,
+  // (round-28 #4, reseeded round-30): a FRESH element WITH a src attribute
+  // seeded BEFORE parking (so no seeding reset can mask the withdrawal),
   // parked by pause+removal, then removeAttribute('src') is the ONLY
-  // resource reset after the park. The old leg seeded
-  // setAttribute('src', …) first — that set itself withdraws the park,
-  // so deleting the removeAttribute withdrawal still passed. Here the
-  // precondition assert (no src attribute present) proves no seeding
-  // happened; only the removeAttribute wrap can clear this park. The
+  // resource reset after the park. (An absent-attribute removeAttribute
+  // is a spec no-op and must NOT withdraw — round-30 item 3.) The
   // control repack below proves the park was live.
   const fresh = new p.Media();
+  fresh.setAttribute('src', 'detached.mp4');
   const parkFresh = async () => {
     win.__truongpaper_set_paused(true);
     await fresh.play();
@@ -6220,7 +6265,7 @@ it('round-24: detached-withdrawal at NS/attr reset sites while detached+unpaused
     fireRecords([{ target: p.root, addedNodes: [fresh], removedNodes: [] }]);
   };
   await parkFresh();
-  expect(fresh.getAttribute('src')).toBeNull(); // precondition: no src ever set
+  expect(fresh.getAttribute('src')).toBe('detached.mp4'); // precondition: seeded pre-park
   fresh.removeAttribute('src'); // the ONLY reset after the park
   expect(fresh.src).toBe('');
   reinsertFresh();
@@ -6432,6 +6477,61 @@ it('round-26: <source> OWN attributes-map resets clear the PARENT deferred play 
   playing.isConnected = true;
   fireRecords([{ target: p.root, addedNodes: [playing], removedNodes: [] }]);
   expect(playing.paused).toBe(true); // NOT played: park withdrawn by the source map reset
+  // Leg G — round-30 #20 REPARENTED source: `source` was wrapped with
+  // fallbackParent=idle (its parentNode at wrap time). Moving
+  // parentNode to `playing` BEFORE the map mutation must clear PLAYING
+  // (the CURRENT parent, resolved at mutation time), not the wrap-time
+  // fallback idle. A wrap-time-parent mutant clears idle instead.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  source.parentNode = playing;
+  source.attributes.setNamedItem(new p.FakeAttr('src', 'source-reparented.mp4'));
+  expect(source.src).toBe('source-reparented.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true); // NOT replayed: current parent cleared
+  expect(idle.paused).toBe(false); // replayed: fallback parent NOT cleared
+  source.parentNode = idle; // restore for the legs below
+  // Leg H — DETACHED source whose wrap-time parent EXISTED: parentNode
+  // nulled before the mutation clears NEITHER parent (a removed source
+  // must not clear its old parent via the fallback). Only a source that
+  // had NO parent at wrap time may use the fallback (Leg I).
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  source.parentNode = null;
+  source.attributes.setNamedItem(new p.FakeAttr('src', 'source-detached.mp4'));
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // replayed: detached source cleared nobody
+  expect(playing.paused).toBe(false); // replayed (control)
+  source.parentNode = idle;
+  // Leg I — WRAP-TIME-UNSET fallback: a fresh <source> discovered through
+  // idle's child list with parentNode still null at wrap time
+  // (parentWasUnset=true) DOES resolve to the wrap-time fallback parent.
+  win.__truongpaper_set_paused(true);
+  const unsetSource = new p.FakeSourceElement();
+  unsetSource.parentNode = null; // no backref at wrap time
+  idle.children.push(unsetSource);
+  await idle.play(); // track-time wrap discovers it via children, fallback=idle
+  await playing.play();
+  unsetSource.attributes.setNamedItem(new p.FakeAttr('src', 'source-unset.mp4'));
+  expect(unsetSource.src).toBe('source-unset.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed: fallback parent cleared
+  expect(playing.paused).toBe(false); // control replayed
+  idle.children.splice(idle.children.indexOf(unsetSource), 1);
+  // Leg J — NON-MEDIA parent: parentNode moved to a plain non-media
+  // object before the mutation resolves to NOBODY (not tracked media,
+  // not the fallback) — neither parent is cleared.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  source.parentNode = { tagName: 'DIV', children: [] };
+  source.attributes.setNamedItem(new p.FakeAttr('src', 'source-nonmedia.mp4'));
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // replayed
+  expect(playing.paused).toBe(false); // replayed (control)
+  source.parentNode = idle;
 });
 
 it('round-26: detached-parked media animations (own via getAnimations, descendant via querySelectorAll) are rate-synced/paused/resumed; a detached SMIL descendant is paused and rate-stepped', async () => {

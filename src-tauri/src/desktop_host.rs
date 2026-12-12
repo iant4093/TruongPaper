@@ -4617,6 +4617,13 @@ impl MonitorRenderer {
                     }
                 }
                 self.content = Content::Scene(Box::new(state));
+                // A successful install for the current generation (checked
+                // above) clears an earlier failure flag — e.g. the outgoing
+                // scene fault-blocked via `fail_scene` after this load was
+                // submitted: the keep path in `sync_content` never clears
+                // it, and the `!load_failed` loaded gate would otherwise
+                // strand this healthy wallpaper forever.
+                self.load_failed = false;
                 release_free_memory();
                 tracing::debug!(
                     "scene {}: render thread busy {:?} for this switch",
@@ -4710,6 +4717,9 @@ impl MonitorRenderer {
         }
         self.compositor.invalidate_caches();
         self.dirty = true;
+        // Successful install for the current generation (checked above):
+        // clear an earlier failure flag (see `finish_scene`).
+        self.load_failed = false;
         // The decoded pixels now live on the GPU; return the CPU copy's pages.
         drop(image);
         release_free_memory();
@@ -6372,6 +6382,26 @@ fn run_renderer(
                 {
                     if scene.wallpaper_id.as_deref() == Some(wallpaper_id.as_str()) {
                         scene.apply_properties(&gpu.device, &gpu.queue, changed_json);
+                        // Keep the descriptor in sync with the live-applied
+                        // delta (merged, like `merge_scene_properties` on
+                        // the host): the next generation-bump reapply in
+                        // `sync_content` compares `desc.user_properties_json`
+                        // against the host's merged descriptor, and a stale
+                        // copy would re-apply the full merged properties
+                        // (duplicate application + GPU reload).
+                        if let Ok(changed) = serde_json::from_str::<
+                            serde_json::Map<String, serde_json::Value>,
+                        >(changed_json)
+                        {
+                            let mut props: serde_json::Map<String, serde_json::Value> =
+                                serde_json::from_str(&scene.desc.user_properties_json)
+                                    .unwrap_or_default();
+                            for (k, v) in changed {
+                                props.insert(k, v);
+                            }
+                            scene.desc.user_properties_json =
+                                serde_json::Value::Object(props).to_string();
+                        }
                     }
                 }
                 if !shows_system_wallpaper(rt) {

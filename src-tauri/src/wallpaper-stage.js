@@ -85,8 +85,18 @@
     // `disabled` accessor) are guarded: reads/writes go through
     // try/catch so a fake that refuses them cannot break the reveal —
     // the remaining mechanism still applies.
-    const coverStyle = cover ? cover.style : undefined;
-    const priorCoverDisplay = coverStyle ? coverStyle.display : undefined;
+    // Captures are guarded (round-30): a throwing `style`/`display`
+    // accessor on an exotic fake must not abort the reveal before the
+    // load-bearing `disabled` leg can run — each neutralization leg is
+    // guarded independently below so one refusing leg cannot block the
+    // other (the sheet `disabled` is the one that deactivates the CSS).
+    let coverStyle;
+    let priorCoverDisplay;
+    let coverDisplayCaptured = false;
+    try { coverStyle = cover ? cover.style : undefined; } catch { coverStyle = undefined; }
+    try {
+      if (coverStyle) { priorCoverDisplay = coverStyle.display; coverDisplayCaptured = true; }
+    } catch {}
     let priorCoverDisabled;
     let coverDisabledCaptured = false;
     try {
@@ -101,8 +111,11 @@
     };
     try {
       if (!reducedMotion) {
-        if (coverStyle) coverStyle.display = 'none';
+        // `disabled` first (the load-bearing sheet deactivation), then
+        // `display:none` — each guarded so a refusing setter on one leg
+        // cannot block the other leg or the live read (round-30).
         try { if (cover) cover.disabled = true; } catch {}
+        try { if (coverStyle) coverStyle.display = 'none'; } catch {}
         const targetOpacity = getComputedStyle(root).opacity;
         root.animate([{ opacity: 0 }, { opacity: targetOpacity }], {
           id: 'truongpaper-reveal',
@@ -119,7 +132,7 @@
       cover.remove();
     } catch (err) {
       if (coverStyle) {
-        try { coverStyle.display = priorCoverDisplay; } catch {}
+        try { coverStyle.display = coverDisplayCaptured ? priorCoverDisplay : ''; } catch {}
       }
       restoreCoverDisabled();
       throw err;

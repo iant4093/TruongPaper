@@ -71,8 +71,11 @@ vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewDir,
 /// rejected by the GLSL parser downstream: strip it at shader entry
 /// so first-line scans (combo comments, `#include`, declarations)
 /// see the real first token.
-fn strip_leading_bom(src: &str) -> &str {
-    src.strip_prefix('\u{FEFF}').unwrap_or(src)
+fn strip_leading_bom(mut src: &str) -> &str {
+    while let Some(rest) = src.strip_prefix('\u{FEFF}') {
+        src = rest;
+    }
+    src
 }
 
 pub fn preprocess_we_shader(
@@ -368,6 +371,10 @@ fn expand_includes_recursive(
     result: &mut String,
     memo: &mut std::collections::HashMap<String, String>,
 ) -> IoResult<()> {
+    // A BOM at the head of an included file is the same non-token
+    // downstream as at a stage entry: strip it before scanning its
+    // first line for directives.
+    let source = strip_leading_bom(source);
     if depth > 16 {
         // A deeper chain is a cycle/runaway include, not more source: pushing the raw text
         // would both blow past the size cap and leave its `#include`s unexpanded.
@@ -521,34 +528,29 @@ fn parse_varying_decl(core: &str) -> Option<(&str, usize, &str)> {
 /// as one declarator list, so continuation declarators are neither
 /// missed by the scans nor orphaned as bare `v_B;` lines by rewrites.
 fn joined_varying_decl_lines(src: &str) -> Vec<String> {
-    fn is_decl_starter(code: &str) -> bool {
-        // Any statement-boundary segment may start the declaration:
-        // a same-line preceding statement (`void f(){} varying vec2
-        // a,`) must not hide the wrapped declarator list after it.
-        code.split([';', '{', '}']).any(|seg| {
-            let seg = seg.trim();
-            if parse_varying_decl(seg).is_some() {
-                return true;
-            }
-            // Split after the keyword/qualifiers only (`varying\n vec2 …`).
-            !seg.is_empty()
-                && seg.split_whitespace().all(|tok| {
-                    matches!(
-                        tok,
-                        "varying"
-                            | "in"
-                            | "out"
-                            | "highp"
-                            | "mediump"
-                            | "lowp"
-                            | "flat"
-                            | "smooth"
-                            | "centroid"
-                            | "noperspective"
-                            | "sample"
-                    )
-                })
-        })
+    fn is_starter_segment(seg: &str) -> bool {
+        let seg = seg.trim();
+        if parse_varying_decl(seg).is_some() {
+            return true;
+        }
+        // Split after the keyword/qualifiers only (`varying\n vec2 …`).
+        !seg.is_empty()
+            && seg.split_whitespace().all(|tok| {
+                matches!(
+                    tok,
+                    "varying"
+                        | "in"
+                        | "out"
+                        | "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
+                )
+            })
     }
     let lines: Vec<&str> = src.lines().collect();
     let mut out = Vec::with_capacity(lines.len());
@@ -556,9 +558,18 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
     while i < lines.len() {
         let first = lines[i];
         let first_code = first.split("//").next().unwrap_or(first).trim();
-        if is_decl_starter(first_code) && !first_code.contains(';') {
+        // A wrapped declaration is the statement-boundary TAIL segment
+        // reaching end-of-line unterminated: a same-line preceding
+        // statement (`float g; varying vec2 a,`) terminates at its own
+        // `;`, so a whole-line `contains(';')` test suppressed joining
+        // and orphaned the continuation declarator. Join until a `;`
+        // appears after the tail segment's start instead.
+        let tail_start = first_code.rfind([';', '{', '}']).map_or(0, |at| at + 1);
+        let tail = &first_code[tail_start..];
+        if is_starter_segment(tail) {
             let indent_len = first.len() - first.trim_start().len();
             let mut acc = format!("{}{}", &first[..indent_len], first_code);
+            let decl_start = indent_len + tail_start;
             let mut comments: Vec<&str> = Vec::new();
             if let Some((_, c)) = first.split_once("//") {
                 if !c.trim().is_empty() {
@@ -566,7 +577,7 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
                 }
             }
             let mut j = i + 1;
-            while j < lines.len() && !acc.contains(';') {
+            while j < lines.len() && !acc[decl_start..].contains(';') {
                 let cont = lines[j];
                 let cont_code = cont.split("//").next().unwrap_or(cont).trim();
                 acc.push(' ');
@@ -617,7 +628,7 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                 for segment in split_top_level_commas(rest.trim()) {
                     if let Some(token) = segment.split_whitespace().next() {
                         let base = token
-                            .split(['[', ';', '{', '}'])
+                            .split(['[', ';', '{', '}', ','])
                             .next()
                             .unwrap_or(token)
                             .trim();
@@ -660,7 +671,7 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
             seg.split_whitespace()
                 .next()
                 .unwrap_or("")
-                .split(['[', ';', '{', '}'])
+                .split(['[', ';', '{', '}', ','])
                 .next()
                 .unwrap_or("")
                 .trim()
@@ -906,6 +917,7 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
             segment.trim(),
             &[
                 "const",
+                "static",
                 "varying",
                 "uniform",
                 "attribute",
@@ -1106,6 +1118,7 @@ fn declared_array_names(src: &str) -> HashMap<String, usize> {
             segment.trim(),
             &[
                 "const",
+                "static",
                 "varying",
                 "uniform",
                 "attribute",
@@ -1217,9 +1230,105 @@ fn declared_array_names(src: &str) -> HashMap<String, usize> {
 /// sized by its element type instead of always reading scalar.
 fn declared_array_element_widths(src: &str) -> HashMap<String, (usize, usize)> {
     let widths = declared_vector_widths(src);
-    declared_array_names(src)
+    let base: HashMap<String, (usize, usize)> = declared_array_names(src)
         .into_iter()
         .filter_map(|(name, dims)| widths.get(&name).map(|&w| (name, (dims, w))))
+        .collect();
+    // Robust overlay: the intersection above only sees declarations
+    // whose leading qualifiers both underlying scans strip. An array
+    // declared behind a `layout(...)` qualifier, a `static` qualifier,
+    // or a brace-less substatement header (`if (c) vec4 arr[4];`,
+    // `case 1: vec4 arr[4];`) was invisible to both, so an indexed
+    // element operand (`arr[i] * v_TexCoord`) read scalar width 1 and
+    // the texcoord splice produced invalid mixed-width arithmetic.
+    // Re-scan statement segments with those prefixes stripped; a
+    // conflicting shape (different dims/width, or a plain declaration
+    // of the same name) drops the name, mirroring the base scans.
+    let type_width = |ty: &str| match ty {
+        "float" | "int" | "uint" | "bool" => Some(1),
+        "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" => Some(2),
+        "vec3" | "float3" | "int3" | "uint3" | "bool3" | "ivec3" | "uvec3" | "bvec3" => Some(3),
+        "vec4" | "float4" | "int4" | "uint4" | "bool4" | "ivec4" | "uvec4" | "bvec4" => Some(4),
+        _ => None,
+    };
+    let mut seen: HashMap<String, Option<(usize, usize)>> =
+        base.into_iter().map(|(k, v)| (k, Some(v))).collect();
+    let joined_code = joined_declaration_code(src);
+    for segment in joined_code.split([';', '{', '}']) {
+        let mut rest = crate::shader_compat::strip_braceless_prefix(segment.trim()).trim();
+        for _ in 0..8 {
+            let prev_len = rest.len();
+            rest = strip_qualifier_words(
+                rest,
+                &[
+                    "const",
+                    "static",
+                    "varying",
+                    "uniform",
+                    "attribute",
+                    "in",
+                    "out",
+                    "highp",
+                    "mediump",
+                    "lowp",
+                    "flat",
+                    "smooth",
+                    "centroid",
+                    "noperspective",
+                    "sample",
+                ],
+            );
+            let t = rest.trim_start();
+            if let Some(after_layout) = t.strip_prefix("layout") {
+                let a = after_layout.trim_start();
+                if a.starts_with('(') {
+                    if let Some(close) = matching_close_after(a.as_bytes(), 0, b'(', b')') {
+                        rest = a[close + 1..].trim_start();
+                    }
+                }
+            }
+            if rest.len() == prev_len {
+                break;
+            }
+        }
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some(width) = type_width(ty) else {
+            continue;
+        };
+        for declarator in split_top_level_commas(declarators) {
+            let head = declarator.split('=').next().unwrap_or(declarator);
+            if head.contains('(') {
+                continue;
+            }
+            let name = head
+                .split('[')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(',');
+            if !is_ident(name) {
+                continue;
+            }
+            let shape = head
+                .contains('[')
+                .then(|| (head.matches('[').count().max(1), width));
+            match seen.entry(name.to_string()) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(shape);
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if *e.get() != shape {
+                        *e.get_mut() = None;
+                    }
+                }
+            }
+        }
+    }
+    seen.into_iter()
+        .filter_map(|(name, shape)| shape.map(|s| (name, s)))
         .collect()
 }
 
@@ -3273,6 +3382,7 @@ fn texcoord_right_operand_width(
     s: &str,
     widths: &HashMap<String, usize>,
     fn_returns: &HashMap<String, usize>,
+    array_elems: &HashMap<String, (usize, usize)>,
 ) -> Option<usize> {
     let mut t = s.trim_start();
     loop {
@@ -3295,7 +3405,7 @@ fn texcoord_right_operand_width(
     }
     if bytes[0] == b'(' {
         let close = matching_close_after(bytes, 0, b'(', b')')?;
-        let inner_w = texcoord_right_operand_width(&t[1..close], widths, fn_returns);
+        let inner_w = texcoord_right_operand_width(&t[1..close], widths, fn_returns, array_elems);
         return postfix_chain_width(inner_w, &t[close + 1..]);
     }
     if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
@@ -3321,6 +3431,30 @@ fn texcoord_right_operand_width(
         // Swizzle (then any further postfix, e.g. `[i]` scalarizing the
         // swizzled vector) determines the width.
         return postfix_chain_width(widths.get(word).copied(), rest);
+    }
+    if rest.starts_with('[') {
+        if let Some(&(dims, elem_w)) = array_elems.get(word) {
+            // Array element: exactly `dims` index groups read the
+            // element width, fewer are a partial multi-index (unknown),
+            // more index into the element (postfix scalarizes).
+            let mut groups = 0usize;
+            let mut r = rest;
+            while groups < dims {
+                let rr = r.trim_start();
+                if !rr.starts_with('[') {
+                    break;
+                }
+                let Some(close) = matching_close_after(rr.as_bytes(), 0, b'[', b']') else {
+                    return None;
+                };
+                groups += 1;
+                r = &rr[close + 1..];
+            }
+            if groups < dims {
+                return None;
+            }
+            return postfix_chain_width(Some(elem_w), r);
+        }
     }
     widths.get(word).copied()
 }
@@ -3615,6 +3749,7 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                             &after_trim[next_op.map_or(0, char::len_utf8)..],
                             &tex_widths,
                             &fn_returns,
+                            &array_elems,
                         )
                     } else {
                         None
@@ -3762,7 +3897,9 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                 if let Some(rest) = a.strip_prefix(|c: char| {
                     c == '*' || c == '/' || c == '+' || c == '-' || c == '%'
                 }) {
-                    if let Some(w) = texcoord_right_operand_width(rest, &tex_widths, &fn_returns) {
+                    if let Some(w) =
+                        texcoord_right_operand_width(rest, &tex_widths, &fn_returns, &array_elems)
+                    {
                         other_widths.push(w);
                     }
                 }
@@ -8371,36 +8508,165 @@ fn upgrade_to_naga_glsl450(
         // `(start, end)` byte range of a `void main(` head in `s`
         // (whitespace-flexible): `start` is the `void` token, `end`
         // is just past the `(`.
-        let main_head_bounds = |s: &str| -> Option<(usize, usize)> {
-            // Comment-aware scan: a `void main(){` inside a `//` or
-            // `/* */` comment (or a string literal) is not the entry
-            // point head — matching it injected the array-init block
-            // at the comment and left the real head unhandled.
+        let main_head_bounds_from =
+            |s: &str, starts_in_block_comment: bool| -> Option<(usize, usize)> {
+                // Comment-aware scan: a `void main(){` inside a `//` or
+                // `/* */` comment (or a string literal) is not the entry
+                // point head — matching it injected the array-init block
+                // at the comment and left the real head unhandled. Comments
+                // between the head tokens (`void/**/main`, `void /*x*/ main
+                // /*y*/ ()`) count as separators, and the scan may start
+                // inside a multi-line block comment (callers pass the
+                // per-line start state for the sequential lines).
+                fn skip_sep(s: &str, mut pos: usize) -> Option<usize> {
+                    let bytes = s.as_bytes();
+                    loop {
+                        match bytes.get(pos) {
+                            Some(b) if b.is_ascii_whitespace() => pos += 1,
+                            Some(b'/') if bytes.get(pos + 1) == Some(&b'/') => {
+                                match bytes[pos..].iter().position(|&b| b == b'\n') {
+                                    Some(rel) => pos += rel + 1,
+                                    None => return Some(bytes.len()),
+                                }
+                            }
+                            Some(b'/') if bytes.get(pos + 1) == Some(&b'*') => {
+                                match s[pos + 2..].find("*/") {
+                                    Some(rel) => pos += 2 + rel + 2,
+                                    None => return None,
+                                }
+                            }
+                            _ => return Some(pos),
+                        }
+                    }
+                }
+                let bytes = s.as_bytes();
+                let (mut i, mut in_line_comment, mut in_block_comment, mut in_string) =
+                    (0usize, false, starts_in_block_comment, false);
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_line_comment {
+                        if b == b'\n' {
+                            in_line_comment = false;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if in_block_comment {
+                        if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                            in_block_comment = false;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if in_string {
+                        match b {
+                            b'\\' => i += 2,
+                            b'"' => {
+                                in_string = false;
+                                i += 1;
+                            }
+                            _ => i += 1,
+                        }
+                        continue;
+                    }
+                    match b {
+                        b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                            in_line_comment = true;
+                            i += 2;
+                        }
+                        b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                            in_block_comment = true;
+                            i += 2;
+                        }
+                        b'"' => {
+                            in_string = true;
+                            i += 1;
+                        }
+                        _ if b == b'v' && s[i..].starts_with("void") => {
+                            let start = i;
+                            let before_ok = start == 0
+                                || !s[..start]
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                            let mut matched = None;
+                            if before_ok {
+                                // At least one separator (whitespace or a
+                                // comment) must separate `void` from `main`.
+                                if let Some(p1) = skip_sep(s, start + 4)
+                                    .filter(|&p| p > start + 4)
+                                    .filter(|&p| s[p..].starts_with("main"))
+                                {
+                                    let boundary_ok = bytes.get(p1 + 4).is_some_and(|&c| {
+                                        !(c.is_ascii_alphanumeric() || c == b'_')
+                                    });
+                                    if boundary_ok {
+                                        if let Some(p2) =
+                                            skip_sep(s, p1 + 4).filter(|&p| s[p..].starts_with('('))
+                                        {
+                                            matched = Some((start, p2 + 1));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(m) = matched {
+                                return Some(m);
+                            }
+                            i += 4;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                None
+            };
+        let main_head_bounds = |s: &str| main_head_bounds_from(s, false);
+        let main_head_end = |s: &str| main_head_bounds(s).map(|(_, e)| e);
+        // Byte-preserving mask of a line's comments/string literals
+        // (every masked byte becomes a space, code bytes verbatim), so
+        // main-head/brace searches on the mask carry the same offsets
+        // as the original line. `starts_in_block_comment` carries a
+        // multi-line `/* … */` started on an earlier line.
+        let mask_comments_strings = |s: &str, starts_in_block_comment: bool| -> String {
             let bytes = s.as_bytes();
-            let (mut i, mut in_line_comment, mut in_block_comment, mut in_string) =
-                (0usize, false, false, false);
+            let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+            let (mut i, mut in_block, mut in_line, mut in_string) =
+                (0usize, starts_in_block_comment, false, false);
             while i < bytes.len() {
                 let b = bytes[i];
-                if in_line_comment {
-                    if b == b'\n' {
-                        in_line_comment = false;
-                    }
-                    i += 1;
-                    continue;
-                }
-                if in_block_comment {
+                if in_block {
                     if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                        in_block_comment = false;
+                        out.push(b' ');
+                        out.push(b' ');
                         i += 2;
+                        in_block = false;
                     } else {
+                        out.push(if b == b'\n' { b'\n' } else { b' ' });
                         i += 1;
                     }
                     continue;
                 }
+                if in_line {
+                    out.push(if b == b'\n' { b'\n' } else { b' ' });
+                    if b == b'\n' {
+                        in_line = false;
+                    }
+                    i += 1;
+                    continue;
+                }
                 if in_string {
+                    out.push(b' ');
                     match b {
-                        b'\\' => i += 2,
-                        b'"' => {
+                        b'\\' => {
+                            if i + 1 < bytes.len() {
+                                out.push(b' ');
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        b'"' | b'\n' => {
                             in_string = false;
                             i += 1;
                         }
@@ -8410,47 +8676,31 @@ fn upgrade_to_naga_glsl450(
                 }
                 match b {
                     b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                        in_line_comment = true;
+                        out.push(b' ');
+                        out.push(b' ');
                         i += 2;
+                        in_line = true;
                     }
                     b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                        in_block_comment = true;
+                        out.push(b' ');
+                        out.push(b' ');
                         i += 2;
+                        in_block = true;
                     }
                     b'"' => {
+                        out.push(b' ');
+                        i += 1;
                         in_string = true;
+                    }
+                    _ => {
+                        out.push(b);
                         i += 1;
                     }
-                    _ if s[i..].starts_with("void") => {
-                        let start = i;
-                        let before_ok = start == 0
-                            || !s[..start]
-                                .chars()
-                                .next_back()
-                                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-                        let after_void = &s[start + 4..];
-                        let after_ws = after_void.trim_start();
-                        if before_ok
-                            && after_ws.len() != after_void.len()
-                            && after_ws.starts_with("main")
-                            && after_ws[4..]
-                                .chars()
-                                .next()
-                                .is_some_and(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-                        {
-                            let after_main = after_ws[4..].trim_start();
-                            if after_main.starts_with('(') {
-                                return Some((start, s.len() - after_main.len() + 1));
-                            }
-                        }
-                        i += 4;
-                    }
-                    _ => i += 1,
                 }
             }
-            None
+            String::from_utf8(out)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
         };
-        let main_head_end = |s: &str| main_head_bounds(s).map(|(_, e)| e);
         // Whether trimmed `s` ends with `word` as a whole word.
         let ends_with_word = |s: &str, word: &str| -> bool {
             s.strip_suffix(word).is_some_and(|pre| {
@@ -8478,6 +8728,55 @@ fn upgrade_to_naga_glsl450(
                 d += code.matches('{').count() as i32 - code.matches('}').count() as i32;
             }
             depth_before.push(d);
+        }
+        // Whether each physical line starts inside a `/* … */` comment
+        // (state carried across lines, string-aware): a `void main(){`
+        // on a continuation line of a multi-line block comment is
+        // comment text, not the entry head.
+        let mut line_starts_in_block_comment: Vec<bool> = Vec::with_capacity(src_lines.len());
+        {
+            let (mut in_block, mut in_string) = (false, false);
+            for l in &src_lines {
+                line_starts_in_block_comment.push(in_block);
+                let bytes = l.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_block {
+                        if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                            in_block = false;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if in_string {
+                        match b {
+                            b'\\' => i += 2,
+                            b'"' => {
+                                in_string = false;
+                                i += 1;
+                            }
+                            _ => i += 1,
+                        }
+                        continue;
+                    }
+                    match b {
+                        b'/' if bytes.get(i + 1) == Some(&b'/') => break,
+                        b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                            in_block = true;
+                            i += 2;
+                        }
+                        b'"' => {
+                            in_string = true;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                in_string = false;
+            }
         }
         // Same-line remainders queued by the varying/attribute rewrites
         // (statement split, like the uniform branch): the rest of the
@@ -8509,13 +8808,16 @@ fn upgrade_to_naga_glsl450(
         while line_idx < src_lines.len() || !pending_lines.is_empty() || deferred_main.is_some() {
             let mut logical_start = line_idx;
             let mut from_uniform_requeue = false;
+            let mut from_requeue_chunk = false;
             let first_text: String =
                 if let Some((pend, ls, skip_uniform)) = pending_lines.pop_front() {
                     logical_start = ls;
                     from_uniform_requeue = skip_uniform;
+                    from_requeue_chunk = true;
                     pend
                 } else if let Some((pend, ls)) = deferred_main.take() {
                     logical_start = ls;
+                    from_requeue_chunk = true;
                     pend
                 } else {
                     let text = src_lines[line_idx].to_string();
@@ -8581,6 +8883,24 @@ fn upgrade_to_naga_glsl450(
             };
             let line: &str = &line_owned;
             let t = line.trim();
+            // Comment/string-masked twin of this line for `main`
+            // detection: a head inside a (possibly multi-line) block
+            // comment must not trigger the array-init injection, and
+            // braces/semicolons inside trailing comments must not be
+            // read as the body brace. Byte offsets match `line`.
+            // Fresh physical lines carry their computed start state;
+            // requeued chunks are same-line remainders already in code.
+            let chunk_starts_in_block = if from_requeue_chunk {
+                false
+            } else {
+                line_starts_in_block_comment
+                    .get(logical_start)
+                    .copied()
+                    .unwrap_or(false)
+            };
+            let masked_line = mask_comments_strings(line, chunk_starts_in_block);
+            let masked_t_owned = masked_line.trim().to_string();
+            let masked_t: &str = &masked_t_owned;
             // Track simple `#if` activity so varying locations allocate
             // only in active branches: a `#if 0` fragment varying used
             // to consume a location and shift every shared input after
@@ -8934,12 +9254,12 @@ fn upgrade_to_naga_glsl450(
             // `void main\n()`, `void main(\n) {`). The injection point
             // is the `{` opening main's body (searched after the
             // `main(` match, never an earlier function's brace).
-            let main_head_end_at = main_head_end(t);
+            let main_head_end_at = main_head_end(masked_t);
             let is_main_start = main_head_end_at.is_some()
-                || (ends_with_word(t, "main")
-                    && ends_with_word(t.trim_end_matches("main").trim_end(), "void"))
+                || (ends_with_word(masked_t, "main")
+                    && ends_with_word(masked_t.trim_end_matches("main").trim_end(), "void"))
                 || (main_void_pending
-                    && t.strip_prefix("main").is_some_and(|rest| {
+                    && masked_t.strip_prefix("main").is_some_and(|rest| {
                         rest.chars()
                             .next()
                             .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -8947,7 +9267,7 @@ fn upgrade_to_naga_glsl450(
             if main_void_pending && !is_main_start {
                 main_void_pending = false;
             }
-            if ends_with_word(t, "void") {
+            if ends_with_word(masked_t, "void") {
                 main_void_pending = true;
             }
             if main_pending && (in_main_signature || is_main_start) {
@@ -8960,9 +9280,9 @@ fn upgrade_to_naga_glsl450(
                 // Requeue the prefix ahead of the `main` remainder;
                 // the remainder has no prefix, so injection fires
                 // on it next round with `main_pending` still set.
-                if let Some((head_start, _)) = main_head_bounds(line) {
+                if let Some((head_start, _)) = main_head_bounds(&masked_line) {
                     let prefix = &line[..head_start];
-                    if prefix.contains(';') {
+                    if masked_line[..head_start].contains(';') {
                         // The remainder is NOT queued behind the
                         // prefix: the prefix's own requeued chunks
                         // (a varying after a uniform) would land
@@ -8976,12 +9296,12 @@ fn upgrade_to_naga_glsl450(
                 }
                 in_main_signature = true;
                 main_void_pending = false;
-                let brace_at = match main_head_end(line) {
-                    Some(end) => line[end..]
+                let brace_at = match main_head_end(&masked_line) {
+                    Some(end) => masked_line[end..]
                         .find('{')
                         .map(|off| end + off)
-                        .filter(|&b| !line[end..b].contains(';')),
-                    None => line.find('{'),
+                        .filter(|&b| !masked_line[end..b].contains(';')),
+                    None => masked_line.find('{'),
                 };
                 if let Some(brace) = brace_at {
                     out.push_str(&line[..=brace]);
@@ -11357,5 +11677,78 @@ mod compat_tests {
         let init_at = f450.find("we_i").expect("array init injected");
         let comment_end = f450.find("*/").expect("comment preserved");
         assert!(init_at > comment_end, "init inside comment: {f450}");
+    }
+
+    #[test]
+    fn round30_array_elem_widths_linked_varying_bom_and_main_comments() {
+        // (4) Array-element widths survive layout/static/brace-less
+        // declaration shapes: `arr[i] * v_TexCoord` must not splice
+        // `.xy` beside the vec4 element.
+        for decl in [
+            "layout(location = 0) uniform vec4 arr[4];\n",
+            "static vec4 arr[4];\n",
+            "uniform vec4 arr[4];\n",
+        ] {
+            let elems = declared_array_element_widths(decl);
+            assert_eq!(elems.get("arr"), Some(&(1, 4)), "{decl}");
+            let out = apply_fragment_texcoord_compatibility(&format!(
+                "varying vec4 v_TexCoord;\n{decl}void main() {{ vec4 c = arr[i] * v_TexCoord; }}\n"
+            ));
+            assert!(!out.contains("v_TexCoord.xy"), "{decl} -> {out}");
+            assert!(out.contains("arr[i] * v_TexCoord"), "{decl} -> {out}");
+        }
+        let elems = declared_array_element_widths("void m() { if (c) vec4 arr[4]; }\n");
+        assert_eq!(elems.get("arr"), Some(&(1, 4)), "brace-less array decl");
+        // Right-operand array element likewise reads its element width.
+        let out = apply_fragment_texcoord_compatibility(
+            "varying vec4 v_TexCoord;\nlayout(location = 0) uniform vec4 arr[4];\nvoid main() { vec4 c = v_TexCoord * arr[i]; }\n",
+        );
+        assert!(!out.contains("v_TexCoord.xy"), "{out}");
+        // (5) One-line frag/vert declarations (no spaces around the
+        // tail) upgrade, and a wrapped grouped declaration after a
+        // same-line statement joins (continuation not orphaned).
+        let out = apply_linked_varying_compatibility(
+            "varying vec2 v_X;void main(){}\n",
+            "varying vec4 v_X;void main(){}\n",
+        );
+        assert!(out.contains("varying vec4 v_X;"), "{out}");
+        let out = apply_linked_varying_compatibility(
+            "float g; varying vec2 v_X,\n v_Y;\nvoid main() { v_X = uv; v_Y = uv; }\n",
+            "float y; varying vec4 v_X,\n v_Y;\nvoid main() {}\n",
+        );
+        assert!(out.contains("varying vec4 v_X;"), "{out}");
+        assert!(out.contains("varying vec4 v_Y;"), "{out}");
+        // (6) Repeated leading BOMs strip at stage entry.
+        let vfs = truongpaper_we_formats::vfs::WeVirtualFileSystem::mount(
+            std::env::temp_dir(),
+            std::env::temp_dir().join("truongpaper-test-core"),
+        );
+        let out = prepare_shader_stage(
+            &vfs,
+            "\u{FEFF}\u{FEFF}void main() {}\n",
+            WeShaderStage::Vertex,
+            &HashMap::new(),
+        )
+        .expect("stage prepare");
+        assert!(!out.contains('\u{FEFF}'), "{out}");
+        // (7) Main-head detection is comment-aware in all forms: a
+        // multi-line block comment containing a fake head, comments
+        // between the head tokens, and a trailing comment brace.
+        let frag = "layout(location = 0) out vec4 out_FragColor;\n/*\nvoid main(){\n*/\nuniform float g_X[2];\nvoid main() { out_FragColor = vec4(g_X[0]); }\n";
+        let (_, f450, _, _) = upgrade_to_naga_glsl450("void main() { }\n", frag);
+        let real_main = f450.rfind("void main").expect("real main");
+        let init_at = f450.find("we_i").expect("array init injected");
+        assert!(init_at > real_main, "init not in real main: {f450}");
+        let frag = "layout(location = 0) out vec4 out_FragColor;\nuniform float g_X[2];\nvoid /*x*/ main /*y*/ () { out_FragColor = vec4(g_X[0]); }\n";
+        let (_, f450, _, _) = upgrade_to_naga_glsl450("void main() { }\n", frag);
+        assert!(f450.contains("we_i"), "comment-split head: {f450}");
+        let frag = "layout(location = 0) out vec4 out_FragColor;\nuniform float g_X[2];\nvoid main() /* { */ { out_FragColor = vec4(g_X[0]); }\n";
+        let (_, f450, _, _) = upgrade_to_naga_glsl450("void main() { }\n", frag);
+        let comment_end = f450.find("*/").expect("comment preserved");
+        let init_at = f450.find("we_i").expect("array init injected");
+        assert!(
+            init_at > comment_end,
+            "init inside trailing comment: {f450}"
+        );
     }
 }

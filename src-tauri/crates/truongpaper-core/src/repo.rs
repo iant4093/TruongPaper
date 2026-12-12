@@ -330,7 +330,7 @@ fn pop_candidate(
             return Ok(None);
         };
         let abs_path = app_data_dir.join(&rel_path);
-        if abs_path.exists() {
+        if abs_path.is_file() {
             return Ok(Some((id, abs_path)));
         }
         conn.execute(
@@ -1545,7 +1545,7 @@ pub fn next_deck_candidates(
     for (entry, sort_order, file_present, rel_path) in raw {
         let on_disk = if file_present {
             if let Some(rel) = rel_path {
-                if app_data_dir.join(&rel).exists() {
+                if app_data_dir.join(&rel).is_file() {
                     true
                 } else {
                     conn.execute(
@@ -1851,6 +1851,37 @@ pub fn evict_old_cached_files_preserving_history(
     Ok(evicted)
 }
 
+/// Restores an eviction claim (`file_present = 0` flipped under the lock
+/// before an outside-lock removal) after the removal was aborted or failed
+/// with the file still present. Retried once; a still-failing restore is
+/// logged loudly (never swallowed) because it leaves the row claiming a
+/// missing file while the file sits on disk — a delete-integrity follow-up
+/// (next repair pass / manual clean) must reconcile it, and the caller
+/// excludes the id so this pass does not spin on it.
+fn restore_eviction_claim(db: &Arc<Mutex<Connection>>, id: &str, path: &Path) {
+    for attempt in 1..=2 {
+        let result = {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0 \
+                 AND NOT EXISTS (SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                params![id],
+            )
+        };
+        match result {
+            Ok(_) => return,
+            Err(err) => {
+                tracing::warn!(
+                    "photo cache eviction could not restore file_present for {id} ({}): {err} \
+                     (attempt {attempt}/2); row may be inconsistent — \
+                     retry/delete-integrity follow-up needed",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
 /// Same as [`evict_old_cached_files_preserving_history`] but removes files OUTSIDE the SQLite
 /// mutex so a slow disk never blocks other database users.
 pub fn evict_old_cached_files_preserving_history_unlocked(
@@ -1922,17 +1953,26 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                         |r| r.get::<_, i64>(0),
                     )
                     .optional()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|fav| fav != 0)
+                    .map(|opt| opt.is_some_and(|fav| fav != 0))
+                };
+                let favorited_before_delete = match favorited_before_delete {
+                    Ok(fav) => fav,
+                    Err(err) => {
+                        // Fail closed: a transient DB error must not be read
+                        // as "not favorited" and delete a just-favorited
+                        // file. Abort this eviction, restore the claim.
+                        tracing::warn!(
+                            "photo cache eviction favorite re-check failed for {id} ({}): {err}; \
+                             aborting eviction and restoring its row",
+                            path.display()
+                        );
+                        restore_eviction_claim(db, &id, &path);
+                        excluded_ids.push(id);
+                        continue;
+                    }
                 };
                 if favorited_before_delete {
-                    let conn = db.lock();
-                    let _ = conn.execute(
-                        "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0 \
-                         AND NOT EXISTS (SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
-                        params![id],
-                    );
+                    restore_eviction_claim(db, &id, &path);
                     excluded_ids.push(id);
                     continue;
                 }
@@ -1957,17 +1997,26 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                             |r| r.get::<_, i64>(0),
                         )
                         .optional()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|fav| fav != 0)
+                        .map(|opt| opt.is_some_and(|fav| fav != 0))
+                    };
+                    let favorited_after_delete = match favorited_after_delete {
+                        Ok(fav) => fav,
+                        Err(err) => {
+                            // Fail closed: do not count this as evicted on a
+                            // DB error. Restore the row so the photo is
+                            // re-downloaded/repaired on the next pass.
+                            tracing::warn!(
+                                "photo cache eviction post-delete favorite re-check failed for {id} ({}): {err}; \
+                                 restoring its row instead of counting it evicted",
+                                path.display()
+                            );
+                            restore_eviction_claim(db, &id, &path);
+                            excluded_ids.push(id);
+                            continue;
+                        }
                     };
                     if favorited_after_delete {
-                        let conn = db.lock();
-                        let _ = conn.execute(
-                            "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0 \
-                             AND NOT EXISTS (SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
-                            params![id],
-                        );
+                        restore_eviction_claim(db, &id, &path);
                         excluded_ids.push(id);
                     } else {
                         evicted.push(id);
@@ -1986,13 +2035,8 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                     // (final deleted, preview/kept survived) must not flip
                     // the row back to present — it would claim a deleted
                     // final file is on disk.
-                    let conn = db.lock();
                     if path.exists() {
-                        let _ = conn.execute(
-                    "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0 \
-                     AND NOT EXISTS (SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
-                    params![id],
-                );
+                        restore_eviction_claim(db, &id, &path);
                     }
                     excluded_ids.push(id);
                 } else {

@@ -1846,7 +1846,25 @@ function ensureFocusOutsideTracker(): void {
     try {
       const target = event.target;
       if (!(target instanceof Element)) return;
-      const el = target as HTMLElement;
+      // Store the DEEP element, not the retargeted host: for focus inside a
+      // shadow tree the event target is the (often non-focusable) host, and
+      // restoring focus() to it later no-ops and strands focus. The real
+      // target is composedPath()[0]; deepActiveElement (shadow-descending)
+      // is the fallback when the path is unavailable, and the host itself
+      // only when no deep element can be confirmed.
+      let deep: Element | null = null;
+      try {
+        const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+        const first = Array.isArray(path) ? path[0] : undefined;
+        if (first instanceof Element) deep = first;
+      } catch { deep = null; }
+      if (!deep) {
+        try {
+          const active = deepActiveElement(document);
+          if (active && (active === target || composedContains(target, active))) deep = active;
+        } catch { deep = null; }
+      }
+      const el = (deep ?? target) as HTMLElement;
       if (el === document.body || el === document.documentElement) return;
       let node: Element | null = el;
       const seen = new Set<Element>();
@@ -2399,12 +2417,16 @@ export function useModalFocus(
       // target chain, incl. the shadow host's iframe), falling back to
       // the target itself for the plain light-DOM case.
       let enteredFrame: HTMLIFrameElement | null = null;
+      let eventPath: Array<EventTarget | null> = [];
+      try {
+        eventPath = typeof event.composedPath === 'function' ? event.composedPath() : [];
+      } catch { eventPath = []; }
       try {
         if (isIframeElement(target) && inaccessibleIframes.has(target)) enteredFrame = target;
       } catch { /* keep scanning the path */ }
       if (!enteredFrame) {
         try {
-          const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+          const path = eventPath;
           for (const node of path) {
             try {
               if (node && typeof node === 'object' && 'tagName' in (node as object)
@@ -2420,7 +2442,28 @@ export function useModalFocus(
       if (!enteredFrame) {
         // Target-chain fallback: the retargeted target (shadow host)
         // CONTAINS the inaccessible iframe in its flat tree even when the
-        // dispatched path does not surface it (synthetic events).
+        // dispatched path does not surface it (synthetic events). Flat
+        // containment alone is a FALSE POSITIVE: focus entering a SIBLING
+        // shadow control inside the same host (or the host/container
+        // itself) also flat-contains the iframe, and setting
+        // enteredInaccessibleFrame then armed the boundary rescue for a
+        // frame that was never entered. Confirm the deep target is
+        // actually inside the frame — the deep active element is the frame
+        // (or an element of its inner document), or the event's composed
+        // path includes the frame element — before setting it.
+        const deepInFrame = (frameEl: HTMLIFrameElement): boolean => {
+          try { if (eventPath.includes(frameEl)) return true; } catch { /* keep checking */ }
+          try {
+            const deep = deepActiveElement(document);
+            if (deep === frameEl) return true;
+          } catch { /* keep checking */ }
+          try {
+            const inner = frameEl.contentDocument;
+            const innerDeep = inner ? deepActiveElement(inner) : null;
+            if (innerDeep && innerDeep !== inner?.body && innerDeep !== inner?.documentElement) return true;
+          } catch { /* inaccessible frame: no inner document to confirm through */ }
+          return false;
+        };
         try {
           for (const el of flatElements(target)) {
             if (!isIframeElement(el as HTMLElement) || !inaccessibleIframes.has(el as HTMLIFrameElement)) continue;
@@ -2429,7 +2472,7 @@ export function useModalFocus(
             // light wrapper containing one is not a frame entry.
             let root: Node | null = null;
             try { root = el.getRootNode(); } catch { root = null; }
-            if (root && 'host' in root) { enteredFrame = el as HTMLIFrameElement; break; }
+            if (root && 'host' in root && deepInFrame(el as HTMLIFrameElement)) { enteredFrame = el as HTMLIFrameElement; break; }
           }
         } catch { /* flat scan unavailable */ }
       }

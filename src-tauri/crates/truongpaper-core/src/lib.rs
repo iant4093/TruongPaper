@@ -502,14 +502,6 @@ fn backup_before_migration(
     db_path: &Path,
     old_version: i64,
 ) -> rusqlite::Result<()> {
-    // Fold the WAL into the main file so a plain file copy is a complete snapshot.
-    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-    if busy != 0 {
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-            Some("wal_checkpoint(TRUNCATE) reported busy before migration backup".to_string()),
-        ));
-    }
     let Some(name) = db_path.file_name() else {
         return Ok(());
     };
@@ -518,6 +510,18 @@ fn backup_before_migration(
     let backup = db_path.with_file_name(backup_name);
     if backup.exists() && backup_is_valid(&backup) {
         return Ok(()); // Keep the first (oldest) valid snapshot.
+    }
+    // No complete snapshot yet: fold the WAL into the main file so a plain
+    // file copy is a complete snapshot. (Checked AFTER the valid-backup
+    // fast path above: a migration-pending reopen that already holds a
+    // valid snapshot must not fail startup forever just because another
+    // connection currently holds the WAL busy.)
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("wal_checkpoint(TRUNCATE) reported busy before migration backup".to_string()),
+        ));
     }
     if backup.exists() {
         // A pre-existing `.bak` that fails validation (empty, bad header, or a

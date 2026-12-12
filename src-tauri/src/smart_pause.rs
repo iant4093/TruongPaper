@@ -180,40 +180,79 @@ fn fresh_or_cached_monitors(
     (cached, stamp)
 }
 
-/// The prefs under which a *raw* occlusion decision is derived: both pause
-/// kinds on, independent of the user's current settings, so
-/// `decide_occlusion_snapshot` classifies fullscreen/maximized from the
-/// snapshot alone. The raw decision is what gets stored for outage replay;
-/// the effective decision is the raw one filtered through the live prefs
-/// ([`replay_decision_under_prefs`]) — at replay time and at store time alike.
+/// Raw occlusion evidence for one monitor, independent of prefs: whether a
+/// fullscreen-class window covers it and whether a maximized-class window
+/// covers it. Both booleans are stored (never a single prefs-filtered
+/// label): storing only the derived label (fullscreen precedence) loses
+/// the maximized evidence underneath a fullscreen window, so disabling
+/// fullscreen pausing during an outage replayed `Playing` even though a
+/// maximized window still covered the monitor with maximized pausing on.
+/// The effective decision is re-derived from both booleans under the live
+/// prefs ([`effective_decision_from_raw`]) — at store time and at replay.
 #[allow(dead_code)] // Windows evaluate + tests use it; other targets store no raw decisions.
-const RAW_OCCLUSION_PREFS: OcclusionPrefs = OcclusionPrefs {
-    pause_on_fullscreen: true,
-    pause_on_maximized: true,
-};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct RawOcclusion {
+    fullscreen_covering: bool,
+    maximized_covering: bool,
+}
 
-/// Re-evaluates a replayed occlusion decision against the *current* prefs
-/// (pure; unit tested): a decision recorded while fullscreen/maximized
-/// pausing was enabled must not keep a monitor paused after the user
-/// disables that pause kind during a snapshot outage — the pause it names
-/// no longer exists, so the monitor plays. Symmetrically in the other
-/// direction: a raw decision recorded while pausing was *disabled* (the
-/// monitor was under a covering window, but the effective decision was
-/// `Playing`) replays as that pause once the user enables it during the
-/// outage — storing the prefs-filtered decision instead of the raw one
-/// lost exactly that enable.
-fn replay_decision_under_prefs(
-    decision: MonitorPlaybackPolicy,
-    prefs: OcclusionPrefs,
-) -> MonitorPlaybackPolicy {
-    match decision {
-        MonitorPlaybackPolicy::PausedFullscreen if !prefs.pause_on_fullscreen => {
-            MonitorPlaybackPolicy::Playing
-        }
-        MonitorPlaybackPolicy::PausedMaximized if !prefs.pause_on_maximized => {
-            MonitorPlaybackPolicy::Playing
-        }
-        other => other,
+/// Derives [`RawOcclusion`] from one window snapshot: the same
+/// fullscreen/maximized classification as
+/// `truongpaper_platform::decide_occlusion_snapshot`, but recording both
+/// covering kinds instead of returning the first match under one prefs set.
+#[allow(dead_code)] // Windows evaluate + tests use it; other targets store no raw decisions.
+fn raw_occlusion_from_snapshot(
+    monitor_rect: truongpaper_platform::ScreenRect,
+    work_area_rect: truongpaper_platform::ScreenRect,
+    snapshot: &truongpaper_platform::WindowSnapshot,
+) -> RawOcclusion {
+    let fullscreen_covering = (!snapshot.foreground_zoomed
+        && snapshot
+            .foreground
+            .is_some_and(|fg| fg.covers(&monitor_rect)))
+        || snapshot
+            .windows
+            .iter()
+            .any(|w| !w.zoomed && w.rect.covers(&monitor_rect));
+    let work_area = work_area_rect.area();
+    let foreground_maximized = snapshot.foreground_zoomed
+        && snapshot.foreground.is_some_and(|fg| {
+            fg.intersection_area(&work_area_rect) * 100.0
+                >= work_area * truongpaper_platform::policy::WIN32_MAXIMIZED_COVERAGE_PERCENT
+        });
+    let maximized_covering = work_area > 0.0
+        && (foreground_maximized
+            || snapshot.windows.iter().any(|w| {
+                (w.zoomed && w.rect.covers(&monitor_rect))
+                    || (!w.rect.covers(&monitor_rect)
+                        && w.rect.intersection_area(&work_area_rect) * 100.0
+                            >= work_area
+                                * truongpaper_platform::policy::WIN32_MAXIMIZED_COVERAGE_PERCENT)
+            }));
+    RawOcclusion {
+        fullscreen_covering,
+        maximized_covering,
+    }
+}
+
+/// Derives the effective decision from raw occlusion evidence under the
+/// *current* prefs (pure; unit tested): fullscreen evidence pauses only
+/// while fullscreen pausing is on, else maximized evidence pauses only
+/// while maximized pausing is on, else the monitor plays. A decision
+/// recorded while pausing was enabled must not keep a monitor paused after
+/// the user disables that pause kind during a snapshot outage; and raw
+/// evidence recorded while pausing was *disabled* (effective `Playing`)
+/// replays as the pause once the user enables it during the outage —
+/// storing the prefs-filtered decision instead of both raw booleans lost
+/// exactly that enable (and any maximized evidence under a fullscreen one).
+#[allow(dead_code)] // Windows evaluate + tests use it; other targets store no raw decisions.
+fn effective_decision_from_raw(raw: RawOcclusion, prefs: OcclusionPrefs) -> MonitorPlaybackPolicy {
+    if raw.fullscreen_covering && prefs.pause_on_fullscreen {
+        MonitorPlaybackPolicy::PausedFullscreen
+    } else if raw.maximized_covering && prefs.pause_on_maximized {
+        MonitorPlaybackPolicy::PausedMaximized
+    } else {
+        MonitorPlaybackPolicy::Playing
     }
 }
 
@@ -284,19 +323,20 @@ struct OcclusionProbe {
     last_setup: Option<std::time::Instant>,
     pending_enumeration: Option<(Vec<String>, u64)>,
     enumeration_stamp: u64,
-    /// Last *raw* occlusion decision per monitor, replayed while the desktop
+    /// Last *raw* occlusion evidence per monitor, replayed while the desktop
     /// snapshot is missing (below): a missing snapshot is not "nothing
     /// covering the wallpaper", so defaulting to `Playing` would spuriously
     /// unpause a fullscreen/maximized-paused monitor until handles return.
-    /// The stored decision is raw — fullscreen/maximized classification
-    /// independent of prefs (see [`RAW_OCCLUSION_PREFS`]) — never the
-    /// prefs-filtered effective one: a snapshot taken while pausing was off
-    /// stored `Playing` under a covering window, and enabling pausing
-    /// during the outage then replayed `Playing` forever. Replayed
-    /// (effective) decisions are likewise never stored here, so toggling a
-    /// pause kind during an outage re-derives from the raw decision in
-    /// both directions.
-    last_real_decisions: std::collections::HashMap<String, MonitorPlaybackPolicy>,
+    /// The stored evidence is raw — both fullscreen-covering and
+    /// maximized-covering booleans, independent of prefs (see
+    /// [`RawOcclusion`]) — never a single prefs-filtered label: a snapshot
+    /// taken while pausing was off stored `Playing` under a covering
+    /// window, and enabling pausing during the outage then replayed
+    /// `Playing` forever; and a fullscreen label hid any maximized
+    /// evidence underneath it. Replayed (effective) decisions are likewise
+    /// never stored here, so toggling a pause kind during an outage
+    /// re-derives from the raw evidence in both directions.
+    last_real_decisions: std::collections::HashMap<String, RawOcclusion>,
 }
 
 #[cfg(target_os = "windows")]
@@ -378,12 +418,12 @@ impl OcclusionProbe {
         for m in &self.monitors {
             let decision = match &snapshot {
                 Some(snapshot) => {
-                    // Store the RAW decision (both pause kinds on,
+                    // Store the RAW evidence (both covering kinds,
                     // prefs-independent); the effective decision for this
-                    // tick is that raw decision filtered through the live
-                    // prefs — the same derivation replay applies during an
-                    // outage, so both directions of a mid-outage toggle work.
-                    let raw_decision = truongpaper_platform::decide_occlusion_snapshot(
+                    // tick derives from it under the live prefs — the same
+                    // derivation replay applies during an outage, so both
+                    // directions (and both kinds) of a mid-outage toggle work.
+                    let raw = raw_occlusion_from_snapshot(
                         truongpaper_platform::ScreenRect::from_ltrb(
                             f64::from(m.monitor_rect.left),
                             f64::from(m.monitor_rect.top),
@@ -397,11 +437,9 @@ impl OcclusionProbe {
                             f64::from(m.work_rect.bottom),
                         ),
                         snapshot,
-                        RAW_OCCLUSION_PREFS,
                     );
-                    self.last_real_decisions
-                        .insert(m.monitor_id.clone(), raw_decision);
-                    replay_decision_under_prefs(raw_decision, prefs)
+                    self.last_real_decisions.insert(m.monitor_id.clone(), raw);
+                    effective_decision_from_raw(raw, prefs)
                 }
                 // No desktop handles (Explorer restart / setup not yet due):
                 // preserve the last real decision per monitor instead of
@@ -423,8 +461,8 @@ impl OcclusionProbe {
                         .last_real_decisions
                         .get(&m.monitor_id)
                         .copied()
-                        .unwrap_or(MonitorPlaybackPolicy::Playing);
-                    replay_decision_under_prefs(last_real, prefs)
+                        .unwrap_or_default();
+                    effective_decision_from_raw(last_real, prefs)
                 }
             };
             out.push((m.monitor_id.clone(), decision));
@@ -594,43 +632,67 @@ mod tests {
             pause_on_fullscreen: true,
             pause_on_maximized: false,
         };
+        let fullscreen_only_evidence = RawOcclusion {
+            fullscreen_covering: true,
+            maximized_covering: false,
+        };
+        let maximized_only_evidence = RawOcclusion {
+            fullscreen_covering: false,
+            maximized_covering: true,
+        };
+        let both_evidence = RawOcclusion {
+            fullscreen_covering: true,
+            maximized_covering: true,
+        };
+        let maximized_only_prefs = OcclusionPrefs {
+            pause_on_fullscreen: false,
+            pause_on_maximized: true,
+        };
         // Disabling the pause kind during an outage unpauses the replay...
         assert_eq!(
-            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedFullscreen, both_off),
+            effective_decision_from_raw(fullscreen_only_evidence, both_off),
             MonitorPlaybackPolicy::Playing
         );
         assert_eq!(
-            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedMaximized, both_off),
+            effective_decision_from_raw(maximized_only_evidence, both_off),
             MonitorPlaybackPolicy::Playing
         );
-        // ...while still-enabled kinds and unrelated policies replay as-is.
+        // ...while still-enabled kinds replay as-is.
         assert_eq!(
-            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedFullscreen, fullscreen_only),
+            effective_decision_from_raw(fullscreen_only_evidence, fullscreen_only),
             MonitorPlaybackPolicy::PausedFullscreen
         );
         assert_eq!(
-            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedMaximized, fullscreen_only),
+            effective_decision_from_raw(maximized_only_evidence, fullscreen_only),
             MonitorPlaybackPolicy::Playing
         );
         assert_eq!(
-            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedBattery, both_off),
-            MonitorPlaybackPolicy::PausedBattery
-        );
-        assert_eq!(
-            replay_decision_under_prefs(MonitorPlaybackPolicy::Playing, both_off),
+            effective_decision_from_raw(RawOcclusion::default(), both_off),
             MonitorPlaybackPolicy::Playing
         );
-        // Replay is recomputed from the last REAL decision each tick (the
+        // Both kinds covering: fullscreen wins while its pref is on, and
+        // the maximized evidence underneath it still pauses once the
+        // fullscreen pref is disabled — a single stored fullscreen label
+        // would have replayed `Playing` there.
+        assert_eq!(
+            effective_decision_from_raw(both_evidence, maximized_only_prefs),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        assert_eq!(
+            effective_decision_from_raw(both_evidence, fullscreen_only),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+        // Replay is recomputed from the last REAL evidence each tick (the
         // Windows outage path never stores the replayed effective decision):
         // disabling unpauses, then re-enabling during the same outage pauses
         // again — storing the intermediate `Playing` would lose that.
-        let last_real = MonitorPlaybackPolicy::PausedFullscreen;
+        let last_real = fullscreen_only_evidence;
         assert_eq!(
-            replay_decision_under_prefs(last_real, both_off),
+            effective_decision_from_raw(last_real, both_off),
             MonitorPlaybackPolicy::Playing
         );
         assert_eq!(
-            replay_decision_under_prefs(last_real, fullscreen_only),
+            effective_decision_from_raw(last_real, fullscreen_only),
             MonitorPlaybackPolicy::PausedFullscreen
         );
     }
@@ -652,13 +714,14 @@ mod tests {
                 zoomed: false,
             }],
         };
-        let raw = truongpaper_platform::decide_occlusion_snapshot(
-            monitor,
-            monitor,
-            &snapshot,
-            RAW_OCCLUSION_PREFS,
+        let raw = raw_occlusion_from_snapshot(monitor, monitor, &snapshot);
+        assert_eq!(
+            raw,
+            RawOcclusion {
+                fullscreen_covering: true,
+                maximized_covering: false,
+            }
         );
-        assert_eq!(raw, MonitorPlaybackPolicy::PausedFullscreen);
         let both_off = OcclusionPrefs {
             pause_on_fullscreen: false,
             pause_on_maximized: false,
@@ -669,18 +732,14 @@ mod tests {
         };
         // Effective at store time (prefs off): Playing...
         assert_eq!(
-            replay_decision_under_prefs(raw, both_off),
+            effective_decision_from_raw(raw, both_off),
             MonitorPlaybackPolicy::Playing
         );
-        // ...but replaying the stored RAW decision after a mid-outage
+        // ...but replaying the stored RAW evidence after a mid-outage
         // enable pauses, and disabling again unpauses (both directions).
         assert_eq!(
-            replay_decision_under_prefs(raw, fullscreen_only),
+            effective_decision_from_raw(raw, fullscreen_only),
             MonitorPlaybackPolicy::PausedFullscreen
-        );
-        assert_eq!(
-            replay_decision_under_prefs(raw, both_off),
-            MonitorPlaybackPolicy::Playing
         );
     }
 

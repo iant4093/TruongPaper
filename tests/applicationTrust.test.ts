@@ -239,6 +239,55 @@ describe('applicationTrust (round-27 #20)', () => {
     expect(writes).toEqual([['application_set_trusted', { wallpaperId: 'workshop:app-cross-a', expectedFingerprint: 'fp-a' }]]);
   });
 
+  it('round-30 #16: CONCURRENT calls for DIFFERENT ids with the SAME title keep distinct flights (title-keyed dedup mutant fails)', async () => {
+    // Item #9 above uses distinct titles (App A/App B), so a flight map
+    // keyed by TITLE (the prompt text) would still dedup correctly there.
+    // Here both wallpapers share ONE title: a title-keyed mutant would
+    // return the first flight for the second call — one prompt total,
+    // and the second id resolving from the first id's verdict/write.
+    const trustedReads: Record<string, number> = {};
+    const calls: Array<[string, unknown]> = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      calls.push([cmd, args]);
+      const id = (args as { wallpaperId?: string } | undefined)?.wallpaperId ?? '';
+      if (cmd === 'application_is_trusted') {
+        trustedReads[id] = (trustedReads[id] ?? 0) + 1;
+        if (id === 'workshop:app-sametitle-a') return trustedReads[id] >= 3; // false, false, true
+        return false; // B: never trusted
+      }
+      if (cmd === 'application_fingerprint') return id === 'workshop:app-sametitle-a' ? 'fp-same-a' : 'fp-same-b';
+      if (cmd === 'application_set_trusted') return null;
+      throw new Error(`unexpected command ${cmd}`);
+    });
+    // Identical prompt titles: collect resolvers in call ORDER (a
+    // title-keyed resolver map would collapse them into one entry).
+    const resolvers: Array<(ok: boolean) => void> = [];
+    confirmMock.mockImplementation(() => new Promise<boolean>((resolve) => { resolvers.push(resolve); }));
+    const a = { wallpaperId: 'workshop:app-sametitle-a', title: 'Same Title App', type: 'application' as const };
+    const b = { wallpaperId: 'workshop:app-sametitle-b', title: 'Same Title App', type: 'application' as const };
+    const first = ensureApplicationTrusted(a);
+    const second = ensureApplicationTrusted(b);
+    expect(second).not.toBe(first); // distinct flights despite identical titles
+    await vi.waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(2));
+    expect(confirmMock.mock.calls.map(([title]) => String(title))).toEqual([
+      'Run “Same Title App”?', 'Run “Same Title App”?',
+    ]);
+    // Decline B (the second prompt) while A is still pending: B resolves
+    // false on its own verdict; A must remain unsettled.
+    let aSettled = false;
+    void first.then(() => { aSettled = true; });
+    resolvers[1]!(false);
+    await expect(second).resolves.toBe(false);
+    await Promise.resolve();
+    expect(aSettled).toBe(false);
+    resolvers[0]!(true);
+    await expect(first).resolves.toBe(true);
+    expect(aSettled).toBe(true);
+    // Exactly one write, bound to A's id + A's own fingerprint.
+    const writes = calls.filter(([c]) => c === 'application_set_trusted');
+    expect(writes).toEqual([['application_set_trusted', { wallpaperId: 'workshop:app-sametitle-a', expectedFingerprint: 'fp-same-a' }]]);
+  });
+
   it('declined prompt returns false and records nothing', async () => {
     const calls = scriptBackend({ trusted: [false], fingerprints: ['fp-reviewed'] });
     confirmMock.mockResolvedValue(false);

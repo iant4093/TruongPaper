@@ -863,11 +863,15 @@ fn default_fit(state: &AppState) -> IpcFitMode {
 }
 
 /// Lists library rows whose folder still has a readable `project.json`.
-pub async fn list_items(state: &AppState) -> Result<Vec<WallpaperItem>, String> {
+pub async fn list_items(
+    app: Option<&AppHandle>,
+    state: &AppState,
+) -> Result<Vec<WallpaperItem>, String> {
     // Snapshot rows, tombstones and live-row-override dirs under the DB lock, then do
     // the canonicalized comparisons *outside* it: `tombstone_covers` canonicalizes
     // (filesystem syscalls) per row/pending pair, and holding the SQLite mutex across
     // that stalls every other DB user for the whole library.
+    let mut materialized_sources: Vec<(String, crate::models::WallpaperSource)> = Vec::new();
     let (rows, pending, override_dirs): (Vec<db::WallpaperRow>, Vec<String>, Vec<String>) = {
         let conn = state.db.lock();
         // Download-missing completion path: a Workshop download (or sync)
@@ -876,14 +880,27 @@ pub async fn list_items(state: &AppState) -> Result<Vec<WallpaperItem>, String> 
         // pending favorites on photo arrival) instead of being lost.
         // Best effort: a failure keeps the pending record for the next
         // listing and must not fail the listing itself.
-        if let Err(err) = crate::commands::backup::apply_pending_wallpaper_customizations(&conn) {
-            tracing::warn!("could not reapply pending backup customizations: {err}");
+        match crate::commands::backup::apply_pending_wallpaper_customizations_with_sources(&conn) {
+            Ok((_, sources)) => materialized_sources = sources,
+            Err(err) => {
+                tracing::warn!("could not reapply pending backup customizations: {err}")
+            }
         }
         let pending = db::pending_delete_dirs(&conn)?;
         let override_dirs = live_row_override_dirs_snapshot(&conn);
         let rows = db::list_wallpapers(&conn)?;
         (rows, pending, override_dirs)
     };
+    // Live-apply monitor sources materialized by this listing (or queued by
+    // a conn-only upsert since the last listing) whose wallpaper now exists:
+    // they are persisted above, but the display still shows the old source
+    // and the rotation scheduler never rotates a static Workshop source
+    // onto it. Best effort and lock-free here (refresh takes the apply/DB
+    // locks itself); app-less callers leave the queue for the next listing.
+    if let Some(app) = app {
+        crate::commands::backup::drain_pending_monitor_refresh(app, state, &materialized_sources)
+            .await;
+    }
     // A folder whose deletion is still pending must not resurrect via a sync.
     // Canonicalized comparison: a verbatim tombstone path must still match. A
     // live-row override (a failed delete rollback that could not clear its
@@ -952,8 +969,11 @@ pub fn upsert_local(
     // items): reapply any deferred backup customizations for the row just
     // upserted. Best effort like the listing hook — the pending record
     // survives a failure and retries on the next list/upsert.
-    if let Err(err) = crate::commands::backup::apply_pending_wallpaper_customizations(conn) {
-        tracing::warn!("could not reapply pending backup customizations: {err}");
+    match crate::commands::backup::apply_pending_wallpaper_customizations_with_sources(conn) {
+        Ok((_, sources)) => crate::commands::backup::queue_pending_monitor_refresh(sources),
+        Err(err) => {
+            tracing::warn!("could not reapply pending backup customizations: {err}")
+        }
     }
     Ok(())
 }
@@ -1358,10 +1378,36 @@ fn claim_pending_delete_with_retry(
     Err(last_err)
 }
 
+/// `path` without a Windows verbatim prefix (`\\?\`, `\\.\`, `//?/` forms,
+/// including the `\\?\UNC\` spelling): canonical install dirs carry the
+/// verbatim prefix while roots built from the app-data dir do not, so a
+/// purely lexical comparison between the two spellings never matches (a
+/// gone imported-local folder was never recognized as under the local root,
+/// and its tombstone was never cleared as recovery-dead).
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let stripped: Option<String> = text
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| text.strip_prefix(r"\\?\").map(str::to_string))
+        .or_else(|| text.strip_prefix(r"\\.\").map(str::to_string))
+        .or_else(|| {
+            text.strip_prefix("//?/UNC/")
+                .map(|rest| format!("//{rest}"))
+        })
+        .or_else(|| text.strip_prefix("//?/").map(str::to_string))
+        .or_else(|| text.strip_prefix("//./").map(str::to_string));
+    match stripped {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path.to_path_buf(),
+    }
+}
+
 /// Lexical (no filesystem access) "strictly inside `parent`", resolving `.`/`..` textually:
 /// for paths that no longer exist, where canonicalization cannot answer.
 fn lexically_within(child: &Path, parent: &Path) -> bool {
     fn normalized(path: &Path) -> PathBuf {
+        let path = strip_verbatim_prefix(path);
         let mut out = PathBuf::new();
         for component in path.components() {
             match component {
@@ -1381,6 +1427,7 @@ fn lexically_within(child: &Path, parent: &Path) -> bool {
 /// Lexical direct-child check (see [`lexically_within`]).
 fn lexically_direct_child(child: &Path, parent: &Path) -> bool {
     fn normalized(path: &Path) -> PathBuf {
+        let path = strip_verbatim_prefix(path);
         let mut out = PathBuf::new();
         for component in path.components() {
             match component {
@@ -1457,7 +1504,7 @@ pub async fn library_list_wallpapers(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<WallpaperItem>, String> {
-    let items = list_items(&state).await?;
+    let items = list_items(Some(&app), &state).await?;
     grant_preview_asset_scope(&app, &state, &items);
     Ok(items)
 }
@@ -1634,6 +1681,27 @@ pub async fn library_import_local(
     let shared_backup: std::sync::Arc<Mutex<Option<(PathBuf, PathBuf)>>> =
         std::sync::Arc::new(Mutex::new(None));
     let shared_backup_in_closure = std::sync::Arc::clone(&shared_backup);
+    // Stranded-restorable snapshot for the stale-aside cleanup inside the
+    // blocking closure below (which has no DB connection): a tombstone
+    // covering the destination plus a live row denoting it (and no
+    // live-row override) is the startup sweep's stranded-restore criteria.
+    // Judged under the DB lock here, before the copy starts.
+    let (snap_tombstone, snap_live_row, snap_override) = match &planned_dest {
+        Some(dest) => {
+            let dest_string = dest.to_string_lossy().into_owned();
+            let conn = state.db.lock();
+            (
+                db::pending_delete_dirs(&conn)
+                    .map(|pending| tombstone_covers(&pending, &dest_string))
+                    .unwrap_or(false),
+                live_row_dirs_covering(&conn, &dest_string)
+                    .map(|rows| !rows.is_empty())
+                    .unwrap_or(false),
+                !live_row_override_keys_covering(&conn, &dest_string).is_empty(),
+            )
+        }
+        None => (false, false, false),
+    };
     let join_result = tokio::task::spawn_blocking(move || {
         let mut backup: Option<(PathBuf, PathBuf)> = None;
         if let (Some(folder), Some(dest)) = (&backup_folder, &planned_dest) {
@@ -1669,7 +1737,21 @@ pub async fn library_import_local(
                     // restore anything — would lose that copy permanently.
                     // The aside stays for the startup sweep / a retry once a
                     // destination exists again for it to be superseded by.
-                    if stale && std::fs::symlink_metadata(dest).is_ok() {
+                    // Never clean up a stranded-restorable aside (the
+                    // startup sweep's criteria, snapshotted above): it may
+                    // be the sole good copy behind a refused destination,
+                    // and deleting it here — then failing this re-import —
+                    // would lose that copy for good. Skip it; the sweep
+                    // restores/discards it in a fresh process.
+                    let stranded_restorable =
+                        snap_tombstone && snap_live_row && !snap_override && {
+                            let dest_identity = dir_identity_string(dest);
+                            match import_backup_origin_identity(&entry.path()) {
+                                Some(origin) => dest_identity.as_deref() != Some(origin.as_str()),
+                                None => true,
+                            }
+                        };
+                    if stale && !stranded_restorable && std::fs::symlink_metadata(dest).is_ok() {
                         let _ = std::fs::remove_dir_all(entry.path());
                         let _ = std::fs::remove_file(import_backup_marker_path(&entry.path()));
                         let _ =
@@ -2250,6 +2332,9 @@ pub async fn library_import_local(
         .await;
     }
     reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
+    // Deferred monitor sources materialized by the upsert above (queued by
+    // `upsert_local`, which runs without an `AppHandle`) go live now.
+    crate::commands::backup::drain_pending_monitor_refresh(&app, &state, &[]).await;
     state.library.invalidate(Path::new(&found.install_dir));
     // The commit (row, tombstone clear, aside cleanup, reapply) all landed;
     // only post-commit bookkeeping (live-row marker / tombstone clear /
@@ -2840,7 +2925,7 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
             // validated decision. Any read failure leaves every aside for
             // a later sweep.
             let dest_string = dest.to_string_lossy().into_owned();
-            let stranded = match (
+            let (stranded, stranded_except_leftover) = match (
                 db::pending_delete_dirs(conn),
                 live_row_dirs_covering(conn, &dest_string),
             ) {
@@ -2862,11 +2947,11 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                     // superseded (discard-marked) asides for this folder
                     // were discarded; while one remains, keep `dest` and
                     // let the next startup retry its discard.
-                    tombstone_covers(&pending, &dest_string)
+                    let except_leftover = tombstone_covers(&pending, &dest_string)
                         && !live_rows.is_empty()
                         && !override_present
-                        && !dest_is_origin
-                        && !superseded_leftover
+                        && !dest_is_origin;
+                    (except_leftover && !superseded_leftover, except_leftover)
                 }
                 (Err(err), _) => {
                     tracing::warn!(
@@ -2935,6 +3020,22 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                         selected.display()
                     );
                 }
+            } else if superseded_leftover && stranded_except_leftover {
+                // A discard-marked leftover blocked the stranded restore
+                // above (its removal failed this sweep): retain every
+                // candidate for the next sweep instead of discarding the
+                // newest previous copy as superseded — the refused `dest`
+                // copy stays as-is (no tombstone clear either: the pending
+                // sweep below keeps the tombstone deferred while a
+                // non-discard-marked candidate restore is still pending,
+                // see `import_aside_still_pending_for_dir`), and the
+                // leftover's discard is retried at the next startup.
+                tracing::warn!(
+                    "startup sweep keeps the import asides for {} and the destination \
+                     as-is: a discard-marked leftover blocks the stranded restore and \
+                     is retried on the next startup",
+                    dest.display()
+                );
             } else {
                 // `dest` is present — the validated, legitimately
                 // swapped-in copy — so every aside for this folder is
@@ -3063,6 +3164,18 @@ fn import_aside_still_pending_for_dir(
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        // Marker *files* are not asides: a leftover `.created`/`.discard`
+        // marker whose aside folder is already gone names this folder too
+        // (`import_backup_folder` strips the suffix the same way), and its
+        // (absent) origin read as `None` → pending — deferring the
+        // tombstone until marker removal succeeds even though only
+        // discard-marked leftovers remain. Asides are directories.
+        if name.ends_with(".created") || name.ends_with(".discard") {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         if import_backup_folder(&name).as_deref() != Some(folder.as_ref()) {
             continue;
         }

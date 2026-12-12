@@ -777,6 +777,65 @@ export function createMockBackend(
     if (!source || source.monitorId === monitorId) return monitorId;
     return isNativePinnedMonitor(source) ? monitorId : source.monitorId;
   };
+  // Clobbered span-source stash (Rust `clobbered_span_source`, drained by
+  // `set_span_source`): a routed apply overwrites the span-source ENTRY's
+  // source fields, and without a stash that overwrite is permanent — on
+  // un-span the source display would keep the secondary's applied source
+  // instead of its own. Simplified mock mirror: keyed by
+  // `(span source, target)`, the FIRST routed overwrite for a key records
+  // the source entry's previous fields (later overwrites only refresh
+  // `written`, unless the source diverged from `written` meanwhile — a
+  // direct apply landed — in which case `previous` refreshes to the
+  // fields this write clobbers, unless another entry's `written` explains
+  // the standing fields). Drained when the span source is cleared/changed
+  // (settings multiMonitorMode leaving `span`): chain-unwind in seq order
+  // (standing write first) restores `previous` to the source entry while
+  // it still matches `written`; unmatched entries are discarded (mock
+  // targets already carry their written fields from apply time, so no
+  // materialization step is needed here).
+  type SpanSourceFields = { activeSource: WallpaperSource; activeWallpaperId: string | null };
+  const clobberedSpanSources = new Map<string, { sourceId: string; targetId: string; previous: SpanSourceFields; written: SpanSourceFields; seq: number }>();
+  let clobberedSpanSeq = 0;
+  const spanFieldsEqual = (a: SpanSourceFields, b: SpanSourceFields): boolean =>
+    a.activeWallpaperId === b.activeWallpaperId
+    && JSON.stringify(a.activeSource) === JSON.stringify(b.activeSource);
+  const stashClobberedSpanSource = (sourceId: string, targetId: string, written: SpanSourceFields): void => {
+    if (sourceId === targetId) return;
+    const sourceEntry = monitors.find((m) => m.monitorId === sourceId);
+    if (!sourceEntry) return;
+    const current: SpanSourceFields = { activeSource: sourceEntry.activeSource, activeWallpaperId: sourceEntry.activeWallpaperId };
+    const key = `${sourceId}\0${targetId}`;
+    const existing = clobberedSpanSources.get(key);
+    if (!existing) {
+      clobberedSpanSources.set(key, { sourceId, targetId, previous: current, written, seq: ++clobberedSpanSeq });
+      return;
+    }
+    const pendingSuccessor = [...clobberedSpanSources.entries()].some(([k, e]) =>
+      k !== key && e.sourceId === sourceId && spanFieldsEqual(e.written, current));
+    if (!spanFieldsEqual(current, existing.written) && !pendingSuccessor) existing.previous = current;
+    existing.written = written;
+    existing.seq = ++clobberedSpanSeq;
+  };
+  const drainClobberedSpanSources = (): void => {
+    if (clobberedSpanSources.size === 0) return;
+    for (;;) {
+      let headKey: string | null = null;
+      let headSeq = -1;
+      for (const [key, entry] of clobberedSpanSources) {
+        const sourceEntry = monitors.find((m) => m.monitorId === entry.sourceId);
+        if (!sourceEntry || entry.seq <= headSeq) continue;
+        if (!spanFieldsEqual({ activeSource: sourceEntry.activeSource, activeWallpaperId: sourceEntry.activeWallpaperId }, entry.written)) continue;
+        headKey = key;
+        headSeq = entry.seq;
+      }
+      if (headKey === null) break;
+      const entry = clobberedSpanSources.get(headKey)!;
+      clobberedSpanSources.delete(headKey);
+      monitors = monitors.map((m) => (m.monitorId === entry.sourceId
+        ? { ...m, activeSource: entry.previous.activeSource, activeWallpaperId: entry.previous.activeWallpaperId } : m));
+    }
+    clobberedSpanSources.clear();
+  };
   /** `monitors_list` read (Rust `monitors_list` +
    *  `reported_drawn_source_wallpaper`, commands/monitor.rs): a spanned
    *  secondary reports the DRAWN (routed span-source) entry's
@@ -1264,11 +1323,46 @@ export function createMockBackend(
       // PreviouslyShown first, then Favorites — never one already on a display,
       // the current photo, or a filter mismatch. Nothing reusable left is an
       // error, not a silent re-show.
-      const reusable = [...shownPool.values()].find(
-        (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[monitorId]?.id,
-      ) ?? [...favorites.values()].find(
-        (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[monitorId]?.id,
-      );
+      // Recent-shown exclusion (Rust `recent_shown_exclusions`): keep out the
+      // last `min(20, pool - 1)` shown photos of the pool (ordered
+      // `last_shown_at DESC, id`, so at least one candidate always remains),
+      // then pick the least-recently-shown remaining candidate (the mock's
+      // deterministic analogue of the backend's RANDOM pick over the
+      // non-excluded pool; never-shown = least recent, id breaks ties). If
+      // the exclusion leaves nothing (e.g. every non-displayed candidate is
+      // recent), retry the pool without it, like the backend `pop` retry.
+      const pickReusableFromPool = (pool: Iterable<PhotoItem>): PhotoItem | undefined => {
+        const eligible = [...pool].filter(matchesPhotoFilter);
+        if (eligible.length === 0) return undefined;
+        const currentId = currentByMonitor[monitorId]?.id;
+        const notExcluded = (p: PhotoItem): boolean =>
+          !displayedIds.has(p.id) && p.id !== currentId;
+        const byLeastRecent = (a: PhotoItem, b: PhotoItem): number => {
+          const at = a.lastShownAt ?? Number.NEGATIVE_INFINITY;
+          const bt = b.lastShownAt ?? Number.NEGATIVE_INFINITY;
+          return at !== bt ? at - bt : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+        };
+        const window = Math.min(20, Math.max(0, eligible.length - 1));
+        const recentExclusions = new Set(
+          eligible
+            .filter((p) => p.lastShownAt !== null && p.lastShownAt !== undefined)
+            .sort((a, b) => {
+              const at = a.lastShownAt ?? Number.NEGATIVE_INFINITY;
+              const bt = b.lastShownAt ?? Number.NEGATIVE_INFINITY;
+              return at !== bt ? bt - at : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+            })
+            .slice(0, window)
+            .map((p) => p.id),
+        );
+        const candidates = eligible
+          .filter((p) => notExcluded(p) && !recentExclusions.has(p.id))
+          .sort(byLeastRecent);
+        if (candidates.length > 0) return candidates[0];
+        if (recentExclusions.size === 0) return undefined;
+        return eligible.filter(notExcluded).sort(byLeastRecent)[0];
+      };
+      const reusable = pickReusableFromPool(shownPool.values())
+        ?? pickReusableFromPool(favorites.values());
       // This display IS a Photos-API (or photo-runtime playlist) target — the
       // no-monitor error is reserved for the source checks above; with no
       // reusable photo the backend reports no photo ready for this display.
@@ -1592,6 +1686,7 @@ export function createMockBackend(
       // routed span-source entry's — the source keeps its own assignment.
       retireDisplayPhoto(monitorId);
       currentByMonitor = { ...currentByMonitor, [monitorId]: null };
+      stashClobberedSpanSource(landedId, monitorId, { activeSource: source, activeWallpaperId: item.wallpaperId });
       monitors = monitors.map((m) => (m.monitorId === monitorId || m.monitorId === landedId
         ? { ...m, activeSource: source, activeWallpaperId: item.wallpaperId } : m));
       // Rust `show_library_wallpaper` uses `transition_for`, which prefers the
@@ -1602,6 +1697,7 @@ export function createMockBackend(
       emitEvent('wallpaper://loaded', { monitorId: landedId, wallpaperId: item.wallpaperId });
       return wallpaper;
     }
+    stashClobberedSpanSource(landedId, monitorId, { activeSource: source, activeWallpaperId: null });
     monitors = monitors.map((m) => (m.monitorId === monitorId || m.monitorId === landedId
       ? { ...m, activeSource: source, activeWallpaperId: null } : m));
     if (drawPhoto) {
@@ -2131,6 +2227,7 @@ export function createMockBackend(
       // Assignment records under the REQUESTED monitor (Rust
       // `assign_photo_to_monitor(&monitor_id, …)`), like rotation's carrier.
       currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
+      stashClobberedSpanSource(effectiveMonitorId, monitorId, { activeSource: source, activeWallpaperId: null });
       monitors = monitors.map((m) => m.monitorId === monitorId || m.monitorId === effectiveMonitorId
         ? { ...m, activeSource: source, activeWallpaperId: null }
         : m);
@@ -2345,7 +2442,12 @@ export function createMockBackend(
         { ...previewFor('3800000002'), title: 'City after dark', tags: ['Video', 'City', 'Wallpaper'], author: 'Nightfall', subscribers: 9600, rating: 4 },
         { ...previewFor('3800000003'), title: 'Minimal orbit', tags: ['Web', 'Abstract', 'Wallpaper'], author: 'Orbit', subscribers: 4100, rating: 4 },
       ];
-      const items = samples.filter((item) => (!search || item.title.toLowerCase().includes(search.toLowerCase())) && tags.every((t) => item.tags.includes(t)));
+      // Rust sends `search.trim()` to Workshop (`searchtext`), so the
+      // mock filter trims (Rust trim) before matching: a padded search
+      // matches the unpadded title text, and a whitespace-only search
+      // filters nothing.
+      const trimmedSearch = rustTrim(search);
+      const items = samples.filter((item) => (!trimmedSearch || item.title.toLowerCase().includes(trimmedSearch.toLowerCase())) && tags.every((t) => item.tags.includes(t)));
       return { items: page === 1 ? items : [...items].reverse(), page, totalPages: items.length ? 3 : 1, totalItems: items.length * 3,
         tagGroups: [{name: 'Type', tags: ['Scene','Video','Web','Application'].map((tag) => ({tag, label: tag}))}, {name:'Genre', tags:['Nature','City','Abstract'].map((tag) => ({tag,label:tag}))}, {name:'Resolution', tags:[{tag:'1920 x 1080',label:'1920 x 1080'}]}, {name:'Miscellaneous', tags:[{tag:'Audio responsive',label:'Audio responsive'}]}, {name:'Age Rating', tags:[{tag:'Everyone',label:'Everyone'}]}] };
     },
@@ -2642,7 +2744,12 @@ export function createMockBackend(
       // (`/a/b/` is `b`), and `.`/`..`/duplicate separators resolve away.
       const canonicalPath = canonicalMockPathForHash(path);
       const name = canonicalPath.split('/').pop() || 'item';
-      const stem = name.replace(/\.[^.]+$/, '');
+      // Rust `Path::file_stem`: cut at the LAST dot only when it is not
+      // the leading dot — a dotfile `.hidden` has stem `.hidden` (its
+      // leading dot is not an extension separator), so its slug is
+      // `hidden` and its title `.hidden`, never an empty stem.
+      const stemDotIndex = name.lastIndexOf('.');
+      const stem = stemDotIndex > 0 ? name.slice(0, stemDotIndex) : name;
       // Rust `Path::extension`: a dotfile like `.mp4` (leading dot, no other
       // dot) has NO extension — `is_video` is false there, and importing it
       // as a file rejects. Reject the same shape (a video-looking suffix a
@@ -2745,12 +2852,25 @@ export function createMockBackend(
       // Fallback applies are spawn-point gated like Rust's `switch_monitors_off`
       // applies: after updater shutdown they refuse, and the failure is
       // swallowed — the row deletion itself already succeeded.
+      // Group by DRAWN entry: the persisted lists above enumerate both
+      // entries a routed span apply recorded the deleted wallpaper on
+      // (span source + secondary), but both displays draw the ONE routed
+      // entry — drawing for the secondary too would land a second draw
+      // on the source. Skip a secondary whose routed entry is the span
+      // source (its own visit owns the drawn entry), like
+      // `playlist_delete`'s span-shadow skip; a secondary persisted
+      // rewrite above still stands.
       for (const monitorId of photoFallbackMonitorIds) {
+        if (routedDrawId(monitorId) !== monitorId) continue;
         try { ensureNotUpdaterShutdown(); drawPhotoForMonitor(monitorId); } catch { /* gated fallback: swallowed */ }
       }
       // Advance surviving-playlist displays to their next playable item; if none is
       // playable left, fall back to Photos like the backend does.
       for (const monitorId of viaPlaylistMonitorIds) {
+        // Same drawn-entry grouping as the photo fallback above: a
+        // span-shadowed secondary's advance would route onto (and draw
+        // twice on) the span source entry its own visit already handled.
+        if (routedDrawId(monitorId) !== monitorId) continue;
         const monitorNow = monitors.find((m) => m.monitorId === monitorId);
         const sourceNow = monitorNow?.activeSource;
         if (!monitorNow || !sourceNow || sourceNow.kind !== 'playlist') continue;
@@ -2859,6 +2979,7 @@ export function createMockBackend(
         // entry's — span routing moves the INSTALL, not the assignment.
         retireDisplayPhoto(monitorId);
         currentByMonitor = { ...currentByMonitor, [monitorId]: null };
+        stashClobberedSpanSource(effectiveMonitorId, monitorId, { activeSource: source, activeWallpaperId: source.wallpaperId });
         monitors = monitors.map((m) => m.monitorId === monitorId || m.monitorId === effectiveMonitorId
           ? { ...m, activeSource: source, activeWallpaperId: source.wallpaperId } : m);
         playlistIndexByMonitor.delete(effectiveMonitorId);
@@ -2904,6 +3025,7 @@ export function createMockBackend(
       }
       // Record the source on the requested entry (Rust persisted source)
       // and on the landed entry when routed (its runtime is what draws).
+      stashClobberedSpanSource(effectiveMonitorId, monitorId, { activeSource: source, activeWallpaperId: null });
       monitors = monitors.map((m) => m.monitorId === monitorId || m.monitorId === effectiveMonitorId
         ? { ...m, activeSource: source, activeWallpaperId: null } : m);
       playlistIndexByMonitor.delete(effectiveMonitorId);
@@ -2971,9 +3093,22 @@ export function createMockBackend(
       const activeWallpaper = captureMonitor.activeWallpaperId
         ? wallpapers.find((w) => w.wallpaperId === captureMonitor.activeWallpaperId)
         : undefined;
+      // Photo still from the DRAWN runtime (Rust `capture_source_locked`
+      // reads the routed entry's installed Photo runtime): spanned draws
+      // ASSIGN under the REQUESTED carrier, not the span source's, so the
+      // source carrier alone misses (or stale-reads) the drawn photo.
+      // Capture from the requested carrier first, then the drawn entry's
+      // own carrier, then any other carrier sharing this drawn entry.
+      const drawnCarriers = [
+        currentByMonitor[monitorId],
+        currentByMonitor[captureId],
+        ...monitors
+          .filter((m) => routedDrawId(m.monitorId) === captureId)
+          .map((m) => currentByMonitor[m.monitorId]),
+      ];
       const stillPath = activeWallpaper
         ? activeWallpaper.previewPath || null
-        : (currentByMonitor[captureId]?.filePath || null);
+        : (drawnCarriers.find((p) => p?.filePath)?.filePath || null);
       if (!stillPath) throw new Error('This wallpaper has no preview image to use as a still');
       return null;
     },
@@ -3503,7 +3638,13 @@ export function createMockBackend(
         const pause = canonicalAccelerator(String(merged.pauseHotkey));
         if (next !== null && next === pause) throw new Error('Next and Pause cannot use the same shortcut');
       }
+      const spanSourceBefore = spanSourceMonitor()?.monitorId ?? null;
       settings = sanitizeMockSettings(merged);
+      // Un-span / span-source change (Rust `set_span_source`): drain the
+      // clobbered-source stash so a routed apply's overwrite of the old
+      // source entry restores its previous fields (the target entry keeps
+      // the applied source it recorded at apply time).
+      if ((spanSourceMonitor()?.monitorId ?? null) !== spanSourceBefore) drainClobberedSpanSources();
       emitEvent('settings://changed', settings);
       return null;
     },

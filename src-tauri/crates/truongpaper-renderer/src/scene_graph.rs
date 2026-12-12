@@ -1159,7 +1159,17 @@ fn value_to_i32(v: &Value) -> Option<i32> {
             (n.is_finite() && n.fract() == 0.0 && *n >= i32::MIN as f64 && *n <= i32::MAX as f64)
                 .then_some(*n as i32)
         }
-        Value::String(s) => s.trim().parse::<i32>().ok(),
+        Value::String(s) => {
+            let t = s.trim();
+            t.parse::<i32>().ok().or_else(|| {
+                // Integral float strings (`"2.0"`, `"2e0"`) count like
+                // the numeric arm: finite, fractional part zero, in
+                // i32 range — fractional strings stay rejected.
+                let n: f64 = t.parse().ok()?;
+                (n.is_finite() && n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64)
+                    .then_some(n as i32)
+            })
+        }
         _ => None,
     }
 }
@@ -1248,15 +1258,23 @@ where
                     .and_then(Value::as_str)
                     .map(|name| UserConditionSpec::Conditional {
                         name: name.to_string(),
-                        // Mirror `de_condition`: only a string condition
-                        // counts; explicit `null`/non-string scalars,
-                        // arrays and objects are no condition at all
-                        // (previously `Some("null")`/a JSON rendering,
-                        // which evaluated as a bogus condition string).
-                        condition: obj
-                            .get("condition")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
+                        // Mirror `de_condition`: string conditions count
+                        // verbatim and number/bool conditions are
+                        // normalized to their string form (`2`, `2.5`,
+                        // `true`); explicit `null`, arrays and objects
+                        // are no condition at all (previously
+                        // `Some("null")`/a JSON rendering, which
+                        // evaluated as a bogus condition string, and
+                        // numeric/bool conditions were dropped).
+                        condition: obj.get("condition").and_then(|v| match v {
+                            Value::String(s) => Some(s.clone()),
+                            Value::Bool(b) => Some(b.to_string()),
+                            Value::Number(n) => Some(n.to_string()),
+                            // Big integers keep their verbatim lexeme,
+                            // like serde's `Number::to_string`.
+                            Value::BigNumber(_, lexeme) => Some(lexeme.clone()),
+                            _ => None,
+                        }),
                     })
             }
             _ => None,
@@ -3878,5 +3896,39 @@ mod round2_tests {
         dup.dup_key = Some("Clock #2".into());
         assert!(dup.key_matches("Clock #2"));
         assert!(!dup.key_matches("Clock"));
+    }
+
+    #[test]
+    fn round30_raw_bound_condition_normalization_and_float_string_i32() {
+        // (15) Numeric/bool conditions normalize to strings (mirroring
+        // `de_condition`); null/array/object conditions are none.
+        for (cond_json, expected) in [
+            ("2", Some("2")),
+            ("2.5", Some("2.5")),
+            ("true", Some("true")),
+            ("false", Some("false")),
+            ("\"on\"", Some("on")),
+            ("null", None),
+            ("[1]", None),
+            ("{\"a\":1}", None),
+        ] {
+            let src =
+                format!(r#"{{"user":{{"name":"mode","condition":{cond_json}}},"value":"x"}}"#);
+            let v = Value::parse(&src).unwrap();
+            let props = UserPropertyMap::new();
+            let bound = raw_bound(Some(&v), value_to_string, &props).unwrap();
+            match bound {
+                UserBoundValue::Bound {
+                    user: Some(UserConditionSpec::Conditional { condition, .. }),
+                    ..
+                } => assert_eq!(condition.as_deref(), expected, "{cond_json}"),
+                other => panic!("unexpected bound for {cond_json}: {other:?}"),
+            }
+        }
+        // (17) Integral float strings parse as i32; fractional reject.
+        assert_eq!(value_to_i32(&Value::parse("\"2.0\"").unwrap()), Some(2));
+        assert_eq!(value_to_i32(&Value::parse("\"2.5\"").unwrap()), None);
+        assert_eq!(value_to_i32(&Value::parse("\" 3e0 \"").unwrap()), Some(3));
+        assert_eq!(value_to_i32(&Value::parse("\"-4.0\"").unwrap()), Some(-4));
     }
 }

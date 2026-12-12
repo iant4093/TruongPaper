@@ -77,7 +77,9 @@
   let cachedProps = null;
   let cachedGeneral = null;
   // Buffer generations (round-29): bumped on every dispatch that
-  // (re)builds the corresponding buffered payload. A zero-key buffered
+  // (re)builds the corresponding buffered payload with new content
+  // (an empty dispatch into an already-empty buffer does not advance
+  // it, round-30 — the content is unchanged). A zero-key buffered
   // payload gets a FRESH identity on each dispatch even when its
   // content is unchanged (`{}` merged into a new `cachedProps`), so
   // identity/coverage dedupe cannot tell "the `{}` this listener
@@ -1402,12 +1404,29 @@
       // Own-key merge via defineProperty (`assignOwnKeys`): Object.assign
       // would route an own `__proto__` key through the prototype setter,
       // replacing this object's prototype instead of storing the property.
+      const previousProps = cachedProps;
       cachedProps = assignOwnKeys(assignOwnKeys({}, cachedProps), propsPayload);
-      cachedPropsGeneration += 1;
+      // Generation advance (round-30): an empty delta merged into an
+      // already-empty buffer leaves the buffered content unchanged, so
+      // it must NOT advance the buffer generation — otherwise a
+      // zero-key delivery recorded at the previous generation (e.g. to
+      // listener A before an A -> B -> A reassignment with an
+      // intervening host `{}` dispatch, the general-only dispatch shape)
+      // stops matching and the same empty payload re-delivers on
+      // reassignment, breaking exact-once. The first empty dispatch
+      // into a null buffer still advances (nothing was buffered before).
+      if (!(previousProps && isZeroKeyPayload(previousProps) && isZeroKeyPayload(cachedProps))) {
+        cachedPropsGeneration += 1;
+      }
     }
     if (generalSettings) {
+      const previousGeneral = cachedGeneral;
       cachedGeneral = generalSettings;
-      cachedGeneralGeneration += 1;
+      // Empty-into-empty wholesale replacement likewise keeps the
+      // generation (see the props note above).
+      if (!(previousGeneral && isZeroKeyPayload(previousGeneral) && isZeroKeyPayload(cachedGeneral))) {
+        cachedGeneralGeneration += 1;
+      }
     }
     deliverProperties(propsPayload, generalSettings);
   };

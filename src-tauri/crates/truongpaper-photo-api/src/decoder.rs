@@ -235,6 +235,68 @@ fn iccp_profile_len<R: BufRead + Seek>(
     }
 }
 
+/// Reflected CRC-32 table (IEEE polynomial, as PNG chunk CRCs use).
+const PNG_CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Whether the chunk at `type_abs` (length `chunk_len`) carries a valid
+/// PNG CRC over its type + data. The png decoder validates the CRC while
+/// reading a chunk and skips the ancillary parse entirely on a mismatch,
+/// so a bad-CRC first `iCCP`/`eXIf` never sets png's have-iccp/seen-exif
+/// state and a following good chunk is still inflated/cloned (and must be
+/// charged as a first chunk). Unreadable/truncated chunks count as
+/// invalid here: the caller charges them compressed-only and does not
+/// mark them seen.
+fn png_chunk_crc_valid<R: BufRead + Seek>(reader: &mut R, type_abs: u64, chunk_len: u64) -> bool {
+    if reader.seek(SeekFrom::Start(type_abs)).is_err() {
+        return false;
+    }
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let mut update = |crc: &mut u32, bytes: &[u8]| {
+        for &b in bytes {
+            let idx = ((*crc ^ u32::from(b)) & 0xFF) as usize;
+            *crc = PNG_CRC_TABLE[idx] ^ (*crc >> 8);
+        }
+    };
+    let mut ty = [0u8; 4];
+    if reader.read_exact(&mut ty).is_err() {
+        return false;
+    }
+    update(&mut crc, &ty);
+    let mut remaining = chunk_len;
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let want = (remaining.min(buf.len() as u64)) as usize;
+        if reader.read_exact(&mut buf[..want]).is_err() {
+            return false;
+        }
+        update(&mut crc, &buf[..want]);
+        remaining -= want as u64;
+    }
+    let mut stored = [0u8; 4];
+    if reader.read_exact(&mut stored).is_err() {
+        return false;
+    }
+    u32::from_be_bytes(stored) == crc ^ 0xFFFF_FFFF
+}
+
 /// Capacity a doubling-grown Vec holds for `len` bytes: the next power
 /// of two at/above the length (0 for empty) — the retention the png
 /// decoder's chunk/profile/string buffers actually keep, not their
@@ -576,6 +638,17 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                     if charge(&mut bound, png_growth_peak(chunk_len)) {
                         return MAX_DECODE_BYTES;
                     }
+                } else if !png_chunk_crc_valid(
+                    reader,
+                    start.saturating_add(rel).saturating_add(4),
+                    chunk_len,
+                ) {
+                    // Bad CRC: png skips the chunk pre-parse, so it never
+                    // sets have-iccp and charges compressed-only; a later
+                    // good-CRC iCCP is still the first and inflates.
+                    if charge(&mut bound, png_growth_peak(chunk_len)) {
+                        return MAX_DECODE_BYTES;
+                    }
                 } else {
                     seen_iccp = true;
                     let profile = iccp_profile_len(
@@ -651,7 +724,15 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 // cloned retained copy (exact length) + entry
                 // overhead. Duplicates are benignly rejected
                 // pre-clone: compressed growth peak only.
-                let extra = if seen_exif {
+                let extra = if seen_exif
+                    || !png_chunk_crc_valid(
+                        reader,
+                        start.saturating_add(rel).saturating_add(4),
+                        chunk_len,
+                    ) {
+                    // Duplicate or bad-CRC (png skips bad-CRC chunks
+                    // pre-parse, so they don't set seen-exif either):
+                    // compressed growth peak only.
                     png_growth_peak(chunk_len)
                 } else {
                     seen_exif = true;
@@ -2051,6 +2132,12 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     acc.header_rejected = true;
                 }
                 0xDA => {
+                    // SOS before any SOF: zune's header decode errors
+                    // (no frame recorded yet), so no dims from this walk
+                    // may be trusted — mirror the EOI-before-SOS arm.
+                    if !acc.saw_sos && acc.sof_marker.is_none() {
+                        acc.header_rejected = true;
+                    }
                     // First-scan component count (SOS payload byte 0):
                     // a baseline/extended frame whose first scan carries
                     // fewer components than the frame retains full-frame

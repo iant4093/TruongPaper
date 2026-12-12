@@ -585,6 +585,13 @@ describe('settings and displays additions', () => {
       const keep = screen.getByRole('button', { name: 'Keep playing' });
       expect(freeze.getAttribute('aria-pressed')).toBe('true');
       expect(keep.getAttribute('aria-pressed')).toBe('false');
+      // Round-30 #12: the legacy seed above is LOCAL-ONLY (setState) — the
+      // BACKEND settings must still hold the pre-seed value here, before
+      // any click. A render/effect that writes the effective value back
+      // on mount (normalizing 'switch_to_photo' eagerly) would pass the
+      // aria pins but fail this read; the write must wait for the click.
+      const backendBeforeClick = await invoke<{ batteryPolicy: string }>('settings_get');
+      expect(backendBeforeClick.batteryPolicy).toBe(before);
       // Drive the segmented control itself: Keep playing persists.
       await act(async () => { fireEvent.click(keep); });
       await vi.waitFor(() => expect(useAppStore.getState().settings!.batteryPolicy).toBe('continue_playing'));
@@ -678,5 +685,9 @@ describe('settings and displays additions', () => {
     expect(savedSettings.multiMonitorMode).toBe('span');
     const savedMonitors = await invoke<Array<{ monitorId: string; volume: number }>>('monitors_list');
     expect(savedMonitors.find((m) => m.monitorId === useAppStore.getState().monitors[0].monitorId)?.volume).toBe(0.25);
+    // Round-30 #15: the spanned PARTNER's backend volume also readbacks
+    // 0.25 after the flush (the optimistic local pin above would pass
+    // with a target-only backend write).
+    expect(savedMonitors.find((m) => m.monitorId === partner.monitorId)?.volume).toBe(0.25);
   });
 });

@@ -12,9 +12,14 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   // capture-after-append mutant) reads 0 where the natural value
   // belongs, and the fade pin below fails. Reveal's live read is only
   // faithful while the cover is temporarily neutralized
-  // (`style.display = 'none'`), hence the display check.
+  // (sheet `disabled` AND `style.display = 'none'`), hence both checks
+  // (round-30 #19) — display alone is not the load-bearing leg.
   let coverAppended = false;
-  const cover = { textContent: '', style: { display: '' }, remove: vi.fn(() => { coverAppended = false; }) };
+  // Round-30 #19: the fake cover carries a `disabled` field like the real
+  // <style> element — neutralizing a sheet is `disabled = true` on the
+  // element (display:none alone does NOT deactivate its sheet), so a
+  // display-only fake could not distinguish the load-bearing leg.
+  const cover = { textContent: '', style: { display: '' }, disabled: false, remove: vi.fn(() => { coverAppended = false; }) };
   const root = {
     append: vi.fn((el: unknown) => { if (el === cover) coverAppended = true; }),
     animate: vi.fn(() => ({})),
@@ -57,12 +62,22 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
     }
   }
   const matchMedia = vi.fn((_query: string) => ({ matches: opts.reducedMotion ?? false }));
+  // Round-30 #19: cover neutralization state observed DURING each live
+  // read — the fade pin below asserts the sheet was actually disabled
+  // (not merely display:none) while reveal read the computed opacity,
+  // and the throw-path pins assert `disabled` was restored afterwards.
+  const disabledDuringReads: boolean[] = [];
+  const displayDuringReads: string[] = [];
   const getComputedStyle = vi.fn((_el: unknown) => {
     if (opts.computedOpacityThrows) throw new Error('getComputedStyle unavailable');
+    disabledDuringReads.push(cover.disabled);
+    displayDuringReads.push(cover.style.display);
     // While the cover is appended and active the root computes to
     // opacity 0 (`:root { opacity: 0 !important; }`) — keyed on cover
-    // presence + neutralization state.
-    const covered = coverAppended && cover.style.display !== 'none';
+    // presence + neutralization state: the cover is neutralized only
+    // when BOTH display:none AND the sheet disabled are in effect (a
+    // real <style> stays in the cascade under display:none alone).
+    const covered = coverAppended && cover.style.display !== 'none' && !cover.disabled;
     return { opacity: covered ? '0' : (opts.computedOpacity ?? '1') };
   });
   // Queued (NOT synchronous) frame/timer clocks: the ready handshake is a
@@ -87,7 +102,7 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   const signalReady = win.__truongpaper_signal_ready as (() => void) | undefined;
   const stepRaf = () => { const cb = rafQueue.shift(); if (cb) cb(0); };
   const fireTimers = () => { for (const timer of timers.splice(0)) timer.cb(); };
-  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, readyHrefSets: () => hrefSets };
+  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, readyHrefSets: () => hrefSets };
 }
 
 it('round-26: normal load conceals IMMEDIATELY (cover appended before any reveal) as a <style> carrying the opacity CSS', () => {
@@ -136,6 +151,11 @@ it('round-22: a throwing reveal sequence does not latch — the retry dispatches
   // leaves the page uncovered at full opacity with no retry able to
   // restore the conceal, exactly as a premature remove would).
   expect(p.cover.style.display).toBe('block');
+  // Round-30 #19: the sheet was disabled during the live read, and the
+  // throw path restored `disabled` to its prior value (false) — a stuck
+  // `true` would leave a kept-alive cover node permanently inert.
+  expect(p.disabledDuringReads).toEqual([true]);
+  expect(p.cover.disabled).toBe(false);
   // Retry (the host's eval-with-retry): must run the whole reveal,
   // not return silently behind a latch set before the throw.
   p.reveal();
@@ -178,6 +198,9 @@ it('round-27: a throwing getComputedStyle at reveal does not remove the cover; t
   // twin of the remove-not-called assert — a mutant that removes the
   // restore would leave 'none' and the page visibly uncovered).
   expect(p.cover.style.display).toBe('block');
+  // Round-30 #19: `disabled` restored to its prior value after the
+  // throwing read too (not left stuck at the neutralizing `true`).
+  expect(p.cover.disabled).toBe(false);
   expect(p.dispatched).toEqual([]);
   expect(p.root.animate).not.toHaveBeenCalled();
   // Host retry once the platform read works again: full reveal, cover
@@ -330,7 +353,17 @@ it("round-25: reveal fade animates from 0 to the root's computed opacity with th
   // read with the cover neutralized, and a mutant reading under the
   // active cover (capture-after-append; reads this 0) fails the 0.42 pin.
   expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  // Round-30 #19: isolate the reveal's OWN live read — it must run with
+  // the sheet disabled (the load-bearing neutralization for a real
+  // <style>; display:none alone leaves the !important rule live).
+  p.disabledDuringReads.length = 0;
+  p.displayDuringReads.length = 0;
   p.reveal();
+  expect(p.disabledDuringReads).toEqual([true]);
+  expect(p.displayDuringReads).toEqual(['none']);
+  // After a successful reveal the sheet is restored to its prior
+  // (enabled) state before the cover node is removed.
+  expect(p.cover.disabled).toBe(false);
   expect(p.getComputedStyle).toHaveBeenCalledWith(p.root);
   expect(p.matchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)');
   expect(p.root.animate).toHaveBeenCalledTimes(1);
@@ -338,4 +371,24 @@ it("round-25: reveal fade animates from 0 to the root's computed opacity with th
     [{ opacity: 0 }, { opacity: '0.42' }],
     { id: 'truongpaper-reveal', duration: 180, easing: 'ease-out' },
   );
+});
+
+it('round-30 #19: a NON-DEFAULT prior cover disabled state is restored verbatim after a throwing reveal (not hardcoded enabled)', () => {
+  const p = page();
+  // Sentinel prior: sheet already disabled before reveal. The restore
+  // must reproduce THIS value — a mutant hardcoding `disabled = false`
+  // in the catch would pass the default-prior legs above but fail here.
+  p.cover.disabled = true;
+  p.cover.style.display = 'block';
+  p.root.animate.mockImplementationOnce(() => {
+    throw new TypeError('animate unavailable');
+  });
+  expect(() => p.reveal()).toThrow(/animate unavailable/);
+  expect(p.cover.disabled).toBe(true); // restored to PRIOR, not forced false
+  expect(p.cover.style.display).toBe('block');
+  expect(p.cover.remove).not.toHaveBeenCalled();
+  // Retry succeeds and removes the cover exactly once.
+  p.reveal();
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
 });

@@ -29,16 +29,37 @@ fn bump_quiet_filter_clear_generation() -> u64 {
     QUIET_FILTER_CLEAR_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-/// Removes only the quiet entries that existed at snapshot time *and* are
-/// still the same insertion (identical expiry `Instant`): an entry a refill
-/// inserted after the snapshot — same key re-inserted under the new budget,
-/// or a brand-new key — carries a different (or no snapshot) insertion and
-/// is legitimate, so the deferred clear must leave it alone even though its
-/// generation is still current.
+/// Deferred quiet-filter clear for one budget-change bump, generation-tagged
+/// by the refill that produced each entry: the deferred clear removes every
+/// entry whose refill *started before the bump* (the pre-bump generation)
+/// and preserves entries from refills that started after it.
+///
+/// Entries present in `snapshot` were inserted before the bump, so their
+/// refills started before it. When no refill was in flight at bump time, an
+/// entry inserted after the snapshot (same key re-inserted, or a brand-new
+/// key) came from a refill that acquired `refill_mutex` after the bump —
+/// a post-bump (new-budget) refill — and is legitimate, so only the
+/// snapshot insertions (identical expiry `Instant`) are removed. When a
+/// refill *was* in flight at bump time (`refill_mutex` held;
+/// `refill_in_flight_at_bump`), that refill started before the bump under
+/// the old budget, and its completion insert lands after the snapshot but
+/// before this deferred clear can acquire `refill_mutex` — indistinguishable
+/// from a post-snapshot insert by instant alone. Post-bump refills are
+/// serialized behind this deferred task (it holds `refill_mutex` while
+/// clearing), so every entry present now was inserted by a refill that
+/// started before the bump; clearing them all is the fail-safe direction
+/// (a wrongly cleared entry merely re-asks the API on the next refill,
+/// while a wrongly kept pre-bump entry quiets the filter for the whole
+/// quiet period despite the budget change).
 fn clear_snapshot_quiet_entries(
     quiet: &mut std::collections::HashMap<String, std::time::Instant>,
     snapshot: &std::collections::HashMap<String, std::time::Instant>,
+    refill_in_flight_at_bump: bool,
 ) {
+    if refill_in_flight_at_bump {
+        quiet.clear();
+        return;
+    }
     for (key, inserted) in snapshot {
         if quiet.get(key) == Some(inserted) {
             quiet.remove(key);
@@ -353,6 +374,13 @@ pub async fn settings_update(
                 // under the new budget — clearing the whole map in the
                 // deferred task would erase it even though the generation
                 // is still current.
+                // Was a refill already in flight when the bump landed? It
+                // started before the bump (old budget) and holds
+                // `refill_mutex` across its completion insert, so its entry
+                // lands after the snapshot below; the deferred clear tags
+                // it pre-bump generation and removes it (see
+                // `clear_snapshot_quiet_entries`).
+                let refill_in_flight_at_bump = photo.refill_mutex.try_lock().is_err();
                 let snapshot = photo.quiet_filters.lock().clone();
                 photo.quiet_filters.lock().clear();
                 let photo_state = (*photo).clone();
@@ -362,6 +390,7 @@ pub async fn settings_update(
                         clear_snapshot_quiet_entries(
                             &mut photo_state.quiet_filters.lock(),
                             &snapshot,
+                            refill_in_flight_at_bump,
                         );
                     }
                 });
@@ -442,7 +471,7 @@ mod tests {
             t0 + std::time::Duration::from_secs(5),
         );
         quiet.insert("new".to_string(), t0 + std::time::Duration::from_secs(7));
-        clear_snapshot_quiet_entries(&mut quiet, &snapshot);
+        clear_snapshot_quiet_entries(&mut quiet, &snapshot, false);
         assert!(!quiet.contains_key("old"), "bump-time insertion is cleared");
         assert_eq!(
             quiet.get("reinserted"),
@@ -450,6 +479,31 @@ mod tests {
             "post-bump reinsertion survives"
         );
         assert!(quiet.contains_key("new"), "post-bump insertion survives");
+    }
+
+    #[test]
+    fn deferred_quiet_clear_removes_in_flight_refill_insertions() {
+        let t0 = std::time::Instant::now();
+        let mut snapshot = std::collections::HashMap::new();
+        snapshot.insert("old".to_string(), t0);
+        snapshot.insert("reinserted".to_string(), t0);
+        let mut quiet = snapshot.clone();
+        // The refill in flight at bump time (started before the bump, under
+        // the old budget) completes after the snapshot + immediate clear and
+        // inserts its entry — a new key and a re-inserted key, both with
+        // fresh expiries the snapshot cannot match. They are pre-bump
+        // generation and must not let the quiet filter persist despite the
+        // budget change.
+        quiet.insert(
+            "reinserted".to_string(),
+            t0 + std::time::Duration::from_secs(5),
+        );
+        quiet.insert("new".to_string(), t0 + std::time::Duration::from_secs(7));
+        clear_snapshot_quiet_entries(&mut quiet, &snapshot, true);
+        assert!(
+            quiet.is_empty(),
+            "pre-bump in-flight refill insertions are cleared, got {quiet:?}"
+        );
     }
 
     #[test]

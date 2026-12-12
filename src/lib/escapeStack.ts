@@ -282,24 +282,24 @@ export const pushEscapeLayer = (anchor?: Element | null): symbol => {
   // push lands above them), and incomparable/anchorless pairs keep seq
   // order (they stay below this newest token).
   if (anchor) {
+    // Earliest-index slotting over BOTH criteria in a single bottom-up pass:
+    // insert below the first existing layer that either (a) is same-turn and
+    // follows this anchor in tree order, or (b) is composed-CONTAINED by
+    // this anchor (the cross-turn ancestor hedge: a drawer opening around
+    // an already-open descendant modal slots below that descendant — tree
+    // ancestry outranks push chronology for containment). Running (a) to
+    // completion first returned before (b) could claim an EARLIER index, so
+    // an older contained descendant below a newer same-turn layer was
+    // wrongly left above this token.
     for (let i = 0; i < layers.length; i += 1) {
       const t = layers[i];
-      if ((layerSeqByToken.get(t) ?? 0) <= turnStartSeq) continue;
       const existingAnchor = layerAnchorByToken.get(t) ?? null;
-      if (!existingAnchor) continue;
-      if (compareTreeOrder(anchor, existingAnchor) < 0) {
+      if (!existingAnchor || existingAnchor === anchor) continue;
+      const sameTurn = (layerSeqByToken.get(t) ?? 0) > turnStartSeq;
+      if (sameTurn && compareTreeOrder(anchor, existingAnchor) < 0) {
         layers.splice(i, 0, token);
         return token;
       }
-    }
-    // Cross-turn ancestor hedge: an anchor that COMPOSED-CONTAINS an older
-    // layer's anchor (a drawer opening around an already-open descendant
-    // modal) still slots below that descendant — tree ancestry outranks
-    // push chronology for containment, while non-ancestor older layers
-    // keep their chronological position below this newest token.
-    for (let i = 0; i < layers.length; i += 1) {
-      const existingAnchor = layerAnchorByToken.get(layers[i]) ?? null;
-      if (!existingAnchor || existingAnchor === anchor) continue;
       if (composedContainsEl(anchor, existingAnchor)) {
         layers.splice(i, 0, token);
         return token;

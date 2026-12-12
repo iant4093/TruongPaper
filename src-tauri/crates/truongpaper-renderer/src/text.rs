@@ -419,33 +419,64 @@ pub fn text_px_scale<F: Font>(font: &F, pointsize: f32) -> f32 {
 // there, long before any raster budget existed; the precheck walks
 // only headers and charges the estimate without executing it.
 // Shared per-face precheck verdicts, keyed by (face buffer pointer,
-// buffer length, glyph id): persisted in thread-local storage
-// across `FontMetrics` instances so a fresh instance per text layer
-// (or per frame) does not re-materialize the CFF1 CharStrings INDEX
-// and 64K charset map — and re-simulate the expansion — for every
-// distinct character. The buffer behind the key is owned by the
-// caller's font (`Arc<FontVec>` in the renderer, leaked statics for
-// fallbacks), so the pointer identity is the face identity for as
-// long as that font lives; the bounded cache evicts arbitrarily
-// past `MAX_METRICS_GLYPH_CACHE` entries.
+// buffer length, contents hash, glyph id): persisted in thread-local
+// storage across `FontMetrics` instances so a fresh instance per text
+// layer (or per frame) does not re-materialize the CFF1 CharStrings
+// INDEX and 64K charset map — and re-simulate the expansion — for every
+// distinct character. Pointer+length alone was NOT an allocation-valid
+// identity: a freed font's address reused by a different same-length
+// font inherited the stale verdicts. The contents hash (and the
+// directory hash for the ranges cache) bounds retention by the existing
+// bounded-cache eviction past `MAX_METRICS_GLYPH_CACHE` entries.
 thread_local! {
-    static FACE_GVAR_PRECHECK_CACHE: std::cell::RefCell<HashMap<(usize, usize, u32), bool>> =
+    /// Keyed by (buffer pointer, buffer length, contents hash, glyph
+    /// id): pointer+length alone outlived the allocation — a
+    // different same-length font allocated at a reused address
+    // inherited the previous font's verdicts. The contents hash makes
+    // the key an allocation-valid identity (same bytes ⇒ same verdict;
+    // different bytes at a reused address miss and recompute).
+    static FACE_GVAR_PRECHECK_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64, u32), bool>> =
         std::cell::RefCell::new(HashMap::new());
     /// Per-face `gvar` table ranges (one directory scan per face
     /// identity), so the cheap tuple gate below stays cheap per glyph.
+    /// Keyed by (pointer, length, directory hash): the ranges are a
+    /// pure function of the sfnt directory bytes, so a reused address
+    /// with a different directory misses instead of serving the old
+    /// font's ranges, while an identical directory (same ranges)
+    /// legitimately hits.
     static FACE_GVAR_TABLES_CACHE: std::cell::RefCell<
-        HashMap<(usize, usize), Rc<Vec<(usize, usize)>>>,
+        HashMap<(usize, usize, u64), Rc<Vec<(usize, usize)>>>,
     > = std::cell::RefCell::new(HashMap::new());
 }
 
-/// `gvar` table ranges `(offset, len)` of every face in `data`
-/// (TTC containers contribute each face), directory-scan memoised
-/// per face-buffer identity.
-fn gvar_table_ranges(data: &[u8]) -> Rc<Vec<(usize, usize)>> {
-    let key = (data.as_ptr() as usize, data.len());
-    if let Some(hit) = FACE_GVAR_TABLES_CACHE.with(|c| c.borrow().get(&key).cloned()) {
-        return hit;
+/// FNV-1a update over 8-byte chunks (fast enough to hash a whole face
+/// per distinct glyph the precheck sees, which the per-instance
+/// advance cache already bounds to once per distinct char).
+fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        *h ^= u64::from_le_bytes(c.try_into().unwrap_or([0; 8]));
+        *h = h.wrapping_mul(PRIME);
     }
+    for &b in chunks.remainder() {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(PRIME);
+    }
+}
+
+/// Whole-buffer contents hash: the identity component that keeps a
+/// thread-local cache key valid after the buffer at a reused address
+/// has been freed and a different same-length font allocated there.
+fn font_contents_hash(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut h, &(data.len() as u64).to_le_bytes());
+    fnv1a_update(&mut h, data);
+    h
+}
+
+/// Face base offsets in `data` (TTC containers contribute each face).
+fn font_face_bases(data: &[u8]) -> Vec<usize> {
     let mut bases: Vec<usize> = Vec::new();
     if data.get(..4) == Some(b"ttcf".as_slice()) {
         let num_faces = sfnt_be_u32(data, 8).unwrap_or(0).min(64) as usize;
@@ -463,6 +494,47 @@ fn gvar_table_ranges(data: &[u8]) -> Rc<Vec<(usize, usize)>> {
     } else {
         bases.push(0);
     }
+    bases
+}
+
+/// Hash of exactly the bytes the `gvar` range scan reads: each face's
+/// base offset and its table-directory records (tag/offset/length).
+fn font_dir_hash(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut h, &(data.len() as u64).to_le_bytes());
+    let bases = font_face_bases(data);
+    fnv1a_update(&mut h, &(bases.len() as u64).to_le_bytes());
+    for &base in &bases {
+        fnv1a_update(&mut h, &(base as u64).to_le_bytes());
+        match sfnt_be_u16(data, base + 4) {
+            Some(num_tables) => {
+                fnv1a_update(&mut h, &u64::from(num_tables).to_le_bytes());
+                for rec in 0..num_tables as usize {
+                    let at = base + 12 + rec * 16;
+                    match data.get(at..at + 16) {
+                        Some(record) => fnv1a_update(&mut h, record),
+                        None => {
+                            fnv1a_update(&mut h, &[0xff]);
+                            fnv1a_update(&mut h, &(at as u64).to_le_bytes());
+                        }
+                    }
+                }
+            }
+            None => fnv1a_update(&mut h, &[0xfe]),
+        }
+    }
+    h
+}
+
+/// `gvar` table ranges `(offset, len)` of every face in `data`
+/// (TTC containers contribute each face), directory-scan memoised
+/// per face-buffer identity.
+fn gvar_table_ranges(data: &[u8]) -> Rc<Vec<(usize, usize)>> {
+    let key = (data.as_ptr() as usize, data.len(), font_dir_hash(data));
+    if let Some(hit) = FACE_GVAR_TABLES_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let bases = font_face_bases(data);
     let mut ranges = Vec::new();
     for base in bases {
         let Some(num_tables) = sfnt_be_u16(data, base + 4) else {
@@ -518,7 +590,12 @@ fn glyph_gvar_work_over_budget<F: Font>(font: &F, glyph_id: u32) -> bool {
     if data.is_empty() {
         return false;
     }
-    let key = (data.as_ptr() as usize, data.len(), glyph_id);
+    let key = (
+        data.as_ptr() as usize,
+        data.len(),
+        font_contents_hash(data),
+        glyph_id,
+    );
     if let Some(verdict) = FACE_GVAR_PRECHECK_CACHE.with(|c| c.borrow().get(&key).copied()) {
         return verdict;
     }
@@ -5830,5 +5907,26 @@ mod tests {
         let bmp = TextBitmap::blank(16384, 16384);
         assert!(u64::from(bmp.width) * u64::from(bmp.height) <= MAX_TEXT_BITMAP_PIXELS);
         assert_eq!(bmp.rgba.len(), bmp.width as usize * bmp.height as usize * 4);
+    }
+
+    #[test]
+    fn round30_gvar_cache_identity_hashes_contents_and_directory() {
+        // (18) The thread-local gvar caches key on contents/directory
+        // hashes, so a different same-length font at a reused address
+        // cannot inherit stale verdicts/ranges by pointer+length.
+        let a = vec![7u8; 1024];
+        let mut b = a.clone();
+        b[512] = 9;
+        assert_ne!(font_contents_hash(&a), font_contents_hash(&b));
+        assert_eq!(font_contents_hash(&a), font_contents_hash(&a.clone()));
+        // Directory hash covers the sfnt records the range scan reads.
+        let mut dir = vec![0u8; 64];
+        dir[4..6].copy_from_slice(&1u16.to_be_bytes()); // numTables = 1
+        dir[12..16].copy_from_slice(b"gvar");
+        dir[20..24].copy_from_slice(&32u32.to_be_bytes()); // record offset
+        let mut dir2 = dir.clone();
+        dir2[23] = 48; // different gvar offset -> different ranges
+        assert_ne!(font_dir_hash(&dir), font_dir_hash(&dir2));
+        assert_eq!(font_dir_hash(&dir), font_dir_hash(&dir.clone()));
     }
 }

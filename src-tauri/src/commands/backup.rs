@@ -152,10 +152,22 @@ fn save_pending_wallpaper_customizations(
 /// leaves the pending record unsaved, so a later call reapplies the same
 /// writes (favorite/property/adjustment sets and preset
 /// `INSERT OR IGNORE`s are all repeatable).
+#[allow(dead_code)] // tests use the count-only form; production callers use `_with_sources`
 pub(crate) fn apply_pending_wallpaper_customizations(conn: &Connection) -> Result<usize, String> {
+    Ok(apply_pending_wallpaper_customizations_with_sources(conn)?.0)
+}
+
+/// Like [`apply_pending_wallpaper_customizations`], additionally returning
+/// the monitor sources materialized by this pass (persisted now that their
+/// wallpaper exists), so callers with a live host can apply them to the
+/// displays instead of leaving the persisted change unshown (the rotation
+/// scheduler never rotates a static Workshop source onto the display).
+pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
+    conn: &Connection,
+) -> Result<(usize, Vec<(String, WallpaperSource)>), String> {
     let mut pending = load_pending_wallpaper_customizations(conn)?;
     if pending.wallpapers.is_empty() && pending.monitor_sources.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let existing: BTreeSet<String> = db::list_wallpapers(conn)?
         .into_iter()
@@ -262,6 +274,7 @@ pub(crate) fn apply_pending_wallpaper_customizations(conn: &Connection) -> Resul
         }
         applied += 1;
     }
+    let mut materialized_sources: Vec<(String, WallpaperSource)> = Vec::new();
     let ready_monitors: Vec<String> = pending.monitor_sources.keys().cloned().collect();
     for monitor_id in ready_monitors {
         let Some(entry) = pending.monitor_sources.get(&monitor_id).cloned() else {
@@ -283,12 +296,97 @@ pub(crate) fn apply_pending_wallpaper_customizations(conn: &Connection) -> Resul
             continue;
         }
         db::set_monitor_source(conn, &monitor_id, &entry.source)?;
+        materialized_sources.push((monitor_id.clone(), entry.source.clone()));
         applied += 1;
     }
     if changed {
         save_pending_wallpaper_customizations(conn, &pending)?;
     }
-    Ok(applied)
+    Ok((applied, materialized_sources))
+}
+
+/// Monitor sources materialized by sync/import paths that run without an
+/// `AppHandle` (conn-only upserts): queued here and live-applied by the next
+/// listing/import completion that has one
+/// ([`drain_pending_monitor_refresh`]), instead of staying persisted-but-
+/// unshown until the next launch restore.
+static PENDING_MONITOR_REFRESH: std::sync::Mutex<Vec<(String, WallpaperSource)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn queue_pending_monitor_refresh(sources: Vec<(String, WallpaperSource)>) {
+    if sources.is_empty() {
+        return;
+    }
+    if let Ok(mut queue) = PENDING_MONITOR_REFRESH.lock() {
+        queue.extend(sources);
+    }
+}
+
+/// Live-applies queued (and `extra`) materialized monitor sources whose
+/// persisted source is not what the monitor currently shows: under the
+/// monitor's apply lock, rechecks the persisted source is still the
+/// materialized one (a newer user choice wins), the display is connected
+/// and not span-shadowed, then applies through the host apply path. The
+/// rotation scheduler alone never shows a newly persisted static Workshop
+/// source, so without this the display keeps the old wallpaper indefinitely.
+pub(crate) async fn drain_pending_monitor_refresh(
+    app: &AppHandle,
+    state: &AppState,
+    extra: &[(String, WallpaperSource)],
+) {
+    let mut queued = PENDING_MONITOR_REFRESH
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default();
+    queued.extend(extra.iter().cloned());
+    if queued.is_empty() {
+        return;
+    }
+    // Last source per monitor wins (a monitor materialized twice applies once).
+    let mut by_monitor: BTreeMap<String, WallpaperSource> = BTreeMap::new();
+    for (monitor_id, source) in queued {
+        by_monitor.insert(monitor_id, source);
+    }
+    let sources: Vec<(String, WallpaperSource)> = by_monitor.into_iter().collect();
+    let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() else {
+        // No photo service (early startup/tests): the sources stay persisted
+        // and restore on launch/reconnect.
+        return;
+    };
+    for (monitor_id, source) in &sources {
+        if crate::commands::updater::updater_shutdown_requested() {
+            break;
+        }
+        if !crate::commands::monitor::live_monitors(app)
+            .iter()
+            .any(|m| m.id == *monitor_id)
+        {
+            continue;
+        }
+        let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
+        let still_persisted = db::monitor_sources(&state.db.lock())
+            .map(|sources| sources.get(monitor_id) == Some(source))
+            .unwrap_or(false);
+        if !still_persisted {
+            continue;
+        }
+        if state
+            .host
+            .monitor(monitor_id)
+            .is_some_and(|rt| rt.source == *source)
+        {
+            continue;
+        }
+        if state.host.routed_entry_id(monitor_id) != *monitor_id {
+            continue;
+        }
+        match crate::commands::monitor::apply_source(app, state, &photo, monitor_id, source).await {
+            Ok(()) => crate::scheduler::note_manual_rotation(Some(monitor_id), true),
+            Err(err) => tracing::warn!(
+                "backup: materialized source for {monitor_id} is persisted but was not shown ({err}); it applies on the next restore"
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -470,6 +568,68 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
         let presets = list_presets(conn, &id)?;
         if !presets.is_empty() {
             backup.wallpaper_presets.insert(id, presets);
+        }
+    }
+    // Deferred customizations for wallpapers not yet downloaded on this
+    // machine exist only in the pending record: union them into the export
+    // (like the pending photo favorites above), or a re-export before the
+    // download lands would lose them permanently. Live rows/values already
+    // exported win per field; pending entries fill only the gaps (plus
+    // pending monitor sources for monitors with no live exported source).
+    let pending_customizations = load_pending_wallpaper_customizations(conn)?;
+    if !pending_customizations.wallpapers.is_empty()
+        || !pending_customizations.monitor_sources.is_empty()
+    {
+        let known_ids: BTreeSet<String> = backup
+            .library_index
+            .iter()
+            .map(|entry| entry.wallpaper_id.clone())
+            .collect();
+        let mut favorite_ids: BTreeSet<String> = backup.favorites.iter().cloned().collect();
+        for (id, entry) in &pending_customizations.wallpapers {
+            if entry.favorite && favorite_ids.insert(id.clone()) {
+                backup.favorites.push(id.clone());
+            }
+            if let Some(props) = &entry.properties {
+                if !props.is_empty() {
+                    backup
+                        .wallpaper_properties
+                        .entry(id.clone())
+                        .or_insert_with(|| props.clone());
+                }
+            }
+            if let Some(adj) = &entry.adjustments {
+                backup
+                    .wallpaper_adjustments
+                    .entry(id.clone())
+                    .or_insert_with(|| adj.clone());
+            }
+            if !entry.presets.is_empty() {
+                backup
+                    .wallpaper_presets
+                    .entry(id.clone())
+                    .or_insert_with(|| entry.presets.clone());
+            }
+            if !known_ids.contains(id) {
+                // No live row (title unknown — the index entry's title is
+                // not read on import; the workshop id is recovered from the
+                // deterministic `workshop:<id>` key) so a later import can
+                // still offer the missing download.
+                backup.library_index.push(LibraryIndexEntry {
+                    wallpaper_id: id.clone(),
+                    title: String::new(),
+                    workshop_id: id
+                        .strip_prefix("workshop:")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                });
+            }
+        }
+        for (monitor_id, pending_source) in &pending_customizations.monitor_sources {
+            backup
+                .monitor_sources
+                .entry(monitor_id.clone())
+                .or_insert_with(|| pending_source.source.clone());
         }
     }
     Ok(backup)
@@ -668,7 +828,7 @@ pub fn apply_backup(
     // First consume any pending record from an earlier import whose
     // wallpapers have since arrived — this import's direct applies below
     // then correctly overwrite them with the newer backup's values.
-    apply_pending_wallpaper_customizations(conn)?;
+    let (_, earlier_materialized) = apply_pending_wallpaper_customizations_with_sources(conn)?;
     let mut deferred_favorites: BTreeSet<String> = BTreeSet::new();
     let mut deferred_properties: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let mut deferred_adjustments: BTreeMap<String, UniversalAdjustments> = BTreeMap::new();
@@ -919,7 +1079,16 @@ pub fn apply_backup(
             // Defer raw (validation/caps re-run at reapply time); first
             // trimmed entry wins, total deferred presets capped.
             if !id.is_empty() && !deferred_presets.contains_key(id) {
-                if deferred_presets_total + presets.len() > MAX_IMPORT_PRESETS_TOTAL {
+                // Cap distinct pending *wallpapers*, not just preset count:
+                // an empty preset list costs zero toward the total-presets
+                // cap, so counting presets alone let ~1e6 empty entries in
+                // as distinct pending wallpapers. Each new distinct entry
+                // counts 1 toward MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+                // (like the other deferred collections) in addition to the
+                // total-presets cap.
+                if deferred_presets.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+                    || deferred_presets_total + presets.len() > MAX_IMPORT_PRESETS_TOTAL
+                {
                     deferred_truncated = true;
                 } else {
                     deferred_presets_total += presets.len();
@@ -1111,10 +1280,16 @@ pub fn apply_backup(
         if monitor_id.is_empty() || monitor_id.len() > 256 {
             continue;
         }
+        // First trimmed monitor wins across both paths: a valid twin sorted
+        // after a deferred entry for the same monitor must not apply (the
+        // deferred record would later materialize over it — "second wins").
+        if seen_deferred_monitors.contains(monitor_id) {
+            continue;
+        }
         if !seen_monitors.insert(monitor_id.to_string()) {
             continue;
         }
-        if applied_sources.len() >= MAX_IMPORT_SOURCES {
+        if applied_sources.len() + deferred_monitor_sources.len() >= MAX_IMPORT_SOURCES {
             sources_truncated = true;
             break;
         }
@@ -1355,26 +1530,81 @@ pub fn apply_backup(
         || !deferred_monitor_sources.is_empty()
     {
         let mut pending = load_pending_wallpaper_customizations(conn)?;
+        // Enforce MAX_PENDING_WALLPAPER_CUSTOMIZATIONS on the merged record:
+        // each deferred collection is capped separately above, so their
+        // union (plus any loaded record) could exceed the distinct-wallpaper
+        // cap. Updates to existing ids never grow the record; inserts of new
+        // ids beyond the cap are dropped (deterministic iteration order).
+        let mut merge_truncated = false;
         for id in &deferred_favorites {
-            pending.wallpapers.entry(id.clone()).or_default().favorite = true;
+            if pending.wallpapers.contains_key(id)
+                || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+            {
+                pending.wallpapers.entry(id.clone()).or_default().favorite = true;
+            } else {
+                merge_truncated = true;
+            }
         }
         for (id, props) in &deferred_properties {
-            pending.wallpapers.entry(id.clone()).or_default().properties = Some(props.clone());
+            if pending.wallpapers.contains_key(id)
+                || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+            {
+                pending.wallpapers.entry(id.clone()).or_default().properties = Some(props.clone());
+            } else {
+                merge_truncated = true;
+            }
         }
         for (id, adj) in &deferred_adjustments {
-            pending
-                .wallpapers
-                .entry(id.clone())
-                .or_default()
-                .adjustments = Some(adj.clone());
+            if pending.wallpapers.contains_key(id)
+                || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+            {
+                pending
+                    .wallpapers
+                    .entry(id.clone())
+                    .or_default()
+                    .adjustments = Some(adj.clone());
+            } else {
+                merge_truncated = true;
+            }
         }
         for (id, presets) in &deferred_presets {
-            pending.wallpapers.entry(id.clone()).or_default().presets = presets.clone();
+            if pending.wallpapers.contains_key(id)
+                || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+            {
+                pending.wallpapers.entry(id.clone()).or_default().presets = presets.clone();
+            } else {
+                merge_truncated = true;
+            }
         }
         for (monitor_id, source) in &deferred_monitor_sources {
-            pending
-                .monitor_sources
-                .insert(monitor_id.clone(), source.clone());
+            if pending.monitor_sources.contains_key(monitor_id)
+                || pending.monitor_sources.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+            {
+                pending
+                    .monitor_sources
+                    .insert(monitor_id.clone(), source.clone());
+            } else {
+                merge_truncated = true;
+            }
+        }
+        // A loaded record already over the cap (written before this check)
+        // is trimmed deterministically (greatest keys dropped first).
+        while pending.wallpapers.len() > MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
+            let Some(last) = pending.wallpapers.keys().next_back().cloned() else {
+                break;
+            };
+            pending.wallpapers.remove(&last);
+            merge_truncated = true;
+        }
+        while pending.monitor_sources.len() > MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
+            let Some(last) = pending.monitor_sources.keys().next_back().cloned() else {
+                break;
+            };
+            pending.monitor_sources.remove(&last);
+            merge_truncated = true;
+        }
+        if merge_truncated {
+            deferred_truncated = true;
         }
         save_pending_wallpaper_customizations(conn, &pending)?;
     }
@@ -1385,7 +1615,19 @@ pub fn apply_backup(
              importing the first {MAX_PENDING_WALLPAPER_CUSTOMIZATIONS}"
         );
     }
-    Ok((summary, applied_sources))
+    // Earlier pending sources materialized at the top join this import's
+    // refresh set (directly applied sources for the same monitor win — the
+    // refresh loop would report the overwritten earlier one superseded).
+    let applied_monitors: BTreeSet<&str> = applied_sources
+        .iter()
+        .map(|(monitor_id, _)| monitor_id.as_str())
+        .collect();
+    let mut all_sources: Vec<(String, WallpaperSource)> = earlier_materialized
+        .into_iter()
+        .filter(|(monitor_id, _)| !applied_monitors.contains(monitor_id.as_str()))
+        .collect();
+    all_sources.extend(applied_sources);
+    Ok((summary, all_sources))
 }
 
 /// [`truongpaper_core::restore_favorites`] that can join a caller's transaction.

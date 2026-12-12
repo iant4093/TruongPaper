@@ -2002,10 +2002,13 @@ pub fn vp8l_meta_group_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option
 /// the same derivation photo-api's decoder prescan uses, with the same
 /// 512 MiB ceiling. `None` only on a malformed chunk header (the caller
 /// then charges the compressed length only). An INFLATE error returns the
-/// bytes counted SO FAR: fdeflate allocates the inflated Vec as it goes
-/// (a corrupt-Adler stream still allocates the full inflated profile
-/// before the png decoder swallows the error), so the partial count is a
-/// lower bound on an allocation already made.
+/// bytes counted SO FAR plus one read-buffer allowance: fdeflate
+/// allocates the inflated Vec as it goes (a corrupt-Adler stream still
+/// allocates the full inflated profile before the png decoder swallows
+/// the error), so the partial count is a lower bound on an allocation
+/// already made — but the failing call's own output (up to this
+/// function's 64 KiB read buffer, discarded uncounted) can exceed it,
+/// so 64 KiB is added on the error path rather than undercharging.
 fn embedded_iccp_profile_len(chunk_data: &[u8]) -> Option<u64> {
     use std::io::Read as _;
     const CAP: u64 = 512 * 1024 * 1024;
@@ -2033,7 +2036,7 @@ fn embedded_iccp_profile_len(chunk_data: &[u8]) -> Option<u64> {
                     return Some(CAP);
                 }
             }
-            Err(_) => return Some(total),
+            Err(_) => return Some(total.saturating_add(64 * 1024)),
         }
     }
 }
@@ -2158,6 +2161,78 @@ impl OverwrittenCharge {
     }
 }
 
+/// Per-component zune-jpeg scratch retained through decode, ported from
+/// photo-api's `jpeg_scratch_bytes` (mirroring `Components::
+/// setup_upsample_scanline` + the per-scan `raw_coeff` allocation + the
+/// shared upsampler scratch space, all `i16`): `raw_coeff` is
+/// `width_stride * vs * 8` samples, `row`/`row_up` are
+/// `width_stride * vs` each, `first_row_upsample_dest` is
+/// `vs * width_stride * ratio`, and `upsample_dest` is
+/// `width_stride * ratio * fix * 8`, the last four only for subsampled
+/// frames; `width_stride` is `hs * ceil(w / (8*h_max)) * 8` and `ratio`
+/// is `(h_max/hs) * (v_max/vs)`. A zero sampling nibble is malformed:
+/// fail closed at the cap.
+fn embedded_jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)]) -> u64 {
+    const CAP: u64 = 512 * 1024 * 1024;
+    if sampling.is_empty() {
+        return 0;
+    }
+    let h_max = sampling.iter().map(|c| c.0).max().unwrap_or(0);
+    let v_max = sampling.iter().map(|c| c.1).max().unwrap_or(0);
+    if h_max == 0 || v_max == 0 {
+        return CAP;
+    }
+    let mcus_x = u64::from(w).div_ceil(8 * u64::from(h_max));
+    let interleaved = h_max != 1 || v_max != 1;
+    // zune's annoying-bug correction trigger: luma (first component)
+    // sampled 2x in either direction.
+    let luma_gt_1 = sampling[0].0 == 2 || sampling[0].1 == 2;
+    let mut total = 0u64;
+    let mut max_stride = 0u64;
+    for (idx, &(hs, vs)) in sampling.iter().enumerate() {
+        if hs == 0 || vs == 0 {
+            return CAP;
+        }
+        let width_stride = u64::from(hs).saturating_mul(mcus_x).saturating_mul(8);
+        max_stride = max_stride.max(width_stride);
+        let (hs, vs) = (u64::from(hs), u64::from(vs));
+        // raw_coeff: one MCU row of i16 coefficients.
+        total = total.saturating_add(width_stride.saturating_mul(vs).saturating_mul(8 * 2));
+        if interleaved {
+            let ratio = (u64::from(h_max) / hs).saturating_mul(u64::from(v_max) / vs);
+            let fix = if idx > 0 && luma_gt_1 && (hs != 1 || vs != 1) {
+                2
+            } else {
+                1
+            };
+            // row + row_up (previous-row carry).
+            total = total.saturating_add(width_stride.saturating_mul(vs).saturating_mul(2 * 2));
+            // first_row_upsample_dest.
+            total = total.saturating_add(
+                width_stride
+                    .saturating_mul(vs)
+                    .saturating_mul(ratio)
+                    .saturating_mul(2),
+            );
+            // upsample_dest.
+            total = total.saturating_add(
+                width_stride
+                    .saturating_mul(ratio)
+                    .saturating_mul(fix)
+                    .saturating_mul(8 * 2),
+            );
+        }
+        if total >= CAP {
+            return CAP;
+        }
+    }
+    if interleaved {
+        // Shared upsampler scratch space (one buffer, widest stride).
+        total = total.saturating_add(max_stride.saturating_mul(8 * 2));
+    }
+    total.min(CAP)
+}
+
 fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     const CAP: u64 = 512 * 1024 * 1024;
     const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
@@ -2171,6 +2246,7 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     let mut mpf_charge = OverwrittenCharge::default();
     let mut iptc_charge = OverwrittenCharge::default();
     let mut coeff_bytes: u64 = 0;
+    let mut scratch_bytes: u64 = 0;
     let mut finished = false;
     // First real SOF0/SOF1/SOF2: marker, component count, sampling, dims.
     let mut sof_marker: Option<u8> = None;
@@ -2358,26 +2434,54 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
             }
             _ => {}
         }
-        if matches!(marker, 0xC0 | 0xC1 | 0xC2) && sof_marker.is_none() {
+        if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+            // Validate the recorded frame the way zune's frame-header
+            // parse does (mirroring photo-api's prescan): precision 8,
+            // nonzero dims, 1 or 3-4 components (a 2-component frame —
+            // or >4 — is rejected by zune and must never reach its
+            // components[2] indexing), seg_len == 8 + 3*ncomp, sampling
+            // hs in {1,2,4}, vs in 1..=4, quant table < 4, and no second
+            // SOF. Any failure fails the bound closed at the cap.
+            if sof_marker.is_some() || payload_len < 6 {
+                return CAP;
+            }
             sof_marker = Some(marker);
-            if payload_len >= 6 {
-                if let Some(sof) = raw.get(payload_start..payload_start + 6) {
-                    let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
-                    let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
-                    sof_dims = (width, height);
-                    sof_num_components = sof[5] as usize;
-                    let want = (sof_num_components * 3).min(payload_len.saturating_sub(6));
-                    if let Some(comps) = raw.get(payload_start + 6..payload_start + 6 + want) {
-                        sof_sampling = comps
-                            .chunks_exact(3)
-                            .map(|c| (u32::from(c[1] >> 4), u32::from(c[1] & 0x0F)))
-                            .collect();
-                    }
-                    if marker == 0xC2 {
-                        coeff_bytes =
-                            embedded_progressive_coeff_bytes(width, height, &sof_sampling);
-                    }
-                }
+            let Some(sof) = raw.get(payload_start..payload_start + 6) else {
+                return CAP;
+            };
+            let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
+            let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+            let num_components = sof[5] as usize;
+            let header_valid = sof[0] == 8
+                && width > 0
+                && height > 0
+                && (num_components == 1 || (3..=4).contains(&num_components))
+                && seg_len == 8 + 3 * num_components as u64;
+            if !header_valid {
+                return CAP;
+            }
+            let want = num_components * 3;
+            let Some(comps) = raw.get(payload_start + 6..payload_start + 6 + want) else {
+                return CAP;
+            };
+            let sampling: Vec<(u32, u32)> = comps
+                .chunks_exact(3)
+                .map(|c| (u32::from(c[1] >> 4), u32::from(c[1] & 0x0F)))
+                .collect();
+            let comps_valid = comps.chunks_exact(3).all(|c| {
+                let hs = u32::from(c[1] >> 4);
+                let vs = u32::from(c[1] & 0x0F);
+                matches!(hs, 1 | 2 | 4) && (1..=4).contains(&vs) && c[2] < 4
+            });
+            if !comps_valid {
+                return CAP;
+            }
+            sof_dims = (width, height);
+            sof_num_components = num_components;
+            sof_sampling = sampling;
+            scratch_bytes = embedded_jpeg_scratch_bytes(width, &sof_sampling);
+            if marker == 0xC2 {
+                coeff_bytes = embedded_progressive_coeff_bytes(width, height, &sof_sampling);
             }
         }
         if payload_end > raw.len() {
@@ -2409,6 +2513,7 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
         .saturating_add(header_metadata)
         .saturating_add(overwritten_total)
         .saturating_add(coeff_bytes)
+        .saturating_add(scratch_bytes)
         .min(CAP)
 }
 
@@ -3878,6 +3983,8 @@ mod tests {
             out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
             out.extend_from_slice(payload);
         }
+        // zune per-component scratch for the 800x800 4:2:0 frames below.
+        let scratch_800 = embedded_jpeg_scratch_bytes(800, &[(2, 2), (1, 1), (1, 1)]);
         // JPEG: whole-input copy only (an unknown APP0 segment, one
         // SOS, entropy, EOI).
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
@@ -3903,7 +4010,7 @@ mod tests {
         prog.extend_from_slice(&[0x11, 0xFF, 0x00, 0xFF, 0xD9]);
         assert_eq!(
             embedded_retained_bound(&prog),
-            prog.len() as u64 + 500 + 15_000 * 128
+            prog.len() as u64 + 500 + 15_000 * 128 + scratch_800
         );
         // Inter-scan APP2 ICC after the first SOS (entropy incl. an
         // RSTn between): retained like a header copy.
@@ -3926,7 +4033,7 @@ mod tests {
         // ICC data charged at alloc-rounded capacity (640 -> 1024) + 32 B slot.
         assert_eq!(
             embedded_retained_bound(&prog2),
-            prog2.len() as u64 + 1024 + 32 + 15_000 * 128
+            prog2.len() as u64 + 1024 + 32 + 15_000 * 128 + scratch_800
         );
         // GIF: direct non-interlaced frame charges whole-frame indexed
         // staging (1 B/px) plus XMP (11+21) and ICC (30) extension bytes.
@@ -4005,7 +4112,7 @@ mod tests {
         junky.extend_from_slice(&[0x11, 0xFF, 0xD9]);
         assert_eq!(
             embedded_retained_bound(&junky),
-            junky.len() as u64 + 2048 + 32 + 15_000 * 128
+            junky.len() as u64 + 2048 + 32 + 15_000 * 128 + scratch_800
         );
         // RST marker is LENGTH-skipped (zune UNKNOWN arm): a planted FFDA
         // inside its payload must not end the walk before the APP2 copy.
@@ -4033,7 +4140,7 @@ mod tests {
         fake.extend_from_slice(&[0x11, 0xFF, 0xD9]);
         assert_eq!(
             embedded_retained_bound(&fake),
-            fake.len() as u64 + 15_000 * 128
+            fake.len() as u64 + 15_000 * 128 + scratch_800
         );
         // Baseline SOF0: full first scan (Ns=3) charges no coefficients;
         // partial first scan (Ns=1) retains full-frame blocks like SOF2.
@@ -4047,13 +4154,16 @@ mod tests {
         );
         seg(&mut base, 0xDA, &[3u8, 0, 0, 0, 0, 0, 0]);
         base.extend_from_slice(&[0x11, 0xFF, 0x00, 0xFF, 0xD9]);
-        assert_eq!(embedded_retained_bound(&base), base.len() as u64);
+        assert_eq!(
+            embedded_retained_bound(&base),
+            base.len() as u64 + scratch_800
+        );
         let mut partial = base.clone();
         let sos_pos = partial.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
         partial[sos_pos + 4] = 1;
         assert_eq!(
             embedded_retained_bound(&partial),
-            partial.len() as u64 + 15_000 * 128
+            partial.len() as u64 + 15_000 * 128 + scratch_800
         );
         // Other formats charge nothing here.
         assert_eq!(embedded_retained_bound(b"RIFF....WEBP"), 0);

@@ -397,6 +397,41 @@ export const PhotosApiView: React.FC = () => {
   // the close must land focus on the heading instead of stranding it on
   // <body> when the drawer unmounts after its exit animation.
   const catalogCloseFocusRef = useRef(false);
+  // Whether the CURRENT toggle press minted the close-focus records above
+  // (pointerdown while focus sat inside the drawer). A press that ends
+  // without a click — dragged off the toggle, released outside it, or
+  // cancelled — must clear that mint again: the records would otherwise
+  // survive and force the inside-drawer close path on a LATER, unrelated
+  // close (e.g. a keyboard toggle pressed while focus is elsewhere).
+  const catalogTogglePressMintedRef = useRef(false);
+  const clearCatalogTogglePressRecord = () => {
+    if (!catalogTogglePressMintedRef.current) return;
+    catalogTogglePressMintedRef.current = false;
+    catalogCloseFocusRef.current = false;
+    if (unmountFocusKeyRef.current === 'catalog-toggle') unmountFocusKeyRef.current = null;
+  };
+  useEffect(() => {
+    // Release outside the toggle fires no click on it (and, for a mouse
+    // press without implicit capture, no pointerup on it either), so watch
+    // the window: a pointerup whose target is outside the toggle while a
+    // minting press is still down ends that press without a click. A
+    // release INSIDE the toggle keeps the mint — the click that follows
+    // consumes it via openCatalog.
+    const onPointerUp = (event: PointerEvent) => {
+      if (!catalogTogglePressMintedRef.current) return;
+      const toggle = catalogToggleRef.current;
+      if (toggle && event.target instanceof Node && toggle.contains(event.target)) return;
+      clearCatalogTogglePressRecord();
+    };
+    const onPointerCancel = () => clearCatalogTogglePressRecord();
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', onPointerCancel, true);
+    return () => {
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('pointercancel', onPointerCancel, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // The albums-mode "featured only" preference, remembered while the derived status flag
   // (forced false in All mode, true in Featured mode) must not overwrite it.
   // Seeded from the persisted, mode-independent preference (see SourceDetails),
@@ -889,13 +924,17 @@ export const PhotosApiView: React.FC = () => {
                 // Capture the inside-drawer focus at PRESS time, before any
                 // engine-specific mousedown focus move to this toggle can
                 // erase the evidence (WKWebView never focuses it at all).
+                catalogTogglePressMintedRef.current = false;
                 const drawerEl = catalogDrawerRef.current;
                 if (catalogOpen && drawerEl && document.activeElement instanceof Node && drawerEl.contains(document.activeElement)) {
                   catalogCloseFocusRef.current = true;
                   unmountFocusKeyRef.current = 'catalog-toggle';
+                  catalogTogglePressMintedRef.current = true;
                 }
               }}
-              onClick={() => void openCatalog()}>
+              onPointerLeave={() => clearCatalogTogglePressRecord()}
+              onPointerCancel={() => clearCatalogTogglePressRecord()}
+              onClick={() => { catalogTogglePressMintedRef.current = false; void openCatalog(); }}>
               <BookOpen size={14} /> {catalogOpen ? 'Close catalog' : 'Album catalog'}
             </button>
           </>

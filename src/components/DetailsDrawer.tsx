@@ -353,6 +353,20 @@ export const DetailsDrawer: React.FC<{
     if (outcome === 'success') {
       removeHadFocusRef.current = false;
       removePreFocusRef.current = null;
+      // Same context check as the cancel/failure branch below (:378
+      // pattern), widened to the live selection: a selection switch
+      // mid-flight (to another wallpaper, a playlist, or the photo source)
+      // must not steal focus to the NEW selection drawer's Close button.
+      // The two legitimate success contexts are still-showing-captured and
+      // our own delete scrub (every selection cleared) — both keep the
+      // Close/heading landing.
+      const successCtx = removeContextRef.current;
+      if (successCtx) {
+        const now = useAppStore.getState();
+        const stillCaptured = now.selectedWallpaperId === successCtx.wallpaperId && !now.selectedPlaylistId && !now.selectedPhotoSource;
+        const ownScrub = !now.selectedWallpaperId && !now.selectedPlaylistId && !now.selectedPhotoSource;
+        if (!stillCaptured && !ownScrub) return;
+      }
       (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
       return;
     }

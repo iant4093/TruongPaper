@@ -332,7 +332,14 @@ fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
             }
         }
         let value_end = value_end.or((i >= bytes.len()).then_some(i))?;
-        members.push((key, json[value_start..value_end].trim()));
+        // `trim` does not strip U+FEFF (not Unicode whitespace): a BOM
+        // between the value and its comma (`123<BOM>,`) was retained in
+        // the salvaged span and failed the member parse. Trim FEFF at
+        // the span end first, then whitespace again (mirrors the typed
+        // salvage in `scene_schema`).
+        let raw_value = json[value_start..value_end].trim();
+        let raw_value = raw_value.trim_end_matches('\u{FEFF}').trim_end();
+        members.push((key, raw_value));
         i = skip_ws(value_end);
         match bytes.get(i) {
             Some(b',') => i += 1,
@@ -1085,6 +1092,16 @@ mod tests {
         let src = format!(r#"{{"bad":{deep127},"b":1}}"#);
         let v = Value::parse_scene_lenient(&src).unwrap();
         assert!(v.get("bad").is_none());
+        assert_eq!(v.get("b").and_then(Value::as_i64), Some(1));
+    }
+
+    #[test]
+    fn round30_salvage_span_trims_trailing_bom() {
+        // (23) A BOM between a salvaged member's value and its comma is
+        // trimmed from the span end (`trim` alone keeps U+FEFF).
+        let src = "{\"a\":123\u{FEFF},\"b\":1}";
+        let v = Value::parse_scene_lenient(src).unwrap();
+        assert_eq!(v.get("a").and_then(Value::as_i64), Some(123), "{v:?}");
         assert_eq!(v.get("b").and_then(Value::as_i64), Some(1));
     }
 

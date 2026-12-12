@@ -112,6 +112,14 @@ export interface AppState {
   playlists: Playlist[];
   /** True only after a full load's `playlist_list` succeeded (false when it failed). */
   playlistsLoaded: boolean;
+  /** True once a full load's soft `photo_list_albums` read has settled (success or caught soft-failure). */
+  savedAlbumsLoaded: boolean;
+  /** True when the last settled full load's `photo_list_albums` soft-failed (caught null). */
+  albumsLoadFailed: boolean;
+  /** True once a full load's soft `wallpaper_list_presets` read has settled (success or caught soft-failure). */
+  presetsLoaded: boolean;
+  /** True when the last settled full load's `wallpaper_list_presets` soft-failed (caught null). */
+  presetsLoadFailed: boolean;
   settings: AppSettings | null;
   systemPowerReasons: string[];
   policyStateByMonitor: Record<string, string>;
@@ -1084,10 +1092,13 @@ export const useAppStore = create<AppState>((set, get) => {
   let albumsSeq = 0;
   let presetsSeq = 0;
   /** Per-album mutation epoch for the migration reload fallback: each
-   *  add/toggle/remove landing through its action stamps the album slug
-   *  (raw + canonical spellings) with a fresh global seq, so the fallback
-   *  merge can tell which ids a user op mutated after its snapshot fetch
-   *  started and skip resurrecting/overwriting those entries. */
+   *  add/toggle/remove stamped at its action START (before the invoke —
+   *  the backend commits before the invoke resolves, so post-invoke-only
+   *  stamps missed backend-committed ops during migration flights) stamps
+   *  the album slug (raw + canonical spellings) with a fresh global seq,
+   *  so the fallback merge can tell which ids a user op mutated after its
+   *  snapshot fetch started and skip resurrecting/overwriting those
+   *  entries. The post-invoke stamp is kept as well (returned slug). */
   let albumMutationSeq = 0;
   const albumMutationSeqBySlug = new Map<string, number>();
   const noteAlbumMutation = (albumSlug: string): void => {
@@ -1429,13 +1440,20 @@ export const useAppStore = create<AppState>((set, get) => {
     set({ savedAlbums });
   };
 
-  /** One-time move of albums kept only in localStorage into the backend. */
-  const migrateLegacyLists = (backendAlbums: SavedAlbum[]): Promise<void> => {
+  /** One-time move of albums kept only in localStorage into the backend.
+   *  `mutationSeqBaseline` is the per-slug mutation epoch captured when the
+   *  `backendAlbums` snapshot was READ (loadAll fetch start): the migrate
+   *  list derives from that snapshot, so its baseline must too — otherwise
+   *  a user op landing during the load flight is already inside a
+   *  migration-start baseline and the loop misses it (re-adding a removed
+   *  album / toggling off a user's toggle). Falls back to a start-of-run
+   *  capture only for a caller with no snapshot read to pair with. */
+  const migrateLegacyLists = (backendAlbums: SavedAlbum[], mutationSeqBaseline?: Map<string, number>): Promise<void> => {
     if (migrating) return migrating;
-    migrating = runMigration(backendAlbums).finally(() => { migrating = null; });
+    migrating = runMigration(backendAlbums, mutationSeqBaseline).finally(() => { migrating = null; });
     return migrating;
   };
-  const runMigration = async (backendAlbums: SavedAlbum[]) => {
+  const runMigration = async (backendAlbums: SavedAlbum[], mutationSeqBaseline?: Map<string, number>) => {
     if (readJson<boolean>(MIGRATED_KEY, false)) return;
     try {
       // Validate the stored payload: `readJson` returns whatever JSON was
@@ -1444,12 +1462,16 @@ export const useAppStore = create<AppState>((set, get) => {
       const rawLegacy = readJson<unknown>(LEGACY_ALBUMS_KEY, []);
       const legacyStored = Array.isArray(rawLegacy) ? (rawLegacy as SavedAlbum[]) : [];
       const legacy = legacyAlbumsToMigrate(legacyStored, backendAlbums);
-      // Per-slug mutation epoch at migration start: the loop must recheck it
-      // before EACH add/toggle (like the reload fallback below rechecks its
+      // Per-slug mutation epoch baseline: the loop must recheck it before
+      // EACH add/toggle (like the reload fallback below rechecks its
       // fetch-start snapshot). A user toggle/remove landing while an earlier
       // album's invoke is in flight stamps this epoch; without the recheck
       // the loop would go on to add/toggle that slug over the user's op.
-      const mutationSeqBySlugAtMigrationStart = new Map(albumMutationSeqBySlug);
+      // The baseline is the epoch at the backendAlbums snapshot's read (see
+      // `migrateLegacyLists`), so an op stamped at its action START during
+      // that load flight — already backend-committed by migration start —
+      // is > baseline here and owns its slug.
+      const mutationSeqBySlugAtMigrationStart = mutationSeqBaseline ?? new Map(albumMutationSeqBySlug);
       const albumMutatedDuringMigration = (slug: string): boolean => {
         const canonical = parseCanonicalAlbumSlug(slug);
         const keys = canonical && canonical !== slug ? [slug, canonical] : [slug];
@@ -1691,6 +1713,13 @@ export const useAppStore = create<AppState>((set, get) => {
       const startSteamAccountLandedSeq = steamAccountLandedSeq;
       const startPlaylistsSeq = playlistsSeq;
       const startAlbumsSeq = albumsSeq;
+      // Migration baseline from THIS load's snapshot read: the albums snapshot
+      // below is read during this flight, so the per-slug mutation epoch must
+      // be captured at the same read (fetch start), not when migration later
+      // starts — a user op stamped at its action start during the flight is
+      // then > baseline and the migration loop skips that slug, instead of
+      // the op already sitting inside a migration-start baseline (missed).
+      const albumMutationSeqBySlugAtLoadStart = new Map(albumMutationSeqBySlug);
       const startPresetsSeq = presetsSeq;
       const startPolicySeq = policyEventSeq;
       const startDiagnosticsSeq = diagnosticsArrivalSeq;
@@ -1843,6 +1872,15 @@ export const useAppStore = create<AppState>((set, get) => {
         return {
           loaded: true,
           savedAlbums: albumsStale ? state.savedAlbums : (savedAlbums ?? state.savedAlbums),
+          // Per-slice soft-load flags (the PlaylistsView export/import gate
+          // reads these names): a settled read is `loaded` whether it
+          // succeeded or soft-failed (caught null), with `*LoadFailed`
+          // marking the soft-failure. A stale (discarded) snapshot keeps
+          // the prior flags, like `playlistsLoaded` below.
+          savedAlbumsLoaded: albumsStale ? state.savedAlbumsLoaded : true,
+          albumsLoadFailed: albumsStale ? state.albumsLoadFailed : savedAlbums === null,
+          presetsLoaded: presetsStale ? state.presetsLoaded : true,
+          presetsLoadFailed: presetsStale ? state.presetsLoadFailed : presets === null,
           presetsByWallpaper: effectivePresets,
           // Epoch-guarded like settings: a login/logout landing during the flight owns
           // the account value; this snapshot's read predates it.
@@ -1899,7 +1937,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // Monitor-removal / supersede landing (same rule as the light path):
       // evict a trust occupant this landing orphaned and promote the queue.
       promoteQueuedUntrustedApplication();
-      if (savedAlbums) void migrateLegacyLists(savedAlbums);
+      if (savedAlbums) void migrateLegacyLists(savedAlbums, albumMutationSeqBySlugAtLoadStart);
   };
 
   /**
@@ -1963,6 +2001,10 @@ export const useAppStore = create<AppState>((set, get) => {
     selectedPlaylistId: null,
     playlists: [],
     playlistsLoaded: false,
+    savedAlbumsLoaded: false,
+    albumsLoadFailed: false,
+    presetsLoaded: false,
+    presetsLoadFailed: false,
     settings: null,
     systemPowerReasons: [],
     policyStateByMonitor: {},
@@ -2832,6 +2874,11 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     addAlbum: async (urlOrSlug, displayName) => {
+      // Stamp at action START (before the invoke): the backend commits the
+      // add before its invoke resolves back here, so a migration recheck
+      // during the flight must already see this slug as user-owned. The
+      // post-invoke stamp below additionally covers the returned slug.
+      noteAlbumMutation(urlOrSlug);
       const album = await invoke<SavedAlbum>('photo_add_album', { urlOrSlug, displayName });
       noteAlbumMutation(album.albumSlug);
       setSavedAlbums(upsertSavedAlbum(get().savedAlbums, album));
@@ -2839,6 +2886,12 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     toggleAlbum: async (albumSlug, enabled) => {
+      // Stamp at action START (before the invoke): the backend commits the
+      // toggle well before this invoke resolves (it awaits refill/status
+      // work after committing), so a migration post-add recheck during the
+      // flight must already see this slug as user-owned — otherwise the
+      // migration toggles it back over the user's committed op.
+      noteAlbumMutation(albumSlug);
       await invoke('photo_toggle_album', { albumSlug, enabled });
       noteAlbumMutation(albumSlug);
       // The backend canonicalizes the slug (URL/case/whitespace spellings all
@@ -2862,6 +2915,11 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     removeAlbum: async (albumSlug) => {
+      // Stamp at action START (before the invoke): the backend commits the
+      // removal before this invoke resolves, so a migration recheck during
+      // the flight must already see this slug as user-owned — otherwise
+      // the migration resurrects the album on the next launch.
+      noteAlbumMutation(albumSlug);
       await invoke('photo_remove_album', { albumSlug });
       noteAlbumMutation(albumSlug);
       // Canonical-slug match like `toggleAlbum`: the backend removes the

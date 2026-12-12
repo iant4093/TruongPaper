@@ -385,19 +385,33 @@ const MAX_CONDITIONS: usize = 64;
 
 fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
     let mut out: Vec<EffectCondition> = Vec::new();
-    // Duplicate keys keep only the last condition (last-wins, matching
-    // the rest of the parsers): two conditions on one key with different
-    // values can never both hold.
-    let push = |c: Option<EffectCondition>, out: &mut Vec<EffectCondition>| {
+    // List entries are ALL kept: conditions AND-match downstream, so a
+    // same-name range (`x >= 1` plus `x <= 5` as separate list entries)
+    // needs both bounds. Deduplication (last-wins) applies only to
+    // duplicate keys within a single JSON object (a Vec-backed object
+    // can carry the same key twice), never across list entries.
+    let push_plain = |c: Option<EffectCondition>, out: &mut Vec<EffectCondition>| {
         if let Some(c) = c {
-            if let Some(pos) = out.iter().position(|e| e.name == c.name) {
-                out.remove(pos);
-            }
             if out.len() < MAX_CONDITIONS {
                 out.push(c);
             }
         }
     };
+    let push_object_entry =
+        |c: Option<EffectCondition>, out: &mut Vec<EffectCondition>, scope_start: usize| {
+            if let Some(c) = c {
+                if let Some(pos) = out[scope_start..]
+                    .iter()
+                    .position(|e| e.name == c.name)
+                    .map(|p| p + scope_start)
+                {
+                    out.remove(pos);
+                }
+                if out.len() < MAX_CONDITIONS {
+                    out.push(c);
+                }
+            }
+        };
     let Some(raw) = v.get("conditions").or_else(|| v.get("condition")) else {
         return out;
     };
@@ -406,12 +420,13 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
             for item in items {
                 if let Value::Object(_) = item {
                     if let Some(name) = get_str(item, "name") {
-                        push(condition_from_value(&name, item), &mut out);
+                        push_plain(condition_from_value(&name, item), &mut out);
                         continue;
                     }
                     if let Value::Object(entries) = item {
+                        let scope_start = out.len();
                         for (k, val) in entries {
-                            push(condition_from_value(k, val), &mut out);
+                            push_object_entry(condition_from_value(k, val), &mut out, scope_start);
                         }
                     }
                 }
@@ -422,10 +437,11 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
         }
         Value::Object(_) => {
             if let Some(name) = get_str(raw, "name") {
-                push(condition_from_value(&name, raw), &mut out);
+                push_plain(condition_from_value(&name, raw), &mut out);
             } else if let Value::Object(entries) = raw {
+                let scope_start = out.len();
                 for (k, val) in entries {
-                    push(condition_from_value(k, val), &mut out);
+                    push_object_entry(condition_from_value(k, val), &mut out, scope_start);
                 }
             }
         }
@@ -889,5 +905,27 @@ mod tests {
         let f =
             EffectFile::from_json_str(r#"{ "fbos": [ { "name": "a", "scale": 3 } ] }"#).unwrap();
         assert_eq!(f.fbos[0].scale, 3);
+    }
+
+    #[test]
+    fn round30_parse_conditions_keeps_list_range_bounds() {
+        // (16) List entries all keep (AND-match downstream): a
+        // same-name ge+le range survives instead of last-wins dedup.
+        let v = Value::parse(
+            r#"{"conditions":[{"name":"x","op":"ge","value":1},{"name":"x","op":"le","value":5}]}"#,
+        )
+        .unwrap();
+        let out = parse_conditions(&v);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].op, "ge");
+        assert_eq!(out[1].op, "le");
+        // Duplicate keys within a single JSON object still dedupe
+        // last-wins.
+        let v =
+            Value::parse(r#"{"conditions":{"x":{"op":"ge","value":1},"x":{"op":"le","value":5}}}"#)
+                .unwrap();
+        let out = parse_conditions(&v);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].op, "le");
     }
 }

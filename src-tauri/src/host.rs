@@ -2915,6 +2915,11 @@ impl WallpaperHost {
                 .collect()
         };
         let mut affected = Vec::new();
+        // Live photos skipped below because a standing pending non-photo
+        // write owns the span source: they never enter `affected`, but a
+        // stash entry's `previous` photo snapshot still has to take the new
+        // globals (see the previous-only refresh after the live update).
+        let mut skipped_live_photo_sources: Vec<String> = Vec::new();
         for (id, rt) in monitors.iter_mut() {
             let is_photo = matches!(rt.active, ActiveRuntime::Photo { .. });
             // A pending photo whose landing has not happened yet: a pending
@@ -2939,6 +2944,9 @@ impl WallpaperHost {
                     && rt.wallpaper_id.is_none()
                     && (matches!(rt.active, ActiveRuntime::None)
                         || rt.runtime_wallpaper_id.is_some()));
+            if is_photo && standing_nonphoto_sources.contains(id) {
+                skipped_live_photo_sources.push(id.clone());
+            }
             if is_photo && !standing_nonphoto_sources.contains(id) {
                 let pre = SpanSourceSnapshot::of(rt);
                 rt.adjustments.fit_mode = fit;
@@ -2986,8 +2994,8 @@ impl WallpaperHost {
         // lands at the previous defaults. A superseded entry whose `written`
         // no longer matches a live source entry is not treated as a pending
         // photo here either (as above): the live entry's own fields stand.
-        // `previous` snapshots that are themselves photo snapshots (Photo API
-        // source, playlist photo draw, or a live Photo runtime) carry the
+        // `previous` snapshots that are themselves photo snapshots by their
+        // source fields (Photo API source or a playlist photo draw) carry the
         // same globals; a restore must not revert them.
         let (from_fit, to_fit, transition_mode) = (
             fit.to_renderer() as u32,
@@ -3012,11 +3020,34 @@ impl WallpaperHost {
             entry.written.uniforms.transition_mode = transition_mode;
             entry.written.adjustments.fit_mode = fit;
             if let Some(previous) = &mut entry.previous {
-                let previous_is_photo = previous.source == WallpaperSource::PhotoApi
-                    || (matches!(previous.source, WallpaperSource::Playlist { .. })
-                        && previous.wallpaper_id.is_none())
-                    || matches!(previous.active, ActiveRuntime::Photo { .. });
+                // Source fields only (see `SpanSourceSnapshot::is_photo_draw`):
+                // a pending-scene snapshot (Workshop source, `active` still
+                // Photo) must not qualify — giving it the photo fit would
+                // diverge it from the `written` cascade guard compares it
+                // against and strand the scene's fields.
+                let previous_is_photo = previous.is_photo_draw();
                 if previous_is_photo {
+                    previous.uniforms.from_fit_mode = from_fit;
+                    previous.uniforms.to_fit_mode = to_fit;
+                    previous.uniforms.transition_mode = transition_mode;
+                    previous.adjustments.fit_mode = fit;
+                }
+            }
+        }
+        // Previous-only refresh for live photos skipped above: the standing
+        // pending non-photo write owns the live entry (its `written` must not
+        // take the photo globals), but that entry's `previous` is the photo
+        // snapshot a later restore reinstalls — refreshing it is independent
+        // of the written-overwrite guard, or the restore would reinstall the
+        // pre-change fit. Qualified by the previous snapshot's source fields
+        // only (`is_photo_snapshot`): a pending-scene previous (Workshop
+        // source, Photo active) keeps the scene's own fit.
+        for (key, entry) in stash.iter_mut() {
+            if !skipped_live_photo_sources.contains(&key.0) {
+                continue;
+            }
+            if let Some(previous) = &mut entry.previous {
+                if previous.is_photo_snapshot() {
                     previous.uniforms.from_fit_mode = from_fit;
                     previous.uniforms.to_fit_mode = to_fit;
                     previous.uniforms.transition_mode = transition_mode;

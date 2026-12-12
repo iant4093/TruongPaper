@@ -616,6 +616,14 @@ describe('Application trust declines (round-27 #18)', () => {
     await act(async () => { fireEvent.click(option); });
     await declinePrompt();
     await expectDeclined(before);
+    // Round-30 #10: reopening the picker after the decline still labels
+    // the app "not trusted" (the decline recorded no trust — a
+    // forget/grant-on-decline mutant would show the plain label here
+    // while passing every state pin above).
+    const picker2 = screen.getByRole('combobox', { name: /Shows on Monitor 1/ });
+    await act(async () => { fireEvent.click(picker2); });
+    expect(await screen.findByRole('option', { name: /Desktop Aquarium \(EXE\) \(Application — not trusted\)/ })).toBeTruthy();
+    expect(screen.queryByRole('option', { name: 'Desktop Aquarium (EXE)' })).toBeNull();
   });
 
   it('round-29 #8: Shows picker CONFIRM leg — trust recorded, success toast label has no "(Application — not trusted)" suffix, picker label cleared on reopen', async () => {
@@ -632,9 +640,12 @@ describe('Application trust declines (round-27 #18)', () => {
     const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
     const realInvoke = internals.invoke;
     const setTrustedCalls: unknown[] = [];
+    // Round-30 #11: shared invocation-order log — the trust write must
+    // land BEFORE the apply/landing (consent first, then run the bytes).
+    const orderLog: string[] = [];
     let writeRecorded = false;
     const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
-      if (cmd === 'application_set_trusted') { setTrustedCalls.push(args); writeRecorded = true; return null; }
+      if (cmd === 'application_set_trusted') { setTrustedCalls.push(args); orderLog.push('set_trusted'); writeRecorded = true; return null; }
       if (cmd === 'application_is_trusted' && writeRecorded) return true;
       return realInvoke(cmd, args);
     });
@@ -644,6 +655,7 @@ describe('Application trust declines (round-27 #18)', () => {
     // DISPLAY-1+APP only; everything else delegates to the real action.
     const landingApply = vi.fn(async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
       if (monitorId === 'DISPLAY-1' && source.kind === 'workshop' && source.wallpaperId === APP_ID) {
+        orderLog.push('landing');
         useAppStore.setState((state) => ({
           monitors: state.monitors.map((m) => m.monitorId === monitorId ? { ...m, activeSource: source, activeWallpaperId: APP_ID } : m),
         }));
@@ -669,6 +681,10 @@ describe('Application trust declines (round-27 #18)', () => {
       expect(success.textContent).not.toContain('not trusted');
       expect(useFeedback.getState().toasts.some((t) => t.tone === 'success' && /now shows Desktop Aquarium \(EXE\)$/.test(t.message) && !t.message.includes('not trusted'))).toBe(true);
       expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: APP_ID });
+      // Round-30 #11: invocation ORDER — application_set_trusted strictly
+      // before the landing apply (the landing stub sets state directly,
+      // so the order is pinned via this shared log, not final state).
+      expect(orderLog).toEqual(['set_trusted', 'landing']);
       // forgetUntrusted observable: reopening the picker shows the plain
       // label (no suffix) for APP.
       const picker2 = screen.getByRole('combobox', { name: /Shows on Monitor 1/ });

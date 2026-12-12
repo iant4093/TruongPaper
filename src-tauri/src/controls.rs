@@ -1020,6 +1020,17 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
     // OS-registered for it, or kept for the next unregister retry when it is
     // still registered. A failed re-register stays tracked for next time.
     let mut already_registered: Vec<Shortcut> = Vec::new();
+    // Still-registered orphans adopted below, kept apart from
+    // `already_registered`: an adopted shortcut was never re-registered by
+    // this swap (it is still zombie-registered from before) and may *also*
+    // be a previous hotkey in `REGISTERED` — treating it as freshly
+    // registered let the release loop unregister it and the commit loop
+    // then skip re-registering it as "already registered", leaving
+    // `REGISTERED` pointing at a shortcut the OS no longer has. Adopted
+    // entries are excluded from the release loop (when previous) and are
+    // only trusted at commit while live evidence says they were never
+    // released in this swap.
+    let mut adopted_registered: Vec<Shortcut> = Vec::new();
     {
         let mut orphans = ORPHANED.lock();
         let pending = std::mem::take(&mut *orphans);
@@ -1027,18 +1038,20 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
         for orphan in pending {
             // A still-registered orphan that is wanted again is *adopted*:
             // it is already OS-registered, so recording it in
-            // `already_registered` (and dropping the orphan entry) makes
+            // `adopted_registered` (and dropping the orphan entry) makes
             // the commit loop treat it as registered instead of failing
             // its register as already-registered and rolling the whole
-            // swap back around a zombie that never left. A still-registered
-            // orphan that is no longer wanted stays tracked for the next
-            // swap's unregister retry.
+            // swap back around a zombie that never left — without putting
+            // it in the freshly-registered cache the release/abort/rollback
+            // paths iterate (it may be a previous hotkey that must stay
+            // registered). A still-registered orphan that is no longer
+            // wanted stays tracked for the next swap's unregister retry.
             let is_wanted =
                 Some(orphan.shortcut) == wanted.next || Some(orphan.shortcut) == wanted.pause;
             match orphan.kind {
                 OrphanKind::StillRegistered => {
                     if is_wanted {
-                        already_registered.push(orphan.shortcut);
+                        adopted_registered.push(orphan.shortcut);
                     } else {
                         kept.push(orphan);
                     }
@@ -1078,6 +1091,13 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
     let target_empty = wanted.next.is_none() && wanted.pause.is_none();
     let mut released: Vec<Shortcut> = Vec::new();
     for shortcut in [previous.next, previous.pause].into_iter().flatten() {
+        // An adopted still-registered previous hotkey that is wanted again
+        // stays OS-registered across the swap: releasing it here and then
+        // skipping its commit register as adopted would strand `REGISTERED`
+        // on a dead shortcut.
+        if adopted_registered.contains(&shortcut) {
+            continue;
+        }
         if unregister(shortcut) {
             released.push(shortcut);
         } else if target_empty {
@@ -1111,11 +1131,20 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                     }
                 }
             }
+            let restored_next = restored.next;
+            let restored_pause = restored.pause;
             *REGISTERED.lock() = restored;
             // A wanted orphan re-registered by the retry above is not part of
             // the restored mapping: unregister it (tracking a zombie if that
             // fails) so the aborted swap does not strand it OS-registered.
-            for s in &already_registered {
+            for s in already_registered.iter().chain(adopted_registered.iter()) {
+                // An adopted shortcut that is part of the restored previous
+                // mapping stays registered as that previous hotkey; only
+                // pre-registered orphans outside the restored mapping are
+                // released here.
+                if Some(*s) == restored_next || Some(*s) == restored_pause {
+                    continue;
+                }
                 if !unregister(*s) {
                     track_orphan(*s);
                 }
@@ -1176,8 +1205,15 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
     ] {
         let Some(shortcut) = shortcut else { continue };
         // A wanted not-registered orphan was already registered by the retry
-        // above; registering it again would fail as a duplicate.
-        if already_registered.contains(&shortcut) {
+        // above; registering it again would fail as a duplicate. An adopted
+        // still-registered orphan likewise skips the register — but only on
+        // live evidence it was never released in this swap (the release loop
+        // skips adopted previous hotkeys, and `released` is the record of
+        // what this swap actually unregistered): a stale adoption alone must
+        // never mark a shortcut registered that the OS no longer has.
+        if already_registered.contains(&shortcut)
+            || (adopted_registered.contains(&shortcut) && !released.contains(&shortcut))
+        {
             done.push(shortcut);
             continue;
         }
@@ -1195,13 +1231,26 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                 // pre-registered shortcut that is a previous hotkey): the
                 // rollback registers it again.
                 let mut rollback_release: Vec<Shortcut> = Vec::new();
-                for s in done.into_iter().chain(already_registered.iter().copied()) {
+                for s in done
+                    .into_iter()
+                    .chain(already_registered.iter().copied())
+                    .chain(adopted_registered.iter().copied())
+                {
+                    // An adopted previous hotkey stays registered as the
+                    // restored previous (it was never released above):
+                    // unregistering it here would kill the very hotkey the
+                    // rollback below restores to REGISTERED.
+                    if adopted_registered.contains(&s)
+                        && (Some(s) == previous.next || Some(s) == previous.pause)
+                    {
+                        continue;
+                    }
                     if !rollback_release.contains(&s) {
                         rollback_release.push(s);
                     }
                 }
                 let mut still_registered_rollbacks: Vec<Shortcut> = Vec::new();
-                for s in rollback_release {
+                for &s in &rollback_release {
                     if !unregister(s) {
                         track_orphan(s);
                         still_registered_rollbacks.push(s);
@@ -1221,6 +1270,17 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                 // across earlier swaps.
                 let mut failed_previous: Vec<Shortcut> = Vec::new();
                 for s in [previous.next, previous.pause].into_iter().flatten() {
+                    // Adopted previous hotkey never released in this swap
+                    // (release loop skipped it, rollback release excluded
+                    // it): still OS-registered, so it is already restored —
+                    // re-registering would only fail as a duplicate.
+                    if adopted_registered.contains(&s)
+                        && !released.contains(&s)
+                        && !rollback_release.contains(&s)
+                    {
+                        restored_shortcuts.push(s);
+                        continue;
+                    }
                     match manager.register(s) {
                         Ok(()) => restored_shortcuts.push(s),
                         Err(e) if still_registered_rollbacks.contains(&s) => {

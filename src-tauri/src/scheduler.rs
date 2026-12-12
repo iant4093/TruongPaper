@@ -1494,7 +1494,30 @@ impl RotationScheduler {
                     self.discard_superseded_deferred_on_fresh_emission(
                         &m.monitor_id,
                         seq,
-                        keep_slot,
+                        keep_slot.clone(),
+                    );
+                }
+                // A prior advance still running detached (or one that
+                // exhausted its retries with no rollback base standing) owns
+                // a deferred entry tagged with its seq, which this fresh
+                // restore plan's stamp kills: no later success releases it
+                // (the next timer's latest-capture sees this restore's seq,
+                // not the prior one), so it would strand behind the deferred
+                // mark. Capture it like the timer branch and discard it
+                // slot-scoped against the slot actually emitted.
+                let mut superseded_seqs: Vec<u64> = Vec::new();
+                if let Some((seq, _)) = self.detached_in_flight.get(&m.monitor_id) {
+                    superseded_seqs.push(*seq);
+                } else if !self.position_prev.contains_key(&m.monitor_id) {
+                    if let Some(seq) = self.latest_seq.get(&m.monitor_id) {
+                        superseded_seqs.push(*seq);
+                    }
+                }
+                for seq in &superseded_seqs {
+                    self.discard_superseded_deferred_on_fresh_emission(
+                        &m.monitor_id,
+                        *seq,
+                        keep_slot.clone(),
                     );
                 }
                 if forced.iter().any(|(id, _)| id == &m.monitor_id) {
@@ -1521,6 +1544,20 @@ impl RotationScheduler {
                 }
                 self.retries.retain(|(p, _)| p.monitor_id != m.monitor_id);
                 self.failures.remove(&m.monitor_id);
+                // A prior advance still running detached (or one that
+                // exhausted its retries with no rollback base standing) owns
+                // a deferred entry tagged with its seq, which this forced
+                // plan's stamp kills — the next timer's latest-capture would
+                // see the forced seq instead. Capture it like the timer
+                // branch and discard it slot-scoped at emission below.
+                let mut superseded_detached_seqs: Vec<u64> = Vec::new();
+                if let Some((seq, _)) = self.detached_in_flight.get(&m.monitor_id) {
+                    superseded_detached_seqs.push(*seq);
+                } else if !self.position_prev.contains_key(&m.monitor_id) {
+                    if let Some(seq) = self.latest_seq.get(&m.monitor_id) {
+                        superseded_detached_seqs.push(*seq);
+                    }
+                }
                 // User-requested "next": advance now, even while paused or set to "Never".
                 // Repeated presses within one tick each count: advance that many steps and
                 // show the final item (the Photo API branch draws once per request).
@@ -1554,15 +1591,20 @@ impl RotationScheduler {
                         manual_routed_generations: Vec::new(),
                         playlist_revision: 0,
                     });
-                    // The cleared retry's advance never reached the display
-                    // and its deferred entry is tagged with the retry's
-                    // (now dead) seq: the fresh forced plan's stamp kills
-                    // that seq, so no later success releases the entry and
-                    // it would strand queued, blocking the deferred mark.
-                    // Discard it slot-scoped like the retry-fallback discard
-                    // — the entry for the slot this press actually shows is
-                    // kept and adopted by the persistable drain's retag.
-                    for seq in &superseded_retry_seqs {
+                    // The cleared retry's advance (and any detached /
+                    // post-exhaustion prior advance captured above) never
+                    // reached the display and its deferred entry is tagged
+                    // with a now-dead seq: the fresh forced plan's stamp
+                    // kills that seq, so no later success releases the entry
+                    // and it would strand queued, blocking the deferred
+                    // mark. Discard it slot-scoped like the retry-fallback
+                    // discard — the entry for the slot this press actually
+                    // shows is kept and adopted by the persistable drain's
+                    // retag.
+                    for seq in superseded_retry_seqs
+                        .iter()
+                        .chain(&superseded_detached_seqs)
+                    {
                         self.discard_superseded_deferred_on_fresh_emission(
                             &m.monitor_id,
                             *seq,
@@ -3962,6 +4004,17 @@ const PLAN_PAUSE_SUPERSEDED: PlanOutcome = PlanOutcome {
     pause_superseded: true,
 };
 
+/// Outcome of one detached cloned-photo draw task: drawn, or skipped —
+/// superseded outright, or pause-superseded (the suspended/renderable
+/// recheck under the apply lock, like `execute_plan`'s), which the caller
+/// maps to [`PLAN_PAUSE_SUPERSEDED`] so the discard re-marks the monitor
+/// overdue instead of waiting a full interval after unpause.
+enum ClonedDrawOutcome {
+    Drawn,
+    Superseded,
+    PauseSuperseded,
+}
+
 /// Runs the planned rotations of different monitors in parallel. Each plan's wait is bounded so
 /// a slow display does not delay the others; the rotation itself keeps running in its own task.
 async fn execute(
@@ -4074,26 +4127,27 @@ async fn execute(
                 // a long manual apply must not park this draw task forever
                 // (the detached watcher would wait with it). Timeout =
                 // skipped, superseded outcome, like the pre-spawn skip.
-                // `Ok(None)` = skipped as superseded/timed out.
+                // `Superseded` = skipped as superseded/timed out; the
+                // suspended recheck below reports `PauseSuperseded`.
                 let Some(_apply) = lock_within(&monitor_id, LOCK_WAIT_TIMEOUT).await else {
                     tracing::debug!(
                         "rotation scheduler: {} stayed busy for {LOCK_WAIT_TIMEOUT:?}; cloned draw skipped for this monitor",
                         draw_plan.monitor_id
                     );
-                    return Ok(None);
+                    return Ok(ClonedDrawOutcome::Superseded);
                 };
                 let Some(current_routed) = app2
                     .try_state::<AppState>()
                     .map(|s| s.host.routed_entry_id(&draw_plan.monitor_id))
                 else {
-                    return Ok(None);
+                    return Ok(ClonedDrawOutcome::Superseded);
                 };
                 if !manual_generation_current_routed(&draw_plan, Some(&current_routed)) {
                     tracing::debug!(
                         "rotation scheduler: manual rotation superseded the planned cloned photo draw for {}; draw skipped for this monitor",
                         draw_plan.monitor_id
                     );
-                    return Ok(None);
+                    return Ok(ClonedDrawOutcome::Superseded);
                 }
                 // Suspended/renderable recheck under the apply lock, like
                 // `execute_plan`: a sleep/lock (or pause) landing while
@@ -4112,10 +4166,15 @@ async fn execute(
                         "rotation scheduler: {} became suspended or unrenderable; cloned draw skipped for this monitor",
                         draw_plan.monitor_id
                     );
-                    return Ok(None);
+                    // Pause-superseded, not a plain supersede (like
+                    // `execute_plan`'s suspended recheck): `plan` consumed
+                    // this rotation's timer at emission, so the discard at
+                    // outcome time re-marks the monitor overdue instead of
+                    // waiting a full interval after unpause.
+                    return Ok(ClonedDrawOutcome::PauseSuperseded);
                 }
                 if stopped() {
-                    return Ok(None);
+                    return Ok(ClonedDrawOutcome::Superseded);
                 }
                 let current = {
                     let conn = photo.db.lock();
@@ -4129,7 +4188,7 @@ async fn execute(
                             "rotation scheduler: {} changed source; cloned draw dropped",
                             draw_plan.monitor_id
                         );
-                        return Ok(None);
+                        return Ok(ClonedDrawOutcome::Superseded);
                     }
                     Err(err) => return Err(err.to_string()),
                 }
@@ -4138,25 +4197,25 @@ async fn execute(
                 // manual rotation on the routed source/sibling can complete
                 // in that window (its generation bump is then visible here).
                 // Recheck after the draw, still under this monitor's apply
-                // lock, and report superseded (`Ok(None)`) rather than a
-                // success the caller would record — the brief stale show
-                // itself cannot be unwound from here (see `execute_plan`).
+                // lock, and report superseded rather than a success the
+                // caller would record — the brief stale show itself cannot
+                // be unwound from here (see `execute_plan`).
                 match rotate_photo_for_locked_monitor(&app2, &photo, &monitor_id, false).await {
-                    Ok(item) => {
+                    Ok(_item) => {
                         let Some(current_routed) = app2
                             .try_state::<AppState>()
                             .map(|s| s.host.routed_entry_id(&draw_plan.monitor_id))
                         else {
-                            return Ok(None);
+                            return Ok(ClonedDrawOutcome::Superseded);
                         };
                         if !manual_generation_current_routed(&draw_plan, Some(&current_routed)) {
                             tracing::debug!(
                                 "rotation scheduler: manual rotation superseded the planned cloned photo draw for {} while it was drawing; draw reported superseded, not success",
                                 draw_plan.monitor_id
                             );
-                            return Ok(None);
+                            return Ok(ClonedDrawOutcome::Superseded);
                         }
-                        Ok(Some(item))
+                        Ok(ClonedDrawOutcome::Drawn)
                     }
                     Err(err) => Err(err),
                 }
@@ -4174,7 +4233,7 @@ async fn execute(
         for (index, plan, mut task) in draw_tasks {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let outcome = match tokio::time::timeout(remaining, &mut task).await {
-                Ok(Ok(Ok(Some(_)))) => PlanOutcome {
+                Ok(Ok(Ok(ClonedDrawOutcome::Drawn))) => PlanOutcome {
                     cloned_draw: true,
                     failed: false,
                     still_running: false,
@@ -4182,7 +4241,8 @@ async fn execute(
                     superseded: false,
                     pause_superseded: false,
                 },
-                Ok(Ok(Ok(None))) => PLAN_SUPERSEDED,
+                Ok(Ok(Ok(ClonedDrawOutcome::Superseded))) => PLAN_SUPERSEDED,
+                Ok(Ok(Ok(ClonedDrawOutcome::PauseSuperseded))) => PLAN_PAUSE_SUPERSEDED,
                 Ok(Ok(Err(err))) => {
                     tracing::warn!(
                         "rotation scheduler: cloned photo rotation for {} failed: {err}",
@@ -4222,7 +4282,7 @@ async fn execute(
                     let watcher_plan = plan.clone();
                     tokio::spawn(async move {
                         let outcome = match task.await {
-                            Ok(Ok(Some(_))) => PlanOutcome {
+                            Ok(Ok(ClonedDrawOutcome::Drawn)) => PlanOutcome {
                                 cloned_draw: true,
                                 failed: false,
                                 still_running: false,
@@ -4231,8 +4291,11 @@ async fn execute(
                                 pause_superseded: false,
                             },
                             // Skipped under the apply lock as superseded:
-                            // same superseded outcome as the pre-spawn skip.
-                            Ok(Ok(None)) => PLAN_SUPERSEDED,
+                            // same superseded outcome as the pre-spawn skip;
+                            // a suspended skip is pause-superseded, like the
+                            // inline arm above.
+                            Ok(Ok(ClonedDrawOutcome::Superseded)) => PLAN_SUPERSEDED,
+                            Ok(Ok(ClonedDrawOutcome::PauseSuperseded)) => PLAN_PAUSE_SUPERSEDED,
                             Ok(Err(err)) => {
                                 tracing::warn!(
                                     "rotation scheduler: detached cloned photo rotation for {} failed: {err}",

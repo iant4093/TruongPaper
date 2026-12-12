@@ -281,7 +281,17 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         if budget_exhausted {
             return None;
         }
-        block_cache.borrow_mut().insert(key, valid);
+        // Bound the memo: a crafted ~20 MB file can otherwise mint
+        // ~10M distinct (offset, layout) keys. Past the cap, stop
+        // inserting — the cache is only an optimization, verdicts are
+        // still computed (under the index budget) on a miss.
+        {
+            const MAX_BLOCK_CACHE_ENTRIES: usize = 1 << 16;
+            let mut cache = block_cache.borrow_mut();
+            if cache.len() < MAX_BLOCK_CACHE_ENTRIES {
+                cache.insert(key, valid);
+            }
+        }
         if !valid {
             return None;
         }

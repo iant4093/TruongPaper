@@ -358,6 +358,38 @@ const clonePlaylistDraft = (p: Playlist): Playlist => JSON.parse(JSON.stringify(
 const clonePlaylistStash = (s: PlaylistModeStash | null | undefined): PlaylistModeStash | null =>
   s ? (JSON.parse(JSON.stringify(s)) as PlaylistModeStash) : null;
 
+/** Whether a mode stash diverges from the stash derived from a base
+ *  playlist (the editor's seed: kind-filtered item lists, photosExplicit =
+ *  any photo pick or a mixed mode — the PlaylistsView draftDirty mirror).
+ *  A null/stale-playlist stash is exactly that derived seed (clean); a
+ *  diverged stash carries other-mode picks the draft alone does not show. */
+const stashDiffersFromDerived = (stash: PlaylistModeStash | null | undefined, base: Playlist): boolean => {
+  if (!stash || stash.playlistId !== base.playlistId) return false;
+  const derivedPhotosExplicit = base.items.some((i) => i.kind === 'photo_api_draw') || base.mode === 'mixed';
+  const norm = (workshop: Playlist['items'], photos: Playlist['items'], photosExplicit: boolean | undefined) => JSON.stringify({
+    workshop,
+    photos,
+    photosExplicit: photosExplicit ?? derivedPhotosExplicit,
+  });
+  return norm(stash.workshop ?? [], stash.photos ?? [], stash.photosExplicit)
+    !== norm(
+      base.items.filter((i) => i.kind === 'workshop'),
+      base.items.filter((i) => i.kind === 'photo_api_draw'),
+      derivedPhotosExplicit,
+    );
+};
+const stashDiffersFromDerivedJson = (stash: PlaylistModeStash | null | undefined, baseJson: string): boolean => {
+  if (!stash) return false;
+  try {
+    return stashDiffersFromDerived(stash, JSON.parse(baseJson) as Playlist);
+  } catch { return false; }
+};
+/** Park dirtiness is draft-vs-base OR stash-vs-derived-from-base: a stash-only
+ *  divergence (other-mode picks with an untouched draft) is genuinely dirty
+ *  and must reseed (with its stash) instead of being consumed as clean. */
+const parkIsDirty = (park: { draft: Playlist; baseJson: string; stash?: PlaylistModeStash | null }): boolean =>
+  JSON.stringify(park.draft) !== park.baseJson || stashDiffersFromDerivedJson(park.stash ?? null, park.baseJson);
+
 export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void; onPlaylistDeleted?: (playlistId: string) => void; active?: boolean }> = ({ playlist, onClose, onMore, onPlaylistDeleted, active = true }) => {
   const savePlaylist = useAppStore((s) => s.savePlaylist);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
@@ -374,11 +406,12 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // genuinely dirty against its own edit base, EVEN IF the store copy
   // changed while away (stale base): the parked base is kept, so the
   // changed-elsewhere save guard still blocks overwriting the new copy.
-  // Only a clean park (draft == baseJson) is just the old stored copy.
+  // Only a clean park (draft == baseJson AND stash == derived-from-base) is
+  // just the old stored copy; either divergence reseeds draft+stash.
   const parkedAtMount = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
   const parkSeed: { draft: Playlist; baseJson: string; stash: PlaylistModeStash | null } | null = (() => {
     if (!parkedAtMount || parkedAtMount.draft.playlistId !== playlist.playlistId) return null;
-    if (JSON.stringify(parkedAtMount.draft) === parkedAtMount.baseJson) return null;
+    if (!parkIsDirty(parkedAtMount)) return null;
     return { draft: parkedAtMount.draft, baseJson: parkedAtMount.baseJson, stash: parkedAtMount.stash ?? null };
   })();
   // Consume the park once this mount commits (not during render, so a
@@ -573,9 +606,18 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const current = draftRef.current;
     if (current && current.playlistId === playlistRef.current.playlistId) {
       const stash = editorStashRef.current;
+      // Never downgrade a repaired park written during this instance's life
+      // (a mid-flight save landing from a replaced instance writes the
+      // returned copy as the park base): parking this instance's stale
+      // pre-save base over it would resurrect the false changed-elsewhere
+      // verdict on the next remount. Keep this instance's draft/stash, but
+      // on the repaired base.
+      const existingPark = parkedPlaylistDrafts.get(current.playlistId) ?? null;
+      const baseJson = existingPark && existingPark.baseJson !== baseJsonRef.current
+        ? existingPark.baseJson : baseJsonRef.current;
       parkedPlaylistDrafts.set(current.playlistId, {
         draft: clonePlaylistDraft(current),
-        baseJson: baseJsonRef.current,
+        baseJson,
         stash: stash && stash.playlistId === current.playlistId ? clonePlaylistStash(stash) : null,
       });
     }
@@ -608,6 +650,29 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       setDraft(playlist);
       return;
     }
+    // Mid-save instance replacement (item 10): this instance reseeded from a
+    // park consumed during the save, so its draft is the SUBMITTED copy while
+    // the landing is the save's normalized return (name trimmed at save).
+    // That landing is our own save, not a change elsewhere: the submitted
+    // draft with its name trimmed EQUALS the incoming copy exactly, or a
+    // repaired park written at save landing already carries the incoming
+    // copy as its base. Adopt the incoming base (keeping any edits made
+    // after the remount) instead of the false changed-elsewhere warning.
+    if (prevPlaylist.playlistId === playlist.playlistId && currentDraft.playlistId === playlist.playlistId) {
+      const trimmedDraftJson = JSON.stringify({ ...currentDraft, name: rustTrim(currentDraft.name) });
+      const repairedPark = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
+      if (trimmedDraftJson === json) {
+        pendingResetRef.current = null;
+        baseJsonRef.current = json;
+        setDraft(playlist);
+        return;
+      }
+      if (repairedPark && repairedPark.baseJson === json) {
+        pendingResetRef.current = null;
+        baseJsonRef.current = json;
+        return;
+      }
+    }
     // Dirty is judged against BOTH bases: the draft must actually diverge
     // from what it was seeded from (prevJson — else it is just a stale copy
     // a reset harmlessly refreshes) AND from the INCOMING playlist (else
@@ -623,7 +688,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     if (!samePlaylist && prevPlaylist.playlistId !== playlist.playlistId) {
       const incomingPark = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
       if (incomingPark && incomingPark.draft.playlistId === playlist.playlistId
-        && JSON.stringify(incomingPark.draft) !== incomingPark.baseJson) {
+        && parkIsDirty(incomingPark)) {
         if (dirtyVsPrev && dirtyVsIncoming) {
           toast.error(new Error(`Your unsaved edits to “${currentDraft.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
           parkedPlaylistDrafts.delete(currentDraft.playlistId);
@@ -666,7 +731,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       baseJsonRef.current = JSON.stringify(playlist);
     }
   }, [draft, playlist]);
-  const dirty = JSON.stringify(draft) !== JSON.stringify(playlist);
+  // Dirty includes a diverged mode stash (other-mode picks not yet in the
+  // draft), judged against the stash derived from this draft's edit base —
+  // a stash-only divergence must enable Save/Undo exactly like a draft edit.
+  const dirty = JSON.stringify(draft) !== JSON.stringify(playlist)
+    || stashDiffersFromDerivedJson(editorStash, baseJsonRef.current);
 
   const save = async () => {
     // Shared registry, like remove(): a view save/import/delete in flight
@@ -684,6 +753,17 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // no longer diverges from anything.
     if (storeCopy && JSON.stringify(draftRef.current) === JSON.stringify(storeCopy)) {
       baseJsonRef.current = JSON.stringify(storeCopy);
+    }
+    // Repaired-park adoption (mid-save instance replacement): a save that
+    // landed while this instance was reseeding from a consumed park wrote a
+    // repaired park whose base IS the current store copy (our own save's
+    // return). Adopt that base instead of refusing this save as changed
+    // elsewhere over our own landing.
+    if (storeCopy) {
+      const repairedPark = parkedPlaylistDrafts.get(storeCopy.playlistId) ?? null;
+      if (repairedPark && repairedPark.baseJson === JSON.stringify(storeCopy)) {
+        baseJsonRef.current = repairedPark.baseJson;
+      }
     }
     if (!storeCopy || JSON.stringify(storeCopy) !== baseJsonRef.current) {
       toast.error(new Error(storeCopy
@@ -711,16 +791,26 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // Mid-save unmount park (see the unmount effect): it still holds the
       // PRE-save draft, and the setDraft below only reaches this (possibly
       // unmounted) instance's refs — a remount would reseed the submitted
-      // draft over the returned copy. Move an existing park to the
-      // returned copy/base (keeping any edits made after the save started
-      // as the parked draft, now based on the returned copy).
-      const existingPark = parkedPlaylistDrafts.get(savingFor);
-      if (existingPark) {
-        const untouched = JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft);
+      // draft over the returned copy. ALWAYS write the repaired park at
+      // save landing, regardless of instance liveness: if the instance was
+      // replaced mid-save, the remounted instance already CONSUMED the
+      // pre-save park (so no park exists to repair), and only this
+      // module-level write carries the returned copy/base to the next
+      // remount. A live instance's later unmount park overwrites it with
+      // its (repaired) live draft/base, so a lingering clean park is safe.
+      // Draft/stash are taken only when they still belong to the saved
+      // playlist (a live instance may have switched playlists mid-flight).
+      const existingPark = parkedPlaylistDrafts.get(savingFor) ?? null;
+      {
+        const currentForSaving = draftRef.current && draftRef.current.playlistId === savingFor ? draftRef.current : null;
+        const untouched = !currentForSaving || JSON.stringify(currentForSaving) === JSON.stringify(submittedDraft);
+        const stashForSaving = editorStashRef.current && editorStashRef.current.playlistId === savingFor
+          ? clonePlaylistStash(editorStashRef.current)
+          : (existingPark?.stash ? clonePlaylistStash(existingPark.stash) : null);
         parkedPlaylistDrafts.set(savingFor, {
-          draft: untouched ? clonePlaylistDraft(returned) : clonePlaylistDraft(draftRef.current),
+          draft: untouched || !currentForSaving ? clonePlaylistDraft(returned) : clonePlaylistDraft(currentForSaving),
           baseJson: JSON.stringify(returned),
-          stash: clonePlaylistStash(editorStashRef.current) ?? existingPark.stash ?? null,
+          stash: stashForSaving,
         });
       }
       if (JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft)) setDraft(returned);

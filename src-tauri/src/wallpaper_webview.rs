@@ -1258,8 +1258,58 @@ pub async fn show(
         let mut scripts_delivered = reuse_still_current;
         match app.get_webview_window(&label) {
             Some(window) if reuse_still_current => {
-                for js in &spec.on_load_scripts {
-                    scripts_delivered &= eval_with_retry(&window, js);
+                // Adoption loop, like the load handler: a property forward
+                // recorded+evaluated between these spec evals lands in the
+                // stored history, and a later full-properties spec eval
+                // would overwrite it on the live page while the history
+                // claims the forward — stale vs history. Recheck the stored
+                // history after each round and re-deliver the current set
+                // when it changed during the evals, so the live page ends
+                // on the recorded values. Only a fully delivered set loops:
+                // a failed eval takes the reload-home path below instead.
+                let mut delivered_scripts = spec.on_load_scripts.clone();
+                let mut adoption_rounds = 0u32;
+                loop {
+                    adoption_rounds += 1;
+                    let mut delivered = true;
+                    for js in &delivered_scripts {
+                        delivered &= eval_with_retry(&window, js);
+                    }
+                    scripts_delivered &= delivered;
+                    if !delivered || adoption_rounds >= 8 {
+                        break;
+                    }
+                    let current = WINDOWS
+                        .lock()
+                        .values()
+                        .find(|w| w.label == label)
+                        .map(|w| w.on_load_scripts.clone());
+                    match current {
+                        Some(current) if current != delivered_scripts => {
+                            delivered_scripts = current;
+                        }
+                        _ => break,
+                    }
+                }
+                // Final re-read after the cap, like the load handler: a
+                // forward landing during the last capped round updated the
+                // history after that round's delivery.
+                if scripts_delivered && adoption_rounds >= 8 {
+                    let current = WINDOWS
+                        .lock()
+                        .values()
+                        .find(|w| w.label == label)
+                        .map(|w| w.on_load_scripts.clone());
+                    if let Some(current) = current {
+                        if current != delivered_scripts {
+                            delivered_scripts = current;
+                            let mut delivered = true;
+                            for js in &delivered_scripts {
+                                delivered &= eval_with_retry(&window, js);
+                            }
+                            scripts_delivered &= delivered;
+                        }
+                    }
                 }
             }
             Some(_) => {}

@@ -766,13 +766,18 @@ fn type_components(ty: &str) -> usize {
 /// families (`int`/`ivec`/`bool`/`bvec`/`intN`…, `uint`/`uvec`/`uintN`…)
 /// pack as integers, everything else as floats.
 fn scalar_kind_of(ty: &str) -> ScalarKind {
-    if ty.starts_with("uint") || ty.starts_with("uvec") {
+    if ty.starts_with("uint") || ty.starts_with("uvec") || ty.starts_with("umat") {
         ScalarKind::Uint
     } else if ty.starts_with("int")
         || ty.starts_with("ivec")
         || ty.starts_with("bool")
         || ty.starts_with("bvec")
+        || ty.starts_with("imat")
+        || ty.starts_with("bmat")
     {
+        // `imat*`/`umat*`/`bmat*` matrix spellings (accepted by
+        // `parse_matrix_dims`/`type_components`) pack their columns as
+        // rounded integers like the vector families, not f32 bits.
         ScalarKind::Int
     } else {
         ScalarKind::Float
@@ -5260,17 +5265,24 @@ impl SceneRenderer {
             target_format,
             blending,
         );
+        // Owned lookup first: holding the `RefCell` borrow in the
+        // `if let` scrutinee kept it live through the `else` arm, so
+        // the `try_borrow_mut` insert below always failed and the
+        // cache stayed empty forever.
+        let cached_hit = self.we_pass_pipelines.borrow().get(&cache_key).map(|c| {
+            (
+                c.pipeline.clone(),
+                c.tex_layout.clone(),
+                c.slots.clone(),
+                c.metadata.clone(),
+                c.uniform_fields.clone(),
+                c.uniform_size,
+                c.pixel_space,
+            )
+        });
         let (pipeline, tex_layout, slots, metadata, uniform_fields, uniform_size, pixel_space) =
-            if let Some(cached) = self.we_pass_pipelines.borrow().get(&cache_key) {
-                (
-                    cached.pipeline.clone(),
-                    cached.tex_layout.clone(),
-                    cached.slots.clone(),
-                    cached.metadata.clone(),
-                    cached.uniform_fields.clone(),
-                    cached.uniform_size,
-                    cached.pixel_space,
-                )
+            if let Some(cached) = cached_hit {
+                cached
             } else {
                 let (vpath, fpath) = shader_stage_paths(shader);
                 let (vert, frag) =
@@ -7019,7 +7031,11 @@ impl SceneRenderer {
         {
             return;
         }
-        t.last_input = Some((text.to_string(), style.clone(), layer_size));
+        // `last_input` is recorded only after the budget gate below
+        // passes and the bitmap uploads (see `processed`): recording an
+        // over-cap rejection here cached it as processed, so identical
+        // later inputs early-returned the placeholder forever even
+        // after other layers' charges dropped.
         let (w, h) = bitmap_size(&t.font, text, style, (layer_size.x, layer_size.y));
         // Pass the native (pre-cap) box into `rasterize` (which caps the
         // bitmap itself): capping here first made the rasterizer lay out
@@ -7048,31 +7064,41 @@ impl SceneRenderer {
             .saturating_add(new_entry_bytes)
             .saturating_add(gpu_bytes)
             > MAX_SCENE_TEXT_BYTES;
-        if !over_text_budget
-            && t.cache.ensure(key, |k| {
+        let mut processed = false;
+        if !over_text_budget {
+            if t.cache.ensure(key, |k| {
                 rasterize(&font, &k.text, k.width, k.height, &k.style)
-            })
-        {
-            if let Some(bmp) = t.cache.bitmap() {
-                let (texture, view) = upload_rgba(
-                    device,
-                    queue,
-                    "scene_text",
-                    bmp.width,
-                    bmp.height,
-                    &bmp.rgba,
-                );
-                t.tex_w = bmp.width;
-                t.tex_h = bmp.height;
-                t.draw = Self::make_simple_draw_raw(
-                    device,
-                    simple_layout,
-                    &view,
-                    sampler,
-                    SimpleUniforms::new(Mat4::IDENTITY, Vec4::ONE),
-                );
-                t._texture = texture;
+            }) {
+                if let Some(bmp) = t.cache.bitmap() {
+                    let (texture, view) = upload_rgba(
+                        device,
+                        queue,
+                        "scene_text",
+                        bmp.width,
+                        bmp.height,
+                        &bmp.rgba,
+                    );
+                    t.tex_w = bmp.width;
+                    t.tex_h = bmp.height;
+                    t.draw = Self::make_simple_draw_raw(
+                        device,
+                        simple_layout,
+                        &view,
+                        sampler,
+                        SimpleUniforms::new(Mat4::IDENTITY, Vec4::ONE),
+                    );
+                    t._texture = texture;
+                    processed = true;
+                }
+            } else {
+                // `ensure` reported no switch: this exact key is already
+                // the cache's last ensured entry, whose upload happened
+                // when it became last — the input is processed too.
+                processed = t.cache.bitmap().is_some();
             }
+        }
+        if processed {
+            t.last_input = Some((text.to_string(), style.clone(), layer_size));
         }
         let valid = |v: f32| v.is_finite() && v >= 1.0;
         (t.quad_size, t.quad_offset) = if valid(layer_size.x) && valid(layer_size.y) {
@@ -8878,6 +8904,55 @@ mod perf_tests {
         pack_uniform_block_into(&fields, 32, &v, &v.constants, &mut buf, &mut floats);
         assert_eq!(buf, want);
         assert_eq!(&buf[4..8], &3.0f32.to_ne_bytes());
+    }
+
+    #[test]
+    fn round30_int_matrix_spellings_pack_as_integers() {
+        // `imat*`/`umat*`/`bmat*` columns pack as rounded integers, not
+        // f32 bits (they were classified Float by `scalar_kind_of`).
+        let values = |name: &str, vals: Vec<f32>| {
+            let mut v = UniformValues::default();
+            v.constants.insert(name.to_string(), vals);
+            v
+        };
+        let field = |ty: &str, size: usize| ReflectedUniformField {
+            name: "g_M".into(),
+            glsl_type: ty.into(),
+            byte_offset: 0,
+            byte_size: size,
+        };
+        let buf = pack_uniform_block(
+            &[field("imat4", 64)],
+            64,
+            &values(
+                "g_M",
+                vec![
+                    1.6, 2.4, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
+                    15.0, 16.0,
+                ],
+            ),
+        );
+        assert_eq!(&buf[0..4], &2i32.to_le_bytes(), "1.6 rounds to int 2");
+        assert_eq!(&buf[4..8], &2i32.to_le_bytes(), "2.4 rounds to int 2");
+        assert_eq!(
+            &buf[16..20],
+            &5i32.to_le_bytes(),
+            "column 1 at 16-byte stride"
+        );
+        let buf = pack_uniform_block(
+            &[field("umat2x3", 32)],
+            32,
+            &values("g_M", vec![1.6, 2.0, 3.0, 4.4, 5.0, 6.0]),
+        );
+        assert_eq!(&buf[0..4], &2u32.to_le_bytes());
+        assert_eq!(&buf[16..20], &4u32.to_le_bytes());
+        let buf = pack_uniform_block(
+            &[field("bmat2", 32)],
+            32,
+            &values("g_M", vec![1.0, 0.0, 0.0, 1.0]),
+        );
+        assert_eq!(&buf[0..4], &1i32.to_le_bytes());
+        assert_eq!(&buf[20..24], &1i32.to_le_bytes());
     }
 }
 

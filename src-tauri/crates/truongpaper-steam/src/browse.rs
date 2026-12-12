@@ -827,19 +827,17 @@ impl ForeignHtmlStack {
         }
     }
 
-    /// Index of the first entry with depth >= `pos`: the outermost
-    /// `</template>` truncation point — entries at the template's own
-    /// root depth were opened inside the template and leave with it
-    /// (mirroring the ordinary stack's truncation at template pop),
-    /// unlike `first_depth_gt`, which kept same-depth entries alive to
-    /// block later pop-throughs as if they were still open.
-    fn first_depth_ge(&self, pos: usize) -> Option<usize> {
-        if self.depths_sorted {
-            let idx = self.depths.partition_point(|&d| d < pos);
-            (idx < self.depths.len()).then_some(idx)
-        } else {
-            self.depths.iter().position(|&d| d >= pos)
-        }
+    /// Index of the first entry with ancestry seq > `seq`: the
+    /// outermost `</template>` truncation point — only entries opened
+    /// INSIDE the template (seq greater than the template element's
+    /// own seq) leave with it. Same-depth entries opened BEFORE the
+    /// template (`depth == template_root_base`, seq below the
+    /// template's) must survive, which a depth-based truncation
+    /// wrongly deleted. Seqs increase strictly by index, so this is a
+    /// partition point.
+    fn first_seq_gt(&self, seq: u64) -> Option<usize> {
+        let idx = self.seqs.partition_point(|&s| s <= seq);
+        (idx < self.seqs.len()).then_some(idx)
     }
 
     /// Topmost entry index named `tag` at a depth below `depth`: walks
@@ -1306,6 +1304,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // identifier as real markup).
         let mut bogus_is_doctype = false;
         let mut bogus_doctype_quote: Option<u8> = None;
+        let mut bogus_doctype_phase: u8 = 0;
         // Foreign-content (SVG/MathML) element stack: inside it, HTML
         // raw-text/script tokenisation does not apply (a `<script>` there is
         // a foreign element, not HTML script data) and `<![CDATA[` is a real
@@ -1405,6 +1404,43 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // go through the stack's incremental indexes: starts are binary
         // searches and membership tests are count lookups, so a deep
         // segment (800k nested divs in one foreignObject) stays linear.
+        // DOCTYPE scan state machine (shared by the main and template
+        // bogus-comment handlers): `phase` 0 = before-name, 1 = name,
+        // 2 = after-name. Quotes are literal name characters in phases
+        // 0-1 (no quote tracking); only after the name do quotes open
+        // quoted identifiers (public/system ids) whose `>` is data.
+        // Returns true when `b` closes the declaration (`>` outside a
+        // quoted identifier).
+        fn doctype_scan_byte(phase: &mut u8, quote: &mut Option<u8>, b: u8) -> bool {
+            if let Some(q) = *quote {
+                if b == q {
+                    *quote = None;
+                }
+                return false;
+            }
+            if b == b'>' {
+                return true;
+            }
+            let is_ws = matches!(b, b' ' | b'\t' | b'\n' | 0x0C | b'\r');
+            match *phase {
+                0 => {
+                    if !is_ws {
+                        *phase = 1;
+                    }
+                }
+                1 => {
+                    if is_ws {
+                        *phase = 2;
+                    }
+                }
+                _ => {
+                    if b == b'"' || b == b'\'' {
+                        *quote = Some(b);
+                    }
+                }
+            }
+            false
+        }
         fn pop_implied_foreign_html_end_tags(
             stack: &mut ForeignHtmlStack,
             depth: usize,
@@ -1424,33 +1460,92 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
             }
         }
+        // Whether a SPECIAL element (address/div/p exempted, per the
+        // li/dd/dt start-tag loop) stands above `pos` in the segment:
+        // the loop stops there without closing. Answered from the
+        // per-name position index (82 binary searches), not a rescan.
+        fn foreign_special_barrier_above(
+            stack: &ForeignHtmlStack,
+            depth: usize,
+            pos: usize,
+        ) -> bool {
+            SPECIAL_HTML_TAGS
+                .iter()
+                .filter(|name| !matches!(**name, "address" | "div" | "p"))
+                .filter_map(|name| stack.segment_rposition(depth, name))
+                .any(|p| p > pos)
+        }
+        // li/dd/dt start-tag close (foreign twin): walk-from-top spec
+        // loop modelled as indexed checks — target present, in scope,
+        // and no special (non-exempt) barrier above it — BEFORE any
+        // implied end tags are generated; only then pop implied ends
+        // (except the target name) and truncate through the match.
+        fn foreign_html_close_list_item(
+            stack: &mut ForeignHtmlStack,
+            depth: usize,
+            targets: &[&str],
+            exclude: Option<&str>,
+        ) -> bool {
+            let scope_tag = if targets.contains(&"li") { "li" } else { "dd" };
+            let Some(pos) = targets
+                .iter()
+                .filter_map(|t| stack.segment_rposition(depth, t))
+                .max()
+            else {
+                return false;
+            };
+            if stack.scope_stop_above_for(scope_tag, pos)
+                || foreign_special_barrier_above(stack, depth, pos)
+            {
+                return false;
+            }
+            pop_implied_foreign_html_end_tags(stack, depth, exclude);
+            let Some(pos) = targets
+                .iter()
+                .filter_map(|t| stack.segment_rposition(depth, t))
+                .max()
+            else {
+                return false;
+            };
+            if stack.scope_stop_above_for(scope_tag, pos) {
+                return false;
+            }
+            stack.truncate(pos);
+            true
+        }
         fn foreign_html_close_in_segment(
             stack: &mut ForeignHtmlStack,
             depth: usize,
             tag: &str,
         ) -> bool {
-            pop_implied_foreign_html_end_tags(stack, depth, Some(tag));
-            // Absent-tag fast path: the position-index lookup below
-            // runs only when the tag is present: a scope-blocked
-            // verdict mutates nothing, so the lookup must not rescan
-            // the segment per repeat (it is O(log n) via the index).
+            // Pre-check presence + scope BEFORE generating implied
+            // ends (mirrors the ordinary specific-end-tag pattern): a
+            // missing or scope-blocked target mutates nothing. The
+            // lookup is O(log n) via the index, so this stays cheap
+            // on repeats.
             if !stack.seg_has(depth, tag) {
                 return false;
             }
-            if let Some(idx) = stack.segment_rposition(depth, tag) {
-                // Scope-bound (mirrors `html_ancestor_close_in`): a
-                // scope-stop element above the target in ancestry
-                // order stops the auto-close truncation. The scope
-                // list is per-tag (`p` button scope, `li` list-item
-                // scope, `table` table scope, else default).
-                if stack.scope_stop_above_for(tag, idx) {
-                    return false;
-                }
-                stack.truncate(idx);
-                true
-            } else {
-                false
+            let Some(idx) = stack.segment_rposition(depth, tag) else {
+                return false;
+            };
+            // Scope-bound (mirrors `html_ancestor_close_in`): a
+            // scope-stop element above the target in ancestry
+            // order stops the auto-close truncation. The scope
+            // list is per-tag (`p` button scope, `li` list-item
+            // scope, `table` table scope, else default).
+            if stack.scope_stop_above_for(tag, idx) {
+                return false;
             }
+            pop_implied_foreign_html_end_tags(stack, depth, Some(tag));
+            let Some(idx) = stack.segment_rposition(depth, tag) else {
+                return false;
+            };
+            if stack.scope_stop_above_for(tag, idx) {
+                return false;
+            }
+            stack.truncate(idx);
+            true
         }
         // Start-tag auto-close for HTML elements inserted inside foreign
         // content (in-body rules): `p` closed by block starts, `li` by
@@ -1459,7 +1554,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // Returns false when the token is ignored outright (a second
         // `form` while one is open in the segment).
         fn foreign_html_auto_close(stack: &mut ForeignHtmlStack, depth: usize, eff: &str) -> bool {
-            const P_CLOSERS: [&str; 36] = [
+            const P_CLOSERS: [&str; 35] = [
                 "address",
                 "article",
                 "aside",
@@ -1492,7 +1587,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "hr",
                 "xmp",
                 "plaintext",
-                "iframe",
                 "h1",
                 "h2",
                 "h3",
@@ -1503,26 +1597,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             match eff {
                 "li" => {
                     foreign_html_close_in_segment(stack, depth, "p");
-                    foreign_html_close_in_segment(stack, depth, "li");
+                    foreign_html_close_list_item(stack, depth, &["li"], Some("li"));
                 }
                 "dd" | "dt" => {
                     foreign_html_close_in_segment(stack, depth, "p");
-                    pop_implied_foreign_html_end_tags(stack, depth, Some(eff));
-                    if stack.seg_has(depth, "dd") || stack.seg_has(depth, "dt") {
-                        let pos = ["dd", "dt"]
-                            .iter()
-                            .filter_map(|t| stack.segment_rposition(depth, t))
-                            .max();
-                        // Scope-bound like the ordinary-HTML twin
-                        // (`html_ancestor_auto_close`'s dd/dt): never
-                        // truncate through a scope-stop element above
-                        // the dd/dt match.
-                        if let Some(pos) = pos {
-                            if !stack.has_scope_stop_above(pos) {
-                                stack.truncate(pos);
-                            }
-                        }
-                    }
+                    foreign_html_close_list_item(stack, depth, &["dd", "dt"], Some(eff));
                 }
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     foreign_html_close_in_segment(stack, depth, "p");
@@ -1547,7 +1626,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     }
                 }
                 "button" => {
-                    foreign_html_close_in_segment(stack, depth, "p");
+                    // Close a p only when a button is in button scope
+                    // (spec button-start rule); an unconditional p-close
+                    // here wrongly popped p's with no button open.
+                    let button_in_scope = stack
+                        .segment_rposition(depth, "button")
+                        .is_some_and(|pos| !stack.scope_stop_above_for("button", pos));
+                    if button_in_scope {
+                        foreign_html_close_in_segment(stack, depth, "p");
+                    }
                     foreign_html_close_in_segment(stack, depth, "button");
                 }
                 "a" => {
@@ -1632,45 +1719,58 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 } else {
                     None
                 };
-                pop_implied_foreign_html_end_tags(stack, depth, exclude);
+                // Pre-check target presence + scope BEFORE generating
+                // implied ends (mirrors the ordinary twin at its
+                // specific-end-tag pattern): an absent or scope-blocked
+                // target ignores the token without mutating the stack.
                 if is_heading {
-                    let any_heading = ["h1", "h2", "h3", "h4", "h5", "h6"]
+                    let Some(pos) = ["h1", "h2", "h3", "h4", "h5", "h6"]
                         .iter()
-                        .any(|h| stack.seg_has(depth, h));
-                    if any_heading {
-                        let pos = ["h1", "h2", "h3", "h4", "h5", "h6"]
-                            .iter()
-                            .filter_map(|h| stack.segment_rposition(depth, h))
-                            .max();
-                        if let Some(pos) = pos {
-                            // Scope-bound: a scope-stop element above
-                            // the heading match stops the truncation
-                            // (truncating through it would pop roots
-                            // the spec keeps open, stranding the
-                            // following marker in foreign content).
-                            if stack.has_scope_stop_above(pos) {
-                                return false;
-                            }
-                            stack.truncate(pos);
-                            return true;
-                        }
+                        .filter_map(|h| stack.segment_rposition(depth, h))
+                        .max()
+                    else {
+                        return false;
+                    };
+                    // Scope-bound: a scope-stop element above the
+                    // heading match stops the truncation (truncating
+                    // through it would pop roots the spec keeps open,
+                    // stranding the following marker in foreign content).
+                    if stack.has_scope_stop_above(pos) {
+                        return false;
                     }
+                    pop_implied_foreign_html_end_tags(stack, depth, exclude);
+                    let Some(pos) = ["h1", "h2", "h3", "h4", "h5", "h6"]
+                        .iter()
+                        .filter_map(|h| stack.segment_rposition(depth, h))
+                        .max()
+                    else {
+                        return false;
+                    };
+                    if stack.has_scope_stop_above(pos) {
+                        return false;
+                    }
+                    stack.truncate(pos);
+                    return true;
+                }
+                let Some(pos) = stack.segment_rposition(depth, tag) else {
+                    return false;
+                };
+                // Scope-bound like the heading case above: never
+                // truncate through a scope-stop element above the match
+                // (per-tag scope list: `p` button scope, `li` list-item,
+                // `table` table).
+                if stack.scope_stop_above_for(tag, pos) {
                     return false;
                 }
-                if stack.seg_has(depth, tag) {
-                    if let Some(pos) = stack.segment_rposition(depth, tag) {
-                        // Scope-bound like the heading case above:
-                        // never truncate through a scope-stop element
-                        // above the match (per-tag scope list: `p`
-                        // button scope, `li` list-item, `table` table).
-                        if stack.scope_stop_above_for(tag, pos) {
-                            return false;
-                        }
-                        stack.truncate(pos);
-                        return true;
-                    }
+                pop_implied_foreign_html_end_tags(stack, depth, exclude);
+                let Some(pos) = stack.segment_rposition(depth, tag) else {
+                    return false;
+                };
+                if stack.scope_stop_above_for(tag, pos) {
+                    return false;
                 }
-                return false;
+                stack.truncate(pos);
+                return true;
             }
             // Any-other end tag with no match in the segment: the walk
             // below could only exhaust the segment (or stop at a special
@@ -1881,6 +1981,60 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
             }
         }
+        // Whether a scope-stop element for `tag` sits above `pos`
+        // (above `base`): the search stops there.
+        fn html_scope_stop_above(counts: &NameIndex, base: usize, tag: &str, pos: usize) -> bool {
+            scope_stop_tags_for(tag)
+                .iter()
+                .filter_map(|stop| counts.rposition_from(stop, base))
+                .any(|stop_pos| stop_pos > pos)
+        }
+        // Ordinary twin of `foreign_special_barrier_above`.
+        fn html_special_barrier_above(counts: &NameIndex, base: usize, pos: usize) -> bool {
+            SPECIAL_HTML_TAGS
+                .iter()
+                .filter(|name| !matches!(**name, "address" | "div" | "p"))
+                .filter_map(|name| counts.rposition_from(name, base))
+                .any(|p| p > pos)
+        }
+        // li/dd/dt start-tag close (ordinary twin of
+        // `foreign_html_close_list_item`): presence + scope + special
+        // barrier pre-checked before any implied ends are generated.
+        fn html_ancestor_close_list_item(
+            stack: &mut Vec<String>,
+            counts: &mut NameIndex,
+            seqs: &mut Vec<u64>,
+            base: usize,
+            targets: &[&str],
+            exclude: Option<&str>,
+        ) -> bool {
+            let scope_tag = if targets.contains(&"li") { "li" } else { "dd" };
+            let Some(pos) = targets
+                .iter()
+                .filter_map(|t| counts.rposition_from(t, base))
+                .max()
+            else {
+                return false;
+            };
+            if html_scope_stop_above(counts, base, scope_tag, pos)
+                || html_special_barrier_above(counts, base, pos)
+            {
+                return false;
+            }
+            html_ancestor_pop_implied(stack, counts, seqs, base, exclude);
+            let Some(pos) = targets
+                .iter()
+                .filter_map(|t| counts.rposition_from(t, base))
+                .max()
+            else {
+                return false;
+            };
+            if html_scope_stop_above(counts, base, scope_tag, pos) {
+                return false;
+            }
+            html_ancestor_truncate(stack, counts, seqs, pos);
+            true
+        }
         fn html_ancestor_close_in(
             stack: &mut Vec<String>,
             counts: &mut NameIndex,
@@ -1888,26 +2042,29 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             base: usize,
             tag: &str,
         ) -> bool {
-            html_ancestor_pop_implied(stack, counts, seqs, base, Some(tag));
-            match counts.rposition_from(tag, base) {
-                Some(pos) => {
-                    // Scope-bound: a scope-stop element above the target
-                    // (e.g. an `object` over the `p` when an `h2` start
-                    // auto-closes it) stops the search — truncating
-                    // through it would delete the scope ancestor and a
-                    // later pop-through would miss its blocker.
-                    let scoped = scope_stop_tags_for(tag)
-                        .iter()
-                        .filter_map(|stop| counts.rposition_from(stop, base))
-                        .any(|stop_pos| stop_pos > pos);
-                    if scoped {
-                        return false;
-                    }
-                    html_ancestor_truncate(stack, counts, seqs, pos);
-                    true
-                }
-                None => false,
+            // Pre-check presence + scope BEFORE generating implied
+            // ends (mirrors the ordinary specific-end-tag pattern): a
+            // missing or scope-blocked target mutates nothing.
+            let Some(pos) = counts.rposition_from(tag, base) else {
+                return false;
+            };
+            // Scope-bound: a scope-stop element above the target
+            // (e.g. an `object` over the `p` when an `h2` start
+            // auto-closes it) stops the search — truncating
+            // through it would delete the scope ancestor and a
+            // later pop-through would miss its blocker.
+            if html_scope_stop_above(counts, base, tag, pos) {
+                return false;
             }
+            html_ancestor_pop_implied(stack, counts, seqs, base, Some(tag));
+            let Some(pos) = counts.rposition_from(tag, base) else {
+                return false;
+            };
+            if html_scope_stop_above(counts, base, tag, pos) {
+                return false;
+            }
+            html_ancestor_truncate(stack, counts, seqs, pos);
+            true
         }
         // Start-tag auto-close for the ordinary ancestor stack,
         // mirroring `foreign_html_auto_close` over the whole stack
@@ -1925,7 +2082,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             base: usize,
             eff: &str,
         ) -> bool {
-            const P_CLOSERS: [&str; 36] = [
+            const P_CLOSERS: [&str; 35] = [
                 "address",
                 "article",
                 "aside",
@@ -1958,7 +2115,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "hr",
                 "xmp",
                 "plaintext",
-                "iframe",
                 "h1",
                 "h2",
                 "h3",
@@ -1969,26 +2125,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             match eff {
                 "li" => {
                     html_ancestor_close_in(stack, counts, seqs, base, "p");
-                    html_ancestor_close_in(stack, counts, seqs, base, "li");
+                    html_ancestor_close_list_item(stack, counts, seqs, base, &["li"], Some("li"));
                 }
                 "dd" | "dt" => {
                     html_ancestor_close_in(stack, counts, seqs, base, "p");
-                    html_ancestor_pop_implied(stack, counts, seqs, base, Some(eff));
-                    let pos = ["dd", "dt"]
-                        .iter()
-                        .filter_map(|t| counts.rposition_from(t, base))
-                        .max();
-                    if let Some(pos) = pos {
-                        // Scope-bound like `html_ancestor_close_in`:
-                        // never truncate through a scope-stop ancestor.
-                        let scoped = HTML_SCOPE_STOP_TAGS
-                            .iter()
-                            .filter_map(|stop| counts.rposition_from(stop, base))
-                            .any(|stop_pos| stop_pos > pos);
-                        if !scoped {
-                            html_ancestor_truncate(stack, counts, seqs, pos);
-                        }
-                    }
+                    html_ancestor_close_list_item(
+                        stack,
+                        counts,
+                        seqs,
+                        base,
+                        &["dd", "dt"],
+                        Some(eff),
+                    );
                 }
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     html_ancestor_close_in(stack, counts, seqs, base, "p");
@@ -2007,7 +2155,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     }
                 }
                 "button" => {
-                    html_ancestor_close_in(stack, counts, seqs, base, "p");
+                    // Close a p only when a button is in button scope
+                    // (spec button-start rule); an unconditional p-close
+                    // here wrongly popped p's with no button open.
+                    let button_in_scope = counts
+                        .rposition_from("button", base)
+                        .is_some_and(|pos| !html_scope_stop_above(counts, base, "button", pos));
+                    if button_in_scope {
+                        html_ancestor_close_in(stack, counts, seqs, base, "p");
+                    }
                     html_ancestor_close_in(stack, counts, seqs, base, "button");
                 }
                 "a" => {
@@ -2562,6 +2718,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // reach below this boundary (a pre-template ancestor is not
         // closable from inside the template).
         let mut template_html_base = 0usize;
+        // Ancestry seq of the outermost `<template>` element itself
+        // (the `ancestry_seq` value its push just took): the depth-1
+        // `</template>` foreign-stack truncation keeps every entry
+        // with seq <= this (opened before/outside the template).
+        let mut template_open_seq: u64 = 0;
         // Previous `template_html_base` values for NESTED templates
         // (HTML-node starts inside template contents): each nested
         // `<template>` pushes a scope marker (`template` onto the
@@ -2638,6 +2799,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         let mut template_in_bogus_comment = false;
         let mut template_bogus_is_doctype = false;
         let mut template_bogus_doctype_quote: Option<u8> = None;
+        let mut template_bogus_doctype_phase: u8 = 0;
         let mut template_script_escape = 0u8;
         let end_tag_at = |i: usize, prefix: &[u8]| -> bool { html_tag_at(lower_bytes, i, prefix) };
         // Skip the remainder of a tag (attributes through the closing `>`,
@@ -2830,20 +2992,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // consumed first and a `>` inside quotes is data.
                 let b = lower_bytes[i];
                 if bogus_is_doctype {
-                    match bogus_doctype_quote {
-                        Some(q) => {
-                            if b == q {
-                                bogus_doctype_quote = None;
-                            }
-                        }
-                        None => {
-                            if b == b'"' || b == b'\'' {
-                                bogus_doctype_quote = Some(b);
-                            } else if b == b'>' {
-                                in_bogus_comment = false;
-                                bogus_is_doctype = false;
-                            }
-                        }
+                    if doctype_scan_byte(&mut bogus_doctype_phase, &mut bogus_doctype_quote, b) {
+                        in_bogus_comment = false;
+                        bogus_is_doctype = false;
                     }
                 } else if b == b'>' {
                     in_bogus_comment = false;
@@ -2876,20 +3027,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     if template_in_bogus_comment {
                         let b = lower_bytes[i];
                         if template_bogus_is_doctype {
-                            match template_bogus_doctype_quote {
-                                Some(q) => {
-                                    if b == q {
-                                        template_bogus_doctype_quote = None;
-                                    }
-                                }
-                                None => {
-                                    if b == b'"' || b == b'\'' {
-                                        template_bogus_doctype_quote = Some(b);
-                                    } else if b == b'>' {
-                                        template_in_bogus_comment = false;
-                                        template_bogus_is_doctype = false;
-                                    }
-                                }
+                            if doctype_scan_byte(
+                                &mut template_bogus_doctype_phase,
+                                &mut template_bogus_doctype_quote,
+                                b,
+                            ) {
+                                template_in_bogus_comment = false;
+                                template_bogus_is_doctype = false;
                             }
                         } else if b == b'>' {
                             template_in_bogus_comment = false;
@@ -2950,6 +3094,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         }
                         if template_script_escape == 0 && window.starts_with(b"<!--") {
                             template_script_escape = 1;
+                            i += 4;
+                            continue;
+                        }
+                        if template_script_escape > 0 && window.starts_with(b"--!>") {
+                            template_script_escape = 0;
                             i += 4;
                             continue;
                         }
@@ -3024,13 +3173,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     // must not close the template.
                     if window.starts_with(b"<?") || window.starts_with(b"<!") {
                         template_in_bogus_comment = true;
-                        template_bogus_is_doctype = window.starts_with(b"<!doctype")
-                            && matches!(
-                                window.get(9),
-                                None | Some(b' ' | b'\t' | b'\n' | 0x0C | b'\r' | b'>')
-                            );
+                        // `<!doctype` in any following char is a DOCTYPE
+                        // (no whitespace/`>` required after the keyword);
+                        // `<!` + a letter that is not this keyword is a
+                        // bogus comment regardless of what follows.
+                        template_bogus_is_doctype = window.starts_with(b"<!doctype");
                         template_bogus_doctype_quote = None;
-                        i += 2;
+                        template_bogus_doctype_phase = 0;
+                        i += if template_bogus_is_doctype { 9 } else { 2 };
                         continue;
                     }
                     if window.starts_with(b"</")
@@ -3655,7 +3805,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             template_root_base,
                         );
                         let html_keep = foreign_html_stack
-                            .first_depth_ge(template_root_base)
+                            .first_seq_gt(template_open_seq)
                             .unwrap_or_else(|| foreign_html_stack.open.len());
                         foreign_html_stack.truncate(html_keep);
                     } else if !end_tag_at(i, &raw_end) || !foreign_stack.is_empty() {
@@ -3720,6 +3870,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     }
                     if script_escape == 0 && window.starts_with(b"<!--") {
                         script_escape = 1;
+                        i += 4;
+                        continue;
+                    }
+                    if script_escape > 0 && window.starts_with(b"--!>") {
+                        script_escape = 0;
                         i += 4;
                         continue;
                     }
@@ -4311,6 +4466,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             template_foreign_base = foreign_elem_stack.len();
                             template_root_base = foreign_stack.len();
                             template_html_base = html_ancestor_stack.len();
+                            // The template element's own push (foreign or
+                            // ordinary, just above in this tag's handling)
+                            // took the current ancestry_seq.
+                            template_open_seq = ancestry_seq;
                             template_marker_stack.clear();
                         }
                         template_nested.clear();
@@ -4365,13 +4524,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             if window.starts_with(b"<!") || window.starts_with(b"<?") {
                 in_bogus_comment = true;
-                bogus_is_doctype = window.starts_with(b"<!doctype")
-                    && matches!(
-                        window.get(9),
-                        None | Some(b' ' | b'\t' | b'\n' | 0x0C | b'\r' | b'>')
-                    );
+                // `<!doctype` in any following char is a DOCTYPE (no
+                // whitespace/`>` required after the keyword); `<!` + a
+                // letter that is not this keyword is a bogus comment
+                // regardless of what follows.
+                bogus_is_doctype = window.starts_with(b"<!doctype");
                 bogus_doctype_quote = None;
-                i += 2;
+                bogus_doctype_phase = 0;
+                i += if bogus_is_doctype { 9 } else { 2 };
                 continue;
             }
             if lower_bytes[i] == b'<' {
@@ -4686,6 +4846,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             if script_escape == 0 && lower_bytes[i..].starts_with(b"<!--") {
                 script_escape = 1;
+                i += 4;
+                continue;
+            }
+            if script_escape > 0 && lower_bytes[i..].starts_with(b"--!>") {
+                script_escape = 0;
                 i += 4;
                 continue;
             }

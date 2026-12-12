@@ -477,7 +477,7 @@ impl Timeline {
                 let s = self.play_state.get();
                 if !s.playing {
                     // Start-paused (never played) or explicitly paused/set: hold.
-                    return if s.stateful {
+                    let frame = if s.stateful {
                         // frozen (seconds) × fps in f64, then clamped: the
                         // f32 product overflowed to infinity for a huge
                         // frozen/fps pair before the clamp bound applied.
@@ -487,6 +487,20 @@ impl Timeline {
                     } else {
                         0.0
                     };
+                    // Record the shown frame on EVERY paused sample: a
+                    // paused sample at frame 0 counts as shown. Without
+                    // this, play() -> pause() with no playing sample in
+                    // between fell back to the current system wall clock
+                    // in `pause()` instead of holding the shown frame.
+                    let mut s = s;
+                    s.last_wall_frame = frame;
+                    if frame.is_finite() && self.fps.is_finite() && self.fps > 0.0 {
+                        s.frozen = Some(
+                            ((frame as f64 / self.fps as f64).clamp(0.0, f32::MAX as f64)) as f32,
+                        );
+                    }
+                    self.play_state.set(s);
+                    return frame;
                 }
                 let secs = wall_seconds_of_day
                     .filter(|s| s.is_finite())
@@ -1061,5 +1075,20 @@ mod tests {
     #[test]
     fn no_keys_is_none() {
         assert!(Timeline::parse(&Value::parse(r#"{ "options": {} }"#).unwrap()).is_none());
+    }
+
+    #[test]
+    fn round30_paused_timeofday_sample_counts_as_shown() {
+        // (24) A paused TimeOfDay sample returns frame 0 and records it
+        // as shown: play() -> pause() with no playing sample in between
+        // holds the shown 0 instead of falling back to the wall clock.
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 100, "value": 100 } ],
+            "options": { "fps": 10, "length": 100, "mode": "timeofday", "startpaused": true } }"#,
+        );
+        assert_eq!(t.frame_at_wall(0.0, Some(43_200.0)), 0.0);
+        t.play();
+        t.pause();
+        assert_eq!(t.frame_at_wall(0.0, Some(43_200.0)), 0.0);
     }
 }

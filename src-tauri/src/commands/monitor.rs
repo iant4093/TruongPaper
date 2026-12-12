@@ -533,6 +533,7 @@ pub(crate) fn transition_for(
 /// runtime kind it installs). `PhotoApi`/`None` have no backing row and
 /// always exist. Row-backed kinds whose row is gone must never be
 /// persisted as a monitor source again — no apply can resolve them.
+#[allow(dead_code)] // superseded by `persist_monitor_source_checked_with_photo` at the rollback site
 pub(crate) fn source_still_exists(
     state: &AppState,
     source: &WallpaperSource,
@@ -1423,6 +1424,7 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".wasm")
         || lower.ends_with(".pyc")
         || lower.ends_with(".py")
+        || lower.ends_with(".pyw")
         || lower.ends_with(".lua")
         || lower.ends_with(".rb")
         || lower.ends_with(".pl")
@@ -1447,12 +1449,37 @@ fn is_executable_companion_name(name: &str) -> bool {
         // (`.js` above does not subsume either spelling).
         || lower.ends_with(".cjs")
         || lower.ends_with(".mjs")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
         // Loose Electron/NW.js `package.json` manifests: the host resolves
         // the entry point through `main`/`exports` in a sibling manifest,
         // so the manifest text itself redirects loading and is bound.
         // Exact basename only — an arbitrary `.json` (or a name merely
         // ending in it) stays data.
         || lower == "package.json"
+}
+
+/// The file name a symlink at `path` resolves to (its canonical target's
+/// name), for companion classification: a link named innocuously
+/// (`data.txt`) pointing at a script/library target (`run.py`, `lib.so`)
+/// is loaded *by its target's* type through the link name, so the target
+/// name must classify exactly like the link name would.
+fn symlink_target_name(path: &Path) -> Option<String> {
+    path.canonicalize()
+        .ok()?
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+/// Whether a companion candidate is loadable by name: the walked name
+/// itself, or (for a symlink) the name of the file it resolves to.
+fn companion_name_loadable(name: &str, target_name: Option<&str>) -> bool {
+    is_loadable_companion_name(name)
+        || is_executable_companion_name(name)
+        || target_name.is_some_and(|target| {
+            is_loadable_companion_name(target) || is_executable_companion_name(target)
+        })
 }
 
 /// Whether leading `bytes` identify loadable code by magic, regardless of
@@ -1474,6 +1501,12 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
         &[0xca, 0xfe, 0xba, 0xbf],
     ];
     if MACHO_MAGICS.iter().any(|magic| bytes.starts_with(magic)) {
+        return true;
+    }
+    // WebAssembly modules (`\0asm`) and Lua chunks (`\x1bLua`) are loadable
+    // by path regardless of name, like the native images above.
+    if bytes.starts_with(&[0x00, b'a', b's', b'm']) || bytes.starts_with(&[0x1b, b'L', b'u', b'a'])
+    {
         return true;
     }
     bytes.starts_with(b"MZ")
@@ -1723,8 +1756,12 @@ fn skipped_dir_contains_loadable(dir: &Path, probe_total: &mut usize) -> Result<
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
+            // Exec-bit and target-name classification follow symlinks: a
+            // link to an executable/script target is loadable through the
+            // link name even when the link name itself looks innocuous
+            // (`DirEntry::metadata` follows the link to the target).
             #[cfg(unix)]
-            let exec_bit = kind.is_file()
+            let exec_bit = (kind.is_file() || kind.is_symlink())
                 && entry
                     .metadata()
                     .map(|m| {
@@ -1734,8 +1771,12 @@ fn skipped_dir_contains_loadable(dir: &Path, probe_total: &mut usize) -> Result<
                     .unwrap_or(false);
             #[cfg(not(unix))]
             let exec_bit = false;
-            if is_loadable_companion_name(&name) || is_executable_companion_name(&name) || exec_bit
-            {
+            let target_name = if kind.is_symlink() {
+                symlink_target_name(&entry.path())
+            } else {
+                None
+            };
+            if companion_name_loadable(&name, target_name.as_deref()) || exec_bit {
                 return Ok(true);
             }
             #[cfg(windows)]
@@ -1942,8 +1983,11 @@ fn companion_candidates(
             // Executable-bit binaries (Mach-O helpers on Unix) count as sibling
             // executables alongside .exe files; both are launchable by the main
             // process, so both belong in the fingerprint.
+            // Exec-bit follows symlinks (`DirEntry::metadata` reports the
+            // target): a link to an executable target is launchable through
+            // the link name even when the name itself is innocuous.
             #[cfg(unix)]
-            let exec_bit = kind.is_file()
+            let exec_bit = (kind.is_file() || kind.is_symlink())
                 && entry
                     .metadata()
                     .map(|m| {
@@ -1953,6 +1997,11 @@ fn companion_candidates(
                     .unwrap_or(false);
             #[cfg(not(unix))]
             let exec_bit = false;
+            let target_name = if kind.is_symlink() {
+                symlink_target_name(&entry.path())
+            } else {
+                None
+            };
             // Magic-byte classification regardless of name: a regular
             // file by its own bytes, a symlink by its canonical target's
             // bytes (a symlinked *file* classified this way is then
@@ -1965,11 +2014,7 @@ fn companion_candidates(
                     .canonicalize()
                     .is_ok_and(|resolved| file_has_loadable_magic(&resolved))
             };
-            if !(is_loadable_companion_name(&name)
-                || is_executable_companion_name(&name)
-                || exec_bit
-                || magic)
-            {
+            if !(companion_name_loadable(&name, target_name.as_deref()) || exec_bit || magic) {
                 continue;
             }
             let path = entry.path();
@@ -3088,7 +3133,7 @@ async fn start_wallpaper_runtime(
     install_dir: &Path,
     core_assets_dir: PathBuf,
     vfs: WeVirtualFileSystem,
-) -> Result<(), String> {
+) -> Result<IpcTransitionType, String> {
     let project_file = item
         .project_json
         .get("file")
@@ -3100,6 +3145,14 @@ async fn start_wallpaper_runtime(
     let audio_reactive = item.audio_reactive;
     let props = effective_user_properties(&item.project_json, &item.user_properties);
     let host = &state.host;
+    // The transition captured at activation (inside `activate` below): the
+    // caller emits exactly what the host was installed with, never a
+    // recomputation after `start` returns (settings/source could have
+    // changed across the runtime start, making the recomputed value differ
+    // from the transition actually used).
+    let captured_transition: Arc<std::sync::Mutex<Option<IpcTransitionType>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let activate_captured = Arc::clone(&captured_transition);
     let activate = || -> Result<(), String> {
         // Spawn-point gate: an apply that started before the updater shutdown began
         // must not install a runtime (scene/webview/application) once it has. For
@@ -3114,6 +3167,9 @@ async fn start_wallpaper_runtime(
         seed_persisted_pause_volume(state, monitor_id);
         persist_monitor_source_checked(state, monitor_id, source)?;
         let (transition, secs) = transition_for(state, source);
+        if let Ok(mut slot) = activate_captured.lock() {
+            *slot = Some(transition);
+        }
         host.set_source(
             monitor_id,
             source.clone(),
@@ -3126,7 +3182,7 @@ async fn start_wallpaper_runtime(
     // Scene/Application activate only after their fallible startup steps succeed (below),
     // so a failure never leaves the monitor marked as showing a wallpaper that is not running.
     // Web/Video activate inside their `show` callback, once the window exists.
-    match kind {
+    let result = match kind {
         Ok(WallpaperRuntimeKind::Scene) => {
             let scene_file = if project_file.is_empty() {
                 "scene.json".to_string()
@@ -3421,7 +3477,13 @@ async fn start_wallpaper_runtime(
             host.set_runtime(monitor_id, ActiveRuntime::None, adjustments, false);
             Ok(())
         }
-    }
+    };
+    result?;
+    Ok(captured_transition
+        .lock()
+        .ok()
+        .and_then(|slot| *slot)
+        .unwrap_or_else(|| transition_for(state, source).0))
 }
 
 /// Mounts a library wallpaper as the active `wpe://` VFS, persists `source` for the monitor,
@@ -3502,7 +3564,7 @@ pub(crate) async fn show_library_wallpaper(
         }
     }
 
-    start_wallpaper_runtime(
+    let transition_used = start_wallpaper_runtime(
         app,
         state,
         monitor_id,
@@ -3522,8 +3584,10 @@ pub(crate) async fn show_library_wallpaper(
             monitor_id,
             source: &source,
             current_item: Some(&item),
-            // The transition the host actually uses (a playlist's own effect when it has one).
-            transition_used: transition_for(state, &source).0.as_str(),
+            // The transition captured at activation — exactly what the host
+            // was installed with (a playlist's own effect when it has one),
+            // never recomputed after the start.
+            transition_used: transition_used.as_str(),
         },
     );
     Ok(())
@@ -4089,13 +4153,18 @@ pub(crate) async fn show_photo(
                     // safe PhotoApi fallback. A DB read error fails closed
                     // to the fallback too. PhotoApi/None have no backing
                     // row and always pass. The error still surfaces below.
-                    let rollback_source =
-                        if source_still_exists(state, &previous.source).unwrap_or(false) {
-                            previous.source.clone()
-                        } else {
-                            WallpaperSource::PhotoApi
-                        };
-                    db::set_monitor_source(&state.db.lock(), monitor_id, &rollback_source)?;
+                    // Existence check + persist in ONE lock scope/transaction
+                    // (`persist_monitor_source_checked_with_photo`: preferred
+                    // source if its backing row still exists, PhotoApi
+                    // fallback otherwise): checking existence here and
+                    // persisting in a second lock scope let a delete between
+                    // the two scopes leave a dangling persisted source.
+                    persist_monitor_source_checked_with_photo(
+                        state,
+                        monitor_id,
+                        &previous.source,
+                        None,
+                    )?;
                     return Err(err);
                 }
                 let (source, transition) = set_photo_host_source(state, monitor_id)?;

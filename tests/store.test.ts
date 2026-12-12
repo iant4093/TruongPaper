@@ -427,6 +427,43 @@ describe('store → invoke() contract', () => {
     expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
   });
 
+  it('round-30 #17 generic failure with a SEQ-PRESENT park (real applyMonitorSource park): restore carries the parked applySeq', async () => {
+    // The generic leg above seeds `pendingUntrustedApplication` by hand
+    // WITHOUT an applySeq, so `stillLatestParkedApply()` short-circuits
+    // true and a broken seq-aware restore gate would pass. Here the park
+    // comes from the REAL apply path (probe-park), carrying the latest
+    // applySeq for its monitor — the restore must keep that exact seq.
+    const appId = 'workshop:trust-seq-generic-30';
+    const monitorId = 'M-trust-seq-generic-30';
+    useAppStore.setState({
+      monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [], // locally unknown: probe-park path
+    });
+    let trusted = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') return [];
+      if (cmd === 'application_fingerprint') return 'fp-seq-generic-30';
+      if (cmd === 'application_is_trusted') return trusted;
+      if (cmd === 'application_set_trusted') throw new Error('trust backend generic refusal (seq-present)');
+      if (cmd === 'monitors_list') return [{ monitorId, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource(monitorId, { kind: 'workshop', wallpaperId: appId }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    const parked = useAppStore.getState().pendingUntrustedApplication;
+    expect(parked).toMatchObject({ wallpaperId: appId, monitorId, fingerprint: 'fp-seq-generic-30' });
+    const parkedSeq = parked?.applySeq;
+    expect(typeof parkedSeq).toBe('number'); // seq-present park, unlike the hand-seeded legs
+    invokeMock.mockClear();
+    await expect(useAppStore.getState().confirmApplicationTrust(appId)).rejects.toThrow('trust backend generic refusal (seq-present)');
+    expect(calls()).toContainEqual(['application_set_trusted', { wallpaperId: appId, expectedFingerprint: 'fp-seq-generic-30' }]);
+    // Restored WITH its seq intact (same parked apply, still latest).
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appId, monitorId, fingerprint: 'fp-seq-generic-30', expectedFingerprint: 'fp-seq-generic-30', applySeq: parkedSeq,
+    });
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+  });
+
   it('confirmApplicationTrust SUPERSEDED mid-confirm cancels BEFORE recording trust (no application_set_trusted, no restore, no replay)', async () => {
     const appId = 'workshop:trust-superseded-92i';
     const monitorId = 'M-superseded-92i';
@@ -503,6 +540,45 @@ describe('store → invoke() contract', () => {
     expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
     // Fingerprint read twice: the shortcut compare + the refresh re-read.
     expect(calls().filter(([cmd]) => cmd === 'application_fingerprint')).toHaveLength(2);
+  });
+
+  it('round-30 #17 changed-since with a SEQ-PRESENT park (real applyMonitorSource park): refreshed restore preserves the parked applySeq', async () => {
+    // Twin of the hand-seeded changed-since leg above, but parked via the
+    // REAL apply path so the pending carries an applySeq: the refreshed
+    // restore (`{ ...pending, fingerprint: current }`) must preserve it.
+    const appId = 'workshop:trust-seq-changed-30';
+    const monitorId = 'M-trust-seq-changed-30';
+    useAppStore.setState({
+      monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [], // locally unknown: probe-park path
+    });
+    let trusted = false;
+    let currentFingerprint = 'fp-seq-old-30';
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') return [];
+      if (cmd === 'application_fingerprint') return currentFingerprint;
+      if (cmd === 'application_is_trusted') return trusted;
+      if (cmd === 'application_set_trusted') { trusted = true; return null; }
+      if (cmd === 'monitors_list') return [{ monitorId, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource(monitorId, { kind: 'workshop', wallpaperId: appId }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    const parked = useAppStore.getState().pendingUntrustedApplication;
+    expect(parked).toMatchObject({ wallpaperId: appId, monitorId, fingerprint: 'fp-seq-old-30' });
+    const parkedSeq = parked?.applySeq;
+    expect(typeof parkedSeq).toBe('number');
+    // Bytes swap after the prompt; already trusted elsewhere, so the
+    // shortcut mismatch throws "changed since it was reviewed".
+    currentFingerprint = 'fp-seq-new-30';
+    trusted = true;
+    invokeMock.mockClear();
+    await expect(useAppStore.getState().confirmApplicationTrust(appId)).rejects.toThrow(/changed since it was reviewed/);
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appId, monitorId, fingerprint: 'fp-seq-new-30', expectedFingerprint: 'fp-seq-new-30', applySeq: parkedSeq,
+    });
+    expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
   });
 
   it('confirmApplicationTrust with a MISSING parked fingerprint stays cleared (require re-park; fingerprint never re-read at click time)', async () => {
@@ -795,7 +871,7 @@ describe('store → invoke() contract', () => {
   });
 
   it('applyPreset re-list landing preserves a post-drain write that SETTLED during the re-list fetch', async () => {
-    const listedAdjustments = { volume: 0.5, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 3, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0 };
+    const listedAdjustments = { volume: 0.5, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 3, offsetX: 0, offsetY: 0, brightness: 0.66, contrast: 1, saturation: 1, hueShift: 0 };
     useAppStore.setState({
       wallpapers: [{ wallpaperId: 'workshop:1', userProperties: { rain_speed: 0.1 }, adjustments: { volume: 1 } } as never],
       presetsByWallpaper: { 'workshop:1': [] },
@@ -811,14 +887,22 @@ describe('store → invoke() contract', () => {
     // The re-list snapshot was read before these writes, and they SETTLE
     // (fully land backend-side) before it lands: the settled local values
     // must still win over the stale listed ones for the touched fields.
-    // Round-29 #1: `brightness` is NOT locally touched (the local write
-    // carries listedAdjustments' brightness through its spread), and the
-    // listed payload also carries listed-only distinguisher fields the
-    // local item never had — the `other` property and the item title —
-    // asserted below FROM the listed payload itself (not spread from the
-    // local expectation), so a wholesale-skip of the re-list landing
-    // (skip-on-any-settled-write) fails instead of passing on local state.
-    const localAdjustments = { ...listedAdjustments, volume: 0.11, zoom: 1.5 };
+    // Round-29 #1 + round-30 #4 (corrected claim): userProperties merge
+    // PER KEY (settled rain_speed stays local; listed-only `other`
+    // lands), but adjustments merge WHOLE-OBJECT — a settled-during-
+    // flight adjustments write makes the LOCAL adjustments object win
+    // wholesale over the listed snapshot (`adjustmentsPending` is a
+    // boolean in mergeListedWallpapers), INCLUDING brightness even
+    // though brightness was not an individually-distinguished field of
+    // the write. The old seed carried brightness 0 through both objects
+    // (local spread of listed), so the old brightness assert passed in
+    // EITHER merge direction. Seeds now differ — listed 0.66 vs local
+    // 0.33 — so the asserts below distinguish wholesale-local from
+    // from-listed in both directions. The listed-only title/`other`
+    // distinguishers (asserted FROM the listed payload itself) catch a
+    // wholesale-skip of the landing (skip-on-any-settled-write).
+    const localAdjustments = { ...listedAdjustments, volume: 0.11, zoom: 1.5, brightness: 0.33 };
+    expect(listedAdjustments.brightness).not.toBe(localAdjustments.brightness);
     await useAppStore.getState().updateWallpaperProperty('workshop:1', 'rain_speed', 9.9);
     await useAppStore.getState().updateWallpaperAdjustments('workshop:1', localAdjustments as never);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_property')).toBe(true);
@@ -831,11 +915,14 @@ describe('store → invoke() contract', () => {
     // Touched property keeps the settled local value; the untouched
     // listed-only property lands from the listed payload.
     expect(wallpaper.userProperties).toEqual({ rain_speed: 9.9, other: 'listed-other' });
+    // Adjustments win WHOLESALE from the settled local write (see the
+    // corrected claim above): brightness keeps the LOCAL 0.33, NOT the
+    // listed payload's 0.66 — asserted FROM the listed payload so a
+    // from-listed (or field-wise-from-listed) merge fails here, and the
+    // != pins make the distinguisher non-vacuous in both directions.
     expect(wallpaper.adjustments).toEqual(localAdjustments);
-    // Untouched field (brightness) asserted FROM the listed payload, not
-    // from a spread of the local expectation: the value survives because
-    // the landing merged over it, not because the local write invented it.
-    expect(wallpaper.adjustments.brightness).toBe(listedPayload[0].adjustments.brightness);
+    expect(wallpaper.adjustments.brightness).toBe(localAdjustments.brightness);
+    expect(wallpaper.adjustments.brightness).not.toBe(listedPayload[0].adjustments.brightness);
     // Listed-only distinguisher fields (mirroring the siblings' `other`):
     // the title exists ONLY in the listed payload — a wholesale skip of
     // the landing (or a merge that keeps the whole local item) leaves the
@@ -1480,17 +1567,29 @@ describe('store → listen() event wiring', () => {
 
     listeners.get('wallpaper://span-unsupported')!({ payload: { monitorId: 'M1', wallpaperId: 'workshop:1', message: 'x' } });
     expect(useFeedback.getState().toasts.at(-1)).toMatchObject({ tone: 'info', message: expect.stringContaining("can't span") });
-    // Round-29 #6 dedup leg: a second span-unsupported for the SAME
-    // wallpaper (another display reporting the same load) toasts nothing;
-    // a DIFFERENT wallpaper toasts again. Relative counts: earlier legs in
-    // this test may already have pushed span toasts into the shared module
-    // dedup record (keyed by wallpaperId), so compare deltas from here.
+    // Round-29 #6 dedup leg + round-30 #2 (honest prod semantics): the
+    // dedup record is a SINGLE last-key slot (`lastSpanToast` in
+    // useAppStore), NOT a per-wallpaper map — it suppresses only a repeat
+    // of the MOST RECENTLY toasted key within the window. A second
+    // span-unsupported for the SAME wallpaper back-to-back (another
+    // display reporting the same load) toasts nothing; a DIFFERENT
+    // wallpaper toasts again AND evicts the slot, so the first wallpaper
+    // re-toasts after the intervening one (A→B→A). Relative counts:
+    // earlier legs in this test may already have pushed span toasts into
+    // the shared module slot, so compare deltas from here.
     const spanToasts = () => useFeedback.getState().toasts.filter((t) => t.message.includes("can't span")).length;
     const spanBefore = spanToasts();
     listeners.get('wallpaper://span-unsupported')!({ payload: { monitorId: 'M2', wallpaperId: 'workshop:1', message: 'x' } });
-    expect(spanToasts()).toBe(spanBefore); // same wallpaper: deduped
+    expect(spanToasts()).toBe(spanBefore); // same wallpaper, consecutive: deduped by the slot
     listeners.get('wallpaper://span-unsupported')!({ payload: { monitorId: 'M1', wallpaperId: 'workshop:span-other', message: 'x' } });
-    expect(spanToasts()).toBe(spanBefore + 1); // different wallpaper: second toast
+    expect(spanToasts()).toBe(spanBefore + 1); // different wallpaper: second toast (slot now holds span-other)
+    // A→B→A within the window: the single slot was evicted by B, so A
+    // RE-TOASTS — pinning this corrects the old "once per wallpaper"
+    // claim (a per-wallpaper map mutant would dedup here and fail).
+    listeners.get('wallpaper://span-unsupported')!({ payload: { monitorId: 'M2', wallpaperId: 'workshop:1', message: 'x' } });
+    expect(spanToasts()).toBe(spanBefore + 2); // A re-toasts after intervening B (single-slot semantics)
+    listeners.get('wallpaper://span-unsupported')!({ payload: { monitorId: 'M1', wallpaperId: 'workshop:1', message: 'x' } });
+    expect(spanToasts()).toBe(spanBefore + 2); // consecutive A again: deduped by the slot
 
     listeners.get('system-power')!({ payload: { kind: 'pause', reason: 'lock' } });
     expect(useAppStore.getState().monitors[0].userPaused).toBe(false);
@@ -1870,10 +1969,18 @@ describe('shared display selection', () => {
     expect(useAppStore.getState().selectedMonitorId).toBe('M7');
     expect(emitMock).not.toHaveBeenCalled();
     // Garbage payloads are ignored ENTIRELY (no selection change AND no seq
-    // record): blank/non-string monitorId, and negative/float/string seq.
-    // Each garbage leg carries a HIGH seq so that, if it were recorded, the
-    // modest legitimate seq+3 below would be blocked as stale — its landing
-    // proves no garbage token was recorded.
+    // record): blank/whitespace-padded/non-string monitorId, and
+    // negative/float/string seq. Each garbage leg carries a HIGH seq so
+    // that, if it were recorded, the modest legitimate seq+3 below would
+    // be blocked as stale — its landing proves no garbage token was
+    // recorded. Round-30 #5: the whitespace-PADDED legs are the
+    // load-bearing trim pin (`monitorId.trim() !== monitorId`): padded
+    // ids with otherwise-valid high seqs must neither land nor record —
+    // deleting the trim-equality check would apply ' M-Padded' here and
+    // block seq+3 below. (The seq:-1 leg can only pin non-APPLICATION:
+    // -1 is below the already-applied seq, so the stale guard drops it
+    // either way and its non-recording is not observable — the high-seq
+    // legs above carry the non-recording proof.)
     for (const garbage of [
       { monitorId: '   ', seq: seq + 900 },
       { monitorId: 42, seq: seq + 901 },
@@ -1882,6 +1989,9 @@ describe('shared display selection', () => {
       { monitorId: 'GARBAGE', seq: seq + 903.5 },
       { monitorId: 'GARBAGE', seq: String(seq + 904) },
       { monitorId: 'GARBAGE', seq: Number.NaN },
+      { monitorId: ' M-Padded-Lead', seq: seq + 905 },
+      { monitorId: 'M-Padded-Trail ', seq: seq + 906 },
+      { monitorId: '\tM-Padded-Tab\t', seq: seq + 907 },
       null,
       undefined,
     ] as never[]) {
@@ -2028,6 +2138,43 @@ describe('error cards, diagnostics and downloads', () => {
       'workshop:1': ['kept diagnostics'],
       'workshop:gone': ['arrived during flight'],
       'workshop:late': ['never listed, arrived during flight'],
+    });
+  });
+
+  it('round-30 #3: a FULL-load landing preserves diagnostics that ARRIVED during its flight (mirror of the light leg above, full branch)', async () => {
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never],
+      diagnosticsByWallpaper: {
+        'workshop:1': ['kept diagnostics'],
+        'workshop:gone': ['stale at load start'],
+      },
+    });
+    // Gate the library list so the FULL load stays in flight while
+    // diagnostics events arrive (the full branch has its own copy of the
+    // during-flight arrival guard — deleting it there only would not
+    // fail the light leg above).
+    let releaseList!: () => void;
+    const listGate = new Promise<void>((resolve) => { releaseList = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') {
+        await listGate;
+        return [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} }];
+      }
+      return responses[cmd] ?? null;
+    });
+    const loading = useAppStore.getState().refreshAll();
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_list_wallpapers')).toBe(true));
+    const diagnostics = listeners.get('wallpaper://diagnostics')!;
+    diagnostics({ payload: { monitorId: 'M1', wallpaperId: 'workshop:gone', messages: ['arrived during full flight'] } });
+    diagnostics({ payload: { monitorId: 'M1', wallpaperId: 'workshop:late-full', messages: ['never listed, arrived during full flight'] } });
+    expect(useAppStore.getState().diagnosticsByWallpaper['workshop:gone']).toEqual(['arrived during full flight']);
+    releaseList();
+    await loading;
+    expect(useAppStore.getState().diagnosticsByWallpaper).toEqual({
+      'workshop:1': ['kept diagnostics'],
+      'workshop:gone': ['arrived during full flight'],
+      'workshop:late-full': ['never listed, arrived during full flight'],
     });
   });
 
@@ -3441,5 +3588,16 @@ describe('round-9 landing/tombstone race pins', () => {
     expect(compareSavedAlbums(album('zzz', 1), album('AAA', 2))).toBeLessThan(0);
     expect(compareSavedAlbums(album('AAA', 2), album('zzz', 1))).toBeGreaterThan(0);
     expect(compareSavedAlbums(album('same', 5), album('same', 5))).toBe(0);
+    // Round-30 #1: astral vs BMP-at-U+E000 pair pinning UTF-8 BINARY
+    // order. UTF-8: '😀' (U+1F600) encodes F0 9F 98 80, '\uE000' encodes
+    // EE 80 80 — byte order puts the emoji AFTER U+E000. Plain JS `<`
+    // compares UTF-16 code units instead (lead surrogate U+D83D < U+E000)
+    // and would flip this pair; only the byte compare passes.
+    const emoji = '\u{1F600}';
+    expect(emoji < '\uE000').toBe(true); // the plain-`<` order really is opposite
+    expect(compareSavedAlbums(album(emoji, 5), album('\uE000', 5))).toBeGreaterThan(0);
+    expect(compareSavedAlbums(album('\uE000', 5), album(emoji, 5))).toBeLessThan(0);
+    expect([album(emoji, 5), album('\uE000', 5)].sort(compareSavedAlbums).map((a) => a.albumSlug))
+      .toEqual(['\uE000', emoji]);
   });
 });

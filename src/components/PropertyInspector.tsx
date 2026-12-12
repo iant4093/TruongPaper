@@ -100,6 +100,17 @@ const PARSE_FAILURE: unique symbol = Symbol('property-condition-parse-failure');
  *  Null outside an evaluation (plain single calls compute directly). */
 let asBoolStringCache: Map<string, boolean | null> | null = null;
 
+/** Per-evaluation memo for `conditionNumber` (installed alongside the
+ *  asBool cache by `evaluatePropertyCondition`): the old body ran
+ *  `Number(value)` up to twice PER CALL (the -0 probe plus the fallback),
+ *  bypassing the asBool memo, and the `+` path called it twice per operand
+ *  (NaN probe in `applyArithCharged`, then again in `applyArithmetic`) — a
+ *  1MB numeric string in a long arithmetic chain rescanned per operator.
+ *  Keyed by operand identity (string value / array reference) for the
+ *  duration of one evaluation; null outside an evaluation. */
+let conditionNumberStringCache: Map<string, number> | null = null;
+let conditionNumberArrayCache: WeakMap<object, number> | null = null;
+
 /** Bool encodings Wallpaper Engine mixes freely: true, 1, '1', 'true' (and their falses),
  *  with strings compared trimmed and case-folded (' True ', 'FALSE'). */
 function asBool(value: ConditionValue): boolean | null {
@@ -177,8 +188,8 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
     const primBool = asBool(prim);
     if (typeof other === 'boolean' && primBool !== null) return primBool === other;
     if (typeof other === 'number' && primBool !== null) return (primBool ? 1 : 0) === other;
-    if (typeof other === 'boolean') return Number(prim) === (other ? 1 : 0);
-    if (typeof other === 'number') return Number(prim) === other;
+    if (typeof other === 'boolean') return conditionNumber(prim) === (other ? 1 : 0);
+    if (typeof other === 'number') return conditionNumber(prim) === other;
     // Same bool normalization as the scalar path: a split result joined to
     // 'true'/'1' is bool-encoded, so compare through asBool on BOTH sides
     // (['true'] == '1' is true, like scalar true == 1) instead of falling
@@ -197,7 +208,9 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
     return String(a) === String(b);
   }
   if (typeof a === 'number' || typeof b === 'number') {
-    const na = Number(a); const nb = Number(b);
+    // Through the per-evaluation numeric memo (both operands are
+    // non-bool-encoded here, so conditionNumber is exactly Number()).
+    const na = conditionNumber(a); const nb = conditionNumber(b);
     // NaN compares false to everything (the != negation in the parser then
     // yields true): never fall through to String() equality, where
     // String(NaN) === String(NaN) would make NaN == NaN.
@@ -253,10 +266,41 @@ function conditionRelational(op: string, lhs: ConditionValue, rhs: ConditionValu
 }
 
 function conditionNumber(value: ConditionValue): number {
-  // Preserve a -0 sign: asBool(-0) is false (=== 0), which would collapse
-  // -0 to +0 and flip later divisions/unary signs (1/-0 is -Infinity).
-  if (typeof value === 'number' && Object.is(value, -0)) return -0;
-  if (typeof value === 'string' && Object.is(Number(value), -0)) return -0;
+  // Numbers are identity (preserves -0, whose asBool collapse to +0 would
+  // flip later divisions/unary signs: 1/-0 is -Infinity); bools are 1/0.
+  if (typeof value === 'number') return value;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'string') {
+    const cache = conditionNumberStringCache;
+    if (cache) {
+      const hit = cache.get(value);
+      if (hit !== undefined || cache.has(value)) return hit as number;
+    }
+    // One Number() per distinct string operand per evaluation (cached
+    // below): the -0 probe and the fallback share this single conversion.
+    const numeric = Number(value);
+    let result: number;
+    if (Object.is(numeric, -0)) {
+      // Preserve a -0 sign: asBool('-0') is false (=== 0), which would
+      // collapse -0 to +0 and flip later divisions/unary signs.
+      result = -0;
+    } else {
+      const bool = asBool(value);
+      result = bool !== null ? (bool ? 1 : 0) : numeric;
+    }
+    if (cache && cache.size < 1024) cache.set(value, result);
+    return result;
+  }
+  if (Array.isArray(value)) {
+    const cache = conditionNumberArrayCache;
+    if (cache) {
+      const hit = cache.get(value);
+      if (hit !== undefined) return hit;
+    }
+    const result = Number(value);
+    cache?.set(value, result);
+    return result;
+  }
   const bool = asBool(value);
   if (bool !== null) return bool ? 1 : 0;
   return Number(value);
@@ -955,42 +999,50 @@ export function evaluatePropertyCondition(
   // the skip — stopping there stranded the rest of the AND chain and
   // failed the whole condition open. An AND's untaken operand is a single
   // unary operand, so the default stops at `&&` (the next operand).
-  const skipLogicalOperand = (includeAndChain = false): void => {
+  // Skip scans are CHARGED to the step budget (one step per token
+  // examined): the paren backtracking in parseOperand re-parses subtrees, so
+  // an uncharged dead-branch rescan multiplied per reparse (10 nested parens
+  // over a dead branch ≈267ms). Charging every examined token makes the
+  // total skip work across all reparses of one evaluation bounded by
+  // MAX_STEPS; exceeding it fails open (callers return PARSE_FAILURE).
+  const skipLogicalOperand = (includeAndChain = false): boolean => {
     let depth = 0;
     for (;;) {
       const tok = peek();
-      if (!tok) return;
+      if (!tok) return true;
+      if (++steps > MAX_STEPS) return false;
       if (tok.kind === 'lparen' || tok.kind === 'lbracket') { depth += 1; pos += 1; continue; }
       if (tok.kind === 'rparen' || tok.kind === 'rbracket') {
-        if (depth === 0) return;
+        if (depth === 0) return true;
         depth -= 1; pos += 1; continue;
       }
       if (depth === 0 && ((tok.kind === 'and' && !includeAndChain) || tok.kind === 'or' || tok.kind === 'question'
-        || tok.kind === 'colon' || tok.kind === 'comma')) return;
+        || tok.kind === 'colon' || tok.kind === 'comma')) return true;
       pos += 1;
     }
   };
   // Skip one ternary branch: like above, but nested `?`/`:` pairs inside the
   // branch are consumed (their colons don't end it) and the branch's own
   // terminating colon (at question-depth 0) is left for the caller.
-  const skipTernaryBranch = (): void => {
+  const skipTernaryBranch = (): boolean => {
     let depth = 0;
     let questions = 0;
     for (;;) {
       const tok = peek();
-      if (!tok) return;
+      if (!tok) return true;
+      if (++steps > MAX_STEPS) return false;
       if (tok.kind === 'lparen' || tok.kind === 'lbracket') { depth += 1; pos += 1; continue; }
       if (tok.kind === 'rparen' || tok.kind === 'rbracket') {
-        if (depth === 0) return;
+        if (depth === 0) return true;
         depth -= 1; pos += 1; continue;
       }
       if (depth === 0) {
         if (tok.kind === 'question') { questions += 1; pos += 1; continue; }
         if (tok.kind === 'colon') {
-          if (questions === 0) return;
+          if (questions === 0) return true;
           questions -= 1; pos += 1; continue;
         }
-        if (questions === 0 && tok.kind === 'comma') return;
+        if (questions === 0 && tok.kind === 'comma') return true;
       }
       pos += 1;
     }
@@ -1000,7 +1052,7 @@ export function evaluatePropertyCondition(
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'and') {
       pos += 1;
-      if (!result) { skipLogicalOperand(); continue; }
+      if (!result) { if (!skipLogicalOperand()) return PARSE_FAILURE; continue; }
       const rhs = parseUnary(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = result && rhs;
@@ -1012,7 +1064,7 @@ export function evaluatePropertyCondition(
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'or') {
       pos += 1;
-      if (result) { skipLogicalOperand(true); continue; }
+      if (result) { if (!skipLogicalOperand(true)) return PARSE_FAILURE; continue; }
       const rhs = parseAnd(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = result || rhs;
@@ -1026,7 +1078,7 @@ export function evaluatePropertyCondition(
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'and') {
       pos += 1;
-      if (!conditionTruthy(result)) { skipLogicalOperand(); continue; }
+      if (!conditionTruthy(result)) { if (!skipLogicalOperand()) return PARSE_FAILURE; continue; }
       const rhs = parsePrimaryInternal(depth, true);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = rhs;
@@ -1038,7 +1090,7 @@ export function evaluatePropertyCondition(
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'or') {
       pos += 1;
-      if (conditionTruthy(result)) { skipLogicalOperand(true); continue; }
+      if (conditionTruthy(result)) { if (!skipLogicalOperand(true)) return PARSE_FAILURE; continue; }
       const rhs = parseAndValue(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = rhs;
@@ -1060,11 +1112,11 @@ export function evaluatePropertyCondition(
       if (parsed === PARSE_FAILURE || peek()?.kind !== 'colon') return PARSE_FAILURE;
       consequent = parsed;
     } else {
-      skipTernaryBranch();
+      if (!skipTernaryBranch()) return PARSE_FAILURE;
       if (peek()?.kind !== 'colon') return PARSE_FAILURE;
     }
     pos += 1;
-    if (taken) { skipTernaryBranch(); return consequent; }
+    if (taken) { if (!skipTernaryBranch()) return PARSE_FAILURE; return consequent; }
     const alternate = parseConditionalValue(depth + 1);
     if (alternate === PARSE_FAILURE) return PARSE_FAILURE;
     return alternate;
@@ -1084,17 +1136,21 @@ export function evaluatePropertyCondition(
       if (parsed === PARSE_FAILURE || peek()?.kind !== 'colon') return PARSE_FAILURE;
       consequent = parsed;
     } else {
-      skipTernaryBranch();
+      if (!skipTernaryBranch()) return PARSE_FAILURE;
       if (peek()?.kind !== 'colon') return PARSE_FAILURE;
     }
     pos += 1;
-    if (cond) { skipTernaryBranch(); return consequent; }
+    if (cond) { if (!skipTernaryBranch()) return PARSE_FAILURE; return consequent; }
     const alternate = parseConditionalValue(depth + 1);
     if (alternate === PARSE_FAILURE) return PARSE_FAILURE;
     return alternate;
   };
   const prevAsBoolCache = asBoolStringCache;
+  const prevNumberStringCache = conditionNumberStringCache;
+  const prevNumberArrayCache = conditionNumberArrayCache;
   asBoolStringCache = new Map();
+  conditionNumberStringCache = new Map();
+  conditionNumberArrayCache = new WeakMap();
   try {
     const result = parseConditional();
     if (result === PARSE_FAILURE || pos !== tokens.length) return true;
@@ -1103,6 +1159,8 @@ export function evaluatePropertyCondition(
     return true;
   } finally {
     asBoolStringCache = prevAsBoolCache;
+    conditionNumberStringCache = prevNumberStringCache;
+    conditionNumberArrayCache = prevNumberArrayCache;
   }
 }
 
@@ -1253,12 +1311,20 @@ export function markdownPlainText(text: string): string {
       for (let b = idx - 1; b >= 0 && s[b] === '\\'; b -= 1) bs += 1;
       return bs % 2 === 1;
     };
-    // Failed-search memoization: a closer search that reached the end with
-    // no match is failed for every later start at/after it, so an unmatched
-    // '*' run costs one suffix scan total instead of one per star (O(n^2)).
+    // Failed-search memoization for the plain needle search: a search that
+    // reached the end with no match is failed for every later start at/after
+    // it, so an unmatched run costs one suffix scan total instead of one per
+    // candidate. (The single-star search below deliberately has NO such
+    // memo — see findSingleClose.)
     const closeFailFrom = new Map<string, number>();
     let strongFailFrom = Number.POSITIVE_INFINITY;
-    let singleFailFrom = Number.POSITIVE_INFINITY;
+    // Unescaped-star index for this parse string: findSingleClose walks
+    // these positions (bounded by star runs) instead of rescanning with
+    // indexOf from every start.
+    const starPositions: number[] = [];
+    for (let p = 0; p < s.length; p += 1) {
+      if (s[p] === '*' && !isEscapedAt(p)) starPositions.push(p);
+    }
     const findCloseFrom = (needle: string, from: number): number => {
       if ((closeFailFrom.get(needle) ?? Number.POSITIVE_INFINITY) <= from) return -1;
       let pos = from;
@@ -1290,20 +1356,26 @@ export function markdownPlainText(text: string): string {
       return -1;
     };
     const findSingleClose = (from: number): number => {
-      if (singleFailFrom <= from) return -1;
-      let pos = from;
-      while (pos < s.length) {
-        const at = s.indexOf('*', pos);
-        if (at < 0) break;
-        if (isEscapedAt(at)) { pos = at + 1; continue; }
+      // No failed-position memo: a failed scan from an earlier start may
+      // have SKIPPED a `**...**` span (pairClose jump) that contains a valid
+      // single close for a later start inside that span — memoizing the
+      // failure would wrongly veto it (renderer parity: '*a****' → '*a**',
+      // '*****' → '***'). Failed positions are recomputed per start, walking
+      // the precomputed unescaped-star positions so each step advances over
+      // a star (run) instead of rescanning the text between stars.
+      let idx = 0;
+      while (idx < starPositions.length && starPositions[idx] < from) idx += 1;
+      while (idx < starPositions.length) {
+        const at = starPositions[idx];
         if (s[at + 1] === '*') {
           const pairClose = findCloseFrom('**', at + 2);
-          pos = pairClose < 0 ? at + 2 : pairClose + 2;
+          const nextPos = pairClose < 0 ? at + 2 : pairClose + 2;
+          idx += 1;
+          while (idx < starPositions.length && starPositions[idx] < nextPos) idx += 1;
           continue;
         }
         return at;
       }
-      singleFailFrom = Math.min(singleFailFrom, from);
       return -1;
     };
     // Destination-scan failure cache: matching parens are precomputed ONCE

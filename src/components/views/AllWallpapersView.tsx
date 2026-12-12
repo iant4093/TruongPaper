@@ -293,13 +293,16 @@ export const AllWallpapersView: React.FC<{
   // capture below): the transition recovery may only reclaim focus lost
   // from a download card, never steal it back from wherever the user went.
   const downloadCardHadFocusRef = useRef(false);
-  // Settle-time snapshot for recoverDownloadFocus's deferred frame: minted
-  // when a settle schedules its recovery and cleared by any away move after
-  // that scheduling (the flight itself is already ended by then, so such a
-  // move never reaches the per-id away map). Focusin is exempt — a
-  // focusin+blur is how a disable-drop is experienced/simulated, per the
-  // tracker note below; pointer/wheel/touch/scroll/keyboard moves clear it.
-  const downloadSettleHadFocusRef = useRef(false);
+  // Settle-time snapshots for recoverDownloadFocus's deferred frames,
+  // PER FLIGHT keyed by workshop id (like the away map below): minted when
+  // a settle schedules its recovery and cleared by any away move after
+  // that scheduling (the flight itself is already ended by then, so such
+  // a move never reaches the per-id away map). A single shared snapshot
+  // let flight A's frame pass on flight B's later re-mint despite an away
+  // move during A. Focusin is exempt — a focusin+blur is how a
+  // disable-drop is experienced/simulated, per the tracker note below;
+  // pointer/wheel/touch/scroll/keyboard moves clear it.
+  const downloadSettleHadFocusByIdRef = useRef(new Map<string, boolean>());
   // The download card that last held focus (by workshop id): the
   // prev-downloads settle recovery below consults the SETTLING download's
   // per-id away record and this focus identity, not the global had-focus
@@ -329,7 +332,7 @@ export const AllWallpapersView: React.FC<{
       if (!insideDownloadCard(event.target)) {
         downloadCardHadFocusRef.current = false;
         focusedDownloadIdRef.current = null;
-        if (event.type !== 'focusin') downloadSettleHadFocusRef.current = false;
+        if (event.type !== 'focusin') downloadSettleHadFocusByIdRef.current.clear();
         return;
       }
       // Returning to the card via a POINTERDOWN inside it (a mouse press
@@ -495,13 +498,29 @@ export const AllWallpapersView: React.FC<{
     // move AFTER this scheduling, which is what the frame-time recheck
     // distinguishes.
     downloadCardHadFocusRef.current = true;
-    downloadSettleHadFocusRef.current = true;
+    const settleKey = workshopId ?? '';
+    downloadSettleHadFocusByIdRef.current.set(settleKey, true);
+    // Clearing the minted records on an early return: the settle-time mint
+    // above re-established them, so an away-blocked frame must not leave
+    // them set — a stale true would pair with a later unrelated settle
+    // (the transition effect's gate) and steal focus to search. The global
+    // had-focus record is only cleared when it still belongs to this
+    // flight (no other card has since claimed focus).
+    const clearMinted = () => {
+      downloadSettleHadFocusByIdRef.current.delete(settleKey);
+      if (workshopId === undefined || focusedDownloadIdRef.current === null || focusedDownloadIdRef.current === workshopId) {
+        downloadCardHadFocusRef.current = false;
+      }
+    };
     requestAnimationFrame(() => {
-      // Recheck the had-focus record AT FRAME TIME: call sites end the flight
-      // right after scheduling, so an away move before this frame no longer
-      // lands in the per-id away map — it only clears the settle record.
-      if (!downloadSettleHadFocusRef.current) return;
-      if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) return;
+      // Recheck THIS flight's had-focus snapshot AT FRAME TIME: call sites
+      // end the flight right after scheduling, so an away move before this
+      // frame no longer lands in the per-id away map — it only clears the
+      // settle snapshot — and another flight's settle re-minting its own
+      // snapshot must not resurrect this one.
+      if (!downloadSettleHadFocusByIdRef.current.get(settleKey)) { clearMinted(); return; }
+      downloadSettleHadFocusByIdRef.current.delete(settleKey);
+      if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) { clearMinted(); return; }
       // Same focused-id / other-in-flight guard as the transition effect
       // above: this flight's settle for card A must not steal focus while
       // the user is mid-flight on card B (B's own settle owns that
@@ -594,14 +613,22 @@ export const AllWallpapersView: React.FC<{
   const retryDownload = useCallback((workshopId: string) => {
     if (isDownloadRetrying(workshopId)) return;
     const hadFocusAtInitiation = downloadCardHadFocusRef.current;
-    beginDownloadFlight(workshopId);
+    // Symmetric with cancelDownload above: a still-tracked cancelling
+    // flight for this download owns the away record — beginning a fresh
+    // flight here must not erase it.
+    const cancelFlightShared = downloadInFlightRef.current.has(workshopId) && isDownloadCancelling(workshopId);
+    if (!cancelFlightShared) beginDownloadFlight(workshopId);
     markDownloadRetrying(workshopId);
     downloadWorkshopItem(workshopId)
       .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
       .finally(() => {
         clearDownloadRetrying(workshopId);
         recoverDownloadFocus(hadFocusAtInitiation, workshopId);
-        endDownloadFlight(workshopId);
+        // The retry settle must not end a flight a still-pending cancel
+        // owns: away moves after this settle would stop being recorded,
+        // and the cancel settle would then steal focus back. The cancel's
+        // own settle ends the flight.
+        if (!isDownloadCancelling(workshopId)) endDownloadFlight(workshopId);
       });
   }, [downloadWorkshopItem, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight]);
 

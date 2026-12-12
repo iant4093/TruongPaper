@@ -1319,6 +1319,11 @@ struct OggPage {
 struct OggScanBudget {
     remaining: u64,
     crc_cache: std::collections::HashMap<(usize, usize), bool>,
+    /// Set when a CRC could not be paid for within `remaining`: the walk
+    /// stops (`None`) indistinguishably from EOF at the return site, so
+    /// callers MUST consult this flag and fail closed (dangerous) instead
+    /// of treating the partial walk as a clean end-of-stream.
+    exhausted: bool,
 }
 
 impl OggScanBudget {
@@ -1326,6 +1331,7 @@ impl OggScanBudget {
         Self {
             remaining: (total_len as u64).saturating_mul(4).saturating_add(1 << 20),
             crc_cache: std::collections::HashMap::new(),
+            exhausted: false,
         }
     }
 }
@@ -1348,7 +1354,8 @@ fn ogg_next_valid_page(bytes: &[u8], pos: &mut usize) -> Option<OggPage> {
 /// is skipped by resuming the sync search just past its capture
 /// start. On return `*pos` is just past the page body. Total CRC
 /// work across the walk is bounded by `budget` (see [`OggScanBudget`]);
-/// exhausting it stops the walk (`None`).
+/// exhausting it stops the walk (`None` with `budget.exhausted` set —
+/// callers must fail closed, not treat it as EOF).
 fn ogg_next_valid_page_budgeted(
     bytes: &[u8],
     pos: &mut usize,
@@ -1402,7 +1409,9 @@ fn ogg_next_valid_page_budgeted(
                 if cost > budget.remaining {
                     // CRC work budget exhausted: stop the walk instead
                     // of letting overlapping failed candidates multiply
-                    // the work without bound.
+                    // the work without bound. Flag it: exhaustion is NOT
+                    // end-of-stream — callers fail closed on it.
+                    budget.exhausted = true;
                     return None;
                 }
                 budget.remaining -= cost;
@@ -1546,7 +1555,9 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
         starts.insert(serial, packet_start);
         partials.insert(serial, packet);
     }
-    false
+    // Budget exhaustion is not a clean end-of-stream: unscanned pages
+    // may carry dangerous metadata — fail closed.
+    scan_budget.exhausted
 }
 
 /// Whether a WAV (RIFF/WAVE) stream's LIST/INFO inner chunks declare
@@ -1995,7 +2006,9 @@ fn ogg_declared_zero_rate(bytes: &[u8]) -> bool {
         abandon_by_serial.insert(serial, abandon_packet);
         partials.insert(serial, packet);
     }
-    false
+    // Budget exhaustion is not a clean end-of-stream: unscanned pages
+    // may declare a zero rate — fail closed (reported as dangerous).
+    scan_budget.exhausted
 }
 
 /// LSB-first bit reader over one reassembled Vorbis packet (Vorbis
@@ -2093,7 +2106,9 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
         }
         partials.insert(serial, packet);
     }
-    false
+    // Budget exhaustion is not a clean end-of-stream: unscanned pages
+    // may carry a dangerous setup packet — fail closed.
+    scan_budget.exhausted
 }
 
 /// Whether a Vorbis setup header's codebooks would make symphonia
@@ -2330,8 +2345,21 @@ fn vorbis_setup_tail_dangerous(br: &mut LsbBitReader<'_>, codebook_count: u32) -
                 let Some(n_books) = br.read_bits(4).map(|v| v + 1) else {
                     return false;
                 };
-                if br.skip_bits(u64::from(n_books) * 8).is_none() {
-                    return false;
+                for _ in 0..n_books {
+                    let Some(book) = br.read_bits(8) else {
+                        return false;
+                    };
+                    if book >= codebook_count {
+                        return true;
+                    }
+                }
+                // With 16 books the audio-packet floor0 index is read in
+                // ilog(16) = 5 bits, so a crafted packet can carry an
+                // index of 16..31 past the 16-entry book list symphonia
+                // indexes unchecked (`floor0_book_list[floor_book_idx]`)
+                // — an out-of-bounds panic. Reject that setup here.
+                if n_books >= 16 {
+                    return true;
                 }
             }
             1 => {
@@ -2603,6 +2631,11 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
         .saturating_mul(min_block_frames)
         .saturating_mul(channels.max(1))
         .saturating_mul(4);
+    // Budget exhaustion is not a clean end-of-stream: a partial granule
+    // scan is not a trusted bound — fail closed (`None` → cap at caller).
+    if scan_budget.exhausted {
+        return None;
+    }
     Some(ratio_bound.max(granule_bound).max(packet_floor))
 }
 
@@ -3434,6 +3467,23 @@ impl<B: Backend> SceneSoundPlayer<B> {
                     // index. Indices follow the new list's first match.
                     let keep_index = old.plan.candidates.get(old.index).and_then(|(cp, cb)| {
                         plan.candidates.iter().position(|(p, b)| p == cp && b == cb)
+                    });
+                    // A finished Stopped Single retained here (tick has
+                    // not pruned it yet) must not be kept anywhere in a
+                    // CHANGED candidate list: keeping the stopped layer
+                    // and swapping in the new plan would let the next
+                    // tick record it finished (under the NEW candidates)
+                    // and remove it without ever playing the new list.
+                    // Keep-anywhere applies to a finished Single only
+                    // for an unchanged list sitting on its first
+                    // candidate (the natural-finish suppression case);
+                    // anything else replaces the layer to play the new
+                    // list from its first candidate.
+                    let keep_index = keep_index.filter(|&new_index| {
+                        let finished_stopped_single = plan.mode == SoundPlaybackMode::Single
+                            && old.handle.state() == kira::sound::PlaybackState::Stopped;
+                        !(finished_stopped_single
+                            && (plan.candidates != old.plan.candidates || new_index != 0))
                     });
                     match keep_index {
                         Some(new_index) => {

@@ -263,6 +263,12 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   };
   const changePage = (page: number) => {
     if (query.page === page) {
+      // Stepper landing on the CURRENT page (e.g. typed jump = current+1,
+      // then Previous steps back onto it): no query change and no fetch, so
+      // the displayedPage-keyed draft resync never runs — resync the draft
+      // to the target here or the box stays stale and every repeated
+      // Previous re-steps from the stale typed value onto the same page.
+      setJumpDraft(String(page));
       // Already on that page in the query: only a failed load of it refetches it.
       if (error) setRetry((n) => n + 1);
     } else {

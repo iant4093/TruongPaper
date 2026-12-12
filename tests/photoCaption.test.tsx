@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 // tests/photoCaption.test.tsx — photo caption on every display or per display (Photography).
+import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { CaptionControls } from '../src/components/views/PhotosApiView';
@@ -378,6 +379,59 @@ describe('CaptionControls', () => {
     expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Use All displays setting' }));
     expect(onChange).toHaveBeenCalledWith({ photoCaptionByMonitor: {} });
+  });
+
+  it('round-29 #11: Use All displays with a REAL landing onChange — single display: landed patch unmounts the button, focus rescued to the heading', async () => {
+    // Settings-backed harness: onChange applies the patch to state, so
+    // the follow-default patch clears A's override in the SAME commit as
+    // the click — the button unmounts under focus (the real landing the
+    // vi.fn()-onChange legs above never drive: there the button stays
+    // mounted, so the rescue effect's stranded-<body> branch is dead).
+    const Harness = () => {
+      const [s, setS] = useState(() => settings({ photoCaptionByMonitor: { A: { time: false, album: true, exif: true } } }));
+      return (
+        <>
+          <h2 tabIndex={-1}>Caption heading</h2>
+          <CaptionControls settings={s} monitors={[two[0]]} onChange={(patch) => setS((prev) => ({ ...prev, ...patch }))} />
+        </>
+      );
+    };
+    render(<Harness />);
+    const button = screen.getByRole('button', { name: 'Use All displays setting' });
+    await act(async () => { button.focus(); });
+    expect(document.activeElement).toBe(button);
+    await act(async () => { fireEvent.click(button); });
+    // Landed: override gone (defaults show), button unmounted…
+    expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull();
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    // …and focus rescued to the heading, never stranded on <body> (the
+    // unmount dropped it there; only the rescue effect can land it).
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Caption heading' }));
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('round-29 #11 twin: Use All displays real landing in a scoped multi-display view — focus rescued to the next control when no heading exists', async () => {
+    const Harness = () => {
+      const [s, setS] = useState(() => settings({ photoCaptionByMonitor: { B: { time: false, album: true, exif: false } } }));
+      return <CaptionControls settings={s} monitors={two} onChange={(patch) => setS((prev) => ({ ...prev, ...patch }))} />;
+    };
+    render(<Harness />);
+    await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Right' })); });
+    expect(screen.getByText('This display has its own caption.')).toBeTruthy();
+    const button = screen.getByRole('button', { name: 'Use All displays setting' });
+    await act(async () => { button.focus(); });
+    expect(document.activeElement).toBe(button);
+    await act(async () => { fireEvent.click(button); });
+    // Landed: B's override cleared (scope now follows the defaults),
+    // button unmounted, focus rescued to the next control (the first
+    // enabled checkbox) instead of stranding on <body>.
+    expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull();
+    expect(screen.getByText(/follows All displays/)).toBeTruthy();
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole('checkbox', { name: 'Time and date' }));
+    expect(document.activeElement).not.toBe(document.body);
   });
 
   it('plural overrides branch: two own captions read "have their own caption" in the All scope', async () => {

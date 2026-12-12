@@ -1283,8 +1283,36 @@ fn refresh_live_constants(
     true
 }
 
+/// Cache key of a compiled WE pass pipeline: shader, sorted combos,
+/// bound texture slots, tex0 format (debug spelling), target format
+/// and blend — everything that determines the preprocessed sources,
+/// compiled modules and pipeline of one pass (per-pass bind groups
+/// and uniform buffers stay per-instance).
+type WePassCacheKey = (
+    String,
+    Vec<(String, i32)>,
+    [bool; 8],
+    String,
+    wgpu::TextureFormat,
+    BlendMode,
+);
+
+/// A compiled WE pass pipeline shared by every pass with the same
+/// [`WePassCacheKey`] (like the composite/particle pipeline caches):
+/// previously `build_we_pass` re-preprocessed, re-translated through
+/// naga and re-created the modules+pipeline for every pass.
+struct CachedWePipeline {
+    pipeline: Arc<wgpu::RenderPipeline>,
+    tex_layout: Arc<wgpu::BindGroupLayout>,
+    uniform_fields: Vec<ReflectedUniformField>,
+    uniform_size: usize,
+    slots: Vec<u32>,
+    metadata: Vec<UniformCommentMetadata>,
+    pixel_space: bool,
+}
+
 struct GpuPass {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: Arc<wgpu::RenderPipeline>,
     uniform_buffer: wgpu::Buffer,
     upload: std::sync::Mutex<UniformUpload>,
     uniform_bind_group: wgpu::BindGroup,
@@ -1655,12 +1683,35 @@ struct GpuParticles {
     geo: Vec<SetGeometry>,
 }
 
+/// Aggregate bytes (CPU cache + GPU texture) all text layers of one
+/// loaded scene may hold together: a quarter of the scene FBO budget.
+/// Each layer's cache alone may retain 64 MiB before this existed,
+/// so N text layers held ~64 MiB × N of
+/// CPU bitmaps plus a same-sized GPU texture each, charged against
+/// nothing. Over the cap a text update fails soft: the previous
+/// bitmap (or the 1×1 transparent placeholder) stays on screen.
+const MAX_SCENE_TEXT_BYTES: u64 = MAX_FBO_BYTES / 4;
+
+/// Bytes one text layer currently holds against
+/// [`MAX_SCENE_TEXT_BYTES`]: retained CPU cache plus its GPU texture.
+fn text_layer_bytes(t: &GpuText) -> u64 {
+    t.cache.total_bytes().saturating_add(
+        u64::from(t.tex_w)
+            .saturating_mul(u64::from(t.tex_h))
+            .saturating_mul(4),
+    )
+}
+
 /// A rasterized text layer: the bitmap is rebuilt only when the string or style changes.
 struct GpuText {
     font: Arc<FontVec>,
     cache: TextCache,
     draw: SimpleDraw,
     quad: wgpu::Buffer,
+    /// Current GPU bitmap texture extent (1×1 placeholder until the
+    /// first in-budget upload), for aggregate text-byte accounting.
+    tex_w: u32,
+    tex_h: u32,
     /// Size of the quad in layer units (the layer size, or the bitmap size for auto-sized text).
     quad_size: Vec2,
     /// Offset of the quad center from the layer center (a box grown for long text).
@@ -1700,6 +1751,11 @@ pub struct SceneRenderer {
     bloom_module: wgpu::ShaderModule,
     composite_pipelines: HashMap<(wgpu::TextureFormat, BlendMode), wgpu::RenderPipeline>,
     particle_pipelines: HashMap<BlendMode, wgpu::RenderPipeline>,
+    /// Compiled WE pass pipelines by [`WePassCacheKey`], shared across
+    /// passes/layers (and loads) with identical shader+combos+slots.
+    /// Interior mutability: `build_we_pass` keeps its `&self` receiver
+    /// because callers pass slot bindings borrowed from `self`.
+    we_pass_pipelines: std::cell::RefCell<HashMap<WePassCacheKey, CachedWePipeline>>,
     /// Refracting-particle bind layout (normal map, scene copy, strength) and pipeline.
     particle_refract: Option<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
     clamp_sampler: wgpu::Sampler,
@@ -2295,7 +2351,11 @@ fn tex_first_payload_with_head<'a>(
 
 /// Whether a first-mip payload is an MP4 (`ftyp` at offset 4).
 fn tex_payload_is_mp4(payload: &[u8]) -> bool {
-    payload.get(4..8) == Some(b"ftyp".as_slice())
+    // A RIFF container (WebP/WAV) whose size field happens to read
+    // `ftyp` at offset 4 is not an MP4: routing it to `mp4_track_dims`
+    // yielded `(0, 0)` and bypassed the 512 MiB reservation charged to
+    // each of the four predecode workers (twin fix in binary.rs).
+    payload.get(4..8) == Some(b"ftyp".as_slice()) && payload.get(..4) != Some(b"RIFF".as_slice())
 }
 
 fn mp4_word_at(buf: &[u8], at: usize) -> Option<u32> {
@@ -3819,8 +3879,17 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
                     if !ok {
                         break;
                     }
-                    let (part, pw, ph) = decode_image(i)?;
-                    ok = packer.add(i, &part, pw, ph);
+                    // A corrupt later part takes the same first-atlas
+                    // fallback as a pack failure below, instead of
+                    // propagating and killing the whole texture.
+                    match decode_image(i) {
+                        Ok((part, pw, ph)) => {
+                            ok = packer.add(i, &part, pw, ph);
+                        }
+                        Err(_) => {
+                            ok = false;
+                        }
+                    }
                 }
                 if ok {
                     let packed = packer.finish(frames);
@@ -4094,6 +4163,7 @@ impl SceneRenderer {
             bloom_module,
             composite_pipelines: HashMap::new(),
             particle_pipelines: HashMap::new(),
+            we_pass_pipelines: std::cell::RefCell::new(HashMap::new()),
             particle_refract: None,
             full_frame_stale: std::sync::atomic::AtomicBool::new(true),
             clamp_sampler,
@@ -5156,6 +5226,9 @@ impl SceneRenderer {
     }
 
     /// Preprocesses, compiles and builds the pipeline + bind groups for one WE material pass.
+    /// The compiled pipeline (and its reflection metadata) is cached
+    /// by [`WePassCacheKey`] across passes; only the per-pass uniform
+    /// buffer and texture bind group are built fresh.
     #[allow(clippy::too_many_arguments)]
     fn build_we_pass(
         &self,
@@ -5176,59 +5249,122 @@ impl SceneRenderer {
                 *b = true;
             }
         }
-        let (vpath, fpath) = shader_stage_paths(shader);
-        let (vert, frag) =
-            preprocess_we_shader_pair(vfs, &vpath, &fpath, combos, tex0_format, &bound)
-                .map_err(|e| format!("{vpath}, {fpath}: {e}"))?;
-        let (blend_src_min, blend_src_max) = blend_src_bounds(blending);
-        let compiled = with_validation(device, || {
-            compile_we_shader_pair(device, shader, &vert, &frag, blend_src_min, blend_src_max)
-        })??;
-        let slots = reflect_texture_slots(&[&vert, &frag]);
-        let metadata = parse_uniform_comment_metadata(&format!("{vert}\n{frag}"));
+        let mut combo_pairs: Vec<(String, i32)> =
+            combos.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        combo_pairs.sort();
+        let cache_key: WePassCacheKey = (
+            shader.to_string(),
+            combo_pairs,
+            bound,
+            format!("{tex0_format:?}"),
+            target_format,
+            blending,
+        );
+        let (pipeline, tex_layout, slots, metadata, uniform_fields, uniform_size, pixel_space) =
+            if let Some(cached) = self.we_pass_pipelines.borrow().get(&cache_key) {
+                (
+                    cached.pipeline.clone(),
+                    cached.tex_layout.clone(),
+                    cached.slots.clone(),
+                    cached.metadata.clone(),
+                    cached.uniform_fields.clone(),
+                    cached.uniform_size,
+                    cached.pixel_space,
+                )
+            } else {
+                let (vpath, fpath) = shader_stage_paths(shader);
+                let (vert, frag) =
+                    preprocess_we_shader_pair(vfs, &vpath, &fpath, combos, tex0_format, &bound)
+                        .map_err(|e| format!("{vpath}, {fpath}: {e}"))?;
+                let (blend_src_min, blend_src_max) = blend_src_bounds(blending);
+                let compiled = with_validation(device, || {
+                    compile_we_shader_pair(
+                        device,
+                        shader,
+                        &vert,
+                        &frag,
+                        blend_src_min,
+                        blend_src_max,
+                    )
+                })??;
+                let slots = reflect_texture_slots(&[&vert, &frag]);
+                let metadata = parse_uniform_comment_metadata(&format!("{vert}\n{frag}"));
+                let attrs = layer_vertex_attributes(&vertex_attribute_locations(&vert));
+
+                let tex_layout =
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("scene_we_textures_bgl"),
+                        entries: &texture_bind_group_layout_entries(&slots),
+                    });
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("scene_we_layout"),
+                    bind_group_layouts: &[&self.ubo_layout, &tex_layout],
+                    push_constant_ranges: &[],
+                });
+                let pipeline = with_validation(device, || {
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some(shader),
+                        layout: Some(&layout),
+                        vertex: wgpu::VertexState {
+                            module: &compiled.vertex_module,
+                            entry_point: Some("main"),
+                            buffers: &[layer_vertex_layout(&attrs)],
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &compiled.fragment_module,
+                            entry_point: Some("main"),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: target_format,
+                                blend: blending.to_wgpu_blend(),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview: None,
+                        cache: None,
+                    })
+                })
+                .map_err(|e| format!("pipeline {shader}: {e}"))?;
+
+                let uniform_size = (compiled.uniform_buffer_size.max(16) + 15) & !15;
+                let pixel_space = vertex_wants_pixel_positions(&vert);
+                let pipeline = Arc::new(pipeline);
+                let tex_layout = Arc::new(tex_layout);
+                // Bounded cache: a scene cycling through many distinct
+                // shader/combo sets must not retain pipelines forever.
+                if let Ok(mut cache) = self.we_pass_pipelines.try_borrow_mut() {
+                    if cache.len() >= 128 {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        cache_key,
+                        CachedWePipeline {
+                            pipeline: pipeline.clone(),
+                            tex_layout: tex_layout.clone(),
+                            uniform_fields: compiled.uniform_fields.clone(),
+                            uniform_size,
+                            slots: slots.clone(),
+                            metadata: metadata.clone(),
+                            pixel_space,
+                        },
+                    );
+                }
+                (
+                    pipeline,
+                    tex_layout,
+                    slots,
+                    metadata,
+                    compiled.uniform_fields,
+                    uniform_size,
+                    pixel_space,
+                )
+            };
         let raw_constants = constants.clone();
         let constants = map_material_constants(&metadata, constants);
-        let attrs = layer_vertex_attributes(&vertex_attribute_locations(&vert));
-
-        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scene_we_textures_bgl"),
-            entries: &texture_bind_group_layout_entries(&slots),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("scene_we_layout"),
-            bind_group_layouts: &[&self.ubo_layout, &tex_layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = with_validation(device, || {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(shader),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &compiled.vertex_module,
-                    entry_point: Some("main"),
-                    buffers: &[layer_vertex_layout(&attrs)],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &compiled.fragment_module,
-                    entry_point: Some("main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: blending.to_wgpu_blend(),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            })
-        })
-        .map_err(|e| format!("pipeline {shader}: {e}"))?;
-
-        let uniform_size = (compiled.uniform_buffer_size.max(16) + 15) & !15;
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scene_we_ubo"),
             size: uniform_size as u64,
@@ -5271,14 +5407,14 @@ impl SceneRenderer {
             entries: &entries,
         });
         Ok(GpuPass {
-            pixel_space: vertex_wants_pixel_positions(&vert),
+            pixel_space,
             texel_scale: Vec2::ONE,
             pipeline,
             uniform_buffer,
             upload: std::sync::Mutex::new(UniformUpload::default()),
             uniform_bind_group,
             texture_bind_group,
-            uniform_fields: compiled.uniform_fields,
+            uniform_fields,
             uniform_size,
             constants,
             metadata,
@@ -6012,7 +6148,13 @@ impl SceneRenderer {
                 );
                 return None;
             }
-            self.fbo_bytes_left -= depth_bytes;
+            // No manual deduction here: `ModelResources::new` carries
+            // the pre-created target in its live-charge total, and
+            // `sync_model_depth_charges` folds that delta into
+            // `fbo_bytes_left` — the same accounting as every lazy
+            // depth target, so adoption/eviction of the pre-created
+            // target refunds through the delta instead of stranding
+            // an external charge the replacement would pay again.
             self.model3d = Some(ModelResources::new(device, HDR_FORMAT, w, h));
         }
         // Charge the mesh buffers against the buffer budget — once per model path for
@@ -6848,11 +6990,17 @@ impl SceneRenderer {
             quad_size: Vec2::ONE,
             quad_offset: Vec2::ZERO,
             last_input: None,
+            tex_w: 1,
+            tex_h: 1,
             _texture: texture,
         }
     }
 
     /// Re-rasterizes a text layer when its string, style or size changed.
+    /// `other_text_bytes` is the aggregate CPU+GPU text charge of every
+    /// other text layer in the scene; rasterize+upload are skipped
+    /// (fail-soft: previous bitmap/placeholder stays) when this update
+    /// would push the scene aggregate over [`MAX_SCENE_TEXT_BYTES`].
     #[allow(clippy::too_many_arguments)]
     fn update_text(
         device: &wgpu::Device,
@@ -6863,6 +7011,7 @@ impl SceneRenderer {
         layer_size: Vec2,
         text: &str,
         style: &TextStyle,
+        other_text_bytes: u64,
     ) {
         if t.last_input
             .as_ref()
@@ -6883,9 +7032,27 @@ impl SceneRenderer {
             height: nh,
         };
         let font = t.font.clone();
-        if t.cache.ensure(key, |k| {
-            rasterize(&font, &k.text, k.width, k.height, &k.style)
-        }) {
+        // Aggregate scene text budget: this layer's retained cache
+        // plus the new entry (0 when already cached) plus the new GPU
+        // texture, on top of every other text layer's charge.
+        let gpu_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
+        let new_entry_bytes = if t.cache.contains(&key) {
+            0
+        } else {
+            gpu_bytes
+                .saturating_add(key.text.len() as u64)
+                .saturating_add(256)
+        };
+        let over_text_budget = other_text_bytes
+            .saturating_add(t.cache.total_bytes())
+            .saturating_add(new_entry_bytes)
+            .saturating_add(gpu_bytes)
+            > MAX_SCENE_TEXT_BYTES;
+        if !over_text_budget
+            && t.cache.ensure(key, |k| {
+                rasterize(&font, &k.text, k.width, k.height, &k.style)
+            })
+        {
             if let Some(bmp) = t.cache.bitmap() {
                 let (texture, view) = upload_rgba(
                     device,
@@ -6895,6 +7062,8 @@ impl SceneRenderer {
                     bmp.height,
                     &bmp.rgba,
                 );
+                t.tex_w = bmp.width;
+                t.tex_h = bmp.height;
                 t.draw = Self::make_simple_draw_raw(
                     device,
                     simple_layout,
@@ -7441,19 +7610,33 @@ impl SceneRenderer {
             {
                 continue;
             }
-            if let (SceneLayerKind::Text { text, style }, Some(GpuLayer::Text(t))) =
-                (&layer.kind, self.layers[li].as_mut())
-            {
-                Self::update_text(
-                    device,
-                    queue,
-                    &self.simple_layout,
-                    &self.clamp_sampler,
-                    t,
-                    layer.transform.size,
-                    text,
-                    style,
-                );
+            if let SceneLayerKind::Text { text, style } = &layer.kind {
+                // Aggregate text charge of every other text layer
+                // (computed before the mutable borrow of this layer).
+                let other_text_bytes = self
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != li)
+                    .filter_map(|(_, l)| l.as_ref())
+                    .filter_map(|l| match l {
+                        GpuLayer::Text(t) => Some(text_layer_bytes(t)),
+                        _ => None,
+                    })
+                    .fold(0u64, u64::saturating_add);
+                if let Some(GpuLayer::Text(t)) = self.layers[li].as_mut() {
+                    Self::update_text(
+                        device,
+                        queue,
+                        &self.simple_layout,
+                        &self.clamp_sampler,
+                        t,
+                        layer.transform.size,
+                        text,
+                        style,
+                        other_text_bytes,
+                    );
+                }
             }
             match self.layers[li].as_mut() {
                 Some(GpuLayer::Effects(fx)) => {
@@ -9100,5 +9283,14 @@ mod round13_tests {
         retain_used(&mut map, &used);
         assert_eq!(map.len(), 1);
         assert!(map.contains_key("b"));
+    }
+
+    #[test]
+    fn round29_riff_payload_is_not_mp4() {
+        // A WebP RIFF whose size bytes read `ftyp` at offset 4 must
+        // not route to the MP4 track-dims probe (0,0 bypass); a real
+        // MP4 box header still does.
+        assert!(!tex_payload_is_mp4(b"RIFFftypWEBP"));
+        assert!(tex_payload_is_mp4(b"\x00\x00\x00\x18ftypisom"));
     }
 }

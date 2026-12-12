@@ -52,7 +52,7 @@ pub struct ParsedMdlMesh {
     pub sections: Vec<MdlSection>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum VertexLayout {
     Padded,
     Standard,
@@ -230,7 +230,18 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
     // a crafted file could make each offset check a long index run (quadratic: minutes for a
     // few MB on the render thread).
     let index_budget = std::cell::Cell::new(MAX_INDEX_CHECKS);
+    // Memoized per-(offset, layout) INDEX verdicts across every
+    // limit/layout pass: index validity is limit-independent (once the
+    // block fits the limit), so a crafted file with MDLS headers near
+    // EOF cannot force the same long index runs to be rechecked up to
+    // 8 limits × 4 passes. Only offsets whose index run was actually
+    // checked are memoized — structural failures are two word reads and
+    // a modulo, recomputed cheaply (and bounded by the global scan
+    // budget below) — which keeps the memo small.
+    let block_cache: std::cell::RefCell<std::collections::HashMap<(usize, VertexLayout), bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
     let find_block = |offset: usize, layout: VertexLayout, limit: usize| {
+        let key = (offset, layout);
         let v_start = offset + 8;
         let v_bytes = read_u32(bytes, offset + 4)?;
         if v_bytes == 0 || v_bytes % layout.stride() != 0 {
@@ -238,20 +249,25 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         }
         let i_start = v_start.checked_add(v_bytes)?.checked_add(4)?;
         let i_bytes = read_u32(bytes, i_start - 4)?;
-        if i_bytes == 0
-            || i_bytes % MDL_TRIANGLE_BYTES != 0
-            || i_start.checked_add(i_bytes)? > limit
-        {
+        if i_bytes == 0 || i_bytes % MDL_TRIANGLE_BYTES != 0 {
             return None;
+        }
+        if i_start.checked_add(i_bytes)? > limit {
+            return None;
+        }
+        if let Some(valid) = block_cache.borrow().get(&key).copied() {
+            return valid.then_some((v_start, v_bytes, i_bytes, layout));
         }
         let vertex_count = v_bytes / layout.stride();
         // Charged only for the indices actually checked (the scan stops at the first bad one).
         let mut checked = 0usize;
         let mut valid = true;
+        let mut budget_exhausted = false;
         for i in bytes[i_start..i_start + i_bytes].as_chunks::<2>().0 {
             if checked == index_budget.get() {
                 index_budget.set(0);
-                return None;
+                budget_exhausted = true;
+                break;
             }
             checked += 1;
             if usize::from(u16::from_le_bytes(*i)) >= vertex_count {
@@ -259,44 +275,55 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
                 break;
             }
         }
-        index_budget.set(index_budget.get() - checked);
+        if !budget_exhausted {
+            index_budget.set(index_budget.get() - checked);
+        }
+        if budget_exhausted {
+            return None;
+        }
+        block_cache.borrow_mut().insert(key, valid);
         if !valid {
             return None;
         }
         Some((v_start, v_bytes, i_bytes, layout))
     };
+    // Global scan budget across every limit/layout pass (total offset
+    // examinations, marker-word reads included): a crafted file cannot
+    // multiply the scan work by the attempt/pass count. The cap scales
+    // with the input (a legitimate walk scans each offset at most once
+    // per pass before memoization short-circuits the repeats).
+    let scan_budget = std::cell::Cell::new(bytes.len().saturating_mul(4).saturating_add(1 << 20));
     let mut found_block = None;
-    for &limit in &scan_limits {
+    'outer: for &limit in &scan_limits {
         let offsets = 9..limit.saturating_sub(16);
-        found_block = offsets
-            .clone()
-            .find_map(|offset| {
-                let layout = match read_u32(bytes, offset)? {
-                    STANDARD_MESH_MARKER => VertexLayout::Standard,
-                    EXTENDED_MESH_MARKER => VertexLayout::Extended,
-                    WIDE_MESH_MARKER => VertexLayout::Wide,
-                    FLAT_MESH_MARKER => VertexLayout::Flat,
-                    _ => return None,
-                };
-                find_block(offset, layout, limit)
-            })
-            .or_else(|| {
-                offsets
-                    .clone()
-                    .find_map(|offset| find_block(offset, VertexLayout::Padded, limit))
-            })
-            .or_else(|| {
-                offsets
-                    .clone()
-                    .find_map(|offset| find_block(offset, VertexLayout::Standard, limit))
-            })
-            .or_else(|| {
-                offsets
-                    .clone()
-                    .find_map(|offset| find_block(offset, VertexLayout::Wide, limit))
+        for pass in 0..4 {
+            if scan_budget.get() == 0 {
+                break 'outer;
+            }
+            found_block = offsets.clone().find_map(|offset| {
+                if scan_budget.get() == 0 {
+                    return None;
+                }
+                scan_budget.set(scan_budget.get() - 1);
+                match pass {
+                    0 => {
+                        let layout = match read_u32(bytes, offset)? {
+                            STANDARD_MESH_MARKER => VertexLayout::Standard,
+                            EXTENDED_MESH_MARKER => VertexLayout::Extended,
+                            WIDE_MESH_MARKER => VertexLayout::Wide,
+                            FLAT_MESH_MARKER => VertexLayout::Flat,
+                            _ => return None,
+                        };
+                        find_block(offset, layout, limit)
+                    }
+                    1 => find_block(offset, VertexLayout::Padded, limit),
+                    2 => find_block(offset, VertexLayout::Standard, limit),
+                    _ => find_block(offset, VertexLayout::Wide, limit),
+                }
             });
-        if found_block.is_some() {
-            break;
+            if found_block.is_some() {
+                break 'outer;
+            }
         }
     }
 

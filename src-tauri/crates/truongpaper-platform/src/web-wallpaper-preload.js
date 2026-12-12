@@ -76,6 +76,16 @@
   // assigned, instead of dropping everything that arrived before it existed.
   let cachedProps = null;
   let cachedGeneral = null;
+  // Buffer generations (round-29): bumped on every dispatch that
+  // (re)builds the corresponding buffered payload. A zero-key buffered
+  // payload gets a FRESH identity on each dispatch even when its
+  // content is unchanged (`{}` merged into a new `cachedProps`), so
+  // identity/coverage dedupe cannot tell "the `{}` this listener
+  // already received" from "a new `{}` dispatch": delivery records
+  // carry the generation they were delivered at, and an empty replay
+  // is suppressed only when that generation is still current.
+  let cachedPropsGeneration = 0;
+  let cachedGeneralGeneration = 0;
   let propertyListener = undefined;
   // Copy own enumerable keys via defineProperty (never plain assignment /
   // Object.assign): an own `__proto__` key from JSON must stay an own data
@@ -265,6 +275,28 @@
   const lastDelivered = new WeakMap();
   const DELIVERED_SET_LIMIT = 32;
   let deliverySeq = 0;
+  // Buffer generation a delivery of `name` belongs to right now (see
+  // the generation counters at `cachedProps`): regular dispatches bump
+  // the counter before delivering, so a record stamped here names the
+  // buffered-payload generation the delivered delta was dispatched
+  // with; setter/watcher replays record the still-current buffer.
+  const payloadGeneration = (name) =>
+    name === 'applyUserProperties' ? cachedPropsGeneration : cachedGeneralGeneration;
+  const isZeroKeyPayload = (payload) =>
+    !!payload && typeof payload === 'object' && !Array.isArray(payload)
+    && payloadOwnKeys(payload).length === 0;
+  // Whether any recorded entry is a zero-key delivery stamped at the
+  // CURRENT buffer generation for `name`: the empty-payload dedupe.
+  // Coverage (`payloadCoveredBy`) is vacuous for a zero-key payload, so
+  // the generation is the only thing tying a recorded `{}` delta to
+  // the merged buffered `{}` a replay would re-send — a `{}` from an
+  // older generation (another listener was current when it dispatched)
+  // must not suppress this generation's replay.
+  const zeroKeyDeliveredAtCurrentGeneration = (entries, name) => {
+    const generation = payloadGeneration(name);
+    return Array.isArray(entries) && entries.some((e) =>
+      !!e && e.gen === generation && isZeroKeyPayload(e.payload));
+  };
   const recordDelivery = (listener, name, fn, payload) => {
     try {
       let byFn = lastDelivered.get(listener);
@@ -297,7 +329,7 @@
       for (let i = entries.length - 1; i >= 0; i--) {
         if (entries[i].payload === payload) entries.splice(i, 1);
       }
-      entries.push({ payload, seq: ++deliverySeq });
+      entries.push({ payload, seq: ++deliverySeq, gen: payloadGeneration(name) });
       while (entries.length > DELIVERED_SET_LIMIT) entries.shift();
     } catch (err) { /* non-object listener/fn: delivery tracking is best-effort */ }
   };
@@ -332,6 +364,12 @@
     // recovered from the prototype counts as a key that must be covered,
     // and `payloadOwnValue` so both sides read it descriptor-safely.
     const keys = payloadOwnKeys(payload);
+    // Zero-key payload: vacuously "covered" by everything and by
+    // nothing — return false here so coverage alone never suppresses
+    // it. The matchers below dedupe `{}` by buffer generation instead
+    // (round-29): only a zero-key delivery recorded at the current
+    // generation counts, since the merged buffered identity differs
+    // from the recorded delta identity on every dispatch.
     if (!keys.length) return false;
     return keys.every((key) => candidates.some((c) =>
       !!c && typeof c === 'object'
@@ -346,6 +384,19 @@
       // LRU touch (sequence preserved): a matched re-registration keeps this
       // payload at the recent end of this fn's own list.
       entries.push(entries.splice(at, 1)[0]);
+      return true;
+    }
+    // Zero-key payload (round-29): the buffered identity is a fresh
+    // merged object on every dispatch, so it never identity-matches
+    // the recorded `{}` delta, and coverage is vacuous/false above.
+    // Suppress only when this fn's last-generation delivery was itself
+    // an empty payload at the current buffer generation — an empty
+    // dispatch from an older generation (delivered while another
+    // listener was current) must still replay to this fn.
+    if (isZeroKeyPayload(payload) && zeroKeyDeliveredAtCurrentGeneration(entries, name)) {
+      const zeroAt = entries.findIndex((e) =>
+        e.gen === payloadGeneration(name) && isZeroKeyPayload(e.payload));
+      if (zeroAt >= 0) entries.push(entries.splice(zeroAt, 1)[0]);
       return true;
     }
     // General properties are wholesale replacements (`cachedGeneral` is
@@ -363,7 +414,14 @@
   // to reuse the same payload object.
   const deliveredMatchesSince = (listener, name, fn, payload, sinceSeq) => {
     const entries = deliveredEntries(listener, name, fn);
-    return !!entries && entries.some((e) => e.payload === payload && e.seq > sinceSeq);
+    if (!entries) return false;
+    if (entries.some((e) => e.payload === payload && e.seq > sinceSeq)) return true;
+    // Zero-key in-dispatch replay (round-29): the replay recorded the
+    // merged buffered `{}` under a different identity than this
+    // dispatch's `{}` delta; the current-generation empty record made
+    // during this dispatch is the match.
+    return isZeroKeyPayload(payload) && entries.some((e) =>
+      e.seq > sinceSeq && e.gen === payloadGeneration(name) && isZeroKeyPayload(e.payload));
   };
   // Payloads recorded per listener+method (bounded list), regardless of the
   // function identity they replayed to. A getter that returns a fresh bound
@@ -381,6 +439,9 @@
       const recorded = rec && rec[name];
       if (!Array.isArray(recorded) || !recorded.length) return false;
       if (recorded.some((e) => e && e.payload === payload)) return true;
+      // Zero-key payload, fn-agnostic form (round-29): see
+      // `deliveredMatches` — current-generation empty record only.
+      if (isZeroKeyPayload(payload) && zeroKeyDeliveredAtCurrentGeneration(recorded, name)) return true;
       // Wholesale general payloads: exact identity only (see
       // `deliveredMatches`); collective coverage only for merged deltas.
       if (name === 'applyGeneralProperties') return false;
@@ -403,6 +464,12 @@
       const since = recorded.filter((e) => e && e.seq > sinceSeq);
       if (!since.length) return false;
       if (since.some((e) => e.payload === payload)) return true;
+      // Zero-key in-dispatch replay (round-29): a current-generation
+      // empty record made during this dispatch matches this dispatch's
+      // empty delta even though the identities differ (merged buffer
+      // vs delta — see `deliveredMatchesSince`).
+      if (isZeroKeyPayload(payload)
+        && since.some((e) => e.gen === payloadGeneration(name) && isZeroKeyPayload(e.payload))) return true;
       if (name === 'applyGeneralProperties') return false;
       return payloadCoveredBy(payload, since.map((e) => e.payload));
     } catch (err) {
@@ -423,7 +490,7 @@
       }
       const at = recorded.findIndex((e) => e && e.payload === payload);
       if (at >= 0) recorded.splice(at, 1);
-      recorded.push({ payload, seq: ++deliverySeq });
+      recorded.push({ payload, seq: ++deliverySeq, gen: payloadGeneration(name) });
       while (recorded.length > DELIVERED_SET_LIMIT) recorded.shift();
     } catch (err) { /* best-effort, as above */ }
   };
@@ -1336,9 +1403,11 @@
       // would route an own `__proto__` key through the prototype setter,
       // replacing this object's prototype instead of storing the property.
       cachedProps = assignOwnKeys(assignOwnKeys({}, cachedProps), propsPayload);
+      cachedPropsGeneration += 1;
     }
     if (generalSettings) {
       cachedGeneral = generalSettings;
+      cachedGeneralGeneration += 1;
     }
     deliverProperties(propsPayload, generalSettings);
   };

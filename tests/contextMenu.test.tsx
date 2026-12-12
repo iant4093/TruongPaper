@@ -433,7 +433,7 @@ describe('context menu', () => {
     }
   });
 
-  it('outside pointerdown, scroll, window blur and window resize each dismiss the menu (plain close: no restore, nothing runs); inside pointerdown does not', async () => {
+  it('outside pointerdown and window blur dismiss plainly (no restore); scroll and resize dismiss via closeAndRestore; inside pointerdown does not', async () => {
     const openSettings = vi.fn();
     const opener = document.createElement('button');
     opener.textContent = 'opener';
@@ -472,7 +472,7 @@ describe('context menu', () => {
       await act(async () => { fireEvent.scroll(document.body); });
       expect(screen.queryByRole('menu')).toBeNull();
       expect(openSettings).not.toHaveBeenCalled();
-      expect(document.activeElement).not.toBe(opener);
+      expect(document.activeElement).toBe(opener);
       // Window blur (window loses focus): dismisses, no restore.
       await act(async () => { fireEvent.contextMenu(opener); });
       expect(screen.getByRole('menu')).toBeTruthy();
@@ -481,13 +481,13 @@ describe('context menu', () => {
       expect(openSettings).not.toHaveBeenCalled();
       expect(document.activeElement).not.toBe(opener);
       // Window resize: the menu's anchor geometry is stale, so it dismisses
-      // the same plain way (no restore, nothing runs).
+      // via closeAndRestore (focus returns to the opener, nothing runs).
       await act(async () => { fireEvent.contextMenu(opener); });
       expect(screen.getByRole('menu')).toBeTruthy();
       await act(async () => { window.dispatchEvent(new Event('resize')); });
       expect(screen.queryByRole('menu')).toBeNull();
       expect(openSettings).not.toHaveBeenCalled();
-      expect(document.activeElement).not.toBe(opener);
+      expect(document.activeElement).toBe(opener);
     } finally {
       opener.remove();
       outside.remove();

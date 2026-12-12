@@ -466,6 +466,15 @@ impl WebCursorEventKind {
 /// unreachable from here (`shadowRoot` is null) and keep the host dispatch.
 /// Rejects non-finite coordinates.
 ///
+/// Iframe descent converts through the iframe's own computed
+/// transform as an affine map (rect corners vs the content box:
+/// origin at `rect.left + clientLeft`-equivalent local coords,
+/// scale `innerWidth/clientWidth` so the subframe scrollbar gutter
+/// is accounted for). Ancestor transforms above the iframe are not
+/// part of that matrix — the rect used is the axis-aligned bounding
+/// box, so a rotated ANCESTOR remains a residual approximation,
+/// while the iframe's own rotate/skew/scale is exact.
+///
 /// `MouseEvent.buttons` is tracked in the page (`window.__truongpaper_cursor_buttons`):
 /// `mousedown` sets the primary-button bit, `mouseup` clears it, and every
 /// other event (notably `mousemove` while held) reports the held state —
@@ -491,10 +500,26 @@ try{{while(t&&t.shadowRoot){{var inner=t.shadowRoot.elementFromPoint(x,y);if(!in
 try{{var g=0;while(t&&g++<32){{var tag=t.tagName;if(tag!=='IFRAME'&&tag!=='FRAME')break;\
 var fd=null;try{{fd=t.contentDocument;}}catch(e){{fd=null;}}if(!fd)break;\
 var r=t.getBoundingClientRect();\
-var cw=(fd.documentElement?fd.documentElement.clientWidth:0)||(fd.defaultView?fd.defaultView.innerWidth:0);\
-var ch=(fd.documentElement?fd.documentElement.clientHeight:0)||(fd.defaultView?fd.defaultView.innerHeight:0);\
-var scx=(r.width>0&&cw>0)?r.width/cw:1;var scy=(r.height>0&&ch>0)?r.height/ch:1;\
-var nx=(x-r.left)/scx,ny=(y-r.top)/scy;\
+var de=fd.documentElement;\
+var iw=fd.defaultView?fd.defaultView.innerWidth:0,ih=fd.defaultView?fd.defaultView.innerHeight:0;\
+var cw=(de?de.clientWidth:0)||iw,ch=(de?de.clientHeight:0)||ih;\
+var W=t.offsetWidth||r.width,H=t.offsetHeight||r.height;\
+var bl=t.clientLeft||0,bt=t.clientTop||0;\
+var contentW=t.clientWidth||cw,contentH=t.clientHeight||ch;\
+if(!(contentW>0))contentW=cw;if(!(contentH>0))contentH=ch;\
+var m=[1,0,0,1,0,0],ox=W/2,oy=H/2;\
+try{{var st=win.getComputedStyle(t);var tr=st?st.transform||st.webkitTransform:null;\
+if(tr&&tr!=='none'){{var mm=tr.match(/matrix\\(([^)]+)\\)/);if(mm){{var mv=mm[1].split(',');if(mv.length>=6)m=mv.map(function(v){{return parseFloat(v);}});}}}}\
+var to=st&&st.transformOrigin?st.transformOrigin.split(/\\s+/):null;\
+if(to&&to.length>=2){{var pxo=parseFloat(to[0]),pyo=parseFloat(to[1]);if(isFinite(pxo))ox=/%%$/.test(to[0])?W*pxo/100:pxo;if(isFinite(pyo))oy=/%%$/.test(to[1])?H*pyo/100:pyo;}}}}catch(e){{}}\
+var det=m[0]*m[3]-m[1]*m[2];\
+function off(cx,cy){{return[ox+m[0]*(cx-ox)+m[2]*(cy-oy),oy+m[1]*(cx-ox)+m[3]*(cy-oy)];}}\
+var o00=off(0,0),o10=off(W,0),o01=off(0,H),o11=off(W,H);\
+var minX=Math.min(o00[0],o10[0],o01[0],o11[0]),minY=Math.min(o00[1],o10[1],o01[1],o11[1]);\
+var lx2=0,ly2=0;\
+if(Math.abs(det)>1e-12){{var dx=x-r.left+minX-ox,dy=y-r.top+minY-oy;lx2=ox+(m[3]*dx-m[2]*dy)/det;ly2=oy+(-m[1]*dx+m[0]*dy)/det;}}\
+else{{var rsx=(W>0)?r.width/W:1,rsy=(H>0)?r.height/H:1;lx2=(x-r.left)/rsx;ly2=(y-r.top)/rsy;}}\
+var nx=(lx2-bl)*((contentW>0&&iw>0)?iw/contentW:1),ny=(ly2-bt)*((contentH>0&&ih>0)?ih/contentH:1);\
 var inn=null;try{{inn=fd.elementFromPoint(nx,ny);}}catch(e){{inn=null;}}if(!inn)break;\
 t=inn;win=fd.defaultView||win;x=nx;y=ny;\
 try{{while(t&&t.shadowRoot){{var si=t.shadowRoot.elementFromPoint(x,y);if(!si)break;t=si;}}}}catch(e){{}}}}}}catch(e){{}}\

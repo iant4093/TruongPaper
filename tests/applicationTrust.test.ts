@@ -189,6 +189,56 @@ describe('applicationTrust (round-27 #20)', () => {
     expect(countCmd(calls, 'application_is_trusted')).toBe(2);
   });
 
+  it('round-29 #9: CONCURRENT calls for DIFFERENT wallpapers keep distinct prompts and verdicts (no global flight)', async () => {
+    // Per-id backend script: A is untrusted at prompt time, false at the
+    // post-confirm recheck (so the write path runs), true at the final
+    // verdict; B is untrusted and its prompt will be DECLINED. A
+    // global-flight mutant (one shared in-flight promise regardless of
+    // id) would return A's promise for B: one prompt total, B resolving
+    // with A's verdict/write.
+    const trustedReads: Record<string, number> = {};
+    const calls: Array<[string, unknown]> = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      calls.push([cmd, args]);
+      const id = (args as { wallpaperId?: string } | undefined)?.wallpaperId ?? '';
+      if (cmd === 'application_is_trusted') {
+        trustedReads[id] = (trustedReads[id] ?? 0) + 1;
+        if (id === 'workshop:app-cross-a') return trustedReads[id] >= 3; // false, false, true
+        return false; // B: never trusted
+      }
+      if (cmd === 'application_fingerprint') return id === 'workshop:app-cross-a' ? 'fp-a' : 'fp-b';
+      if (cmd === 'application_set_trusted') return null;
+      throw new Error(`unexpected command ${cmd}`);
+    });
+    // Distinct prompts, each held open until answered by title.
+    const resolvers = new Map<string, (ok: boolean) => void>();
+    confirmMock.mockImplementation((title: string) => new Promise<boolean>((resolve) => { resolvers.set(title, resolve); }));
+    const a = { wallpaperId: 'workshop:app-cross-a', title: 'App A', type: 'application' as const };
+    const b = { wallpaperId: 'workshop:app-cross-b', title: 'App B', type: 'application' as const };
+    const first = ensureApplicationTrusted(a);
+    const second = ensureApplicationTrusted(b);
+    // Cross-id flights are NOT shared.
+    expect(second).not.toBe(first);
+    await vi.waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(2));
+    expect(confirmMock.mock.calls.map(([title]) => String(title)).sort()).toEqual([
+      'Run “App A”?', 'Run “App B”?',
+    ]);
+    // Answer B (decline) FIRST, while A is still pending: B resolves
+    // false on its own verdict; A must remain unsettled (no cross-talk).
+    let aSettled = false;
+    void first.then(() => { aSettled = true; });
+    resolvers.get('Run “App B”?')!(false);
+    await expect(second).resolves.toBe(false);
+    await Promise.resolve();
+    expect(aSettled).toBe(false);
+    // Now confirm A: its write binds A's own prompt-time fingerprint.
+    resolvers.get('Run “App A”?')!(true);
+    await expect(first).resolves.toBe(true);
+    expect(aSettled).toBe(true);
+    const writes = calls.filter(([c]) => c === 'application_set_trusted');
+    expect(writes).toEqual([['application_set_trusted', { wallpaperId: 'workshop:app-cross-a', expectedFingerprint: 'fp-a' }]]);
+  });
+
   it('declined prompt returns false and records nothing', async () => {
     const calls = scriptBackend({ trusted: [false], fingerprints: ['fp-reviewed'] });
     confirmMock.mockResolvedValue(false);

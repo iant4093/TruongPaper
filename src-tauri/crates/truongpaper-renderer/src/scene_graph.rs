@@ -1248,10 +1248,15 @@ where
                     .and_then(Value::as_str)
                     .map(|name| UserConditionSpec::Conditional {
                         name: name.to_string(),
-                        condition: obj.get("condition").map(|c| match c {
-                            Value::String(s) => s.clone(),
-                            other => other.to_json_string(),
-                        }),
+                        // Mirror `de_condition`: only a string condition
+                        // counts; explicit `null`/non-string scalars,
+                        // arrays and objects are no condition at all
+                        // (previously `Some("null")`/a JSON rendering,
+                        // which evaluated as a bogus condition string).
+                        condition: obj
+                            .get("condition")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                     })
             }
             _ => None,

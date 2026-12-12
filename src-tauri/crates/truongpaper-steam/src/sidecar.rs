@@ -499,7 +499,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    pump_stdout_inner(stdout, event_tx, password, stdin, false).await
+    pump_stdout_inner(stdout, event_tx, password, stdin, false, None, true).await
 }
 
 async fn pump_stdout_inner<R, W>(
@@ -508,6 +508,8 @@ async fn pump_stdout_inner<R, W>(
     password: Option<&str>,
     stdin: &Mutex<Option<W>>,
     ignore_depot_info: bool,
+    two_fa_rx: Option<&Mutex<mpsc::Receiver<String>>>,
+    codes_enabled: bool,
 ) -> std::io::Result<Option<&'static str>>
 where
     R: AsyncRead + Unpin,
@@ -517,6 +519,14 @@ where
     let mut failure = None;
     let mut pending: Vec<u8> = Vec::new();
     let mut password_sent = false;
+    // 2FA prompts may arrive on stdout instead of stderr (other builds /
+    // streams): the same prompt classifier + code channel as the stderr
+    // pump answers them, so a stdout prompt cannot leave the child
+    // blocked on stdin until the run timeout. `two_fa_rx` is `None` only
+    // for the standalone `pump_stdout` entry point, which keeps its
+    // legacy no-prompt behavior.
+    let mut stdout_scanner = StderrPromptScanner::new();
+    let mut stdout_drain_only = false;
     let mut buf = [0u8; 4096];
     loop {
         let n = stdout.read(&mut buf).await?;
@@ -553,6 +563,119 @@ where
                 line.fill(0);
                 password_sent = true;
                 pending.drain(..end);
+            }
+        }
+        // 2FA prompt on stdout: feed the raw chunk through the same
+        // prompt scanner the stderr pump uses (split prompts coalesce in
+        // its window), then emit `Need2Fa` and answer on stdin exactly
+        // like a stderr prompt. Interim stdout arriving while waiting
+        // for the code is drained into `pending`/the parser and queued
+        // prompts are handled FIFO, mirroring the stderr pump.
+        if !stdout_drain_only {
+            let detected = if two_fa_rx.is_some() || !codes_enabled {
+                stdout_scanner.push(&buf[..n])
+            } else {
+                None
+            };
+            if let Some(mut prompt) = detected {
+                if !codes_enabled {
+                    // No codes channel wired: never emit `Need2Fa`; shut
+                    // stdin down so the blocked child can exit, then keep
+                    // draining stdout to EOF.
+                    shutdown_stdin(stdin).await;
+                    stdout_drain_only = true;
+                } else if let Some(rx) = two_fa_rx {
+                    let mut interim_prompts: std::collections::VecDeque<TwoFaPrompt> =
+                        std::collections::VecDeque::new();
+                    'stdout_prompt: loop {
+                        let mut code_received: Option<String> = None;
+                        let mut eof_while_waiting = false;
+                        loop {
+                            let _ = event_tx
+                                .send(SidecarEvent::Need2Fa {
+                                    kind: prompt.kind,
+                                    prompt: prompt.prompt.clone(),
+                                })
+                                .await;
+                            let received = loop {
+                                tokio::select! {
+                                    biased;
+                                    code = async {
+                                        let mut guard = rx.lock().await;
+                                        guard.recv().await
+                                    } => break code,
+                                    r = stdout.read(&mut buf) => {
+                                        match r {
+                                            Ok(0) | Err(_) => break None,
+                                            Ok(m) => {
+                                                pending.extend_from_slice(&buf[..m]);
+                                                while let Some(pos) =
+                                                    pending.iter().position(|&b| b == b'\n')
+                                                {
+                                                    let raw: Vec<u8> =
+                                                        pending.drain(..=pos).collect();
+                                                    let line =
+                                                        String::from_utf8_lossy(&raw);
+                                                    handle_stdout_line(
+                                                        line.trim_end_matches('\n'),
+                                                        &mut parser,
+                                                        &mut failure,
+                                                        event_tx,
+                                                        ignore_depot_info,
+                                                    )
+                                                    .await;
+                                                }
+                                                if let Some(p) =
+                                                    stdout_scanner.push(&buf[..m])
+                                                {
+                                                    const MAX_INTERIM_PROMPTS: usize = 16;
+                                                    while interim_prompts.len()
+                                                        >= MAX_INTERIM_PROMPTS
+                                                    {
+                                                        interim_prompts.pop_front();
+                                                    }
+                                                    interim_prompts.push_back(p);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            match received {
+                                None => {
+                                    eof_while_waiting = true;
+                                    break;
+                                }
+                                Some(text) if is_valid_guard_code(text.trim()) => {
+                                    code_received = Some(text.trim().to_string());
+                                    break;
+                                }
+                                Some(_) => continue,
+                            }
+                        }
+                        if eof_while_waiting {
+                            break 'stdout_prompt;
+                        }
+                        if let Some(code) = code_received {
+                            let mut line = Vec::with_capacity(code.len() + 1);
+                            line.extend_from_slice(code.as_bytes());
+                            line.push(b'\n');
+                            {
+                                let mut guard = stdin.lock().await;
+                                if let Some(w) = guard.as_mut() {
+                                    let _ = w.write_all(&line).await;
+                                    let _ = w.flush().await;
+                                }
+                            }
+                            line.fill(0);
+                        }
+                        if let Some(next) = interim_prompts.pop_front() {
+                            prompt = next;
+                            continue 'stdout_prompt;
+                        }
+                        break 'stdout_prompt;
+                    }
+                }
             }
         }
         if pending.len() > MAX_PENDING_LINE {
@@ -600,7 +723,7 @@ async fn shutdown_stdin<W: AsyncWrite + Unpin>(stdin: &Mutex<Option<W>>) {
 pub async fn pump_stderr<R, W>(
     stderr: R,
     stdin: &Mutex<Option<W>>,
-    two_fa_rx: &mut mpsc::Receiver<String>,
+    two_fa_rx: mpsc::Receiver<String>,
     event_tx: &mpsc::Sender<SidecarEvent>,
     codes_enabled: bool,
 ) -> Option<&'static str>
@@ -608,13 +731,14 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    pump_stderr_inner(stderr, stdin, two_fa_rx, event_tx, codes_enabled, false).await
+    let shared = Mutex::new(two_fa_rx);
+    pump_stderr_inner(stderr, stdin, &shared, event_tx, codes_enabled, false).await
 }
 
 async fn pump_stderr_inner<R, W>(
     mut stderr: R,
     stdin: &Mutex<Option<W>>,
-    two_fa_rx: &mut mpsc::Receiver<String>,
+    two_fa_rx: &Mutex<mpsc::Receiver<String>>,
     event_tx: &mpsc::Sender<SidecarEvent>,
     codes_enabled: bool,
     ignore_depot_info: bool,
@@ -681,7 +805,10 @@ where
                 let received = loop {
                     tokio::select! {
                         biased;
-                        code = two_fa_rx.recv() => break code,
+                        code = async {
+                            let mut guard = two_fa_rx.lock().await;
+                            guard.recv().await
+                        } => break code,
                         r = stderr.read(&mut buf) => {
                             match r {
                                 Ok(0) | Err(_) => break None,
@@ -2528,7 +2655,7 @@ pub async fn drive_streams<O, E, I>(
     stderr: E,
     stdin: I,
     password: Option<&str>,
-    two_fa_rx: &mut mpsc::Receiver<String>,
+    two_fa_rx: mpsc::Receiver<String>,
     event_tx: &mpsc::Sender<SidecarEvent>,
 ) -> std::io::Result<Option<&'static str>>
 where
@@ -2557,7 +2684,7 @@ async fn drive_streams_inner<O, E, I>(
     stderr: E,
     stdin: I,
     password: Option<&str>,
-    two_fa_rx: &mut mpsc::Receiver<String>,
+    two_fa_rx: mpsc::Receiver<String>,
     event_tx: &mpsc::Sender<SidecarEvent>,
     codes_enabled: bool,
     ignore_depot_info: bool,
@@ -2568,12 +2695,24 @@ where
     I: AsyncWrite + Unpin,
 {
     let stdin = Mutex::new(Some(stdin));
+    // One shared code channel for both pumps: a 2FA prompt may be
+    // written to stdout instead of stderr depending on the build, and
+    // either pump must be able to emit `Need2Fa` and answer it on stdin.
+    let two_fa_rx = Mutex::new(two_fa_rx);
     let (out, err) = tokio::join!(
-        pump_stdout_inner(stdout, event_tx, password, &stdin, ignore_depot_info),
+        pump_stdout_inner(
+            stdout,
+            event_tx,
+            password,
+            &stdin,
+            ignore_depot_info,
+            Some(&two_fa_rx),
+            codes_enabled
+        ),
         pump_stderr_inner(
             stderr,
             &stdin,
-            two_fa_rx,
+            &two_fa_rx,
             event_tx,
             codes_enabled,
             ignore_depot_info
@@ -2684,13 +2823,13 @@ pub async fn run_depot_downloader_sidecar(
     let stream_tx = event_tx.clone();
     let streams = async move {
         let driven = match (stdin, two_fa_rx) {
-            (Some(stdin), Some(mut codes)) => {
+            (Some(stdin), Some(codes)) => {
                 drive_streams_inner(
                     stdout,
                     stderr,
                     stdin,
                     pw,
-                    &mut codes,
+                    codes,
                     &stream_tx,
                     true,
                     ignore_depot_info,
@@ -2698,7 +2837,7 @@ pub async fn run_depot_downloader_sidecar(
                 .await
             }
             (Some(stdin), None) => {
-                let (unused, mut codes) = mpsc::channel(1);
+                let (unused, codes) = mpsc::channel(1);
                 drop(unused);
                 // No codes channel: never emit Need2Fa; pump_stderr shuts stdin down on
                 // a prompt so the blocked child can exit instead of hanging the run.
@@ -2707,7 +2846,7 @@ pub async fn run_depot_downloader_sidecar(
                     stderr,
                     stdin,
                     pw,
-                    &mut codes,
+                    codes,
                     &stream_tx,
                     false,
                     ignore_depot_info,
@@ -2715,14 +2854,14 @@ pub async fn run_depot_downloader_sidecar(
                 .await
             }
             (None, _) => {
-                let (unused, mut codes) = mpsc::channel(1);
+                let (unused, codes) = mpsc::channel(1);
                 drop(unused);
                 drive_streams_inner(
                     stdout,
                     stderr,
                     tokio::io::sink(),
                     pw,
-                    &mut codes,
+                    codes,
                     &stream_tx,
                     false,
                     ignore_depot_info,
@@ -3216,11 +3355,11 @@ mod tests {
     #[tokio::test]
     async fn pump_stderr_replies_to_prompt_on_stdin() {
         let (event_tx, mut event_rx) = mpsc::channel(8);
-        let (code_tx, mut code_rx) = mpsc::channel(1);
+        let (code_tx, code_rx) = mpsc::channel(1);
         code_tx.send(" 123456 ".to_string()).await.unwrap();
         let stdin = Mutex::new(Some(Vec::<u8>::new()));
 
-        pump_stderr(TOTP.as_bytes(), &stdin, &mut code_rx, &event_tx, true).await;
+        pump_stderr(TOTP.as_bytes(), &stdin, code_rx, &event_tx, true).await;
 
         assert_eq!(stdin.lock().await.as_deref(), Some(b"123456\n".as_slice()));
         match event_rx.recv().await.unwrap() {
@@ -3232,9 +3371,9 @@ mod tests {
     #[tokio::test]
     async fn pump_stderr_stops_when_stderr_closes_while_waiting_for_code() {
         let (event_tx, _event_rx) = mpsc::channel(8);
-        let (_code_tx, mut code_rx) = mpsc::channel::<String>(1); // sender kept alive, never used
+        let (_code_tx, code_rx) = mpsc::channel::<String>(1); // sender kept alive, never used
         let stdin = Mutex::new(Some(Vec::<u8>::new()));
-        pump_stderr(EMAIL.as_bytes(), &stdin, &mut code_rx, &event_tx, true).await;
+        pump_stderr(EMAIL.as_bytes(), &stdin, code_rx, &event_tx, true).await;
         assert!(stdin.lock().await.as_ref().is_none_or(|v| v.is_empty()));
     }
 
@@ -3268,12 +3407,12 @@ mod tests {
     #[tokio::test]
     async fn drive_streams_runs_both_pipes() {
         let (event_tx, mut event_rx) = mpsc::channel(16);
-        let (code_tx, mut code_rx) = mpsc::channel(1);
+        let (code_tx, code_rx) = mpsc::channel(1);
         code_tx.send("ABCDE".to_string()).await.unwrap();
         let stdout = " 10.00% x\n 20.50% y\n".as_bytes();
         let sink: Vec<u8> = Vec::new();
 
-        drive_streams(stdout, TOTP.as_bytes(), sink, None, &mut code_rx, &event_tx)
+        drive_streams(stdout, TOTP.as_bytes(), sink, None, code_rx, &event_tx)
             .await
             .unwrap();
         drop(event_tx);

@@ -2133,6 +2133,31 @@ fn embedded_jpeg_entropy_next_marker(raw: &[u8], pos: &mut usize, budget: &mut u
     }
 }
 
+/// Charge model for an APP segment kind zune OVERWRITES in its info
+/// struct (`exif_data`, `xmp_data`, `iptc_data`,
+/// `multi_picture_information` are `Option<Vec<u8>>` assignments, not
+/// pushes): the retained charge is the latest segment's copy, but the
+/// peak includes the transient moment where the old Vec and the new
+/// Vec coexist during assignment (`old + new`). Charging every segment
+/// cumulatively (the old model) overstates retention for repeated
+/// segments of these kinds; push-accumulated kinds (ICC chunks,
+/// gain-map infos, Extended-XMP segments) keep the cumulative charge.
+#[derive(Default)]
+struct OverwrittenCharge {
+    latest: u64,
+    peak: u64,
+}
+
+impl OverwrittenCharge {
+    fn observe(&mut self, new: u64) {
+        self.peak = self.peak.max(self.latest.saturating_add(new));
+        self.latest = new;
+    }
+    fn charge(&self) -> u64 {
+        self.peak.max(self.latest)
+    }
+}
+
 fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     const CAP: u64 = 512 * 1024 * 1024;
     const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
@@ -2140,6 +2165,11 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     const HDR_META_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
     const IPTC_PREFIX: &[u8] = b"Photoshop 3.0\0";
     let mut header_metadata: u64 = 0;
+    // Overwritten-singleton APP kinds (see `OverwrittenCharge`).
+    let mut exif_charge = OverwrittenCharge::default();
+    let mut xmp_charge = OverwrittenCharge::default();
+    let mut mpf_charge = OverwrittenCharge::default();
+    let mut iptc_charge = OverwrittenCharge::default();
     let mut coeff_bytes: u64 = 0;
     let mut finished = false;
     // First real SOF0/SOF1/SOF2: marker, component count, sampling, dims.
@@ -2286,15 +2316,11 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                         .saturating_add(56 + 32);
                     // Reassembled Extended-XMP Vec: a second retained copy.
                     header_metadata = header_metadata.saturating_add(after_prefix);
-                } else {
-                    let copy = if peek(6).starts_with(b"Exif\0\0") {
-                        (payload_len as u64).saturating_sub(6)
-                    } else if peek(XMP_PREFIX.len()).starts_with(XMP_PREFIX) {
-                        (payload_len as u64).saturating_sub(XMP_PREFIX.len() as u64)
-                    } else {
-                        0
-                    };
-                    header_metadata = header_metadata.saturating_add(copy);
+                } else if peek(6).starts_with(b"Exif\0\0") {
+                    exif_charge.observe((payload_len as u64).saturating_sub(6));
+                } else if peek(XMP_PREFIX.len()).starts_with(XMP_PREFIX) {
+                    xmp_charge
+                        .observe((payload_len as u64).saturating_sub(XMP_PREFIX.len() as u64));
                 }
             }
             0xE2 => {
@@ -2321,15 +2347,13 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                     };
                     header_metadata = header_metadata.saturating_add(charge);
                 } else if peek(4).starts_with(b"MPF\0") {
-                    header_metadata =
-                        header_metadata.saturating_add((payload_len as u64).saturating_sub(4));
+                    mpf_charge.observe((payload_len as u64).saturating_sub(4));
                 }
             }
             0xED => {
                 if peek(IPTC_PREFIX.len()).starts_with(IPTC_PREFIX) {
-                    header_metadata = header_metadata.saturating_add(
-                        (payload_len as u64).saturating_sub(IPTC_PREFIX.len() as u64),
-                    );
+                    iptc_charge
+                        .observe((payload_len as u64).saturating_sub(IPTC_PREFIX.len() as u64));
                 }
             }
             _ => {}
@@ -2376,8 +2400,14 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     if !finished {
         return CAP;
     }
+    let overwritten_total = exif_charge
+        .charge()
+        .saturating_add(xmp_charge.charge())
+        .saturating_add(mpf_charge.charge())
+        .saturating_add(iptc_charge.charge());
     (raw.len() as u64)
         .saturating_add(header_metadata)
+        .saturating_add(overwritten_total)
         .saturating_add(coeff_bytes)
         .min(CAP)
 }
@@ -2550,6 +2580,60 @@ fn iccp_inflate_peak(len: u64) -> u64 {
 /// hundreds of MiB of entry structs.
 const PNG_ENTRY_OVERHEAD_BYTES: u64 = 112;
 
+/// Structural validity of a PNG text-chunk payload, mirroring
+/// photo-api's `png_text_chunk_validity` (vendored png's
+/// `split_keyword`/`parse_text`/`parse_ztxt`/`parse_itxt` gates, whose
+/// format errors are benign: the chunk is dropped, never retained):
+/// keyword NUL with length 1..=79, zTXt method byte 0, iTXt compression
+/// flag 0/1 with method 0 when compressed, an ASCII language tag, a
+/// UTF-8 translated keyword, and UTF-8 uncompressed text.
+fn embedded_png_text_valid(data: &[u8], ty: &[u8]) -> bool {
+    let Some(nul) = data.iter().position(|&b| b == 0) else {
+        return false;
+    };
+    if !(1..=79).contains(&nul) {
+        return false;
+    }
+    let rest = &data[nul + 1..];
+    match ty {
+        b"tEXt" => true,
+        b"zTXt" => rest.first() == Some(&0),
+        b"iTXt" => {
+            let Some(&flag) = rest.first() else {
+                return false;
+            };
+            if !matches!(flag, 0 | 1) {
+                return false;
+            }
+            let Some(&method) = rest.get(1) else {
+                return false;
+            };
+            if flag == 1 && method != 0 {
+                return false;
+            }
+            let after_flag = &rest[2..];
+            let Some(lang_nul) = after_flag.iter().position(|&b| b == 0) else {
+                return false;
+            };
+            if !after_flag[..lang_nul].iter().all(|&b| b < 128) {
+                return false;
+            }
+            let after_lang = &after_flag[lang_nul + 1..];
+            let Some(key_nul) = after_lang.iter().position(|&b| b == 0) else {
+                return false;
+            };
+            if std::str::from_utf8(&after_lang[..key_nul]).is_err() {
+                return false;
+            }
+            if flag == 0 && std::str::from_utf8(&after_lang[key_nul + 1..]).is_err() {
+                return false;
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 /// Extra retained bytes an embedded PNG/JPEG/GIF holds beyond its native +
 /// RGBA buffers, mirroring photo-api's decoder prescan (same 512 MiB
 /// ceiling): a JPEG's whole-input copy plus APP metadata copies and
@@ -2592,6 +2676,9 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
     // benign-rejected pre-inflate): duplicates charge their compressed
     // growth peak only, never inflated/retained.
     let mut seen_iccp = false;
+    // png accepts only the FIRST eXIf chunk (duplicates are benign
+    // DuplicateChunk errors, never cloned/retained).
+    let mut seen_exif = false;
     // Chunk-count cap mirroring photo-api's walk budget: past 1<<20
     // pre-IDAT chunks the scan fails closed at the cap instead of
     // walking (and charging entry-by-entry) an unbounded chunk list.
@@ -2608,6 +2695,13 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
         }
         let data_start = rel + 8;
         let data_end = data_start.saturating_add(chunk_len as usize).min(raw.len());
+        // Structurally invalid text chunks are benignly dropped by png
+        // before retention: they charge only the compressed chunk
+        // buffer growth peak (a chunk truncated by the end of the
+        // buffer keeps the full fail-closed charge, mirroring
+        // photo-api's Unknown verdict).
+        let text_valid = data_end - data_start < chunk_len as usize
+            || embedded_png_text_valid(&raw[data_start..data_end], ty);
         let extra = match ty {
             // Compressed chunk buffer growth peak + decompressed
             // retained profile growth peak coexist through the
@@ -2627,29 +2721,56 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
             }
             // Raw chunk buffer growth peak + retained compressed copy
             // + string capacities (next-pow2) + entry overhead.
-            b"zTXt" => png_growth_peak(u64::from(chunk_len))
-                .saturating_add(u64::from(chunk_len))
-                .saturating_add(png_capacity_bound(u64::from(chunk_len)))
-                .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
+            // Invalid: compressed growth peak only (see `text_valid`).
+            b"zTXt" => {
+                if text_valid {
+                    png_growth_peak(u64::from(chunk_len))
+                        .saturating_add(u64::from(chunk_len))
+                        .saturating_add(png_capacity_bound(u64::from(chunk_len)))
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
+                } else {
+                    png_growth_peak(u64::from(chunk_len))
+                }
+            }
             // iTXt: raw/copy/capacity charges as zTXt, but the entry
             // overhead is capacity-bound for the whole Vec (charged
             // after the walk from `itxt_entries`), not flat per entry.
+            // Invalid: compressed growth peak only, and no Vec entry.
             b"iTXt" => {
-                itxt_entries = itxt_entries.saturating_add(1);
-                png_growth_peak(u64::from(chunk_len))
-                    .saturating_add(u64::from(chunk_len))
-                    .saturating_add(png_capacity_bound(u64::from(chunk_len)))
+                if text_valid {
+                    itxt_entries = itxt_entries.saturating_add(1);
+                    png_growth_peak(u64::from(chunk_len))
+                        .saturating_add(u64::from(chunk_len))
+                        .saturating_add(png_capacity_bound(u64::from(chunk_len)))
+                } else {
+                    png_growth_peak(u64::from(chunk_len))
+                }
             }
             // Raw chunk buffer growth peak + retained text growth peak
             // (up to 2 B/byte as UTF-8) + entry overhead.
-            b"tEXt" => png_growth_peak(u64::from(chunk_len))
-                .saturating_add(png_growth_peak(u64::from(chunk_len).saturating_mul(2)))
-                .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
-            // Raw chunk buffer growth peak + cloned retained buffer +
-            // entry overhead.
-            b"eXIf" => png_growth_peak(u64::from(chunk_len))
-                .saturating_add(u64::from(chunk_len))
-                .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
+            // Invalid: compressed growth peak only.
+            b"tEXt" => {
+                if text_valid {
+                    png_growth_peak(u64::from(chunk_len))
+                        .saturating_add(png_growth_peak(u64::from(chunk_len).saturating_mul(2)))
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
+                } else {
+                    png_growth_peak(u64::from(chunk_len))
+                }
+            }
+            // First eXIf only: raw chunk buffer growth peak + cloned
+            // retained buffer + entry overhead. Duplicates are
+            // benignly rejected pre-clone: compressed growth peak only.
+            b"eXIf" => {
+                if seen_exif {
+                    png_growth_peak(u64::from(chunk_len))
+                } else {
+                    seen_exif = true;
+                    png_growth_peak(u64::from(chunk_len))
+                        .saturating_add(u64::from(chunk_len))
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
+                }
+            }
             _ => 0,
         };
         bound = bound.saturating_add(extra);
@@ -3850,7 +3971,10 @@ mod tests {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         chunk(&mut png, b"IHDR", &[0u8; 13]);
         chunk(&mut png, b"iCCP", &iccp);
-        chunk(&mut png, b"zTXt", &vec![b'z'; 1234]);
+        // Valid zTXt payload (keyword NUL + method 0), 1234 bytes total.
+        let mut ztxt = b"key\0\0".to_vec();
+        ztxt.extend_from_slice(&vec![b'z'; 1229]);
+        chunk(&mut png, b"zTXt", &ztxt);
         chunk(&mut png, b"IDAT", &[]);
         chunk(&mut png, b"tEXt", &vec![b't'; 9999]); // post-IDAT: not counted
         assert_eq!(

@@ -121,9 +121,15 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
   // landing after the user switched displays) must not speak for the current one.
   const changeSeq = useRef(0);
   const aliveRef = useRef(true);
+  // The last change's write ids (the origin plus every spanned partner it
+  // scheduled): flush/unmount must send all of them, not only the origin.
+  const spanWriteIdsRef = useRef<string[]>([monitorId]);
   useEffect(() => {
     aliveRef.current = true;
-    return () => { aliveRef.current = false; wallpaperWrites.flush(key); };
+    return () => {
+      aliveRef.current = false;
+      for (const id of spanWriteIdsRef.current) wallpaperWrites.flush(`monitor-volume:${id}`);
+    };
   }, [key]);
   const value = monitor.volume ?? 1;
   const change = (volume: number) => {
@@ -159,10 +165,22 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
     useAppStore.setState((state) => ({
       monitors: state.monitors.map((m) => (m.monitorId === monitorId || partnerIds.has(m.monitorId) ? { ...m, volume } : m)),
     }));
-    wallpaperWrites
-      .schedule(key, () => invoke('monitor_set_volume', { monitorId, volume }))
-      .then(() => { if (aliveRef.current && seq === changeSeq.current) onSuccess?.(); }, (error) => {
+    // Schedule a write for EVERY spanned partner, not only the origin: the
+    // reload merge preserves only monitors whose `monitor-volume:<id>` write
+    // is pending, so partners without a scheduled write reverted to their
+    // stale pre-span volume when a reload landed during the debounce.
+    const writeIds = [monitorId, ...[...partnerIds].filter((id) => id !== monitorId)];
+    spanWriteIdsRef.current = writeIds;
+    void Promise.allSettled(writeIds.map((id) =>
+      wallpaperWrites.schedule(`monitor-volume:${id}`, () => invoke('monitor_set_volume', { monitorId: id, volume }))))
+      .then((results) => {
         if (seq !== changeSeq.current) return;
+        const failed = results.find((r) => r.status === 'rejected');
+        if (!failed) {
+          if (aliveRef.current) onSuccess?.();
+          return;
+        }
+        const error = (failed as PromiseRejectedResult).reason;
         // Targeted recovery only: refreshLive re-reads displays/photo status and keeps any
         // still-pending optimistic volume, instead of a full reload clobbering newer ticks.
         // It is a mount-independent store call, so it runs even when this slider has
@@ -173,7 +191,9 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
         onError(error instanceof Error ? error.message : String(error));
       });
   };
-  const flush = () => wallpaperWrites.flush(key);
+  const flush = () => {
+    for (const id of spanWriteIdsRef.current) wallpaperWrites.flush(`monitor-volume:${id}`);
+  };
   return (
     <label style={{ display: 'block', fontSize: 13, marginTop: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between' }}>

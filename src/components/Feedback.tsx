@@ -939,14 +939,37 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
     if (!floatingToasts) return;
     const sync = (state: { toasts: Toast[] }) => {
       let fresh: Toast[] = [];
+      let storeToasts: Toast[] = [];
       try {
-        fresh = safeToasts(state?.toasts).filter((t) => {
+        storeToasts = safeToasts(state?.toasts);
+        fresh = storeToasts.filter((t) => {
           const id = safeToastId(t);
           return id !== null && !seenRef.current.has(id);
         });
       } catch { return; }
-      if (fresh.length === 0) return;
-      fresh.forEach((t) => { const id = safeToastId(t); if (id !== null) seenRef.current.add(id); });
+      // Bounded seen-set (shownIds parity): the set otherwise retains every
+      // toast id ever seen for the host's lifetime. Prune oldest-first
+      // (insertion order) past the cap, but only ids that are neither
+      // queued nor still in the store — evicting a live id would let a
+      // re-sync re-queue a toast that is already on screen / still listed.
+      const pruneSeen = (extraLiveIds: Iterable<number>) => {
+        const liveIds = new Set<number>(extraLiveIds);
+        try {
+          for (const t of queuedRef.current) { const id = safeToastId(t); if (id !== null) liveIds.add(id); }
+        } catch { /* queued snapshot unreadable: store ids still guard */ }
+        for (const t of storeToasts) { const id = safeToastId(t); if (id !== null) liveIds.add(id); }
+        while (seenRef.current.size > 200) {
+          let evicted = false;
+          for (const id of seenRef.current) {
+            if (!liveIds.has(id)) { seenRef.current.delete(id); evicted = true; break; }
+          }
+          if (!evicted) break;
+        }
+      };
+      if (fresh.length === 0) { pruneSeen([]); return; }
+      const freshIds: number[] = [];
+      fresh.forEach((t) => { const id = safeToastId(t); if (id !== null) { seenRef.current.add(id); freshIds.push(id); } });
+      pruneSeen(freshIds);
       setQueued((prev) => [...prev, ...fresh]);
     };
     // Subscribe FIRST, then sync: a reentrant push while the snapshot

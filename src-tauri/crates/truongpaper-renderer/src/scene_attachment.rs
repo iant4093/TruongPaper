@@ -23,11 +23,13 @@ pub struct PuppetAttachment {
 
 /// Parses the `MDAT` section of a `.mdl` file. Missing or truncated data gives an empty list.
 ///
-/// Every `MDATdddd\0` candidate is validated (structured header,
-/// sane section-end offset, a first entry that actually parses)
-/// and later candidates are tried when one fails: a false tag
-/// inside material/mesh bytes must not shadow the real section
-/// (attachments then fell back to the parent centre).
+/// Every exact `MDAT0001\0` candidate is validated (structured
+/// header, sane section-end offset, a first entry that actually
+/// parses) and later candidates are tried when one fails: a false
+/// tag inside material/mesh bytes must not shadow the real section
+/// (attachments then fell back to the parent centre). Only the exact
+/// `MDAT0001` tag WE writes counts — other `MDATdddd` spellings are
+/// not attachment sections.
 pub fn parse_attachments(bytes: &[u8]) -> Vec<PuppetAttachment> {
     let mut from = 0usize;
     // Bound the candidate retries: each validation is O(section) at
@@ -35,7 +37,7 @@ pub fn parse_attachments(bytes: &[u8]) -> Vec<PuppetAttachment> {
     for _ in 0..128 {
         let Some(rel) = bytes[from..]
             .windows(8)
-            .position(|w| &w[..4] == b"MDAT" && w[4..8].iter().all(u8::is_ascii_digit))
+            .position(|w| w == b"MDAT0001".as_slice())
         else {
             return Vec::new();
         };
@@ -95,9 +97,7 @@ fn parse_mdat_at(bytes: &[u8], start: usize) -> Option<Vec<PuppetAttachment>> {
         if section_end != pos {
             return None;
         }
-        let later_mdat = bytes[pos..]
-            .windows(8)
-            .any(|w| &w[..4] == b"MDAT" && w[4..8].iter().all(u8::is_ascii_digit));
+        let later_mdat = bytes[pos..].windows(8).any(|w| w == b"MDAT0001".as_slice());
         return (!later_mdat).then(Vec::new);
     }
     // Candidate validation: the first entry must parse fully (bone,
@@ -338,6 +338,22 @@ mod tests {
         b.extend(0u16.to_le_bytes());
         let end = (start + 9 + 4 + 2) as u32;
         b[start + 9..start + 13].copy_from_slice(&end.to_le_bytes());
+        b.extend(&mdat(&[(0, "head", [3.0, 4.0])]));
+        let a = parse_attachments(&b);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].name, "head");
+    }
+
+    #[test]
+    fn round29_only_exact_mdat0001_tag_counts() {
+        // An MDAT9999 lookalike with an otherwise valid payload is
+        // not an attachment section; the real MDAT0001 behind it wins.
+        let mut b = b"junkMDAT9999\0".to_vec();
+        b.extend(0u32.to_le_bytes());
+        b.extend(1u16.to_le_bytes());
+        b.extend(0u16.to_le_bytes());
+        b.extend(b"bad\0");
+        b.extend([0u8; 64]);
         b.extend(&mdat(&[(0, "head", [3.0, 4.0])]));
         let a = parse_attachments(&b);
         assert_eq!(a.len(), 1, "{a:?}");

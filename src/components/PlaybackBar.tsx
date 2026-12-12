@@ -197,7 +197,16 @@ export const PlaybackBar: React.FC = () => {
     const snap = nextSnapshotRef.current;
     if (!nextPendingRef.current || !snap?.monitorId) return;
     const m = state.monitors.find((x) => x.monitorId === snap.monitorId);
-    if (!m) return;
+    // Missing monitor in a landed subscription snapshot is CONCLUSIVE
+    // (a disconnect — mirroring the catch path's landed+missing handling):
+    // clear the pending Next now instead of stranding the footer disabled
+    // until the 8s failsafe.
+    if (!m) {
+      nextSnapshotRef.current = null;
+      setNextPending(false);
+      releaseNextClaim();
+      return;
+    }
     const itemId = m.activeWallpaperId ?? currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).photo?.id ?? null;
     if (itemId !== snap.itemId) {
       nextSnapshotRef.current = null;

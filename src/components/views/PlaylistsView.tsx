@@ -225,6 +225,48 @@ export interface PlaylistsDraftState { draft: Playlist | null; original: Playlis
  */
 const livePlaylistsDraftRef: { current: Playlist | null } = { current: null };
 
+type SliceStateLike = { loaded: boolean; loadFailed: boolean; playlistsLoaded: boolean } & Record<string, unknown>;
+const sliceBooleanFlag = (rec: Record<string, unknown>, names: readonly string[]): boolean | undefined => {
+  for (const name of names) {
+    const value = rec[name];
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'string') {
+      const v = value.trim().toLowerCase();
+      if (v === 'ready' || v === 'loaded' || v === 'success' || v === 'succeeded') return true;
+      if (v === 'failed' || v === 'error' || v === 'failure') return false;
+    }
+  }
+  return undefined;
+};
+/**
+ * Export/import need the albums and presets slices loaded SUCCESSFULLY, not
+ * just `playlistsLoaded`: those slices soft-fail to empty in the store's
+ * full load (a failed `photo_list_albums` / `wallpaper_list_presets` leaves
+ * `savedAlbums`/`presetsByWallpaper` empty/stale while `loaded` is true), so
+ * an export gated only on playlists would silently omit those sections and
+ * an import's existing-album/preset checks would miss entries. Per-slice
+ * loaded/failed flags win when the store exposes them; otherwise fall back
+ * to the general loaded && !loadFailed gate.
+ */
+const albumsPresetsLoadReady = (s: SliceStateLike): boolean => {
+  const sliceReady = (loadedNames: readonly string[], failedNames: readonly string[]): boolean => {
+    const loadedFlag = sliceBooleanFlag(s, loadedNames);
+    if (loadedFlag !== undefined) return loadedFlag;
+    const failedFlag = sliceBooleanFlag(s, failedNames);
+    if (failedFlag !== undefined) return !failedFlag;
+    return s.loaded && !s.loadFailed;
+  };
+  return s.playlistsLoaded
+    && sliceReady(
+      ['savedAlbumsLoaded', 'albumsLoaded', 'savedAlbumsReady', 'albumsReady', 'photoAlbumsLoaded', 'savedAlbumsLoadState', 'albumsLoadState'],
+      ['savedAlbumsLoadFailed', 'albumsLoadFailed', 'savedAlbumsFailed', 'albumsFailed'],
+    )
+    && sliceReady(
+      ['presetsLoaded', 'presetsByWallpaperLoaded', 'presetsReady', 'presetsLoadState'],
+      ['presetsLoadFailed', 'presetsByWallpaperLoadFailed', 'presetsFailed'],
+    );
+};
+
 /**
  * Export in-flight flag, module-level like the busy registry above: the
  * export used to only CHECK the busy registry without reserving anything,
@@ -270,6 +312,11 @@ export const PlaylistsView: React.FC<{
   // loadFailed, playlistsLoaded false) must not present the stale/empty
   // list as authoritative — gate the failure/empty UI on it (below).
   const playlistsLoaded = useAppStore((s) => s.playlistsLoaded);
+  // Albums + presets must ALSO have loaded successfully before export/import
+  // (see albumsPresetsLoadReady): their soft-load failures otherwise export
+  // as empty sections / miss existing-entry checks on import.
+  const exportImportReady = useAppStore((s) => albumsPresetsLoadReady(s as unknown as SliceStateLike));
+  const exportImportReadyNow = (): boolean => albumsPresetsLoadReady(useAppStore.getState() as unknown as SliceStateLike);
   const monitors = useAppStore((s) => s.monitors);
   const playlists = useAppStore((s) => s.playlists);
   const settings = useAppStore((s) => s.settings);
@@ -446,7 +493,31 @@ export const PlaylistsView: React.FC<{
   }, [draftState]);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
-  const draftDirty = !!draft && !!draftOriginal && JSON.stringify(draft) !== JSON.stringify(draftOriginal);
+  // Dirty must include the mode stash, not just the draft JSON: picks made
+  // for the OTHER mode (e.g. a wallpaper toggle while in Photos mode — the
+  // draft view is unchanged) and explicit-photos changes live only in the
+  // stash, and comparing the draft alone silently discarded them on
+  // switch/cancel/import-overwrite. The stash is compared against the
+  // ORIGINAL derived stash (the editor's seed from the original items:
+  // kind-filtered lists, photosExplicit = any photo pick or a mixed mode);
+  // a null/stale-playlist stash is that derived seed (no recorded changes).
+  const draftDirty = ((): boolean => {
+    if (!draft || !draftOriginal) return false;
+    if (JSON.stringify(draft) !== JSON.stringify(draftOriginal)) return true;
+    if (!draftStash || draftStash.playlistId !== draftOriginal.playlistId) return false;
+    const derivedPhotosExplicit = draftOriginal.items.some((i) => i.kind === 'photo_api_draw') || draftOriginal.mode === 'mixed';
+    const norm = (workshop: Playlist['items'], photos: Playlist['items'], photosExplicit: boolean | undefined) => JSON.stringify({
+      workshop,
+      photos,
+      photosExplicit: photosExplicit ?? derivedPhotosExplicit,
+    });
+    return norm(draftStash.workshop ?? [], draftStash.photos ?? [], draftStash.photosExplicit)
+      !== norm(
+        draftOriginal.items.filter((i) => i.kind === 'workshop'),
+        draftOriginal.items.filter((i) => i.kind === 'photo_api_draw'),
+        derivedPhotosExplicit,
+      );
+  })();
   const confirmDiscardDraft = () =>
     confirmAction('Discard unsaved changes?', 'Discard changes', 'Your edits to this playlist will be lost.');
   const openDraft = (playlist: Playlist) => {
@@ -611,7 +682,9 @@ export const PlaylistsView: React.FC<{
     // Load gate: during the initial load (or after a soft playlist-list
     // failure) the in-memory list is stale/empty — writing it to a file
     // with a success toast would clobber a good backup with an empty one.
-    if (!playlistsLoaded || !useAppStore.getState().playlistsLoaded) {
+    // The albums/presets slices soft-fail the same way (empty sections in
+    // the export), so they gate the export too.
+    if (!playlistsLoaded || !useAppStore.getState().playlistsLoaded || !exportImportReadyNow()) {
       toast.error(new Error('Your playlists have not loaded yet — try exporting again in a moment.'));
       return;
     }
@@ -952,11 +1025,37 @@ export const PlaylistsView: React.FC<{
       // counts onto the original error and rethrow it instead.
       let isCancelled = false;
       try { isCancelled = err instanceof CancelledError; } catch { isCancelled = false; }
-      const tagCounts = (e: Error, withMissing: boolean): Error => {
+      // Tagging must survive NON-Error rejections (backend string errors)
+      // and frozen/non-extensible errors: assigning counts onto a string
+      // throws (strict mode) and onto a frozen error throws — the old
+      // best-effort catch swallowed both and the caller's duplicateKeys/
+      // missingKeys disclosure lost the counts. Tag in place only when
+      // the assignment verifiably takes; otherwise objectify the error
+      // (preserving the message, and CancelledError identity for a
+      // cancelled restore) and tag the object.
+      const tagCounts = (e: unknown, withMissing: boolean): unknown => {
+        const objectify = (): Error & { missingKeys?: number; duplicateKeys?: number } => {
+          let tagged: Error & { missingKeys?: number; duplicateKeys?: number };
+          if (isCancelled) {
+            tagged = new CancelledError() as Error & { missingKeys?: number; duplicateKeys?: number };
+          } else {
+            tagged = new Error(baseMessage);
+            try {
+              const name = (e as { name?: unknown } | null)?.name;
+              if (typeof name === 'string' && name) tagged.name = name;
+            } catch { /* keep the default Error name */ }
+          }
+          if (withMissing) tagged.missingKeys = rollbackMissingKeys;
+          tagged.duplicateKeys = duplicatePresetKeys;
+          return tagged;
+        };
+        if (!e || typeof e !== 'object') return objectify();
         try {
           if (withMissing) (e as Error & { missingKeys?: number }).missingKeys = rollbackMissingKeys;
           (e as Error & { duplicateKeys?: number }).duplicateKeys = duplicatePresetKeys;
-        } catch { /* tagging is best-effort disclosure */ }
+          const rec = e as Error & { missingKeys?: number; duplicateKeys?: number };
+          if (rec.duplicateKeys !== duplicatePresetKeys || (withMissing && rec.missingKeys !== rollbackMissingKeys)) return objectify();
+        } catch { return objectify(); }
         return e;
       };
       if (!(await rollback())) {
@@ -1005,8 +1104,10 @@ export const PlaylistsView: React.FC<{
     // Load gate: with the playlist list not (successfully) loaded, the
     // overwrite prompt below judges against a stale/empty snapshot — an
     // imported playlist could silently overwrite a backend playlist that
-    // is absent from the snapshot, with no prompt at all.
-    if (!playlistsLoaded || !useAppStore.getState().playlistsLoaded) {
+    // is absent from the snapshot, with no prompt at all. The albums/
+    // presets slices gate too: their existing-entry checks below would
+    // otherwise judge against empty maps.
+    if (!playlistsLoaded || !useAppStore.getState().playlistsLoaded || !exportImportReadyNow()) {
       toast.error(new Error('Your playlists have not loaded yet — try loading the file again in a moment.'));
       if (fileRef.current) fileRef.current.value = '';
       return;
@@ -1190,7 +1291,7 @@ export const PlaylistsView: React.FC<{
         subtitle="Mix photos and wallpapers. Pick a playlist for each display in Displays."
         actions={
           <>
-            <button type="button" ref={exportBtnRef} className="button" disabled={!playlistsLoaded || savingDraft || importingPlaylists || deletingPlaylist || exportingPlaylists} aria-busy={exportingPlaylists}
+            <button type="button" ref={exportBtnRef} className="button" disabled={!exportImportReady || savingDraft || importingPlaylists || deletingPlaylist || exportingPlaylists} aria-busy={exportingPlaylists}
               onFocus={() => { exportHadFocusRef.current = true; }}
               onBlur={(event) => {
                 if (exportingRenderRef.current) return;
@@ -1199,7 +1300,7 @@ export const PlaylistsView: React.FC<{
               onClick={() => void exportPlaylists()}>
               <Download size={14} /> Save playlists to a file
             </button>
-            <button type="button" className="button" disabled={!playlistsLoaded || importingPlaylists || savingDraft || deletingPlaylist} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>
+            <button type="button" className="button" disabled={!exportImportReady || importingPlaylists || savingDraft || deletingPlaylist} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>
               <Upload size={14} /> {importingPlaylists ? 'Loading…' : 'Load playlists from a file'}
             </button>
             <input
@@ -1207,7 +1308,7 @@ export const PlaylistsView: React.FC<{
               type="file"
               accept="application/json,.json"
               aria-label="Import playlist file"
-              disabled={!playlistsLoaded || importingPlaylists || savingDraft || deletingPlaylist}
+              disabled={!exportImportReady || importingPlaylists || savingDraft || deletingPlaylist}
               style={{ display: 'none' }}
               onChange={(e) => void importPlaylists(e.target.files)}
             />

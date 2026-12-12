@@ -1010,23 +1010,40 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
     if wanted.next.is_some() && wanted.next == wanted.pause {
         return Err("Next and Pause cannot use the same shortcut".into());
     }
-    // Retry not-registered orphans against the wanted set: one that is wanted
+    // Retry orphans against the wanted set: a not-registered one that is wanted
     // again is registered now (and recorded in `already_registered` so the
     // commit loop below does not register it twice — the failed-restore slot
     // was cleared from `REGISTERED`, so the release loop below will not touch
-    // it); one that is no longer wanted is simply forgotten, since nothing is
-    // OS-registered for it. A failed re-register stays tracked for next time.
+    // it); a still-registered one that is wanted again is adopted straight
+    // into `already_registered` (it never left the OS); one that is no longer
+    // wanted is simply forgotten when not-registered, since nothing is
+    // OS-registered for it, or kept for the next unregister retry when it is
+    // still registered. A failed re-register stays tracked for next time.
     let mut already_registered: Vec<Shortcut> = Vec::new();
     {
         let mut orphans = ORPHANED.lock();
         let pending = std::mem::take(&mut *orphans);
         let mut kept = Vec::new();
         for orphan in pending {
+            // A still-registered orphan that is wanted again is *adopted*:
+            // it is already OS-registered, so recording it in
+            // `already_registered` (and dropping the orphan entry) makes
+            // the commit loop treat it as registered instead of failing
+            // its register as already-registered and rolling the whole
+            // swap back around a zombie that never left. A still-registered
+            // orphan that is no longer wanted stays tracked for the next
+            // swap's unregister retry.
+            let is_wanted =
+                Some(orphan.shortcut) == wanted.next || Some(orphan.shortcut) == wanted.pause;
             match orphan.kind {
-                OrphanKind::StillRegistered => kept.push(orphan),
+                OrphanKind::StillRegistered => {
+                    if is_wanted {
+                        already_registered.push(orphan.shortcut);
+                    } else {
+                        kept.push(orphan);
+                    }
+                }
                 OrphanKind::NotRegistered => {
-                    let is_wanted = Some(orphan.shortcut) == wanted.next
-                        || Some(orphan.shortcut) == wanted.pause;
                     if !is_wanted {
                         tracing::debug!(
                             "hotkey {:?} was a not-registered orphan that is no longer wanted; forgetting it",

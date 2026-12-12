@@ -59,6 +59,53 @@ const composedContainsEl = (ancestor: Element, el: Element): boolean => {
   }
   return false;
 };
+/** The topmost composed ancestor of `el` (its flat-tree root element). */
+const topmostComposedAncestorEl = (el: Element): Element => {
+  let node: Element = el;
+  const seen = new Set<Element>();
+  for (;;) {
+    if (seen.has(node)) return node;
+    seen.add(node);
+    const parent = composedParentOf(node);
+    if (!parent || parent === node) return node;
+    node = parent;
+  }
+};
+/** Every element of the flat (composed) tree under `root`, in flat-tree
+ *  order: assigned nodes for slots, shadow-root children for hosts, light
+ *  children otherwise (mirrors useModalFocus's flatElements). */
+const flatElementsList = (root: Element): Element[] => {
+  const out: Element[] = [];
+  const seen = new Set<Element>();
+  const visit = (node: Element): void => {
+    if (seen.has(node)) return;
+    seen.add(node);
+    out.push(node);
+    const el = node as HTMLElement;
+    if (el.tagName === 'SLOT') {
+      let assigned: Node[] = [];
+      try {
+        const slot = el as unknown as HTMLSlotElement;
+        if (typeof slot.assignedNodes === 'function') assigned = slot.assignedNodes({ flatten: true });
+      } catch { assigned = []; }
+      if (assigned.length > 0) {
+        for (const child of assigned) {
+          if (child.nodeType === 1) visit(child as Element);
+        }
+        return;
+      }
+    }
+    let shadow: ShadowRoot | null = null;
+    try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
+    if (shadow) {
+      for (const child of [...shadow.children]) visit(child);
+      return;
+    }
+    for (const child of [...el.children]) visit(child);
+  };
+  visit(root);
+  return out;
+};
 /** Tree-order comparison (negative = `a` before/below `b`); disconnected
  *  pairs fall back to composed-tree ancestry (shadow-host chain), and truly
  *  incomparable pairs report 0 ("no opinion" — callers decide by seq). */
@@ -70,6 +117,22 @@ const compareTreeOrder = (a: Element, b: Element): number => {
     if (pos & disconnected) {
       if (composedContainsEl(a, b)) return -1;
       if (composedContainsEl(b, a)) return 1;
+      // Non-ancestor disconnected pairs (e.g. siblings in different shadow
+      // trees): resolve by FLAT-TREE position under their shared composed
+      // root instead of reporting 0 — seq-only fallback decided contrary
+      // to tree order there (hosts' document positions order the shadow
+      // contents in the flat tree). Mirrors useModalFocus's
+      // compareElementsTreeOrder.
+      try {
+        const topA = topmostComposedAncestorEl(a);
+        const topB = topmostComposedAncestorEl(b);
+        if (topA === topB) {
+          const flat = flatElementsList(topA);
+          const ia = flat.indexOf(a);
+          const ib = flat.indexOf(b);
+          if (ia >= 0 && ib >= 0 && ia !== ib) return ia < ib ? -1 : 1;
+        }
+      } catch { /* truly incomparable */ }
       return 0;
     }
     if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
@@ -82,6 +145,20 @@ let layerBatchActive = false;
 let layerBatchStartSeq = 0;
 let layerBatchFlushed = false;
 let layerBatchGeneration = 0;
+/** Synchronous-turn tracking for tree-slotting DIRECT pushes (pushEscapeLayer):
+ *  the seq in force when the current turn (bounded by the batch microtask
+ *  checkpoint) began. Unlike layerBatchStartSeq, a turn is NOT restarted by
+ *  an intervening flush — layers placed by an intervening direct push or a
+ *  passive-effect flush during this turn (a descendant modal flushed before
+ *  its ancestor's direct push) still carry seqs above the turn start, so a
+ *  later ancestor direct push can slot against ALL of them by tree order. */
+let layerTurnStartSeq = 0;
+let layerTurnActive = false;
+const beginEscapeLayerTurn = (): void => {
+  if (layerTurnActive) return;
+  layerTurnActive = true;
+  layerTurnStartSeq = layerPushSeq;
+};
 const beginEscapeLayerBatch = (): void => {
   // A batch already SERVED by a flush is over: the next queue/push starts a
   // fresh batch anchored at the current seq. Without this, two modals
@@ -97,6 +174,7 @@ const beginEscapeLayerBatch = (): void => {
     if (generation !== layerBatchGeneration) return;
     layerBatchActive = false;
     layerBatchFlushed = false;
+    layerTurnActive = false;
   };
   if (typeof queueMicrotask === 'function') queueMicrotask(endBatch);
   else void Promise.resolve().then(endBatch);
@@ -106,6 +184,7 @@ const beginEscapeLayerBatch = (): void => {
  *  a batch if none is active). Queued layers capture this at queue time so
  *  their flush can slot below same-batch direct pushes. */
 export const captureEscapeLayerBatchStart = (): number => {
+  beginEscapeLayerTurn();
   beginEscapeLayerBatch();
   return layerBatchStartSeq;
 };
@@ -180,6 +259,8 @@ export const insertEscapeLayerBefore = (token: symbol, before: symbol): boolean 
  *  element, when known) lets a queued-layer flush slot this token at its
  *  tree-order position relative to the layers it flushes. */
 export const pushEscapeLayer = (anchor?: Element | null): symbol => {
+  beginEscapeLayerTurn();
+  const turnStartSeq = layerTurnStartSeq;
   beginEscapeLayerBatch();
   const token = Symbol('escape-layer');
   layerSeqByToken.set(token, ++layerPushSeq);
@@ -187,10 +268,43 @@ export const pushEscapeLayer = (anchor?: Element | null): symbol => {
   if (prePushFlush && !flushingPrePush) {
     flushingPrePush = true;
     try { prePushFlush(token, anchor ?? null); } catch { /* a flush failure must not lose this layer */ } finally { flushingPrePush = false; }
-    // The flush hook may have inserted the token at its tree position;
-    // otherwise it lands on top, above everything it flushed.
-    if (!layers.includes(token)) layers.push(token);
-    return token;
+    // The flush hook may have inserted the token at its tree position.
+    if (layers.includes(token)) return token;
+  }
+  // Tree-slot against ALL existing same-turn layers by anchor tree order —
+  // not only the layers THIS push's pre-push hook flushed: an intervening
+  // direct push or passive-effect flush may already have placed a
+  // descendant modal first (the queue this push flushes is then empty, so
+  // the hook above slots nothing), and appending this ancestor on top
+  // would make Escape close the ancestor before the descendant. Insert
+  // below the first same-turn layer whose anchor follows ours; layers
+  // from earlier turns keep chronological order (a later-turn direct
+  // push lands above them), and incomparable/anchorless pairs keep seq
+  // order (they stay below this newest token).
+  if (anchor) {
+    for (let i = 0; i < layers.length; i += 1) {
+      const t = layers[i];
+      if ((layerSeqByToken.get(t) ?? 0) <= turnStartSeq) continue;
+      const existingAnchor = layerAnchorByToken.get(t) ?? null;
+      if (!existingAnchor) continue;
+      if (compareTreeOrder(anchor, existingAnchor) < 0) {
+        layers.splice(i, 0, token);
+        return token;
+      }
+    }
+    // Cross-turn ancestor hedge: an anchor that COMPOSED-CONTAINS an older
+    // layer's anchor (a drawer opening around an already-open descendant
+    // modal) still slots below that descendant — tree ancestry outranks
+    // push chronology for containment, while non-ancestor older layers
+    // keep their chronological position below this newest token.
+    for (let i = 0; i < layers.length; i += 1) {
+      const existingAnchor = layerAnchorByToken.get(layers[i]) ?? null;
+      if (!existingAnchor || existingAnchor === anchor) continue;
+      if (composedContainsEl(anchor, existingAnchor)) {
+        layers.splice(i, 0, token);
+        return token;
+      }
+    }
   }
   layers.push(token);
   return token;

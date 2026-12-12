@@ -565,6 +565,14 @@ fn cursor_events_dispatch_on_element_under_point() {
     assert!(js.contains("var x=12.50,y=40.00"));
     assert!(js.contains("bubbles:true"));
     assert!(js.contains("clientX:x,clientY:y"));
+    // Round 29: iframe descent converts via content-box origin
+    // (`clientLeft`/`clientTop`), `innerWidth/clientWidth` scaling,
+    // and the iframe's own computed transform affine.
+    assert!(js.contains("clientLeft"), "{js}");
+    assert!(js.contains("clientTop"), "{js}");
+    assert!(js.contains("innerWidth"), "{js}");
+    assert!(js.contains("getComputedStyle"), "{js}");
+    assert!(js.contains("matrix"), "{js}");
 
     for (kind, ty) in [
         (WebCursorEventKind::Down, "mousedown"),

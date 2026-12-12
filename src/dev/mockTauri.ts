@@ -456,8 +456,14 @@ export function createMockBackend(
    *  `PreviouslyShown` pool): still on disk, so rotation can fall back to them
    *  and they can still be favorited, until evicted/cleared/blacklisted. */
   const shownPool = new Map<string, PhotoItem>();
+  // DISPLAY-2's seeded source is a workshop wallpaper (see `monitors`
+  // below): Rust `set_monitor_source` clears that display's current photo
+  // when a non-Photo source is set, so a current photo there is unreachable
+  // backend state. The photo it showed before the switch sits in the
+  // previously-shown pool instead, and DISPLAY-2's current is null.
+  shownPool.set(current2.id, current2);
   let queue: PhotoItem[] = Array.from({ length: 5 }, () => makePhoto());
-  let currentByMonitor: Record<string, PhotoItem | null> = { 'DISPLAY-1': current1, 'DISPLAY-2': current2 };
+  let currentByMonitor: Record<string, PhotoItem | null> = { 'DISPLAY-1': current1, 'DISPLAY-2': null };
   let filterMode: FilterMode = 'featured';
   let featuredOnly = true;
   // Shown-photo history per album (the backend resets it per album or all at once).
@@ -471,8 +477,10 @@ export function createMockBackend(
   const totalHistory = () => [...historyByAlbum.values()].reduce((sum, n) => sum + n, 0);
   /** Distinct photo ids currently counted in history (backend `photos_history`
    *  is keyed by photo_id with an upsert: showing the same photo again updates
-   *  its row, it does not add a second one). The two on-screen photos are part
-   *  of the seeded per-album counts above; every later first show adds its id. */
+   *  its row, it does not add a second one). The seeded shown photos (the
+   *  on-screen DISPLAY-1 photo and DISPLAY-2's previously-shown photo) are
+   *  part of the seeded per-album counts above; every later first show adds
+   *  its id. */
   const historyPhotoIds = new Map<string, string>([
     [current1.id, current1.albumSlug],
     [current2.id, current2.albumSlug],
@@ -496,7 +504,13 @@ export function createMockBackend(
   };
   let isRefilling = false;
   let rateLimitRemaining = 98;
-  let cachedBytes = 92 * MB;
+  // Seeded cached bytes are exactly the bytes of the photos present at
+  // seed (distinct ids across the on-screen, queued, favorited and
+  // previously-shown pools — ~113.4 MB for the seven seeded photos), so
+  // eviction/accounting math starts from the same total the status reports.
+  let cachedBytes = [...new Map(
+    [current1, current2, ...queue].map((p) => [p.id, p] as const),
+  ).values()].reduce((sum, p) => sum + p.bytes, 0);
   let downloadsToday = 0;
 
   const catalog: PublicCatalogAlbum[] = [
@@ -552,16 +566,28 @@ export function createMockBackend(
     return fitMode === stored ? w : { ...w, adjustments: { ...w.adjustments, fitMode } };
   };
   /** SQLite `COLLATE NOCASE` ordering (db.rs list queries): case folding is
-   *  ASCII-only (A–Z), everything else compares by code unit; ties fall to
-   *  the id column's BINARY order. Mirrors `ORDER BY title COLLATE NOCASE,
-   *  wallpaper_id` / `ORDER BY name COLLATE NOCASE, playlist_id` on every
-   *  read, instead of insertion order. */
+   *  ASCII-only (A–Z), then everything compares by UTF-8 byte order (SQLite
+   *  TEXT ordering is `memcmp` on the UTF-8 bytes — JS `<` is UTF-16 code-unit
+   *  order, which flips astral characters against U+E000+ BMP characters);
+   *  ties fall to the id column's BINARY (UTF-8 byte) order. Mirrors
+   *  `ORDER BY title COLLATE NOCASE, wallpaper_id` / `ORDER BY name COLLATE
+   *  NOCASE, playlist_id` on every read, instead of insertion order. */
+  const utf8Encoder = new TextEncoder();
+  const compareUtf8Bytes = (a: string, b: string): number => {
+    const aa = utf8Encoder.encode(a);
+    const bb = utf8Encoder.encode(b);
+    const n = Math.min(aa.length, bb.length);
+    for (let i = 0; i < n; i += 1) {
+      if (aa[i] !== bb[i]) return aa[i] - bb[i];
+    }
+    return aa.length - bb.length;
+  };
   const compareNoCase = (a: string, b: string): number => {
     const aa = a.replace(/[A-Z]/g, (c) => c.toLowerCase());
     const bb = b.replace(/[A-Z]/g, (c) => c.toLowerCase());
-    return aa < bb ? -1 : aa > bb ? 1 : 0;
+    return compareUtf8Bytes(aa, bb);
   };
-  const compareIds = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+  const compareIds = (a: string, b: string): number => compareUtf8Bytes(a, b);
   const compareWallpapersForRead = (a: WallpaperItem, b: WallpaperItem): number =>
     compareNoCase(a.title ?? '', b.title ?? '') || compareIds(a.wallpaperId ?? '', b.wallpaperId ?? '');
   const comparePlaylistsForRead = (a: Playlist, b: Playlist): number =>
@@ -2617,7 +2643,18 @@ export function createMockBackend(
       const canonicalPath = canonicalMockPathForHash(path);
       const name = canonicalPath.split('/').pop() || 'item';
       const stem = name.replace(/\.[^.]+$/, '');
-      const isVideo = /\.(mp4|webm|mov|mkv)$/i.test(name);
+      // Rust `Path::extension`: a dotfile like `.mp4` (leading dot, no other
+      // dot) has NO extension — `is_video` is false there, and importing it
+      // as a file rejects. Reject the same shape (a video-looking suffix a
+      // Rust extension read cannot see) instead of accepting it as a video
+      // with an empty stem.
+      const dotIndex = name.lastIndexOf('.');
+      const rustExtension = dotIndex > 0 ? name.slice(dotIndex + 1) : null;
+      if (rustExtension === null && /\.(mp4|webm|mov|mkv)$/i.test(name)) {
+        throw new Error('Choose a folder with project.json or a .mp4, .webm, .mov or .mkv video.');
+      }
+      const isVideo = rustExtension !== null
+        && ['mp4', 'webm', 'mov', 'mkv'].includes(rustExtension.toLowerCase());
       // Mirror Rust `slugify` (local_import.rs) EXACTLY: map each char
       // (ASCII-alphanumeric → lowercase, anything else → `-`, NO collapsing
       // of dash runs), truncate to 40 chars, THEN trim ALL leading/trailing
@@ -2646,7 +2683,10 @@ export function createMockBackend(
         bytes: 24 * MB,
         audioReactive: false,
         windowsOnly: false,
-        projectJson: { title: stem, type: isVideo ? 'video' : 'scene', file: isVideo ? name : 'scene.json', general: { properties: {} } },
+        // Rust writes the copied video as `<slugify(stem)>.<lowercase ext>`
+        // and points `project.json.file` at that name — never the source's
+        // original stem/spelling/case.
+        projectJson: { title: stem, type: isVideo ? 'video' : 'scene', file: isVideo ? `${slug}.${(rustExtension ?? 'mp4').toLowerCase()}` : 'scene.json', general: { properties: {} } },
         userProperties: existing ? { ...existing.userProperties } : {},
         adjustments: existing ? { ...existing.adjustments } : { ...DEFAULT_ADJUSTMENTS },
         isFavorite: existing ? existing.isFavorite : false,

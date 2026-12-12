@@ -311,6 +311,46 @@ function cssOrderOf(el: Element | null): number {
   return 0;
 }
 
+/** Explicit CSS `order` of ONE element: inline declaration, else the
+ *  COMPUTED value when the engine reports a non-zero integer (a stylesheet
+ *  rule on a wrapper counts; a computed "0" is the default for every
+ *  element and is indistinguishable from an explicit stylesheet 0, so it
+ *  keeps the ancestor walk going — mirroring explicitReadingOrderOf). */
+function explicitCssOrderOf(el: Element | null): number | null {
+  if (!el) return null;
+  const inline = parseInlineIntegerDeclaration(el, 'order');
+  if (inline !== null) return inline;
+  try {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { order?: string }).order;
+      const value = raw ? stripImportantPriority(raw) : raw;
+      if (value && /^[+-]?\d+$/.test(value)) {
+        const parsed = Number.parseInt(value, 10);
+        return parsed !== 0 ? parsed : null;
+      }
+    }
+  } catch { /* no computed value */ }
+  return null;
+}
+
+/** Effective CSS `order` for reading-flow tie-breaks: the nearest
+ *  ancestor-or-self (within `scopeEl`, exclusive) carrying an explicit
+ *  order decides — a wrapper that is the flow item positions ALL its
+ *  descendant stops by its order, not just stops that are the wrapper
+ *  itself. Falls back to the element's own cssOrderOf. */
+function effectiveCssOrderOf(el: Element | null, scopeEl: Element | null): number {
+  if (!el) return 0;
+  let node: Element | null = el;
+  const seen = new Set<Element>();
+  while (node && node !== scopeEl && !seen.has(node)) {
+    seen.add(node);
+    const explicit = explicitCssOrderOf(node);
+    if (explicit !== null) return explicit;
+    node = composedParent(node);
+  }
+  return cssOrderOf(el);
+}
+
 function isPopoverElement(node: Element): boolean {
   try { return (node as HTMLElement).hasAttribute?.('popover') ?? false; } catch { return false; }
 }
@@ -712,12 +752,20 @@ function hasInertAncestorOrSelf(el: Element): boolean {
     let resolvedTop: Element = stackTop;
     let node: Element | null = stackTop;
     const seenTop = new Set<Element>();
+    // Distinguish the walk outcomes: found-self (dialogRef IS the stop) or
+    // found-ancestor-stop both resolve directly and must NOT fall into the
+    // associated search — conflating found-self with found-none let the
+    // search re-resolve a NESTED descendant stop contained in the top
+    // dialog, so controls in an inert wrapper between the top and nested
+    // dialogs wrongly escaped that inert. Only found-none (no stop on the
+    // walk from the ref) uses the containment association.
+    let walkFoundStop = false;
     while (node && !seenTop.has(node)) {
       seenTop.add(node);
-      if (isModalDialogStop(node)) { resolvedTop = node; break; }
+      if (isModalDialogStop(node)) { resolvedTop = node; walkFoundStop = true; break; }
       node = composedParent(node);
     }
-    if (resolvedTop === stackTop) {
+    if (!walkFoundStop) {
       const associated = modalStops.find((stop) => {
         try { return composedContains(stop, stackTop) || composedContains(stackTop, stop); } catch { return false; }
       });
@@ -1048,6 +1096,10 @@ function isProgrammaticallyFocusable(el: HTMLElement | null | undefined): el is 
     if (isInputElement(el) && el.type === 'hidden') return false;
     if (hasInertAncestorOrSelf(el)) return false;
     if (!isVisiblyRendered(el)) return false;
+    // A delegatesFocus host is programmatically focusable even with no
+    // tabindex (its focus() delegates into its shadow tree), though
+    // isTabbable excludes it as a sequential stop of its own.
+    if (isDelegatesFocusHost(el)) return true;
     const parsed = parsedTabIndex(el);
     if (parsed !== null) return parsed >= -1;
     if (el.tabIndex >= 0) return true;
@@ -1434,7 +1486,7 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
         // by visual rect, which misorders source/grid-order flows.
         const orderDiff = effectiveReadingOrderOf(a.el, scopeOwnerEl) - effectiveReadingOrderOf(b.el, scopeOwnerEl);
         if (orderDiff !== 0) return orderDiff;
-        const cssOrderDiff = cssOrderOf(a.el) - cssOrderOf(b.el);
+        const cssOrderDiff = effectiveCssOrderOf(a.el, scopeOwnerEl) - effectiveCssOrderOf(b.el, scopeOwnerEl);
         if (cssOrderDiff !== 0) return cssOrderDiff;
       }
       return (a.flatPos - b.flatPos) || (a.index - b.index);
@@ -1497,7 +1549,7 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       if (readingFlow) {
         const orderDiff = effectiveReadingOrderOf(eventEl(a), scopeOwnerEl) - effectiveReadingOrderOf(eventEl(b), scopeOwnerEl);
         if (orderDiff !== 0) return orderDiff;
-        const cssOrderDiff = cssOrderOf(eventEl(a)) - cssOrderOf(eventEl(b));
+        const cssOrderDiff = effectiveCssOrderOf(eventEl(a), scopeOwnerEl) - effectiveCssOrderOf(eventEl(b), scopeOwnerEl);
         if (cssOrderDiff !== 0) return cssOrderDiff;
       }
       return (a.pos - b.pos) || (a.seq - b.seq);
@@ -1779,6 +1831,47 @@ function queueEscapeLayer(
  *  previous inside the top remaining scope wins; otherwise focus lands
  *  inside that scope (its last-focused element, its initial target, or
  *  its first tabbable item) instead of escaping the parent trap. */
+/** Last element focused OUTSIDE any modal dialog stop, tracked from module
+ *  load so a modal whose first capture already sees focus INSIDE itself
+ *  (autoFocus input, or a descendant layout effect focusing before an
+ *  ancestor modal's layout capture) can fall back to the pre-mount opener
+ *  instead of recording its own soon-to-unmount element as `previous`
+ *  (restoring to it strands focus on <body> at close). */
+let lastFocusOutsideDialog: HTMLElement | null = null;
+let focusOutsideTrackerInstalled = false;
+function ensureFocusOutsideTracker(): void {
+  if (focusOutsideTrackerInstalled || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  focusOutsideTrackerInstalled = true;
+  document.addEventListener('focusin', (event) => {
+    try {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const el = target as HTMLElement;
+      if (el === document.body || el === document.documentElement) return;
+      let node: Element | null = el;
+      const seen = new Set<Element>();
+      while (node && !seen.has(node)) {
+        seen.add(node);
+        if (isModalDialogStop(node)) return;
+        node = composedParent(node);
+      }
+      lastFocusOutsideDialog = el;
+    } catch { /* tracking is best-effort */ }
+  }, true);
+}
+try { ensureFocusOutsideTracker(); } catch { /* tracker installs lazily on first modal mount */ }
+/** The tracked pre-mount opener when it is usable as a restore fallback for
+ *  `dialog`: connected, not body/html, and outside the dialog itself. */
+function focusOutsideDialogFallback(dialog: Element | null): HTMLElement | null {
+  const candidate = lastFocusOutsideDialog;
+  if (!candidate) return null;
+  try {
+    if (!candidate.isConnected || candidate === document.body || candidate === document.documentElement) return null;
+    if (dialog && composedContains(dialog, candidate)) return null;
+  } catch { return null; }
+  return candidate;
+}
+
 interface ModalScopeRecord {
   dialogRef: RefObject<HTMLElement | null>;
   initialFocusRef?: RefObject<HTMLElement | null>;
@@ -1828,10 +1921,22 @@ export function useModalFocus(
   useLayoutEffect(() => {
     if (!active) return;
     try {
+      ensureFocusOutsideTracker();
       const el = deepActiveElement(document) as HTMLElement | null;
       const dialog = dialogRef.current;
       const insideOwn = !!el && !!dialog && composedContains(dialog, el);
-      if (!(previousLayoutRef.current.captured && insideOwn)) {
+      if (insideOwn) {
+        // Never record an inside-dialog element as `previous` — not even
+        // on the FIRST capture (autoFocus / a descendant layout effect
+        // may have focused inside before this ancestor's layout capture;
+        // restoring to that element lands on the closing dialog/body).
+        // Keep an earlier outside capture when re-running; otherwise fall
+        // back to the pre-mount outside-focus chain (tracked opener).
+        if (!previousLayoutRef.current.captured) {
+          const fallback = focusOutsideDialogFallback(dialog);
+          if (fallback) previousLayoutRef.current = { captured: true, element: fallback };
+        }
+      } else {
         previousLayoutRef.current = { captured: true, element: el };
       }
     } catch { /* passive capture below remains the fallback */ }
@@ -1840,9 +1945,19 @@ export function useModalFocus(
   }, [active, dialogRef, initialFocusRef]);
   useEffect(() => {
     if (!active) return;
-    const previous = (previousLayoutRef.current.captured
+    let previous = (previousLayoutRef.current.captured
       ? previousLayoutRef.current.element
       : deepActiveElement(document) as HTMLElement | null);
+    // Passive fallback must obey the same outside-own rule as the layout
+    // capture: a descendant's passive initial focus (child-first) or an
+    // autoFocus already inside this dialog is not a restore target —
+    // substitute the tracked pre-mount opener chain instead.
+    try {
+      const dialogNow = dialogRef.current;
+      if (previous && dialogNow && composedContains(dialogNow, previous)) {
+        previous = focusOutsideDialogFallback(dialogNow);
+      }
+    } catch { /* keep the captured previous */ }
     flushPendingEscapeLayers();
     const layer = layerRef.current ?? pushEscapeLayer(dialogRef.current);
     // Register this scope for nested close-restore resolution (see
@@ -2144,6 +2259,28 @@ export function useModalFocus(
         doc.removeEventListener('keydown', handler, true);
         attachedIframeDocs.delete(doc);
       });
+      // Dynamically inserted same-origin subframes in THIS frame document
+      // get listeners too (attach-time recursion below only sees frames
+      // present now): observe the frame document and attach (recursively)
+      // any iframe that appears later.
+      try {
+        if (typeof MutationObserver !== 'undefined') {
+          const frameObserver = new MutationObserver(() => {
+            try {
+              const subRoot = doc.documentElement;
+              if (!subRoot) return;
+              for (const el of flatElements(subRoot)) {
+                if (!isIframeElement(el as HTMLElement)) continue;
+                const sub = el as HTMLIFrameElement;
+                watchFrameLoad(sub);
+                attachIframeListeners(sub);
+              }
+            } catch { /* cross-origin subframe tree: boundary guard covers it */ }
+          });
+          frameObserver.observe(doc, { childList: true, subtree: true });
+          iframeCleanups.push(() => frameObserver.disconnect());
+        }
+      } catch { /* frame document unobservable: attach-time recursion stands */ }
       // Recurse into same-origin SUBFRAMES: a frame nested inside this
       // frame's document never appears in the dialog's flat tree, so its
       // keydowns (Escape/Tab) need their own listener, attached the same
@@ -2255,8 +2392,49 @@ export function useModalFocus(
       if (!isTopEscapeLayer(layer) || !dialogRef.current) return;
       const target = event.target as HTMLElement | null;
       if (!target) return;
-      if (isIframeElement(target) && inaccessibleIframes.has(target)) {
-        enteredInaccessibleFrame = target;
+      // The retargeted focusin target is the shadow HOST for a
+      // shadow-wrapped iframe, never the iframe itself — keying off the
+      // target alone never set enteredInaccessibleFrame there and Tab
+      // escaped. Detect the entered frame via composedPath() (the real
+      // target chain, incl. the shadow host's iframe), falling back to
+      // the target itself for the plain light-DOM case.
+      let enteredFrame: HTMLIFrameElement | null = null;
+      try {
+        if (isIframeElement(target) && inaccessibleIframes.has(target)) enteredFrame = target;
+      } catch { /* keep scanning the path */ }
+      if (!enteredFrame) {
+        try {
+          const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+          for (const node of path) {
+            try {
+              if (node && typeof node === 'object' && 'tagName' in (node as object)
+                && isIframeElement(node as HTMLElement)
+                && inaccessibleIframes.has(node as HTMLIFrameElement)) {
+                enteredFrame = node as HTMLIFrameElement;
+                break;
+              }
+            } catch { /* keep scanning the path */ }
+          }
+        } catch { /* composedPath unavailable: target check above stands */ }
+      }
+      if (!enteredFrame) {
+        // Target-chain fallback: the retargeted target (shadow host)
+        // CONTAINS the inaccessible iframe in its flat tree even when the
+        // dispatched path does not surface it (synthetic events).
+        try {
+          for (const el of flatElements(target)) {
+            if (!isIframeElement(el as HTMLElement) || !inaccessibleIframes.has(el as HTMLIFrameElement)) continue;
+            // Shadow-host retargeting only: a light-DOM iframe's own
+            // focusin targets the iframe itself (first check above), so a
+            // light wrapper containing one is not a frame entry.
+            let root: Node | null = null;
+            try { root = el.getRootNode(); } catch { root = null; }
+            if (root && 'host' in root) { enteredFrame = el as HTMLIFrameElement; break; }
+          }
+        } catch { /* flat scan unavailable */ }
+      }
+      if (enteredFrame) {
+        enteredInaccessibleFrame = enteredFrame;
         return;
       }
       if (dialogRef.current.contains(target)) {

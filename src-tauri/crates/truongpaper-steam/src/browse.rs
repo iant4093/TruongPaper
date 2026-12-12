@@ -827,6 +827,21 @@ impl ForeignHtmlStack {
         }
     }
 
+    /// Index of the first entry with depth >= `pos`: the outermost
+    /// `</template>` truncation point — entries at the template's own
+    /// root depth were opened inside the template and leave with it
+    /// (mirroring the ordinary stack's truncation at template pop),
+    /// unlike `first_depth_gt`, which kept same-depth entries alive to
+    /// block later pop-throughs as if they were still open.
+    fn first_depth_ge(&self, pos: usize) -> Option<usize> {
+        if self.depths_sorted {
+            let idx = self.depths.partition_point(|&d| d < pos);
+            (idx < self.depths.len()).then_some(idx)
+        } else {
+            self.depths.iter().position(|&d| d >= pos)
+        }
+    }
+
     /// Topmost entry index named `tag` at a depth below `depth`: walks
     /// the per-name position list from the top (entries at the current
     /// depth cannot be present when this is consulted after a missed
@@ -1283,6 +1298,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         let mut i = 0usize;
         let mut in_comment = false;
         let mut in_bogus_comment = false;
+        // DOCTYPE declarations are not bogus comments to the first `>`:
+        // quoted identifiers (single or double quotes) may contain `>`
+        // as data. While in a doctype, track the open quote (if any) so
+        // a `>` inside a quoted identifier does not end the declaration
+        // early (which would expose a spelled-out script tag inside the
+        // identifier as real markup).
+        let mut bogus_is_doctype = false;
+        let mut bogus_doctype_quote: Option<u8> = None;
         // Foreign-content (SVG/MathML) element stack: inside it, HTML
         // raw-text/script tokenisation does not apply (a `<script>` there is
         // a foreign element, not HTML script data) and `<![CDATA[` is a real
@@ -2613,6 +2636,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         let mut template_nested_needle_for: String = String::new();
         let mut template_in_comment = false;
         let mut template_in_bogus_comment = false;
+        let mut template_bogus_is_doctype = false;
+        let mut template_bogus_doctype_quote: Option<u8> = None;
         let mut template_script_escape = 0u8;
         let end_tag_at = |i: usize, prefix: &[u8]| -> bool { html_tag_at(lower_bytes, i, prefix) };
         // Skip the remainder of a tag (attributes through the closing `>`,
@@ -2632,13 +2657,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             k
         };
-        // Minimal attribute extraction over one tag segment of the
-        // LOWERCASED source (names and values already lowercased):
-        // used only for the conditional rules — `font` breakout needs a
+        // Minimal attribute extraction over one tag segment: structure
+        // and attribute NAMES come from the LOWERCASED source (names are
+        // lowercased only), while attribute VALUES are decoded from the
+        // ORIGINAL-case source at the same byte offsets (the ASCII
+        // lowercase copy is length-preserving). Decoding values from the
+        // lowercased copy would turn non-references like `&SOL;`/`&PLUS;`
+        // into the `&sol;`/`&plus;` spellings and misclassify e.g. an
+        // `annotation-xml` encoding as an HTML integration point.
+        // Used only for the conditional rules — `font` breakout needs a
         // color/face/size attribute, `annotation-xml` integration needs
         // an HTML `encoding`. Quoted values are respected so a lookalike
         // name inside a value never counts.
-        fn tag_attrs(seg: &[u8]) -> Vec<(String, String)> {
+        fn tag_attrs(seg: &[u8], seg_orig: &[u8]) -> Vec<(String, String)> {
             fn is_ws(b: u8) -> bool {
                 matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
             }
@@ -2687,7 +2718,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             while i < seg.len() && seg[i] != q {
                                 i += 1;
                             }
-                            value = String::from_utf8_lossy(&seg[vstart..i]).into_owned();
+                            value = String::from_utf8_lossy(
+                                seg_orig.get(vstart..i).unwrap_or(&seg[vstart..i]),
+                            )
+                            .into_owned();
                             if i < seg.len() {
                                 i += 1;
                             }
@@ -2697,7 +2731,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             while i < seg.len() && !is_ws(seg[i]) && seg[i] != b'>' {
                                 i += 1;
                             }
-                            value = String::from_utf8_lossy(&seg[vstart..i]).into_owned();
+                            value = String::from_utf8_lossy(
+                                seg_orig.get(vstart..i).unwrap_or(&seg[vstart..i]),
+                            )
+                            .into_owned();
                         }
                     }
                 }
@@ -2788,8 +2825,27 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             if in_bogus_comment {
                 // Bogus comment (`<!…`, `<?…`, HTML-namespace `<![CDATA[`):
-                // consumed up to and including the first `>`.
-                if lower_bytes[i] == b'>' {
+                // consumed up to and including the first `>` — except in
+                // a DOCTYPE declaration, where quoted identifiers are
+                // consumed first and a `>` inside quotes is data.
+                let b = lower_bytes[i];
+                if bogus_is_doctype {
+                    match bogus_doctype_quote {
+                        Some(q) => {
+                            if b == q {
+                                bogus_doctype_quote = None;
+                            }
+                        }
+                        None => {
+                            if b == b'"' || b == b'\'' {
+                                bogus_doctype_quote = Some(b);
+                            } else if b == b'>' {
+                                in_bogus_comment = false;
+                                bogus_is_doctype = false;
+                            }
+                        }
+                    }
+                } else if b == b'>' {
                     in_bogus_comment = false;
                 }
                 i += 1;
@@ -2818,7 +2874,24 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
                 if raw_tag == "template" {
                     if template_in_bogus_comment {
-                        if lower_bytes[i] == b'>' {
+                        let b = lower_bytes[i];
+                        if template_bogus_is_doctype {
+                            match template_bogus_doctype_quote {
+                                Some(q) => {
+                                    if b == q {
+                                        template_bogus_doctype_quote = None;
+                                    }
+                                }
+                                None => {
+                                    if b == b'"' || b == b'\'' {
+                                        template_bogus_doctype_quote = Some(b);
+                                    } else if b == b'>' {
+                                        template_in_bogus_comment = false;
+                                        template_bogus_is_doctype = false;
+                                    }
+                                }
+                            }
+                        } else if b == b'>' {
                             template_in_bogus_comment = false;
                         }
                         i += 1;
@@ -2951,6 +3024,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     // must not close the template.
                     if window.starts_with(b"<?") || window.starts_with(b"<!") {
                         template_in_bogus_comment = true;
+                        template_bogus_is_doctype = window.starts_with(b"<!doctype")
+                            && matches!(
+                                window.get(9),
+                                None | Some(b' ' | b'\t' | b'\n' | 0x0C | b'\r' | b'>')
+                            );
+                        template_bogus_doctype_quote = None;
                         i += 2;
                         continue;
                     }
@@ -2960,6 +3039,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             .is_some_and(|b| *b != b'>' && !b.is_ascii_alphabetic())
                     {
                         template_in_bogus_comment = true;
+                        template_bogus_is_doctype = false;
+                        template_bogus_doctype_quote = None;
                         i += 2;
                         continue;
                     }
@@ -3094,12 +3175,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         let at_integration = !below_html && cur_kind != 0;
                                         // Conditional font breakout: only a
                                         // `font` with color/face/size breaks out.
-                                        let font_breakout = tname == "font"
-                                            && tag_attrs(&lower_bytes[ns..k]).iter().any(
-                                                |(n, _)| {
+                                        let font_breakout =
+                                            tname == "font"
+                                                && tag_attrs(
+                                                    &lower_bytes[ns..k],
+                                                    &html.as_bytes()[ns..k],
+                                                )
+                                                .iter()
+                                                .any(|(n, _)| {
                                                     matches!(n.as_str(), "color" | "face" | "size")
-                                                },
-                                            );
+                                                });
                                         let breakout = font_breakout
                                             || BREAKOUT_TAGS.contains(&tname.as_str());
                                         // mglyph/malignmark never process as
@@ -3193,13 +3278,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             // a later HTML encoding cannot
                                             // override an earlier plain one.
                                             let encoding_html = tname == "annotation-xml"
-                                                && tag_attrs(&lower_bytes[ns..k])
-                                                    .iter()
-                                                    .find(|(n, _)| n == "encoding")
-                                                    .is_some_and(|(_, v)| {
-                                                        v == "text/html"
-                                                            || v == "application/xhtml+xml"
-                                                    });
+                                                && tag_attrs(
+                                                    &lower_bytes[ns..k],
+                                                    &html.as_bytes()[ns..k],
+                                                )
+                                                .iter()
+                                                .find(|(n, _)| n == "encoding")
+                                                .is_some_and(|(_, v)| {
+                                                    v.eq_ignore_ascii_case("text/html")
+                                                        || v.eq_ignore_ascii_case(
+                                                            "application/xhtml+xml",
+                                                        )
+                                                });
                                             let parent_ns = foreign_elem_stack
                                                 .last()
                                                 .map(|(_, _, ns)| ns.clone())
@@ -3565,7 +3655,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             template_root_base,
                         );
                         let html_keep = foreign_html_stack
-                            .first_depth_gt(template_root_base)
+                            .first_depth_ge(template_root_base)
                             .unwrap_or_else(|| foreign_html_stack.open.len());
                         foreign_html_stack.truncate(html_keep);
                     } else if !end_tag_at(i, &raw_end) || !foreign_stack.is_empty() {
@@ -3611,6 +3701,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     template_nested.clear();
                     template_in_comment = false;
                     template_in_bogus_comment = false;
+                    template_bogus_is_doctype = false;
+                    template_bogus_doctype_quote = None;
                     template_script_escape = 0;
                     i += end_len;
                     continue;
@@ -3921,9 +4013,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // Conditional font breakout: `<font>` breaks out
                         // only with a color/face/size attribute present.
                         let font_breakout = tag_name == "font"
-                            && tag_attrs(&lower_bytes[cur_tag_start..i])
-                                .iter()
-                                .any(|(n, _)| matches!(n.as_str(), "color" | "face" | "size"));
+                            && tag_attrs(
+                                &lower_bytes[cur_tag_start..i],
+                                &html.as_bytes()[cur_tag_start..i],
+                            )
+                            .iter()
+                            .any(|(n, _)| matches!(n.as_str(), "color" | "face" | "size"));
                         let breakout = font_breakout || BREAKOUT_TAGS.contains(&tag_name.as_str());
                         // mglyph/malignmark never process as HTML at a
                         // MathML text integration point.
@@ -4008,12 +4103,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             // FIRST `encoding` attribute only (duplicates
                             // are dropped by the tokenizer), value decoded.
                             let encoding_html = tag_name == "annotation-xml"
-                                && tag_attrs(&lower_bytes[cur_tag_start..i])
-                                    .iter()
-                                    .find(|(n, _)| n == "encoding")
-                                    .is_some_and(|(_, v)| {
-                                        v == "text/html" || v == "application/xhtml+xml"
-                                    });
+                                && tag_attrs(
+                                    &lower_bytes[cur_tag_start..i],
+                                    &html.as_bytes()[cur_tag_start..i],
+                                )
+                                .iter()
+                                .find(|(n, _)| n == "encoding")
+                                .is_some_and(|(_, v)| {
+                                    v.eq_ignore_ascii_case("text/html")
+                                        || v.eq_ignore_ascii_case("application/xhtml+xml")
+                                });
                             let parent_ns = foreign_elem_stack
                                 .last()
                                 .map(|(_, _, ns)| ns.clone())
@@ -4085,9 +4184,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         && !below_html
                         && !at_integration_point
                         && (tag_name == "font"
-                            && tag_attrs(&lower_bytes[cur_tag_start..i])
-                                .iter()
-                                .any(|(n, _)| matches!(n.as_str(), "color" | "face" | "size"))
+                            && tag_attrs(
+                                &lower_bytes[cur_tag_start..i],
+                                &html.as_bytes()[cur_tag_start..i],
+                            )
+                            .iter()
+                            .any(|(n, _)| matches!(n.as_str(), "color" | "face" | "size"))
                             || BREAKOUT_TAGS.contains(&tag_name.as_str()));
                     let processed_as_html = !tag_closing && (current_is_html || breakout_now);
                     // Implicit body insertion resets frameset-ok to "ok":
@@ -4138,12 +4240,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     // sets it too. An end tag `</br>` is reprocessed as a
                     // `br` start tag and sets it as well.
                     let input_sets_frameset_ok = tag_name == "input" && {
-                        let attrs = tag_attrs(&lower_bytes[cur_tag_start..i]);
+                        let attrs = tag_attrs(
+                            &lower_bytes[cur_tag_start..i],
+                            &html.as_bytes()[cur_tag_start..i],
+                        );
                         attrs
                             .iter()
                             .find(|(n, _)| n == "type")
-                            .map(|(_, v)| v.as_str())
-                            != Some("hidden")
+                            .map(|(_, v)| !v.eq_ignore_ascii_case("hidden"))
+                            .unwrap_or(true)
                     };
                     let frameset_ok_setter = matches!(
                         tag_name.as_str(),
@@ -4211,6 +4316,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         template_nested.clear();
                         template_in_comment = false;
                         template_in_bogus_comment = false;
+                        template_bogus_is_doctype = false;
+                        template_bogus_doctype_quote = None;
                         template_script_escape = 0;
                     } else if !tag_closing
                         && current_is_html
@@ -4258,6 +4365,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             if window.starts_with(b"<!") || window.starts_with(b"<?") {
                 in_bogus_comment = true;
+                bogus_is_doctype = window.starts_with(b"<!doctype")
+                    && matches!(
+                        window.get(9),
+                        None | Some(b' ' | b'\t' | b'\n' | 0x0C | b'\r' | b'>')
+                    );
+                bogus_doctype_quote = None;
                 i += 2;
                 continue;
             }
@@ -4283,6 +4396,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         .is_some_and(|b| *b != b'>' && !b.is_ascii_alphabetic())
                 {
                     in_bogus_comment = true;
+                    bogus_is_doctype = false;
+                    bogus_doctype_quote = None;
                     i = j;
                     continue;
                 }

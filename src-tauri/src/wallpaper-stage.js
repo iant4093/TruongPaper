@@ -7,8 +7,8 @@
   // conceal-time capture, which predates author CSS and goes stale if
   // the root's opacity changes before reveal (round-28). Reveal reads
   // the live computed opacity with the cover temporarily neutralized
-  // (`display:none`, synchronously, so no paint intervenes); see
-  // `__truongpaper_reveal`.
+  // (the style sheet disabled, synchronously, so no paint intervenes);
+  // see `__truongpaper_reveal`.
   const conceal = () => {
     const rootEl = document.documentElement;
     if (!rootEl) return;
@@ -66,31 +66,62 @@
     // at full opacity with no retry able to restore the conceal. The
     // cover removes only once the reveal can proceed.
     const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    // Live fade target: temporarily neutralize the cover (`display:
-    // none,` its `!important` rule inactive) and read the root's
-    // current computed opacity — a conceal-time capture is stale when
-    // author CSS (applied after the document-start conceal) sets the
-    // root opacity or it changes pre-reveal, and reading under the
+    // Live fade target: temporarily neutralize the cover and read the
+    // root's current computed opacity — a conceal-time capture is stale
+    // when author CSS (applied after the document-start conceal) sets
+    // the root opacity or it changes pre-reveal, and reading under the
     // active cover yields 0 (0→0, then a pop on removal). This is all
     // synchronous, so no paint can intervene while unneutralized. Any
     // throw below (the probe read, `animate`, even `cover.remove`)
-    // restores the cover's prior display and propagates, keeping the
-    // page concealed for the host's retry.
-    const coverStyle = cover.style;
+    // restores the cover's prior display/`disabled` state and
+    // propagates, keeping the page concealed for the host's retry.
+    // Neutralizing a `<style>` element takes `disabled = true` on the
+    // element itself (round-29): `display:none` on the style element
+    // does NOT deactivate its sheet — the `!important` rule stays in
+    // the cascade and a live read under the cover still yields 0.
+    // `display:none` is still set as well (harmless, and what simple
+    // fakes key on), but `disabled` is the load-bearing neutralization
+    // for a real sheet. Style-less fakes (no `style` object, no
+    // `disabled` accessor) are guarded: reads/writes go through
+    // try/catch so a fake that refuses them cannot break the reveal —
+    // the remaining mechanism still applies.
+    const coverStyle = cover ? cover.style : undefined;
     const priorCoverDisplay = coverStyle ? coverStyle.display : undefined;
+    let priorCoverDisabled;
+    let coverDisabledCaptured = false;
+    try {
+      priorCoverDisabled = cover ? cover.disabled : undefined;
+      coverDisabledCaptured = true;
+    } catch {}
+    const restoreCoverDisabled = () => {
+      try {
+        if (cover) cover.disabled = coverDisabledCaptured && priorCoverDisabled !== undefined
+          ? priorCoverDisabled : false;
+      } catch {}
+    };
     try {
       if (!reducedMotion) {
         if (coverStyle) coverStyle.display = 'none';
+        try { if (cover) cover.disabled = true; } catch {}
         const targetOpacity = getComputedStyle(root).opacity;
         root.animate([{ opacity: 0 }, { opacity: targetOpacity }], {
           id: 'truongpaper-reveal',
           duration: 180,
           easing: 'ease-out',
         });
+        // The read is done: re-enable the sheet before the cover node
+        // is removed below (removal would make the state moot, but a
+        // disabled sheet left on a kept-alive node — `remove()` threw
+        // or is a no-op fake — must not stay off if the catch path
+        // below restores concealment around it).
+        restoreCoverDisabled();
       }
       cover.remove();
     } catch (err) {
-      if (coverStyle) coverStyle.display = priorCoverDisplay;
+      if (coverStyle) {
+        try { coverStyle.display = priorCoverDisplay; } catch {}
+      }
+      restoreCoverDisabled();
       throw err;
     }
     revealedFor = { document, root };

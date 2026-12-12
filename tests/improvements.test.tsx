@@ -658,6 +658,14 @@ describe('settings and displays additions', () => {
       .find((m) => m.monitorId === useAppStore.getState().monitors[0].monitorId)?.volume;
     fireEvent.change(volume, { target: { value: '0.25' } });
     expect(useAppStore.getState().monitors[0].volume).toBe(0.25);
+    // Round-29 #10: the spanned PARTNER's local volume follows
+    // optimistically too (same tick, pre-flush) — not only the dragged
+    // display's, and not only after the backend write lands. A
+    // target-only optimistic update would leave the partner stale until
+    // a reload (the bug the partner loop in VolumeSlider.change fixes).
+    const partner = useAppStore.getState().monitors.find((m) => m.monitorId !== useAppStore.getState().monitors[0].monitorId)!;
+    expect(partner).toBeTruthy();
+    expect(partner.volume).toBe(0.25);
     // Pre-flush pin (inspector twin :399-402): the drag is debounced, so the
     // BACKEND must still hold the old volume before pointerUp flushes it.
     const backendVolumeMidDrag = (await backendInvoke<Array<{ monitorId: string; volume: number }>>('monitors_list'))

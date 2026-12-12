@@ -241,8 +241,24 @@ export const LocalImport: React.FC<{
       // now and restore focus to the trigger (the focusOut/pointerUp
       // guards below cover engines where the blur lands instead).
       if (!item && insideEl?.classList?.contains('menu-popover')) {
+        // Cancel the press's default BEFORE restoring focus: Chromium's
+        // mousedown default on the non-focusable padding would otherwise
+        // drop focus to <body> AFTER this capture-phase focus() (and the
+        // clearItemPress() in this branch makes the pointerup restore unreachable).
+        pe.preventDefault?.();
         clearItemPress();
         setChoosing(false);
+        triggerRef.current?.focus();
+      }
+    };
+    // Drag-off dismissal focus restore (Escape/click-close parity): hand
+    // focus back to the trigger when focus was inside this menu (still on
+    // an item/the trigger) or stranded on <body> by the inside-origin
+    // press (WKWebView blurs the item on pointerdown). A real outside
+    // control holding focus is never stolen from.
+    const restoreTriggerFocusIfInside = () => {
+      const active = document.activeElement;
+      if (active === document.body || (active instanceof Node && !!root.current?.contains(active))) {
         triggerRef.current?.focus();
       }
     };
@@ -270,6 +286,7 @@ export const LocalImport: React.FC<{
         if (releaseItem !== pressedItem || !withinRect) {
           clearItemPress();
           setChoosing(false);
+          restoreTriggerFocusIfInside();
           return;
         }
       }
@@ -297,6 +314,7 @@ export const LocalImport: React.FC<{
         if (!withinRect) {
           clearItemPress();
           setChoosing(false);
+          restoreTriggerFocusIfInside();
           return;
         }
       }
@@ -316,6 +334,16 @@ export const LocalImport: React.FC<{
       if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
       clearItemPress();
       setChoosing(false);
+    };
+    // Padding mousedown companion to the pointerdown preventDefault above:
+    // cancel the compat mousedown default itself so it cannot move focus
+    // to <body> after the pointerdown restore (engines/tests that surface
+    // mousedown separately from pointerdown).
+    const paddingMouseDown = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof Element) || !root.current?.contains(target)) return;
+      if (!target.closest('.menu-popover') || target.closest('.menu-item')) return;
+      event.preventDefault();
     };
     // Release outside the window may never reach the document: window
     // blur / page hide closes and clears the press state.
@@ -358,6 +386,7 @@ export const LocalImport: React.FC<{
     document.addEventListener('pointerdown', pointerDown, true);
     document.addEventListener('pointerup', pointerUp, true);
     document.addEventListener('pointercancel', pointerCancel, true);
+    document.addEventListener('mousedown', paddingMouseDown, true);
     document.addEventListener('keydown', key, true);
     document.addEventListener('focusout', focusOut);
     document.addEventListener('focusin', focusIn);
@@ -368,6 +397,7 @@ export const LocalImport: React.FC<{
       document.removeEventListener('pointerdown', pointerDown, true);
       document.removeEventListener('pointerup', pointerUp, true);
       document.removeEventListener('pointercancel', pointerCancel, true);
+      document.removeEventListener('mousedown', paddingMouseDown, true);
       document.removeEventListener('keydown', key, true);
       document.removeEventListener('focusout', focusOut);
       document.removeEventListener('focusin', focusIn);

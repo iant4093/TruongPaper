@@ -153,6 +153,28 @@ fn wallpaper_importing_count_covering(dir: &str) -> usize {
 static DELETE_GENERATIONS: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Folders (canonical deleting-set keys) with a *completed* delete on
+/// record, in this process or any previous one (seeded from the persisted
+/// markers — see [`COMPLETED_DELETE_SEEN_PREFIX`]). Explicit presence in
+/// this set — not `generation != 0` — is what proves a folder was deleted:
+/// the generation wraps `u64::MAX + 1 == 0`, so a wrapped generation of 0
+/// with a seen-marker/tombstone record is still a completed delete, while
+/// generation 0 with no record is merely "never deleted".
+static COMPLETED_DELETE_SEEN: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Settings key prefix for the persisted completed-delete marker (value:
+/// `true` under the folder's canonical deleting-set key). Written alongside
+/// the generation by [`note_wallpaper_completed_delete`]; read back by
+/// [`seed_completed_delete_generations`]. A persisted generation row also
+/// seeds the seen-set (generation rows are only ever written on a completed
+/// delete), so a pre-marker `0` generation still counts as deleted.
+const COMPLETED_DELETE_SEEN_PREFIX: &str = "completed_delete_seen:";
+
+fn completed_delete_seen_key(canonical_dir: &str) -> String {
+    format!("{COMPLETED_DELETE_SEEN_PREFIX}{canonical_dir}")
+}
+
 /// Settings key prefix for the persisted per-folder completed-delete
 /// generation (value: the generation `u64` under its canonical deleting-set
 /// key). Written by [`note_wallpaper_completed_delete`] whenever the caller
@@ -193,14 +215,70 @@ pub(crate) fn seed_completed_delete_generations(conn: &rusqlite::Connection) {
         Ok::<_, rusqlite::Error>(out)
     })()
     .unwrap_or_default();
-    if rows.is_empty() {
+    // Explicit seen-markers (`true` only): a generation row above also seeds
+    // the seen-set below, since generation rows are only written on a
+    // completed delete — including a wrapped generation of 0.
+    let seen_rows: Vec<String> = (|| {
+        let mut stmt = conn.prepare(
+            "SELECT key, value_json FROM settings WHERE substr(key, 1, length(?1)) = ?1",
+        )?;
+        let mapped = stmt.query_map([COMPLETED_DELETE_SEEN_PREFIX], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in mapped.flatten() {
+            let (key, raw) = row;
+            let is_true = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_true {
+                if let Some(dir) = key.strip_prefix(COMPLETED_DELETE_SEEN_PREFIX) {
+                    out.push(dir.to_string());
+                }
+            }
+        }
+        Ok::<_, rusqlite::Error>(out)
+    })()
+    .unwrap_or_default();
+    if rows.is_empty() && seen_rows.is_empty() {
         return;
     }
-    let mut generations = DELETE_GENERATIONS.lock();
-    for (dir, generation) in rows {
-        let entry = generations.entry(dir).or_default();
-        *entry = (*entry).max(generation);
+    {
+        let mut generations = DELETE_GENERATIONS.lock();
+        for (dir, generation) in &rows {
+            let entry = generations.entry(dir.clone()).or_default();
+            *entry = (*entry).max(*generation);
+        }
     }
+    {
+        let mut seen = COMPLETED_DELETE_SEEN.lock();
+        for (dir, _) in &rows {
+            seen.insert(dir.clone());
+        }
+        for dir in seen_rows {
+            seen.insert(dir);
+        }
+    }
+}
+
+/// Whether `dir` has a completed delete on record (this process, seeded
+/// from persisted markers, or a wrapped generation): explicit seen-set /
+/// generation-map presence, *not* `generation != 0` — a generation wrapped
+/// from `u64::MAX` to 0 is still a completed delete, and generation 0 with
+/// no record is "never deleted".
+pub(crate) fn wallpaper_completed_delete_seen(dir: &str) -> bool {
+    if COMPLETED_DELETE_SEEN
+        .lock()
+        .iter()
+        .any(|registered| same_install_dir(registered, dir))
+    {
+        return true;
+    }
+    DELETE_GENERATIONS
+        .lock()
+        .keys()
+        .any(|registered| same_install_dir(registered, dir))
 }
 
 /// Process-wide completed-delete counter (any folder), bumped alongside the
@@ -277,15 +355,29 @@ pub(crate) fn note_wallpaper_completed_delete(
         .get(&key)
         .copied()
         .unwrap_or(inserted);
+    // Explicit completed-delete record for this folder, independent of the
+    // generation value (which may wrap to 0): presence here — not
+    // `generation != 0` — is what later proves the folder was deleted.
+    COMPLETED_DELETE_SEEN.lock().insert(key.clone());
     let persisted = if let Some(conn) = conn {
         let mut persisted = false;
         let mut last_err = None;
         for _attempt in 0..3 {
+            // Generation and seen-marker travel together: either write
+            // failing retries both (both writes are idempotent), and the
+            // bump only counts as durable once both landed — a persisted
+            // generation of 0 without its marker would otherwise read as
+            // "never deleted" after a restart if the marker were the only
+            // signal (the seeder also treats generation rows as seen, so
+            // this is defense in depth, not the sole guard).
             match truongpaper_core::set_setting(
                 conn,
                 &completed_delete_generation_key(&key),
                 &generation,
-            ) {
+            )
+            .and_then(|()| {
+                truongpaper_core::set_setting(conn, &completed_delete_seen_key(&key), &true)
+            }) {
                 Ok(()) => {
                     persisted = true;
                     break;
@@ -778,6 +870,15 @@ pub async fn list_items(state: &AppState) -> Result<Vec<WallpaperItem>, String> 
     // that stalls every other DB user for the whole library.
     let (rows, pending, override_dirs): (Vec<db::WallpaperRow>, Vec<String>, Vec<String>) = {
         let conn = state.db.lock();
+        // Download-missing completion path: a Workshop download (or sync)
+        // upserts its row and then lists through here, so deferred backup
+        // customizations for that wallpaper reapply now (like photo
+        // pending favorites on photo arrival) instead of being lost.
+        // Best effort: a failure keeps the pending record for the next
+        // listing and must not fail the listing itself.
+        if let Err(err) = crate::commands::backup::apply_pending_wallpaper_customizations(&conn) {
+            tracing::warn!("could not reapply pending backup customizations: {err}");
+        }
         let pending = db::pending_delete_dirs(&conn)?;
         let override_dirs = live_row_override_dirs_snapshot(&conn);
         let rows = db::list_wallpapers(&conn)?;
@@ -847,6 +948,13 @@ pub fn upsert_local(
         [&item.wallpaper_id],
     )
     .map_err(|e| e.to_string())?;
+    // Local import/sync commit path (download-missing completion for local
+    // items): reapply any deferred backup customizations for the row just
+    // upserted. Best effort like the listing hook — the pending record
+    // survives a failure and retries on the next list/upsert.
+    if let Err(err) = crate::commands::backup::apply_pending_wallpaper_customizations(conn) {
+        tracing::warn!("could not reapply pending backup customizations: {err}");
+    }
     Ok(())
 }
 
@@ -2650,6 +2758,11 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
         // completed-delete rollback instruction): remove them now and keep
         // them out of the newest-valid selection below.
         let mut candidates: Vec<PathBuf> = Vec::new();
+        // A discard-marked (superseded) aside whose removal fails this
+        // sweep is still on disk: the destination must not be deleted to
+        // restore over it (see the stranded check below) — it is retried
+        // here on the next startup instead.
+        let mut superseded_leftover = false;
         for path in asides {
             if std::fs::symlink_metadata(import_backup_discard_marker_path(&path)).is_ok() {
                 if std::fs::remove_dir_all(&path).is_ok()
@@ -2657,6 +2770,8 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                 {
                     let _ = std::fs::remove_file(import_backup_marker_path(&path));
                     let _ = std::fs::remove_file(import_backup_discard_marker_path(&path));
+                } else {
+                    superseded_leftover = true;
                 }
                 continue;
             }
@@ -2685,14 +2800,26 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                     None => true,
                 }
         };
-        let discard_asides = |paths: &[PathBuf]| {
+        // Discards `paths`, returning whether *every* one is gone. Each
+        // aside is discard-marked *before* its removal attempt: if that
+        // removal fails (locked files), the leftover is a marked
+        // superseded aside — never a restore candidate on the next sweep —
+        // so it is retried as a discard rather than being renamed over a
+        // validated destination (which would revert the folder to the
+        // older aside's content).
+        let discard_asides = |paths: &[PathBuf]| -> bool {
+            let mut all_discarded = true;
             for path in paths {
+                write_import_backup_discard_marker(path);
                 if std::fs::remove_dir_all(path).is_ok() || std::fs::symlink_metadata(path).is_err()
                 {
                     let _ = std::fs::remove_file(import_backup_marker_path(path));
                     let _ = std::fs::remove_file(import_backup_discard_marker_path(path));
+                } else {
+                    all_discarded = false;
                 }
             }
+            all_discarded
         };
         if std::fs::symlink_metadata(&dest).is_ok() {
             // Distinguish a tombstoned stranded destination from a
@@ -2706,26 +2833,40 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
             // being mistaken for that refused copy: a live-row override
             // marker covering `dest` (set by a commit whose tombstone
             // clear failed, which asserts the folder at `dest` is the live
-            // row's own copy), and the selected aside marker's recorded
+            // row's own copy), any candidate aside marker's recorded
             // origin identity matching `dest` itself (the folder at
-            // `dest` *is* the original copy the aside was made from). Any
-            // read failure leaves every aside for a later sweep.
+            // `dest` *is* the original copy an aside was made from), and
+            // no superseded discard-marked aside left over from an earlier
+            // validated decision. Any read failure leaves every aside for
+            // a later sweep.
             let dest_string = dest.to_string_lossy().into_owned();
             let stranded = match (
                 db::pending_delete_dirs(conn),
                 live_row_dirs_covering(conn, &dest_string),
             ) {
                 (Ok(pending), Ok(live_rows)) => {
-                    let dest_is_origin =
-                        import_backup_origin_identity(&selected).is_some_and(|origin| {
-                            dir_identity_string(&dest).as_deref() == Some(origin.as_str())
-                        });
+                    // Identity check against *every* candidate aside, not
+                    // just the selected one: if `dest` is the recorded
+                    // origin folder of any aside for this folder, it is a
+                    // validated/original copy, not a refused swapped-in
+                    // one — deleting it to install an older aside would
+                    // revert a validated restore.
+                    let dest_identity = dir_identity_string(&dest);
+                    let dest_is_origin = candidates.iter().any(|aside| {
+                        import_backup_origin_identity(aside)
+                            .is_some_and(|origin| dest_identity.as_deref() == Some(origin.as_str()))
+                    });
                     let override_present =
                         !live_row_override_keys_covering(conn, &dest_string).is_empty();
+                    // Only delete the destination copy when *all*
+                    // superseded (discard-marked) asides for this folder
+                    // were discarded; while one remains, keep `dest` and
+                    // let the next startup retry its discard.
                     tombstone_covers(&pending, &dest_string)
                         && !live_rows.is_empty()
                         && !override_present
                         && !dest_is_origin
+                        && !superseded_leftover
                 }
                 (Err(err), _) => {
                     tracing::warn!(
@@ -2750,7 +2891,24 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                         Ok(()) => {
                             if dest_validated(&selected) {
                                 let _ = std::fs::remove_file(import_backup_marker_path(&selected));
-                                discard_asides(&others);
+                                // The validated destination stays either
+                                // way: superseded asides that could not be
+                                // discarded are discard-marked by
+                                // `discard_asides` and retried as discards
+                                // on the next startup — never restored over
+                                // this copy. The pending-delete tombstone
+                                // likewise no longer defers on them (see
+                                // `import_aside_still_pending_for_dir`).
+                                if !discard_asides(&others) {
+                                    tracing::warn!(
+                                        "startup sweep restored aside {} over {} but could \
+                                         not discard every superseded aside; keeping the \
+                                         validated destination and retrying the discards \
+                                         on the next startup",
+                                        selected.display(),
+                                        dest.display()
+                                    );
+                                }
                             } else {
                                 tracing::warn!(
                                     "startup sweep restored aside {} over {} but could not \
@@ -2819,9 +2977,16 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                     continue;
                 }
             };
+            // Deleted is proven by tombstone presence or the explicit
+            // completed-delete record — never by `generation != 0`: the
+            // generation wraps `u64::MAX + 1 == 0`, so a wrapped 0 with a
+            // tombstone/seen record is still a completed delete (reading
+            // it as "never deleted" would restore the leftover aside and
+            // resurrect the folder), while a bare generation of 0 with no
+            // record is "never deleted".
             let deleted = live_rows.is_empty()
                 && (tombstone_covers(&pending_dirs, &dest_string)
-                    || wallpaper_completed_delete_generation(&dest_string) != 0);
+                    || wallpaper_completed_delete_seen(&dest_string));
             if deleted {
                 discard_asides(&candidates);
                 continue;
@@ -2830,7 +2995,21 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                 Ok(()) => {
                     if dest_validated(&selected) {
                         let _ = std::fs::remove_file(import_backup_marker_path(&selected));
-                        discard_asides(&others);
+                        // As in the stranded branch: the validated
+                        // destination is kept even if a superseded aside
+                        // could not be discarded — it stays discard-marked
+                        // for the next startup's discard retry, and does
+                        // not defer the tombstone (see
+                        // `import_aside_still_pending_for_dir`).
+                        if !discard_asides(&others) {
+                            tracing::warn!(
+                                "startup sweep restored aside {} to {} but could not \
+                                 discard every superseded aside; keeping the validated \
+                                 destination and retrying the discards on the next startup",
+                                selected.display(),
+                                dest.display()
+                            );
+                        }
                     } else {
                         tracing::warn!(
                             "startup sweep restored aside {} to {} but could not validate \
@@ -2861,7 +3040,12 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
 /// it for a live row denoting the refused copy. A live-row override
 /// marker covering `dir` asserts the folder there is the live row's own
 /// copy, so it never defers. A markerless-origin aside still pending is
-/// unverifiable and defers (fail closed).
+/// unverifiable and defers (fail closed). Discard-marked asides are
+/// superseded leftovers (a validated restore already replaced them; their
+/// removal failed and is retried as a discard): they are not pending a
+/// restore, so they never defer the tombstone — deferring kept the
+/// tombstone alive until the next startup's stranded check deleted the
+/// validated copy and installed the older aside over it.
 fn import_aside_still_pending_for_dir(
     conn: &rusqlite::Connection,
     local_root: &Path,
@@ -2880,6 +3064,12 @@ fn import_aside_still_pending_for_dir(
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if import_backup_folder(&name).as_deref() != Some(folder.as_ref()) {
+            continue;
+        }
+        // Superseded leftover: marked for discard after a validated
+        // restore superseded it, so it is not pending a restore and must
+        // not defer the tombstone (see the doc comment above).
+        if std::fs::symlink_metadata(import_backup_discard_marker_path(&entry.path())).is_ok() {
             continue;
         }
         return match import_backup_origin_identity(&entry.path()) {
@@ -3999,6 +4189,15 @@ mod tests {
         assert_eq!(wallpaper_completed_delete_generation(&dir), u64::MAX);
         note_wallpaper_completed_delete(Some(&conn), &dir);
         assert_eq!(wallpaper_completed_delete_generation(&dir), 0);
+        // Generation wrapped to 0, but the explicit completed-delete
+        // record still proves the delete happened (never `generation != 0`).
+        assert!(wallpaper_completed_delete_seen(&dir));
+        let seen_marker: Option<bool> = truongpaper_core::get_setting(
+            &conn,
+            &completed_delete_seen_key(&deleting_dir_key(&dir)),
+        )
+        .unwrap();
+        assert_eq!(seen_marker, Some(true));
         assert!(wallpaper_completed_delete_changed_since(&dir, u64::MAX));
         note_wallpaper_completed_delete(Some(&conn), &dir);
         assert!(wallpaper_completed_delete_changed_since(&dir, 0));

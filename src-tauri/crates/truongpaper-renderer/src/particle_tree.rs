@@ -554,7 +554,16 @@ impl ParticleSystemInstance {
             }
         }
         for g in &self.groups {
-            for ci in &g.instances {
+            // Live followers first, draining orphans after them: the
+            // draw-set capacity is a hard tail truncation (`fit`), so
+            // orphans appended in birth order sat ahead of the newest
+            // live followers and the live geometry was cut while stale
+            // orphans kept their slots. Appending orphans last makes
+            // `fit` truncate orphans first.
+            for ci in g.instances.iter().filter(|ci| !ci.orphan) {
+                ci.inst.gather_geometry_indexed(index, sheets, out);
+            }
+            for ci in g.instances.iter().filter(|ci| ci.orphan) {
                 ci.inst.gather_geometry_indexed(index, sheets, out);
             }
         }
@@ -796,7 +805,6 @@ fn plan_rec(file: &ParticleFile, instances: usize, out: &mut Vec<DrawSetPlan>, v
             }),
         }
     }
-    let particles = instances.saturating_mul(file.maxcount.clamp(1, 10_000) as usize);
     for (i, c) in file.children.iter().enumerate() {
         let Some(Some(child)) = file.child_files.get(i) else {
             continue;
@@ -809,11 +817,16 @@ fn plan_rec(file: &ParticleFile, instances: usize, out: &mut Vec<DrawSetPlan>, v
             // `step_children` actually enforces instead, so the draw-set capacity
             // covers live burst geometry (the MAX_SET_QUADS clamp still bounds it;
             // anything past that is dropped deterministically by `SetGeometry::fit`).
-            ParticleChildKind::EventSpawn | ParticleChildKind::EventDeath => (c.maxcount.max(1)
-                as usize)
+            // EventFollow groups accumulate the same way: drained orphans
+            // hold group slots alongside live followers up to the same
+            // per-group cap, so bounding by live parents alone under-sized
+            // the draw set and `fit` cut live followers (orphans gathered
+            // first). Bound by the group cap here as well.
+            ParticleChildKind::EventSpawn
+            | ParticleChildKind::EventDeath
+            | ParticleChildKind::EventFollow => (c.maxcount.max(1) as usize)
                 .min(MAX_GROUP_INSTANCES)
                 .saturating_mul(instances),
-            _ => particles.min((c.maxcount.max(1) as usize).saturating_mul(instances)),
         };
         plan_rec(child, n, out, visits);
     }
@@ -908,7 +921,47 @@ mod tests {
         assert_eq!(plan[0].material, "m/body.json");
         assert!(!plan[0].rope);
         assert!(plan[1].rope);
-        assert_eq!(plan[1].capacity, 100);
+        // Round 29: EventFollow draw sets are bounded by the per-group
+        // instance cap (trail group maxcount 4 × 1 parent instance ×
+        // the trail file's 100 rope quads), not by the live-parent
+        // count, so draining orphans beside live followers still fit.
+        assert_eq!(plan[1].capacity, 400);
+    }
+
+    #[test]
+    fn round29_live_followers_gather_before_orphans_for_fit() {
+        // Orphans accumulated in birth order sat ahead of live
+        // followers, so `fit` truncation kept stale orphans and cut
+        // the newest live geometry. Live instances now gather first.
+        let mut sys = ParticleSystemInstance::new(tree());
+        for _ in 0..10 {
+            sys.step(0.05, Vec3::ZERO);
+        }
+        assert!(!sys.groups[0].instances.is_empty());
+        let spec = sys.groups[0].spec.clone();
+        let file = sys.groups[0].file.clone().expect("body file");
+        sys.groups[0].instances[0].orphan = true;
+        sys.groups[0].instances[0].inst.anchor = Vec3::new(9999.0, 0.0, 0.0);
+        let slot = BudgetSlot::acquire(&sys.budget).expect("tree budget slot");
+        let mut live = sys.make_child(&spec, &file, Vec3::new(5555.0, 0.0, 0.0), false, Vec3::ZERO);
+        for _ in 0..10 {
+            live.step(0.05, Vec3::ZERO);
+        }
+        live.anchor = Vec3::new(5555.0, 0.0, 0.0);
+        assert!(!live.particles.is_empty(), "live follower spawned");
+        sys.groups[0].instances.push(ChildInstance {
+            parent_id: 999_999,
+            inst: live,
+            orphan: false,
+            _slot: slot,
+        });
+        let plan = plan_draw_sets(&sys.spec);
+        let mut out = vec![SetGeometry::default(); plan.len()];
+        sys.gather_geometry(&plan, &[], &mut out);
+        out[0].fit(1);
+        assert_eq!(out[0].vertices.len(), 4, "one quad kept");
+        let x = out[0].vertices[0].position[0];
+        assert!((x - 5555.0).abs() < 200.0, "live quad first, x={x}");
     }
 
     #[test]

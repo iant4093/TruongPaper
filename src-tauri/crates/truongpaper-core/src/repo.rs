@@ -576,9 +576,19 @@ fn is_confined_missing_cached_photo_path(path: &Path, app_data_dir: &Path) -> bo
 /// above) and reports success when they are gone, so sidecar bytes are
 /// not stranded outside every budget forever.
 fn try_remove_confined_cached_photo_files(path: &Path, app_data_dir: &Path) -> bool {
-    (is_confined_cached_photo_path(path, app_data_dir)
-        || is_confined_missing_cached_photo_path(path, app_data_dir))
+    is_evictable_confined_cached_photo_path(path, app_data_dir)
         && try_remove_cached_photo_files(path)
+}
+
+/// The deletion gate's confinement predicate, shared with the eviction
+/// budget totals: a row whose path escapes the cache root can never be
+/// freed by eviction (the gate above skips it), so its bytes must not
+/// count toward the budget the planner tries to free — counting them
+/// made the planner evict confined candidates to cover bytes that
+/// freeing them could never reclaim.
+fn is_evictable_confined_cached_photo_path(path: &Path, app_data_dir: &Path) -> bool {
+    is_confined_cached_photo_path(path, app_data_dir)
+        || is_confined_missing_cached_photo_path(path, app_data_dir)
 }
 
 /// Total bytes of derived preview sidecars (`*.preview-v1.jpg` plus the
@@ -608,6 +618,12 @@ fn preview_files_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResult<u64
     let mut total = 0u64;
     for rel_path in paths {
         let full = app_data_dir.join(rel_path);
+        // Unconfined rows can never be freed by eviction (see
+        // `is_evictable_confined_cached_photo_path`): exclude their
+        // preview bytes from the budget total.
+        if !is_evictable_confined_cached_photo_path(&full, app_data_dir) {
+            continue;
+        }
         total = total.saturating_add(preview_sidecar_bytes(&full));
     }
     Ok(total)
@@ -699,6 +715,14 @@ fn kept_bytes_by_path(conn: &Connection, app_data_dir: &Path) -> CoreResult<Hash
     let paths = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
+    // Unconfined rows can never be freed by eviction: exclude their kept
+    // bytes from the budget total (same predicate as the deletion gate).
+    let paths: Vec<String> = paths
+        .into_iter()
+        .filter(|rel_path| {
+            is_evictable_confined_cached_photo_path(&app_data_dir.join(rel_path), app_data_dir)
+        })
+        .collect();
     Ok(kept_bytes_for_paths(&paths, app_data_dir))
 }
 
@@ -812,7 +836,37 @@ pub fn restore_favorites(conn: &Connection, photo_ids: &[String]) -> CoreResult<
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
-    let mut pending: Vec<String> = get_setting(&tx, SETTING_PENDING_FAVORITES)?.unwrap_or_default();
+    // Distinguish a missing pending blob (empty list) from an
+    // undecodable one: `get_setting` maps both to `None`, and pushing a
+    // new id onto the empty fallback and writing it back would silently
+    // discard every id already recorded in an undecodable blob. Salvage
+    // string ids from a JSON-array blob via a tolerant parse; when the
+    // blob cannot be salvaged at all, preserve the raw string untouched
+    // (no overwrite this call) instead of replacing it.
+    let raw_pending: Option<String> = tx
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![SETTING_PENDING_FAVORITES],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut pending_overwrite_ok = true;
+    let mut pending: Vec<String> = match &raw_pending {
+        None => Vec::new(),
+        Some(raw) => match serde_json::from_str::<Vec<String>>(raw) {
+            Ok(v) => v,
+            Err(_) => match serde_json::from_str::<serde_json::Value>(raw) {
+                Ok(serde_json::Value::Array(items)) => items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(String::from))
+                    .collect(),
+                _ => {
+                    pending_overwrite_ok = false;
+                    Vec::new()
+                }
+            },
+        },
+    };
     let mut pending_dirty = false;
     for photo_id in photo_ids {
         // A blacklisted photo stays unfavorited (and never pending): a
@@ -845,7 +899,7 @@ pub fn restore_favorites(conn: &Connection, photo_ids: &[String]) -> CoreResult<
             pending_dirty = true;
         }
     }
-    if pending_dirty {
+    if pending_dirty && pending_overwrite_ok {
         set_setting(&tx, SETTING_PENDING_FAVORITES, &pending)?;
     }
     tx.commit()?;
@@ -1569,14 +1623,26 @@ pub fn needs_deck_refill(
 // Cache eviction
 // ---------------------------------------------------------------------------------------------
 
-/// Bytes currently on disk for non-favorite cached photos.
-pub fn evictable_cache_bytes(conn: &Connection) -> CoreResult<u64> {
-    let n: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(bytes), 0) FROM photos_cache WHERE file_present = 1 AND is_favorite = 0",
-        [],
-        |r| r.get(0),
+/// Bytes currently on disk for non-favorite cached photos whose paths are
+/// confined to the cache root (the deletion gate's predicate): rows
+/// escaping the root can never be freed by eviction, so their bytes are
+/// excluded — counting them inflated the planner's `bytes_to_free` with
+/// bytes no eviction could reclaim.
+pub fn evictable_cache_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResult<u64> {
+    let mut stmt = conn.prepare(
+        "SELECT file_path, bytes FROM photos_cache WHERE file_present = 1 AND is_favorite = 0",
     )?;
-    Ok(to_u64(n))
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, to_u64(r.get::<_, i64>(1)?)))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(rel_path, _)| {
+            is_evictable_confined_cached_photo_path(&app_data_dir.join(rel_path), app_data_dir)
+        })
+        .fold(0u64, |total, (_, bytes)| total.saturating_add(bytes)))
 }
 
 /// Total bytes of all photos currently on disk (favorites included).
@@ -1646,7 +1712,7 @@ fn plan_cache_eviction_excluding(
     let kept_total = kept_bytes_by_path
         .values()
         .fold(0u64, |total, bytes| total.saturating_add(*bytes));
-    let current_bytes = evictable_cache_bytes(conn)?
+    let current_bytes = evictable_cache_bytes(conn, app_data_dir)?
         .saturating_add(kept_total)
         .saturating_add(preview_files_bytes(conn, app_data_dir)?)
         .saturating_add(unfreed_sibling_bytes);
@@ -1684,6 +1750,13 @@ fn plan_cache_eviction_excluding(
             continue;
         }
         let full_path = app_data_dir.join(&rel_path);
+        // Unconfined paths can never be deleted by the confinement gate at
+        // removal time: never select them (their bytes are already
+        // excluded from the budget total above), or the plan would cover
+        // `bytes_to_free` with bytes eviction cannot free.
+        if !is_evictable_confined_cached_photo_path(&full_path, app_data_dir) {
+            continue;
+        }
         // Removing this photo also removes its kept siblings (canonical plus
         // every `.kept-<pid>-<n>` alternate) and its preview thumbnail, so
         // all of their bytes count toward what this eviction frees. Kept
@@ -1835,6 +1908,34 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                 }
             };
             if claimed {
+                // Re-check the favorite flag before deleting: the claim
+                // flipped `file_present` under the lock, but the removal
+                // runs outside it, so a favorite landing in the
+                // claim→remove window must still spare the file. Restore
+                // the row (unless blacklisted meanwhile, mirroring the
+                // failure-path restore below) and exclude the id.
+                let favorited_before_delete = {
+                    let conn = db.lock();
+                    conn.query_row(
+                        "SELECT is_favorite FROM photos_cache WHERE id = ?1",
+                        params![id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|fav| fav != 0)
+                };
+                if favorited_before_delete {
+                    let conn = db.lock();
+                    let _ = conn.execute(
+                        "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0 \
+                         AND NOT EXISTS (SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                        params![id],
+                    );
+                    excluded_ids.push(id);
+                    continue;
+                }
                 // The claim above flipped `file_present` to 0 under the lock so
                 // nothing can pick the file or favorite it mid-removal. That flip
                 // only STANDS when the removal actually succeeded: if the file
@@ -1842,7 +1943,35 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                 // row stays truthful and the photo remains evictable later —
                 // `file_present = 0` after a successful removal only.
                 if try_remove_confined_cached_photo_files(&path, app_data_dir) {
-                    evicted.push(id);
+                    // Success-path favorite re-check (mirrors the blacklist
+                    // recheck on the failure path): a favorite landing
+                    // during the removal itself gets its row restored
+                    // instead of counting as evicted — the mutated row
+                    // then re-downloads/repairs on the next pass rather
+                    // than silently losing the favorite.
+                    let favorited_after_delete = {
+                        let conn = db.lock();
+                        conn.query_row(
+                            "SELECT is_favorite FROM photos_cache WHERE id = ?1",
+                            params![id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|fav| fav != 0)
+                    };
+                    if favorited_after_delete {
+                        let conn = db.lock();
+                        let _ = conn.execute(
+                            "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0 \
+                             AND NOT EXISTS (SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                            params![id],
+                        );
+                        excluded_ids.push(id);
+                    } else {
+                        evicted.push(id);
+                    }
                 } else if path.exists() {
                     tracing::warn!(
                         "photo cache eviction could not remove {}; restoring its row to present",

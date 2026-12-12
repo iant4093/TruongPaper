@@ -1144,12 +1144,19 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
         // restore only while the marker survives.
         let mut kept_markers: std::collections::HashSet<String> = std::collections::HashSet::new();
         if let Ok(entries) = fs::read_dir(local_root) {
+            // Collect ALL aside candidates first, grouped by folder, and
+            // only then decide per folder (validity-first, mirroring
+            // `rollback_candidates`): processing candidates in readdir
+            // order let an invalid `.previous` enumerated first rename
+            // onto dest and clear the marker while a valid
+            // `.previous.new` sibling was still orphaned unscanned.
+            // Also enumerate the `.previous.new` temp slot: a crash (or
+            // failed cleanup) mid-swap can strand a copy there, invisible
+            // to the `.previous`-only recovery below. It gets stranded
+            // aside handling, with a validity gate on adoption.
+            let mut by_folder: Vec<(String, Vec<(bool, PathBuf)>)> = Vec::new();
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                // Also enumerate the `.previous.new` temp slot: a crash (or
-                // failed cleanup) mid-swap can strand a copy there, invisible
-                // to the `.previous`-only recovery below. It gets stranded
-                // aside handling, with a validity gate on adoption.
                 let (folder, is_new) = match name
                     .strip_prefix('.')
                     .and_then(|n| n.strip_suffix(".previous.new"))
@@ -1164,16 +1171,24 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     },
                 };
                 let aside = entry.path();
+                match by_folder.iter_mut().find(|(f, _)| f == folder) {
+                    Some((_, cands)) => cands.push((is_new, aside)),
+                    None => by_folder.push((folder.to_string(), vec![(is_new, aside)])),
+                }
+            }
+            for (folder, candidates) in by_folder {
                 // The folder is filename-derived and untrusted (`..previous`
                 // -> `..`, `.previous` -> ``): validate before ANY dest use
                 // (the broken-dest branch below deletes `dest` before
-                // restoring). An invalid name skips this entry entirely —
-                // aside copy and marker stay untouched (fail closed).
-                let Some(dest) = validated_import_dest(local_root, folder) else {
-                    tracing::warn!(
-                        "skipping stranded previous import {} with invalid folder name",
-                        aside.display()
-                    );
+                // restoring). An invalid name skips this folder entirely —
+                // aside copies and marker stay untouched (fail closed).
+                let Some(dest) = validated_import_dest(local_root, &folder) else {
+                    for (_, aside) in &candidates {
+                        tracing::warn!(
+                            "skipping stranded previous import {} with invalid folder name",
+                            aside.display()
+                        );
+                    }
                     continue;
                 };
                 let marker = local_root.join(format!(".{folder}.installing"));
@@ -1187,38 +1202,136 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                 // Marker presence by `symlink_metadata` (a dangling marker
                 // link still counts as our crash evidence, not as absent).
                 let marker_present = fs::symlink_metadata(&marker).is_ok();
-                if dest.exists() && finish(&dest, folder).is_ok() {
-                    // Present AND VALID: the new copy won; the aside copy
-                    // is superseded and removed. (Validity is checked
-                    // first: deleting the aside copy over a BROKEN dest —
+                let dest_valid = dest.exists() && finish(&dest, &folder).is_ok();
+                // Validity-first ordering (mirrors `rollback_candidates`):
+                // validating candidates come first (`.previous.new` — the
+                // most recent dest copy — wins among valid ones), then
+                // unvalidated `.previous` copies (legacy-eligible), then
+                // invalid `.previous.new` copies (never adopted).
+                let validities: Vec<bool> = candidates
+                    .iter()
+                    .map(|(_, aside)| finish(aside, &folder).is_ok())
+                    .collect();
+                let mut order: Vec<usize> = (0..candidates.len()).collect();
+                order.sort_by_key(|&i| (!validities[i], !candidates[i].0));
+                let candidates: Vec<(bool, PathBuf, bool)> = order
+                    .into_iter()
+                    .map(|i| (candidates[i].0, candidates[i].1.clone(), validities[i]))
+                    .collect();
+                if dest_valid {
+                    // Present AND VALID: the new copy won; every aside
+                    // copy is superseded and removed. (Validity is checked
+                    // first: deleting an aside copy over a BROKEN dest —
                     // e.g. an install whose `finish` failed and whose
                     // broken-copy removal also failed — would destroy the
                     // only surviving good copy and clear its marker.)
-                    if let Err(err) = remove_entry_tree(&aside) {
-                        tracing::warn!(
-                            "could not remove stranded previous import {}: {err}",
-                            aside.display()
-                        );
+                    for (_, aside, _) in &candidates {
+                        if let Err(err) = remove_entry_tree(aside) {
+                            tracing::warn!(
+                                "could not remove stranded previous import {}: {err}",
+                                aside.display()
+                            );
+                        }
                     }
                 } else if dest.exists() && marker_present {
                     // Present but BROKEN dest with crash evidence: remove
-                    // the broken copy and restore the aside copy. Any
-                    // failure keeps the aside copy AND the marker so the
-                    // next scan retries the restore instead of discarding
-                    // the only surviving copy. A `.previous.new` copy is
-                    // adopted only when it validates — the broken dest is
-                    // not removed for an invalid temp copy.
-                    if is_new && finish(&aside, folder).is_err() {
+                    // the broken copy and restore the validity-first
+                    // eligible aside copy. Any failure keeps the aside
+                    // copies AND the marker so the next scan retries the
+                    // restore instead of discarding the only surviving
+                    // copy. A `.previous.new` copy is adopted only when
+                    // it validates — the broken dest is not removed for
+                    // an invalid temp copy.
+                    let chosen = candidates
+                        .iter()
+                        .position(|(is_new, _, valid)| !is_new || *valid);
+                    match chosen {
+                        None => {
+                            for (_, aside, _) in &candidates {
+                                tracing::warn!(
+                                    "keeping stranded previous.new import {} because it is not a valid import and destination {} is broken",
+                                    aside.display(),
+                                    dest.display()
+                                );
+                            }
+                            keep_marker = true;
+                        }
+                        Some(chosen_idx) => {
+                            let aside = candidates[chosen_idx].1.clone();
+                            match remove_entry_tree(&dest) {
+                                Ok(()) => match fs::rename(&aside, &dest) {
+                                    Ok(()) => {
+                                        for (idx, (_, other, _)) in candidates.iter().enumerate() {
+                                            if idx != chosen_idx {
+                                                let _ = remove_entry_tree(other);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "could not restore stranded previous import {}: {err}",
+                                            aside.display()
+                                        );
+                                        keep_marker = true;
+                                    }
+                                },
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "could not remove broken destination {} to restore {}: {err}",
+                                        dest.display(),
+                                        aside.display()
+                                    );
+                                    keep_marker = true;
+                                }
+                            }
+                        }
+                    }
+                } else if dest.exists() {
+                    // Present but broken dest and NO crash marker: the
+                    // aside copies are retained (never deleted over a
+                    // broken dest) until the dest is fixed or removed by
+                    // hand; a later scan with a valid dest discards them
+                    // then.
+                    for (_, aside, _) in &candidates {
                         tracing::warn!(
-                            "keeping stranded previous.new import {} because it is not a valid import and destination {} is broken",
+                            "keeping stranded previous import {} because destination {} is not a valid import",
                             aside.display(),
                             dest.display()
                         );
-                        keep_marker = true;
-                    } else {
-                        match remove_entry_tree(&dest) {
-                            Ok(()) => {
-                                if let Err(err) = fs::rename(&aside, &dest) {
+                    }
+                } else if marker_present {
+                    // Adopt the validity-first eligible candidate (a
+                    // `.previous.new` copy only when it validates; an
+                    // invalid temp copy is retained with its marker
+                    // rather than renamed onto dest).
+                    let chosen = candidates
+                        .iter()
+                        .position(|(is_new, _, valid)| !is_new || *valid);
+                    match chosen {
+                        None => {
+                            for (_, aside, _) in &candidates {
+                                tracing::warn!(
+                                    "keeping stranded previous.new import {} because it is not a valid import",
+                                    aside.display()
+                                );
+                            }
+                            keep_marker = true;
+                        }
+                        Some(chosen_idx) => {
+                            let aside = candidates[chosen_idx].1.clone();
+                            match fs::rename(&aside, &dest) {
+                                Ok(()) => {
+                                    for (idx, (_, other, _)) in candidates.iter().enumerate() {
+                                        if idx != chosen_idx {
+                                            let _ = remove_entry_tree(other);
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    // Restore failed: keep the `.installing` marker (and the
+                                    // aside copies) so the next scan retries the restore
+                                    // instead of discarding the only surviving copy as an
+                                    // unmarked stranded folder.
                                     tracing::warn!(
                                         "could not restore stranded previous import {}: {err}",
                                         aside.display()
@@ -1226,54 +1339,20 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                                     keep_marker = true;
                                 }
                             }
-                            Err(err) => {
-                                tracing::warn!(
-                                    "could not remove broken destination {} to restore {}: {err}",
-                                    dest.display(),
-                                    aside.display()
-                                );
-                                keep_marker = true;
-                            }
                         }
                     }
-                } else if dest.exists() {
-                    // Present but broken dest and NO crash marker: the
-                    // aside copy is retained (never deleted over a broken
-                    // dest) until the dest is fixed or removed by hand;
-                    // a later scan with a valid dest discards it then.
-                    tracing::warn!(
-                        "keeping stranded previous import {} because destination {} is not a valid import",
-                        aside.display(),
-                        dest.display()
-                    );
-                } else if marker_present {
-                    if is_new && finish(&aside, folder).is_err() {
-                        // Adopt a `.previous.new` copy only when it
-                        // validates; an invalid temp copy is retained
-                        // with its marker rather than renamed onto dest.
-                        tracing::warn!(
-                            "keeping stranded previous.new import {} because it is not a valid import",
-                            aside.display()
-                        );
-                        keep_marker = true;
-                    } else if let Err(err) = fs::rename(&aside, &dest) {
-                        // Restore failed: keep the `.installing` marker (and the aside copy)
-                        // so the next scan retries the restore instead of discarding the
-                        // only surviving copy as an unmarked stranded folder.
-                        tracing::warn!(
-                            "could not restore stranded previous import {}: {err}",
-                            aside.display()
-                        );
-                        keep_marker = true;
+                } else {
+                    for (_, aside, _) in &candidates {
+                        if let Err(err) = remove_entry_tree(aside) {
+                            tracing::warn!(
+                                "could not discard unmarked previous import {}: {err}",
+                                aside.display()
+                            );
+                        }
                     }
-                } else if let Err(err) = remove_entry_tree(&aside) {
-                    tracing::warn!(
-                        "could not discard unmarked previous import {}: {err}",
-                        aside.display()
-                    );
                 }
                 if keep_marker {
-                    kept_markers.insert(folder.to_string());
+                    kept_markers.insert(folder);
                 } else {
                     let _ = remove_marker_path(&marker);
                 }

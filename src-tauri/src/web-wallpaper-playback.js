@@ -149,24 +149,46 @@
   // Tracked per element (WeakMap, so no strong reference is added):
   // `gen` increments on every deferred-intent recording
   // (`recordDeferredPlay`); synchronous resource-reset legs clear the old
-  // intent immediately AND stamp a one-shot stale budget
-  // (`resetDeferredPlay`), which the next async leg consumes instead of
-  // clearing, sparing intent recorded after that reset. The budget is
-  // bounded by the current host pause/thaw period (`hostToggleSeq`): a
-  // stale signal landing after a host toggle no longer matches the
-  // reset, while one landing in the same period (however many awaited
-  // microtasks intervened) still spares the post-reset intent. Async
-  // legs without a live budget defer their clear to a microtask that
-  // rechecks `gen` unchanged since the leg ran — a `play()` recorded
-  // after the leg was detected bumps `gen` and survives. Pending async
-  // clears are flushed synchronously where intent is consumed (thaw,
-  // reattach), so a same-task thaw/reinsertion still observes the clear.
+  // intent immediately AND open a reset episode (`resetDeferredPlay`):
+  // `resetEpisode` increments per synchronous reset, capturing the
+  // intent generation (`resetGen`) and host toggle period
+  // (`resetToggle`) at that moment. Async legs capture the current
+  // episode at detection time (the `emptied` listener, the
+  // `<source>`-observer callback/drain — i.e. event/callback time): all
+  // legs of the SAME episode (until the source switches again and a
+  // new synchronous reset opens the next episode) share one stale
+  // budget, deduped by element+episode (`handledResetEpisode`). The
+  // first leg of a live episode (same `hostToggleSeq` period) marks
+  // the episode handled: if `gen` has advanced since `resetGen`, the
+  // current intent was recorded after the reset and is SPARED (the leg
+  // is presumed stale for the pre-reset resource); if `gen` is
+  // unchanged, the one clear for this reset is deferred to a microtask
+  // keyed on `gen` (the synchronous leg already discarded that intent,
+  // so this only re-asserts it). Subsequent legs of the handled episode
+  // are no-ops — a same-task `emptied` + observer pair for one swap
+  // must not let the second leg schedule a clear keyed on the
+  // post-reset generation and discard the new intent (round-29; the
+  // previous one-shot counter was consumed by the first leg). Async
+  // legs without a live episode (no preceding synchronous reset, or
+  // the episode's toggle period has passed) keep the deferred-clear
+  // path: a microtask rechecking `gen` unchanged since the leg ran —
+  // a `play()` recorded after the leg was detected bumps `gen` and
+  // survives. Pending async clears are flushed synchronously where
+  // intent is consumed (thaw, reattach), so a same-task
+  // thaw/reinsertion still observes the clear.
   const mediaIntentStates = new WeakMap();
   const pendingAsyncResetMedia = new Set();
   function mediaIntentState(element) {
     let state = mediaIntentStates.get(element);
     if (!state) {
-      state = { gen: 0, staleResets: 0, staleToggle: -1, pending: null };
+      state = {
+        gen: 0,
+        resetEpisode: 0,
+        resetGen: -1,
+        resetToggle: -1,
+        handledResetEpisode: -1,
+        pending: null,
+      };
       mediaIntentStates.set(element, state);
     }
     return state;
@@ -195,29 +217,48 @@
     // (mirrors the `ended`/`pause`-event leg in the listener below).
     try { if (element.paused || element.ended) activeMedia.delete(element); } catch {}
   }
-  // Synchronous resource-reset legs: clear now, and stamp the stale
-  // budget an async `emptied`/observer signal for the old resource may
-  // still consume (see the generation note above).
+  // Synchronous resource-reset legs: clear now, and open the reset
+  // episode an async `emptied`/observer signal for the old resource
+  // belongs to (see the generation note above). A later source swap
+  // increments `resetEpisode` again, starting a fresh episode whose
+  // legs get their own share of the stale budget.
   function resetDeferredPlay(element) {
     const state = mediaIntentState(element);
-    state.staleResets += 1;
-    state.staleToggle = hostToggleSeq;
+    state.resetEpisode += 1;
+    state.resetGen = state.gen;
+    state.resetToggle = hostToggleSeq;
     clearDeferredPlay(element);
   }
   function scheduleAsyncResetClear(element) {
     if (!element) return;
     const state = mediaIntentState(element);
-    if (state.staleToggle !== hostToggleSeq) state.staleResets = 0;
-    if (state.staleResets > 0) {
-      // Presumed stale for the pre-reset resource: the synchronous leg
-      // already cleared that intent; spare any intent recorded after
-      // the reset.
-      state.staleResets -= 1;
-      return;
+    // Episode captured at detection time (this call runs in the
+    // `emptied` listener / observer callback / observer drain, so the
+    // capture is the event time for every leg).
+    const episode = state.resetEpisode;
+    const liveEpisode = episode > 0 && state.resetToggle === hostToggleSeq;
+    if (liveEpisode) {
+      // Dedupe by element+episode: only the first async leg of this
+      // reset acts (spare or schedule the single clear below);
+      // subsequent legs of the same reset are no-ops, however many
+      // legs the swap produced (`emptied` + `<source>` observer …)
+      // and whenever a post-reset `play()` landed between them.
+      if (state.handledResetEpisode === episode) return;
+      state.handledResetEpisode = episode;
+      if (state.gen !== state.resetGen) {
+        // Intent recorded AFTER this reset (`gen` advanced since the
+        // episode opened): presumed stale for the pre-reset resource —
+        // the synchronous leg already cleared that intent; spare the
+        // new one.
+        return;
+      }
+      // No post-reset intent yet: fall through to the single deferred
+      // clear keyed on the current `gen` (a `play()` recorded after
+      // this leg bumps `gen` and survives it, as before).
     }
     const gen = state.gen;
     if (state.pending && state.pending.gen === gen) return;
-    const token = { gen };
+    const token = { gen, episode };
     state.pending = token;
     pendingAsyncResetMedia.add(element);
     enqueueTaskMicrotask(() => {

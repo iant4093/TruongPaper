@@ -32,7 +32,13 @@ pub struct WorkshopPreview {
 /// underflows f64 to 0); `uint` is `Some` only when the spelling is
 /// mathematically a nonnegative integer fitting u64 (`431960.0`,
 /// `4.3196e5`), never for near-integers f64 would round to one
-/// (`431960.0000000001`, `0.9999999999999999`).
+/// (`431960.0000000001`, `0.9999999999999999`). This exactness only
+/// exists for STRING spellings: a bare JSON number without
+/// arbitrary-precision parsing has already been rounded to f64 by
+/// serde_json before it reaches us (`431960.00000000001` arrives as
+/// exactly `431960.0`, `1e-999` as `0.0`), so float-typed bare numbers
+/// are rejected fail-closed at the gates below instead of being judged
+/// by their post-rounding `to_string()` spelling.
 struct ExactDecimal {
     nonzero: bool,
     uint: Option<u64>,
@@ -141,12 +147,13 @@ fn exact_u64_spelling(raw: &str) -> Option<u64> {
 
 fn u64_field(details: &serde_json::Value, key: &str) -> Option<u64> {
     details.get(key).and_then(|v| {
-        v.as_u64().or_else(|| {
-            v.as_str().and_then(exact_u64_spelling).or_else(|| {
-                v.as_number()
-                    .and_then(|n| exact_u64_spelling(&n.to_string()))
-            })
-        })
+        // Integer JSON numbers (`as_u64`) and exact STRING spellings
+        // only: a float-typed bare number has already lost its original
+        // token to f64 rounding, so near-integers that rounded to an
+        // exact integer (`431960.00000000001` → `431960.0`) would pass
+        // an exact-spelling check on the rounded text. Fail closed.
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(exact_u64_spelling))
     })
 }
 
@@ -157,6 +164,10 @@ fn u64_field(details: &serde_json::Value, key: &str) -> Option<u64> {
 fn recognized_banned_flag(value: &serde_json::Value) -> Option<bool> {
     match value {
         serde_json::Value::Bool(b) => Some(*b),
+        // Any float-typed bare number is malformed here: its original
+        // token was rounded to f64 (`1e-999` → `0.0` would read as
+        // not-banned). Fail closed as banned.
+        serde_json::Value::Number(n) if n.is_f64() => Some(true),
         serde_json::Value::Number(n) => parse_exact_decimal(&n.to_string()).map(|d| d.nonzero),
         serde_json::Value::String(s) => {
             let t = s.trim().to_ascii_lowercase();
@@ -220,12 +231,12 @@ pub fn parse_published_file_details(
                         .unwrap_or_else(|| t.to_string())
                 }
             })
+            // Float-typed bare numbers are rejected here (`as_u64` is
+            // `None` for them): the original token already rounded to
+            // f64, so a near-integer id could alias the requested one.
+            // Integer numbers and exact float STRING spellings above
+            // still canonicalize.
             .or_else(|| v.as_u64().map(|n| n.to_string()))
-            .or_else(|| {
-                v.as_number()
-                    .and_then(|n| exact_u64_spelling(&n.to_string()))
-                    .map(|n| n.to_string())
-            })
     });
     // Normalize both sides (leading zeros differ between spellings of the same id).
     let returned_normalized = returned_id
@@ -398,6 +409,9 @@ mod tests {
         // and a missing/unrecognized flag are all rejected; "0"/false pass.
         for bad in [
             json!(1.0),
+            // Any float-typed bare number is malformed (its token already
+            // rounded to f64): even 0.0 fails closed as banned.
+            json!(0.0),
             json!(-1),
             json!("true"),
             json!(" 1 "),
@@ -413,7 +427,6 @@ mod tests {
         }
         for good in [
             json!(0),
-            json!(0.0),
             json!(false),
             json!("0"),
             json!("0.0"),
@@ -437,6 +450,16 @@ mod tests {
         alias["response"]["publishedfiledetails"][0]["consumer_app_id"] =
             json!(u64::from(WALLPAPER_ENGINE_APP_ID) + (1u64 << 32));
         assert!(parse_published_file_details("2841928371", &alias).is_err());
+        // Float-typed bare numbers fail closed at every gate: a
+        // consumer_app_id spelled 431960.0, and a numeric
+        // publishedfileid in float form, are both rejected (the token
+        // already rounded to f64; exact spellings live in strings).
+        let mut float_consumer = sample(431960);
+        float_consumer["response"]["publishedfiledetails"][0]["consumer_app_id"] = json!(431960.0);
+        assert!(parse_published_file_details("2841928371", &float_consumer).is_err());
+        let mut float_id = sample(431960);
+        float_id["response"]["publishedfiledetails"][0]["publishedfileid"] = json!(2841928371.0f64);
+        assert!(parse_published_file_details("2841928371", &float_id).is_err());
     }
 
     #[test]

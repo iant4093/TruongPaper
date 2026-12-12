@@ -994,7 +994,10 @@ globalThis.__WEColor = {
     // catastrophic shapes (a quantified group whose body itself contains
     // an unbounded or variable-width quantifier or an alternation — a
     // mandatory fixed-width token in every iteration delimits a merely
-    // variable-width body and exempts it — and adjacent unbounded
+    // variable-width body and exempts it only when the token's
+    // character set is disjoint from every variable-width atom's in the
+    // same frame (round-29: `a`/`a?`, `\d`/`.?` overlap and stay
+    // dangerous) — and adjacent unbounded
     // quantifiers on the same/overlapping atom — zero-repeat atoms such as
     // `a{0}` between them do not break adjacency, since they match empty)
     // before calling native. Unicode-mode braced escapes (`\u{...}`,
@@ -1058,8 +1061,8 @@ globalThis.__WEColor = {
         if (typeof prim === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
         return __StringFn(prim);
     };
-    const __reCheckCatastrophic = (src, unicode) => {
-        const stack = [{ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: false }];
+    const __reCheckCatastrophic = (src, unicode, icase) => {
+        const stack = [{ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: false, fixedToks: [], varToks: [], consume: { neg: false, ranges: [] } }];
         const top = () => stack[stack.length - 1];
         const isHexDigit = (c) => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
         // Fixed consumptive atom (round-28 #2): a literal or character
@@ -1074,6 +1077,261 @@ globalThis.__WEColor = {
                 return !(c === 'b' || c === 'B' || c === 'k' || (c >= '0' && c <= '9'));
             }
             return tok !== '.' && tok !== '^' && tok !== '$';
+        };
+        // Round-29: character sets for the fixed-delimiter exemption.
+        // A set is `{neg:false, ranges}` (finite union of inclusive
+        // code-unit ranges) or `{neg:true, ranges}` (everything EXCEPT
+        // those ranges: `.`, `\D`/`\W`/`\S`, negated classes). Unknown /
+        // unmodelled consumptive atoms (backreferences, `\p{...}`,
+        // astral code points, complex classes) are ANY = neg of empty,
+        // which overlaps every non-empty set, so they can never serve
+        // as a disjoint delimiter nor be exempted by one. The i flag
+        // folds letter ranges to both cases. Sets are compared only
+        // for provable disjointness; anything else counts as overlap.
+        const __rxEmpty = () => ({ neg: false, ranges: [] });
+        const __rxAny = () => ({ neg: true, ranges: [] });
+        const __rxExpandIcase = (ranges) => {
+            if (!icase) return ranges.slice();
+            const out = ranges.slice();
+            for (const r of ranges) {
+                const lo = r[0], hi = r[1];
+                const lLo = lo > 97 ? lo : 97, lHi = hi < 122 ? hi : 122;
+                if (lLo <= lHi) out.push([lLo - 32, lHi - 32]);
+                const uLo = lo > 65 ? lo : 65, uHi = hi < 90 ? hi : 90;
+                if (uLo <= uHi) out.push([uLo + 32, uHi + 32]);
+            }
+            return out;
+        };
+        const __rxFinite = (ranges) => ({ neg: false, ranges: __rxExpandIcase(ranges) });
+        const __rxNeg = (ranges) => ({ neg: true, ranges: __rxExpandIcase(ranges) });
+        const __rxWs = () => [[9, 13], [32, 32], [160, 160], [5760, 5760], [8192, 8202], [8232, 8233], [8239, 8239], [8287, 8287], [12288, 12288], [65279, 65279]];
+        const __rxClassEscapeSet = (c) => {
+            if (c === 'd') return __rxFinite([[48, 57]]);
+            if (c === 'D') return __rxNeg([[48, 57]]);
+            if (c === 'w') return __rxFinite([[48, 57], [65, 90], [95, 95], [97, 122]]);
+            if (c === 'W') return __rxNeg([[48, 57], [65, 90], [95, 95], [97, 122]]);
+            if (c === 's') return __rxFinite(__rxWs());
+            if (c === 'S') return __rxNeg(__rxWs());
+            return null;
+        };
+        const __rxHexVal = (s) => {
+            if (!s || s.length === 0) return null;
+            let v = 0;
+            for (let k = 0; k < s.length; k++) {
+                const c = s[k];
+                if (!isHexDigit(c)) return null;
+                const n = c.charCodeAt(0);
+                v = v * 16 + (n >= 48 && n <= 57 ? n - 48 : n >= 97 && n <= 102 ? n - 87 : n - 55);
+            }
+            return v;
+        };
+        // Astral code points cannot be compared against BMP code-unit
+        // tokens, and non-ASCII letters may case-fold under `i` in ways
+        // the ASCII folder above does not model: both are ANY (overlap
+        // everything) rather than risk a false disjoint verdict.
+        const __rxCodeSet = (code) => (code > 65535 || (icase && code > 127) ? __rxAny() : __rxFinite([[code, code]]));
+        const __rxEscapeSet = (tok, inClass) => {
+            const c = tok[1];
+            if (c === undefined) return __rxAny();
+            const cs = __rxClassEscapeSet(c);
+            if (cs) return cs;
+            if (c === 'n') return __rxCodeSet(10);
+            if (c === 'r') return __rxCodeSet(13);
+            if (c === 't') return __rxCodeSet(9);
+            if (c === 'v') return __rxCodeSet(11);
+            if (c === 'f') return __rxCodeSet(12);
+            if (c === 'b') return inClass ? __rxCodeSet(8) : __rxEmpty();
+            if (c === 'B') return __rxEmpty();
+            if (c === 'x') {
+                const v = tok.length >= 4 ? __rxHexVal(tok.slice(2, 4)) : null;
+                return v === null ? __rxCodeSet(120) : __rxCodeSet(v);
+            }
+            if (c === 'u') {
+                if (tok[2] === '{') {
+                    let j = 3;
+                    while (j < tok.length && tok[j] !== '}') j++;
+                    const v = j < tok.length ? __rxHexVal(tok.slice(3, j)) : null;
+                    return v === null ? __rxAny() : __rxCodeSet(v);
+                }
+                const v = tok.length >= 6 ? __rxHexVal(tok.slice(2, 6)) : null;
+                return v === null ? __rxCodeSet(117) : __rxCodeSet(v);
+            }
+            if (c === 'c' && tok.length >= 3 && ((tok[2] >= 'A' && tok[2] <= 'Z') || (tok[2] >= 'a' && tok[2] <= 'z'))) {
+                return __rxCodeSet(tok[2].charCodeAt(0) & 31);
+            }
+            if ((c === 'p' || c === 'P') && tok[2] === '{') return __rxAny();
+            if (c === 'k' && tok[2] === '<') return __rxAny();
+            if (c >= '1' && c <= '9') return __rxAny();
+            if (c === '0') return __rxCodeSet(0);
+            return __rxCodeSet(c.charCodeAt(0));
+        };
+        const __rxClassSet = (tok) => {
+            if (tok.length < 2 || tok[tok.length - 1] !== ']') return __rxAny();
+            let p = 1;
+            let neg = false;
+            if (tok[p] === '^') { neg = true; p++; }
+            const items = [];
+            while (p < tok.length - 1) {
+                const c = tok[p];
+                if (c === '\\') {
+                    const e = tok[p + 1];
+                    if (e === undefined) { items.push({ complex: true }); break; }
+                    const cs = __rxClassEscapeSet(e);
+                    if (cs) { items.push({ set: cs }); p += 2; continue; }
+                    if (e === 'b') { items.push({ ch: 8, esc: true }); p += 2; continue; }
+                    if (e === 'n') { items.push({ ch: 10, esc: true }); p += 2; continue; }
+                    if (e === 'r') { items.push({ ch: 13, esc: true }); p += 2; continue; }
+                    if (e === 't') { items.push({ ch: 9, esc: true }); p += 2; continue; }
+                    if (e === 'v') { items.push({ ch: 11, esc: true }); p += 2; continue; }
+                    if (e === 'f') { items.push({ ch: 12, esc: true }); p += 2; continue; }
+                    if (e === 'x' && p + 3 < tok.length && isHexDigit(tok[p + 2]) && isHexDigit(tok[p + 3])) {
+                        items.push({ ch: __rxHexVal(tok.slice(p + 2, p + 4)), esc: true }); p += 4; continue;
+                    }
+                    if (e === 'u' && tok[p + 2] === '{') {
+                        let j = p + 3;
+                        while (j < tok.length && tok[j] !== '}') j++;
+                        const v = j < tok.length ? __rxHexVal(tok.slice(p + 3, j)) : null;
+                        if (v === null || v > 65535) items.push({ complex: true });
+                        else items.push({ ch: v, esc: true });
+                        p = j < tok.length ? j + 1 : tok.length - 1;
+                        continue;
+                    }
+                    if (e === 'u' && p + 5 < tok.length && isHexDigit(tok[p + 2]) && isHexDigit(tok[p + 3]) && isHexDigit(tok[p + 4]) && isHexDigit(tok[p + 5])) {
+                        items.push({ ch: __rxHexVal(tok.slice(p + 2, p + 6)), esc: true }); p += 6; continue;
+                    }
+                    if (e === 'c' && p + 2 < tok.length && ((tok[p + 2] >= 'A' && tok[p + 2] <= 'Z') || (tok[p + 2] >= 'a' && tok[p + 2] <= 'z'))) {
+                        items.push({ ch: tok[p + 2].charCodeAt(0) & 31, esc: true }); p += 3; continue;
+                    }
+                    if ((e === 'p' || e === 'P') && tok[p + 2] === '{') {
+                        let j = p + 3;
+                        while (j < tok.length && tok[j] !== '}') j++;
+                        items.push({ complex: true });
+                        p = j < tok.length ? j + 1 : tok.length - 1;
+                        continue;
+                    }
+                    if (e >= '0' && e <= '9') {
+                        if (e === '0') items.push({ ch: 0, esc: true });
+                        else items.push({ complex: true });
+                        p += 2; continue;
+                    }
+                    items.push({ ch: e.charCodeAt(0), esc: true }); p += 2; continue;
+                }
+                if (c === '[' || (c === '&' && tok[p + 1] === '&')) { items.push({ complex: true }); p++; continue; }
+                items.push({ ch: c.charCodeAt(0), esc: false }); p++;
+            }
+            // Assemble with the precise set union so complement members
+            // (`[\D]`, `[\d\S]`, ...) keep their excluded ranges instead
+            // of collapsing to ANY.
+            let acc = __rxEmpty();
+            let complex = false;
+            for (let idx = 0; idx < items.length;) {
+                const it = items[idx];
+                if (it.complex) { complex = true; idx++; continue; }
+                if (it.set) { acc = __rxUnion(acc, it.set); idx++; continue; }
+                const nx = items[idx + 1], nx2 = items[idx + 2];
+                if (nx && nx2 && nx.ch === 45 && !nx.esc && nx2.ch !== undefined) {
+                    if (it.ch <= nx2.ch) {
+                        acc = __rxUnion(acc, (icase && nx2.ch > 127) ? __rxAny() : __rxFinite([[it.ch, nx2.ch]]));
+                    } else complex = true;
+                    idx += 3; continue;
+                }
+                acc = __rxUnion(acc, __rxCodeSet(it.ch)); idx++;
+            }
+            if (complex) return __rxAny();
+            if (!neg) return acc;
+            return acc.neg ? __rxFinite(acc.ranges) : __rxNeg(acc.ranges);
+        };
+        const __rxTokSet = (tok) => {
+            if (!tok) return __rxEmpty();
+            if (tok === '.') return __rxNeg([[10, 10], [13, 13], [8232, 8232], [8233, 8233]]);
+            if (tok === '^' || tok === '$') return __rxEmpty();
+            if (tok[0] === '[') return __rxClassSet(tok);
+            if (tok[0] === '\\') return __rxEscapeSet(tok, false);
+            return __rxCodeSet(tok.charCodeAt(0));
+        };
+        const __rxRangeCovered = (cover, lo, hi) => {
+            let cur = lo;
+            while (cur <= hi) {
+                let best = cur - 1;
+                let found = false;
+                for (const r of cover) {
+                    if (r[0] <= cur && r[1] >= cur) { found = true; if (r[1] > best) best = r[1]; }
+                }
+                if (!found) return false;
+                cur = best + 1;
+            }
+            return true;
+        };
+        const __rxSetsOverlap = (a, b) => {
+            if (!a.neg && a.ranges.length === 0) return false;
+            if (!b.neg && b.ranges.length === 0) return false;
+            if (!a.neg && !b.neg) {
+                for (const ra of a.ranges) for (const rb of b.ranges) {
+                    if (ra[0] <= rb[1] && rb[0] <= ra[1]) return true;
+                }
+                return false;
+            }
+            if (a.neg && !b.neg) {
+                for (const r of b.ranges) if (!__rxRangeCovered(a.ranges, r[0], r[1])) return true;
+                return false;
+            }
+            if (!a.neg && b.neg) {
+                for (const r of a.ranges) if (!__rxRangeCovered(b.ranges, r[0], r[1])) return true;
+                return false;
+            }
+            return true;
+        };
+        const __rxSubtractRanges = (ranges, sub) => {
+            const out = [];
+            for (const r of ranges) {
+                let pieces = [[r[0], r[1]]];
+                for (const s of sub) {
+                    const next = [];
+                    for (const pc of pieces) {
+                        if (s[1] < pc[0] || s[0] > pc[1]) { next.push(pc); continue; }
+                        if (pc[0] < s[0]) next.push([pc[0], s[0] - 1]);
+                        if (pc[1] > s[1]) next.push([s[1] + 1, pc[1]]);
+                    }
+                    pieces = next;
+                    if (pieces.length === 0) break;
+                }
+                for (const pc of pieces) out.push(pc);
+            }
+            return out;
+        };
+        const __rxIntersectRanges = (a, b) => {
+            const out = [];
+            for (const ra of a) for (const rb of b) {
+                const lo = ra[0] > rb[0] ? ra[0] : rb[0];
+                const hi = ra[1] < rb[1] ? ra[1] : rb[1];
+                if (lo <= hi) out.push([lo, hi]);
+            }
+            return out;
+        };
+        // Precise union: comp(E1) ∪ comp(E2) = comp(E1 ∩ E2) and
+        // comp(E) ∪ F = comp(E \ F), so complement sets stay precise
+        // instead of collapsing to ANY.
+        const __rxUnion = (a, b) => {
+            if (!a.neg && a.ranges.length === 0) return b;
+            if (!b.neg && b.ranges.length === 0) return a;
+            if (!a.neg && !b.neg) {
+                const out = a.ranges.slice();
+                for (const r of b.ranges) out.push(r);
+                return { neg: false, ranges: out };
+            }
+            if (a.neg && b.neg) return { neg: true, ranges: __rxIntersectRanges(a.ranges, b.ranges) };
+            if (a.neg) return { neg: true, ranges: __rxSubtractRanges(a.ranges, b.ranges) };
+            return { neg: true, ranges: __rxSubtractRanges(b.ranges, a.ranges) };
+        };
+        const __rxHasDisjointFixed = (fr) => {
+            for (const fs of fr.fixedToks) {
+                let ok = true;
+                for (const vs of fr.varToks) {
+                    if (__rxSetsOverlap(fs, vs)) { ok = false; break; }
+                }
+                if (ok) return true;
+            }
+            return false;
         };
         let prevQuant = null;
         let i = 0;
@@ -1124,6 +1382,18 @@ globalThis.__WEColor = {
                 if (src[i] === '?') i++;
             }
             const fixedAtom = group ? group.fixed === true : isFixedTok(tok);
+            // Round-29: the character set this atom may consume in the
+            // enclosing frame. A group atom contributes the union of
+            // its body's consumable sets (unknown members are ANY); a
+            // simple atom its own decoded set.
+            const atomSet = group ? group.set : __rxTokSet(tok);
+            if (!zero) top().consume = __rxUnion(top().consume, atomSet);
+            const markFixed = () => {
+                top().fixed = true;
+                if (group && group.fixedToks && group.fixedToks.length) {
+                    for (const fs of group.fixedToks) top().fixedToks.push(fs);
+                } else top().fixedToks.push(atomSet);
+            };
             if (hasQ) {
                 if (group) {
                     if ((unb || rep) && (group.dangerous || group.alt)) {
@@ -1142,15 +1412,22 @@ globalThis.__WEColor = {
                 // `rep` was discarded for non-group atoms and never
                 // recorded for group atoms, so bounded inner widths
                 // (`(a{1,3})+$`, `(a{0,2})+$`) slipped past entirely.
-                if (variable) top().varWidth = true;
-                // Round-28 #2: an atom guaranteed fixed-width in every
-                // iteration of this frame (unquantified, or exactly
-                // quantified with min >= 1) marks the frame `fixed`;
-                // a variable-width quantifier is then suppressed at
-                // group close (`(ab?)+$`, `(\r?\n)+$` delimit each
-                // iteration with a mandatory token). The atom's own
-                // variable quantifier (`a{1,3}`) never sets `fixed`.
-                if (fixedAtom && !unb && !variable && !zero) top().fixed = true;
+                if (variable) {
+                    top().varWidth = true;
+                    top().varToks.push(atomSet);
+                }
+                // Round-28 #2 / round-29: an atom guaranteed fixed-width
+                // in every iteration of this frame (unquantified, or
+                // exactly quantified with min >= 1) is a candidate
+                // fixed delimiter; a variable-width quantifier is then
+                // suppressed at group close ONLY when a candidate is
+                // disjoint from every variable atom in the frame
+                // (`(ab?)+$`, `(\r?\n)+$` delimit each iteration;
+                // `(a?a)+$`, `(\d.?)+$` do not, because the variable
+                // atom can consume the delimiter's characters). The
+                // atom's own variable quantifier (`a{1,3}`) never
+                // registers a fixed candidate.
+                if (fixedAtom && !unb && !variable && !zero) markFixed();
                 if (unb) {
                     top().unb = true;
                     prevQuant = { tok: group ? '(group)' : tok, depth: stack.length };
@@ -1160,7 +1437,7 @@ globalThis.__WEColor = {
                 // would slip past the adjacent-unbounded check and hang in
                 // native backtracking on a mismatch subject.
             } else {
-                if (fixedAtom) top().fixed = true;
+                if (fixedAtom) markFixed();
                 prevQuant = null;
             }
         };
@@ -1248,7 +1525,7 @@ globalThis.__WEColor = {
                     } else j = k + 1;
                 }
                 if (j > src.length) j = src.length;
-                stack.push({ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: isAssert });
+                stack.push({ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: isAssert, fixedToks: [], varToks: [], consume: { neg: false, ranges: [] } });
                 prevQuant = null;
                 i = j;
             } else if (ch === ')') {
@@ -1258,22 +1535,34 @@ globalThis.__WEColor = {
                     continue;
                 }
                 const fr = stack.pop();
-                // Round-28 #2: this group's variable-width danger is
-                // suppressed when its body guarantees a fixed token in
-                // every iteration (`fr.fixed`); unbounded/nested danger
-                // and alternation are not suppressed. Raw `varWidth`
-                // propagates to the parent frame, whose own fixed token
-                // can suppress it at its close; a consuming group's
-                // fixed token propagates via `group.fixed`, but an
-                // assertion group's does not (it consumes nothing in
-                // the parent iteration).
+                // Round-28 #2 / round-29: this group's variable-width
+                // danger is suppressed only when its body guarantees a
+                // mandatory fixed token in every iteration (`fr.fixed`)
+                // whose character set is disjoint from EVERY
+                // variable-width atom in the frame — the token then
+                // cannot be consumed by a variable atom (in this or the
+                // previous iteration), so it delimits segmentation
+                // (`(ab?)+$`, `(\r?\n)+$`); an overlapping token
+                // (`a` vs `a?`, `\d` vs `.?`) leaves the partitioning
+                // ambiguous and stays dangerous. Unbounded/nested
+                // danger and alternation are not suppressed. Raw
+                // `varWidth` (and its atom sets) propagates to the
+                // parent frame, whose own disjoint fixed token can
+                // suppress it at its close; a consuming group's fixed
+                // tokens propagate via `group.fixedToks`, but an
+                // assertion group's do not (it consumes nothing in the
+                // parent iteration).
                 const group = {
-                    dangerous: fr.unb || fr.nested || (fr.varWidth && !fr.fixed),
+                    dangerous: fr.unb || fr.nested || (fr.varWidth && !__rxHasDisjointFixed(fr)),
                     alt: fr.alt,
                     fixed: fr.fixed && !fr.assert && !fr.alt,
+                    fixedToks: (fr.fixed && !fr.assert && !fr.alt) ? fr.fixedToks : [],
+                    set: fr.assert ? { neg: false, ranges: [] } : fr.consume,
                 };
                 top().nested = top().nested || fr.unb || fr.nested;
                 top().varWidth = top().varWidth || fr.varWidth;
+                for (const vs of fr.varToks) top().varToks.push(vs);
+                if (!fr.assert) top().consume = __rxUnion(top().consume, fr.consume);
                 top().alt = top().alt || fr.alt;
                 afterAtom('(group)', group);
             } else if (ch === '|') {
@@ -1297,16 +1586,20 @@ globalThis.__WEColor = {
         // `self.source` fallback would have invoked its getter).
         let src = undefined;
         let unicode = false;
+        let icase = false;
         if (__reSourceGet) {
             try { src = __callVia(__reSourceGet, self, []); } catch {}
         }
         if (typeof src === 'string' && __reFlagsGet) {
             // Round-28 #1: parsing `\u{...}` as one atom depends on
             // the u/v flag, read via the captured proto getter (an
-            // own `flags` shadow is never consulted).
+            // own `flags` shadow is never consulted). Round-29: the i
+            // flag likewise folds letter sets in both cases when the
+            // disjoint-delimiter check compares them.
             try {
                 const fl = __callVia(__reFlagsGet, self, []);
                 if (typeof fl === 'string' && (fl.indexOf('u') !== -1 || fl.indexOf('v') !== -1)) unicode = true;
+                if (typeof fl === 'string' && fl.indexOf('i') !== -1) icase = true;
             } catch {}
         }
         let subj = subject;
@@ -1321,7 +1614,7 @@ globalThis.__WEColor = {
         if (typeof src === 'string') {
             if (src.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
             if (typeof subjLen === 'number' && subjLen > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
-            __reCheckCatastrophic(src, unicode);
+            __reCheckCatastrophic(src, unicode, icase);
         } else if (self !== null && (typeof self === 'object' || typeof self === 'function')) {
             // Non-genuine `this` (a RegExp-like fake the proto-source getter
             // rejects): measure its `source` with a SINGLE read converted
@@ -1339,14 +1632,16 @@ globalThis.__WEColor = {
                 if (fakeSrc.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
                 if (typeof subjLen === 'number' && subjLen > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
                 let fakeUnicode = false;
+                let fakeIcase = false;
                 try {
                     const rawFlags = self.flags;
                     if (rawFlags !== undefined && rawFlags !== null) {
                         const ff = __reToStringOnce(rawFlags);
                         if (typeof ff === 'string' && (ff.indexOf('u') !== -1 || ff.indexOf('v') !== -1)) fakeUnicode = true;
+                        if (typeof ff === 'string' && ff.indexOf('i') !== -1) fakeIcase = true;
                     }
                 } catch {}
-                __reCheckCatastrophic(fakeSrc, fakeUnicode);
+                __reCheckCatastrophic(fakeSrc, fakeUnicode, fakeIcase);
             }
         }
         return subj;
@@ -10183,6 +10478,60 @@ export function update(v) { return v; }",
         assert_eq!(
             step(&e)["r"],
             "T|T|T|T|XRangeError|XRangeError|XRangeError|XRangeError|F"
+        );
+    }
+
+    #[test]
+    fn regexp_variable_width_overlapping_fixed_delimiter_is_rejected() {
+        // Round-29: the round-28 fixed-delimiter exemption suppressed
+        // variable-width danger whenever the repeated frame contained
+        // ANY mandatory fixed token, even when that token's characters
+        // could be consumed by the variable-width atom itself, leaving
+        // the partitioning of a failing run (`aaaa!`) ambiguous between
+        // iterations and exponentially backtrackable in native code:
+        // `(a?a)+$`, `(aa?)+$`, `(a{1,3}a)+$`, `(\d.?)+$`. The exemption
+        // now requires a mandatory token whose character set (classes
+        // and escapes decoded, i-flag case-folded) is disjoint from
+        // EVERY variable-width atom in the frame. Disjoint delimiters
+        // keep passing (`(ab?)+$`, `(\r?\n)+$`, digit-vs-letter,
+        // `\n` vs `.?` since `.` excludes newlines, case-distinct
+        // letters without the i flag). Rejected cases use tiny
+        // subjects (`aaaa!`): if the guard regresses they return `F`
+        // after trivial native backtracking instead of hanging.
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            r#"export function update(v) {
+             const t = (p, s, f) => { try { return new RegExp(p, f).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+             const out = [
+              t('(a?a)+$', 'aaaa!'),
+              t('(aa?)+$', 'aaaa!'),
+              t('(a{1,3}a)+$', 'aaaa!'),
+              t('(\\d.?)+$', '1111!'),
+              t('(a.?)+$', 'aaaa!'),
+              t('([0-9]\\d?)+$', '111!'),
+              t('((a)a?)+$', 'aaaa!'),
+              t('(\\x61a?)+$', 'aaaa!'),
+              t('(Aa?)+$', 'Aaa!', 'i'),
+              t('(ab?)+$', 'abab'),
+              t('(\\r?\\n)+$', '\r\n\r\n'),
+              t('(\\d[a-z]?)+$', '1a2'),
+              t('([a-z]\\d?)+$', 'a1b2'),
+              t('(b?a)+$', 'baba'),
+              t('(\\n.?)+$', '\na\nb'),
+              t('(Aa?)+$', 'A'),
+              t('(\\d[\\D]?)+$', '1a2b'),
+              t('([\\D]\\d?)+$', 'a1b2'),
+              t('(ab?)+$', 'ababa!'),
+             ];
+             return out.join('|'); }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T|T|T|T|T|F"
         );
     }
 

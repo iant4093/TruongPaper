@@ -2145,10 +2145,11 @@ describe('createMockBackend (browser preview)', () => {
     backend.handle('photo_reset_history', { albumSlug: 'no-such-album-xyz' });
     expect(history(backend)).toBe(14);
 
-    // No slug at all (None): every album resets, on-screen entries preserved (1+1).
+    // No slug at all (None): every album resets, on-screen entries preserved
+    // (only bald-mountain: DISPLAY-2's seeded photo sits in the pool now).
     backend = createMockBackend(() => {}, () => {});
     backend.handle('photo_reset_history', {});
-    expect(history(backend)).toBe(2);
+    expect(history(backend)).toBe(1);
 
     // Empty/malformed slugs match nothing — they must not widen to clear-all.
     for (const albumSlug of ['', '   ', 'no such slug!']) {
@@ -2321,8 +2322,8 @@ describe('createMockBackend (browser preview)', () => {
       expect(queueIds()).toContain('demo-photo-0001');
       expect(queueIds()).not.toContain('demo-photo-0005');
       expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe('demo-photo-0005');
-      // Only the two on-screen history entries survive a reset-all.
-      expect(status().historyCount).toBe(2);
+      // Only the one on-screen history entry survives a reset-all.
+      expect(status().historyCount).toBe(1);
     }
   });
 
@@ -2426,7 +2427,7 @@ describe('createMockBackend (browser preview)', () => {
     const seq3 = featuredQueueIds[0];
     const seq5 = featuredQueueIds[1];
     expect(displayedAfterRotates).toBe(seq5);
-    expect(after.cachedBytes).toBe(cachedBefore - bytesById.get(seq3)!);
+    expect(after.cachedBytes).toBe(cachedBefore - bytesById.get(seq3)! - 15518925); // seq3 + seeded pooled demo-photo-0002 (15518925 B, oldest)
     expect(after.maxCacheBytes).toBe(100 * MBYTES);
     // Status emitted exactly once for the limit change, carrying the
     // post-eviction counters.
@@ -2489,7 +2490,10 @@ describe('createMockBackend (browser preview)', () => {
     const displayedId = shown[3];
     // Non-favorite pooled candidates, oldest shown first: the first three
     // photos these rotations showed (each retired by the next rotation).
-    const candidates = shown.slice(0, 3);
+    // Seeded demo-photo-0002 sits in the previously-shown pool (oldest
+    // lastShownAt) and is the first eviction candidate.
+    bytesById.set('demo-photo-0002', 15518925);
+    const candidates = ['demo-photo-0002', ...shown.slice(0, 3)];
     const favoriteId = status().favoritePhotos[0].id;
     const cachedBefore = status().cachedBytes;
     // Backend accounting: budget counts non-favorite bytes only (every
@@ -2501,6 +2505,7 @@ describe('createMockBackend (browser preview)', () => {
       ...candidates,
       ...Object.values(status().currentPhotoByMonitor).filter(Boolean).map((p) => (p as { id: string }).id),
     ]);
+    evictableIds.add('demo-photo-0002');
     evictableIds.delete(favoriteId);
     const evictableBytes = [...evictableIds].reduce((sum, id) => sum + bytesById.get(id)!, 0);
     // Choose the limit from the ACTUAL evictable total so the excess lands
@@ -3157,13 +3162,15 @@ describe('createMockBackend (browser preview)', () => {
         shown.push(status().currentPhotoByMonitor['DISPLAY-1']!.id);
         rememberAll();
       }
-      const candidates = shown.slice(0, 3);
+      bytesById.set('demo-photo-0002', 15518925);
+      const candidates = ['demo-photo-0002', ...shown.slice(0, 3)];
       const favoriteId = status().favoritePhotos[0].id;
       const evictableIds = new Set<string>([
         ...status().unusedQueue.map((p) => p.id),
         ...candidates,
         ...Object.values(status().currentPhotoByMonitor).filter(Boolean).map((p) => (p as { id: string }).id),
       ]);
+      evictableIds.add('demo-photo-0002');
       evictableIds.delete(favoriteId);
       const evictableBytes = [...evictableIds].reduce((sum, id) => sum + bytesById.get(id)!, 0);
       return { backend, events, status, bytesById, candidates, evictableBytes, cachedBefore: status().cachedBytes };
@@ -3711,14 +3718,16 @@ describe('createMockBackend (browser preview)', () => {
     const cachedOver = status().cachedBytes;
     expect(cachedOver).toBeGreaterThan(100 * MBYTES);
     backend.handle('photo_set_cache_limit', { maxBytes: 100 * MBYTES });
-    expect(status().cachedBytes).toBe(cachedOver);
+    // The seeded pooled demo-photo-0002 (15518925 B) is the one candidate:
+    // it alone is evicted by the limit change itself.
+    expect(status().cachedBytes).toBe(cachedOver - 15518925);
     // Rotate again: the previously-shown photo becomes a pooled,
     // non-favorite candidate while the total stays over the lowered limit.
     // Rotation itself does not evict.
     backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
     const secondShown = status().currentPhotoByMonitor['DISPLAY-1']!.id;
     expect(secondShown).not.toBe(firstShown);
-    expect(status().cachedBytes).toBe(cachedOver);
+    expect(status().cachedBytes).toBe(cachedOver - 15518925);
     const queueIdsBeforeRefill = new Set(status().unusedQueue.map((p) => p.id));
     // Capture the favorite id BEFORE the refill: asserting `toContain` with an
     // id re-read from the post-refill result would be tautological (it cannot

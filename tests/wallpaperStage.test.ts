@@ -117,6 +117,10 @@ it('stage reveal latches after a successful reveal (single dispatch, single fade
 
 it('round-22: a throwing reveal sequence does not latch — the retry dispatches', () => {
   const p = page();
+  // Round-29 #12: give the cover a NON-DEFAULT prior display so the
+  // restore assert below can distinguish "restored to prior" from a
+  // mutant hardcoding '' (or leaving the neutralized 'none' in place).
+  p.cover.style.display = 'block';
   // First attempt: root.animate throws (the fallible leg).
   p.root.animate.mockImplementationOnce(() => {
     throw new TypeError('animate unavailable');
@@ -127,6 +131,11 @@ it('round-22: a throwing reveal sequence does not latch — the retry dispatches
   // attempt (removing it before the fallible fade left the page uncovered
   // at full opacity with no retry able to restore the conceal).
   expect(p.cover.remove).not.toHaveBeenCalled();
+  // Round-29 #12: cover display RESTORED to its prior value after the
+  // throw (the neutralization to 'none' must not stick — a stuck 'none'
+  // leaves the page uncovered at full opacity with no retry able to
+  // restore the conceal, exactly as a premature remove would).
+  expect(p.cover.style.display).toBe('block');
   // Retry (the host's eval-with-retry): must run the whole reveal,
   // not return silently behind a latch set before the throw.
   p.reveal();
@@ -147,6 +156,7 @@ it('round-22: a throwing matchMedia does not latch either', () => {
   expect(() => p.reveal()).toThrow(/matchMedia unavailable/);
   expect(p.dispatched).toEqual([]);
   expect(p.cover.remove).not.toHaveBeenCalled(); // still concealed after the throw
+  expect(p.cover.style.display).toBe(''); // never neutralized: prior display untouched (#12)
   p.reveal();
   expect(p.cover.remove).toHaveBeenCalledTimes(1);
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
@@ -159,8 +169,15 @@ it('round-27: a throwing getComputedStyle at reveal does not remove the cover; t
   // (cover display restored) for the host retry.
   const p = page({ computedOpacityThrows: true });
   expect(p.root.append).toHaveBeenCalledTimes(1); // conceal appended despite the unreadable style
+  // Round-29 #12: non-default prior display, same reasoning as the
+  // animate-throw leg — the restore must reproduce THIS value.
+  p.cover.style.display = 'block';
   expect(() => p.reveal()).toThrow(/getComputedStyle unavailable/);
   expect(p.cover.remove).not.toHaveBeenCalled();
+  // Round-29 #12: display restored to prior after the throw (coverage
+  // twin of the remove-not-called assert — a mutant that removes the
+  // restore would leave 'none' and the page visibly uncovered).
+  expect(p.cover.style.display).toBe('block');
   expect(p.dispatched).toEqual([]);
   expect(p.root.animate).not.toHaveBeenCalled();
   // Host retry once the platform read works again: full reveal, cover
@@ -206,6 +223,30 @@ it('round-22: a null root at reveal time throws without latching; reveal succeed
   p.reveal();
   expect(newRoot.animate).toHaveBeenCalledTimes(1);
   expect(p.dispatched).toEqual(['truongpaper:revealed', 'truongpaper:revealed']);
+});
+
+it('round-29 #13: reduced-motion + null root at reveal: reveal is DEFERRED (throws, no latch, no dispatch); once the root arrives the reduced reveal works exactly once', () => {
+  // The reduced-motion branch skips the fade, so a null-root guard placed
+  // only around the fade would latch `{root: null}` + dispatch here and
+  // the conceal observer would then append the cover to the arriving
+  // root — opacity 0 forever. The null-root throw must fire REGARDLESS
+  // of motion preference, before any latch.
+  const p = page({ nullRootAtLoad: true, reducedMotion: true });
+  expect(() => p.reveal()).toThrow(/documentElement is null/);
+  expect(p.dispatched).toEqual([]);
+  expect(p.cover.remove).not.toHaveBeenCalled();
+  expect(p.root.animate).not.toHaveBeenCalled();
+  // Root arrives: the deferred reveal now runs (still reduced-motion:
+  // no fade, cover removed once, dispatched once) and latches.
+  p.document.documentElement = p.root;
+  p.reveal();
+  expect(p.matchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)');
+  expect(p.root.animate).not.toHaveBeenCalled();
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal();
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
 });
 
 it('round-25: conceal-on-<html>-appears retry: a null root at load registers an observer that conceals + disconnects when <html> arrives', () => {

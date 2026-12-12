@@ -89,6 +89,137 @@ pub(crate) fn strip_braceless_prefix(mut s: &str) -> &str {
     }
 }
 
+/// Strips `//` and `/* */` comments (string-aware: comment markers
+/// inside a string literal are data), preserving newlines so line
+/// structure survives. Block-comment bodies collapse to one space so
+/// neighbouring tokens cannot glue (`int/**/x` stays two tokens);
+/// line-comment bodies vanish to the newline. Used by the
+/// declaration/brace scans, which previously stripped only `//` and
+/// counted braces/declarations inside block comments as code.
+pub(crate) fn strip_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                // Copy the string literal verbatim (escapes honoured).
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                out.push_str(&src[start..i.min(src.len())]);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                out.push(' ');
+                while i < bytes.len() {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                        i += 1;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        i += 2;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                let ch_len = src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                out.push_str(&src[i..i + ch_len]);
+                i += ch_len;
+            }
+        }
+    }
+    out
+}
+
+/// Stateful per-line variant of [`strip_comments`] for the main
+/// fixup loop's brace-depth accounting: carries an unterminated
+/// block comment (or string) across lines via `in_block_comment`,
+/// so braces on continuation lines of a `/* … */` spanning lines
+/// are not counted as code. `//` comments end at the newline inside
+/// the given text as usual.
+fn strip_comments_line_stateful(text: &str, in_block_comment: &mut bool) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if *in_block_comment {
+            if b == b'\n' {
+                out.push('\n');
+                i += 1;
+            } else if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                *in_block_comment = false;
+                out.push(' ');
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&text[i..i + ch_len]);
+            match b {
+                b'\\' => {
+                    i += ch_len;
+                    if i < bytes.len() {
+                        let esc_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                        out.push_str(&text[i..i + esc_len]);
+                        i += esc_len;
+                    }
+                }
+                b'"' => {
+                    in_string = false;
+                    i += ch_len;
+                }
+                _ => i += ch_len,
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                out.push('"');
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                *in_block_comment = true;
+                out.push(' ');
+                i += 2;
+            }
+            _ => {
+                let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                out.push_str(&text[i..i + ch_len]);
+                i += ch_len;
+            }
+        }
+    }
+    out
+}
+
 /// Preamble macros that a shader may legitimately re-define as functions.
 const PREAMBLE_NAMES: &[&str] = &[
     "log10", "saturate", "fmod", "mul", "ddx", "ddy", "atan2", "frac", "lerp",
@@ -98,8 +229,12 @@ const PREAMBLE_NAMES: &[&str] = &[
 pub fn fixup_hlsl_source(body: &str) -> String {
     let uniforms: HashSet<String> = uniform_names(body);
     let widths = vector_widths(body);
+    // Comment-stripped body for the initial declaration scans (both
+    // `//` and `/* */`, string-aware): declarations inside block
+    // comments previously counted as code.
+    let comment_stripped_body = strip_comments(body);
     let mut bools: HashSet<String> = re!(r"\bbool\s+(\w+)")
-        .captures_iter(body)
+        .captures_iter(&comment_stripped_body)
         .map(|c| c[1].to_string())
         .collect();
     // Grouped continuators (`bool a, b = flag;`, `bool a,\n b;`) and grouped
@@ -109,11 +244,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // below, so a declarator list split across lines reads as one) and
     // parenthesised lists for every `bool` declarator.
     {
-        let joined: String = body
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(line))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let joined: String = comment_stripped_body.clone();
         let clean_bool_name = |raw: &str| -> String {
             raw.trim()
                 .split(['=', '[', '('])
@@ -286,7 +417,18 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // Declared scalar-family types, for target-typed bool conversion
     // (`int x = flag;` needs `int(flag)`, not `float(flag)`).
     let conv_of_type = |ty: &str| -> &'static str {
-        if ty.starts_with("ivec") || ty.starts_with("int") {
+        // Bool-vector declarators record their (normalized) type so
+        // splat/return conversions can cast through `bvec{n}` instead
+        // of the float-family fallback `vec{n}` (which mismatches a
+        // `bvec2` target). Other consumers read int/uint explicitly
+        // and default to float, exactly as for an unrecorded var.
+        if ty == "bvec2" || ty == "bool2" {
+            "bvec2"
+        } else if ty == "bvec3" || ty == "bool3" {
+            "bvec3"
+        } else if ty == "bvec4" || ty == "bool4" {
+            "bvec4"
+        } else if ty.starts_with("ivec") || ty.starts_with("int") {
             "int"
         } else if ty.starts_with("uvec") || ty.starts_with("uint") {
             "uint"
@@ -315,15 +457,21 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 | "uint2"
                 | "uint3"
                 | "uint4"
+                | "bvec2"
+                | "bvec3"
+                | "bvec4"
+                | "bool2"
+                | "bool3"
+                | "bool4"
                 | "float"
                 | "int"
                 | "uint"
         )
     };
     let mut decl_types: HashMap<String, &'static str> = re!(
-        r"(?m)\b(vec[234]|float[234]|ivec[234]|uvec[234]|int[234]|uint[234]|float|int|uint)\s+(\w+)\s*[\[;=,]"
+        r"(?m)\b(vec[234]|float[234]|ivec[234]|uvec[234]|bvec[234]|bool[234]|int[234]|uint[234]|float|int|uint)\s+(\w+)\s*[\[;=,]"
     )
-    .captures_iter(body)
+    .captures_iter(&comment_stripped_body)
     .map(|c| (c[2].to_string(), conv_of_type(&c[1])))
     .collect();
     // The regex above only sees a name directly after its type, so grouped
@@ -389,11 +537,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         // (`int a,\n b = …;`) is one declarator list, and a brace-less
         // substatement header (`else int a, b;`, `if (c) int a, b;`) must
         // not masquerade as the declaration's type token.
-        let joined: String = body
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(line))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let joined: String = comment_stripped_body.clone();
         {
             for segment in joined.split([';', '{', '}']) {
                 let rest = strip_qualifiers(strip_braceless_prefix(segment));
@@ -516,11 +660,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
         }
-        let struct_joined: String = body
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(line))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let struct_joined: String = comment_stripped_body.clone();
         // Struct definitions: field name -> raw field type.
         for c in re!(r"\bstruct\s+(\w+)\s*\{").captures_iter(&struct_joined) {
             let open = c.get(0).map(|m| m.end()).unwrap_or(0).saturating_sub(1);
@@ -789,11 +929,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             | "precision"
                     )
             };
-            let joined_nc: String = body
-                .lines()
-                .map(|line| line.split("//").next().unwrap_or(line))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let joined_nc: String = comment_stripped_body.clone();
             for segment in joined_nc.split([';', '{', '}']) {
                 let mut rest = strip_braceless_prefix(segment).trim();
                 loop {
@@ -981,7 +1117,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             "CAST3", "CAST4",
         ];
         let mut const_pairs: Vec<(String, String)> = Vec::new();
-        for c in re!(r"(?m)(?:^|[;{}])\s*const\s+(?:(?:highp|mediump|lowp)\s+)?\w+\s+([^;]+);")
+        for c in re!(r"(?m)(?:^|[;{}])\s*(?:(?:static|highp|mediump|lowp)\s+)*const\s+(?:(?:static|highp|mediump|lowp)\s+)*\w+\s+([^;]+);")
             .captures_iter(body)
         {
             let decls = c[1].split("//").next().unwrap_or(&c[1]);
@@ -1017,7 +1153,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 let ok = calls_ok
                     && re!(r"\w+").find_iter(rhs).all(|m| {
                         let id = m.as_str();
-                        !(id.starts_with("g_") || uniforms.contains(id))
+                        !(id.starts_with("g_")
+                            || is_builtin_value_name(id)
+                            || uniforms.contains(id))
                             && (!declared_names.contains(id) || constant_names.contains(id))
                     });
                 if ok {
@@ -1047,11 +1185,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 "vec" | "ivec" | "uvec" | "bvec" | "float" | "int" | "uint" | "bool" | "mat"
             ) && (base.len() == t.len() || t[base.len()..].chars().all(|c| c.is_ascii_digit()))
         };
-        let joined: String = body
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(line))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let joined: String = comment_stripped_body.clone();
         let mut found = false;
         for segment in joined.split([';', '{', '}']) {
             let mut rest = strip_braceless_prefix(segment).trim();
@@ -1212,6 +1346,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     }
 
     let mut depth = 0i32;
+    // Block-comment state for the brace-depth scan at the loop tail:
+    // braces inside `/* … */` (even spanning lines) are not code.
+    let mut depth_in_block_comment = false;
     // Return type of the function whose body the current line is in (the bool
     // flag plus the conversion family for numeric returns: `int`/`uint`/
     // `float`), so `!h` in a `return` is typed by its function, not by syntax.
@@ -1469,7 +1606,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         while seg_idx < const_segments.len() {
             let segment_text = const_segments[seg_idx].clone();
             let const_parts: Option<(String, String, String, String, String)> = re!(
-            r"^(\s*)(?:(?:highp|mediump|lowp)\s+)?const\s+(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+([^;]+?)\s*;([^\n]*)$"
+            r"^(\s*)(?:(?:static|highp|mediump|lowp)\s+)*const\s+(?:(?:static|highp|mediump|lowp)\s+)*(\w+)\s+([^;]+?)\s*;([^\n]*)$"
         )
         .captures(&segment_text.clone())
         .map(|c| {
@@ -1487,7 +1624,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // const …`, `for (…) const …`, `while (…) const …`): the
             // header's closing `)` or the `else`/`do` keyword ends it,
             // not a `;`/`{`/`}`.
-            re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)(\s*))(?:(?:highp|mediump|lowp)\s+)?const\s+(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+([^;]+?)\s*;([^\n]*)$")
+            re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)(\s*))(?:(?:static|highp|mediump|lowp)\s+)*const\s+(?:(?:static|highp|mediump|lowp)\s+)*(\w+)\s+([^;]+?)\s*;([^\n]*)$")
                 .captures(&segment_text.clone())
                 .map(|c| {
                     (
@@ -1832,7 +1969,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let code = l.split("//").next().unwrap_or("");
+        let code = strip_comments_line_stateful(&l, &mut depth_in_block_comment);
         depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
         while fn_stack.last().is_some_and(|&(entry, _, _)| depth <= entry) {
             fn_stack.pop();
@@ -1949,11 +2086,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     // `fixup_hlsl_source`): a grouped declaration split across lines
     // (`vec2 a,\n b = …;`) is one declarator list — per-line scanning
     // recorded `a` and silently dropped `b`.
-    let joined_body: String = body
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or(line))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let joined_body: String = strip_comments(body);
     for line in [&joined_body] {
         let code = line.as_str();
         for segment in code.split([';', '{', '}']) {
@@ -2257,11 +2390,7 @@ fn uniform_names(body: &str) -> HashSet<String> {
     // sees a `uniform` at the trimmed line start, so a const initializer
     // referencing the second name read as constant. Scan statement segments
     // over the joined body too.
-    let joined: String = body
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or(line))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let joined: String = strip_comments(body);
     for segment in joined.split([';', '{', '}']) {
         let mut rest = strip_braceless_prefix(segment).trim();
         loop {
@@ -2346,6 +2475,26 @@ fn split_top_level_ternary(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Byte index of the `]` matching the `[` at `open` in `s` (balanced
+/// bracket scan): a nested index (`strength[idx[0]]`) closes at its
+/// OUTER `]`, not the first `]` the inner index ends at.
+fn matching_close_bracket(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, &b) in s.as_bytes().iter().enumerate().skip(open) {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Base identifier of a bare member/index chain (`v.x`, `arr[i]`,
 /// `s.field.y`) spanning the whole expression, else `None`.
 fn bare_chain_base(s: &str) -> Option<&str> {
@@ -2376,10 +2525,13 @@ fn bare_chain_base(s: &str) -> Option<&str> {
             }
             rest = &after[id_len..];
         } else if let Some(after) = rest.strip_prefix('[') {
-            match after.find(']') {
-                Some(at) => rest = &after[at + 1..],
+            // Balanced close: `strength[idx[0]]` ends at the outer
+            // `]`, not the inner index's.
+            match matching_close_bracket(rest, 0) {
+                Some(at) => rest = &rest[at + 1..],
                 None => return None,
             }
+            let _ = after;
         } else {
             return None;
         }
@@ -2729,7 +2881,15 @@ fn fn_header_types(line: &str) -> Vec<(usize, bool, &'static str)> {
         .captures_iter(line)
         .map(|h| {
             let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
-            let conv = if ty.starts_with("ivec") || ty.starts_with("int") {
+            // Bool-vector returns keep their cast type (`bvec2` …) so
+            // scalar returns splat through it instead of `float`/`bool`.
+            let conv = if ty == "bvec2" || ty == "bool2" {
+                "bvec2"
+            } else if ty == "bvec3" || ty == "bool3" {
+                "bvec3"
+            } else if ty == "bvec4" || ty == "bool4" {
+                "bvec4"
+            } else if ty.starts_with("ivec") || ty.starts_with("int") {
                 "int"
             } else if ty.starts_with("uvec") || ty.starts_with("uint") {
                 "uint"
@@ -2946,6 +3106,10 @@ fn bool_rvalue_conversion_typed(
         bitwise_compound: bool,
         bool_target: bool,
         conv: &'static str,
+        /// Bool-vector return cast (`bvec2`/`bvec3`/`bvec4`) for
+        /// `return` assigns in a bool-vector function: scalar returns
+        /// splat through the cast (`return bvec2(flag);`).
+        ret_cast: Option<&'static str>,
         /// Member-access target whose field type is unknown (or a bool
         /// field under a compound operator): the RHS must not be
         /// guess-converted by the base name's family.
@@ -3121,6 +3285,7 @@ fn bool_rvalue_conversion_typed(
                         bitwise_compound,
                         bool_target,
                         conv,
+                        ret_cast: None,
                         skip,
                     });
                 }
@@ -3183,6 +3348,7 @@ fn bool_rvalue_conversion_typed(
                     bitwise_compound: false,
                     bool_target: ret_bool,
                     conv: ret_conv,
+                    ret_cast: matches!(ret_conv, "bvec2" | "bvec3" | "bvec4").then_some(ret_conv),
                     skip: false,
                 });
             }
@@ -3198,7 +3364,44 @@ fn bool_rvalue_conversion_typed(
             continue;
         }
         let rhs = &code[a.rhs_start..a.rhs_end];
-        let converted = if a.bool_target && !a.compound {
+        let converted = if let Some(cast) = a.ret_cast {
+            // Bool-vector return (`bvec2 f() { return flag; }`): a
+            // scalar bool/numeric return splats through the `bvec{n}`
+            // cast; an already cast-typed return (whole `bvec{n}(…)`
+            // call, or a bare chain over a var recorded at exactly
+            // that type in `decl_types`) stays verbatim.
+            let trimmed = rhs.trim();
+            if (trimmed.starts_with(&format!("{cast}(")) && call_spans_whole_expression(trimmed))
+                || bare_chain_base(trimmed)
+                    .is_some_and(|base| decl_types.get(base).copied() == Some(cast))
+            {
+                trimmed.to_string()
+            } else if rhs_is_bool_producing(trimmed, bools) {
+                match fix_mixed_ternary_for_bool(
+                    trimmed,
+                    bools,
+                    decl_types,
+                    struct_fields,
+                    var_structs,
+                ) {
+                    Some(fixed) => format!("{cast}({fixed})"),
+                    None => format!("{cast}({trimmed})"),
+                }
+            } else if rhs_is_numeric_rvalue(trimmed, bools, decl_types) {
+                let inner =
+                    convert_bool_rvalue_typed(rhs, bools, "float", struct_fields, var_structs);
+                let inner_trim = inner.trim();
+                if inner_trim.starts_with(&format!("{cast}("))
+                    && call_spans_whole_expression(inner_trim)
+                {
+                    inner
+                } else {
+                    format!("{cast}({inner})")
+                }
+            } else {
+                format!("{cast}({trimmed})")
+            }
+        } else if a.bool_target && !a.compound {
             // Bool target: bool-producing rvalues stay verbatim
             // (`bool b = flag && ok;` is valid GLSL); numeric rvalues
             // wrap `bool(...)` after converting any bool operands
@@ -3261,7 +3464,14 @@ fn bool_rvalue_conversion_typed(
 /// innermost-first; a content that is already a whole `int(...)` call
 /// (or a plain numeric/identifier index) is left alone.
 fn wrap_bool_producing_bracket_indices(s: &str) -> String {
-    fn process(s: &str) -> String {
+    // Depth-capped recursion (like the negate passes): one level per
+    // nested `[`, so a crafted `a[[[[…` thousands deep overflowed
+    // the stack via `convert_bool_rvalue_typed` before any nesting
+    // guard ran. Past the cap the text is left unwrapped (fail-soft).
+    fn process(s: &str, depth: usize) -> String {
+        if depth >= 64 {
+            return s.to_string();
+        }
         let bytes = s.as_bytes();
         let mut out = String::with_capacity(s.len() + 8);
         let mut last = 0usize;
@@ -3289,7 +3499,7 @@ fn wrap_bool_producing_bracket_indices(s: &str) -> String {
                 }
             }
             let Some(close) = close else { break };
-            let inner = process(&s[i + 1..close]);
+            let inner = process(&s[i + 1..close], depth + 1);
             // Detection strips grouping parens around the whole content.
             let mut probe = inner.trim();
             while probe.starts_with('(')
@@ -3336,7 +3546,7 @@ fn wrap_bool_producing_bracket_indices(s: &str) -> String {
         out.push_str(&s[last..]);
         out
     }
-    process(s)
+    process(s, 0)
 }
 
 /// Converts one rvalue: comparison/logical groups via [`wrap_compound_rhs`],
@@ -3594,8 +3804,77 @@ fn wrap_bare_bool_operands_typed(
                 }
                 let imm_next = s[chain_end..].trim_start().chars().next();
                 if imm_next == Some('(') {
-                    i = chain_end;
-                    continue;
+                    // A bool-RETURNING helper call (`isEnabled() * 2.0`)
+                    // is a bool operand too: the name is in `bools`
+                    // from its `bool isEnabled(...)` declaration. Wrap
+                    // the CALL RESULT instead of disqualifying on the
+                    // `(`: extend the chain over the balanced argument
+                    // list (and any member/index postfix after it) and
+                    // fall through to the neighbour checks. A bool
+                    // variable can never be called, so a known-bool
+                    // bare word followed by `(` is that declaration.
+                    let bare_word = chain_end == i;
+                    let call_close = if bare_word && bools.contains(word) {
+                        let rest = &s[chain_end..];
+                        let open = chain_end + (rest.len() - rest.trim_start().len());
+                        matching_close_paren(s, open)
+                    } else {
+                        None
+                    };
+                    match call_close {
+                        Some(close) => {
+                            chain_end = close + 1;
+                            // Postfix after the call (`f()[i]`, `f().x`).
+                            loop {
+                                let mut j = chain_end;
+                                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                    j += 1;
+                                }
+                                if j < bytes.len() && bytes[j] == b'.' {
+                                    let mut k = j + 1;
+                                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                        k += 1;
+                                    }
+                                    let id_start = k;
+                                    while k < bytes.len()
+                                        && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_')
+                                    {
+                                        k += 1;
+                                    }
+                                    if k == id_start {
+                                        break;
+                                    }
+                                    chain_end = k;
+                                } else if j < bytes.len() && bytes[j] == b'[' {
+                                    let mut depth = 0i32;
+                                    let mut close2 = None;
+                                    for (off, &ch) in bytes[j..].iter().enumerate() {
+                                        match ch {
+                                            b'[' => depth += 1,
+                                            b']' => {
+                                                depth -= 1;
+                                                if depth == 0 {
+                                                    close2 = Some(j + off + 1);
+                                                    break;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    match close2 {
+                                        Some(c) => chain_end = c,
+                                        None => break,
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            i = chain_end;
+                            continue;
+                        }
+                    }
                 }
                 let before_trim = s[..start].trim_end();
                 if before_trim.ends_with("&&") || before_trim.ends_with("||") {
@@ -4100,6 +4379,162 @@ fn compound_logical_ternary_condition_bool(line: &str, bools: &HashSet<String>) 
     out
 }
 
+/// Bounds `(core_start, core_end)` of the ternary condition operand
+/// ending at the `?` at `q` when that operand is a member/index
+/// chain containing a NESTED index (`strength[idx[0]]`): the regex
+/// operand pattern in [`ternary_condition_bool`] (`\[[^\]]*\]`)
+/// closes at the inner `]` and never matches these. Balanced
+/// backward scan over the trailing postfix chain; grouping-paren
+/// counts must balance and the preceding context must be one the
+/// regex pass accepts (assignment/return/logical/grouping/…).
+fn nested_index_condition_bounds(s: &str, q: usize) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    let mut end = q;
+    let mut trailing = 0usize;
+    loop {
+        while end > 0 && b[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if end > 0 && b[end - 1] == b')' {
+            trailing += 1;
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut pos = end;
+    let mut nested = false;
+    loop {
+        while pos > 0 && b[pos - 1].is_ascii_whitespace() {
+            pos -= 1;
+        }
+        if pos == 0 {
+            return None;
+        }
+        if b[pos - 1] == b']' {
+            let mut depth = 0i32;
+            let mut open = None;
+            let mut i = pos;
+            while i > 0 {
+                i -= 1;
+                match b[i] {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let open = open?;
+            if s[open + 1..pos].contains('[') {
+                nested = true;
+            }
+            pos = open;
+            continue;
+        }
+        if is_ident(b[pos - 1]) {
+            while pos > 0 && is_ident(b[pos - 1]) {
+                pos -= 1;
+            }
+            let mut p = pos;
+            while p > 0 && b[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            if p > 0 && b[p - 1] == b'.' {
+                pos = p - 1;
+                continue;
+            }
+            break;
+        }
+        return None;
+    }
+    if !nested {
+        return None;
+    }
+    // Leading grouping parens (a call/index paren ends the run).
+    let mut lead = 0usize;
+    let mut core_start = pos;
+    loop {
+        let mut p = core_start;
+        while p > 0 && b[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        if p == 0 || b[p - 1] != b'(' {
+            break;
+        }
+        let mut u = p - 1;
+        while u > 0 && b[u - 1].is_ascii_whitespace() {
+            u -= 1;
+        }
+        if u > 0 && (is_ident(b[u - 1]) || b[u - 1] == b']' || b[u - 1] == b')') {
+            break;
+        }
+        lead += 1;
+        core_start = p - 1;
+    }
+    if lead != trailing {
+        return None;
+    }
+    // Context before the operand (mirrors the regex pass's prefixes).
+    let before = s[..core_start].trim_end();
+    let context_ok = before.is_empty()
+        || before.ends_with("&&")
+        || before.ends_with("||")
+        || ["return", "else", "do"].iter().any(|kw| {
+            before.strip_suffix(kw).is_some_and(|head| {
+                head.chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            })
+        })
+        || (before.ends_with('=')
+            && before[..before.len() - 1]
+                .trim_end()
+                .chars()
+                .next_back()
+                .is_some_and(|c| !matches!(c, '<' | '>' | '=' | '!')))
+        || matches!(
+            before.chars().next_back(),
+            Some('(' | '[' | ',' | ':' | '?' | ';' | '{' | '}')
+        );
+    context_ok.then_some((core_start, end))
+}
+
+/// Wraps nested-index ternary conditions the regex operand pass
+/// cannot match (`x = strength[idx[0]] ? a : b` →
+/// `x = bool(strength[idx[0]]) ? a : b`). Non-nested operands are
+/// left for the regex pass.
+fn wrap_nested_index_ternary_conditions(line: &str, bools: &HashSet<String>) -> String {
+    let mut out = line.to_string();
+    let mut search_from = 0usize;
+    while let Some(rel) = out[search_from..].find('?') {
+        let q = search_from + rel;
+        match nested_index_condition_bounds(&out, q) {
+            Some((core_start, core_end)) => {
+                let core = out[core_start..core_end].trim();
+                if bools.contains(core) || matches!(core, "true" | "false") {
+                    search_from = q + 1;
+                    continue;
+                }
+                out = format!(
+                    "{}bool({}){}",
+                    &out[..core_start],
+                    &out[core_start..core_end],
+                    &out[core_end..]
+                );
+                search_from = q + 6;
+            }
+            None => search_from = q + 1,
+        }
+    }
+    out
+}
+
 fn ternary_condition_bool(line: &str, bools: &HashSet<String>) -> String {
     // The assignment alternative consumes one char before `=` (which may be the last
     // char of the LHS) and refuses `<`, `>`, `=` and `!` there, so the `=` of a
@@ -4113,8 +4548,12 @@ fn ternary_condition_bool(line: &str, bools: &HashSet<String>) -> String {
     let ternary = re!(
         r"(^\s*|[^<>=!]\s*=\s*|[(,:?\[;{}]\s*|\breturn\s+|\belse\s+|\bdo\s+|&&\s*|\|\|\s*)(\(*\s*[A-Za-z_]\w*(?:\s*\.\s*\w+|\s*\[[^\]]*\])*\s*\)*)(\s*\?)"
     );
+    // Nested-index conditions first (`strength[idx[0]] ?`): the
+    // regex index alternative closes at the inner `]`, so those
+    // operands are wrapped by the balanced backward scan instead.
+    let nested_wrapped = wrap_nested_index_ternary_conditions(line, bools);
     let base = ternary
-        .replace_all(line, |c: &regex::Captures| {
+        .replace_all(&nested_wrapped, |c: &regex::Captures| {
             // Split the operand into grouping parens and the core expression.
             // Unbalanced parens mean the trailing `)` belonged to an enclosing
             // call/context (`f(flag) ? …` — the call result is the condition,
@@ -6240,6 +6679,13 @@ fn convert_vector_statement_typed(
                 }
                 Some(_) => format!("vec{n}"),
                 None => match decl_types.get(target_base).copied() {
+                    // Bool-vector targets splat through `bvec{n}`: the
+                    // recorded `bvecN`/`boolN` family (now in
+                    // `decl_types`) must not fall back to `vec{n}`,
+                    // which mismatches a `bvec2 x; x = flag;` store.
+                    Some("bool") | Some("bvec2") | Some("bvec3") | Some("bvec4") => {
+                        format!("bvec{n}")
+                    }
                     Some("int") => format!("ivec{n}"),
                     Some("uint") => format!("uvec{n}"),
                     _ => format!("vec{n}"),
@@ -6745,6 +7191,16 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     )
 }
 
+/// Whether `id` is a shader-builtin VALUE name (GLSL `gl_*` inputs
+/// such as `gl_FragCoord`/`gl_VertexID`, plus the bare builtin
+/// functions usable as values): these vary per fragment/vertex, so
+/// a `const` initializer mentioning one is not a constant
+/// expression — previously only the `g_` uniform prefix was denied
+/// and `gl_*` names slipped through as constants.
+fn is_builtin_value_name(id: &str) -> bool {
+    id.starts_with("gl_")
+}
+
 /// Whether a `const` initializer is a constant expression: no uniform and no function call other
 /// than type constructors.
 fn is_constant_initializer(
@@ -6760,6 +7216,7 @@ fn is_constant_initializer(
     ];
     if re!(r"\w+").find_iter(rhs).any(|m| {
         m.as_str().starts_with("g_")
+            || is_builtin_value_name(m.as_str())
             || uniforms.contains(m.as_str())
             || macro_converted.contains(m.as_str())
             || non_constant.contains(m.as_str())
@@ -6933,10 +7390,12 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
                         }
                         rest = &after[id_len..];
                     } else if let Some(stripped) = rest.strip_prefix('[') {
-                        match stripped.find(']') {
-                            Some(at) => rest = &stripped[at + 1..],
+                        // Balanced close (nested index `idx[0]` inside).
+                        match matching_close_bracket(rest, 0) {
+                            Some(at) => rest = &rest[at + 1..],
                             None => return false,
                         }
+                        let _ = stripped;
                     } else {
                         return false;
                     }
@@ -9433,5 +9892,48 @@ mod tests {
             let out = fixup_hlsl_source(src);
             assert!(out.contains("#undef"), "{src} -> {out}");
         }
+    }
+
+    #[test]
+    fn round29_nested_index_bvec_static_gl_boolfn_and_depth() {
+        // (10) Nested-index ternary condition wraps balanced.
+        let out = fixup_hlsl_source(
+            "float strength[4];\nint idx[2];\nfloat x;\nvoid main() { x = strength[idx[0]] ? 1.0 : 0.0; }\n",
+        );
+        assert!(out.contains("bool(strength[idx[0]])"), "{out}");
+        // (13) Bool-vector splat assignment and scalar return.
+        let out = fixup_hlsl_source("bool flag;\nbvec2 x;\nvoid main() { x = flag; }\n");
+        assert!(out.contains("x = bvec2(flag);"), "{out}");
+        let out = fixup_hlsl_source("bool flag;\nbvec2 f() { return flag; }\nvoid main() {}\n");
+        assert!(out.contains("return bvec2(flag);"), "{out}");
+        // (12) `static const` in both orders converts like `const`.
+        for src in [
+            "uniform float u_x;\nstatic const float k = u_x;\nvoid main() {}\n",
+            "uniform float u_x;\nconst static float k = u_x;\nvoid main() {}\n",
+        ] {
+            let out = fixup_hlsl_source(src);
+            assert!(out.contains("#define k"), "{src} -> {out}");
+        }
+        // (11) `gl_*` builtin values are not constant initializers:
+        // the const converts to a macro instead of staying a
+        // (naga-rejected) constant declaration.
+        let out = fixup_hlsl_source("const float k = gl_FragCoord.x;\nvoid main() {}\n");
+        assert!(out.contains("#define k"), "{out}");
+        // (14) A bool-returning helper call in arithmetic wraps its result.
+        let out = fixup_hlsl_source(
+            "bool flag;\nbool isEnabled() { return flag; }\nvoid main() { float x = isEnabled() * 2.0; }\n",
+        );
+        assert!(out.contains("float(isEnabled())"), "{out}");
+        // (15) A bool declaration inside a block comment is not code.
+        let out = fixup_hlsl_source("/* bool fake; */\nvoid main() { float x = fake * 2.0; }\n");
+        assert!(!out.contains("float(fake)"), "{out}");
+        // (9) Deep bracket nesting terminates fail-soft (no stack overflow).
+        let deep = format!(
+            "void main() {{ float x = arr[{}a < b{}]; }}\n",
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        let out = fixup_hlsl_source(&deep);
+        assert!(out.contains("arr["), "{out}");
     }
 }

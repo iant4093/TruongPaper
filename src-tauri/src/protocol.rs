@@ -88,11 +88,56 @@ fn serve_video_host_builtin(request: &Request<Vec<u8>>) -> Response<Cow<'static,
             .body(body)
             .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
     };
-    match *request.method() {
+    // Mirror the platform handler's preflight/error shape (see
+    // `handle_wpe_protocol_request`): a same-origin `fetch` with custom
+    // headers (e.g. `Range`) to the host page is a CORS-preflighted
+    // request, so `OPTIONS` must get the 204 preflight response rather
+    // than a bare 405, and other refused methods must carry `Allow`.
+    // The caller's own origin is echoed back exactly like the platform
+    // handler does (only for our own origins).
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(truongpaper_platform::wpe_protocol::allowed_origin);
+    let mut response = match *request.method() {
         Method::GET => build(Cow::Borrowed(html)),
         Method::HEAD => build(Cow::Borrowed(&b""[..])),
-        _ => plain_response(StatusCode::METHOD_NOT_ALLOWED, b"Method Not Allowed"),
+        Method::OPTIONS => Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                header::HeaderValue::from_static("GET, HEAD"),
+            )
+            .header(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                header::HeaderValue::from_static("Range"),
+            )
+            .header(
+                header::ACCESS_CONTROL_MAX_AGE,
+                header::HeaderValue::from_static("600"),
+            )
+            .header(header::CONTENT_LENGTH, "0")
+            .body(Cow::Borrowed(&b""[..]))
+            .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..]))),
+        _ => {
+            let mut resp = plain_response(StatusCode::METHOD_NOT_ALLOWED, b"Method Not Allowed");
+            resp.headers_mut().insert(
+                header::ALLOW,
+                header::HeaderValue::from_static("GET, HEAD, OPTIONS"),
+            );
+            resp
+        }
+    };
+    if let Some(origin) = origin {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            header::HeaderValue::from_static(origin),
+        );
+        headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
     }
+    response
 }
 
 /// Answers one request from webview `webview_label`; `404` when no wallpaper VFS is mounted.
@@ -264,6 +309,56 @@ mod tests {
         let res = serve(Some(&host), "main", req("clip.mp4%00.png", None));
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn video_host_builtin_answers_preflight_and_405_with_allow() {
+        let req_with = |method: &str, origin: Option<&str>| {
+            let mut b = Request::builder()
+                .method(method)
+                .uri("wpe://localhost/__video_host__.html");
+            if let Some(origin) = origin {
+                b = b.header(header::ORIGIN, origin);
+            }
+            b.body(Vec::new()).unwrap()
+        };
+        // A same-origin fetch with a custom header (Range) preflights with
+        // OPTIONS: the built-in host page must answer like the platform
+        // handler (204 + CORS), not a bare 405.
+        let preflight = serve(None, "main", req_with("OPTIONS", Some("wpe://localhost")));
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "wpe://localhost"
+        );
+        assert_eq!(
+            preflight.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
+            "GET, HEAD"
+        );
+        assert_eq!(
+            preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+            "Range"
+        );
+        assert!(preflight.body().is_empty());
+        // A foreign origin gets the 204 shape without an origin echo.
+        let foreign = serve(
+            None,
+            "main",
+            req_with("OPTIONS", Some("https://evil.example")),
+        );
+        assert_eq!(foreign.status(), StatusCode::NO_CONTENT);
+        assert!(foreign
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+        // Other unsupported methods still refuse, but with an Allow header.
+        let refused = serve(None, "main", req_with("POST", Some("wpe://localhost")));
+        assert_eq!(refused.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(refused.headers()[header::ALLOW], "GET, HEAD, OPTIONS");
+        assert_eq!(
+            refused.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "wpe://localhost"
+        );
     }
 
     #[test]

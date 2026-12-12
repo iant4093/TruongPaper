@@ -409,23 +409,133 @@ pub fn text_px_scale<F: Font>(font: &F, pointsize: f32) -> f32 {
     (em * ratio).clamp(1.0, 4096.0)
 }
 
-/// Whether outlining this glyph would pay more than
-/// [`MAX_GVAR_WORK`] of `gvar` tuple×point work, by the same
-/// raw-table precheck `cached_outline_glyph` runs before `outline()`
-/// — but *before* `ScaledFont::h_advance`, which on a variable font
-/// without `hvar` recomputes the glyph's phantom points (the same
-/// tuple×point work) with no budget gate at all. A crafted face
-/// could freeze every fresh `FontMetrics` for ~1e8 steps per char
-/// there, long before any raster budget existed; the precheck walks
-/// only headers and charges the estimate without executing it.
+// Whether outlining this glyph would pay more than
+// `MAX_GVAR_WORK` of `gvar` tuple×point work, by the same
+// raw-table precheck `cached_outline_glyph` runs before `outline()`
+// — but *before* `ScaledFont::h_advance`, which on a variable font
+// without `hvar` recomputes the glyph's phantom points (the same
+// tuple×point work) with no budget gate at all. A crafted face
+// could freeze every fresh `FontMetrics` for ~1e8 steps per char
+// there, long before any raster budget existed; the precheck walks
+// only headers and charges the estimate without executing it.
+// Shared per-face precheck verdicts, keyed by (face buffer pointer,
+// buffer length, glyph id): persisted in thread-local storage
+// across `FontMetrics` instances so a fresh instance per text layer
+// (or per frame) does not re-materialize the CFF1 CharStrings INDEX
+// and 64K charset map — and re-simulate the expansion — for every
+// distinct character. The buffer behind the key is owned by the
+// caller's font (`Arc<FontVec>` in the renderer, leaked statics for
+// fallbacks), so the pointer identity is the face identity for as
+// long as that font lives; the bounded cache evicts arbitrarily
+// past `MAX_METRICS_GLYPH_CACHE` entries.
+thread_local! {
+    static FACE_GVAR_PRECHECK_CACHE: std::cell::RefCell<HashMap<(usize, usize, u32), bool>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// Per-face `gvar` table ranges (one directory scan per face
+    /// identity), so the cheap tuple gate below stays cheap per glyph.
+    static FACE_GVAR_TABLES_CACHE: std::cell::RefCell<
+        HashMap<(usize, usize), Rc<Vec<(usize, usize)>>>,
+    > = std::cell::RefCell::new(HashMap::new());
+}
+
+/// `gvar` table ranges `(offset, len)` of every face in `data`
+/// (TTC containers contribute each face), directory-scan memoised
+/// per face-buffer identity.
+fn gvar_table_ranges(data: &[u8]) -> Rc<Vec<(usize, usize)>> {
+    let key = (data.as_ptr() as usize, data.len());
+    if let Some(hit) = FACE_GVAR_TABLES_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let mut bases: Vec<usize> = Vec::new();
+    if data.get(..4) == Some(b"ttcf".as_slice()) {
+        let num_faces = sfnt_be_u32(data, 8).unwrap_or(0).min(64) as usize;
+        for i in 0..num_faces {
+            if let Some(off) = sfnt_be_u32(data, 12 + 4 * i) {
+                let off = off as usize;
+                if !bases.contains(&off) {
+                    bases.push(off);
+                }
+            }
+        }
+        if bases.is_empty() {
+            bases.push(0);
+        }
+    } else {
+        bases.push(0);
+    }
+    let mut ranges = Vec::new();
+    for base in bases {
+        let Some(num_tables) = sfnt_be_u16(data, base + 4) else {
+            continue;
+        };
+        for rec in 0..num_tables as usize {
+            let at = base + 12 + rec * 16;
+            if data.get(at..at + 4) == Some(b"gvar".as_slice()) {
+                if let (Some(off), Some(len)) =
+                    (sfnt_be_u32(data, at + 8), sfnt_be_u32(data, at + 12))
+                {
+                    let (off, len) = (off as usize, len as usize);
+                    if off.checked_add(len).is_some_and(|e| e <= data.len()) {
+                        ranges.push((off, len));
+                    }
+                }
+            }
+        }
+    }
+    let ranges = Rc::new(ranges);
+    FACE_GVAR_TABLES_CACHE.with(|c| {
+        cache_insert_bounded(&mut c.borrow_mut(), key, ranges.clone());
+    });
+    ranges
+}
+
+/// Cheap relevance gate for the charged expansion precheck: only a
+/// face with a `gvar` table carrying tuples FOR THIS GLYPH can make
+/// `h_advance` pay phantom-point work (a CFF1/static face without
+/// `gvar` reads advances straight from `hmtx`). Header-only: parse
+/// the `gvar` header, read the glyph's variation-data range and its
+/// tuple count — no INDEX/charset materialisation, no simulation.
+fn data_has_gvar_tuples_for_glyph(data: &[u8], glyph_id: u32) -> bool {
+    for &(off, len) in gvar_table_ranges(data).iter() {
+        let gvar = &data[off..off + len];
+        let Some(info) = gvar_parse(gvar) else {
+            continue;
+        };
+        let Some((ds, de)) = gvar_glyph_range(gvar, &info, glyph_id) else {
+            continue;
+        };
+        if ds < de && sfnt_be_u16(gvar, ds).is_some_and(|raw| raw & 0x0fff > 0) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Memoised, gate-first form of the `gvar` work precheck described
+/// above the caches: verdicts persist per face across instances.
 fn glyph_gvar_work_over_budget<F: Font>(font: &F, glyph_id: u32) -> bool {
     let data = font.font_data();
     if data.is_empty() {
         return false;
     }
-    let (exceeds, work) =
-        glyph_expansion_exceeds_cap_charged_memo(data, glyph_id, &mut CffIndexMemo::default());
-    exceeds && work > MAX_GVAR_WORK
+    let key = (data.as_ptr() as usize, data.len(), glyph_id);
+    if let Some(verdict) = FACE_GVAR_PRECHECK_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return verdict;
+    }
+    // Gate first: no `gvar` tuples for this glyph means `h_advance`
+    // cannot pay the phantom work, so the charged expansion (CFF
+    // INDEX parse, charset map, charstring simulation) never runs.
+    let verdict = if !data_has_gvar_tuples_for_glyph(data, glyph_id) {
+        false
+    } else {
+        let (exceeds, work) =
+            glyph_expansion_exceeds_cap_charged_memo(data, glyph_id, &mut CffIndexMemo::default());
+        exceeds && work > MAX_GVAR_WORK
+    };
+    FACE_GVAR_PRECHECK_CACHE.with(|c| {
+        cache_insert_bounded(&mut c.borrow_mut(), key, verdict);
+    });
+    verdict
 }
 
 impl TextMetrics for FontMetrics<'_> {
@@ -3924,6 +4034,18 @@ impl TextCache {
 
     pub fn bitmap(&self) -> Option<&TextBitmap> {
         self.entries.last().map(|(_, bitmap)| bitmap)
+    }
+
+    /// Retained bytes across all entries (CPU side of the aggregate
+    /// scene text budget in the renderer).
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes as u64
+    }
+
+    /// Whether `key` is already retained (switching back to it needs
+    /// no new CPU charge, only the GPU re-upload).
+    pub fn contains(&self, key: &TextKey) -> bool {
+        self.entries.iter().any(|(k, _)| k == key)
     }
 
     /// How many times the bitmap has been rebuilt.

@@ -425,7 +425,18 @@ export const App: React.FC = () => {
       // heading would yank focus out of the drawer.
       const slot = inspectorSlotRef.current;
       const drawerOpenNow = showInspector || detailsOpen || (!!slot && !slot.hasAttribute('inert'));
-      if (drawerOpenNow) { pendingNavFocusRef.current = false; return true; }
+      // Drawer open at nav time must NOT permanently discard the pending
+      // landing: closing the drawer before a lazy heading mounts would
+      // strand focus on <body> (the heading fallback no-ops while the
+      // chunk loads, and nothing retries once it mounts). Abort only
+      // when focus is actually INSIDE the drawer right now (live user
+      // focus in a reopened/live drawer — stealing it to the background
+      // heading would yank it out). Otherwise RETAIN the pending flag
+      // and retry (observer/rAF below, plus the effect re-running when
+      // the drawer closes) until the heading mounts with the drawer
+      // closed.
+      if (drawerOpenNow && inInspector) { pendingNavFocusRef.current = false; return true; }
+      if (drawerOpenNow) return false;
       if (active !== document.body && !inInspector) { pendingNavFocusRef.current = false; return true; }
       const target = viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], h2, [tabindex="-1"]');
       if (!target) return false;

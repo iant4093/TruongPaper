@@ -105,6 +105,16 @@ struct WebpPrescan {
     /// by the SOF2 sampling factors — ~3 B/px for 4:2:0, ~6 B/px for 4:4:4.
     /// `0` for non-progressive/non-JPEG inputs.
     jpeg_coeff_bytes: u64,
+    /// Per-component zune scratch buffers retained through decode beside
+    /// the coefficient blocks and the output: `raw_coeff` (one MCU row of
+    /// `i16` per component), `row`/`row_up` (previous-row carry),
+    /// `first_row_upsample_dest` and `upsample_dest` (the upsampling
+    /// scanline buffers, allocated only for subsampled frames), all sized
+    /// by each component's padded row stride × its sampling factors, plus
+    /// the shared upsampler scratch space. ~2.6 MiB at 16384×16384 4:2:0
+    /// — small against the output, but past the retained ceiling for
+    /// near-cap frames without it. `0` for non-JPEG inputs / no SOF.
+    jpeg_scratch_bytes: u64,
     /// Header metadata the JPEG decoder copies out of APP segments while
     /// `into_decoder()` constructs it (APP1 Exif/XMP/Extended-XMP payloads
     /// — Extended-XMP also reassembled into a second Vec — APP2
@@ -297,7 +307,7 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
     }
     #[derive(Clone, Copy)]
     enum ScanOutcome {
-        Found(bool),
+        Found { ascii: bool, utf8: bool },
         Ended,
         Truncated,
     }
@@ -322,8 +332,14 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
         }};
     }
     macro_rules! scan_to_nul {
-        ($check_ascii:expr) => {{
+        ($check_ascii:expr, $check_utf8:expr) => {{
             let mut ascii = true;
+            // Incremental UTF-8 validation state: bytes of a multi-byte
+            // sequence split across chunk boundaries are carried in
+            // `utf8_pending` (at most a few bytes) and re-validated with
+            // the next chunk's bytes.
+            let mut utf8_pending: Vec<u8> = Vec::new();
+            let mut utf8_ok = true;
             let mut outcome = ScanOutcome::Ended;
             loop {
                 if remaining == 0 {
@@ -337,9 +353,35 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
                     break;
                 }
                 remaining -= want as u64;
-                if let Some(pos) = buf[..want].iter().position(|&b| b == 0) {
-                    if $check_ascii {
-                        ascii = buf[..pos].iter().all(|&b| b < 128);
+                let nul_pos = buf[..want].iter().position(|&b| b == 0);
+                let segment_len = nul_pos.unwrap_or(want);
+                // Accumulate across chunks: a non-ASCII byte in an
+                // EARLIER chunk must not be overwritten by a clean final
+                // chunk (the old per-chunk assignment classified a
+                // >8 KiB language tag with an early non-ASCII byte as
+                // ASCII and charged the chunk as valid text).
+                if $check_ascii {
+                    ascii &= buf[..segment_len].iter().all(|&b| b < 128);
+                }
+                if $check_utf8 && utf8_ok {
+                    utf8_pending.extend_from_slice(&buf[..segment_len]);
+                    match std::str::from_utf8(&utf8_pending) {
+                        Ok(_) => utf8_pending.clear(),
+                        Err(e) if e.error_len().is_none() => {
+                            // Incomplete sequence at the end (possibly
+                            // completed by the next chunk): keep only
+                            // the unvalidated tail.
+                            let valid_up_to = e.valid_up_to();
+                            utf8_pending.drain(..valid_up_to);
+                        }
+                        Err(_) => utf8_ok = false,
+                    }
+                }
+                if let Some(pos) = nul_pos {
+                    // An incomplete multi-byte sequence right before the
+                    // NUL is invalid UTF-8 (the NUL cannot complete it).
+                    if $check_utf8 && !utf8_pending.is_empty() {
+                        utf8_ok = false;
                     }
                     let extra = (want - pos - 1) as i64;
                     if extra > 0 {
@@ -349,7 +391,10 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
                         }
                         remaining += extra as u64;
                     }
-                    outcome = ScanOutcome::Found(ascii);
+                    outcome = ScanOutcome::Found {
+                        ascii,
+                        utf8: utf8_ok,
+                    };
                     break;
                 }
             }
@@ -403,17 +448,51 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
                     }
                 }
             }
-            match scan_to_nul!(true) {
-                ScanOutcome::Found(true) => {}
-                ScanOutcome::Found(false) => return PngTextValidity::Invalid,
+            match scan_to_nul!(true, false) {
+                ScanOutcome::Found { ascii: true, .. } => {}
+                ScanOutcome::Found { .. } => return PngTextValidity::Invalid,
                 ScanOutcome::Ended => return PngTextValidity::Invalid,
                 ScanOutcome::Truncated => return PngTextValidity::Unknown,
             }
-            match scan_to_nul!(false) {
-                ScanOutcome::Found(_) => PngTextValidity::Valid,
-                ScanOutcome::Ended => PngTextValidity::Invalid,
-                ScanOutcome::Truncated => PngTextValidity::Unknown,
+            // The translated keyword must be valid UTF-8 (png rejects
+            // the chunk benignly otherwise), whether or not the text
+            // that follows is compressed.
+            match scan_to_nul!(false, true) {
+                ScanOutcome::Found { utf8: true, .. } => {}
+                ScanOutcome::Found { .. } => return PngTextValidity::Invalid,
+                ScanOutcome::Ended => return PngTextValidity::Invalid,
+                ScanOutcome::Truncated => return PngTextValidity::Unknown,
             }
+            if flag == 0 {
+                // Uncompressed text must be valid UTF-8 as a whole
+                // (multi-byte sequences may split across the 8 KiB
+                // read chunks: carry the incomplete tail).
+                let mut pending: Vec<u8> = Vec::new();
+                let mut utf8_ok = true;
+                while remaining > 0 {
+                    let want = remaining.min(8192) as usize;
+                    let mut buf = [0u8; 8192];
+                    if reader.read_exact(&mut buf[..want]).is_err() {
+                        return PngTextValidity::Unknown;
+                    }
+                    remaining -= want as u64;
+                    if utf8_ok {
+                        pending.extend_from_slice(&buf[..want]);
+                        match std::str::from_utf8(&pending) {
+                            Ok(_) => pending.clear(),
+                            Err(e) if e.error_len().is_none() => {
+                                let valid_up_to = e.valid_up_to();
+                                pending.drain(..valid_up_to);
+                            }
+                            Err(_) => utf8_ok = false,
+                        }
+                    }
+                }
+                if !utf8_ok || !pending.is_empty() {
+                    return PngTextValidity::Invalid;
+                }
+            }
+            PngTextValidity::Valid
         }
         _ => PngTextValidity::Valid,
     }
@@ -961,6 +1040,7 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             out.is_jpeg = true;
             let jpeg = jpeg_prescan(reader, start);
             out.jpeg_coeff_bytes = jpeg.coeff_bytes;
+            out.jpeg_scratch_bytes = jpeg.scratch_bytes;
             out.jpeg_header_metadata_bytes = jpeg.header_metadata_bytes;
         } else {
             // No magic for TGA: a strict header parse decides whether the
@@ -1565,9 +1645,12 @@ struct JpegPrescanInfo {
     orientation: u8,
     /// SOF component count of the dims frame (0 when no SOF was
     /// recorded): the colour type's bytes-per-pixel basis for the
-    /// inspect precheck (1 = grayscale L8, 3 = RGB8, 4 = RGBA/CMYK).
+    /// inspect precheck (1 = grayscale L8, anything else = RGB8).
     num_components: usize,
     coeff_bytes: u64,
+    /// zune per-component scratch buffers (see `jpeg_scratch_bytes` on
+    /// `WebpPrescan`): 0 when no valid SOF was recorded.
+    scratch_bytes: u64,
     header_metadata_bytes: u64,
 }
 
@@ -1609,6 +1692,83 @@ fn progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> u64 {
         }
     }
     total
+}
+
+/// Per-component zune-jpeg scratch retained through decode, mirroring
+/// `Components::setup_upsample_scanline` + the per-scan `raw_coeff`
+/// allocation + the shared upsampler scratch space (all `i16`):
+/// - `raw_coeff`: `width_stride * vs * 8` samples — one MCU row of
+///   decoded coefficients per component (allocated for every frame);
+/// - `row` / `row_up`: `width_stride * vs` samples each (previous-row
+///   carry for vertical upsampling boundaries);
+/// - `first_row_upsample_dest`: `vs * width_stride * ratio` samples;
+/// - `upsample_dest`: `width_stride * ratio * fix * 8` samples, where
+///   `fix` is zune's ×2 correction for non-luma components subsampled
+///   against a 2×-sampled luma;
+/// the last four exist only when the frame is subsampled (`set_upsampling`
+/// returns early for 1×1-everywhere frames). `width_stride` is zune's:
+/// `hs * ceil(w / (8*h_max)) * 8`; `ratio` is the component's upsample
+/// factor `(h_max/hs) * (v_max/vs)`. The shared scratch space is
+/// `max(width_stride) * 8` samples for interleaved frames. A zero
+/// sampling nibble is malformed: fail closed at the cap.
+fn jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)]) -> u64 {
+    if sampling.is_empty() {
+        return 0;
+    }
+    let h_max = sampling.iter().map(|c| c.0).max().unwrap_or(0);
+    let v_max = sampling.iter().map(|c| c.1).max().unwrap_or(0);
+    if h_max == 0 || v_max == 0 {
+        return MAX_DECODE_BYTES;
+    }
+    let mcus_x = u64::from(w).div_ceil(8 * u64::from(h_max));
+    let interleaved = h_max != 1 || v_max != 1;
+    // zune's annoying-bug correction trigger: luma (first component)
+    // sampled 2× in either direction.
+    let luma_gt_1 = sampling[0].0 == 2 || sampling[0].1 == 2;
+    let mut total = 0u64;
+    let mut max_stride = 0u64;
+    for (idx, &(hs, vs)) in sampling.iter().enumerate() {
+        if hs == 0 || vs == 0 {
+            return MAX_DECODE_BYTES;
+        }
+        let width_stride = u64::from(hs).saturating_mul(mcus_x).saturating_mul(8);
+        max_stride = max_stride.max(width_stride);
+        let (hs, vs) = (u64::from(hs), u64::from(vs));
+        // raw_coeff: one MCU row of i16 coefficients.
+        total = total.saturating_add(width_stride.saturating_mul(vs).saturating_mul(8 * 2));
+        if interleaved {
+            let ratio = (u64::from(h_max) / hs).saturating_mul(u64::from(v_max) / vs);
+            let fix = if idx > 0 && luma_gt_1 && (hs != 1 || vs != 1) {
+                2
+            } else {
+                1
+            };
+            // row + row_up (previous-row carry).
+            total = total.saturating_add(width_stride.saturating_mul(vs).saturating_mul(2 * 2));
+            // first_row_upsample_dest.
+            total = total.saturating_add(
+                width_stride
+                    .saturating_mul(vs)
+                    .saturating_mul(ratio)
+                    .saturating_mul(2),
+            );
+            // upsample_dest.
+            total = total.saturating_add(
+                width_stride
+                    .saturating_mul(ratio)
+                    .saturating_mul(fix)
+                    .saturating_mul(8 * 2),
+            );
+        }
+        if total >= MAX_DECODE_BYTES {
+            return MAX_DECODE_BYTES;
+        }
+    }
+    if interleaved {
+        // Shared upsampler scratch space (one buffer, widest stride).
+        total = total.saturating_add(max_stride.saturating_mul(8 * 2));
+    }
+    total.min(MAX_DECODE_BYTES)
 }
 
 /// Entropy-coded scan-data skip after an SOS payload: advances to the
@@ -1776,6 +1936,11 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         // A malformed or duplicate SOF0/1/2 (zune rejects it): sticky —
         // no dims are recorded from it or any later SOF.
         sof_rejected: bool,
+        // EOI before the first SOS, or a DAC (0xCC) / DNL (0xDC) marker:
+        // zune's header decode errors on all three ("Premature End of
+        // image" / "Parsing of the following header is not supported"),
+        // so no dims from this walk may be trusted/answered.
+        header_rejected: bool,
         // Retained-entry counts for zune's per-segment Vec pushes
         // (ICC chunks, gain-map infos, Extended-XMP segments): their
         // outer Vecs grow by doubling, charged capacity-bound at the
@@ -1871,8 +2036,19 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             };
             match marker {
                 0xD9 => {
+                    // EOI before any SOS: zune's header decode fails
+                    // ("Premature End of image") — the recorded SOF dims
+                    // must not be answered from the prescan.
+                    if !acc.saw_sos {
+                        acc.header_rejected = true;
+                    }
                     acc.finished = true;
                     break;
+                }
+                0xCC | 0xDC => {
+                    // DAC/DNL: zune errors in header decode instead of
+                    // length-skipping them like unknown markers.
+                    acc.header_rejected = true;
                 }
                 0xDA => {
                     // First-scan component count (SOS payload byte 0):
@@ -2057,6 +2233,7 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                                 acc.info.coeff_bytes =
                                     progressive_coeff_bytes(width, height, &sampling);
                             }
+                            acc.info.scratch_bytes = jpeg_scratch_bytes(width, &sampling);
                             acc.sof_sampling = sampling;
                             acc.sof_marker = Some(marker);
                             acc.sof_num_components = num_components;
@@ -2102,7 +2279,7 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             .header_metadata_bytes
             .saturating_add(png_capacity_bound(entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
     }
-    if acc.sof_rejected {
+    if acc.sof_rejected || acc.header_rejected {
         info.dims = None;
         info.num_components = 0;
     } else {
@@ -2325,6 +2502,11 @@ fn check_decoder_limits<D: ImageDecoder>(
             // without this charge a near-cap 12000^2 progressive JPEG
             // peaks hundreds of MiB past the supposed ceiling.
             retained_peak = retained_peak.saturating_add(prescan.jpeg_coeff_bytes);
+            // zune's per-component scratch (`raw_coeff` MCU row, `row`/
+            // `row_up` carry, `first_row_upsample_dest`, `upsample_dest`
+            // and the shared upsampler scratch) is allocated alongside
+            // the coefficient blocks and output through decode.
+            retained_peak = retained_peak.saturating_add(prescan.jpeg_scratch_bytes);
         }
         retained_peak = retained_peak
             .saturating_add(prescan.png_ancillary_bound)
@@ -2504,16 +2686,17 @@ pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
     let jpeg_info = jpeg_prescan(&mut reader, start);
     if let Some((w, h)) = jpeg_info.dims {
         // Colour-type-aware bound: the SOF component count is the
-        // output bytes-per-pixel basis (1 = grayscale, 2 = LA, 3 = RGB,
-        // anything else at the 4 B/px ceiling). A flat x4 precheck
-        // rejected valid 16384x16384 grayscale JPEGs whose real peak
-        // (~320 MiB) fits the budget; `check_decoder_limits` still
-        // models the exact retained total after construction.
+        // output bytes-per-pixel basis as the `image` crate reports it
+        // (`ColorType::from_jpeg` over zune's output colorspace): a
+        // 1-component frame is L8 (1 B/px) and every other component
+        // count — 2 and 4 components included — decodes to Rgb8
+        // (3 B/px), NOT 2 or 4 B/px. A flat x4 precheck rejected valid
+        // 16384x16384 grayscale JPEGs whose real peak (~320 MiB) fits
+        // the budget; `check_decoder_limits` still models the exact
+        // retained total after construction.
         let bytes_per_pixel: u64 = match jpeg_info.num_components {
             1 => 1,
-            2 => 2,
-            3 => 3,
-            _ => 4,
+            _ => 3,
         };
         let over = w == 0
             || h == 0

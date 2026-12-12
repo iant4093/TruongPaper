@@ -493,6 +493,10 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
 
   const syncBtnRef = useRef<HTMLButtonElement>(null);
   const syncHadFocusRef = useRef(false);
+  // WKWebView mouse presses never focus the Refresh button, so a pointerdown
+  // inside it mints this record (like the Downloads tracker): runSync ORs it
+  // with the activeElement test instead of stranding the settle on <body>.
+  const syncPointerHadFocusRef = useRef(false);
   const syncAwayRef = useRef(false);
   const syncInFlightRef = useRef(false);
   const loadRetryHadFocusRef = useRef(false);
@@ -506,7 +510,14 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     const insideSyncBtn = (target: EventTarget | null) =>
       !!syncBtnRef.current && target instanceof Node && syncBtnRef.current.contains(target);
     const onAway = (event: Event) => {
-      if (!insideRetryBlock(event.target)) loadRetryHadFocusRef.current = false;
+      // A PRESS inside the load-retry block mints its had-focus record: a
+      // WKWebView mouse click never focuses the Retry button, so the click
+      // handlers' activeElement test alone would strand focus on <body>
+      // when the block unmounts (mirrors the Downloads tracker at :158).
+      if (event.type === 'pointerdown' && insideRetryBlock(event.target)) loadRetryHadFocusRef.current = true;
+      else if (!insideRetryBlock(event.target)) loadRetryHadFocusRef.current = false;
+      if (event.type === 'pointerdown' && insideSyncBtn(event.target)) syncPointerHadFocusRef.current = true;
+      else if (!insideSyncBtn(event.target)) syncPointerHadFocusRef.current = false;
       if (syncInFlightRef.current && !insideSyncBtn(event.target)) syncAwayRef.current = true;
     };
     const onScrollKey = (event: Event) => {
@@ -515,6 +526,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
         && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
       if (document.activeElement !== document.body && event.target !== document.body) return;
       loadRetryHadFocusRef.current = false;
+      syncPointerHadFocusRef.current = false;
       if (syncInFlightRef.current) syncAwayRef.current = true;
     };
     document.addEventListener('pointerdown', onAway, true);
@@ -539,7 +551,12 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     if (sharedSyncing) return;
     // Had-focus at initiation: only a refresh started from its own focused
     // button may reclaim focus on settle (the disable drops it to <body>).
-    syncHadFocusRef.current = !!syncBtnRef.current && document.activeElement === syncBtnRef.current;
+    // A WKWebView mouse Refresh never focuses the button, so the
+    // pointerdown-inside record minted above counts too; consume it here so
+    // a press that never clicked cannot mint a later sync.
+    const pointerMinted = syncPointerHadFocusRef.current;
+    syncPointerHadFocusRef.current = false;
+    syncHadFocusRef.current = pointerMinted || (!!syncBtnRef.current && document.activeElement === syncBtnRef.current);
     syncAwayRef.current = false;
     syncInFlightRef.current = true;
     setSyncing(true);
@@ -654,7 +671,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
           <input ref={searchRef} type="search" aria-label="Search Workshop library" value={query}
             onChange={(e) => setQuery(e.target.value)} placeholder="Search title, tags or Workshop ID…" />
         </label>
-        <button type="button" ref={syncBtnRef} className="button" disabled={syncing} onClick={() => void runSync()}>
+        <button type="button" ref={syncBtnRef} className="button" disabled={syncing} onPointerDown={() => { syncPointerHadFocusRef.current = true; }} onClick={() => void runSync()}>
           <RefreshCw size={14} /> {syncing ? 'Refreshing…' : 'Refresh library'}
         </button>
       </div>
@@ -662,7 +679,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       {loadFailed && workshopCount > 0 && (
         <div role="alert" className="offline-notice" style={{ marginBottom: 12 }} data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
           <span>Could not refresh your installed wallpapers — showing the last loaded list.</span>
-          <button type="button" className="button" onClick={(event) => { loadRetryHadFocusRef.current = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; void refreshAll().catch(() => {}); }}>Retry</button>
+          <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { loadRetryHadFocusRef.current = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; void refreshAll().catch(() => {}); }}>Retry</button>
         </div>
       )}
       <VirtualGrid items={items} getKey={(w) => w.wallpaperId} label="Installed Workshop wallpapers"
@@ -691,7 +708,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             <button type="button" className="button button-primary" onClick={onBrowse}>Browse Discover</button>
             {/* Single Retry: with a stale list the banner above already carries
                 it, so the empty state only retries when there is no banner. */}
-            {loadFailed && workshopCount === 0 && <button type="button" className="button" onClick={(event) => { loadRetryHadFocusRef.current = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; void refreshAll().catch(() => {}); }}>Retry</button>}
+            {loadFailed && workshopCount === 0 && <button type="button" className="button" onPointerDown={() => { loadRetryHadFocusRef.current = true; }} onClick={(event) => { loadRetryHadFocusRef.current = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current; void refreshAll().catch(() => {}); }}>Retry</button>}
           </div>
         </div>
       )}

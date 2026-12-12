@@ -242,11 +242,18 @@ fn lexeme_to_i128(lexeme: &str) -> Option<i128> {
 /// `top_level_object_members` in truongpaper-we-formats).
 fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
     let bytes = json.as_bytes();
-    let skip_ws = |mut i: usize| {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+    // Separator whitespace: ASCII whitespace plus a stray U+FEFF BOM
+    // (EF BB BF) — a BOM in any separator position (leading, after a
+    // comma/colon, before the closing brace) used to fail the whole
+    // span extraction and with it the salvage parse.
+    let skip_ws = |mut i: usize| loop {
+        if i + 3 <= bytes.len() && bytes[i..i + 3] == [0xEF, 0xBB, 0xBF] {
+            i += 3;
+        } else if i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
+        } else {
+            return i;
         }
-        i
     };
     let scan_string = |start: usize| -> Option<usize> {
         let mut i = start + 1;
@@ -265,9 +272,17 @@ fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
         None
     };
     let trailing_is_whitespace = |from: usize| {
-        bytes[from..]
-            .iter()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        let mut i = from;
+        while i < bytes.len() {
+            if i + 3 <= bytes.len() && bytes[i..i + 3] == [0xEF, 0xBB, 0xBF] {
+                i += 3;
+            } else if matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+        true
     };
     let mut i = skip_ws(0);
     if bytes.get(i) != Some(&b'{') {
@@ -1021,6 +1036,22 @@ mod tests {
     fn parses_bom_prefixed_documents() {
         let v = Value::parse("\u{FEFF}{\"a\":1}").unwrap();
         assert_eq!(v.get("a").and_then(Value::as_i64), Some(1));
+    }
+
+    #[test]
+    fn round29_span_extraction_skips_bom_separators() {
+        // BOM in separator positions (leading / after comma / after
+        // colon) is whitespace to the span extractor, not a failure.
+        for (src, expected) in [
+            ("\u{FEFF}{\"a\":1,\"b\":2}", 2),
+            ("{\"a\":1,\u{FEFF}\"b\":2}", 2),
+            ("{\"a\":\u{FEFF}1,\"b\":2}", 2),
+            ("{\"a\":1}\u{FEFF}", 1),
+        ] {
+            let members =
+                top_level_object_members(src).unwrap_or_else(|| panic!("spans for {src:?}"));
+            assert_eq!(members.len(), expected, "{src:?} -> {members:?}");
+        }
     }
 
     #[test]

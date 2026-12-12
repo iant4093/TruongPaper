@@ -383,8 +383,23 @@ impl Timeline {
             // Non-finite frame: freeze at the currently shown/frozen frame
             // (consistent with `pause()`'s fallback), not a reset to 0.
             s.frozen
+        } else if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0 {
+            // Never sampled and never frozen: leaving `frozen` unset made
+            // the next paused sample read frame 0 (midnight). Fall back
+            // to the current system wall clock exactly like `pause()`'s
+            // never-shown branch, so the invalid set holds *now*.
+            let len64 = self.length.max(f32::EPSILON) as f64;
+            let secs = system_time_of_day_seconds() as f64;
+            let frame64 = (secs / 86_400.0 * len64).clamp(0.0, len64);
+            Some(
+                ((frame64 / self.fps as f64).clamp(0.0, len64 / self.fps as f64))
+                    .clamp(0.0, f32::MAX as f64) as f32,
+            )
         } else {
-            None
+            // Other modes freeze at the recorded offset like `pause()`
+            // (0 when never sampled), instead of leaving `frozen` unset
+            // for the next sample to read as frame 0 through a stale path.
+            Some(s.offset)
         };
         s.offset = s.frozen.unwrap_or(0.0);
         // Invalidate any stale wall-clock frame from an earlier TimeOfDay
@@ -895,6 +910,20 @@ mod tests {
         // Noon is halfway through the day: frame 50 regardless of elapsed seconds.
         let v = t.sample_at(9999.0, None, Some(43_200.0));
         assert!((v[0] - 50.0).abs() < 1e-3, "{v:?}");
+    }
+
+    #[test]
+    fn round29_nonfinite_set_frame_never_sampled_falls_back_to_wall_clock() {
+        // Never sampled + non-finite set: the paused sample must not
+        // read frame 0 (midnight via a `None` frozen); it falls back
+        // to the current wall clock like `pause()`'s never-shown path.
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 100, "value": 100 } ],
+            "options": { "fps": 10, "length": 100, "mode": "timeofday" } }"#,
+        );
+        t.set_frame(f32::NAN);
+        let held = t.frame_at_wall(0.0, Some(0.0));
+        assert!(held > 0.0, "paused wall-clock fallback held {held}");
     }
 
     #[test]

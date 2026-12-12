@@ -179,6 +179,11 @@ export const AllWallpapersView: React.FC<{
   const favoriteAwayRef = useRef<Map<string, boolean>>(new Map());
   const favoriteInFlightRef = useRef<Set<string>>(new Set());
   const favoriteCardElRef = useRef<Map<string, Element | null>>(new Map());
+  // Per-wallpaper favorite flight generation: a settle whose deferred rAF
+  // cleanup is still pending must not delete a NEWER flight's records (or
+  // reclaim focus for it) when its frame finally runs.
+  const favoriteSeqRef = useRef(0);
+  const favoriteFlightSeqByIdRef = useRef(new Map<string, number>());
   // Latest pointerdown-inside-card per wallpaper id (root pointer capture
   // below): a WKWebView star click never focuses, so at favorite initiation
   // activeElement may be <body> (or an unrelated earlier focus) and only
@@ -288,6 +293,13 @@ export const AllWallpapersView: React.FC<{
   // capture below): the transition recovery may only reclaim focus lost
   // from a download card, never steal it back from wherever the user went.
   const downloadCardHadFocusRef = useRef(false);
+  // Settle-time snapshot for recoverDownloadFocus's deferred frame: minted
+  // when a settle schedules its recovery and cleared by any away move after
+  // that scheduling (the flight itself is already ended by then, so such a
+  // move never reaches the per-id away map). Focusin is exempt — a
+  // focusin+blur is how a disable-drop is experienced/simulated, per the
+  // tracker note below; pointer/wheel/touch/scroll/keyboard moves clear it.
+  const downloadSettleHadFocusRef = useRef(false);
   // The download card that last held focus (by workshop id): the
   // prev-downloads settle recovery below consults the SETTLING download's
   // per-id away record and this focus identity, not the global had-focus
@@ -314,7 +326,12 @@ export const AllWallpapersView: React.FC<{
     const insideDownloadCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
     const clearIfOutside = (event: Event) => {
-      if (!insideDownloadCard(event.target)) { downloadCardHadFocusRef.current = false; focusedDownloadIdRef.current = null; return; }
+      if (!insideDownloadCard(event.target)) {
+        downloadCardHadFocusRef.current = false;
+        focusedDownloadIdRef.current = null;
+        if (event.type !== 'focusin') downloadSettleHadFocusRef.current = false;
+        return;
+      }
       // Returning to the card via a POINTERDOWN inside it (a mouse press
       // on a non-focusable part, or a WKWebView button click that never
       // focuses) fires no focusin: re-establish the had-focus/focused-id
@@ -470,7 +487,20 @@ export const AllWallpapersView: React.FC<{
     // clears the record. A pointer/wheel away during THIS flight (per-id
     // record) cancels; another flight's away/initiation must not pair here.
     if (!hadFocusAtInitiation) return;
+    // Re-establish the records at SETTLE time (the initiation capture is the
+    // snapshot): a focusin-outside + blur before the settle is how a
+    // disable-drop is experienced/simulated and must not cancel recovery,
+    // while pointer/wheel away before the settle is already in the per-id
+    // away map below. Away trackers clear the settle record again on any
+    // move AFTER this scheduling, which is what the frame-time recheck
+    // distinguishes.
+    downloadCardHadFocusRef.current = true;
+    downloadSettleHadFocusRef.current = true;
     requestAnimationFrame(() => {
+      // Recheck the had-focus record AT FRAME TIME: call sites end the flight
+      // right after scheduling, so an away move before this frame no longer
+      // lands in the per-id away map — it only clears the settle record.
+      if (!downloadSettleHadFocusRef.current) return;
       if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) return;
       // Same focused-id / other-in-flight guard as the transition effect
       // above: this flight's settle for card A must not steal focus while
@@ -530,21 +560,31 @@ export const AllWallpapersView: React.FC<{
     // before a remount) disables the duplicate instead of re-cancelling.
     if (isDownloadCancelling(workshopId)) return;
     const hadFocusAtInitiation = downloadCardHadFocusRef.current;
-    beginDownloadFlight(workshopId);
+    // A retry flight for this download may already be tracked in this view:
+    // the cancel shares that flight record, so beginning a fresh one here
+    // must not erase its recorded away state.
+    const retryFlightShared = downloadInFlightRef.current.has(workshopId) && isDownloadRetrying(workshopId);
+    if (!retryFlightShared) beginDownloadFlight(workshopId);
     markDownloadCancelling(workshopId);
+    // The cancel ack must not end a flight a still-pending retry owns: away
+    // moves after the ack would stop being recorded, and the retry settle
+    // would then steal focus back. The retry's own settle ends the flight.
+    const endFlightUnlessRetrying = () => {
+      if (!isDownloadRetrying(workshopId)) endDownloadFlight(workshopId);
+    };
     cancelWorkshopDownload(workshopId)
       .then((found) => {
-        if (found) { endDownloadFlight(workshopId); return; }
+        if (found) { endFlightUnlessRetrying(); return; }
         clearDownloadCancelling(workshopId);
         toast.info('That download is not running yet. Try again in a moment.');
         recoverDownloadFocus(hadFocusAtInitiation, workshopId);
-        endDownloadFlight(workshopId);
+        endFlightUnlessRetrying();
       })
       .catch((e) => {
         clearDownloadCancelling(workshopId);
         toast.error(e, 'Could not cancel the download');
         recoverDownloadFocus(hadFocusAtInitiation, workshopId);
-        endDownloadFlight(workshopId);
+        endFlightUnlessRetrying();
       });
   }, [cancelWorkshopDownload, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight]);
   // Shared with the Workshop view's Downloads list (one registry keyed by
@@ -617,7 +657,12 @@ export const AllWallpapersView: React.FC<{
     favoriteAwayRef.current.delete(id);
     favoriteInFlightRef.current.add(id);
     favoriteCardElRef.current.set(id, cardEl);
+    const flightSeq = ++favoriteSeqRef.current;
+    favoriteFlightSeqByIdRef.current.set(id, flightSeq);
     const settleCleanup = () => {
+      // A newer flight for this wallpaper owns the in-flight records now.
+      if (favoriteFlightSeqByIdRef.current.get(id) !== flightSeq) return;
+      favoriteFlightSeqByIdRef.current.delete(id);
       favoriteInFlightRef.current.delete(id);
       favoriteCardElRef.current.delete(id);
       // The away entry intentionally survives until the next initiation for
@@ -626,7 +671,6 @@ export const AllWallpapersView: React.FC<{
     };
     return setWallpaperFavorite(id, next).then(
       () => {
-        settleCleanup();
         toast.success(next ? 'Added to favorites' : 'Removed from favorites');
         // Un-starring under the Favorites filter unmounts the focused card: move
         // focus to the search box instead of dropping it on <body> — but only
@@ -637,21 +681,35 @@ export const AllWallpapersView: React.FC<{
         // refocus wins when the card survives; away-aware (per-wallpaper
         // tracking above) so a click/scroll away during the flight is respected.
         if (hadFocusAtInitiation && !next && filterRef.current === 'favorites') {
+          // Delay the in-flight cleanup until after this frame's away check:
+          // removing the id now would stop the tracker from recording an
+          // away move between settle and frame, and this recovery would
+          // steal focus back. A superseded flight's frame does nothing.
           requestAnimationFrame(() => {
-            if (document.activeElement === document.body && !favoriteAwayRef.current.get(id)) searchRef.current?.focus();
+            if (favoriteFlightSeqByIdRef.current.get(id) !== flightSeq) return;
+            const away = favoriteAwayRef.current.get(id);
+            settleCleanup();
+            if (document.activeElement === document.body && !away) searchRef.current?.focus();
           });
+        } else {
+          settleCleanup();
         }
       },
       (err) => {
-        settleCleanup();
         toast.error(err, 'Could not update favorites');
         // If the failed update cost the card its focus, land on search, not
         // <body> — deferred for the same card-first/away reasons as above,
-        // and only when focus was in a card at initiation.
+        // and only when focus was in a card at initiation. Cleanup is
+        // likewise deferred until after the frame's away check (above).
         if (hadFocusAtInitiation) {
           requestAnimationFrame(() => {
-            if (document.activeElement === document.body && !favoriteAwayRef.current.get(id)) searchRef.current?.focus();
+            if (favoriteFlightSeqByIdRef.current.get(id) !== flightSeq) return;
+            const away = favoriteAwayRef.current.get(id);
+            settleCleanup();
+            if (document.activeElement === document.body && !away) searchRef.current?.focus();
           });
+        } else {
+          settleCleanup();
         }
       },
     );
@@ -993,7 +1051,17 @@ export const AllWallpapersView: React.FC<{
                   // Success takes the offline notice (and this focused button) down:
                   // don't leave focus stranded on <body> — unless the user
                   // deliberately moved away during the flight (away tracking).
+                  // Re-establish the record at settle time from the captured
+                  // initiation snapshot (a focusin-outside + blur before the
+                  // settle is the disable-drop simulation); away trackers
+                  // clear it again on any move after this scheduling.
+                  if (hadFocus) offlineRetryHadFocusRef.current = true;
                   if (hadFocus) requestAnimationFrame(() => {
+                    // Recheck the had-focus record at frame time: the flight
+                    // flag was cleared above, so a post-settle outside
+                    // pointerdown/focusin only clears this ref (the away
+                    // flag, gated on the flight, never sees it).
+                    if (!offlineRetryHadFocusRef.current) return;
                     if (document.activeElement === document.body && !offlineRetryAwayRef.current) searchRef.current?.focus();
                   });
                 });

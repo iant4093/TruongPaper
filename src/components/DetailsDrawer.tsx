@@ -322,6 +322,12 @@ export const DetailsDrawer: React.FC<{
   const removingRenderRef = useRef(false);
   removingRenderRef.current = removing;
   const removeOutcomeRef = useRef<'cancel' | 'failure' | 'success' | null>(null);
+  // WKWebView mouse Remove: the click does not focus Remove, so focus
+  // stays on Favorite/Apply — whose disable (removing) then drops it to
+  // <body> (Favorite's blur also clears its had-focus record). Captured
+  // AT REMOVE START (pre-disable): on a cancel/failure settle with focus
+  // stranded on <body>, refocus this element instead of stranding.
+  const removePreFocusRef = useRef<HTMLElement | null>(null);
   const removeModalSuppressedRef = useRef(false);
   const prevRemovingRef = useRef(false);
   useEffect(() => {
@@ -340,17 +346,33 @@ export const DetailsDrawer: React.FC<{
     if (!due) return;
     const outcome = removeOutcomeRef.current;
     removeOutcomeRef.current = null;
-    if (document.activeElement !== document.body) { removeHadFocusRef.current = false; removeAwayRef.current = false; return; }
+    if (document.activeElement !== document.body) { removeHadFocusRef.current = false; removeAwayRef.current = false; removePreFocusRef.current = null; return; }
     // Away-aware: a click/scroll away during the remove flight cancels the
     // refocus (success included — App's drawer-close restore owns that path).
-    if (removeAwayRef.current) { removeAwayRef.current = false; removeHadFocusRef.current = false; return; }
+    if (removeAwayRef.current) { removeAwayRef.current = false; removeHadFocusRef.current = false; removePreFocusRef.current = null; return; }
     if (outcome === 'success') {
       removeHadFocusRef.current = false;
+      removePreFocusRef.current = null;
       (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
       return;
     }
-    if (!removeHadFocusRef.current) return;
+    if (!removeHadFocusRef.current) {
+      // WKWebView mouse Remove: focus was on Favorite/Apply at remove
+      // start (captured pre-disable) and Remove's own record never fired.
+      // Refocus the captured element when it is still usable for THIS
+      // wallpaper; fall back to Close/heading rather than stranding on
+      // <body> when it unmounted or is still disabled.
+      const restoreEl = removePreFocusRef.current;
+      removePreFocusRef.current = null;
+      if (!restoreEl) return;
+      const ctx = removeContextRef.current;
+      if (ctx && ctx.wallpaperId !== (selected?.wallpaperId ?? '')) return;
+      if (restoreEl.isConnected && !(restoreEl as HTMLButtonElement).disabled) { restoreEl.focus(); return; }
+      (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
+      return;
+    }
     removeHadFocusRef.current = false;
+    removePreFocusRef.current = null;
     // Keyed settle: selection changed mid-flight — drop instead of focusing
     // the new wallpaper's Remove button.
     const ctx = removeContextRef.current;
@@ -397,6 +419,15 @@ export const DetailsDrawer: React.FC<{
     // Shared removing registry: this card's star (and any other surface's
     // remove for the same wallpaper) must see the removal in flight.
     if (!beginWallpaperRemoving(capturedWallpaperId)) return;
+    // Capture the WKWebView mouse-Remove focus holder (Favorite/Apply)
+    // BEFORE the removing disable drops it to <body> (see the settle
+    // effect's removePreFocusRef branch).
+    {
+      const activeAtStart = document.activeElement;
+      removePreFocusRef.current = (activeAtStart === favoriteBtnRef.current || activeAtStart === applyBtnRef.current)
+        ? activeAtStart as HTMLElement
+        : null;
+    }
     removeContextRef.current = { wallpaperId: capturedWallpaperId };
     removeAwayRef.current = false;
     removingRef.current = true;

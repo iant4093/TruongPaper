@@ -449,11 +449,15 @@ struct DepthTarget {
     texture: wgpu::Texture,
     width: u32,
     height: u32,
-    /// Whether this target's bytes were charged against `depth_budget`
-    /// (extra lazy allocations) as opposed to the pre-created scene-size
-    /// target the renderer charged itself at load. Eviction refunds only
-    /// charged targets — refunding the adopted initial target inflated
-    /// the budget by bytes it never took.
+    /// Whether this target's bytes are charged in `depth_live_charges`
+    /// (the total the renderer syncs into its aggregate FBO budget).
+    /// The pre-created scene-size target is charged from creation (in
+    /// the external accounting `depth_live_charges` represents), so
+    /// adoption under a real colour key keeps the charge and eviction
+    /// refunds it through the sync delta — previously the adopted
+    /// target kept `charged = false`, its external charge was stranded
+    /// on eviction, and the replacement target charged the same bytes
+    /// again.
     charged: bool,
 }
 
@@ -664,11 +668,18 @@ impl ModelResources {
         // Key 0 = the pre-created scene-size target, adopted by the first real colour
         // target of that size in `depth_for`.
         let initial_key: DepthKey = (0, initial_depth_size.0, initial_depth_size.1);
-        depth_cache.targets.insert(
-            initial_key,
-            Self::create_depth(device, width, height, false),
-        );
+        depth_cache
+            .targets
+            .insert(initial_key, Self::create_depth(device, width, height, true));
         depth_cache.order.push(initial_key);
+        // The pre-created target's bytes are live charges from the
+        // start: the renderer folds them into its aggregate budget via
+        // `sync_model_depth_charges` (instead of a separate manual
+        // deduction at creation), and eviction of the adopted target
+        // refunds through the same delta.
+        let initial_depth_bytes = u64::from(initial_depth_size.0)
+            .saturating_mul(u64::from(initial_depth_size.1))
+            .saturating_mul(4);
         Self {
             bgl,
             sampler,
@@ -677,7 +688,7 @@ impl ModelResources {
             initial_depth_size,
             depth_cache: RefCell::new(depth_cache),
             depth_budget: RefCell::new(u64::MAX),
-            depth_live_charges: RefCell::new(0),
+            depth_live_charges: RefCell::new(initial_depth_bytes),
             mesh_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -849,9 +860,12 @@ impl ModelResources {
                 let evicted = cache.order.remove(at);
                 let was_charged = cache.targets.remove(&evicted).is_some_and(|t| t.charged);
                 cache.cleared.remove(&evicted);
-                // Only internally charged targets refund the budget (and
-                // the live-charge total): the adopted pre-created target
-                // was charged by the renderer, never against this budget.
+                // Charged targets refund the budget and the live-charge
+                // total — including the adopted pre-created target,
+                // charged in the external accounting from creation, so
+                // its eviction credits the renderer's FBO budget via
+                // the `sync_model_depth_charges` delta instead of
+                // stranding the charge while a replacement re-charges.
                 let refund = if was_charged {
                     u64::from(evicted.1) * u64::from(evicted.2) * 4
                 } else {

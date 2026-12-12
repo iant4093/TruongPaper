@@ -291,6 +291,23 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
                             Some(extra) if chunk_len == 18 + extra => {}
                             _ => return true,
                         }
+                        // Block-align floor per channel (MS ADPCM blocks
+                        // hold a 7-byte-per-channel header, IMA a 4-byte
+                        // one): symphonia's ADPCM decoders index block
+                        // headers by channel from `block_align`, so an
+                        // undersized block for the declared channel
+                        // count is malformed — fail closed pre-probe.
+                        let channels = bytes.get(pos + 8 + 2..pos + 8 + 4).map(le16);
+                        let block_align = bytes.get(pos + 8 + 12..pos + 8 + 14).map(le16);
+                        let min_block_align = match (le16(tag_bytes), channels) {
+                            (0x0002, Some(ch)) => Some(u32::from(ch) * 7),
+                            (0x0011, Some(ch)) => Some(u32::from(ch) * 4),
+                            _ => None,
+                        };
+                        match (min_block_align, block_align) {
+                            (Some(min), Some(align)) if u32::from(align) >= min => {}
+                            _ => return true,
+                        }
                     }
                     // WAVE_FORMAT_EXTENSIBLE: symphonia consumes
                     // exactly 40 bytes (core + cbSize/valid-bits/
@@ -899,6 +916,22 @@ fn flac_walk_one_subframe(
     Ok(())
 }
 
+/// `(channels, block_len_max)` bounds from a FLAC STREAMINFO block
+/// (the demuxer's `extra_data`): `block_len_max` is the BE u16 at
+/// bytes 2..4; the channel count is STREAMINFO bits 41..44 of the
+/// 64-bit word at bytes 10..18 (sample-rate/channels/bps/total),
+/// stored minus one.
+fn flac_streaminfo_bounds(extra: &[u8]) -> (Option<u32>, Option<u32>) {
+    let block_len_max = extra
+        .get(2..4)
+        .map(|b| u32::from(u16::from_be_bytes([b[0], b[1]])));
+    let channels = extra.get(10..18).map(|b| {
+        let word = u64::from_be_bytes(b.try_into().expect("8-byte slice"));
+        (((word >> 41) & 0x7) + 1) as u32
+    });
+    (channels, block_len_max)
+}
+
 /// Bounded FLAC frame/subframe walk over one demuxer packet: finds
 /// each CRC-valid frame header in the packet, resolves the effective
 /// bits-per-sample (frame header wins, STREAMINFO otherwise), and
@@ -913,7 +946,12 @@ fn flac_walk_one_subframe(
 /// the packet's own bits (every step consumes input). Used in the
 /// packet loop BEFORE `decoder.decode`, since symphonia panics
 /// inside decode on these shapes.
-fn flac_packet_dangerous(packet: &[u8], streaminfo_bps: Option<u32>) -> bool {
+fn flac_packet_dangerous(
+    packet: &[u8],
+    streaminfo_bps: Option<u32>,
+    streaminfo_channels: Option<u32>,
+    streaminfo_block_len_max: Option<u32>,
+) -> bool {
     let mut search_from = 0usize;
     loop {
         // Next plausible (CRC-valid) frame header at/after search_from.
@@ -931,6 +969,29 @@ fn flac_packet_dangerous(packet: &[u8], streaminfo_bps: Option<u32>) -> bool {
         let Some((pos, info)) = found else {
             return false;
         };
+        // STREAMINFO bounds: symphonia sizes its decode buffer from
+        // STREAMINFO (`block_len_max` frames × `channels` channels) and
+        // then indexes it with the FRAME header's channel count and
+        // block size — a frame declaring more channels than the stream
+        // (or a block longer than `block_len_max`) panics on the
+        // out-of-range channel/frame access. Legacy OggFLAC frames are
+        // not re-validated against their STREAMINFO by the mapper, so
+        // reject here before decode.
+        let frame_channels = match info.channels_enc {
+            0..=7 => info.channels_enc + 1,
+            0x8 | 0x9 | 0xA => 2,
+            _ => return false,
+        };
+        if let Some(max_channels) = streaminfo_channels {
+            if frame_channels > max_channels {
+                return true;
+            }
+        }
+        if let Some(max_block) = streaminfo_block_len_max {
+            if info.samples > u64::from(max_block) {
+                return true;
+            }
+        }
         let frame_bps = match info.bits_enc {
             0 => streaminfo_bps,
             1 => Some(8),
@@ -1009,7 +1070,16 @@ fn metadata_block_picture_comment_dangerous(comment: &[u8]) -> bool {
     let Some(eq) = comment.iter().position(|&b| b == b'=') else {
         return false;
     };
-    if !comment[..eq].eq_ignore_ascii_case(b"METADATA_BLOCK_PICTURE") {
+    // Symphonia compares the key with Unicode `to_lowercase()` (its
+    // vorbis comment reader lowercases the key string), so a key
+    // spelled with e.g. U+212A KELVIN SIGN (lowercases to `k`) matches
+    // `METADATA_BLOCK_PICTURE` there but not under ASCII-insensitive
+    // comparison. Match with full Unicode lowercase mapping.
+    let key: String = String::from_utf8_lossy(&comment[..eq])
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect();
+    if key != "metadata_block_picture" {
         return false;
     }
     let mut encoded = &comment[eq + 1..];
@@ -1229,8 +1299,44 @@ struct OggPage {
     pos: usize,
     flags: u8,
     continued: bool,
+    /// Stream serial number (header bytes 14..18, LE): packets are
+    /// reassembled per serial, mirroring symphonia's per-stream
+    /// PageReader state — interleaved pages of another serial must
+    /// never be spliced into this serial's packet.
+    serial: u32,
     seg_start: usize,
     body_start: usize,
+}
+
+/// Total CRC work budget for one Ogg page walk, plus a negative cache
+/// of already-CRC'd page spans. Without a budget, a crafted file with
+/// invalid `OggS` headers every ~282 bytes forces a fresh ~65 KiB CRC
+/// per candidate (resume at `cand + 1`), an ~8e9-step walk on a small
+/// file. The budget caps total CRC'd bytes per walk at a small multiple
+/// of the input size (legitimate walks CRC each page once); past it the
+/// walk stops. Spans already CRC'd (success or failure) are cached so
+/// overlapping/resumed candidates never pay twice for the same span.
+struct OggScanBudget {
+    remaining: u64,
+    crc_cache: std::collections::HashMap<(usize, usize), bool>,
+}
+
+impl OggScanBudget {
+    fn new(total_len: usize) -> Self {
+        Self {
+            remaining: (total_len as u64).saturating_mul(4).saturating_add(1 << 20),
+            crc_cache: std::collections::HashMap::new(),
+        }
+    }
+}
+
+/// [`ogg_next_valid_page_budgeted`] with a fresh per-call budget (the
+/// multi-page walks use the budgeted form directly so the cap applies
+/// to the whole walk, not per page).
+#[allow(dead_code)]
+fn ogg_next_valid_page(bytes: &[u8], pos: &mut usize) -> Option<OggPage> {
+    let mut budget = OggScanBudget::new(bytes.len());
+    ogg_next_valid_page_budgeted(bytes, pos, &mut budget)
 }
 
 /// Finds the next valid Ogg page at or after `*pos`, mirroring
@@ -1240,8 +1346,14 @@ struct OggPage {
 /// the input), validate version/flag bits and the segment/body
 /// bounds, and verify the page CRC — a bad capture or CRC-bad page
 /// is skipped by resuming the sync search just past its capture
-/// start. On return `*pos` is just past the page body.
-fn ogg_next_valid_page(bytes: &[u8], pos: &mut usize) -> Option<OggPage> {
+/// start. On return `*pos` is just past the page body. Total CRC
+/// work across the walk is bounded by `budget` (see [`OggScanBudget`]);
+/// exhausting it stops the walk (`None`).
+fn ogg_next_valid_page_budgeted(
+    bytes: &[u8],
+    pos: &mut usize,
+    budget: &mut OggScanBudget,
+) -> Option<OggPage> {
     loop {
         if *pos + 4 > bytes.len() {
             return None;
@@ -1283,7 +1395,23 @@ fn ogg_next_valid_page(bytes: &[u8], pos: &mut usize) -> Option<OggPage> {
             bytes[cand + 24],
             bytes[cand + 25],
         ]);
-        if ogg_page_crc(bytes, cand, body_end) != stored {
+        let crc_ok = match budget.crc_cache.get(&(cand, body_end)) {
+            Some(&ok) => ok,
+            None => {
+                let cost = (body_end - cand) as u64;
+                if cost > budget.remaining {
+                    // CRC work budget exhausted: stop the walk instead
+                    // of letting overlapping failed candidates multiply
+                    // the work without bound.
+                    return None;
+                }
+                budget.remaining -= cost;
+                let ok = ogg_page_crc(bytes, cand, body_end) == stored;
+                budget.crc_cache.insert((cand, body_end), ok);
+                ok
+            }
+        };
+        if !crc_ok {
             // CRC-bad page: symphonia seeks back to just after the
             // capture pattern and resynchronizes; approximate by
             // resuming the search just past this capture start.
@@ -1295,6 +1423,12 @@ fn ogg_next_valid_page(bytes: &[u8], pos: &mut usize) -> Option<OggPage> {
             pos: cand,
             flags,
             continued: flags & 0x01 != 0,
+            serial: u32::from_le_bytes([
+                bytes[cand + 14],
+                bytes[cand + 15],
+                bytes[cand + 16],
+                bytes[cand + 17],
+            ]),
             seg_start,
             body_start,
         });
@@ -1338,15 +1472,12 @@ fn ogg_packet_metadata_dangerous(
         // metadata block — header byte (last-block flag | type 4
         // VorbisComment / type 6 Picture) + 24-bit block length + body.
         // Symphonia's FLAC mapper reads comment/picture bodies with
-        // `vec![0; len]` from the inner u32 lengths. Reached only in
-        // an identified OggFLAC stream (see `ogg_flac_stream`); the
-        // block-length plausibility bound (declared block fits the
-        // packet) is a second guard.
-        let block_len =
-            ((packet[1] as usize) << 16) | ((packet[2] as usize) << 8) | packet[3] as usize;
-        if block_len > packet.len().saturating_sub(4) {
-            return false;
-        }
+        // `vec![0; len]` from the inner u32 lengths, parsing the body
+        // UNSCOPED by the declared block length from the packet buffer
+        // — so an overstated block_len does not make the packet safe:
+        // validate the inner lengths from the packet body itself.
+        // Reached only in an identified OggFLAC stream (see
+        // `ogg_flac_stream`).
         let remaining = file_remaining.saturating_sub(4);
         if packet[0] & 0x7F == 4 {
             vorbis_comment_lengths_dangerous(&packet[4..], remaining)
@@ -1364,23 +1495,32 @@ fn ogg_packet_metadata_dangerous(
 /// (pages advance strictly; reassembly copies each file byte once).
 fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
     let mut pos = 0usize;
-    let mut packet: Vec<u8> = Vec::new();
-    let mut packet_start = 0usize;
-    // OggFLAC identification state (per stream; reset at BOS pages):
-    // the first completed packet of a stream decides it.
-    let mut ogg_flac_stream = false;
-    let mut first_packet = true;
-    while let Some(page) = ogg_next_valid_page(slice, &mut pos) {
+    let mut scan_budget = OggScanBudget::new(slice.len());
+    // Per-serial reassembly state (mirroring symphonia's per-stream
+    // demuxer): multiplexed streams interleave pages, and only pages
+    // of the packet's own serial may chain into it.
+    let mut partials: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
+    let mut starts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    // OggFLAC identification state (per serial; reset at BOS pages):
+    // the first completed packet of a serial decides it.
+    let mut flac_by_serial: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    let mut first_by_serial: std::collections::HashMap<u32, bool> =
+        std::collections::HashMap::new();
+    while let Some(page) = ogg_next_valid_page_budgeted(slice, &mut pos, &mut scan_budget) {
+        let serial = page.serial;
         if page.flags & 0x02 != 0 {
             // BOS: a new (chained) stream starts here.
-            ogg_flac_stream = false;
-            first_packet = true;
-            packet.clear();
+            flac_by_serial.insert(serial, false);
+            first_by_serial.insert(serial, true);
+            partials.remove(&serial);
+            starts.remove(&serial);
         }
         if !page.continued {
-            packet.clear();
-            packet_start = page.pos;
+            partials.insert(serial, Vec::new());
+            starts.insert(serial, page.pos);
         }
+        let mut packet = partials.remove(&serial).unwrap_or_default();
+        let mut packet_start = starts.get(&serial).copied().unwrap_or(page.pos);
         let mut p = page.body_start;
         for &seg in &slice[page.seg_start..page.body_start] {
             let seg = seg as usize;
@@ -1388,19 +1528,23 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
             p += seg;
             if seg < 255 {
                 let remaining = slice.len().saturating_sub(packet_start);
+                let ogg_flac_stream = flac_by_serial.get(&serial).copied().unwrap_or(false);
                 if ogg_packet_metadata_dangerous(&packet, remaining, ogg_flac_stream) {
                     return true;
                 }
-                if first_packet {
-                    first_packet = false;
+                let first_packet = first_by_serial.entry(serial).or_insert(true);
+                if *first_packet {
+                    *first_packet = false;
                     if packet.starts_with(b"fLaC") || packet.starts_with(b"\x7FFLAC") {
-                        ogg_flac_stream = true;
+                        flac_by_serial.insert(serial, true);
                     }
                 }
                 packet.clear();
                 packet_start = page.pos;
             }
         }
+        starts.insert(serial, packet_start);
+        partials.insert(serial, packet);
     }
     false
 }
@@ -1549,7 +1693,14 @@ fn id3v2_tag_frames_dangerous(bytes: &[u8], tag_start: usize) -> bool {
             let Some(ext_flags) = body.get(pos + 4..pos + 6) else {
                 return false;
             };
-            let mut consumed = 4 + ext_size as usize;
+            // Mirror symphonia's `read_id3v2p3_extended_header` exactly:
+            // it always consumes size(4) + flags(2) + padding(4) = 10
+            // bytes total (regardless of the declared ext_size value,
+            // after validating it is 6 or 10), plus a 4-byte CRC only
+            // when size == 10 and the CRC flag is set. The old
+            // `4 + ext_size` walk started 4 bytes late for size-10
+            // headers, missing the first frame entirely.
+            let mut consumed = 10usize;
             if ext_size == 10 && u16::from_be_bytes([ext_flags[0], ext_flags[1]]) & 0x8000 != 0 {
                 consumed += 4;
             }
@@ -1808,13 +1959,19 @@ fn ogg_packet_declares_zero_rate(packet: &[u8]) -> bool {
 fn ogg_declared_zero_rate(bytes: &[u8]) -> bool {
     const MAX_PACKET_BYTES: usize = 1024 * 1024;
     let mut pos = 0usize;
-    let mut packet: Vec<u8> = Vec::new();
-    let mut abandon_packet = false;
-    while let Some(page) = ogg_next_valid_page(bytes, &mut pos) {
+    let mut scan_budget = OggScanBudget::new(bytes.len());
+    // Per-serial partial packets (see `ogg_metadata_lengths_dangerous`).
+    let mut partials: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
+    let mut abandon_by_serial: std::collections::HashMap<u32, bool> =
+        std::collections::HashMap::new();
+    while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
+        let serial = page.serial;
         if !page.continued {
-            packet.clear();
-            abandon_packet = false;
+            partials.insert(serial, Vec::new());
+            abandon_by_serial.insert(serial, false);
         }
+        let mut packet = partials.remove(&serial).unwrap_or_default();
+        let mut abandon_packet = abandon_by_serial.get(&serial).copied().unwrap_or(false);
         let mut p = page.body_start;
         for &seg in &bytes[page.seg_start..page.body_start] {
             let seg = seg as usize;
@@ -1835,6 +1992,8 @@ fn ogg_declared_zero_rate(bytes: &[u8]) -> bool {
                 abandon_packet = false;
             }
         }
+        abandon_by_serial.insert(serial, abandon_packet);
+        partials.insert(serial, packet);
     }
     false
 }
@@ -1905,12 +2064,16 @@ fn vorbis_lookup1_values_checked(entries: u32, dimensions: u16) -> Option<u32> {
 fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
     const MAX_SETUP_PACKETS: usize = 64;
     let mut pos = 0usize;
-    let mut packet: Vec<u8> = Vec::new();
+    let mut scan_budget = OggScanBudget::new(bytes.len());
+    // Per-serial partial packets (see `ogg_metadata_lengths_dangerous`).
+    let mut partials: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
     let mut setup_packets = 0usize;
-    while let Some(page) = ogg_next_valid_page(bytes, &mut pos) {
+    while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
+        let serial = page.serial;
         if !page.continued {
-            packet.clear();
+            partials.insert(serial, Vec::new());
         }
+        let mut packet = partials.remove(&serial).unwrap_or_default();
         let mut p = page.body_start;
         for &seg in &bytes[page.seg_start..page.body_start] {
             let seg = seg as usize;
@@ -1928,6 +2091,7 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
                 packet.clear();
             }
         }
+        partials.insert(serial, packet);
     }
     false
 }
@@ -2383,7 +2547,8 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     let mut packet_count: u64 = 0;
     let mut channels: u64 = 0;
     let mut is_opus = false;
-    while let Some(page) = ogg_next_valid_page(bytes, &mut pos) {
+    let mut scan_budget = OggScanBudget::new(bytes.len());
+    while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
         let granule = i64::from_le_bytes(
             bytes[page.pos + 6..page.pos + 14]
                 .try_into()
@@ -2952,12 +3117,38 @@ fn decode_sound_capped(
         )
         .map_err(|e| e.to_string())?
         .format;
-    let (track_id, sample_rate, mut decoder, is_flac, flac_streaminfo_bps) = {
+    let (
+        track_id,
+        sample_rate,
+        mut decoder,
+        is_flac,
+        flac_streaminfo_bps,
+        flac_streaminfo_channels,
+        flac_streaminfo_block_len_max,
+    ) = {
         let track = format_reader
             .default_track()
             .ok_or_else(|| "no default track".to_string())?;
         let is_flac = track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_FLAC;
         let flac_streaminfo_bps = track.codec_params.bits_per_sample;
+        // STREAMINFO channel/block-length bounds for the frame-header
+        // pre-validation (see `flac_packet_dangerous`): from the
+        // STREAMINFO extra_data the FLAC decoder itself sizes its
+        // buffer from, falling back to the demuxer's track parameters.
+        let (sinfo_channels, sinfo_block_max) = track
+            .codec_params
+            .extra_data
+            .as_deref()
+            .map(flac_streaminfo_bounds)
+            .unwrap_or((None, None));
+        let flac_streaminfo_channels =
+            sinfo_channels.or_else(|| track.codec_params.channels.map(|c| c.count() as u32));
+        let flac_streaminfo_block_len_max = sinfo_block_max.or_else(|| {
+            track
+                .codec_params
+                .max_frames_per_packet
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+        });
         let sample_rate = track
             .codec_params
             .sample_rate
@@ -2974,7 +3165,15 @@ fn decode_sound_capped(
         let decoder = codecs
             .make(&track.codec_params, &Default::default())
             .map_err(|e| e.to_string())?;
-        (track.id, sample_rate, decoder, is_flac, flac_streaminfo_bps)
+        (
+            track.id,
+            sample_rate,
+            decoder,
+            is_flac,
+            flac_streaminfo_bps,
+            flac_streaminfo_channels,
+            flac_streaminfo_block_len_max,
+        )
     };
     let mut frames: Vec<Frame> = Vec::new();
     let mut decoded_bytes: u64 = 0;
@@ -2988,7 +3187,14 @@ fn decode_sound_capped(
                 // inside decode on predictor orders above the block
                 // size and on 33-bit side channels, so walk the
                 // packet's frame/subframe headers (bounded) first.
-                if is_flac && flac_packet_dangerous(packet.buf(), flac_streaminfo_bps) {
+                if is_flac
+                    && flac_packet_dangerous(
+                        packet.buf(),
+                        flac_streaminfo_bps,
+                        flac_streaminfo_channels,
+                        flac_streaminfo_block_len_max,
+                    )
+                {
                     return Err("flac frame subframe header exceeds decoder bounds".to_string());
                 }
                 let buffer = decoder.decode(&packet).map_err(|e| e.to_string())?;
@@ -4750,9 +4956,11 @@ mod tests {
         adpcm_long[16..18].copy_from_slice(&32u16.to_le_bytes());
         assert!(declared_zero_sample_rate(&wav_with_fmt(&adpcm_long)));
         assert_eq!(decoded_size_bound(&wav_with_fmt(&adpcm_long)), u64::MAX);
-        // ADPCM at exactly the consumed length is fine.
+        // ADPCM at exactly the consumed length is fine (with a
+        // block_align meeting the MS ADPCM floor of 7 bytes/channel).
         let mut adpcm_ok = fmt_core(0x0002, 4, 50);
         adpcm_ok[16..18].copy_from_slice(&32u16.to_le_bytes());
+        adpcm_ok[12..14].copy_from_slice(&256u16.to_le_bytes());
         assert!(!declared_zero_sample_rate(&wav_with_fmt(&adpcm_ok)));
         // Extensible with bits-per-coded-sample 0 reaches symphonia's
         // unreachable!() on the PCM subtype path: refused pre-probe.

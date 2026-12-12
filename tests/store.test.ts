@@ -811,15 +811,38 @@ describe('store → invoke() contract', () => {
     // The re-list snapshot was read before these writes, and they SETTLE
     // (fully land backend-side) before it lands: the settled local values
     // must still win over the stale listed ones for the touched fields.
+    // Round-29 #1: `brightness` is NOT locally touched (the local write
+    // carries listedAdjustments' brightness through its spread), and the
+    // listed payload also carries listed-only distinguisher fields the
+    // local item never had — the `other` property and the item title —
+    // asserted below FROM the listed payload itself (not spread from the
+    // local expectation), so a wholesale-skip of the re-list landing
+    // (skip-on-any-settled-write) fails instead of passing on local state.
     const localAdjustments = { ...listedAdjustments, volume: 0.11, zoom: 1.5 };
     await useAppStore.getState().updateWallpaperProperty('workshop:1', 'rain_speed', 9.9);
     await useAppStore.getState().updateWallpaperAdjustments('workshop:1', localAdjustments as never);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_property')).toBe(true);
-    releaseList([{ wallpaperId: 'workshop:1', userProperties: { rain_speed: 2.5 }, adjustments: listedAdjustments }]);
+    const listedPayload = [
+      { wallpaperId: 'workshop:1', title: 'Listed title', userProperties: { rain_speed: 2.5, other: 'listed-other' }, adjustments: listedAdjustments },
+    ];
+    releaseList(listedPayload);
     await applying;
     const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === 'workshop:1')!;
-    expect(wallpaper.userProperties).toEqual({ rain_speed: 9.9 });
+    // Touched property keeps the settled local value; the untouched
+    // listed-only property lands from the listed payload.
+    expect(wallpaper.userProperties).toEqual({ rain_speed: 9.9, other: 'listed-other' });
     expect(wallpaper.adjustments).toEqual(localAdjustments);
+    // Untouched field (brightness) asserted FROM the listed payload, not
+    // from a spread of the local expectation: the value survives because
+    // the landing merged over it, not because the local write invented it.
+    expect(wallpaper.adjustments.brightness).toBe(listedPayload[0].adjustments.brightness);
+    // Listed-only distinguisher fields (mirroring the siblings' `other`):
+    // the title exists ONLY in the listed payload — a wholesale skip of
+    // the landing (or a merge that keeps the whole local item) leaves the
+    // local item title-less and fails here, even though every touched
+    // field matches the local writes.
+    expect(wallpaper.title).toBe(listedPayload[0].title);
+    expect(wallpaper.title).toBe('Listed title');
   });
 
   it('only the newest settings write publishes its result', async () => {
@@ -1457,6 +1480,17 @@ describe('store → listen() event wiring', () => {
 
     listeners.get('wallpaper://span-unsupported')!({ payload: { monitorId: 'M1', wallpaperId: 'workshop:1', message: 'x' } });
     expect(useFeedback.getState().toasts.at(-1)).toMatchObject({ tone: 'info', message: expect.stringContaining("can't span") });
+    // Round-29 #6 dedup leg: a second span-unsupported for the SAME
+    // wallpaper (another display reporting the same load) toasts nothing;
+    // a DIFFERENT wallpaper toasts again. Relative counts: earlier legs in
+    // this test may already have pushed span toasts into the shared module
+    // dedup record (keyed by wallpaperId), so compare deltas from here.
+    const spanToasts = () => useFeedback.getState().toasts.filter((t) => t.message.includes("can't span")).length;
+    const spanBefore = spanToasts();
+    listeners.get('wallpaper://span-unsupported')!({ payload: { monitorId: 'M2', wallpaperId: 'workshop:1', message: 'x' } });
+    expect(spanToasts()).toBe(spanBefore); // same wallpaper: deduped
+    listeners.get('wallpaper://span-unsupported')!({ payload: { monitorId: 'M1', wallpaperId: 'workshop:span-other', message: 'x' } });
+    expect(spanToasts()).toBe(spanBefore + 1); // different wallpaper: second toast
 
     listeners.get('system-power')!({ payload: { kind: 'pause', reason: 'lock' } });
     expect(useAppStore.getState().monitors[0].userPaused).toBe(false);
@@ -2931,6 +2965,11 @@ describe('round-9 landing/tombstone race pins', () => {
       if (cmd === 'monitors_list') return monitorsGate;
       return responses[cmd] ?? null;
     });
+    // Round-29 #2: clear invocations so the waitFor below can only be
+    // satisfied by deletePlaylist's gated reload — initAppListeners' own
+    // load already called monitors_list once and would satisfy it early
+    // (before the reload fetch is even entered).
+    invokeMock.mockClear();
     const deleting = useAppStore.getState().deletePlaylist('a');
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitors_list')).toBe(true));
     // A wallpaper://changed landing during the reload is fresher than the
@@ -3008,6 +3047,10 @@ describe('round-9 landing/tombstone race pins', () => {
       if (cmd === 'monitors_list') return monitorsGate;
       return responses[cmd] ?? null;
     });
+    // Round-29 #2: clear invocations so the waitFor below proves the
+    // gated showList fetch was entered — initAppListeners' load already
+    // called monitors_list and would satisfy the bare wait early.
+    invokeMock.mockClear();
     const applying = useAppStore.getState().applyMonitorSource('M1', { kind: 'photo_api' });
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitors_list')).toBe(true));
     // Fresher monitors landing during showList's fetch (epoch moved).

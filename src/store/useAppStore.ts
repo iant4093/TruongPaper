@@ -328,42 +328,60 @@ function emitSelectedMonitorSelection(monitorId: string): void {
   }
 }
 
-/** SQLite `COLLATE NOCASE` comparison: ASCII-only case folding (A–Z), everything
- *  else by code unit — mirrors the mock's `compareNoCase`. (NOT `localeCompare`
+/** SQLite text ordering is on UTF-8 bytes (`memcmp`): BINARY compares those
+ *  bytes directly, and NOCASE folds ASCII A–Z first, then compares the folded
+ *  UTF-8 bytes. JS `<` compares UTF-16 code units instead, which flips the
+ *  order of astral characters (lead surrogates U+D800–U+DBFF) against BMP
+ *  characters at/after U+E000 — UTF-8 puts every astral code point (0xF0…)
+ *  after every BMP one (≤0xEF…). Encode and compare bytes so local order
+ *  never jumps on a backend refresh. */
+const utf8Encoder = new TextEncoder();
+function compareUtf8Bytes(a: string, b: string): number {
+  const aa = utf8Encoder.encode(a);
+  const bb = utf8Encoder.encode(b);
+  const n = Math.min(aa.length, bb.length);
+  for (let i = 0; i < n; i += 1) {
+    if (aa[i] !== bb[i]) return aa[i] - bb[i];
+  }
+  return aa.length - bb.length;
+}
+
+/** SQLite `COLLATE NOCASE` comparison: ASCII-only case folding (A–Z), then
+ *  UTF-8 byte order — mirrors the mock's `compareNoCase`. (NOT `localeCompare`
  *  with base sensitivity: that folds accents/case Unicode-wide, so e.g. `Éclair`
  *  would sort next to `e…` locally while the backend's ASCII fold puts it after
  *  `z`, and the order would jump on every refresh.) */
 function compareNoCaseAscii(a: string, b: string): number {
   const aa = a.replace(/[A-Z]/g, (c) => c.toLowerCase());
   const bb = b.replace(/[A-Z]/g, (c) => c.toLowerCase());
-  return aa < bb ? -1 : aa > bb ? 1 : 0;
+  return compareUtf8Bytes(aa, bb);
 }
 
-/** BINARY (code-unit) id tie-break, mirroring the backend id-column order. */
-function compareIdsCodeUnit(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
+/** BINARY (UTF-8 byte order) id tie-break, mirroring the backend id-column order. */
+function compareIdsBinary(a: string, b: string): number {
+  return compareUtf8Bytes(a, b);
 }
 
 /** Backend list order for the library (`ORDER BY title COLLATE NOCASE, wallpaper_id`). */
 export function compareWallpapers(a: WallpaperItem, b: WallpaperItem): number {
   return compareNoCaseAscii(a.title ?? '', b.title ?? '')
-    || compareIdsCodeUnit(a.wallpaperId ?? '', b.wallpaperId ?? '');
+    || compareIdsBinary(a.wallpaperId ?? '', b.wallpaperId ?? '');
 }
 
 /** Backend list order for playlists (`ORDER BY name COLLATE NOCASE, playlist_id`). */
 export function comparePlaylists(a: Playlist, b: Playlist): number {
   return compareNoCaseAscii(a.name ?? '', b.name ?? '')
-    || compareIdsCodeUnit(a.playlistId ?? '', b.playlistId ?? '');
+    || compareIdsBinary(a.playlistId ?? '', b.playlistId ?? '');
 }
 
 /** Backend list order for albums (`ORDER BY added_at, album_slug`, oldest first). */
 export function compareSavedAlbums(a: SavedAlbum, b: SavedAlbum): number {
   // The slug column sorts BINARY in SQLite (byte order on UTF-8), so the
-  // tie-break is a code-unit compare (`compareIdsCodeUnit`), NOT
+  // tie-break is a UTF-8 byte compare (`compareIdsBinary`), NOT
   // `localeCompare`, whose locale collation would reorder equal-`addedAt`
   // mixed-case/non-ASCII slugs on the next refresh.
   return (a.addedAt ?? 0) - (b.addedAt ?? 0)
-    || compareIdsCodeUnit(a.albumSlug ?? '', b.albumSlug ?? '');
+    || compareIdsBinary(a.albumSlug ?? '', b.albumSlug ?? '');
 }
 
 /**
@@ -754,6 +772,20 @@ export const useAppStore = create<AppState>((set, get) => {
    *  value when a chain starts): a failed latest toggle rolls back to this, not to
    *  the predecessor's still-unconfirmed optimistic value. */
   const confirmedFavoriteByWallpaper = new Map<string, boolean | undefined>();
+  /** Settled favorite-mutation epoch per wallpaper (like the album mutation
+   *  seqs): stamped when a toggle's backend invoke settles (the success mark
+   *  or the rollback mark), so a list landing whose snapshot predates that
+   *  settle (a re-import read during its picked-up flight) can tell the local
+   *  favorite landed AFTER its read started and must not be overwritten by
+   *  the snapshot's stale `isFavorite`. `favoriteSeqByWallpaper` stamps at
+   *  toggle CALL time; this stamps at SETTLE time, covering a toggle that
+   *  started before a landing's flight but settled during it. */
+  let favoriteSettledSeq = 0;
+  const favoriteSettledSeqByWallpaper = new Map<string, number>();
+  const noteFavoriteSettled = (wallpaperId: string): void => {
+    favoriteSettledSeq += 1;
+    favoriteSettledSeqByWallpaper.set(wallpaperId, favoriteSettledSeq);
+  };
   /** Per-playlist save counters + delete tombstones: a slow `playlist_save` ack must
    *  not upsert over a newer save (or resurrect a playlist deleted while it flew). */
   const playlistSaveSeqById = new Map<string, number>();
@@ -940,6 +972,7 @@ export const useAppStore = create<AppState>((set, get) => {
     cacheLimitConvergeRetrying = true;
     void (async () => {
       try {
+        let requeuedPasses = 0;
         for (;;) {
           while (settingsWriteRuns > 0 || settingsInFlight > 0) {
             await new Promise<void>((resolve) => { settingsWriteIdleWaiters.push(resolve); });
@@ -948,6 +981,18 @@ export const useAppStore = create<AppState>((set, get) => {
           pendingCacheLimitConverge = false;
           await convergeSettingsAfterCacheLimitError();
           if (!pendingCacheLimitConverge) return;
+          // The converge re-queued itself (its read failed transiently, or the
+          // landed/cache seqs moved during its read): retry afresh through
+          // this same chain until it converges (a fresh read also converges
+          // to any newer cache write's committed value, superseding the
+          // dropped attempt). Immediate retries cover the common one-shot
+          // transient; after a few consecutive requeues, back off between
+          // passes so a persistently failing read cannot spin this loop.
+          requeuedPasses += 1;
+          if (requeuedPasses >= 3) {
+            const delay = Math.min(50 * 2 ** (requeuedPasses - 3), 1000);
+            await new Promise<void>((resolve) => { setTimeout(resolve, delay); });
+          }
         }
       } finally {
         cacheLimitConvergeRetrying = false;
@@ -964,8 +1009,11 @@ export const useAppStore = create<AppState>((set, get) => {
    *  (at entry, or started during the read), its own re-read may predate the cache
    *  commit — or it may double-fail and roll back to the pre-commit confirmed
    *  settings — so the converge must not drop permanently: it retries after that
-   *  write settles (see `scheduleCacheLimitConvergeRetry`). Never throws: the
-   *  caller still surfaces the original invoke error. */
+   *  write settles (see `scheduleCacheLimitConvergeRetry`). The same retry covers
+   *  a transient `settings_get` failure and a landed/cache seq moving during the
+   *  read (nothing fresher may be overwritten, but this attempt must not drop
+   *  permanently either). Never throws: the caller still surfaces the original
+   *  invoke error. */
   const convergeSettingsAfterCacheLimitError = async (): Promise<void> => {
     if (settingsInFlight > 0 || settingsWriteRuns > 0) {
       scheduleCacheLimitConvergeRetry();
@@ -981,12 +1029,28 @@ export const useAppStore = create<AppState>((set, get) => {
         return;
       }
       if (settingsCacheLandedSeq !== cacheLandedAtReadStart
-        || settingsLandedSeq !== landedAtReadStart) return;
+        || settingsLandedSeq !== landedAtReadStart) {
+        // Something landed during the read (a settings event/load publish, or
+        // a newer cache-limit mirror): this snapshot predates it, so landing
+        // it would overwrite fresher local settings. Requeue through the
+        // retry chain instead of dropping the converge permanently — the
+        // retry's fresh read converges (to the newer landing's committed
+        // backend value when a newer cache write superseded this attempt).
+        scheduleCacheLimitConvergeRetry();
+        return;
+      }
       settingsCacheLandedSeq += 1;
       settingsLandedSeq += 1;
       noteConfirmedSettings(writeSeqAtReadStart, settings);
       set({ settings });
-    } catch { /* best-effort converge: the original cache-limit error still surfaces */ }
+    } catch {
+      // Transient read failure: the backend-committed limit is still
+      // unconverged locally, so requeue through the retry chain (which
+      // backs off between consecutive requeued passes) instead of dropping
+      // the converge permanently. The original cache-limit error still
+      // surfaces to the `setCacheLimit` caller.
+      scheduleCacheLimitConvergeRetry();
+    }
   };
   /** After a monitors landing repaired the selection (selected display gone), persist
    *  + broadcast the repair like a user `selectMonitor` — via the emit helper, whose
@@ -1380,6 +1444,19 @@ export const useAppStore = create<AppState>((set, get) => {
       const rawLegacy = readJson<unknown>(LEGACY_ALBUMS_KEY, []);
       const legacyStored = Array.isArray(rawLegacy) ? (rawLegacy as SavedAlbum[]) : [];
       const legacy = legacyAlbumsToMigrate(legacyStored, backendAlbums);
+      // Per-slug mutation epoch at migration start: the loop must recheck it
+      // before EACH add/toggle (like the reload fallback below rechecks its
+      // fetch-start snapshot). A user toggle/remove landing while an earlier
+      // album's invoke is in flight stamps this epoch; without the recheck
+      // the loop would go on to add/toggle that slug over the user's op.
+      const mutationSeqBySlugAtMigrationStart = new Map(albumMutationSeqBySlug);
+      const albumMutatedDuringMigration = (slug: string): boolean => {
+        const canonical = parseCanonicalAlbumSlug(slug);
+        const keys = canonical && canonical !== slug ? [slug, canonical] : [slug];
+        return keys.some(
+          (k) => (albumMutationSeqBySlug.get(k) ?? 0) > (mutationSeqBySlugAtMigrationStart.get(k) ?? 0),
+        );
+      };
       let failed = false;
       for (const album of legacy) {
         // An unparseable legacy slug will NEVER succeed (the backend rejects
@@ -1395,9 +1472,18 @@ export const useAppStore = create<AppState>((set, get) => {
         // skip it as migrated-skip so the flag can still be written.
         const migrationDisplayName: unknown = (album as { displayName?: unknown }).displayName;
         if (migrationDisplayName !== undefined && migrationDisplayName !== null && typeof migrationDisplayName !== 'string') continue;
+        // A user add/toggle/remove for this slug landed after migration
+        // started (e.g. while an earlier album's invoke was in flight): the
+        // user's op owns the slug now, so skip the migration add entirely.
+        if (albumMutatedDuringMigration(album.albumSlug)) continue;
         try {
           await invoke<SavedAlbum>('photo_add_album', { urlOrSlug: album.albumSlug, displayName: album.displayName });
-          if (album.isEnabled === false) await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
+          // Recheck before the disable toggle too: a user toggle/remove
+          // landing while THIS add was in flight must not be overwritten by
+          // the migration's legacy `isEnabled: false`.
+          if (album.isEnabled === false && !albumMutatedDuringMigration(album.albumSlug)) {
+            await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
+          }
         } catch (error) {
           // An album deleted upstream will never succeed, so it must not block the flag.
           // The same goes for a permanent invalid-slug rejection (defense in
@@ -2755,8 +2841,18 @@ export const useAppStore = create<AppState>((set, get) => {
     toggleAlbum: async (albumSlug, enabled) => {
       await invoke('photo_toggle_album', { albumSlug, enabled });
       noteAlbumMutation(albumSlug);
+      // The backend canonicalizes the slug (URL/case/whitespace spellings all
+      // resolve to the canonical row), so match local rows by canonical slug
+      // too — an exact-only match would leave the canonical row's `isEnabled`
+      // stale (and a legacy non-canonical row untouched) until the next load.
+      const canonicalSlug = parseCanonicalAlbumSlug(albumSlug);
       setSavedAlbums(
-        get().savedAlbums.map((a) => (a.albumSlug === albumSlug ? { ...a, isEnabled: enabled } : a))
+        get().savedAlbums.map((a) => (
+          a.albumSlug === albumSlug
+            || (canonicalSlug !== null && typeof a.albumSlug === 'string'
+              && parseCanonicalAlbumSlug(a.albumSlug) === canonicalSlug)
+            ? { ...a, isEnabled: enabled } : a
+        ))
       );
       // Refresh status like the other photo mutations: the backend refill
       // emit cannot be relied on here (it is refused+swallowed during the
@@ -2768,7 +2864,15 @@ export const useAppStore = create<AppState>((set, get) => {
     removeAlbum: async (albumSlug) => {
       await invoke('photo_remove_album', { albumSlug });
       noteAlbumMutation(albumSlug);
-      setSavedAlbums(get().savedAlbums.filter((a) => a.albumSlug !== albumSlug));
+      // Canonical-slug match like `toggleAlbum`: the backend removes the
+      // canonical row for any URL/case/whitespace spelling, so an exact-only
+      // local filter would leave a ghost card behind.
+      const canonicalSlug = parseCanonicalAlbumSlug(albumSlug);
+      setSavedAlbums(get().savedAlbums.filter((a) => !(
+        a.albumSlug === albumSlug
+        || (canonicalSlug !== null && typeof a.albumSlug === 'string'
+          && parseCanonicalAlbumSlug(a.albumSlug) === canonicalSlug)
+      )));
     },
 
     setPhotoFilter: async (mode, featuredOnly) => {
@@ -2963,6 +3067,12 @@ export const useAppStore = create<AppState>((set, get) => {
       // landings (capture at start + union with writes started during the
       // flight inside `mergeListedWallpapers`).
       const pendingWrites = capturePendingWrites(get().wallpapers);
+      // Favorite-mutation epochs at flight start (call-time seq + settled
+      // seq): a favorite toggle for the re-imported id that lands or settles
+      // during the flight is fresher than the import snapshot's `isFavorite`,
+      // checked against these at landing below.
+      const favoriteSeqAtFlightStart = new Map(favoriteSeqByWallpaper);
+      const favoriteSettledSeqAtFlightStart = new Map(favoriteSettledSeqByWallpaper);
       const item = await invoke<WallpaperItem>('library_import_local', { path });
       if (wasDeletedDuringFlight(item.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart)) {
         // Tombstone-suppressed is NOT a success: the row was deleted while
@@ -2973,15 +3083,28 @@ export const useAppStore = create<AppState>((set, get) => {
       // A successful import authoritatively re-adds the id: spend its tombstone.
       spendDeletedWallpaperTombstones([item.wallpaperId], deleteInFlightAtStart);
       liveWallpapersLandedSeq += 1;
-      set((state) => ({
-        wallpapers: upsertWallpaper(
-          state.wallpapers,
-          mergeListedWallpapers(state.wallpapers, [item], pendingWrites)[0] ?? item,
-        ),
-        selectedWallpaperId: item.wallpaperId,
-        selectedPhotoSource: false,
-        selectedPlaylistId: null,
-      }));
+      set((state) => {
+        const mergedItem = mergeListedWallpapers(state.wallpapers, [item], pendingWrites)[0] ?? item;
+        const localItem = state.wallpapers.find((w) => w.wallpaperId === item.wallpaperId);
+        // `mergeListedWallpapers` preserves only pending property/adjustment
+        // fields: a favorite toggle that landed/settled during the import
+        // flight's local `isFavorite` is fresher than the snapshot's stale
+        // one (the backend read predates that toggle's commit), so preserve
+        // the locally-settled value over the snapshot.
+        const preservedItem = localItem
+          && ((favoriteSeqByWallpaper.get(item.wallpaperId) ?? 0)
+              > (favoriteSeqAtFlightStart.get(item.wallpaperId) ?? 0)
+            || (favoriteSettledSeqByWallpaper.get(item.wallpaperId) ?? 0)
+              > (favoriteSettledSeqAtFlightStart.get(item.wallpaperId) ?? 0))
+          ? { ...mergedItem, isFavorite: localItem.isFavorite }
+          : mergedItem;
+        return {
+          wallpapers: upsertWallpaper(state.wallpapers, preservedItem),
+          selectedWallpaperId: item.wallpaperId,
+          selectedPhotoSource: false,
+          selectedPlaylistId: null,
+        };
+      });
       return item;
     },
 
@@ -3167,6 +3290,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const runToggle = async (): Promise<void> => {
         try {
           await invoke('library_set_favorite', { wallpaperId, favorite });
+          noteFavoriteSettled(wallpaperId);
           confirmedFavoriteByWallpaper.set(wallpaperId, favorite);
           // Restore the committed value on backend success: a loadAll that started
           // after the optimistic mark (capturing its epoch) but read the list before
@@ -3180,6 +3304,7 @@ export const useAppStore = create<AppState>((set, get) => {
             liveWallpapersLandedSeq += 1;
           }
         } catch (error) {
+          noteFavoriteSettled(wallpaperId);
           // Roll back to the last backend-CONFIRMED value, not this toggle's
           // predecessor optimistic value (which may itself never have confirmed).
           if (isLatestToggle()) mark(confirmedFavoriteByWallpaper.get(wallpaperId));
@@ -4103,13 +4228,24 @@ export const useAppStore = create<AppState>((set, get) => {
           const consumedCacheSeq = queuedSettingsCacheSeq;
           const settingsSeqAtConsume = settingsSeq;
           const settingsLandedSeqAtConsume = settingsLandedSeq;
+          const settingsCacheLandedSeqAtConsume = settingsCacheLandedSeq;
           // `settingsLandedSeq` belongs in the guard: a `loadAll` publishing
           // its settings snapshot during this consumption re-read bumps it
           // (see the load publishes), and that fresher snapshot must not be
           // overwritten by this older re-read/fallback landing after it.
+          // The cache mirror (`landPhotoCacheLimitMirror`) is the one landing
+          // that must NOT falsify the guard on its own: it bumps BOTH landed
+          // seqs (its cache field is merged into the publish below, and the
+          // queued external change is still unconsumed — no later writer or
+          // event is guaranteed to reconsume it, so discarding here would
+          // strand it until the next write/load/event). Compare the landed
+          // seq EXCLUDING mirror bumps: `settingsLandedSeq -
+          // settingsCacheLandedSeq` advances only on non-cache landings
+          // (every cache landing bumps the two seqs together).
           const stillCurrent = () => settingsSeq === settingsSeqAtConsume
             && settingsChangedSeq === consumedSeq
-            && settingsLandedSeq === settingsLandedSeqAtConsume;
+            && (settingsLandedSeq - settingsCacheLandedSeq)
+              === (settingsLandedSeqAtConsume - settingsCacheLandedSeqAtConsume);
           const clearIfOurs = () => {
             if (queuedSettingsChangedSeq === consumedSeq) {
               queuedSettingsChangedSeq = 0;
@@ -4124,8 +4260,14 @@ export const useAppStore = create<AppState>((set, get) => {
               clearIfOurs();
               settingsLandedSeq += 1;
               publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
-              noteConfirmedSettings(settingsSeqAtConsume, settings);
-              set({ settings });
+              // A cache mirror landing during this re-read is allowed by the
+              // guard above, but the read may predate its backend commit:
+              // merge the latest confirmed cache limit instead of publishing
+              // the stale one over the mirror.
+              const guardedSettings = settingsCacheLandedSeq !== settingsCacheLandedSeqAtConsume
+                ? withLatestCacheLimit(settings) : settings;
+              noteConfirmedSettings(settingsSeqAtConsume, guardedSettings);
+              set({ settings: guardedSettings });
             } else if (publishedSettingsSeq >= consumedSeq) {
               // A newer landing/write already published past this arrival.
               clearIfOurs();

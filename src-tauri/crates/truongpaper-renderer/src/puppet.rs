@@ -327,6 +327,33 @@ pub fn parse_mdl_skeleton_or_rest(
     })
 }
 
+/// Watermark-prunes a resync successor map (`scan_start -> found`)
+/// for a lookup at `current`: scan starts only move forward and a
+/// miss inserts a successor past every earlier found, so at most the
+/// newest entry starting at or before `current` (the predecessor)
+/// can cover `current` — every older start is superseded and dropped
+/// by start watermark. The predecessor itself is kept while it is
+/// the newest such entry (its range is what the lookup probes);
+/// pruning by `found < current` instead dropped it as soon as the
+/// clip at `found` advanced `tracks_end` past `found`.
+fn prune_resync_watermark(map: &mut std::collections::BTreeMap<usize, usize>, current: usize) {
+    while map.len() > 1 {
+        let Some((&first_from, _)) = map.iter().next() else {
+            break;
+        };
+        if first_from >= current {
+            break;
+        }
+        // Drop the oldest start only when a newer entry also starts
+        // at or before `current` (the predecessor that supersedes it).
+        let second_from = *map.keys().nth(1).unwrap_or(&usize::MAX);
+        if second_from > current {
+            break;
+        }
+        map.pop_first();
+    }
+}
+
 fn parse_mdla(
     bytes: &[u8],
     offset: usize,
@@ -349,27 +376,29 @@ fn parse_mdla(
     // memoise resync scans by their exact start offset so a clip
     // whose trailer resync lands on a previously scanned offset
     // (zero-frame clips, repeated bad trailers) never re-pays the
-    // full window scan. Exact results are additionally reusable for
-    // any later start inside `[scan_start, found]`: the found header
-    // is the earliest exact header at/after the earlier start, so no
-    // exact header exists between the later start and it — repeated
-    // minimal clips (distinct `tracks_end`, true header ~30 bytes
-    // ahead) stop paying a window scan (and candidate sort) per clip.
+    // full window scan.
     let mut resync_memo: std::collections::HashMap<usize, Option<usize>> =
         std::collections::HashMap::new();
-    // Keyed by scan start (insertion starts only move forward), so the
-    // covering entry is an O(log n) first-entry probe after pruning —
-    // the old Vec was linearly scanned on every resync and never pruned
-    // as `tracks_end` advanced, so a many-clip crafted MDLA paid
-    // O(clips²) scan steps in parse.
+    // Successor ranges keyed by scan START (`from -> found`): a scan
+    // from `from` resolving to `found` certifies the range
+    // `[from, found]` (no exact header between a later start inside
+    // the range and `found`, the found header being the earliest at
+    // or after `from`). Lookup is by start range — the predecessor
+    // entry (largest `from <= tracks_end`) — BEFORE any anchored
+    // scan, so a start inside a certified range reuses its successor
+    // instead of re-scanning. Pruning is by scan-start watermark
+    // (`prune_resync_watermark`: only the newest entry starting at
+    // or before the current start can cover it, older starts are
+    // superseded), NOT by the successor (`found < tracks_end`):
+    // the clip AT `found` has `tracks_end > found` by construction,
+    // so successor-based pruning dropped every entry before the
+    // range lookup for a later start could ever reuse it.
     let mut exact_resyncs: std::collections::BTreeMap<usize, usize> =
         std::collections::BTreeMap::new();
     // Non-exact resync results (empty/unknown-mode successors found
-    // ahead of a far anchored clip) as ranges, mirroring the exact map:
-    // a scan from `from` resolving to `q` certifies that any start in
-    // `[from, q)` resolves to the same successor, so a later clip
-    // starting inside that range reuses `q` instead of re-scanning the
-    // distance to the far anchored clip per clip (O(clips × distance)).
+    // ahead of a far anchored clip) as ranges, mirroring the exact
+    // map: a scan from `from` resolving to `q` certifies that any
+    // start in `[from, q]` resolves to the same successor.
     let mut nonexact_resyncs: std::collections::BTreeMap<usize, usize> =
         std::collections::BTreeMap::new();
     // Certified no-anchor ranges `[start, end)` (merged, in order): a
@@ -450,33 +479,24 @@ fn parse_mdla(
             {
                 // Newer exports append extra per-clip blocks (e.g. float tracks); resync on the
                 // next valid clip header instead of trusting a fixed trailer size.
-                // Prune entries whose found header is now behind us: their
-                // `[scan_start, found]` range can never cover a later
-                // `tracks_end` (starts only move forward).
-                while exact_resyncs
-                    .first_entry()
-                    .is_some_and(|e| *e.get() < tracks_end)
-                {
-                    exact_resyncs.pop_first();
-                }
-                while nonexact_resyncs
-                    .first_entry()
-                    .is_some_and(|e| *e.get() < tracks_end)
-                {
-                    nonexact_resyncs.pop_first();
-                }
-                // Earliest remaining entry covers iff its range includes
-                // `tracks_end` (its start precedes every later start, and
-                // covering ranges found the same next header).
+                // Watermark-prune by scan start, then probe by start
+                // range: the predecessor entry (largest
+                // `from <= tracks_end`) covers iff `tracks_end` lies in
+                // its certified `[from, found]` range. The lookup runs
+                // before the anchored scan below, and pruning never
+                // keys on the successor `found` (the clip at `found`
+                // has `tracks_end > found` by construction).
+                prune_resync_watermark(&mut exact_resyncs, tracks_end);
+                prune_resync_watermark(&mut nonexact_resyncs, tracks_end);
                 let exact_hit = exact_resyncs
-                    .iter()
-                    .next()
-                    .filter(|(&scan_start, &found)| scan_start <= tracks_end && tracks_end <= found)
+                    .range(..=tracks_end)
+                    .next_back()
+                    .filter(|(_, &found)| tracks_end <= found)
                     .map(|(_, &p)| p);
                 let nonexact_hit = nonexact_resyncs
-                    .iter()
-                    .next()
-                    .filter(|(&scan_start, &found)| scan_start <= tracks_end && tracks_end <= found)
+                    .range(..=tracks_end)
+                    .next_back()
+                    .filter(|(_, &found)| tracks_end <= found)
                     .map(|(_, &p)| p);
                 let next = if let Some(v) = resync_memo.get(&tracks_end) {
                     *v

@@ -212,7 +212,7 @@ describe('Playlist export', () => {
     const referenced = { presetId: 'keep-1', wallpaperId: 'workshop:1', name: 'Night', properties: { rain: 1 }, adjustments: {} };
     const unreferenced = { presetId: 'drop-1', wallpaperId: 'workshop:2', name: 'Other', properties: {}, adjustments: {} };
     useAppStore.setState({
-      playlistsLoaded: true,
+      playlistsLoaded: true, loaded: true,
       playlists: [withRef as never],
       presetsByWallpaper: { 'workshop:1': [referenced as never], 'workshop:2': [unreferenced as never] },
       savedAlbums: [
@@ -237,7 +237,7 @@ describe('Playlist export', () => {
 
   it('does nothing when the dialog is cancelled', async () => {
     saveMock.mockResolvedValueOnce(null);
-    useAppStore.setState({ playlistsLoaded: true, playlists: [playlist as never] });
+    useAppStore.setState({ playlistsLoaded: true, loaded: true, playlists: [playlist as never] });
     render(<PlaylistsView />);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
     // The save dialog was invoked (there is a non-empty playlist to export)…

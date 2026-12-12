@@ -1379,7 +1379,11 @@ fn is_loadable_companion_name(name: &str) -> bool {
 /// .py/.lua plus the other obvious interpreter scripts .rb/.pl/.php and the
 /// shells .sh/.bash/.zsh, plus the game/interpreter containers .pck (Godot
 /// packs), .pak/.win (game archives/data bundles) and .pm/.luac (Perl
-/// modules and compiled Lua chunks — both loadable by path). Magic-byte probing cannot see these (text and
+/// modules and compiled Lua chunks — both loadable by path), CPython's
+/// startup-executed .pth companions (and their `._pth` AppleDouble form),
+/// Node's .cjs/.mjs script extensions, and loose Electron/NW.js
+/// `package.json` manifests whose `main`/`exports` redirect the host's
+/// entry point. Magic-byte probing cannot see these (text and
 /// archive payloads have no loadable-image signature), so the name-based
 /// fingerprint binding is the enforcement for them.
 /// Every name classified here is both hashed into the fingerprint by the
@@ -1431,6 +1435,24 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".win")
         || lower.ends_with(".pm")
         || lower.ends_with(".luac")
+        // CPython startup companions: `.pth` files in a site-packages
+        // directory are processed at interpreter startup, and any line
+        // starting with `import` is executed — a sibling `.pth` (and its
+        // macOS AppleDouble `._` form) is code, not data, so its text is
+        // fingerprint-bound like a script.
+        || lower.ends_with(".pth")
+        || lower.ends_with("._pth")
+        // Node-family script extensions an Electron/NW.js (or Node) host
+        // loads by path: CommonJS `.cjs` and ES-module `.mjs` companions
+        // (`.js` above does not subsume either spelling).
+        || lower.ends_with(".cjs")
+        || lower.ends_with(".mjs")
+        // Loose Electron/NW.js `package.json` manifests: the host resolves
+        // the entry point through `main`/`exports` in a sibling manifest,
+        // so the manifest text itself redirects loading and is bound.
+        // Exact basename only — an arbitrary `.json` (or a name merely
+        // ending in it) stays data.
+        || lower == "package.json"
 }
 
 /// Whether leading `bytes` identify loadable code by magic, regardless of
@@ -4806,6 +4828,20 @@ mod tests {
         assert!(!is_executable_companion_name("notes.txt"));
         assert!(!is_executable_companion_name("xdeps.json"));
         assert!(!is_loadable_companion_name("readme.md"));
+        // CPython startup companions and Node script extensions bind.
+        assert!(is_executable_companion_name("site.pth"));
+        assert!(is_executable_companion_name("._site.pth"));
+        assert!(is_executable_companion_name("evil._pth"));
+        assert!(is_executable_companion_name("main.cjs"));
+        assert!(is_executable_companion_name("main.mjs"));
+        assert!(is_executable_companion_name("MAIN.CJS"));
+        assert!(is_executable_companion_name("MAIN.MJS"));
+        // Loose Electron/NW.js manifests bind by exact basename only.
+        assert!(is_executable_companion_name("package.json"));
+        assert!(is_executable_companion_name("PACKAGE.JSON"));
+        assert!(!is_executable_companion_name("other.json"));
+        assert!(!is_executable_companion_name("xpackage.json"));
+        assert!(!is_executable_companion_name("package.json.bak"));
     }
 
     #[test]

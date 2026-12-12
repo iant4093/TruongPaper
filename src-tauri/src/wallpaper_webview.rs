@@ -2547,6 +2547,43 @@ fn dispatch_script(payload: &serde_json::Map<String, serde_json::Value>, general
     format!("window.__truongpaper_dispatch_properties({json}, {general});")
 }
 
+/// The scripts a queued eval retry should actually re-run against a
+/// window's recorded load-script history: the failed script as-is when it
+/// is still recorded verbatim; otherwise, for a property dispatch, each
+/// recorded dispatch projected onto the failed script's payload keys
+/// (recorded value per retained key, the recorded script's own general
+/// argument). Recorded values are the latest per key
+/// ([`record_on_load_script`] strips superseded keys from earlier
+/// dispatches), so a projection never reverts a newer value, and keys the
+/// failed script did not carry are not replayed from it. Projecting —
+/// rather than requiring the recorded payload to be a subset of the
+/// failed one — covers the history cap merging a shed dispatch's keys
+/// into the next retained dispatch: that merged superset carries the
+/// failed script's keys plus the shed ones, and a subset check would
+/// drop the retry (and its keys' live delivery) entirely. A retry with
+/// no retained key in any recorded dispatch was fully superseded: no
+/// scripts are returned.
+fn retry_effective_scripts(recorded_scripts: &[String], js: &str) -> Vec<String> {
+    if recorded_scripts.iter().any(|recorded| recorded == js) {
+        return vec![js.to_string()];
+    }
+    let Some((payload, _general)) = dispatch_payload(js) else {
+        return Vec::new();
+    };
+    let mut effective = Vec::new();
+    for recorded in recorded_scripts {
+        let Some((recorded_payload, general)) = dispatch_payload(recorded) else {
+            continue;
+        };
+        let mut projected = recorded_payload;
+        projected.retain(|key, _| payload.contains_key(key));
+        if !projected.is_empty() {
+            effective.push(dispatch_script(&projected, &general));
+        }
+    }
+    effective
+}
+
 /// Records a forwarded script into a window's load-script history, bounded:
 /// exact duplicates (consecutive or not) collapse to the latest position,
 /// a `__truongpaper_files_by_prop` assignment supersedes earlier ones (it
@@ -2762,7 +2799,10 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             // scripts carrying its non-overlapping keys — replaying the
             // original would revert the newer values, and dropping it would
             // lose the retained keys' live delivery. A retry with no
-            // retained keys left was fully superseded: drop it.
+            // retained keys left was fully superseded: drop it. Recorded
+            // dispatches are projected onto the failed script's keys (see
+            // `retry_effective_scripts`), so a cap-merged superset dispatch
+            // still retries its intersection instead of being dropped.
             {
                 let pending: Vec<(String, String, String)> =
                     std::mem::take(&mut *EVAL_RETRIES.lock());
@@ -2777,22 +2817,7 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     let Some(recorded_scripts) = recorded_scripts else {
                         continue;
                     };
-                    let mut effective: Vec<String> = Vec::new();
-                    if recorded_scripts.iter().any(|recorded| recorded == &js) {
-                        effective.push(js.clone());
-                    } else if let Some((payload, _general)) = dispatch_payload(&js) {
-                        for recorded in &recorded_scripts {
-                            if let Some((recorded_payload, _)) = dispatch_payload(recorded) {
-                                if !recorded_payload.is_empty()
-                                    && recorded_payload
-                                        .iter()
-                                        .all(|(key, value)| payload.get(key) == Some(value))
-                                {
-                                    effective.push(recorded.clone());
-                                }
-                            }
-                        }
-                    }
+                    let effective = retry_effective_scripts(&recorded_scripts, &js);
                     for script in effective {
                         if !eval(&app, &label, &script) {
                             queue_eval_retry(&label, &token, &script);
@@ -3451,6 +3476,44 @@ mod tests {
             record_on_load_script(&mut scripts, &format!("forward({i});"));
         }
         assert!(scripts.len() <= MAX_ON_LOAD_HISTORY);
+    }
+
+    #[test]
+    fn eval_retry_reconstruction_projects_a_cap_merged_superset() {
+        fn dispatch(props: &str) -> String {
+            format!("window.__truongpaper_dispatch_properties({props}, null);")
+        }
+        // The history cap shed `{"a":...}` into the next retained dispatch,
+        // so the recorded script is a superset of the failed retry (the
+        // next dispatch's original): reconstruction must intersect the
+        // recorded payload with the failed script's keys instead of
+        // requiring a subset, which would drop the retry entirely.
+        let recorded = vec![dispatch(r#"{"a":{"value":1},"b":{"value":2}}"#)];
+        assert_eq!(
+            retry_effective_scripts(&recorded, &dispatch(r#"{"b":{"value":2}}"#)),
+            vec![dispatch(r#"{"b":{"value":2}}"#)]
+        );
+        // Shed keys outside the failed script's payload are not replayed
+        // from this retry, and retained keys keep their recorded values.
+        assert_eq!(
+            retry_effective_scripts(&recorded, &dispatch(r#"{"a":{"value":1},"b":{"value":9}}"#)),
+            vec![dispatch(r#"{"a":{"value":1},"b":{"value":2}}"#)]
+        );
+        // The partially superseded case still works: a newer forward
+        // stripped `a` from the recorded copy, and only `b` retries.
+        let shrunk = vec![dispatch(r#"{"b":{"value":2}}"#)];
+        assert_eq!(
+            retry_effective_scripts(&shrunk, &dispatch(r#"{"a":{"value":1},"b":{"value":2}}"#)),
+            vec![dispatch(r#"{"b":{"value":2}}"#)]
+        );
+        // A verbatim recorded retry is replayed as-is, and a retry with no
+        // retained keys anywhere is fully superseded (dropped).
+        let failed = dispatch(r#"{"b":{"value":2}}"#);
+        assert_eq!(
+            retry_effective_scripts(&[failed.clone()], &failed),
+            vec![failed]
+        );
+        assert!(retry_effective_scripts(&shrunk, &dispatch(r#"{"z":{"value":1}}"#)).is_empty());
     }
 
     #[test]

@@ -3296,11 +3296,27 @@ impl WallpaperHost {
         &self,
         playing: impl Fn(&str) -> bool,
     ) -> HashMap<String, UniversalAdjustments> {
-        let snapshot: Vec<(String, MonitorRuntime)> = self
-            .monitors_snapshot()
-            .into_iter()
-            .filter(|(_, rt)| matches!(rt.active, ActiveRuntime::Webview { .. }))
-            .collect();
+        // Single snapshot under monitors -> connected (the `audio_demand`
+        // lock order): entries for monitors outside the connected set are
+        // excluded — a routed write can recreate a disconnected monitor's
+        // entry after `retain_monitors` pruned it, and that phantom sorting
+        // first must not steal sound ownership from the real copy. An empty
+        // connected set means retain has never run, so it is unknown, not
+        // disconnected.
+        let snapshot: Vec<(String, MonitorRuntime)> = {
+            let monitors = self.monitors.lock();
+            let connected = self.connected_monitors.lock().clone();
+            let mut snapshot: Vec<(String, MonitorRuntime)> = monitors
+                .iter()
+                .filter(|(id, rt)| {
+                    matches!(rt.active, ActiveRuntime::Webview { .. })
+                        && (connected.is_empty() || connected.iter().any(|c| c == *id))
+                })
+                .map(|(id, rt)| (id.clone(), rt.clone()))
+                .collect();
+            snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+            snapshot
+        };
         let keys: Vec<Option<(String, bool)>> = snapshot
             .iter()
             .map(|(id, rt)| {
@@ -5324,5 +5340,44 @@ mod tests {
         let levels = host.webview_audio_adjustments(|_| false);
         assert!(!levels["A"].muted);
         assert!(levels["B"].muted);
+    }
+
+    #[test]
+    fn disconnected_phantom_copy_does_not_steal_webview_sound_ownership() {
+        let host = WallpaperHost::new();
+        let adj = UniversalAdjustments::default();
+        for id in ["A", "B"] {
+            host.set_source(
+                id,
+                crate::models::WallpaperSource::Workshop {
+                    wallpaper_id: "w1".into(),
+                },
+                Some("w1".into()),
+                Default::default(),
+            );
+            host.set_runtime(id, webview(WebviewKind::Web, id), adj, false);
+        }
+        // A disconnects: retain prunes its entry and publishes the connected
+        // set. A later routed write recreates the phantom entry, which
+        // sorts before the real copy on B.
+        host.retain_monitors(&["B".to_string()]);
+        host.set_source(
+            "A",
+            crate::models::WallpaperSource::Workshop {
+                wallpaper_id: "w1".into(),
+            },
+            Some("w1".into()),
+            Default::default(),
+        );
+        host.set_runtime("A", webview(WebviewKind::Web, "A"), adj, false);
+        let levels = host.webview_audio_adjustments(|_| true);
+        assert!(
+            !levels.contains_key("A"),
+            "disconnected phantom gets no adjustment: {levels:?}"
+        );
+        assert!(
+            !levels["B"].muted,
+            "the real connected copy keeps sound ownership"
+        );
     }
 }

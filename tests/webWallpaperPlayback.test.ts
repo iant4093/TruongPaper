@@ -1440,6 +1440,22 @@ it('rIC NATIVE path (sandbox pair exposed): options forward verbatim, the platfo
   staleCb(platformDeadline);
   expect(cb).toHaveBeenCalledTimes(1);
   void id2;
+  // Round-29 #19: native didTimeout=TRUE delivery passes through the
+  // wrap verbatim (not hardcoded false): a platform timeout deadline is
+  // still wrapped (identity differs, stamp remapped, budget counted
+  // down) but its didTimeout flag survives.
+  const seenTimeout: Array<{ didTimeout: boolean; timeStamp: number; timeRemaining: () => number }> = [];
+  const cbTimeout = vi.fn((deadline: unknown) => { seenTimeout.push(deadline as { didTimeout: boolean; timeStamp: number; timeRemaining: () => number }); });
+  ric(cbTimeout, { timeout: 10 });
+  const [handleT] = [...p.pendingIdle.keys()].slice(-1);
+  const entryT = p.pendingIdle.get(handleT)!;
+  const timeoutDeadline = { didTimeout: true, timeStamp: 777, timeRemaining: () => 0 };
+  entryT.cb(timeoutDeadline);
+  expect(cbTimeout).toHaveBeenCalledTimes(1);
+  expect(seenTimeout[0]).not.toBe(timeoutDeadline);
+  expect(seenTimeout[0].didTimeout).toBe(true);
+  expect(seenTimeout[0].timeStamp).toBe(777);
+  expect(seenTimeout[0].timeRemaining()).toBe(0);
 });
 
 it('rIC FALLBACK path (no native pair): synthetic deadline counts down from the frame budget; options.timeout beats a throttled frame', () => {
@@ -1637,6 +1653,40 @@ it('SMIL page-call wraps (SVGSVGElement exposed): a page unpauseAnimations() whi
   win.__truongpaper_set_paused(false);
   expect(svg.unpauseCalls).toBe(unpauseCallsBeforePagePause); // thaw left it alone
   expect(svg.animationsPaused()).toBe(true); // the page's own pause stands
+});
+
+it('round-29 #18: SMIL sweep re-pause branch — a recorded-but-RUNNING svg (unwrapped escape) is re-paused by the sweep; thaw resumes at the sweep-captured time', async () => {
+  const p = page();
+  const { win } = p;
+  const svg = p.makeSvg(2.5);
+  p.documentSvgs.push(svg);
+  win.__truongpaper_set_paused(true);
+  expect(svg.pauseCalls).toBe(1);
+  expect(svg.animationsPaused()).toBe(true);
+  // Escape through a path the prototype wrap cannot see (the branch's
+  // raison d'être): the timeline is in fact RUNNING again and its clock
+  // advanced to 4.25, while the host record still holds the pause-time
+  // 2.5. Simulated at the fake's native slots (pausedLevel/timeLevel) —
+  // no wrapped prototype method is involved.
+  const slots = svg as unknown as Record<string, unknown>;
+  slots.pausedLevel = false;
+  slots.timeLevel = 4.25;
+  expect(svg.animationsPaused()).toBe(false);
+  // A sweep while host-paused (observer callback) must re-pause the
+  // escapee instead of skipping recorded svgs forever, refreshing the
+  // record to the escaped clock (4.25).
+  p.mutationObservers[0].cb([{ target: p.root, addedNodes: [] }]);
+  expect(svg.pauseCalls).toBe(2); // host pause + sweep re-pause
+  expect(svg.animationsPaused()).toBe(true);
+  // Thaw resumes with the record/time intact: break getCurrentTime so
+  // resume falls back to the RECORD — it must seek to the sweep-captured
+  // 4.25 (not the stale pause-time 2.5, and not skip the re-paused svg).
+  slots.getCurrentTime = () => { throw new Error('clock gone'); };
+  win.__truongpaper_set_paused(false);
+  expect(svg.setTimeCalls).toEqual([4.25]);
+  expect(svg.unpauseCalls).toBe(1);
+  expect(svg.animationsPaused()).toBe(false);
+  delete slots.getCurrentTime;
 });
 
 it('round-27 #9: SMIL thaw RETENTION — setCurrentTime throwing at thaw keeps the host record; a second thaw unpauses', () => {
@@ -1863,6 +1913,34 @@ it('null documentElement at eval: DOMContentLoaded backstop installs when the ro
   q.fire('DOMContentLoaded', q.document);
   expect(q.mutationObservers).toHaveLength(1);
   expect(retryA.disconnect).not.toHaveBeenCalled();
+});
+
+it('round-29 #14: deferred install is exactly-once ACROSS triggers — MO-then-DCL and DCL-then-MO each install one observer', () => {
+  // MO first, then the DOMContentLoaded backstop fires anyway: the
+  // install guard must make the second trigger a no-op (a missing guard
+  // installs a second main observer on the same root).
+  const p = page(true, { nullDocumentElement: true });
+  const retryP = p.mutationObservers[0];
+  (p.document as { documentElement: unknown }).documentElement = p.root;
+  retryP.cb([]);
+  expect(p.mutationObservers).toHaveLength(2);
+  expect(retryP.disconnect).toHaveBeenCalledTimes(1);
+  p.fire('DOMContentLoaded', p.document);
+  expect(p.mutationObservers).toHaveLength(2); // still ONE main observer
+  expect(p.mutationObservers[1].observe).toHaveBeenCalledTimes(1);
+  expect(p.mutationObservers[1].observe).toHaveBeenCalledWith(p.root, { childList: true, subtree: true });
+  // DCL first, then the (disconnected) retry observer's callback fires:
+  // same exactly-once outcome in the other order.
+  const q = page(true, { nullDocumentElement: true });
+  const retryQ = q.mutationObservers[0];
+  (q.document as { documentElement: unknown }).documentElement = q.root;
+  q.fire('DOMContentLoaded', q.document);
+  expect(q.mutationObservers).toHaveLength(2);
+  expect(retryQ.disconnect).toHaveBeenCalledTimes(1);
+  retryQ.cb([]);
+  expect(q.mutationObservers).toHaveLength(2);
+  expect(q.mutationObservers[1].observe).toHaveBeenCalledTimes(1);
+  expect(retryQ.disconnect).toHaveBeenCalledTimes(1); // not re-disconnected by the dead trigger
 });
 
 it('cancels the native frame handle when a frame is cancelled during playback', () => {
@@ -3335,6 +3413,53 @@ it('connect/disconnect forward extra port arguments to the native calls (master-
   expect(noResume.createGain).not.toHaveBeenCalled();
 });
 
+it('round-29 #16: routed-media offline/no-resume leg — a media element routed into an offline (or no-resume) graph is marked routed (project level unscaled), not master-scaled', async () => {
+  const { win, AudioNode, playing, idle } = page();
+  const master = { gain: { value: 1 } };
+  win.__truongpaper_set_volume(0.25);
+  playing.volume = 0.6;
+  await playing.play();
+  expect(playing.outputLevel()).toBeCloseTo(0.15); // master-scaled pre-routing
+  // Offline context (startRendering present): connect bypasses master
+  // routing (passthrough, no gain created) BUT the media-element node
+  // still routes its element — the routed mark must land BEFORE the
+  // offline branch, so syncMedia stops master-scaling the element.
+  const offline = {
+    destination: {},
+    state: 'running',
+    startRendering: vi.fn(),
+    createGain: vi.fn(() => master),
+    addEventListener: vi.fn(),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  const offlineSource = new AudioNode(offline, playing);
+  AudioNode.nativeConnect.mockClear();
+  expect(offlineSource.connect(offline.destination)).toBe(offline.destination);
+  expect(AudioNode.nativeConnect.mock.calls).toEqual([[offline.destination]]); // passthrough, no master hop
+  expect(offline.createGain).not.toHaveBeenCalled();
+  expect(playing.outputLevel()).toBeCloseTo(0.6); // routed: project level, NOT 0.6*0.25
+  expect(playing.volume).toBe(0.6); // project level unchanged either way
+  // No-resume twin on a second element: same routed marking.
+  idle.volume = 0.5;
+  await idle.play();
+  expect(idle.outputLevel()).toBeCloseTo(0.125); // 0.5 * 0.25 master
+  const noResume = {
+    destination: {},
+    state: 'running',
+    createGain: vi.fn(() => master),
+    addEventListener: vi.fn(),
+  };
+  const noResumeSource = new AudioNode(noResume, idle);
+  expect(noResumeSource.connect(noResume.destination)).toBe(noResume.destination);
+  expect(noResume.createGain).not.toHaveBeenCalled();
+  expect(idle.outputLevel()).toBeCloseTo(0.5); // routed: unscaled
+  // Master changes no longer scale either routed element.
+  win.__truongpaper_set_volume(0);
+  expect(playing.outputLevel()).toBeCloseTo(0.6);
+  expect(idle.outputLevel()).toBeCloseTo(0.5);
+});
+
 it('AudioNode native calls keep the originating NODE as receiver (only the master→destination hookup receives on the master)', () => {
   const { win, AudioNode } = page();
   const master = { gain: { value: 1 } };
@@ -4643,6 +4768,15 @@ it('shadow-tree animationstart/transitionrun dispatch pauses shadow animations w
   const { win } = p;
   const host = new p.FakeElement();
   const shadow = host.attachShadow({ mode: 'open' });
+  // Round-29 #17: the shadow-root listeners are registered in CAPTURE
+  // phase — FakeShadowRoot records the capture flag per handler (and its
+  // removeEventListener honors it), so a non-capture registration (which
+  // would not fire for non-bubbling shadow-tree starts in a real engine)
+  // fails here even though direct dispatch below would still reach it.
+  expect(shadow.handlers.get('animationstart')).toHaveLength(1);
+  expect(shadow.handlers.get('animationstart')![0].capture).toBe(true);
+  expect(shadow.handlers.get('transitionrun')).toHaveLength(1);
+  expect(shadow.handlers.get('transitionrun')![0].capture).toBe(true);
   const shadowAnim = {
     id: 'shadow-anim',
     playState: 'running',
@@ -6407,6 +6541,34 @@ it('round-26: map-wrap install sites — pauseMedia (sweep-only, never play()-tr
   q.idle.isConnected = true;
   qFire([{ target: q.root, addedNodes: [q.idle], removedNodes: [] }]);
   expect(q.idle.paused).toBe(true); // NOT played: park withdrawn by the dropRemoved-installed map wrap
+});
+
+it('round-29 #15: pauseMedia emptied leg — a never-trackMedia sweep-only element\'s emptied reset withdraws its sweep-recorded intent', async () => {
+  // Subject: `idle` is natively playing WITHOUT ever going through the
+  // wrapped play()/trackMedia (its intent is recorded ONLY by the
+  // host-pause sweep's pauseMedia). The emptied listener pauseMedia
+  // ensures must withdraw that sweep intent on a resource reset.
+  const p = page();
+  const { win, idle, playing } = p;
+  idle.paused = false; // native playing state, no play() call, no tracking
+  await playing.play(); // control: properly play()-tracked
+  win.__truongpaper_set_paused(true); // sweep pauseMedia(idle) records intent + wires emptied
+  expect(idle.paused).toBe(true);
+  expect(playing.paused).toBe(true);
+  idle.dispatchEvent(new Event('emptied'));
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed: emptied withdrew the sweep intent
+  expect(playing.paused).toBe(false); // control replayed
+  // Control twin: identical sweep-only setup WITHOUT the emptied DOES
+  // replay — proving the intent existed and only the emptied withdrew it.
+  const q = page();
+  q.idle.paused = false;
+  await q.playing.play();
+  q.win.__truongpaper_set_paused(true);
+  expect(q.idle.paused).toBe(true);
+  q.win.__truongpaper_set_paused(false);
+  expect(q.idle.paused).toBe(false); // replayed via the sweep-recorded intent
+  expect(q.playing.paused).toBe(false);
 });
 
 it('round-26: string-form setAttribute updates the attached Attr node WITHOUT its JS setter, so only the media/source string-set wraps clear', async () => {

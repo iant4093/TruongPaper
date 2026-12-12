@@ -935,6 +935,55 @@ impl RotationScheduler {
         }
     }
 
+    /// Discards a superseded plan's deferred entries when a *fresh* plan
+    /// supersedes it: a fresh emission carries no predecessor `seq`, so the
+    /// stamp loop's slot-scoped retag never runs for it and an entry tagged
+    /// with the superseded seq keeps a dead tag no later success releases.
+    /// The entry for the slot the fresh plan shows (`keep_slot`) is kept —
+    /// the persistable drain retags it to the fresh plan's seq via its
+    /// owning-plan match — and every other entry for the seq is discarded;
+    /// a fresh plan naming no slot adopts no entry, so all of the seq's
+    /// entries go.
+    fn discard_superseded_deferred_on_fresh_emission(
+        &mut self,
+        monitor_id: &str,
+        superseded_seq: u64,
+        keep_slot: Option<(String, usize)>,
+    ) {
+        if superseded_seq == 0 {
+            return;
+        }
+        if let Some((playlist_id, index)) = &keep_slot {
+            self.discard_superseded_deferred_slot(
+                monitor_id,
+                superseded_seq,
+                Some((playlist_id.as_str(), *index)),
+            );
+            return;
+        }
+        let stale: Vec<(String, String, usize)> = self
+            .deferred_tags
+            .iter()
+            .filter(|(change, tag)| change.0 == monitor_id && **tag == superseded_seq)
+            .map(|(change, _)| change.clone())
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        for change in &stale {
+            self.deferred_tags.remove(change);
+        }
+        self.position_changes
+            .retain(|change| !stale.contains(change));
+        if !self
+            .deferred_tags
+            .keys()
+            .any(|change| change.0 == monitor_id)
+        {
+            self.revision_deferred_positions.remove(monitor_id);
+        }
+    }
+
     /// When the next timed rotation (or a visibility re-check) is due after the last plan.
     pub fn next_wake(&self) -> Option<Instant> {
         self.next_wake
@@ -1405,6 +1454,27 @@ impl RotationScheduler {
                         }
                     }
                 }
+                // The pending retry captured above was consumed from
+                // `retries` even when it is not re-emitted here as a draw
+                // (not a draw retry, no longer revalidatable, or a launch
+                // rotation superseded it): its deferred entry stays tagged
+                // with the retry's seq, which this fresh plan's stamp kills
+                // — a restore success releases none and no other success
+                // matches that seq, so the entry would strand behind the
+                // deferred mark. Discard it slot-scoped against the slot
+                // actually emitted; a re-emitted draw retry keeps its entry
+                // (same slot, adopted by the persistable drain's retag).
+                let superseded_retry_seq = if photo_draw_retry {
+                    None
+                } else {
+                    pending_retry.as_ref().map(|retry| retry.seq)
+                };
+                let keep_slot = match &action {
+                    RotationAction::ShowPlaylistItem {
+                        playlist_id, index, ..
+                    } => Some((playlist_id.clone(), *index)),
+                    _ => None,
+                };
                 s.last_rotation = now;
                 s.wake_pending = false;
                 out.push(PlannedRotation {
@@ -1420,6 +1490,13 @@ impl RotationScheduler {
                     manual_routed_generations: Vec::new(),
                     playlist_revision: 0,
                 });
+                if let Some(seq) = superseded_retry_seq {
+                    self.discard_superseded_deferred_on_fresh_emission(
+                        &m.monitor_id,
+                        seq,
+                        keep_slot,
+                    );
+                }
                 if forced.iter().any(|(id, _)| id == &m.monitor_id) {
                     for entry in forced.iter().filter(|(id, _)| id == &m.monitor_id) {
                         requeue_forced.push(entry.clone());
@@ -1432,10 +1509,13 @@ impl RotationScheduler {
                 // the retry was planned against the pre-press state and must not fire
                 // afterwards (the retry loop would also drop it against this plan, losing
                 // the rollback bookkeeping).
-                let cleared_retry = self
+                let superseded_retry_seqs: Vec<u64> = self
                     .retries
                     .iter()
-                    .any(|(p, _)| p.monitor_id == m.monitor_id);
+                    .filter(|(p, _)| p.monitor_id == m.monitor_id)
+                    .map(|(p, _)| p.seq)
+                    .collect();
+                let cleared_retry = !superseded_retry_seqs.is_empty();
                 if cleared_retry {
                     forced_suppress_position_prev.insert(m.monitor_id.clone());
                 }
@@ -1455,6 +1535,12 @@ impl RotationScheduler {
                     }
                 }
                 if let Some(action) = action {
+                    let keep_slot = match &action {
+                        RotationAction::ShowPlaylistItem {
+                            playlist_id, index, ..
+                        } => Some((playlist_id.clone(), *index)),
+                        _ => None,
+                    };
                     out.push(PlannedRotation {
                         monitor_id: m.monitor_id.clone(),
                         source: m.source.clone(),
@@ -1468,6 +1554,21 @@ impl RotationScheduler {
                         manual_routed_generations: Vec::new(),
                         playlist_revision: 0,
                     });
+                    // The cleared retry's advance never reached the display
+                    // and its deferred entry is tagged with the retry's
+                    // (now dead) seq: the fresh forced plan's stamp kills
+                    // that seq, so no later success releases the entry and
+                    // it would strand queued, blocking the deferred mark.
+                    // Discard it slot-scoped like the retry-fallback discard
+                    // — the entry for the slot this press actually shows is
+                    // kept and adopted by the persistable drain's retag.
+                    for seq in &superseded_retry_seqs {
+                        self.discard_superseded_deferred_on_fresh_emission(
+                            &m.monitor_id,
+                            *seq,
+                            keep_slot.clone(),
+                        );
+                    }
                 } else if cleared_retry {
                     // The press cleared the retry but has nothing to show
                     // (the playlist emptied or every item is now
@@ -1523,7 +1624,30 @@ impl RotationScheduler {
             };
             s.last_rotation = now;
             s.wake_pending = false;
+            // A prior advance that is still running detached (or one that
+            // exhausted its retries with no rollback base standing) owns a
+            // deferred entry tagged with its seq; this fresh timer/wake
+            // plan's stamp kills that seq, so the entry could never be
+            // released by the new plan's success and would strand behind
+            // the deferred mark. Capture the superseded seq now (the
+            // detached track first, else the latest stamped seq while no
+            // rollback base stands) and discard its entry slot-scoped at
+            // emission below.
+            let mut superseded_seqs: Vec<u64> = Vec::new();
+            if let Some((seq, _)) = self.detached_in_flight.get(&m.monitor_id) {
+                superseded_seqs.push(*seq);
+            } else if !self.position_prev.contains_key(&m.monitor_id) {
+                if let Some(seq) = self.latest_seq.get(&m.monitor_id) {
+                    superseded_seqs.push(*seq);
+                }
+            }
             if let Some(action) = rotation_action(s, m, false, playable_ids) {
+                let keep_slot = match &action {
+                    RotationAction::ShowPlaylistItem {
+                        playlist_id, index, ..
+                    } => Some((playlist_id.clone(), *index)),
+                    _ => None,
+                };
                 out.push(PlannedRotation {
                     monitor_id: m.monitor_id.clone(),
                     source: m.source.clone(),
@@ -1537,6 +1661,13 @@ impl RotationScheduler {
                     manual_routed_generations: Vec::new(),
                     playlist_revision: 0,
                 });
+                for seq in &superseded_seqs {
+                    self.discard_superseded_deferred_on_fresh_emission(
+                        &m.monitor_id,
+                        *seq,
+                        keep_slot.clone(),
+                    );
+                }
             }
         }
 
@@ -3472,14 +3603,18 @@ async fn run_tick(
         // the deferred advance) a plan whose span entry has moved.
         let current_routed = state.host.routed_entry_id(&plan.monitor_id);
         let manual_current = manual_generation_current_routed(&plan, Some(&current_routed));
-        let executed_success = executed_success(&scheduler, &plan, &outcome, manual_current);
         let release_key = (
             plan.monitor_id.clone(),
             plan.seq,
             plan.action == RotationAction::Restore,
         );
-        note_outcome(scheduler, plan, outcome, Instant::now(), manual_current);
-        if executed_success {
+        // Persist only when `note_outcome` accepted the success: computing
+        // success before it let a playlist edit landing between the two
+        // take the revision-dropped failure path inside `note_outcome`
+        // while this drain still persisted the deferred advance into the
+        // edited playlist's slot.
+        let accepted = note_outcome(scheduler, plan, outcome, Instant::now(), manual_current);
+        if accepted {
             let deferred = scheduler.take_deferred_position_changes(
                 &release_key.0,
                 release_key.1,
@@ -3539,14 +3674,18 @@ async fn run_tick(
         // a routed move outside the stamped group landing after that check.
         let current_routed = state.host.routed_entry_id(&plan.monitor_id);
         let manual_current = manual_generation_current_routed(&plan, Some(&current_routed));
-        let executed_success = executed_success(&scheduler, &plan, &outcome, manual_current);
         let release_key = (
             plan.monitor_id.clone(),
             plan.seq,
             plan.action == RotationAction::Restore,
         );
-        note_outcome(scheduler, plan, outcome, Instant::now(), manual_current);
-        if executed_success {
+        // Persist only when `note_outcome` accepted the success: computing
+        // success before it let a playlist edit landing between the two
+        // take the revision-dropped failure path inside `note_outcome`
+        // while this drain still persisted the deferred advance into the
+        // edited playlist's slot.
+        let accepted = note_outcome(scheduler, plan, outcome, Instant::now(), manual_current);
+        if accepted {
             let deferred = scheduler.take_deferred_position_changes(
                 &release_key.0,
                 release_key.1,
@@ -3632,7 +3771,10 @@ fn persist_position_changes_with_origins(
 /// check) because an edit landing after that check but before this
 /// confirmation must not confirm the advance (clear `position_prev`, release
 /// the deferred index for persistence into the edited playlist's slot);
-/// `note_outcome` replan-handles that mismatch instead.
+/// `note_outcome` replan-handles that mismatch instead. `note_outcome`
+/// evaluates this as its final success gate and returns the verdict, so
+/// callers persist a deferred advance only when `note_outcome` accepted it
+/// — never from a success computed before `note_outcome` ran.
 fn executed_success(
     scheduler: &RotationScheduler,
     plan: &PlannedRotation,
@@ -3653,13 +3795,20 @@ fn executed_success(
 /// rotate again as soon as the first one finishes), but its detached task reports the real
 /// outcome later via [`queue_detached_outcome`], which is then fed through here and retried
 /// on failure like any other.
+///
+/// Returns whether the outcome was accepted as an executed success (the
+/// final branch below, with [`executed_success`] holding at that instant):
+/// `run_tick` persists the plan's deferred position changes on exactly
+/// this verdict, so they are never persisted for an outcome `note_outcome`
+/// instead recorded as a failure/discard (notably a playlist edit landing
+/// after an earlier success computation).
 fn note_outcome(
     scheduler: &mut RotationScheduler,
     plan: PlannedRotation,
     outcome: PlanOutcome,
     now: Instant,
     manual_current: bool,
-) {
+) -> bool {
     if outcome.still_running {
         // Record the in-flight detached plan (maximal `seq` wins): while it
         // stands, `plan` must not overwrite `position_prev` with this
@@ -3678,7 +3827,7 @@ fn note_outcome(
         if plan.seq > tracked.0 {
             *tracked = (plan.seq, target);
         }
-        return;
+        return false;
     }
     if scheduler
         .detached_in_flight
@@ -3700,11 +3849,12 @@ fn note_outcome(
         // discard branch below instead — queueing its immediate retry
         // would re-stamp it post-manual and overwrite the manual wallpaper.
         scheduler.note_failed_with_delay(plan, now, Duration::ZERO);
+        return false;
     } else if outcome.superseded || !manual_current {
         // Dropped without executing because a manual/source change (or
-        // shutdown) superseded it — or it executed, but the same
-        // manual-generation verdict `run_tick` used for `executed_success`
-        // says a manual action superseded it meanwhile. Either way,
+        // shutdown) superseded it — or it executed, but the manual_current
+        // verdict `run_tick` passed in says a manual action superseded it
+        // meanwhile. Either way,
         // neither confirm the advance (success would clear
         // `position_prev` as shown and release deferred positions for
         // persistence) nor retry it. Clean its bookkeeping now, at
@@ -3713,8 +3863,10 @@ fn note_outcome(
         // handling never matches this monitor, so its
         // retry/deferred/`position_prev` would linger.
         scheduler.discard_superseded_advance(&plan, outcome.pause_superseded);
+        return false;
     } else if outcome.failed {
         scheduler.note_failed(plan, now);
+        return false;
     } else if !playlist_revision_current(&plan) {
         // The playlist was edited after execute's post-install revision check
         // but before this outcome was confirmed: confirming as success would
@@ -3723,9 +3875,16 @@ fn note_outcome(
         // revision-dropped path instead (immediate retry replans from the
         // edited playlist with the rollback base kept).
         scheduler.note_failed_with_delay(plan, now, Duration::ZERO);
-    } else {
+        return false;
+    }
+    // Final success gate, evaluated here (not by the caller before this
+    // call): only an accepted success is confirmed and reported, so the
+    // caller's deferred persist keys on `note_outcome`'s own verdict.
+    let accepted = executed_success(scheduler, &plan, &outcome, manual_current);
+    if accepted {
         scheduler.note_succeeded(&plan);
     }
+    accepted
 }
 
 /// What one planned rotation did.
@@ -6340,6 +6499,237 @@ mod tests {
             Some(&("p1".into(), 0)),
             "failed advance's unshown index must not become the rollback base"
         );
+    }
+
+    #[test]
+    fn forced_next_discards_the_cleared_retry_deferred_entry() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false); // advance 0 -> 1, deferred
+        assert!(s.take_persistable_position_changes(&launch).is_empty());
+        assert_eq!(
+            s.deferred_tags.get(&("A".to_string(), "p1".to_string(), 1)),
+            Some(&launch[0].seq)
+        );
+        s.note_failed(launch[0].clone(), t0);
+        // Forced Next clears the retry and advances 1 -> 2: the cleared
+        // retry's deferred entry (dead seq once the forced plan stamps)
+        // must be discarded slot-scoped at emission, or it strands queued
+        // and blocks the deferred mark past the forced success.
+        s.note_force_next("A");
+        let plans = s.plan(secs(t0, 1), &ticks, 0, false);
+        assert_eq!(plans.len(), 1);
+        assert!(matches!(
+            plans[0].action,
+            RotationAction::ShowPlaylistItem { index: 2, .. }
+        ));
+        assert!(
+            !s.deferred_tags
+                .contains_key(&("A".to_string(), "p1".to_string(), 1)),
+            "cleared retry's deferred entry must be discarded at forced emission"
+        );
+        assert_eq!(
+            s.position_changes,
+            vec![("A".to_string(), "p1".to_string(), 2)]
+        );
+        assert!(s.take_persistable_position_changes(&plans).is_empty());
+        s.note_succeeded(&plans[0]);
+        assert!(
+            !s.revision_deferred_positions.contains("A"),
+            "forced success must not stay blocked by the dead-tagged entry"
+        );
+        assert_eq!(
+            s.take_deferred_position_changes("A", plans[0].seq, false),
+            vec![(("A".to_string(), "p1".to_string(), 2), plans[0].seq)]
+        );
+    }
+
+    #[test]
+    fn restore_falling_back_to_a_different_slot_discards_the_retry_entry() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false); // advance 0 -> 1
+        assert!(s.take_persistable_position_changes(&launch).is_empty());
+        s.note_succeeded(&launch[0]);
+        assert_eq!(
+            s.take_deferred_position_changes("A", launch[0].seq, false)
+                .len(),
+            1
+        );
+        let advanced = s.plan(secs(t0, 60), &ticks, 0, false); // advance 1 -> 2
+        assert!(s.take_persistable_position_changes(&advanced).is_empty());
+        let retry_seq = advanced[0].seq;
+        assert_eq!(
+            s.deferred_tags.get(&("A".to_string(), "p1".to_string(), 2)),
+            Some(&retry_seq)
+        );
+        s.note_failed(advanced[0].clone(), secs(t0, 60));
+        assert_eq!(s.retries.len(), 1);
+        // Disconnect, then reconnect after the retry's slot was edited
+        // away: the restore consumes the pending retry but falls back to
+        // index 0 instead of re-emitting the (non-draw) retry. Its
+        // deferred entry, tagged with the retry's dead seq, must be
+        // discarded or it strands past the restore success.
+        s.mark_disconnected("A");
+        let edited = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b")]);
+        let plans = s.plan(secs(t0, 120), &[playlist_tick("A", &edited)], 0, false);
+        assert_eq!(plans.len(), 1);
+        assert!(matches!(
+            plans[0].action,
+            RotationAction::ShowPlaylistItem { index: 0, .. }
+        ));
+        assert!(s.retries.is_empty(), "retry consumed by the restore");
+        assert!(
+            !s.deferred_tags
+                .contains_key(&("A".to_string(), "p1".to_string(), 2)),
+            "retry entry for the superseded slot must be discarded"
+        );
+        assert_eq!(
+            s.position_changes,
+            vec![("A".to_string(), "p1".to_string(), 0)]
+        );
+        assert!(s.take_persistable_position_changes(&plans).is_empty());
+        s.note_succeeded(&plans[0]);
+        assert!(!s.revision_deferred_positions.contains("A"));
+    }
+
+    #[test]
+    fn timer_advance_discards_detached_prior_deferred_entry() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false); // advance 0 -> 1, deferred
+        assert!(s.take_persistable_position_changes(&launch).is_empty());
+        assert_eq!(
+            s.deferred_tags.get(&("A".to_string(), "p1".to_string(), 1)),
+            Some(&launch[0].seq)
+        );
+        // The launch advance keeps running detached; the next timer
+        // advance supersedes it. Its deferred entry must be discarded
+        // slot-scoped at emission — the new stamp kills its seq, so it
+        // would otherwise strand after the new advance's success.
+        assert!(!note_outcome(
+            &mut s,
+            launch[0].clone(),
+            PLAN_STILL_RUNNING,
+            t0,
+            true
+        ));
+        let second = s.plan(secs(t0, 60), &ticks, 0, false); // advance 1 -> 2
+        assert_eq!(second.len(), 1);
+        assert!(matches!(
+            second[0].action,
+            RotationAction::ShowPlaylistItem { index: 2, .. }
+        ));
+        assert!(
+            !s.deferred_tags
+                .contains_key(&("A".to_string(), "p1".to_string(), 1)),
+            "detached prior's deferred entry must be discarded at timer emission"
+        );
+        assert_eq!(
+            s.position_changes,
+            vec![("A".to_string(), "p1".to_string(), 2)]
+        );
+        assert!(s.take_persistable_position_changes(&second).is_empty());
+        s.note_succeeded(&second[0]);
+        assert!(!s.revision_deferred_positions.contains("A"));
+        assert_eq!(
+            s.take_deferred_position_changes("A", second[0].seq, false),
+            vec![(("A".to_string(), "p1".to_string(), 2), second[0].seq)]
+        );
+    }
+
+    #[test]
+    fn timer_advance_discards_post_exhaustion_no_base_deferred_entry() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false); // advance 0 -> 1, deferred
+        assert!(s.take_persistable_position_changes(&launch).is_empty());
+        // Exhaust the advance with no rollback base standing: no rollback
+        // change queues and the deferred entry/mark stay. The next timer
+        // advance supersedes the exhausted seq, so its entry must be
+        // discarded slot-scoped at emission.
+        s.position_prev.remove("A");
+        for _ in 0..=MAX_RETRIES {
+            s.note_failed(launch[0].clone(), t0);
+        }
+        assert!(s.retries.is_empty());
+        assert!(s.revision_deferred_positions.contains("A"));
+        assert_eq!(
+            s.deferred_tags.get(&("A".to_string(), "p1".to_string(), 1)),
+            Some(&launch[0].seq)
+        );
+        let plans = s.plan(secs(t0, 60), &ticks, 0, false); // advance 1 -> 2
+        assert_eq!(plans.len(), 1);
+        assert!(
+            !s.deferred_tags
+                .contains_key(&("A".to_string(), "p1".to_string(), 1)),
+            "post-exhaustion prior's deferred entry must be discarded at timer emission"
+        );
+        assert_eq!(
+            s.position_changes,
+            vec![("A".to_string(), "p1".to_string(), 2)]
+        );
+    }
+
+    #[test]
+    fn note_outcome_acceptance_gates_the_caller_persist() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false); // advance 0 -> 1
+                                                   // A success outcome at the current revision is accepted.
+        assert!(note_outcome(
+            &mut s,
+            launch[0].clone(),
+            PlanOutcome::default(),
+            t0,
+            true
+        ));
+        let plans = s.plan(secs(t0, 60), &ticks, 0, false); // advance 1 -> 2
+        assert_eq!(s.position_prev.get("A"), Some(&("p1".to_string(), 1)));
+        // An edit landing after emission but before confirmation must make
+        // `note_outcome` reject the success (revision-dropped failure
+        // path), so the caller never persists the deferred advance into
+        // the edited playlist's slot.
+        invalidate_playlist_cache();
+        assert!(!playlist_revision_current(&plans[0]));
+        assert!(!note_outcome(
+            &mut s,
+            plans[0].clone(),
+            PlanOutcome::default(),
+            secs(t0, 61),
+            true
+        ));
+        assert_eq!(
+            s.position_prev.get("A"),
+            Some(&("p1".to_string(), 1)),
+            "rejected success keeps the rollback base"
+        );
+        assert_eq!(
+            s.retries.len(),
+            1,
+            "rejected success is retried immediately"
+        );
+        assert_eq!(s.retries[0].1, secs(t0, 61));
     }
 
     #[test]

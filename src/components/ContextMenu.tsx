@@ -34,6 +34,19 @@ function hasSelection(field: Editable): boolean {
   }
 }
 
+/** Input types with NO text-selection API in Chromium: `select()` is a
+ *  no-op (and selectionStart/setSelectionRange throw or read null) for
+ *  number and the date/time family. Email DOES support selection in
+ *  Chromium, so it stays supported. Textareas always support it. This
+ *  mirrors the type table `hasSelection` relies on (its try/catch is the
+ *  runtime backstop); Select-all gates on it up front instead of looking
+ *  enabled and silently doing nothing. */
+const NO_SELECTION_INPUT_TYPES = new Set(['number', 'date', 'month', 'week', 'time', 'datetime-local']);
+function fieldSupportsSelection(field: Editable): boolean {
+  if (field instanceof HTMLTextAreaElement) return true;
+  try { return !NO_SELECTION_INPUT_TYPES.has(field.type); } catch { return false; }
+}
+
 /** Build-time snapshot of the window selection for the non-field Copy path:
  *  the captured string PLUS its range, so a selection changed behind an
  *  open menu (Ctrl+A, a new drag/range) is detected at activation instead
@@ -269,7 +282,7 @@ export function contextMenuItems(
           }
         },
       },
-      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled, run: () => { if (!field.isConnected || field.disabled) return; field.focus(); field.select(); } },
+      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled || !fieldSupportsSelection(field), run: () => { if (!field.isConnected || field.disabled || !fieldSupportsSelection(field)) return; field.focus(); field.select(); } },
     );
   } else if (selected) {
     // Build-time selection snapshot (string + range): revalidated at
@@ -327,6 +340,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   const listRef = useRef<HTMLUListElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const layerRef = useRef<symbol | null>(null);
+  // Closing generation: set the moment activation/close starts, cleared
+  // only when a NEW menu opens. A synchronous `input` event from the
+  // activation itself (execCommand('cut')/insertText dispatch during
+  // run()) reaches the capture drift listener BEFORE the close renders —
+  // the refresh must no-op then instead of re-enqueueing a rebuilt menu
+  // over the setMenu(null) and resurrecting the closed menu.
+  const menuClosingRef = useRef(false);
   const swallowerCleanupRef = useRef<(() => void) | null>(null);
   // Opener field snapshot at menu-build time (item: live Cut/Copy refresh).
   const buildFieldSnapshotRef = useRef<{ field: Editable; value: string; start: number | null; end: number | null } | null>(null);
@@ -334,9 +354,10 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   // (Ctrl+A behind the menu) refreshes the Copy item from this, instead of
   // bailing just because there is no field snapshot.
   const buildSelectionSnapshotRef = useRef<SelectionSnapshot | null>(null);
-  const close = useCallback(() => setMenu(null), []);
+  const close = useCallback(() => { menuClosingRef.current = true; setMenu(null); }, []);
   /** Close and give keyboard focus back to whatever opened the menu. */
   const closeAndRestore = useCallback(() => {
+    menuClosingRef.current = true;
     setMenu(null);
     // A <body> opener is NO opener (its focus() trivially "lands" on
     // <body> itself, bypassing the heading fallback below).
@@ -361,6 +382,9 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   // the build snapshot. Recompute Cut/Copy disabled from CURRENT field state
   // (drifted => disabled) and return whether drifted (activation must abort).
   const refreshMenuForFieldDrift = useCallback((): boolean => {
+    // Closing (activation started): no-op — never re-enqueue a rebuilt
+    // menu over the pending close (see menuClosingRef).
+    if (menuClosingRef.current) return true;
     const snap = buildFieldSnapshotRef.current;
     if (!snap) {
       // Non-field menus: drift is the WINDOW selection moving away from
@@ -409,7 +433,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         if (it.label === 'Cut') disabled = drifted || field.disabled || !hasSel || field.type === 'password' || field.readOnly;
         else if (it.label === 'Copy') disabled = drifted || field.disabled || !hasSel || field.type === 'password';
         else if (it.label === 'Paste') disabled = field.readOnly || field.disabled;
-        else if (it.label === 'Select all') disabled = field.disabled;
+        else if (it.label === 'Select all') disabled = field.disabled || !fieldSupportsSelection(field);
         else return it;
         if (it.disabled === disabled) return it;
         changed = true;
@@ -502,7 +526,32 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   // item disabled — never a silent vanish or a stale clipboard write.
   const activateMenuItem = useCallback((item: ContextMenuItem, activationKey?: string) => {
     if (item.disabled) return;
-    if ((item.label === 'Cut' || item.label === 'Copy') && refreshMenuForFieldDrift()) return;
+    // Verify-first for ALL field commands (Cut/Copy/Paste/Select all): the
+    // field may have become disabled/readOnly/detached (or, for Select all,
+    // lost selection support) behind the menu with NO input/selectionchange
+    // to refresh it — refresh now (which re-disables the item, keeping the
+    // menu open) and abort on the CURRENT field state instead of closing
+    // the menu and letting the run() guards silently return. Value/
+    // selection drift still aborts Cut/Copy (their clipboard content is
+    // build-time); Paste/Select-all act on current state, so only their
+    // editable-state drift blocks them. Copy from a readOnly field stays
+    // allowed; Select-all on a readOnly field stays allowed.
+    const fieldSnap = buildFieldSnapshotRef.current;
+    const isFieldItem = !!fieldSnap && (item.label === 'Cut' || item.label === 'Copy' || item.label === 'Paste' || item.label === 'Select all');
+    if (isFieldItem) {
+      const drifted = refreshMenuForFieldDrift();
+      const field = fieldSnap.field;
+      let stateBlocked = false;
+      try {
+        stateBlocked = !field.isConnected || field.disabled
+          || ((item.label === 'Paste' || item.label === 'Cut') && field.readOnly)
+          || (item.label === 'Select all' && !fieldSupportsSelection(field));
+      } catch { stateBlocked = true; }
+      if (stateBlocked) return;
+      if ((item.label === 'Cut' || item.label === 'Copy') && drifted) return;
+    } else if (item.label === 'Cut' || item.label === 'Copy') {
+      if (refreshMenuForFieldDrift()) return;
+    }
     closeAndRestore();
     if (activationKey) armRepeatSwallower(activationKey);
     void item.run();
@@ -620,6 +669,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       }
       setHighlight(-1);
       setKeyboardActive(false);
+      menuClosingRef.current = false;
       menuInstanceSeqRef.current += 1;
       const anchor = anchoredCoords(openerRef.current ?? (targetEl instanceof HTMLElement ? targetEl : null));
       setMenu({ x: anchor.x, y: anchor.y, items, instance: menuInstanceSeqRef.current, keyboardInvoked: anchor.keyboardInvoked });
@@ -729,8 +779,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     window.addEventListener('keydown', onKey, true);
     document.addEventListener('keydown', onNavKey, true);
     window.addEventListener('blur', close);
-    window.addEventListener('resize', close);
-    document.addEventListener('scroll', close, true);
+    // Resize/scroll closes go through closeAndRestore like Escape/Tab: a
+    // keyboard-invoked menu holds list focus, and a plain close() unmount
+    // would strand focus on <body> instead of returning it to the opener.
+    window.addEventListener('resize', closeAndRestore);
+    document.addEventListener('scroll', closeAndRestore, true);
     return () => {
       popEscapeLayer(layer);
       if (layerRef.current === layer) layerRef.current = null;
@@ -742,8 +795,8 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       window.removeEventListener('keydown', onKey, true);
       document.removeEventListener('keydown', onNavKey, true);
       window.removeEventListener('blur', close);
-      window.removeEventListener('resize', close);
-      document.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', closeAndRestore);
+      document.removeEventListener('scroll', closeAndRestore, true);
     };
   }, [menuInstance, close, closeAndRestore, armRepeatSwallower, refreshMenuForFieldDrift, activateMenuItem]);
 

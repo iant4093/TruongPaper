@@ -22,6 +22,7 @@ import { WallpaperCard } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
 import { confirmAction, toast, useFeedback } from '../src/store/feedback';
 import { setSettingsBusy } from '../src/components/settingsBusy';
+import { filterWorkshopItems, isLocalSteamItem } from '../src/components/views/SteamWorkshopView';
 
 /** Wallpaper tiles (focusable, not clickable: the highlight marks the current wallpaper). */
 const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-grid-select]'));
@@ -65,10 +66,18 @@ describe('toasts and confirmations', () => {
     act(() => { toast.success('Saved'); toast.error(new Error('Nope'), 'Could not save'); });
     expect(screen.getByText('Saved')).toBeTruthy();
     expect(screen.getByRole('alert').textContent).toContain('Could not save: Nope');
-    await act(async () => { await vi.advanceTimersByTimeAsync(4100); });
+    // Round-29 #4 near-exact timing: not before 4000ms, gone by 4000+ε
+    // (1ms short still visible, +2ms across the boundary gone) — a
+    // 3000/5000ms constant mutant would pass the old 4100ms-advance pin.
+    await act(async () => { await vi.advanceTimersByTimeAsync(3999); });
+    expect(screen.getByText('Saved')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); });
     expect(screen.queryByText('Saved')).toBeNull();
     expect(screen.getByRole('alert')).toBeTruthy();
-    await act(async () => { await vi.advanceTimersByTimeAsync(4100); });
+    // Error twin at 8000ms: still visible at 7999ms total, gone at 8001ms.
+    await act(async () => { await vi.advanceTimersByTimeAsync(3998); }); // 4001 + 3998 = 7999
+    expect(screen.getByRole('alert')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // 8001
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
@@ -79,6 +88,28 @@ describe('toasts and confirmations', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Undo' })); });
     expect(undo).toHaveBeenCalledTimes(1);
     expect(screen.queryByText('Deleted')).toBeNull();
+  });
+
+  it('round-29 #5: Undo async double-click — second click while pending does not re-run; button disabled while undoing', async () => {
+    let releaseUndo!: () => void;
+    const undoGate = new Promise<void>((resolve) => { releaseUndo = resolve; });
+    const undo = vi.fn(() => undoGate);
+    render(<FeedbackHost />);
+    act(() => { toast.info('Deleted pending', undo); });
+    const undoButton = screen.getByRole('button', { name: 'Undo' });
+    await act(async () => { fireEvent.click(undoButton); });
+    expect(undo).toHaveBeenCalledTimes(1);
+    // While the undo flight is pending the button is disabled (label
+    // flips to Undoing…) — a second activation must not re-run it.
+    const pendingButton = screen.getByRole('button', { name: 'Undoing…' }) as HTMLButtonElement;
+    expect(pendingButton.disabled).toBe(true);
+    await act(async () => { fireEvent.click(pendingButton); });
+    expect(undo).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Deleted pending')).toBeTruthy(); // toast held during flight
+    await act(async () => { releaseUndo(); });
+    await act(async () => {});
+    expect(undo).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('Deleted pending')).toBeNull();
   });
 
   it('confirmAction resolves true on confirm, false on cancel and on Escape', async () => {
@@ -97,6 +128,42 @@ describe('toasts and confirmations', () => {
     act(() => { result = confirmAction('Third?', 'Do it'); });
     await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
     expect(await result).toBe(false);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('round-29 #3: concurrent confirms queue — ask2 waits pending behind ask1, promotes on answer1 (not settled), answer2 resolves it', async () => {
+    render(<FeedbackHost />);
+    let first!: Promise<boolean>;
+    let second!: Promise<boolean>;
+    act(() => { first = confirmAction('First question?', 'First yes'); });
+    act(() => { second = confirmAction('Second question?', 'Second yes', 'Queued behind the first.'); });
+    // Settlement flags: neither promise may settle before its own answer.
+    let firstSettled: boolean | null = null;
+    let secondSettled: boolean | null = null;
+    void first.then((v) => { firstSettled = v; });
+    void second.then((v) => { secondSettled = v; });
+    // ask1 visible; ask2 queued but NOT visible and NOT settled — no
+    // prompt overwrite (ask1's title/label stand) and no orphan settle.
+    const dialog1 = screen.getByRole('alertdialog', { name: 'First question?' });
+    expect(dialog1).toBeTruthy();
+    expect(screen.queryByRole('alertdialog', { name: 'Second question?' })).toBeNull();
+    await act(async () => {});
+    expect(firstSettled).toBeNull();
+    expect(secondSettled).toBeNull();
+    // Answer 1: ask1 resolves true; ask2 is PROMOTED to visible (its own
+    // title/label/message) and still not settled — promotion must not
+    // resolve or drop it.
+    await act(async () => { fireEvent.click(within(dialog1).getByRole('button', { name: 'First yes' })); });
+    expect(await first).toBe(true);
+    const dialog2 = screen.getByRole('alertdialog', { name: 'Second question?' });
+    expect(within(dialog2).getByText('Queued behind the first.')).toBeTruthy();
+    await act(async () => {});
+    expect(secondSettled).toBeNull();
+    expect(screen.queryByRole('alertdialog', { name: 'First question?' })).toBeNull();
+    // Answer 2 (its own confirm label): resolves true, dialog gone.
+    await act(async () => { fireEvent.click(within(dialog2).getByRole('button', { name: 'Second yes' })); });
+    expect(await second).toBe(true);
+    expect(secondSettled).toBe(true);
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 });
@@ -550,6 +617,104 @@ describe('Application trust declines (round-27 #18)', () => {
     await declinePrompt();
     await expectDeclined(before);
   });
+
+  it('round-29 #8: Shows picker CONFIRM leg — trust recorded, success toast label has no "(Application — not trusted)" suffix, picker label cleared on reopen', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    const realApply = useAppStore.getState().applyMonitorSource;
+    await goto('Displays', /^Displays$/);
+    // IPC seam spy: record application_set_trusted WITHOUT delegating it
+    // to the shared mock backend (the clone legs below still need APP
+    // untrusted in that backend), and answer the post-write
+    // is_trusted verdict true once the write is recorded. Every other
+    // command delegates to the real mock.
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    const setTrustedCalls: unknown[] = [];
+    let writeRecorded = false;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'application_set_trusted') { setTrustedCalls.push(args); writeRecorded = true; return null; }
+      if (cmd === 'application_is_trusted' && writeRecorded) return true;
+      return realInvoke(cmd, args);
+    });
+    // Landing stub at the store seam (clone-test pattern): the mock
+    // backend refuses to apply this Windows-only app on a mac-shaped
+    // mock even once trusted, so simulate the landed apply for
+    // DISPLAY-1+APP only; everything else delegates to the real action.
+    const landingApply = vi.fn(async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
+      if (monitorId === 'DISPLAY-1' && source.kind === 'workshop' && source.wallpaperId === APP_ID) {
+        useAppStore.setState((state) => ({
+          monitors: state.monitors.map((m) => m.monitorId === monitorId ? { ...m, activeSource: source, activeWallpaperId: APP_ID } : m),
+        }));
+        return;
+      }
+      return realApply(monitorId, source);
+    });
+    try {
+      await act(async () => { useAppStore.setState({ applyMonitorSource: landingApply }); });
+      const picker = screen.getByRole('combobox', { name: /Shows on Monitor 1/ });
+      await act(async () => { fireEvent.click(picker); });
+      const option = await screen.findByRole('option', { name: /Desktop Aquarium \(EXE\) \(Application — not trusted\)/ });
+      await act(async () => { fireEvent.click(option); });
+      const prompt = await screen.findByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ });
+      await act(async () => { fireEvent.click(within(prompt).getByRole('button', { name: 'Trust and run' })); });
+      // The trust write really went out, bound to APP_ID.
+      await vi.waitFor(() => expect(setTrustedCalls).toHaveLength(1));
+      expect(setTrustedCalls[0]).toMatchObject({ wallpaperId: APP_ID });
+      expect(typeof (setTrustedCalls[0] as { expectedFingerprint?: unknown }).expectedFingerprint).toBe('string');
+      // Success toast: label WITHOUT the not-trusted suffix (the strip at
+      // MonitorsView's grant path) — the pre-trust option label carries it.
+      const success = await screen.findByText(/now shows Desktop Aquarium \(EXE\)$/);
+      expect(success.textContent).not.toContain('not trusted');
+      expect(useFeedback.getState().toasts.some((t) => t.tone === 'success' && /now shows Desktop Aquarium \(EXE\)$/.test(t.message) && !t.message.includes('not trusted'))).toBe(true);
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: APP_ID });
+      // forgetUntrusted observable: reopening the picker shows the plain
+      // label (no suffix) for APP.
+      const picker2 = screen.getByRole('combobox', { name: /Shows on Monitor 1/ });
+      await act(async () => { fireEvent.click(picker2); });
+      expect(await screen.findByRole('option', { name: 'Desktop Aquarium (EXE)' })).toBeTruthy();
+      expect(screen.queryByRole('option', { name: /\(Application — not trusted\)/ })).toBeNull();
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+      await act(async () => { await realApply('DISPLAY-1', before[0]); });
+    }
+  });
+
+  it('round-29 #8 catch leg: Shows picker — application_set_trusted rejects → error toast, source unchanged, not-trusted label retained on reopen', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    await goto('Displays', /^Displays$/);
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'application_set_trusted') throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
+      return realInvoke(cmd, args);
+    });
+    try {
+      const picker = screen.getByRole('combobox', { name: /Shows on Monitor 1/ });
+      await act(async () => { fireEvent.click(picker); });
+      const option = await screen.findByRole('option', { name: /Desktop Aquarium \(EXE\) \(Application — not trusted\)/ });
+      await act(async () => { fireEvent.click(option); });
+      const prompt = await screen.findByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ });
+      await act(async () => { fireEvent.click(within(prompt).getByRole('button', { name: 'Trust and run' })); });
+      // Error toast from the picker's trust catch, naming the refusal.
+      await vi.waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error'
+        && t.message.includes('Could not check trust for Desktop Aquarium (EXE)')
+        && t.message.includes('refusing to trust it'))).toBe(true));
+      expect(useAppStore.getState().monitors.map((m) => m.activeSource)).toEqual(before);
+      expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+      // Label retained: forgetUntrusted must NOT have run — reopening the
+      // picker still shows the not-trusted suffix.
+      const picker2 = screen.getByRole('combobox', { name: /Shows on Monitor 1/ });
+      await act(async () => { fireEvent.click(picker2); });
+      expect(await screen.findByRole('option', { name: /Desktop Aquarium \(EXE\) \(Application — not trusted\)/ })).toBeTruthy();
+    } finally {
+      invokeSpy.mockRestore();
+    }
+  });
 });
 
 describe('Displays: clone to all displays and lock screen', () => {
@@ -899,8 +1064,22 @@ describe('Settings: backup & restore', () => {
   it('saves a backup through the save dialog', async () => {
     await openApp();
     await goto('Settings', /^Settings$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save backup/ })); });
-    expect(await screen.findByText('Backup saved')).toBeTruthy();
+    // Round-29 #7: spy the IPC seam so the success leg proves the REAL
+    // backup_export invoke happened with the path the (mock) save dialog
+    // chose — a toast-only pin would pass with the export call deleted
+    // (or called with a wrong/blank path the mock then rejects silently
+    // into a different toast).
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invokeSpy = vi.spyOn(internals, 'invoke');
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save backup/ })); });
+      expect(await screen.findByText('Backup saved')).toBeTruthy();
+      const exportCalls = invokeSpy.mock.calls.filter(([cmd]) => cmd === 'backup_export');
+      expect(exportCalls).toHaveLength(1);
+      expect(exportCalls[0][1]).toEqual({ path: '/mock/truongpaper-backup.json' });
+    } finally {
+      invokeSpy.mockRestore();
+    }
   });
 
   it('restores, summarizes and downloads the missing Workshop wallpapers', async () => {
@@ -1350,6 +1529,24 @@ describe('Workshop page', () => {
     expect(detailsFor('Lo-fi Train Window')).toBeNull();
     expect(detailsFor('Audio Orb Visualizer')).toBeNull();
     expect(detailsFor('Desktop Aquarium (EXE)')).toBeNull();
+    // Round-29 #24 negatives: near-miss paths must NOT classify local —
+    // `4319600` (app id continues past 431960) and `notsteamapps`
+    // (steamapps not at a segment boundary). The seeded positives above
+    // cannot distinguish these: a boundary-less substring test would pass
+    // them while misclassifying both negatives into local_steam (and out
+    // of `downloaded`).
+    const steamItem = (wallpaperId: string, title: string, installDir: string) => ({
+      wallpaperId, workshopId: wallpaperId.split(':')[1], title, type: 'video', installDir,
+      audioReactive: false, projectJson: { tags: [] as string[] },
+    } as never);
+    const wrongAppId = steamItem('workshop:4319600x', 'Wrong App Id', '/Steam/steamapps/workshop/content/4319600/111');
+    const wrongSegment = steamItem('workshop:notsteamx', 'Wrong Segment', '/Steam/notsteamapps/workshop/content/431960/222');
+    const rightPath = steamItem('workshop:rightpath', 'Right Path', '/Steam/steamapps/workshop/content/431960/333');
+    expect(isLocalSteamItem(wrongAppId)).toBe(false);
+    expect(isLocalSteamItem(wrongSegment)).toBe(false);
+    expect(isLocalSteamItem(rightPath)).toBe(true);
+    expect(filterWorkshopItems([wrongAppId, wrongSegment, rightPath], 'local_steam', '')).toEqual([rightPath]);
+    expect(filterWorkshopItems([wrongAppId, wrongSegment, rightPath], 'downloaded', '')).toEqual([wrongAppId, wrongSegment]);
 
     // "Reacts to sound" filter branch (audio): audioReactive items only —
     // Neon and Audio Orb are seeded audio-reactive; Lo-fi is not.
@@ -1461,7 +1658,17 @@ describe('Workshop page', () => {
     await act(async () => { useAppStore.setState({ downloadsById: { [RETRY_ID]: { workshopId: RETRY_ID, title: 'Broken', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     expect(screen.getByText('Disk full')).toBeTruthy();
     try {
-      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Retry download:/ })); });
+      // Round-29 #25 grounded (WKWebView-style) activation: the click
+      // never focuses the button — pointerdown inside the card is the
+      // only focus record. Dispatch pointerdown + click with focus
+      // stranded on <body> and assert the settle reclaim below still
+      // lands on the search box (a focus-derived-only record would miss).
+      const retryButton = screen.getByRole('button', { name: /^Retry download:/ });
+      await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
+      expect(document.activeElement).toBe(document.body);
+      await act(async () => { fireEvent.pointerDown(retryButton); });
+      expect(document.activeElement).toBe(document.body); // pointerdown alone focused nothing
+      await act(async () => { fireEvent.click(retryButton); });
       expect(attempts).toEqual([RETRY_ID]);
       // Retry keeps the failed card until the new attempt reports progress (the mock's
       // progress steps arrive later, on timers), so a retry that fails before its first
@@ -1488,6 +1695,10 @@ describe('Workshop page', () => {
       }, { timeout: 10000 });
       expect(seenPercents.size).toBeGreaterThan(1);
       expect(useAppStore.getState().wallpapers.some((w) => w.workshopId === RETRY_ID)).toBe(true);
+      // Focus outcome (#25 retry leg): the grounded activation's settle
+      // reclaim lands on the Installed-tab search box, not stranded body.
+      const installedSearch = screen.getByRole('searchbox', { name: 'Search Workshop library' });
+      await waitFor(() => expect(document.activeElement).toBe(installedSearch), { timeout: 5000 });
     } finally {
       // The retry above started a real (mock) download whose progress steps
       // may still be pending on timers: cancel and AWAIT it settled so no
@@ -1511,9 +1722,20 @@ describe('Workshop page', () => {
     }
     await act(async () => { useAppStore.setState({ downloadsById: { '78': { workshopId: '78', title: 'Broken Again', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     const failed = (await screen.findByText('Broken Again')).closest('.download-card')! as HTMLElement;
-    await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: /^Dismiss download:/ })); });
+    // Round-29 #25 dismiss leg, grounded the same way: pointerdown inside
+    // the card + unfocused click (WKWebView never focuses on click), with
+    // focus stranded on <body> throughout.
+    const dismissButton = within(failed).getByRole('button', { name: /^Dismiss download:/ });
+    await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { fireEvent.pointerDown(dismissButton); });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { fireEvent.click(dismissButton); });
     // Mock downloads started by earlier tests can still report progress, so check only this one.
     expect(useAppStore.getState().downloadsById['78']).toBeUndefined();
+    // Focus outcome (#25 dismiss leg): search reclaim on settle.
+    const installedSearch2 = screen.getByRole('searchbox', { name: 'Search Workshop library' });
+    await waitFor(() => expect(document.activeElement).toBe(installedSearch2), { timeout: 5000 });
   }, 15000);
 });
 

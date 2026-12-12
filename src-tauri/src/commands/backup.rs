@@ -77,6 +77,220 @@ const MAX_IMPORT_WALLPAPER_PROPERTIES: usize = 10_000;
 const MAX_IMPORT_PROPERTIES_PER_WALLPAPER: usize = 1_000;
 const MAX_IMPORT_PROPERTY_BLOB_BYTES: usize = 256 * 1024;
 
+/// Settings key of the deferred backup customizations for wallpapers that
+/// were not in the destination at import time: favorites, properties,
+/// adjustments and presets keyed by wallpaper id (the deterministic
+/// `workshop:<id>` id the download-missing flow recreates), plus monitor
+/// sources naming a not-yet-present wallpaper. Recorded instead of
+/// skipped (like photo pending favorites) and reapplied by
+/// [`apply_pending_wallpaper_customizations`] once the wallpaper exists.
+const SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS: &str = "backup_pending_wallpaper_customizations";
+/// Distinct wallpapers/monitor sources kept in the pending record.
+const MAX_PENDING_WALLPAPER_CUSTOMIZATIONS: usize = 10_000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingWallpaperCustomization {
+    #[serde(default)]
+    favorite: bool,
+    #[serde(default)]
+    properties: Option<Map<String, Value>>,
+    #[serde(default)]
+    adjustments: Option<UniversalAdjustments>,
+    #[serde(default)]
+    presets: Vec<WallpaperPreset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingMonitorSource {
+    source: WallpaperSource,
+    /// The monitor's persisted source at import time (`None` = none): the
+    /// pending source is only applied while the monitor still shows it, so
+    /// a newer user choice made after the import is never overwritten.
+    #[serde(default)]
+    expected_current: Option<WallpaperSource>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingWallpaperCustomizations {
+    #[serde(default)]
+    wallpapers: BTreeMap<String, PendingWallpaperCustomization>,
+    #[serde(default)]
+    monitor_sources: BTreeMap<String, PendingMonitorSource>,
+}
+
+fn load_pending_wallpaper_customizations(
+    conn: &Connection,
+) -> Result<PendingWallpaperCustomizations, String> {
+    Ok(
+        truongpaper_core::get_setting(conn, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS)
+            .map_err(s)?
+            .unwrap_or_default(),
+    )
+}
+
+fn save_pending_wallpaper_customizations(
+    conn: &Connection,
+    pending: &PendingWallpaperCustomizations,
+) -> Result<(), String> {
+    truongpaper_core::set_setting(conn, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS, pending)
+        .map_err(s)
+}
+
+/// Reapplies backup customizations deferred by an earlier import for
+/// wallpapers that were not yet in the destination, now that they exist
+/// (the download-missing completion path: the Workshop download commit
+/// calls `list_items`, and local imports/syncs call `upsert_local`, both
+/// in `commands/library.rs`, which invoke this). Entries whose wallpaper
+/// (or playlist, for a playlist source) still does not exist stay pending;
+/// a pending monitor source whose monitor was changed after the import
+/// (its current source no longer equals the import-time snapshot) is
+/// dropped as superseded instead of overwriting the newer choice.
+/// Returns how many entries were applied. Idempotent: a failure mid-pass
+/// leaves the pending record unsaved, so a later call reapplies the same
+/// writes (favorite/property/adjustment sets and preset
+/// `INSERT OR IGNORE`s are all repeatable).
+pub(crate) fn apply_pending_wallpaper_customizations(conn: &Connection) -> Result<usize, String> {
+    let mut pending = load_pending_wallpaper_customizations(conn)?;
+    if pending.wallpapers.is_empty() && pending.monitor_sources.is_empty() {
+        return Ok(0);
+    }
+    let existing: BTreeSet<String> = db::list_wallpapers(conn)?
+        .into_iter()
+        .map(|r| r.wallpaper_id)
+        .collect();
+    let known_playlists: BTreeSet<String> = db::list_playlists(conn)?
+        .into_iter()
+        .map(|p| p.playlist_id)
+        .collect();
+    let sources_before = db::monitor_sources(conn).unwrap_or_default();
+    let mut applied = 0usize;
+    let mut changed = false;
+    let ready_wallpapers: Vec<String> = pending
+        .wallpapers
+        .keys()
+        .filter(|id| existing.contains(*id))
+        .cloned()
+        .collect();
+    for id in ready_wallpapers {
+        let Some(entry) = pending.wallpapers.remove(&id) else {
+            continue;
+        };
+        changed = true;
+        if entry.favorite {
+            db::set_wallpaper_favorite(conn, &id, true)?;
+        }
+        if let Some(props) = &entry.properties {
+            // Same cleaning/caps as the direct import path.
+            let mut clean: Map<String, Value> = Map::new();
+            for (key, value) in props {
+                if crate::models::validate_property_update(key, value).is_err() {
+                    continue;
+                }
+                let key = key.trim().to_string();
+                if !clean.contains_key(&key) && clean.len() >= MAX_IMPORT_PROPERTIES_PER_WALLPAPER {
+                    continue;
+                }
+                clean.insert(key, value.clone());
+            }
+            if !clean.is_empty() {
+                let blob = serde_json::to_string(&clean).map_err(s)?;
+                if blob.len() <= MAX_IMPORT_PROPERTY_BLOB_BYTES {
+                    conn.execute(
+                        "UPDATE wallpaper_configs SET user_properties_json = ?1, updated_at = ?2
+                         WHERE wallpaper_id = ?3",
+                        params![blob, now_ms(), id],
+                    )
+                    .map_err(s)?;
+                }
+            }
+        }
+        if let Some(adj) = &entry.adjustments {
+            db::set_adjustments(conn, &id, &adj.sanitized())?;
+        }
+        // Same per-preset validation/caps as the direct import path.
+        let mut stored_presets = 0usize;
+        for p in &entry.presets {
+            let name = p.name.trim();
+            let preset_id = p.preset_id.trim();
+            if name.is_empty()
+                || name.chars().count() > 128
+                || preset_id.is_empty()
+                || preset_id.chars().count() > 512
+                || stored_presets >= MAX_IMPORT_PRESETS_PER_WALLPAPER
+            {
+                continue;
+            }
+            let mut clean_props: Map<String, Value> = Map::new();
+            for (key, value) in &p.properties {
+                if crate::models::validate_property_update(key, value).is_err() {
+                    continue;
+                }
+                let key = key.trim().to_string();
+                if !clean_props.contains_key(&key)
+                    && clean_props.len() >= MAX_IMPORT_PROPERTIES_PER_WALLPAPER
+                {
+                    continue;
+                }
+                clean_props.insert(key, value.clone());
+            }
+            let props_blob = serde_json::to_string(&clean_props).map_err(s)?;
+            if props_blob.len() > MAX_IMPORT_PROPERTY_BLOB_BYTES {
+                continue;
+            }
+            let inserted = conn
+                .execute(
+                    "INSERT OR IGNORE INTO wallpaper_presets
+                        (preset_id, wallpaper_id, preset_name, user_properties_json,
+                         adjustments_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        preset_id,
+                        id,
+                        name,
+                        props_blob,
+                        serde_json::to_string(&p.adjustments.sanitized()).map_err(s)?,
+                        now_ms(),
+                    ],
+                )
+                .map_err(s)?;
+            if inserted > 0 {
+                stored_presets += 1;
+            }
+        }
+        applied += 1;
+    }
+    let ready_monitors: Vec<String> = pending.monitor_sources.keys().cloned().collect();
+    for monitor_id in ready_monitors {
+        let Some(entry) = pending.monitor_sources.get(&monitor_id).cloned() else {
+            continue;
+        };
+        let source_ready = match &entry.source {
+            WallpaperSource::Workshop { wallpaper_id } => existing.contains(wallpaper_id),
+            WallpaperSource::Playlist { playlist_id } => known_playlists.contains(playlist_id),
+            WallpaperSource::PhotoApi | WallpaperSource::None => true,
+        };
+        if !source_ready {
+            continue;
+        }
+        pending.monitor_sources.remove(&monitor_id);
+        changed = true;
+        // Superseded check against the import-time snapshot: only apply
+        // while the monitor still shows exactly what it showed then.
+        if sources_before.get(&monitor_id) != entry.expected_current.as_ref() {
+            continue;
+        }
+        db::set_monitor_source(conn, &monitor_id, &entry.source)?;
+        applied += 1;
+    }
+    if changed {
+        save_pending_wallpaper_customizations(conn, &pending)?;
+    }
+    Ok(applied)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryIndexEntry {
@@ -448,6 +662,19 @@ pub fn apply_backup(
         .map(|r| r.wallpaper_id)
         .collect();
     let mut summary = BackupSummary::default();
+    // Customizations for wallpapers not yet in the destination are deferred
+    // (recorded pending below, like photo pending favorites) instead of
+    // skipped, and reapplied once the download-missing flow brings them in.
+    // First consume any pending record from an earlier import whose
+    // wallpapers have since arrived — this import's direct applies below
+    // then correctly overwrite them with the newer backup's values.
+    apply_pending_wallpaper_customizations(conn)?;
+    let mut deferred_favorites: BTreeSet<String> = BTreeSet::new();
+    let mut deferred_properties: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    let mut deferred_adjustments: BTreeMap<String, UniversalAdjustments> = BTreeMap::new();
+    let mut deferred_presets: BTreeMap<String, Vec<WallpaperPreset>> = BTreeMap::new();
+    let mut deferred_presets_total = 0usize;
+    let mut deferred_truncated = false;
 
     // Validate/dedupe before the cap: iterate all (bounded by the file-size
     // cap) and count only *distinct successfully saved* ids toward it, so
@@ -506,6 +733,13 @@ pub fn apply_backup(
                 continue;
             }
             if !existing.contains(id) {
+                // Not yet downloaded: defer the favorite instead of
+                // dropping it (cap counts distinct deferred ids only).
+                if deferred_favorites.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
+                    deferred_truncated = true;
+                } else {
+                    deferred_favorites.insert(id.to_string());
+                }
                 continue;
             }
             if summary.favorites >= MAX_IMPORT_FAVORITES {
@@ -540,6 +774,18 @@ pub fn apply_backup(
         // Trimmed at lookup/storage: an untrimmed map key would never match a library row.
         let id = raw_id.trim();
         if !existing.contains(id) {
+            // Defer raw (cleaning/caps re-run at reapply time); first
+            // trimmed entry wins, like the direct path's stored rule.
+            if id.is_empty() {
+                continue;
+            }
+            if !deferred_properties.contains_key(id) {
+                if deferred_properties.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
+                    deferred_truncated = true;
+                } else if !props.is_empty() {
+                    deferred_properties.insert(id.to_string(), props.clone());
+                }
+            }
             continue;
         }
         // Seen is only recorded once this id is actually stored (below): an
@@ -620,7 +866,18 @@ pub fn apply_backup(
         let mut adjustments_truncated = false;
         for (raw_id, adj) in &backup.wallpaper_adjustments {
             let id = raw_id.trim();
-            if !existing.contains(id) || !seen_adjustment_ids.insert(id.to_string()) {
+            if !existing.contains(id) {
+                if !id.is_empty()
+                    && !deferred_adjustments.contains_key(id)
+                    && deferred_adjustments.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+                {
+                    deferred_adjustments.insert(id.to_string(), adj.clone());
+                } else if !id.is_empty() && !deferred_adjustments.contains_key(id) {
+                    deferred_truncated = true;
+                }
+                continue;
+            }
+            if !seen_adjustment_ids.insert(id.to_string()) {
                 continue;
             }
             if stored_adjustments >= MAX_IMPORT_WALLPAPER_PROPERTIES {
@@ -659,6 +916,16 @@ pub fn apply_backup(
     'preset_wallpapers: for (raw_id, presets) in &backup.wallpaper_presets {
         let id = raw_id.trim();
         if !existing.contains(id) {
+            // Defer raw (validation/caps re-run at reapply time); first
+            // trimmed entry wins, total deferred presets capped.
+            if !id.is_empty() && !deferred_presets.contains_key(id) {
+                if deferred_presets_total + presets.len() > MAX_IMPORT_PRESETS_TOTAL {
+                    deferred_truncated = true;
+                } else {
+                    deferred_presets_total += presets.len();
+                    deferred_presets.insert(id.to_string(), presets.clone());
+                }
+            }
             continue;
         }
         for p in presets {
@@ -782,6 +1049,13 @@ pub fn apply_backup(
     // cannot crowd out real sources behind them.
     let mut seen_monitors: BTreeSet<String> = BTreeSet::new();
     let mut sources_truncated = false;
+    // Monitor sources naming a not-yet-present wallpaper defer like the
+    // per-wallpaper customizations above, snapshot against the persisted
+    // source each monitor shows at import time (superseded check at
+    // reapply time in `apply_pending_wallpaper_customizations`).
+    let sources_before_import = db::monitor_sources(conn).unwrap_or_default();
+    let mut deferred_monitor_sources: BTreeMap<String, PendingMonitorSource> = BTreeMap::new();
+    let mut seen_deferred_monitors: BTreeSet<String> = BTreeSet::new();
     for (monitor, source) in backup.monitor_sources.iter() {
         // Trim everywhere (mirroring the monitor-key trim below): an untrimmed inner
         // workshop/playlist id would never match a library row/playlist, and storing
@@ -805,7 +1079,36 @@ pub fn apply_backup(
         // Store the trimmed id: an untrimmed key would never match a live monitor.
         // Whitespace-colliding keys (" M1" / "M1 ") dedupe to the first one applied.
         let monitor_id = monitor.trim();
-        if !ok || monitor_id.is_empty() || monitor_id.len() > 256 {
+        if !ok {
+            // Defer only a Workshop source naming a (trimmed, non-empty)
+            // wallpaper that simply is not in the destination yet — an
+            // unknown playlist stays dropped. First trimmed monitor wins;
+            // applied + deferred together honor the sources cap.
+            if let WallpaperSource::Workshop { wallpaper_id } = &clean_source {
+                if !wallpaper_id.is_empty()
+                    && !monitor_id.is_empty()
+                    && monitor_id.len() <= 256
+                    && !seen_deferred_monitors.contains(monitor_id)
+                    && !seen_monitors.contains(monitor_id)
+                {
+                    if applied_sources.len() + deferred_monitor_sources.len() >= MAX_IMPORT_SOURCES
+                    {
+                        sources_truncated = true;
+                    } else {
+                        seen_deferred_monitors.insert(monitor_id.to_string());
+                        deferred_monitor_sources.insert(
+                            monitor_id.to_string(),
+                            PendingMonitorSource {
+                                source: clean_source.clone(),
+                                expected_current: sources_before_import.get(monitor_id).cloned(),
+                            },
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        if monitor_id.is_empty() || monitor_id.len() > 256 {
             continue;
         }
         if !seen_monitors.insert(monitor_id.to_string()) {
@@ -1040,6 +1343,48 @@ pub fn apply_backup(
         );
     }
     summary.missing_workshop_ids = missing;
+    // Merge this import's deferred customizations into the pending record
+    // (newer backup wins per field; entries for wallpapers that arrived
+    // meanwhile were already consumed at the top of this apply). Saved
+    // inside the caller's transaction, so a rolled-back import records no
+    // deferrals either.
+    if !deferred_favorites.is_empty()
+        || !deferred_properties.is_empty()
+        || !deferred_adjustments.is_empty()
+        || !deferred_presets.is_empty()
+        || !deferred_monitor_sources.is_empty()
+    {
+        let mut pending = load_pending_wallpaper_customizations(conn)?;
+        for id in &deferred_favorites {
+            pending.wallpapers.entry(id.clone()).or_default().favorite = true;
+        }
+        for (id, props) in &deferred_properties {
+            pending.wallpapers.entry(id.clone()).or_default().properties = Some(props.clone());
+        }
+        for (id, adj) in &deferred_adjustments {
+            pending
+                .wallpapers
+                .entry(id.clone())
+                .or_default()
+                .adjustments = Some(adj.clone());
+        }
+        for (id, presets) in &deferred_presets {
+            pending.wallpapers.entry(id.clone()).or_default().presets = presets.clone();
+        }
+        for (monitor_id, source) in &deferred_monitor_sources {
+            pending
+                .monitor_sources
+                .insert(monitor_id.clone(), source.clone());
+        }
+        save_pending_wallpaper_customizations(conn, &pending)?;
+    }
+    if deferred_truncated {
+        tracing::warn!(
+            "backup import: deferred customizations for wallpapers not yet present \
+             exceed the {MAX_PENDING_WALLPAPER_CUSTOMIZATIONS} pending cap; \
+             importing the first {MAX_PENDING_WALLPAPER_CUSTOMIZATIONS}"
+        );
+    }
     Ok((summary, applied_sources))
 }
 
@@ -1916,6 +2261,101 @@ mod tests {
         assert!(!is_favorite(&dst, "p2"));
         truongpaper_core::upsert_cached_photo(&dst, &photo("p1")).unwrap();
         assert!(is_favorite(&dst, "p1"));
+    }
+
+    #[test]
+    fn missing_wallpaper_customizations_defer_and_reapply_on_arrival() {
+        let dst = test_db();
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        b.library_index.push(LibraryIndexEntry {
+            wallpaper_id: "workshop:100002".into(),
+            title: "T".into(),
+            workshop_id: Some("100002".into()),
+        });
+        b.favorites = vec!["workshop:100002".into()];
+        b.wallpaper_properties.insert(
+            "workshop:100002".into(),
+            [("speed".to_string(), json!(3))].into_iter().collect(),
+        );
+        b.wallpaper_adjustments.insert(
+            "workshop:100002".into(),
+            UniversalAdjustments {
+                zoom: 1.5,
+                ..Default::default()
+            },
+        );
+        b.wallpaper_presets.insert(
+            "workshop:100002".into(),
+            vec![WallpaperPreset {
+                preset_id: "p1".into(),
+                wallpaper_id: "workshop:100002".into(),
+                name: "A".into(),
+                properties: Map::new(),
+                adjustments: UniversalAdjustments::default(),
+            }],
+        );
+        b.monitor_sources.insert(
+            "M1".into(),
+            WallpaperSource::Workshop {
+                wallpaper_id: "workshop:100002".into(),
+            },
+        );
+        let (summary, sources) = apply_backup(&dst, &b).unwrap();
+        assert_eq!(
+            summary.favorites, 0,
+            "not applied before the wallpaper exists"
+        );
+        assert!(
+            sources.is_empty(),
+            "missing monitor source is deferred, not stored"
+        );
+        assert!(db::monitor_sources(&dst).unwrap().is_empty());
+        let pending: PendingWallpaperCustomizations =
+            truongpaper_core::get_setting(&dst, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS)
+                .unwrap()
+                .unwrap();
+        assert!(pending.wallpapers.contains_key("workshop:100002"));
+        assert!(pending.monitor_sources.contains_key("M1"));
+
+        // The download-missing flow delivers the wallpaper; the pending
+        // record now reapplies (what `list_items`/`upsert_local` invoke).
+        add_wallpaper(&dst, "workshop:100002", Some("100002"));
+        assert_eq!(apply_pending_wallpaper_customizations(&dst).unwrap(), 2);
+        let row = db::get_wallpaper(&dst, "workshop:100002").unwrap().unwrap();
+        assert!(row.is_favorite);
+        assert_eq!(row.user_properties()["speed"], json!(3));
+        assert!((row.adjustments(IpcFitMode::Fill).zoom - 1.5).abs() < 1e-6);
+        assert_eq!(list_presets(&dst, "workshop:100002").unwrap().len(), 1);
+        assert_eq!(
+            db::monitor_sources(&dst).unwrap().get("M1"),
+            Some(&WallpaperSource::Workshop {
+                wallpaper_id: "workshop:100002".into()
+            })
+        );
+        // Consumed: a second pass applies nothing.
+        assert_eq!(apply_pending_wallpaper_customizations(&dst).unwrap(), 0);
+    }
+
+    #[test]
+    fn deferred_monitor_source_does_not_overwrite_a_newer_choice() {
+        let dst = test_db();
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        b.monitor_sources.insert(
+            "M1".into(),
+            WallpaperSource::Workshop {
+                wallpaper_id: "workshop:9".into(),
+            },
+        );
+        apply_backup(&dst, &b).unwrap();
+        // The user chose something else after the import.
+        db::set_monitor_source(&dst, "M1", &WallpaperSource::PhotoApi).unwrap();
+        add_wallpaper(&dst, "workshop:9", Some("9"));
+        apply_pending_wallpaper_customizations(&dst).unwrap();
+        assert_eq!(
+            db::monitor_sources(&dst).unwrap().get("M1"),
+            Some(&WallpaperSource::PhotoApi),
+            "superseded deferred source must not overwrite the newer choice"
+        );
     }
 
     #[test]

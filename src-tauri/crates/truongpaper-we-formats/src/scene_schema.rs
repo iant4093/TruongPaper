@@ -17,13 +17,32 @@ use std::collections::HashMap;
 /// property object (`{ "type": "slider", "value": 0.5 }`) is also accepted; its `value` is used.
 pub type UserPropertyMap = HashMap<String, serde_json::Value>;
 
+/// Unwraps single-key `{"value": …}` wrapper layers (repeatedly): the
+/// shape authored bindings/wrappers take around a scalar field value
+/// (`{"value": "2"}`, `{"value": "…()"}`). Multi-key objects are left
+/// untouched (a legitimately multi-key object that merely carries a
+/// `value` member is data, not a wrapper).
+fn unwrap_value_wrapper(mut v: serde_json::Value) -> serde_json::Value {
+    loop {
+        let inner = match &v {
+            serde_json::Value::Object(obj) if obj.len() == 1 => obj.get("value").cloned(),
+            _ => None,
+        };
+        match inner {
+            Some(inner) => v = inner,
+            None => break,
+        }
+    }
+    v
+}
+
 /// `condition` accepts scalar forms, not only strings: `"2"`, `2`, `2.0`, `true`.
 /// Numbers/bools are normalized to their string form for `condition_matches`.
 fn de_condition<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let v = serde_json::Value::deserialize(deserializer)?;
+    let v = unwrap_value_wrapper(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
         serde_json::Value::Null => None,
         serde_json::Value::String(s) => Some(s),
@@ -141,6 +160,11 @@ where
     match serde_json::from_value::<T>(value.clone()) {
         Ok(v) if !is_nonfinite_poison(&v, value) => v,
         _ => {
+            // Integer-valued floats (`2.0` for an `i32` target) convert
+            // through the tolerant-int form instead of the fallback.
+            if let Some(v) = int_float_fallback(value) {
+                return v;
+            }
             // A wrapper narrower than a full binding (`{"value": …}`)
             // still unwraps one authored layer before the fallback.
             if depth < 32 {
@@ -192,6 +216,12 @@ where
     match serde_json::from_value::<T>(value.clone()) {
         Ok(v) if !is_nonfinite_poison(&v, value) => Some(v),
         _ => {
+            // Integer-valued floats convert through the tolerant-int
+            // form (mirroring `bound_value_or_depth`), so a nested
+            // binding authored `2.0` for an `i32` field still counts.
+            if let Some(v) = int_float_fallback(value) {
+                return Some(v);
+            }
             if depth < 32 {
                 if let Some(inner) = value.as_object().and_then(|o| o.get("value")) {
                     return authored_convertible(inner, depth + 1);
@@ -217,16 +247,21 @@ where
                 || obj.contains_key("value") =>
         {
             UserBoundValue::Bound {
+                // `{"value": …}`-wrapped binding fields unwrap first: a
+                // wrapped user (`{"user":{"value":"opacity"}}`) is
+                // honored, a wrapped script source
+                // (`{"script":{"value":"…()"}}`) is collected, and
+                // wrapped scriptproperties contribute their inner map.
                 user: obj
                     .get("user")
-                    .and_then(|u| serde_json::from_value(u.clone()).ok()),
-                script: obj
-                    .get("script")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string),
+                    .and_then(|u| serde_json::from_value(unwrap_value_wrapper(u.clone())).ok()),
+                script: obj.get("script").and_then(|s| {
+                    let unwrapped = unwrap_value_wrapper(s.clone());
+                    unwrapped.as_str().map(str::to_string)
+                }),
                 scriptproperties: obj
                     .get("scriptproperties")
-                    .and_then(|p| serde_json::from_value(p.clone()).ok()),
+                    .and_then(|p| serde_json::from_value(unwrap_value_wrapper(p.clone())).ok()),
                 value: match obj.get("value") {
                     Some(v) => bound_value_or(v, fallback),
                     None => fallback(),
@@ -439,6 +474,26 @@ pub fn resolve_json_binding(
     resolve_json_binding_depth(raw, user_props, 0)
 }
 
+/// The authored `value` of a wrapper object, only when unwrapping is
+/// safe: a single-key `{"value": …}` wrapper, or a script-binding
+/// shape (`script`/`value`/`scriptproperties` keys only). A multi-key
+/// non-user object that merely carries a `value` member is legitimate
+/// data and must not collapse to that member (mirrors the single-key
+/// protection in `bound_value_or_depth`).
+fn value_wrapper_inner<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+) -> Option<&'a serde_json::Value> {
+    if obj.contains_key("user") {
+        return None;
+    }
+    let value = obj.get("value")?;
+    let script_binding_shape = obj.contains_key("script")
+        && obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "script" | "value" | "scriptproperties"));
+    (obj.len() == 1 || script_binding_shape).then_some(value)
+}
+
 fn resolve_json_binding_depth(
     raw: &serde_json::Value,
     user_props: &UserPropertyMap,
@@ -454,8 +509,8 @@ fn resolve_json_binding_depth(
         let mut unwrapped = raw.clone();
         loop {
             let inner = match unwrapped.as_object() {
-                Some(o) if !o.contains_key("user") => o.get("value").cloned(),
-                _ => None,
+                Some(o) => value_wrapper_inner(o).cloned(),
+                None => None,
             };
             match inner {
                 Some(v) => unwrapped = v,
@@ -489,8 +544,8 @@ fn resolve_json_binding_depth(
     let mut default = default;
     loop {
         let inner = match default.as_object() {
-            Some(obj) if !obj.contains_key("user") => obj.get("value").cloned(),
-            _ => None,
+            Some(obj) => value_wrapper_inner(obj).cloned(),
+            None => None,
         };
         match inner {
             Some(inner) => default = inner,
@@ -623,6 +678,11 @@ pub fn resolve_bound_value<T: Clone + DeserializeOwned + Serialize>(
         .ok()
         .filter(|v| !is_nonfinite_poison(v, actual));
     if let Some(v) = converted {
+        return v;
+    }
+    // Integer-valued floats (`2.0` for an `i32` target) convert through
+    // the tolerant-int form instead of the binding default.
+    if let Some(v) = int_float_fallback::<T>(actual) {
         return v;
     }
     if let serde_json::Value::String(s) = actual {
@@ -787,9 +847,21 @@ fn clamp_out_of_range_numbers(json: &str) -> String {
 /// well-formed-enough object for span extraction.
 fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
     let bytes = json.as_bytes();
+    // Separator positions may carry stray U+FEFF byte-order marks
+    // (before a key, after `{`/`commas`, in the key–colon gap): skip
+    // BOM sequences alongside whitespace so span extraction does not
+    // fail the whole member over one editor-inserted BOM.
     let skip_ws = |mut i: usize| {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        loop {
+            if i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if bytes[i..].starts_with(b"\xEF\xBB\xBF") {
+                i += 3;
+                continue;
+            }
+            break;
         }
         i
     };
@@ -816,9 +888,18 @@ fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
     // trailing garbage (a second payload) behind a valid first object.
     // A legit trailing newline (or CR/LF) is whitespace and passes.
     let trailing_is_whitespace = |from: usize| {
-        bytes[from..]
-            .iter()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        let mut idx = from;
+        while idx < bytes.len() {
+            if bytes[idx..].starts_with(b"\xEF\xBB\xBF") {
+                idx += 3;
+                continue;
+            }
+            if !matches!(bytes[idx], b' ' | b'\t' | b'\n' | b'\r') {
+                return false;
+            }
+            idx += 1;
+        }
+        true
     };
     let mut i = skip_ws(0);
     if bytes.get(i) != Some(&b'{') {
@@ -870,7 +951,9 @@ fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
             }
         }
         let value_end = value_end.or((i >= bytes.len()).then_some(i))?;
-        members.push((key, json[value_start..value_end].trim()));
+        let raw_value = json[value_start..value_end].trim();
+        let raw_value = raw_value.trim_end_matches('\u{FEFF}').trim_end();
+        members.push((key, raw_value));
         i = skip_ws(value_end);
         match bytes.get(i) {
             Some(b',') => i += 1,
@@ -1195,7 +1278,7 @@ where
     D: Deserializer<'de>,
     T: Default + serde::de::DeserializeOwned,
 {
-    let v = serde_json::Value::deserialize(deserializer)?;
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     if v.is_null() {
         return Ok(T::default());
     }
@@ -1260,11 +1343,11 @@ fn effects_or_empty<'de, D>(deserializer: D) -> Result<Vec<SceneEffectRef>, D::E
 where
     D: Deserializer<'de>,
 {
-    let v = serde_json::Value::deserialize(deserializer)?;
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
         serde_json::Value::Array(arr) => arr
             .iter()
-            .map(|e| serde_json::from_value(e.clone()).unwrap_or_default())
+            .map(|e| serde_json::from_value(unwrap_authored_value(e.clone())).unwrap_or_default())
             .collect(),
         _ => Vec::new(),
     })
@@ -1279,11 +1362,11 @@ where
     D: Deserializer<'de>,
     T: DeserializeOwned + Default,
 {
-    let v = serde_json::Value::deserialize(deserializer)?;
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
         serde_json::Value::Array(arr) => arr
             .iter()
-            .map(|e| serde_json::from_value(e.clone()).unwrap_or_default())
+            .map(|e| serde_json::from_value(unwrap_authored_value(e.clone())).unwrap_or_default())
             .collect(),
         _ => Vec::new(),
     })
@@ -1297,11 +1380,12 @@ fn bind_slots<'de, D>(deserializer: D) -> Result<Vec<EffectBindSlot>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let v = serde_json::Value::deserialize(deserializer)?;
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
         serde_json::Value::Array(arr) => arr
             .iter()
             .filter_map(|e| {
+                let e = unwrap_authored_value(e.clone());
                 // Judge the RAW index first: the struct's tolerant field would
                 // default an out-of-range index (e.g. 1e30) to 0, which reads as
                 // a valid first slot. A present-but-unusable or ≥ 8 index skips
@@ -1312,7 +1396,7 @@ where
                         _ => return None,
                     }
                 }
-                serde_json::from_value::<EffectBindSlot>(e.clone()).ok()
+                serde_json::from_value::<EffectBindSlot>(e).ok()
             })
             .filter(|b| b.index < 8)
             .collect(),
@@ -1328,7 +1412,7 @@ fn opt_value_map<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let v = serde_json::Value::deserialize(deserializer)?;
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(serde_json::from_value(v).ok())
 }
 
@@ -1352,6 +1436,7 @@ macro_rules! impl_float_integral_int {
     };
 }
 impl_float_integral_int!(i32, -2147483648.0, 2147483648.0);
+impl_float_integral_int!(i64, -9223372036854775808.0, 9223372036854775808.0);
 impl_float_integral_int!(u32, 0.0, 4294967296.0);
 impl_float_integral_int!(usize, 0.0, usize::MAX as f64);
 
@@ -1386,6 +1471,25 @@ where
                     .or_else(|| t.parse::<f64>().ok().and_then(T::from_integral_f64))
             })
         })
+}
+
+/// Integer-float fallback for bare `from_value::<T>` conversions:
+/// serde_json refuses `2.0` for an `i32` target, so an authored
+/// integer-valued float (or numeric string) that `tolerant_int_value`
+/// accepts converts through its integer form instead of collapsing to
+/// the field fallback. Targets that cannot take the integer (strings,
+/// bools, …) simply fail the retry and keep the old behavior.
+fn int_float_fallback<T>(value: &serde_json::Value) -> Option<T>
+where
+    T: DeserializeOwned + Serialize,
+{
+    let iv = tolerant_int_value::<i64>(value)?;
+    let converted = serde_json::from_value::<T>(serde_json::Value::Number(iv.into())).ok()?;
+    if is_nonfinite_poison(&converted, value) {
+        None
+    } else {
+        Some(converted)
+    }
 }
 
 /// Tolerant scalar fields: present-null or wrong-typed values take the documented
@@ -1450,7 +1554,7 @@ fn combos_map<'de, D>(deserializer: D) -> Result<HashMap<String, i32>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let v = serde_json::Value::deserialize(deserializer)?;
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
         serde_json::Value::Object(obj) => obj
             .into_iter()

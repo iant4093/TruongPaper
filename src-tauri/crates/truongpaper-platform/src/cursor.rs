@@ -82,15 +82,67 @@ unsafe fn window_is_fully_transparent_layered(hwnd: windows::Win32::Foundation::
         && crate::policy::layered_window_fully_transparent(ex_style, flags.0, alpha)
 }
 
+/// Pure cursor-skip predicate: an extended style carrying
+/// `WS_EX_TRANSPARENT` (0x20, click-through) or a non-zero DWM cloaked
+/// state means the window does not cover the point for cursor
+/// purposes — the same non-covering treatment
+/// `policy::is_ignored_desktop_window` gives those windows — as does a
+/// fully transparent layered window. `WS_EX_TRANSPARENT` is the
+/// unrelated click-through bit, not window alpha.
+pub(crate) fn cursor_window_does_not_cover(
+    ex_style: u32,
+    cloaked: bool,
+    fully_transparent_layered: bool,
+) -> bool {
+    const WS_EX_TRANSPARENT_VALUE: u32 = 0x0000_0020;
+    fully_transparent_layered || (ex_style & WS_EX_TRANSPARENT_VALUE) != 0 || cloaked
+}
+
+/// Whether `hwnd` does not cover the cursor point for forwarding:
+/// click-through (`WS_EX_TRANSPARENT`), DWM-cloaked, or a fully
+/// transparent layered window (see [`cursor_window_does_not_cover`]).
+///
+/// # Safety
+/// Calls raw Win32/DWM APIs; `hwnd` may be any handle value.
+#[cfg(target_os = "windows")]
+unsafe fn window_does_not_cover_cursor(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE};
+    if hwnd.0.is_null() {
+        return false;
+    }
+    // SAFETY: read-only style query on `hwnd`.
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+    let mut cloaked: u32 = 0;
+    // SAFETY: `cloaked` outlives the call and is sized to the attribute.
+    let is_cloaked = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0;
+    cursor_window_does_not_cover(ex_style, is_cloaked, unsafe {
+        window_is_fully_transparent_layered(hwnd)
+    })
+}
+
 /// The top-level window the cursor effectively hovers: `hovered` itself,
-/// unless its top-level root is a fully transparent layered window
-/// (round-28), in which case the transparent window does not cover the
-/// point and the first visible, non-transparent window *below* it in
-/// z-order whose rect contains `pt` — skipping any further transparent
-/// layered windows the same way. A transparent *child* inside an opaque
-/// root needs no skip: the ancestor walk classifies by that root either
-/// way. Returns `hovered` unchanged when nothing underneath qualifies,
-/// so the walk below then (conservatively) reports not-desktop.
+/// unless its top-level root does not cover the point (a fully
+/// transparent layered window, round-28; a click-through or DWM-cloaked
+/// window, round-29 — the same non-covering windows
+/// `policy::is_ignored_desktop_window` exempts), in which case the
+/// first visible, covering window *below* it in z-order whose rect
+/// contains `pt` — skipping any further transparent layered,
+/// click-through, and cloaked windows the same way, so one between the
+/// overlay and the desktop cannot block forwarding. A transparent
+/// *child* inside an opaque root needs no skip: the ancestor walk
+/// classifies by that root either way. Returns `hovered` unchanged
+/// when nothing underneath qualifies, so the walk below then
+/// (conservatively) reports not-desktop.
 ///
 /// # Safety
 /// Calls raw Win32 APIs; handles come from `WindowFromPoint` /
@@ -116,11 +168,12 @@ unsafe fn effective_hovered_window(
             _ => break,
         }
     }
-    if !window_is_fully_transparent_layered(root) {
+    if !window_does_not_cover_cursor(root) {
         return hovered;
     }
-    // Skip the transparent root (and any transparent windows below it):
-    // walk the top-level z-order downward from `root`.
+    // Skip the non-covering root (and any transparent layered /
+    // click-through / cloaked windows below it): walk the top-level
+    // z-order downward from `root`.
     let mut cur = match GetWindow(root, GW_HWNDNEXT) {
         Ok(next) => next,
         Err(_) => return hovered,
@@ -129,7 +182,7 @@ unsafe fn effective_hovered_window(
         if cur.0.is_null() {
             return hovered;
         }
-        if !window_is_fully_transparent_layered(cur) && IsWindowVisible(cur).as_bool() {
+        if !window_does_not_cover_cursor(cur) && IsWindowVisible(cur).as_bool() {
             let mut rect = RECT::default();
             if GetWindowRect(cur, &mut rect).is_ok()
                 && pt.x >= rect.left
@@ -441,6 +494,22 @@ mod tests {
         );
         let primary = ScreenRect::new(0.0, 0.0, 1920.0, 1080.0);
         assert_eq!(cocoa_rect_to_quartz(primary, 1080.0), primary);
+    }
+
+    #[test]
+    fn cursor_skip_covers_click_through_and_cloaked_windows() {
+        // Opaque, visible, uncloaked: covers the point.
+        assert!(!cursor_window_does_not_cover(0, false, false));
+        // Fully transparent layered (alpha 0): does not cover.
+        assert!(cursor_window_does_not_cover(0, false, true));
+        // WS_EX_TRANSPARENT (0x20) click-through: does not cover, even
+        // with other extended-style bits set.
+        assert!(cursor_window_does_not_cover(0x20, false, false));
+        assert!(cursor_window_does_not_cover(0x80000 | 0x20, false, false));
+        // DWM-cloaked (suspended/other-desktop): does not cover.
+        assert!(cursor_window_does_not_cover(0, true, false));
+        // WS_EX_LAYERED alone (0x80000) is not transparency.
+        assert!(!cursor_window_does_not_cover(0x80000, false, false));
     }
 
     #[test]

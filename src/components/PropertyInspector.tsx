@@ -581,6 +581,14 @@ export function evaluatePropertyCondition(
   };
   const arrayJoinLength = (arr: readonly unknown[], sepLen = 1): number =>
     arr.reduce<number>((sum, v) => sum + String(v).length, 0) + sepLen * Math.max(0, arr.length - 1);
+  // Replacement chars actually examined by the last expandReplaceLength
+  // call (set at every return, incl. the early exits): the estimator's OWN
+  // scan work is charged against the step budget by estimateReplaceLength
+  // below, so repeated/chained replaces cannot rescan a huge replacement
+  // (or haystack) for free when the produced length itself stays small —
+  // e.g. `$&`×50k on an empty pattern produces only the haystack (match
+  // length 0) but still scans 100k replacement chars per call.
+  let expandScanned = 0;
   const expandReplaceLength = (replacement: string, matchLen: number, prefixLen: number, suffixLen: number): number => {
     let out = 0;
     for (let i = 0; i < replacement.length; i += 1) {
@@ -588,7 +596,7 @@ export function evaluatePropertyCondition(
       // materialization cap fails open (the >cap return makes
       // chargeProduced reject) WITHOUT scanning the rest — an estimator
       // must never do unbounded work just to price a replacement.
-      if (i > MAX_MATERIALIZED) return MAX_MATERIALIZED + 1;
+      if (i > MAX_MATERIALIZED) { expandScanned = i; return MAX_MATERIALIZED + 1; }
       if (replacement[i] !== '$' || i + 1 >= replacement.length) { out += 1; continue; }
       const next = replacement[i + 1];
       if (next === '$') { out += 1; i += 1; }
@@ -596,8 +604,9 @@ export function evaluatePropertyCondition(
       else if (next === '`') { out += prefixLen; i += 1; }
       else if (next === "'") { out += suffixLen; i += 1; }
       else { out += 1; }
-      if (out > MAX_MATERIALIZED) return out;
+      if (out > MAX_MATERIALIZED) { expandScanned = i + 1; return out; }
     }
+    expandScanned = replacement.length;
     return out;
   };
   // Exact produced length for String.replace with a STRING pattern (no
@@ -610,14 +619,33 @@ export function evaluatePropertyCondition(
   // an empty pattern rescanned replacement×haystack uncharged
   // (3.9s on a 20k haystack × 50k `$&` replacement).
   const estimateReplaceLength = (haystack: string, pattern: string, replacement: string): number => {
+    // Charge the estimator's own scan (the indexOf reach + replacement
+    // chars examined) against the step budget: returning >cap here makes
+    // the caller's chargeProduced fail open. The expand scan itself stays
+    // bounded by its early exits (past-cap output / past-cap examined
+    // chars), so a single estimate never scans replacement×haystack —
+    // first-match-only arithmetic, incl. $&/$`/$' at the first match.
+    const chargeEstimateScan = (haystackScanned: number): boolean => {
+      const scanned = haystackScanned + expandScanned;
+      return scanned <= 1024 || chargeScan(scanned);
+    };
     if (pattern === '') {
       // Empty pattern matches once at index 0 ($& = '', $` = '', $' = all).
-      return haystack.length + expandReplaceLength(replacement, 0, 0, haystack.length);
+      expandScanned = 0;
+      const expanded = expandReplaceLength(replacement, 0, 0, haystack.length);
+      if (!chargeEstimateScan(0)) return MAX_MATERIALIZED + 1;
+      return haystack.length + expanded;
     }
     const at = haystack.indexOf(pattern);
-    if (at < 0) return haystack.length;
-    return haystack.length - pattern.length
-      + expandReplaceLength(replacement, pattern.length, at, haystack.length - (at + pattern.length));
+    if (at < 0) {
+      expandScanned = 0;
+      if (!chargeEstimateScan(haystack.length)) return MAX_MATERIALIZED + 1;
+      return haystack.length;
+    }
+    expandScanned = 0;
+    const expanded = expandReplaceLength(replacement, pattern.length, at, haystack.length - (at + pattern.length));
+    if (!chargeEstimateScan(at + pattern.length)) return MAX_MATERIALIZED + 1;
+    return haystack.length - pattern.length + expanded;
   };
   // Whether the most recently parsed operand was a bare unary expression
   // (!x, -x, +x, ~x — not parenthesized): `**` rejects a unary left operand

@@ -391,6 +391,12 @@ export const PhotosApiView: React.FC = () => {
   const [queueShown, setQueueShown] = useState(TILE_PAGE);
   const favoritesSection = useRef<HTMLElement>(null);
   const catalogSection = useRef<HTMLDivElement>(null);
+  const catalogToggleRef = useRef<HTMLButtonElement>(null);
+  const catalogDrawerRef = useRef<HTMLDivElement>(null);
+  // A catalog close initiated while keyboard focus sat inside the drawer:
+  // the close must land focus on the heading instead of stranding it on
+  // <body> when the drawer unmounts after its exit animation.
+  const catalogCloseFocusRef = useRef(false);
   // The albums-mode "featured only" preference, remembered while the derived status flag
   // (forced false in All mode, true in Featured mode) must not overwrite it.
   // Seeded from the persisted, mode-independent preference (see SourceDetails),
@@ -675,8 +681,38 @@ export const PhotosApiView: React.FC = () => {
 
   const openCatalog = async () => {
     const next = !catalogOpen;
+    const drawer = catalogDrawerRef.current;
+    if (!next) {
+      // Closing: a WKWebView mouse click on the toggle never focuses it, so
+      // keyboard focus may still sit on a control inside the drawer. Record
+      // the close for settle/unmount focus (landing on the heading), move
+      // focus out of the drawer now, and make the exiting drawer inert so
+      // its controls leave the tab order at height 0 during the exit.
+      const activeEl = document.activeElement;
+      const focusInsideDrawer = catalogCloseFocusRef.current
+        || (!!drawer && activeEl instanceof Node && drawer.contains(activeEl));
+      if (focusInsideDrawer) {
+        catalogCloseFocusRef.current = true;
+        unmountFocusKeyRef.current = 'catalog-toggle';
+        // The stale inside-drawer settle record must not pair with a later
+        // settle; the close record above replaces it.
+        settleFocusKeyRef.current = null;
+        focusPhotosHeading();
+        if (document.activeElement === document.body) catalogToggleRef.current?.focus();
+      }
+      // Set inert on the live node too: AnimatePresence may keep the exiting
+      // element's props frozen, so the attribute must land before unmount.
+      drawer?.setAttribute('inert', '');
+      drawer?.setAttribute('aria-hidden', 'true');
+      if (drawer) drawer.style.visibility = 'hidden';
+      catalogSeq.current += 1; setCatalogReady(false);
+    } else {
+      catalogCloseFocusRef.current = false;
+      drawer?.removeAttribute('inert');
+      drawer?.removeAttribute('aria-hidden');
+      if (drawer) drawer.style.visibility = '';
+    }
     setCatalogOpen(next);
-    if (!next) { catalogSeq.current += 1; setCatalogReady(false); }
     if (next) {
       requestAnimationFrame(() => catalogSection.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }));
       await loadCatalog();
@@ -848,7 +884,18 @@ export const PhotosApiView: React.FC = () => {
             <button type="button" className="button" onClick={() => favoritesSection.current?.scrollIntoView({ block: 'start' })}>
               <Heart size={14} /> Favorites
             </button>
-            <button type="button" className="button" onClick={() => void openCatalog()}>
+            <button type="button" ref={catalogToggleRef} className="button" data-settle-key="catalog-toggle"
+              onPointerDown={() => {
+                // Capture the inside-drawer focus at PRESS time, before any
+                // engine-specific mousedown focus move to this toggle can
+                // erase the evidence (WKWebView never focuses it at all).
+                const drawerEl = catalogDrawerRef.current;
+                if (catalogOpen && drawerEl && document.activeElement instanceof Node && drawerEl.contains(document.activeElement)) {
+                  catalogCloseFocusRef.current = true;
+                  unmountFocusKeyRef.current = 'catalog-toggle';
+                }
+              }}
+              onClick={() => void openCatalog()}>
               <BookOpen size={14} /> {catalogOpen ? 'Close catalog' : 'Album catalog'}
             </button>
           </>
@@ -1005,14 +1052,24 @@ export const PhotosApiView: React.FC = () => {
       </div>
 
       {/* Browse Official Album Catalog Drawer */}
-      <AnimatePresence initial={false}>
+      <AnimatePresence initial={false} onExitComplete={() => {
+        if (!catalogCloseFocusRef.current) return;
+        catalogCloseFocusRef.current = false;
+        if (document.activeElement === document.body) {
+          focusPhotosHeading();
+          if (document.activeElement === document.body) catalogToggleRef.current?.focus();
+        }
+      }}>
         {catalogOpen && (
           <motion.div
             key="catalog"
+            ref={catalogDrawerRef}
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
-            style={{ overflow: 'hidden' }}
+            inert={!catalogOpen}
+            aria-hidden={!catalogOpen || undefined}
+            style={{ overflow: 'hidden', visibility: catalogOpen ? undefined : 'hidden' }}
           >
             <div ref={catalogSection} />
             <SectionTitle>Album catalog</SectionTitle>

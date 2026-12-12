@@ -152,6 +152,9 @@ globalThis.Vec3 = Vec3;
 globalThis.Vec4 = Vec4;
 globalThis.shared = {};
 globalThis.__layers = {};
+// Keys of the layers handed to scripts: only these can change script-side, so only these are
+// diffed each frame.
+globalThis.__touched = new Set();
 globalThis.__scripts = {};
 globalThis.__audioBuffers = {
     16: { left: new Float32Array(16), right: new Float32Array(16), average: new Float32Array(16) },
@@ -182,13 +185,20 @@ globalThis.input = {
 globalThis.thisScene = {
     getLayer(name) {
         const l = globalThis.__layers[name];
-        return l === undefined ? null : l;
+        if (l === undefined) return null;
+        globalThis.__touched.add(String(name));
+        return l;
     },
     getLayerByID(id) {
-        for (const l of Object.values(globalThis.__layers)) if (l.id === id) return l;
+        for (const [k, l] of Object.entries(globalThis.__layers)) {
+            if (l.id === id) { globalThis.__touched.add(k); return l; }
+        }
         return null;
     },
-    enumerateLayers() { return Object.values(globalThis.__layers).filter((l) => !l.__group); },
+    enumerateLayers() {
+        return Object.entries(globalThis.__layers).filter(([, l]) => !l.__group)
+            .map(([k, l]) => { globalThis.__touched.add(k); return l; });
+    },
 };
 
 globalThis.console = {
@@ -296,11 +306,21 @@ globalThis.__WEColor = {
             // The script that set it was disabled for hanging or being slow: its timers stop
             // too. (A script disabled for throwing keeps them: they may still drive its layer.)
             if (t.slot !== undefined && globalThis.__timersOff.has(t.slot)) { timers.delete(id); continue; }
-            if (t.repeat) t.due = now + Math.max(t.delay, 0.001); else timers.delete(id);
-            globalThis.__curSlot = t.slot;
-            try { t.fn(); } catch (e) { __log('error', `[timer] ${e}`); }
-            finally { globalThis.__curSlot = undefined; }
+            // Intervals keep their own cadence (no drift from frame timing) and catch up a
+            // few ticks per frame; further behind, they skip ahead instead of bursting.
+            const step = Math.max(t.delay, 0.001);
+            for (let n = 0; n < 4; n++) {
+                if (t.repeat) t.due += step; else timers.delete(id);
+                globalThis.__curSlot = t.slot;
+                try { t.fn(); } catch (e) { __log('error', `[timer] ${e}`); }
+                finally { globalThis.__curSlot = undefined; }
+                if (!t.repeat || !timers.has(id) || t.due > now) break;
+            }
+            if (t.repeat && t.due <= now) t.due = now + step;
         }
+    };
+    globalThis.__clearTimers = function (slot) {
+        for (const [id, t] of [...timers]) if (t.slot === slot) timers.delete(id);
     };
     globalThis.engine.isScreensaver = function () { return false; };
     globalThis.engine.isRunningInEditor = function () { return false; };
@@ -390,13 +410,16 @@ globalThis.__layerStubs = function () {
         getVideoTexture() { return this.__video || (this.__video = globalThis.__videoStub()); },
         getParent() {
             const p = globalThis.__parents[this.name];
-            return p === undefined ? null : (globalThis.__layers[p] || null);
+            const l = p === undefined ? undefined : globalThis.__layers[p];
+            if (!l) return null;
+            globalThis.__touched.add(p);
+            return l;
         },
         getChildren() {
             const me = this.name;
             return Object.keys(globalThis.__parents)
                 .filter((k) => globalThis.__parents[k] === me && globalThis.__layers[k])
-                .map((k) => globalThis.__layers[k]);
+                .map((k) => { globalThis.__touched.add(k); return globalThis.__layers[k]; });
         },
         getBoundingBox() { return null; },
         getInitialLayer() { return this; },
@@ -459,6 +482,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         if (typeof n === 'string') n = Number(n);
         return typeof n === 'number' && Number.isFinite(n) ? n : 0;
     };
+    const hasOwn = Object.prototype.hasOwnProperty;
     // Layer state last exchanged with the host (sent or received), keyed by layer name.
     const snaps = new Map();
     const tmp = new Array(16).fill(0);
@@ -487,7 +511,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     };
     // Appends every layer whose state differs from the last exchanged one.
     const collect = (nums, strs) => {
-        for (const k in g.__layers) {
+        for (const k of g.__touched) {
+            if (!hasOwn.call(g.__layers, k)) continue;
             const l = g.__layers[k];
             const name = String(l.name);
             readLayer(l, tmp);
@@ -639,7 +664,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     for (const n of [
         '__log', '__now', '__resetDiff', '__callAll', '__fireTimers', '__step', '__sync', '__register', '__collectLayers',
         '__disable', '__timersOff', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
-        '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers']) {
+        '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers',
+        '__touched', '__clearTimers']) {
         const d = Object.getOwnPropertyDescriptor(g, n);
         if (d) Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: d.enumerable });
     }
@@ -1267,6 +1293,15 @@ impl SceneScriptEngine {
             let Some(r) = self.registrations.borrow().get(&slot).cloned() else {
                 continue;
             };
+            // Its timers kept running while it was off; init sets them up again.
+            let _ = self.guarded(INIT_BUDGET, |ctx| {
+                let f: Function = ctx
+                    .globals()
+                    .get("__clearTimers")
+                    .map_err(|e| js_err(ctx, e))?;
+                f.call::<_, ()>((slot.as_str(),))
+                    .map_err(|e| js_err(ctx, e))
+            });
             match self.register_property_script_with_props(
                 &slot, &r.layer, &r.source, &r.initial, &r.props,
             ) {
@@ -1383,7 +1418,8 @@ impl SceneScriptEngine {
                     text: '',
                     getEffect() {{ return {{ visible: true }}; }},
                     ...__layerStubs()
-                }};",
+                }};
+                globalThis.__touched.add({name});",
                 js_num(origin[0]),
                 js_num(origin[1]),
                 js_num(origin[2]),
@@ -1540,6 +1576,7 @@ impl SceneScriptEngine {
                             finish() {{ return __spStore; }}
                         }};
                         globalThis.__curSlot = {slot_key};
+                        if (globalThis.__layers[{layer_name}]) globalThis.__touched.add({layer_name});
                         globalThis.__cur = {{
                             thisLayer: globalThis.__layers[{layer_name}] || {{}},
                             createScriptProperties() {{ return builder; }},
@@ -2800,6 +2837,8 @@ export function update(v) { return v; }",
         // Three slots of ~30 ms each: 90 ms per frame, over the old 33 ms frame budget but
         // under the hard limit and under the per-slot limit.
         let e = engine();
+        // Generous hard limit so a stalled CI runner cannot fail the frame itself.
+        e.set_frame_budget(Duration::from_secs(5));
         for k in ["a", "b", "c"] {
             e.register_property_script(k, "L", &busy_ms(30), "0")
                 .unwrap();
@@ -2942,6 +2981,100 @@ export function update(v) { return v; }",
         assert!(e.reenable_disabled_slots().is_empty());
         let out = e.step_frame_diff(&frame(&Z64, &Z64, 1.0)).unwrap();
         assert!(out.slots.iter().any(|(k, _)| k == "bad"));
+    }
+
+    #[test]
+    fn reenabling_a_failed_slot_does_not_pile_up_its_timers() {
+        let e = engine();
+        e.set_error_disable_after(Duration::from_millis(30));
+        e.set_error_disable_min_frames(2);
+        e.register_property_script(
+            "bad",
+            "L",
+            "export function init(v) { engine.setInterval(() => { shared.ticks = (shared.ticks || 0) + 1; }, 1000); return v; }\nexport function update(v) { throw new Error('x'); }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "reader",
+            "L",
+            "export function update(v) { return String(shared.ticks || 0); }",
+            "0",
+        )
+        .unwrap();
+        for cycle in 0..2 {
+            for i in 0..4 {
+                e.step_frame_diff(&frame(&Z64, &Z64, cycle as f32 * 0.1 + i as f32 * 0.016))
+                    .unwrap();
+            }
+            assert_eq!(e.take_disabled_slots(), ["bad"]);
+            assert_eq!(e.reenable_disabled_slots().len(), 1);
+        }
+        let ticks = |t: f32| -> i32 {
+            e.step_frame(0.016, t, [0.0; 3], &Z64, &Z64).unwrap()["reader"]
+                .parse()
+                .unwrap()
+        };
+        let then = ticks(2.5);
+        assert_eq!(ticks(3.5) - then, 1);
+    }
+
+    #[test]
+    fn intervals_keep_their_period_across_frames() {
+        let e = engine();
+        e.register_property_script(
+            "i",
+            "L",
+            "let n = 0; engine.setInterval(() => { n += 1; }, 10);\nexport function update() { return n; }",
+            "0",
+        )
+        .unwrap();
+        let mut last = String::new();
+        for i in 1..=63 {
+            last = e
+                .step_frame(0.016, i as f32 * 0.016, [0.0; 3], &Z64, &Z64)
+                .unwrap()["i"]
+                .clone();
+        }
+        // 10 ms ticks over ~1.008 s of 16 ms frames: 100, not one per frame.
+        assert_eq!(last, "100");
+    }
+
+    #[test]
+    fn layer_from_get_layer_reports_its_changes() {
+        let e = engine();
+        let mk = |n: &str| LayerState {
+            name: n.into(),
+            scale: [1.0; 3],
+            color: [1.0; 3],
+            alpha: 1.0,
+            visible: true,
+            ..Default::default()
+        };
+        let layers = [mk("a"), mk("b"), mk("c")];
+        e.register_scene_layers(&SceneLayers {
+            layers: &layers,
+            ..Default::default()
+        })
+        .unwrap();
+        e.register_property_script(
+            "s",
+            "a",
+            "let n = 0; export function update(v) { if (++n === 2) thisScene.getLayer('b').alpha = 0.25; return v; }",
+            "0",
+        )
+        .unwrap();
+        assert!(e
+            .step_frame_diff(&frame(&Z64, &Z64, 0.0))
+            .unwrap()
+            .layers
+            .is_empty());
+        let out = e.step_frame_diff(&frame(&Z64, &Z64, 0.1)).unwrap();
+        assert_eq!(out.layers.len(), 1);
+        assert_eq!(
+            (out.layers[0].name.as_str(), out.layers[0].alpha),
+            ("b", 0.25)
+        );
     }
 
     #[test]

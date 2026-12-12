@@ -24,6 +24,7 @@ async fn main() -> anyhow::Result<()> {
             None,
             None,
             events,
+            Default::default(),
         )
         .await
     });

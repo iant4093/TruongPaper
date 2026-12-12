@@ -32,16 +32,19 @@ function page() {
     pause() { this.playState = 'paused'; },
     play() { this.playState = 'running'; },
   };
-  const timeout = vi.fn((_handler: () => void, _delay?: number) => 1);
-  const interval = vi.fn((_handler: () => void, _delay?: number) => 2);
+  let timerId = 0;
+  const timeout = vi.fn((_handler: (...args: unknown[]) => void, _delay?: number, ..._args: unknown[]) => ++timerId);
+  const interval = vi.fn((_handler: () => void, _delay?: number) => ++timerId);
   const win = {
     requestAnimationFrame(callback: (time: number) => void) { pending.set(++next, callback); return next; },
     cancelAnimationFrame(handle: number) { pending.delete(handle); },
     __truongpaper_set_paused(_paused: boolean) {},
     __truongpaper_set_volume(_volume: number) {},
     __truongpaper_apply_web_adjustments(_adj: Record<string, number>) {},
-    setTimeout: timeout as (handler: () => void, delay?: number) => number,
+    setTimeout: timeout as (handler: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => number,
     setInterval: interval as (handler: () => void, delay?: number) => number,
+    clearTimeout: vi.fn() as (id: number) => void,
+    clearInterval: vi.fn() as (id: number) => void,
     AudioNode,
   };
   const root = { style: {} as Record<string, string> };
@@ -167,4 +170,34 @@ it('runs Date.now, performance.now and timers at the playback speed', () => {
   win.__truongpaper_apply_web_adjustments({ playbackSpeed: 0.5 });
   wall.t = start + 1600;
   expect(date.now()).toBe(start + 1600);
+});
+
+it('skips interval ticks while paused and runs timeouts that came due on resume', () => {
+  const { win, timeout, interval } = page();
+  const tick = vi.fn();
+  const later = vi.fn();
+  const cancelled = vi.fn();
+  win.setInterval(tick, 50);
+  win.setTimeout(later, 100, 'a');
+  const cancelledId = win.setTimeout(cancelled, 100);
+  const intervalHandler = interval.mock.calls[0][0];
+  const [laterHandler, cancelledHandler] = timeout.mock.calls.map((c) => c[0]);
+
+  win.__truongpaper_set_paused(true);
+  intervalHandler();
+  laterHandler('a');
+  cancelledHandler();
+  expect(tick).not.toHaveBeenCalled();
+  expect(later).not.toHaveBeenCalled();
+  // A waiting timeout the page clears must not run on resume.
+  win.clearTimeout(cancelledId);
+
+  win.__truongpaper_set_paused(false);
+  intervalHandler();
+  expect(tick).toHaveBeenCalledTimes(1);
+  const resumed = timeout.mock.calls.slice(2);
+  expect(resumed.map((c) => c[1])).toEqual([0]);
+  resumed[0][0]();
+  expect(later).toHaveBeenCalledExactlyOnceWith('a');
+  expect(cancelled).not.toHaveBeenCalled();
 });

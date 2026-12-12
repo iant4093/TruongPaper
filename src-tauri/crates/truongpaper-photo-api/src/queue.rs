@@ -65,7 +65,7 @@ use truongpaper_core::{
     classify_candidate, count_eligible_in_deck, count_unused_in_queue,
     evict_old_cached_files_preserving_history_unlocked, invalidate_photo_deck, local_day,
     next_deck_candidates, now_ms, parse_album_slug, photo_deck_count, photo_deck_refreshed_at,
-    prune_other_width_decks, record_photo_download, reset_exhausted_filter_history,
+    prune_other_decks, record_photo_download, reset_exhausted_filter_history,
     set_cached_photo_shuffle_order, sync_photo_deck, update_deck_photo_dimensions,
     upsert_cached_photo, CandidateStatus, DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
 };
@@ -342,8 +342,8 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
             DeckFetch::Entries(entries) => {
                 let mut conn = db.lock();
                 sync_photo_deck(&mut conn, &deck_key, &entries, now_ms())?;
-                // The displays changed tier: the old list's links are not used any more.
-                prune_other_width_decks(&conn, filter)?;
+                // Decks of an earlier filter or width tier are not used any more.
+                prune_other_decks(&conn, filter)?;
             }
         }
     }

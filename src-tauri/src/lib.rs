@@ -308,7 +308,7 @@ pub fn run() {
                         .try_state::<state::AppState>()
                         .map(|state| wallpaper_preview::PreviewContext {
                             db: state.db.clone(),
-                            cache_dir: state.app_data_dir.join("cache").join("wallpaper-previews"),
+                            cache_dir: wallpaper_preview::cache_dir(&state.app_data_dir),
                         })
                 } else {
                     None

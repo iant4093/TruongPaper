@@ -823,17 +823,35 @@ pub(crate) async fn apply_source(
             Ok(())
         }
         WallpaperSource::Playlist { playlist_id } => {
-            let playlist = {
+            let (playlist, available) = {
                 let conn = state.db.lock();
-                db::get_playlist(&conn, playlist_id)?
-            }
-            .ok_or_else(|| format!("Playlist '{playlist_id}' not found"))?;
+                let playlist = db::get_playlist(&conn, playlist_id)?
+                    .ok_or_else(|| format!("Playlist '{playlist_id}' not found"))?;
+                // First item allowed by the mode whose wallpaper is still in the library.
+                let mut available = None;
+                for (index, item) in playlist.items.iter().enumerate() {
+                    if !crate::scheduler::playlist_item_allowed(playlist.mode, item) {
+                        continue;
+                    }
+                    let exists = match item {
+                        PlaylistItem::Workshop { wallpaper_id } => {
+                            db::get_wallpaper(&conn, wallpaper_id)?.is_some()
+                        }
+                        PlaylistItem::PhotoApiDraw => true,
+                    };
+                    if exists {
+                        available = Some(index);
+                        break;
+                    }
+                }
+                (playlist, available)
+            };
             if playlist.items.is_empty() {
                 return Err(format!("Playlist '{}' has no items", playlist.name));
             }
-            let index = first_playlist_index(&playlist).ok_or_else(|| {
+            let index = available.ok_or_else(|| {
                 format!(
-                    "Playlist '{}' has no items allowed by its mode",
+                    "Playlist '{}' has no items allowed by its mode that are still in the library",
                     playlist.name
                 )
             })?;

@@ -9,10 +9,11 @@
 use crate::qr::{is_qr_line, parse_ascii_qr_to_matrix, QR_HEADER};
 use serde::Serialize;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Mutex};
 
 /// Events emitted to the UI layer (`steam-auth://qr-matrix`, `steam-auth://need-2fa`, ...).
@@ -379,11 +380,56 @@ where
     Ok(out?.or(err))
 }
 
+/// The running DepotDownloader process of one run. [`SidecarHandle::kill`] works from any
+/// thread without the async runtime: on app exit an aborted task may never get to drop (and so
+/// `kill_on_drop`) its child.
+#[derive(Clone, Default)]
+pub struct SidecarHandle(Arc<parking_lot::Mutex<Option<Child>>>);
+
+impl SidecarHandle {
+    /// Kills the process if it is still running.
+    pub fn kill(&self) {
+        if let Some(child) = self.0.lock().as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+
+    /// Polls until the process exits. `None` when `limit` passes first or no process is held.
+    async fn wait(&self, limit: Option<Duration>) -> Option<std::io::Result<ExitStatus>> {
+        let deadline = limit.map(|limit| tokio::time::Instant::now() + limit);
+        loop {
+            let polled = {
+                let mut child = self.0.lock();
+                child.as_mut()?.try_wait()
+            };
+            match polled {
+                Ok(Some(status)) => return Some(Ok(status)),
+                Ok(None) => {}
+                Err(err) => return Some(Err(err)),
+            }
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Drops the child when the run ends or its task is aborted (`kill_on_drop` kills it).
+struct ReleaseChild<'a>(&'a SidecarHandle);
+
+impl Drop for ReleaseChild<'_> {
+    fn drop(&mut self) {
+        self.0 .0.lock().take();
+    }
+}
+
 /// Spawns `sidecar_bin` with `args`, streams events, and errors on a non-zero exit.
 ///
 /// `password` is answered on stdin when DepotDownloader asks for it, so it never appears in the
 /// process arguments. With `timeout`, the run is aborted. The child is killed and reaped on
-/// every exit path.
+/// every exit path; `handle` lets another thread kill it meanwhile.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_depot_downloader_sidecar(
     sidecar_bin: &Path,
     working_dir: &Path,
@@ -392,6 +438,7 @@ pub async fn run_depot_downloader_sidecar(
     password: Option<String>,
     timeout: Option<Duration>,
     event_tx: mpsc::Sender<SidecarEvent>,
+    handle: SidecarHandle,
 ) -> anyhow::Result<()> {
     tokio::fs::create_dir_all(working_dir).await?;
     let mut cmd = Command::new(sidecar_bin);
@@ -410,16 +457,18 @@ pub async fn run_depot_downloader_sidecar(
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
     let mut child = cmd.spawn()?;
+    let stdin = child.stdin.take();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("sidecar stdout was not piped"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("sidecar stderr was not piped"))?;
+    *handle.0.lock() = Some(child);
+    let _release = ReleaseChild(&handle);
     let streams = async {
-        let stdin = child.stdin.take();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("sidecar stdout was not piped"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("sidecar stderr was not piped"))?;
         let pw = password.as_deref();
         let driven = if let (Some(stdin), Some(mut codes)) = (stdin, two_fa_rx) {
             drive_streams(stdout, stderr, stdin, pw, &mut codes, &event_tx).await
@@ -441,20 +490,22 @@ pub async fn run_depot_downloader_sidecar(
     let failure = match outcome {
         Ok(failure) => failure,
         Err(err) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            handle.kill();
+            let _ = handle.wait(None).await;
             return Err(err);
         }
     };
     // Pipes are closed; give the process a moment to exit, then make sure it is gone.
-    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-        Ok(status) => status?,
-        Err(_) => {
-            let _ = child.kill().await;
-            child.wait().await?
+    let status = match handle.wait(Some(Duration::from_secs(5))).await {
+        Some(status) => status?,
+        None => {
+            handle.kill();
+            handle
+                .wait(None)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("DepotDownloader was stopped"))??
         }
     };
-    let _ = child.kill().await;
     if let Some(failure) = failure {
         anyhow::bail!("{failure}");
     }
@@ -732,5 +783,40 @@ mod tests {
         assert_eq!(v["data"][0][0], true);
         let v = serde_json::to_value(SidecarEvent::Completed).unwrap();
         assert_eq!(v["type"], "completed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handle_kills_a_running_sidecar_from_outside() {
+        let dir = std::env::temp_dir();
+        let run = |script: &str, handle: SidecarHandle| {
+            let args = vec!["-c".to_string(), script.to_string()];
+            let (events, _rx) = mpsc::channel(8);
+            let dir = dir.clone();
+            tokio::spawn(async move {
+                run_depot_downloader_sidecar(
+                    Path::new("/bin/sh"),
+                    &dir,
+                    &args,
+                    None,
+                    None,
+                    None,
+                    events,
+                    handle,
+                )
+                .await
+            })
+        };
+        assert!(run("exit 0", SidecarHandle::default())
+            .await
+            .unwrap()
+            .is_ok());
+
+        let handle = SidecarHandle::default();
+        let task = run("exec sleep 30", handle.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        handle.kill();
+        let res = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(res.expect("killed run ends").unwrap().is_err());
     }
 }

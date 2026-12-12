@@ -146,20 +146,29 @@ impl OcclusionProbe {
     }
 
     fn evaluate(&mut self, prefs: OcclusionPrefs) -> Vec<(String, MonitorPlaybackPolicy)> {
+        use truongpaper_platform::policy::{decide_occlusion_win32, rect_from_win32};
+        // One window walk per check, shared by every monitor.
+        let windows = self.desktop.as_ref().map(|handles| {
+            // SAFETY: handles come from setup_desktop_layer on this thread.
+            unsafe {
+                truongpaper_platform::policy::query_occlusion_windows_win32(
+                    prefs.pause_on_fullscreen,
+                    prefs.pause_on_maximized,
+                    handles,
+                )
+            }
+        });
         self.monitors
             .iter()
             .map(|m| {
-                let decision = match &self.desktop {
-                    // SAFETY: handles come from setup_desktop_layer on this thread.
-                    Some(handles) => unsafe {
-                        truongpaper_platform::policy::evaluate_monitor_occlusion_win32(
-                            m.monitor_rect,
-                            m.work_rect,
-                            prefs.pause_on_fullscreen,
-                            prefs.pause_on_maximized,
-                            handles,
-                        )
-                    },
+                let decision = match &windows {
+                    Some((foreground, normal_windows)) => decide_occlusion_win32(
+                        rect_from_win32(&m.monitor_rect),
+                        rect_from_win32(&m.work_rect),
+                        *foreground,
+                        normal_windows,
+                        prefs,
+                    ),
                     None => MonitorPlaybackPolicy::Playing,
                 };
                 (m.monitor_id.clone(), decision)

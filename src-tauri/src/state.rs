@@ -38,6 +38,11 @@ impl AppState {
     pub fn new(conn: Connection, app_data_dir: PathBuf, http: reqwest::Client) -> Self {
         let settings = load_settings(&conn);
         let steam = Arc::new(SteamSession::new(app_data_dir.join("steam-downloader")));
+        // Nothing can be downloading or importing yet.
+        crate::commands::steam::recover_leftovers_at_launch(
+            &workshop_dir(&app_data_dir),
+            &app_data_dir.join("wallpapers").join("local"),
+        );
         let host = Arc::new(WallpaperHost::new());
         host.set_overlay_prefs(crate::photo_caption::CaptionSettings::from_settings(
             &settings,

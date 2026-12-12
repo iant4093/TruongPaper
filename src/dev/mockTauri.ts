@@ -142,7 +142,7 @@ function sceneProject(): ProjectJsonSchema {
         group_look: { type: 'group', text: 'Look', order: 10 },
         schemecolor: { type: 'color', text: 'ui_browse_properties_scheme_color', order: 11, value: '0.14902 0.45098 0.85098' },
         show_clock: { type: 'bool', text: 'Show Clock', order: 12, value: true },
-        clock_label: { type: 'text', text: 'Clock Caption', order: 13, value: 'Seattle', condition: 'show_clock.value' },
+        clock_label: { type: 'textinput', text: 'Clock Caption', order: 13, value: 'Seattle', condition: 'show_clock.value' },
         custom_logo: { type: 'file', text: 'Custom Logo', order: 14, value: '' },
       },
     },

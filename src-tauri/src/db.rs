@@ -3,7 +3,8 @@
 //! All values are bound as parameters.
 
 use crate::models::{
-    IpcFitMode, Playlist, UniversalAdjustments, WallpaperItem, WallpaperPreset, WallpaperSource,
+    IpcFitMode, Playlist, PlaylistItem, UniversalAdjustments, WallpaperItem, WallpaperPreset,
+    WallpaperSource,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{Map, Value};
@@ -204,7 +205,8 @@ pub fn set_adjustments(
     Ok(())
 }
 
-/// Deletes the library row (presets cascade) and every monitor assignment pointing at it.
+/// Deletes the library row (presets cascade), every monitor assignment pointing at it and its
+/// playlist entries.
 pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Option<WallpaperRow>> {
     let row = get_wallpaper(conn, wallpaper_id)?;
     conn.execute(
@@ -231,6 +233,28 @@ pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Optio
         params![source],
     )
     .map_err(e)?;
+    // Drop it from every playlist so rotation never lands on a missing wallpaper.
+    for playlist in list_playlists(conn)? {
+        let before = playlist.items.len();
+        let items: Vec<PlaylistItem> = playlist
+            .items
+            .into_iter()
+            .filter(|item| {
+                !matches!(item, PlaylistItem::Workshop { wallpaper_id: id } if id == wallpaper_id)
+            })
+            .collect();
+        if items.len() != before {
+            conn.execute(
+                "UPDATE playlists SET items_json = ?1, updated_at = ?2 WHERE playlist_id = ?3",
+                params![
+                    serde_json::to_string(&items).map_err(e)?,
+                    now_ms(),
+                    playlist.playlist_id
+                ],
+            )
+            .map_err(e)?;
+        }
+    }
     Ok(row)
 }
 
@@ -558,7 +582,7 @@ pub fn set_monitor_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{PlaylistItem, PlaylistMode};
+    use crate::models::PlaylistMode;
     use crate::state::test_db;
     use serde_json::json;
 
@@ -816,6 +840,41 @@ mod tests {
         set_wallpaper_favorite(&conn, "workshop:1", true).unwrap();
         delete_wallpaper(&conn, "workshop:1").unwrap();
         assert!(list_wallpaper_favorites(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_wallpaper_removes_it_from_playlists() {
+        let conn = test_db();
+        add_row(&conn, "workshop:1");
+        let workshop = |id: &str| PlaylistItem::Workshop {
+            wallpaper_id: id.into(),
+        };
+        let saved = save_playlist(
+            &conn,
+            Playlist {
+                playlist_id: String::new(),
+                name: "Mix".into(),
+                mode: PlaylistMode::Mixed,
+                interval_seconds: 60,
+                items: vec![
+                    workshop("workshop:1"),
+                    PlaylistItem::PhotoApiDraw,
+                    workshop("workshop:2"),
+                    workshop("workshop:1"),
+                ],
+                transition: None,
+            },
+        )
+        .unwrap();
+        delete_wallpaper(&conn, "workshop:1").unwrap();
+        let items = get_playlist(&conn, &saved.playlist_id)
+            .unwrap()
+            .unwrap()
+            .items;
+        assert_eq!(
+            items,
+            vec![PlaylistItem::PhotoApiDraw, workshop("workshop:2")]
+        );
     }
 
     #[test]

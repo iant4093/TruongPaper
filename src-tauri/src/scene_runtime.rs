@@ -169,7 +169,8 @@ pub struct SceneRuntime {
     reapply_all: bool,
     /// `render_epoch` seen at the last apply.
     applied_epoch: u64,
-    elapsed: f32,
+    /// f64 so the clock keeps advancing on displays left running for days.
+    elapsed: f64,
     paused: bool,
     time_of_day: Option<f32>,
     /// Notes merged in by the host (e.g. [`truongpaper_renderer::SceneRenderer::diagnostics`]).
@@ -399,7 +400,7 @@ impl SceneRuntime {
 
     /// Seconds stepped while not paused (`engine.runtime`).
     pub fn elapsed(&self) -> f32 {
-        self.elapsed
+        self.elapsed as f32
     }
 
     pub fn is_paused(&self) -> bool {
@@ -476,9 +477,9 @@ impl SceneRuntime {
             return false;
         }
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        self.elapsed += dt;
+        self.elapsed += f64::from(dt);
         let world = cursor_world_position(cursor_norm, self.scene_size());
-        self.graph.step_animations(self.elapsed);
+        self.graph.step_animations(self.elapsed as f32);
         if !self.registered_slots.is_empty() {
             let started = std::time::Instant::now();
             if let Err(err) =
@@ -515,7 +516,7 @@ impl SceneRuntime {
         let screen = cursor_screen_position(cursor_norm, self.graph.monitor_size.to_array());
         let stepped = self.engine.step_frame_diff(&FrameInput {
             dt,
-            runtime: self.elapsed,
+            runtime: self.elapsed as f32,
             cursor_world: world,
             input: Some(InputState {
                 cursor_screen: screen,

@@ -8,7 +8,7 @@ use crate::state::AppState;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
 use truongpaper_core::{now_ms, SavedAlbumRow, SavedAlbumUpsert};
@@ -556,9 +556,17 @@ pub async fn backup_import(
         }
     }
 
-    // Refresh connected displays whose source came from the backup.
+    // Refresh connected displays whose source came from the backup. Displays that aren't
+    // connected keep their stored source for when they come back.
     if let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() {
+        let live: HashSet<String> = crate::commands::monitor::live_monitors(&app)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
         for (monitor_id, source) in sources {
+            if !live.contains(&monitor_id) {
+                continue;
+            }
             let res = {
                 let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
                 crate::commands::monitor::apply_source(&app, &state, &photo, &monitor_id, &source)

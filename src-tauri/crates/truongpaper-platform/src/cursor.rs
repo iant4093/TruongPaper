@@ -186,7 +186,20 @@ pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
 
 #[cfg(target_os = "macos")]
 fn is_point_covered_by_normal_window_macos(quartz_x: f64, quartz_y: f64) -> bool {
-    is_point_covered_by_any(quartz_x, quartz_y, &query_normal_window_bounds_macos())
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    // Asked every frame (per display) while the button is held; the window list is costly, so
+    // a list up to this old is reused.
+    const MAX_AGE: Duration = Duration::from_millis(200);
+    static CACHE: Mutex<Option<(Instant, Vec<ScreenRect>)>> = Mutex::new(None);
+
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= MAX_AGE) {
+        *cache = Some((Instant::now(), query_normal_window_bounds_macos()));
+    }
+    cache
+        .as_ref()
+        .is_some_and(|(_, rects)| is_point_covered_by_any(quartz_x, quartz_y, rects))
 }
 
 #[cfg(test)]

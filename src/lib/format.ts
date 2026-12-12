@@ -96,6 +96,17 @@ export function workshopTypeFromTags(tags: string[]): string {
   return hit ? hit[0].toUpperCase() + hit.slice(1).toLowerCase() : 'Wallpaper';
 }
 
+/** Asks Steam's image CDN for a card-sized preview instead of the full (often animated) original. */
+export function workshopThumbUrl(url: string): string {
+  let parsed: URL;
+  try { parsed = new URL(url); } catch { return url; }
+  const host = parsed.hostname.toLowerCase();
+  if (!(host.endsWith('.steamusercontent.com') || /^steamuserimages-[a-z]\.akamaihd\.net$/.test(host))) return url;
+  const resize = { imw: '512', imh: '288', ima: 'fit', impolicy: 'Letterbox', imcolor: '#000000', letterbox: 'false' };
+  for (const [key, value] of Object.entries(resize)) parsed.searchParams.set(key, value);
+  return parsed.toString();
+}
+
 export const PHOTO_POOL_OPTIONS = [
   ['all', 'All public photos'],
   ['featured', 'Featured photos only'],

@@ -35,6 +35,7 @@ const project: ProjectJsonSchema = {
       color: { type: 'color', text: 'ui_browse_properties_scheme_color', order: 4, value: '1 0 0' },
       logo: { type: 'file', text: 'Logo', order: 5 },
       caption: { type: 'text', text: 'Caption', order: 6, value: 'hi', condition: 'mode.value == 2' },
+      title: { type: 'textinput', text: 'Title', order: 7, value: 'Hello' },
     },
   },
 };
@@ -106,6 +107,26 @@ describe('<PropertyInspector />', () => {
       wallpaperId: 'workshop:1',
       adjustments: { ...adjustments, volume: 0.8 },
     });
+  });
+
+  it('uses property defaults for conditions when nothing was changed', () => {
+    renderInspector({});
+    expect(screen.getByText('Rain Speed')).toBeTruthy(); // enable_rain defaults to true
+  });
+
+  it('sends a combo option with its original (numeric) value', () => {
+    const { onPropertyChange } = renderInspector({ enable_rain: true, mode: 0 });
+    fireEvent.click(screen.getByRole('combobox', { name: 'Mode' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Storm' }));
+    expect(onPropertyChange).toHaveBeenCalledWith('mode', 2);
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', { wallpaperId: 'workshop:1', propKey: 'mode', propValue: 2 });
+  });
+
+  it('shows text properties as labels and textinput properties as fields', () => {
+    renderInspector({ mode: 2 });
+    expect(screen.getByText('Caption')).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Caption' })).toBeNull();
+    expect((screen.getByRole('textbox', { name: 'Title' }) as HTMLInputElement).value).toBe('Hello');
   });
 
   it('opens the native file dialog for file properties', async () => {

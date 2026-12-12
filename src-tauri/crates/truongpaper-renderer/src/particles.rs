@@ -399,7 +399,8 @@ pub struct ParticleSystemInstance {
     pub emit_accumulators: Vec<f32>,
     pub control_points: [Vec3; 8],
     pub rng_state: u64,
-    pub elapsed_time: f32,
+    /// f64 so it keeps advancing on long-running wallpapers (f32 stalls after days).
+    pub elapsed_time: f64,
     pub spawned_instantaneous: bool,
     /// Offset of this system's origin from the layer origin (non-zero for child systems).
     pub anchor: Vec3,
@@ -516,8 +517,11 @@ impl ParticleSystemInstance {
     }
 
     fn step_self(&mut self, dt: f32, cursor_layer_pos: Vec3) {
-        self.elapsed_time += dt;
-        if self.emit_until.is_some_and(|t| self.elapsed_time > t) {
+        self.elapsed_time += f64::from(dt);
+        if self
+            .emit_until
+            .is_some_and(|t| self.elapsed_time > f64::from(t))
+        {
             self.emitting = false;
         }
 
@@ -569,7 +573,7 @@ impl ParticleSystemInstance {
         // 3. Run operators and integrate active particles
         let operators = self.spec.operators();
         let cps = self.control_points;
-        let time = self.elapsed_time;
+        let time = self.elapsed_time as f32;
 
         let (anchor, worldspace) = (self.anchor, self.worldspace);
         let mut deaths = Vec::new();

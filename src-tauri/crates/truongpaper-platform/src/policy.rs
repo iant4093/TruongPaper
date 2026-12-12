@@ -2,8 +2,8 @@
 //!
 //! The decision logic is split into pure functions over [`ScreenRect`]s
 //! ([`decide_occlusion_win32`], [`decide_occlusion_by_coverage`], [`apply_system_policy`]) so it can
-//! be unit tested headlessly. The OS wrappers ([`evaluate_monitor_occlusion_win32`],
-//! [`evaluate_monitor_occlusion_macos`]) only gather window rects and call into them.
+//! be unit tested headlessly. The OS wrappers ([`query_occlusion_windows_win32`],
+//! [`evaluate_monitor_occlusion_macos`]) only gather window rects for them.
 //!
 //! macOS uses `CGWindowListCopyWindowInfo`, never `NSWindow.occlusionState` (pitfall #2: the
 //! desktop window overrides `occlusionState` to always report visible).
@@ -266,7 +266,7 @@ fn mac_on_battery() -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn rect_from_win32(r: &windows::Win32::Foundation::RECT) -> ScreenRect {
+pub fn rect_from_win32(r: &windows::Win32::Foundation::RECT) -> ScreenRect {
     ScreenRect::from_ltrb(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64)
 }
 
@@ -295,14 +295,14 @@ unsafe fn is_ignored_desktop_window(
     if class == "Progman" || class == "WorkerW" {
         return true;
     }
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
+        return true;
+    }
     if let Ok(def_view) = FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null()) {
         if !def_view.0.is_null() {
             return true;
         }
-    }
-    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
-        return true;
     }
     let mut cloaked: u32 = 0;
     DwmGetWindowAttribute(
@@ -315,28 +315,22 @@ unsafe fn is_ignored_desktop_window(
         && cloaked != 0
 }
 
-/// Windows: gathers the foreground window and all candidate top-level windows, then decides
-/// via [`decide_occlusion_win32`].
+/// Windows: the foreground window (`None` unless `pause_on_fullscreen`) and every candidate
+/// top-level window (empty unless `pause_on_maximized`), for [`decide_occlusion_win32`]. They do
+/// not depend on the monitor, so gather them once per check and decide each monitor from them.
 ///
 /// # Safety
 /// Calls raw Win32 APIs; call from a thread with a Win32 message context, passing handles
 /// obtained from [`setup_desktop_layer`](crate::win_desktop::setup_desktop_layer).
 #[cfg(target_os = "windows")]
-pub unsafe fn evaluate_monitor_occlusion_win32(
-    monitor_rect: windows::Win32::Foundation::RECT,
-    work_area_rect: windows::Win32::Foundation::RECT,
+pub unsafe fn query_occlusion_windows_win32(
     pause_on_fullscreen: bool,
     pause_on_maximized: bool,
     desktop: &crate::win_desktop::DesktopHandles,
-) -> MonitorPlaybackPolicy {
+) -> (Option<ScreenRect>, Vec<ScreenRect>) {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::*;
-
-    let prefs = OcclusionPrefs {
-        pause_on_fullscreen,
-        pause_on_maximized,
-    };
 
     let mut foreground = None;
     if pause_on_fullscreen {
@@ -381,13 +375,7 @@ pub unsafe fn evaluate_monitor_occlusion_win32(
         normal_windows = ctx.rects;
     }
 
-    decide_occlusion_win32(
-        rect_from_win32(&monitor_rect),
-        rect_from_win32(&work_area_rect),
-        foreground,
-        &normal_windows,
-        prefs,
-    )
+    (foreground, normal_windows)
 }
 
 /// macOS: `monitor_quartz_rect` is `(x, y, width, height)` in Quartz top-left space

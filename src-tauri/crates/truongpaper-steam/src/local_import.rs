@@ -128,6 +128,35 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Cleans what an import stopped by a quit or crash left in `local_root`: `.import-*` staging
+/// folders are deleted, and a `.<folder>.previous` copy is put back when `<folder>` is missing
+/// (stopped mid-swap) or deleted otherwise. Call only when no import is running.
+pub fn recover_leftovers(local_root: &Path) {
+    let Ok(entries) = fs::read_dir(local_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if name.starts_with(".import-") {
+            let _ = fs::remove_dir_all(entry.path());
+        } else if let Some(folder) = name
+            .strip_prefix('.')
+            .and_then(|n| n.strip_suffix(".previous"))
+            .filter(|f| !f.is_empty())
+        {
+            let dest = local_root.join(folder);
+            if dest.exists() {
+                let _ = fs::remove_dir_all(entry.path());
+            } else {
+                let _ = fs::rename(entry.path(), &dest);
+            }
+        }
+    }
+}
+
 fn finish(dest: &Path, folder: &str) -> Result<DiscoveredWorkshopWallpaper> {
     let mut found =
         read_item_dir(dest, folder).context("The imported folder has no readable project.json")?;
@@ -353,5 +382,26 @@ mod tests {
         assert!(import_local(&link, &root).is_err());
         assert!(scan_local_root(&root).is_empty());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn interrupted_imports_are_cleaned_up() {
+        let root = tmp("leftovers");
+        for d in [
+            ".import-abc/item",
+            "kept",
+            ".kept.previous",
+            ".lost.previous",
+        ] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        recover_leftovers(&root);
+        assert!(!root.join(".import-abc").exists());
+        assert!(root.join("kept").is_dir() && !root.join(".kept.previous").exists());
+        assert!(
+            root.join("lost").is_dir(),
+            "a copy moved aside mid-swap comes back"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

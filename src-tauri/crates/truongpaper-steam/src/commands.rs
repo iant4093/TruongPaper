@@ -131,9 +131,20 @@ pub fn write_core_assets_filelist(dir: &Path) -> std::io::Result<std::path::Path
     Ok(path)
 }
 
-/// True when a previous bootstrap already produced `<dir>/assets/shaders`.
+/// Written into the bootstrap folder once DepotDownloader finished. `assets/` alone is not
+/// enough: a download stopped half way (app quit, network loss) leaves it partly filled.
+pub const CORE_ASSETS_COMPLETE_MARKER: &str = ".bootstrap-complete";
+
+/// True when a previous bootstrap into `dir` ran to completion. Older builds wrote no marker,
+/// so their (possibly partial) download is checked once more; DepotDownloader only fetches
+/// what is missing or changed.
 pub fn core_assets_bootstrapped(dir: &Path) -> bool {
-    dir.join("assets").join("shaders").is_dir()
+    dir.join(CORE_ASSETS_COMPLETE_MARKER).is_file()
+}
+
+/// Records that the bootstrap into `dir` finished.
+pub fn mark_core_assets_bootstrapped(dir: &Path) -> std::io::Result<()> {
+    std::fs::write(dir.join(CORE_ASSETS_COMPLETE_MARKER), b"")
 }
 
 #[cfg(test)]
@@ -246,6 +257,11 @@ mod tests {
             "regex:^assets/(shaders|materials|effects|models)/.*"
         );
         std::fs::create_dir_all(dir.join("assets").join("shaders")).unwrap();
+        assert!(
+            !core_assets_bootstrapped(&dir),
+            "a partial download is not complete"
+        );
+        mark_core_assets_bootstrapped(&dir).unwrap();
         assert!(core_assets_bootstrapped(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }

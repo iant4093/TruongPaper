@@ -16,7 +16,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm i --no-save playwright@1 && npx playwright install --with-deps chromium
+      - run: npm i --no-save playwright@1 sharp@0.34 && npx playwright install --with-deps chromium
       - run: node tools/readme-shots/prepare.mjs
       - name: Capture
         run: |

@@ -2,7 +2,7 @@
 // public Ian Truong Photography album API, only on the CI runner. Never committed to main.
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import sharp from 'sharp';
 
 const root = process.cwd();
 const outAll = path.join(root, 'shots-out', 'all');
@@ -58,7 +58,7 @@ const local = async (a, width) => {
   const raw = path.join(pub, `${a.slug}-orig.jpg`);
   if (!fs.existsSync(raw)) await save(a.coverImageUrl, raw);
   const out = path.join(pub, `${key}.jpg`);
-  execFileSync('convert', [raw, '-auto-orient', '-resize', `${width}x${width}>`, '-strip', '-quality', '86', out]);
+  await sharp(raw).rotate().resize(width, width, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 86, mozjpeg: true }).toFile(out);
   const uri = `data:image/jpeg;base64,${fs.readFileSync(out).toString('base64')}`;
   cache.set(key, uri);
   return uri;

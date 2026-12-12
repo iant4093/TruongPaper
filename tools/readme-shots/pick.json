@@ -1,0 +1,8 @@
+{
+  "photos": ["bald-mountain-11-1", "boundary-west-sunrise-7-19", "tdh-mountain-9-27", "stagman-ridge-10-3"],
+  "catalog": ["south-sister-2", "paradise-park-6-20", "multnomah-falls-10-18", "day-2-prague-castle-walkaround-sunset"],
+  "scene": { "slug": "marys-peak-astro-4-29", "title": "Mary's Peak Night Sky" },
+  "video": { "slug": "neahkahnie-mountain-10-4", "title": "Neahkahnie Coastline" },
+  "web": { "slug": "cape-horn-11-7", "title": "Cape Horn Gorge" },
+  "app": { "slug": "silver-falls-5-24", "title": "Silver Falls" }
+}

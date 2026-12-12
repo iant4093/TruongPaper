@@ -2,11 +2,18 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 
 type Option<T> = readonly [value: T, label: string];
 
 export function Dropdown<T extends string | number>({
-  label, value, options, onChange, placeholder = 'Select…', className = '',
+  label,
+  value,
+  options,
+  onChange,
+  placeholder = 'Select…',
+  className = '',
+  disabled = false,
 }: {
   label: string;
   value: T;
@@ -14,6 +21,7 @@ export function Dropdown<T extends string | number>({
   onChange: (value: T) => void;
   placeholder?: string;
   className?: string;
+  disabled?: boolean;
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -46,13 +54,17 @@ export function Dropdown<T extends string | number>({
         left: Math.max(inset, Math.min(rect.left, window.innerWidth - width - inset)),
         width,
         maxHeight: Math.max(0, Math.min(256, upwards ? above : below)),
-        ...(upwards ? { bottom: window.innerHeight - rect.top + gap } : { top: rect.bottom + gap }),
+        ...(upwards
+          ? { bottom: window.innerHeight - rect.top + gap }
+          : { top: rect.bottom + gap }),
       });
     };
     place();
-    // Scroll events can fire many times a frame; place once per frame.
     let frame = 0;
-    const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(place);
+    };
     window.addEventListener('resize', schedule);
     window.addEventListener('scroll', schedule, true);
     return () => {
@@ -64,15 +76,32 @@ export function Dropdown<T extends string | number>({
 
   useEffect(() => {
     if (!open) return;
+    const layer = pushEscapeLayer();
     const dismiss = (event: Event) => {
-      if (event.target instanceof Node && !trigger.current?.contains(event.target) &&
-          !menu.current?.contains(event.target)) setOpen(false);
+      if (
+        event.target instanceof Node &&
+        !trigger.current?.contains(event.target) &&
+        !menu.current?.contains(event.target)
+      ) {
+        setOpen(false);
+      }
+    };
+    const onDocKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        trigger.current?.focus();
+      }
     };
     document.addEventListener('pointerdown', dismiss);
     document.addEventListener('focusin', dismiss);
+    document.addEventListener('keydown', onDocKeyDown);
     return () => {
       document.removeEventListener('pointerdown', dismiss);
       document.removeEventListener('focusin', dismiss);
+      document.removeEventListener('keydown', onDocKeyDown);
+      popEscapeLayer(layer);
     };
   }, [open]);
 
@@ -93,18 +122,33 @@ export function Dropdown<T extends string | number>({
       event.preventDefault();
       const step = key === 'ArrowDown' ? 1 : -1;
       const start = selected < 0 ? (step === 1 ? 0 : last) : selected;
-      setActive(key === 'Home' ? 0 : key === 'End' ? last
-        : open ? Math.min(last, Math.max(0, active + step)) : start);
+      setActive(
+        key === 'Home'
+          ? 0
+          : key === 'End'
+            ? last
+            : open
+              ? Math.min(last, Math.max(0, active + step))
+              : start,
+      );
       setOpen(true);
     } else if (open && (key === 'Enter' || key === ' ')) {
       event.preventDefault();
       choose(active);
-    } else if (key.length === 1 && key !== ' ' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    } else if (
+      key.length === 1 &&
+      key !== ' ' &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey
+    ) {
       const now = Date.now();
       const previous = now - search.current.time < 650 ? search.current.prefix : '';
       const prefix = previous + key.toLocaleLowerCase();
       search.current = { prefix, time: now };
-      const match = options.findIndex(([, text]) => text.toLocaleLowerCase().startsWith(prefix));
+      const match = options.findIndex(([, text]) =>
+        text.toLocaleLowerCase().startsWith(prefix),
+      );
       if (match >= 0) {
         event.preventDefault();
         setActive(match);
@@ -124,7 +168,7 @@ export function Dropdown<T extends string | number>({
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         aria-activedescendant={open && options[active] ? `${id}-${active}` : undefined}
-        disabled={options.length === 0}
+        disabled={disabled || options.length === 0}
         onClick={() => {
           setActive(Math.max(0, selected));
           search.current = { prefix: '', time: 0 };
@@ -135,25 +179,33 @@ export function Dropdown<T extends string | number>({
         <span>{options[selected]?.[1] ?? placeholder}</span>
         <ChevronDown size={14} aria-hidden="true" />
       </button>
-      {open && createPortal(
-        <ul ref={menu} id={id} role="listbox" aria-label={label} className="dropdown-menu" style={position}>
-          {options.map(([key, text], index) => (
-            <li
-              key={key}
-              id={`${id}-${index}`}
-              role="option"
-              aria-selected={key === value}
-              className={index === active ? 'is-highlighted' : undefined}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => choose(index)}
-            >
-              <span>{text}</span>
-              {key === value && <Check size={14} aria-hidden="true" />}
-            </li>
-          ))}
-        </ul>,
-        document.body,
-      )}
+      {open &&
+        createPortal(
+          <ul
+            ref={menu}
+            id={id}
+            role="listbox"
+            aria-label={label}
+            className="dropdown-menu"
+            style={position}
+          >
+            {options.map(([key, text], index) => (
+              <li
+                key={key}
+                id={`${id}-${index}`}
+                role="option"
+                aria-selected={key === value}
+                className={index === active ? 'is-highlighted' : undefined}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => choose(index)}
+              >
+                <span>{text}</span>
+                {key === value && <Check size={14} aria-hidden="true" />}
+              </li>
+            ))}
+          </ul>,
+          document.body,
+        )}
     </div>
   );
 }

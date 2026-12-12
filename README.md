@@ -255,3 +255,5 @@ The updater signing key is stored as the `TAURI_SIGNING_PRIVATE_KEY` repository 
 ```
 
 TruongPaper is an independent project and is not affiliated with or endorsed by Valve, Steam or Wallpaper Engine. Workshop wallpapers belong to their creators, and `DepotDownloader` is bundled under its GPL-2.0 license.
+
+TruongPaper is licensed under the [MIT License](LICENSE).

@@ -685,7 +685,8 @@ pub fn translate_we_shader_pair(
     };
     // Retry with HLSL-style lax overloads (mixed vector widths) of builtins and user functions.
     let add = |src: &str| {
-        let widened = crate::shader_compat::lax_user_function_overloads(src);
+        let returned = crate::shader_compat::lax_missing_returns(src);
+        let widened = crate::shader_compat::lax_user_function_overloads(&returned);
         let overloads = crate::shader_compat::lax_builtin_overloads(&widened);
         let marker = "#define sample we_sample\n";
         match widened.find(marker) {
@@ -701,12 +702,26 @@ pub fn translate_we_shader_pair(
     if vert.is_none() && frag.is_none() {
         return Err(first);
     }
-    translate_we_shader_pair_strict(
+    let both = match translate_we_shader_pair_strict(
         label,
         vert.as_deref().unwrap_or(raw_vert_preprocessed),
         frag.as_deref().unwrap_or(raw_frag_preprocessed),
-    )
-    .map_err(|retry| format!("{first} [lax-overload retry: {retry}]"))
+    ) {
+        Ok(translated) => return Ok(translated),
+        Err(retry) => retry,
+    };
+    // The lax changes can break the stage that did not need them; try each stage alone.
+    if let (Some(vert), Some(frag)) = (&vert, &frag) {
+        for (v, f) in [
+            (vert.as_str(), raw_frag_preprocessed),
+            (raw_vert_preprocessed, frag.as_str()),
+        ] {
+            if let Ok(translated) = translate_we_shader_pair_strict(label, v, f) {
+                return Ok(translated);
+            }
+        }
+    }
+    Err(format!("{first} [lax-overload retry: {both}]"))
 }
 
 fn translate_we_shader_pair_strict(
@@ -913,6 +928,18 @@ pub const WE_SAMPLER_SUFFIX: &str = "_WeSmp";
 /// Binding offset of the `sampler` half of `g_TextureN` within set 1.
 pub const WE_SAMPLER_BINDING_OFFSET: u32 = 8;
 
+/// Value of `#define name <integer>` in `src` (a varying array sized by a macro).
+fn int_define(src: &str, name: &str) -> Option<u32> {
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.is_empty() {
+        return None;
+    }
+    let pattern = format!(r"(?m)^\s*#\s*define\s+{name}\s+(\d+)\b");
+    regex::Regex::new(&pattern)
+        .ok()?
+        .captures(src)
+        .and_then(|c| c[1].parse().ok())
+}
+
 fn upgrade_to_naga_glsl450(
     vert_src: &str,
     frag_src: &str,
@@ -1060,21 +1087,36 @@ fn upgrade_to_naga_glsl450(
                 }
             }
             if let Some(rest) = t.strip_prefix("varying ") {
-                let decl = rest.split(';').next().unwrap_or(rest);
-                let var_name = decl.split_whitespace().last().unwrap_or("").to_string();
-                // `varying vec2 v_TexCoord[4];` occupies one location per element.
-                let slots = var_name
-                    .split_once('[')
-                    .and_then(|(_, n)| n.trim_end_matches(']').trim().parse::<u32>().ok())
-                    .unwrap_or(1)
-                    .max(1);
-                let loc = *varying_locs.entry(var_name).or_insert_with(|| {
-                    let l = *next_loc;
-                    *next_loc += slots;
-                    l
-                });
+                let (decl, tail) = rest.split_once(';').unwrap_or((rest, ""));
+                // `varying vec2 a, b;` declares two inputs, each needing its own location.
+                let mut parts = decl.split(',');
+                let first = parts.next().unwrap_or("").trim();
+                let (ty, first_name) = first
+                    .rsplit_once(char::is_whitespace)
+                    .unwrap_or(("", first));
                 let qualifier = if is_vert { "out" } else { "in" };
-                out.push_str(&format!("layout(location = {loc}) {qualifier} {rest}\n"));
+                for name in std::iter::once(first_name).chain(parts).map(str::trim) {
+                    // `varying vec2 v_TexCoord[4];` occupies one location per element.
+                    let compact: String = name.split_whitespace().collect();
+                    let slots = compact
+                        .split_once('[')
+                        .and_then(|(_, n)| {
+                            let n = n.trim_end_matches(']').trim();
+                            n.parse::<u32>().ok().or_else(|| int_define(&src, n))
+                        })
+                        .unwrap_or(1)
+                        .max(1);
+                    let base = compact.split('[').next().unwrap_or(&compact).to_string();
+                    let loc = *varying_locs.entry(base).or_insert_with(|| {
+                        let l = *next_loc;
+                        *next_loc += slots;
+                        l
+                    });
+                    out.push_str(&format!(
+                        "layout(location = {loc}) {qualifier} {} {compact};{tail}\n",
+                        ty.trim()
+                    ));
+                }
                 continue;
             }
             if let Some(rest) = t.strip_prefix("uniform ") {

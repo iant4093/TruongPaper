@@ -32,6 +32,8 @@ const PREAMBLE_NAMES: &[&str] = &[
 
 /// Applies every source-level fix to an include-expanded shader body.
 pub fn fixup_hlsl_source(body: &str) -> String {
+    let folded = fold_fullwidth_punctuation(body);
+    let body = folded.as_str();
     let uniforms: HashSet<String> = re!(r"(?m)^\s*uniform\s+\w+\s+(\w+)")
         .captures_iter(body)
         .map(|c| c[1].to_string())
@@ -496,8 +498,9 @@ fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) 
 /// writable global of the declared type that `main` initialises from it.
 pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     let decl = re!(r"(?m)^\s*(?:varying|in)\s+(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+(\w+)\s*;");
-    let vert_decl =
-        re!(r"(?m)^\s*(?:varying|out)\s+(?:(?:highp|mediump|lowp)\s+)?(vec[234])\s+(\w+)\s*;");
+    let vert_decl = re!(
+        r"(?m)^\s*(?:varying|out)\s+(?:(?:highp|mediump|lowp)\s+)?(float|vec[234])\s+(\w+)\s*;"
+    );
     let vert_types: HashMap<&str, &str> = vert_decl
         .captures_iter(vert)
         .map(|c| {
@@ -507,26 +510,35 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             )
         })
         .collect();
-    let width_of = |ty: &str| ty.strip_prefix("vec").and_then(|w| w.parse::<usize>().ok());
+    let width_of = |ty: &str| match ty {
+        "float" => Some(1),
+        _ => ty.strip_prefix("vec").and_then(|w| w.parse::<usize>().ok()),
+    };
     let mut init = String::new();
     let mut result = frag.to_string();
+    let mut seen = HashSet::new();
     for c in decl.captures_iter(frag) {
         let (ty, name) = (&c[1], &c[2]);
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
         let written = Regex::new(&format!(
             r"\b{name}\b(?:\s*\.\s*\w+)?\s*(?:=[^=]|\+=|-=|\*=|/=)"
         ))
         .map(|r| r.is_match(frag))
         .unwrap_or(false);
-        let wider_in_vertex = vert_types
+        // The vertex stage writes it wider (`vec4` against `vec2`) or narrower (`vec2` against
+        // `vec3`: Wallpaper Engine reads the missing components as 0).
+        let other_width_in_vertex = vert_types
             .get(name)
             .copied()
-            .filter(|vt| width_of(vt) > width_of(ty) && width_of(ty).is_some());
-        if !written && wider_in_vertex.is_none() {
+            .filter(|vt| width_of(ty).is_some() && width_of(vt) != width_of(ty));
+        if !written && other_width_in_vertex.is_none() {
             continue;
         }
         let local = format!("tp_local_{name}");
         let word = Regex::new(&format!(r"\b{name}\b")).expect("valid regex");
-        let input_type = wider_in_vertex.unwrap_or(ty);
+        let input_type = other_width_in_vertex.unwrap_or(ty);
         result = result
             .lines()
             .map(|l| {
@@ -544,8 +556,14 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n");
         result.push('\n');
-        match (wider_in_vertex, width_of(ty)) {
-            (Some(_), Some(w)) => init.push_str(&format!("{local} = {name}.{}; ", &"xyzw"[..w])),
+        match (other_width_in_vertex.and_then(width_of), width_of(ty)) {
+            (Some(vw), Some(w)) if vw > w && vw > 1 => {
+                init.push_str(&format!("{local} = {name}.{}; ", &"xyzw"[..w]))
+            }
+            (Some(vw), Some(w)) if vw < w => {
+                let zeros = ", 0.0".repeat(w - vw);
+                init.push_str(&format!("{local} = {ty}({name}{zeros}); "))
+            }
             _ => init.push_str(&format!("{local} = {name}; ")),
         }
     }
@@ -673,9 +691,118 @@ pub fn lax_builtin_overloads(source: &str) -> String {
 /// (`rotateVec2(v_Direction.xyzw, a)` against `vec2 rotateVec2(vec2, float)`); GLSL has no such
 /// conversion. Adds, after each user function with `vec2`/`vec3` parameters, overloads that take
 /// a wider vector in one of them and forward the leading components.
+/// Shaders written with a Chinese or Japanese input method sometimes carry a fullwidth `；`
+/// or `（` (often in a block Wallpaper Engine skips). GLSL's preprocessor rejects any such
+/// character, even in a skipped block, and then loses track of every `#if`. Folds the fullwidth
+/// ASCII forms to their ASCII letters. `＊` and `／` stay, so a comment can never end early.
+fn fold_fullwidth_punctuation(body: &str) -> String {
+    if body.is_ascii() {
+        return body.to_string();
+    }
+    body.chars()
+        .map(|c| match c {
+            '\u{3000}' => ' ',
+            '\u{FF0A}' | '\u{FF0F}' => c,
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// True when `body` (a function's text) holds an `#else`, `#elif` or `#endif` that belongs to an
+/// `#if` outside it: the function's header or closing brace is then picked by a condition
+/// (`#if A  vec2 f(vec2 v) {  #else  vec2 f(vec3 v) {  #endif  ...  }`).
+fn splits_a_conditional(body: &str) -> bool {
+    let mut open = 0usize;
+    for line in body.lines() {
+        let t = line.trim_start();
+        if re!(r"^#\s*if").is_match(t) {
+            open += 1;
+        } else if re!(r"^#\s*(?:else|elif)\b").is_match(t) {
+            if open == 0 {
+                return true;
+            }
+        } else if re!(r"^#\s*endif\b").is_match(t) {
+            if open == 0 {
+                return true;
+            }
+            open -= 1;
+        }
+    }
+    false
+}
+
+/// HLSL lets a non-void function end without a `return` on some path; naga rejects the shader.
+/// Gives every such function a last `return` of zero (unreachable when every path returns).
+pub fn lax_missing_returns(source: &str) -> String {
+    let def = re!(
+        r"(?m)^[ \t]*(?:(?:highp|mediump|lowp)\s+)?(float[234]?|int|bool|vec[234]|mat[234])\s+(\w+)\s*\([^()]*\)\s*\{"
+    );
+    let mut inserts: Vec<(usize, String)> = Vec::new();
+    for c in def.captures_iter(source) {
+        let open = c.get(0).expect("match").end() - 1;
+        let Some(close) = matching_brace(source, open) else {
+            continue;
+        };
+        let body = &source[open + 1..close];
+        if splits_a_conditional(body) {
+            continue;
+        }
+        if ends_with_return(body) {
+            continue;
+        }
+        let ty = c[1].replace("float", "vec");
+        let zero = match ty.as_str() {
+            "vec" => "0.0".to_string(),
+            "int" => "0".to_string(),
+            "bool" => "false".to_string(),
+            ty => format!("{ty}(0.0)"),
+        };
+        inserts.push((close, format!(" return {zero}; ")));
+    }
+    let mut out = source.to_string();
+    for (at, text) in inserts.into_iter().rev() {
+        out.insert_str(at, &text);
+    }
+    out
+}
+
+/// True when the last statement of a function body is a `return`.
+fn ends_with_return(body: &str) -> bool {
+    let code: String = body
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Some(stmt) = code.trim_end().strip_suffix(';') else {
+        return false;
+    };
+    let start = stmt.rfind([';', '{', '}']).map_or(0, |i| i + 1);
+    let last = stmt[start..].trim_start();
+    last == "return" || last.starts_with("return ") || last.starts_with("return(")
+}
+
+/// Byte index of the `}` that closes the `{` at `open`.
+fn matching_brace(source: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, b) in source.bytes().enumerate().skip(open) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn lax_user_function_overloads(source: &str) -> String {
     let def = re!(
-        r"(?m)^[ \t]*(?:(?:highp|mediump|lowp)\s+)?(void|float|int|bool|vec[234]|mat[234])\s+(\w+)\s*\(([^()]*)\)\s*\{"
+        r"(?m)^[ \t]*(?:(?:highp|mediump|lowp)\s+)?(void|float[234]?|int|bool|vec[234]|mat[234])\s+(\w+)\s*\(([^()]*)\)\s*\{"
     );
     struct Func {
         ret: String,
@@ -704,25 +831,21 @@ pub fn lax_user_function_overloads(source: &str) -> String {
                 usable = false;
                 break;
             }
-            types.push(words[0].to_string());
+            // `float3` is the HLSL spelling of `vec3` (a macro in the preamble).
+            let ty = match words[0] {
+                "float2" => "vec2",
+                "float3" => "vec3",
+                "float4" => "vec4",
+                other => other,
+            };
+            types.push(ty.to_string());
         }
-        // The body ends at the brace that closes the one the match ended on.
+        // The body ends at the brace that closes the one the match ended on. A header picked by
+        // `#if`/`#else` gets no overloads: they would land in a branch that may be skipped.
         let open = c.get(0).expect("match").end() - 1;
-        let mut depth = 0usize;
-        let mut body_end = None;
-        for (i, b) in source.bytes().enumerate().skip(open) {
-            match b {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        body_end = Some(i + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let body_end = matching_brace(source, open)
+            .filter(|&close| !splits_a_conditional(&source[open + 1..close]))
+            .map(|close| close + 1);
         if let (true, Some(body_end)) = (usable, body_end) {
             funcs.push(Func {
                 ret: c[1].to_string(),
@@ -999,6 +1122,42 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("tex(tp_local_v_TexCoord)"), "{out}");
+    }
+
+    #[test]
+    fn fullwidth_semicolon_becomes_ascii() {
+        let out = fixup_hlsl_source("#if DEBUG\nx = 1.0\u{FF1B}\n#endif\n");
+        assert!(out.contains("x = 1.0;"), "{out}");
+    }
+
+    #[test]
+    fn function_header_picked_by_a_condition_gets_no_overloads() {
+        let src = "#if A\nvec2 f(vec2 v) {\n#else\nvec2 f(vec3 v) {\n#endif\nreturn v.xy;\n}\n";
+        assert_eq!(lax_user_function_overloads(src), src);
+    }
+
+    #[test]
+    fn missing_return_gets_a_zero_return() {
+        let src = "vec3 f(float a) {\n if (a > 0.0) { return vec3(1.0); }\n}\n";
+        let out = lax_missing_returns(src);
+        assert!(out.contains("return vec3(0.0);"), "{out}");
+        let hlsl = "float3 h(float a) {\n if (a > 0.0) { return float3(1.0, 1.0, 1.0); }\n}\n";
+        assert!(lax_missing_returns(hlsl).contains("return vec3(0.0);"));
+        let full = "float g(float a) {\n return a; // done\n}\n";
+        assert_eq!(lax_missing_returns(full), full);
+    }
+
+    #[test]
+    fn fragment_varying_wider_than_the_vertex_one_reads_zeros() {
+        let vert = "varying vec2 v_TexCoord;\nvoid main() { v_TexCoord = a; }\n";
+        let frag = "varying vec3 v_TexCoord;\nvoid main() { x = v_TexCoord.z; }\n";
+        let out = localize_fragment_varyings(vert, frag);
+        assert!(out.contains("varying vec2 v_TexCoord;"), "{out}");
+        assert!(
+            out.contains("tp_local_v_TexCoord = vec3(v_TexCoord, 0.0);"),
+            "{out}"
+        );
+        assert!(out.contains("x = tp_local_v_TexCoord.z;"), "{out}");
     }
 
     #[test]

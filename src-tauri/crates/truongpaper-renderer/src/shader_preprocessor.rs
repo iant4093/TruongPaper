@@ -683,15 +683,17 @@ pub fn translate_we_shader_pair(
         Ok(translated) => return Ok(translated),
         Err(first) => first,
     };
-    // Retry with HLSL-style lax builtin overloads (mixed vector widths).
+    // Retry with HLSL-style lax overloads (mixed vector widths) of builtins and user functions.
     let add = |src: &str| {
-        let overloads = crate::shader_compat::lax_builtin_overloads(src);
+        let widened = crate::shader_compat::lax_user_function_overloads(src);
+        let overloads = crate::shader_compat::lax_builtin_overloads(&widened);
         let marker = "#define sample we_sample\n";
-        match src.find(marker) {
+        match widened.find(marker) {
             Some(at) if !overloads.is_empty() => {
                 let at = at + marker.len();
-                Some(format!("{}{}{}", &src[..at], overloads, &src[at..]))
+                Some(format!("{}{}{}", &widened[..at], overloads, &widened[at..]))
             }
+            _ if widened != src => Some(widened),
             _ => None,
         }
     };

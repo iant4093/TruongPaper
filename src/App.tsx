@@ -1,6 +1,6 @@
 import { Dropdown } from './components/Dropdown';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Gamepad2, Images, LayoutGrid, ListMusic, Monitor, Settings as SettingsIcon } from 'lucide-react';
+import { Gamepad2, Images, LayoutGrid, ListMusic, Monitor, Settings as SettingsIcon, X } from 'lucide-react';
 import { ContextMenu } from './components/ContextMenu';
 import { DetailsDrawer } from './components/DetailsDrawer';
 import { FeedbackHost, StatusBanner } from './components/Feedback';
@@ -39,6 +39,8 @@ export const STUDIO_TABS = [
   ['monitors', 'Displays', Monitor],
   ['settings', 'Settings', SettingsIcon],
 ] as const;
+const UPDATE_FIRST_CHECK_MS = 45_000;
+const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
 const nativeMacTitlebar = /Mac/.test(navigator.platform);
 const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
 
@@ -54,7 +56,8 @@ export const App: React.FC = () => {
   // While Studio sits hidden in the menu bar, drop the open view (and its decoded images)
   // after a short delay. The web view then gives that memory back; reopening rebuilds it.
   const pageVisible = usePageVisible();
-  const [dormant, setDormant] = useState(false);
+  // Studio opened hidden at login starts dormant, so it does not build the library grid.
+  const [dormant, setDormant] = useState(() => typeof document !== 'undefined' && document.hidden);
   const refreshLive = useAppStore((s) => s.refreshLive);
   // Displays can change while Studio sits hidden: reload them when it is shown or focused.
   useEffect(() => {
@@ -104,6 +107,28 @@ export const App: React.FC = () => {
   useEffect(() => {
     const timer = window.setTimeout(() => { Object.values(loaders).forEach((load) => void load()); }, 1500);
     return () => window.clearTimeout(timer);
+  }, []);
+
+  // Check for updates shortly after launch and then twice a day. Installing stays a user choice.
+  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
+  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
+  useEffect(() => {
+    let stopped = false;
+    let timer: number | undefined;
+    let off: (() => void) | undefined;
+    void import('./services/updates').then((updates) => {
+      if (stopped) return;
+      off = updates.onUpdateChange((u) => setUpdateVersion(u?.version ?? null));
+      const schedule = (delay: number) => {
+        timer = window.setTimeout(() => {
+          // Leave a found update alone: re-checking could swap it out during an install.
+          const check = updates.availableUpdate() ? Promise.resolve() : updates.checkForUpdate();
+          void check.catch(() => {}).finally(() => { if (!stopped) schedule(UPDATE_CHECK_INTERVAL_MS); });
+        }, delay);
+      };
+      schedule(UPDATE_FIRST_CHECK_MS);
+    }).catch(() => {});
+    return () => { stopped = true; window.clearTimeout(timer); off?.(); };
   }, []);
 
   // A failed debounced write is reported once, as a message.
@@ -193,6 +218,14 @@ export const App: React.FC = () => {
         <nav aria-label="Studio views" className="sidebar-nav">
           {STUDIO_TABS.filter(([key]) => key !== 'settings').map(navButton)}
           <div className="sidebar-spacer" />
+          {updateVersion && activeTab !== 'settings' && dismissedUpdate !== updateVersion && (
+            <div className="status-banner status-info update-notice" role="status">
+              <span className="status-banner-text">Update {updateVersion} available</span>
+              <button type="button" className="status-banner-undo" onClick={openSettings}>View</button>
+              <button type="button" className="status-banner-close" aria-label="Dismiss update notice"
+                onClick={() => setDismissedUpdate(updateVersion)}><X size={12} /></button>
+            </div>
+          )}
           <StatusBanner />
           <ResourceUsage cachedBytes={cachedBytes} />
           {navButton(STUDIO_TABS[STUDIO_TABS.length - 1])}

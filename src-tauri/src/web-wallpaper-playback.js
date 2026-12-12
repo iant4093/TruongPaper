@@ -186,11 +186,31 @@
     const ms = Number(delay) || 0;
     return rate === 1 || !(ms > 0) ? delay : ms / rate;
   };
+  // While paused, interval ticks are skipped and timeouts that come due wait for resume.
+  const heldTimeouts = new Map();
   for (const name of ['setTimeout', 'setInterval']) {
     const real = window[name];
     if (typeof real !== 'function') continue;
     window[name] = function (handler, delay, ...args) {
-      return real.call(window, handler, scaleDelay(delay), ...args);
+      let id;
+      const wrapped = typeof handler !== 'function' ? handler
+        : name === 'setInterval' ? function () { if (!paused) handler.apply(this, arguments); }
+        : function () {
+          if (!paused) return handler.apply(this, arguments);
+          const params = arguments;
+          heldTimeouts.set(id, () => handler.apply(window, params));
+        };
+      id = real.call(window, wrapped, scaleDelay(delay), ...args);
+      return id;
+    };
+  }
+  const pageTimeout = window.setTimeout;
+  for (const name of ['clearTimeout', 'clearInterval']) {
+    const real = window[name];
+    if (typeof real !== 'function') continue;
+    window[name] = function (id) {
+      heldTimeouts.delete(id);
+      return real.call(window, id);
     };
   }
   window.__truongpaper_apply_web_adjustments = (adj) => {
@@ -246,6 +266,9 @@
       for (const context of suspendedContexts) context.resume().catch(() => {});
       suspendedContexts.clear();
       for (const [id, frame] of frames) schedule(id, frame);
+      const due = [...heldTimeouts.values()];
+      heldTimeouts.clear();
+      for (const run of due) pageTimeout(run, 0);
       for (const element of playingMedia) {
         if (!element.ended) element.play()?.catch(() => {});
       }

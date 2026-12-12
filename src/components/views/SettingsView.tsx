@@ -236,6 +236,7 @@ export const SettingsView: React.FC = () => {
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [progress, setProgress] = useState<{ downloaded: number; total: number | null } | null>(null);
+  const [installing, setInstalling] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -263,12 +264,22 @@ export const SettingsView: React.FC = () => {
   };
 
   const runInstall = async () => {
+    if (installing) return;
+    setInstalling(true);
     setUpdateMsg('Downloading update…');
+    // Re-render only when the shown number changes, not on every downloaded chunk.
+    let shown = '';
     try {
-      await installUpdate((downloaded, total) => setProgress({ downloaded, total }));
+      await installUpdate((downloaded, total) => {
+        const key = total ? `${Math.round((downloaded / total) * 100)}%` : `${Math.floor(downloaded / (256 * 1024))}`;
+        if (key === shown) return;
+        shown = key;
+        setProgress({ downloaded, total });
+      });
     } catch (err) {
       setUpdateMsg(err instanceof Error ? err.message : String(err));
       setProgress(null);
+      setInstalling(false);
     }
   };
 
@@ -374,7 +385,7 @@ export const SettingsView: React.FC = () => {
             <RefreshCw size={14} /> {checking ? 'Checking…' : 'Check for Updates'}
           </button>
           {update && (
-            <button type="button" className="button button-primary" disabled={!!progress} onClick={() => void runInstall()}>
+            <button type="button" className="button button-primary" disabled={installing} onClick={() => void runInstall()}>
               <Download size={14} /> Install {update.version} & Restart
             </button>
           )}

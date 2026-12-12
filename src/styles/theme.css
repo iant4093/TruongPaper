@@ -419,6 +419,8 @@ input.button { cursor: text; }
 .status-banner-close:hover { color: var(--text-primary); background: #333; }
 @keyframes status-in { from { opacity: 0; } to { opacity: 1; } }
 @media (max-width: 799px) { .status-banner-slot { position: fixed; left: 60px; bottom: 76px; width: 240px; z-index: 2000; } }
+.update-notice { margin-bottom: 6px; }
+@media (max-width: 799px) { .update-notice { position: fixed; left: 60px; bottom: 120px; width: 240px; z-index: 2000; } }
 
 
 /* Shared text and number fields. */

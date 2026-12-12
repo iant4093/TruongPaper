@@ -177,6 +177,8 @@ fn popover_window(app: &AppHandle) -> Option<WebviewWindow> {
         .build()
         .map_err(|err| tracing::warn!("tray popover: {err}"))
         .ok()?;
+    #[cfg(target_os = "macos")]
+    float_over_full_screen(app, &window);
     let handle = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
@@ -191,6 +193,36 @@ fn popover_window(app: &AppHandle) -> Option<WebviewWindow> {
         }
     });
     Some(window)
+}
+
+/// Lets the popover open over a full-screen app's Space, the way native menu bar extras do.
+#[cfg(target_os = "macos")]
+fn float_over_full_screen(app: &AppHandle, window: &WebviewWindow) {
+    use objc2_app_kit::{NSPopUpMenuWindowLevel, NSWindow, NSWindowCollectionBehavior};
+    let window = window.clone();
+    let dispatched = app.run_on_main_thread(move || {
+        if objc2::MainThreadMarker::new().is_none() {
+            return;
+        }
+        match window.ns_window() {
+            Ok(ptr) if !ptr.is_null() => {
+                // SAFETY: Tauri returns the live NSWindow of this webview window; we are on the
+                // main thread and only borrow it for the duration of the call.
+                let ns_window: &NSWindow = unsafe { &*(ptr as *const NSWindow) };
+                ns_window.setCollectionBehavior(
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary
+                        | NSWindowCollectionBehavior::Transient,
+                );
+                ns_window.setLevel(NSPopUpMenuWindowLevel);
+            }
+            Ok(_) => tracing::warn!("tray popover has no NSWindow"),
+            Err(err) => tracing::warn!("tray popover NSWindow: {err}"),
+        }
+    });
+    if let Err(err) = dispatched {
+        tracing::warn!("tray popover: could not set its window level: {err}");
+    }
 }
 
 /// Hides the popover and closes it once it has stayed hidden for [`POPOVER_IDLE_CLOSE`].

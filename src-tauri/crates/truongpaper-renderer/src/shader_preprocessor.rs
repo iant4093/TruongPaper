@@ -747,6 +747,9 @@ fn translate_we_shader_pair_strict(
             &frag_450,
         )
         .map_err(|errs| {
+            if std::env::var("TP_SHAPE_DUMP").is_ok() {
+                tp_shape_dump(label, &frag_450);
+            }
             format!(
                 "Fragment GLSL parse error in {label}: {}",
                 describe_parse_errors(&frag_450, &errs)
@@ -1495,4 +1498,29 @@ mod compat_tests {
         assert!(out.contains("texSample2D(t, v_TexCoord.xy)"), "{out}");
         assert!(out.contains("v_TexCoord.z * 2.0"), "{out}");
     }
+}
+
+/// TEMPORARY (sweep branch only): prints a shader's structure without its code: directive lines
+/// trimmed to their keyword and first word, function definitions by name, other lines as a mark.
+fn tp_shape_dump(label: &str, src: &str) {
+    let def = regex::Regex::new(r"^\s*(?:\w+\s+)?(?:void|float|int|bool|vec[234]|mat[234])\s+(\w+)\s*\(").unwrap();
+    let mut out = String::new();
+    let mut depth = 0i32;
+    for (i, l) in src.lines().enumerate() {
+        let t = l.trim();
+        let code = t.split("//").next().unwrap_or(t);
+        let mark = if t.starts_with('#') {
+            t.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+        } else if let Some(c) = def.captures(code) {
+            format!("fn {}", &c[1])
+        } else if code.trim().is_empty() {
+            continue;
+        } else {
+            let odd: String = code.chars().filter(|c| !(c.is_ascii_alphanumeric() || " \t_.,;:()[]{}+-*/=<>!&|?^%~".contains(*c))).collect();
+            if odd.is_empty() { ".".into() } else { format!(". odd {:?}", odd) }
+        };
+        depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+        out.push_str(&format!("{i}:{depth}:{mark}  "));
+    }
+    eprintln!("TPSHAPE {label} {out}");
 }

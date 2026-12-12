@@ -87,7 +87,7 @@ for d in sorted(p for p in corpus.iterdir() if p.is_dir()):
     if kind == "scene":
         row["features"] = scene_features(d, project)
         png = out / f"{d.name}.png"
-        env = dict(os.environ, PROBE_OUT="640x360", RUST_LOG="warn", PROBE_AUDIO="sine")
+        env = dict(os.environ, PROBE_OUT="640x360", RUST_LOG="warn", PROBE_AUDIO="sine", TP_SHAPE_DUMP="1")
         t0 = time.time()
         try:
             p = subprocess.run([str(probe), str(d), str(core), str(png), "60"], env=env, capture_output=True, text=True, timeout=300)
@@ -96,6 +96,8 @@ for d in sorted(p for p in corpus.iterdir() if p.is_dir()):
             err = re.sub(r"\x1b\[[0-9;]*m", "", err)
             joined, cur = [], None
             for l in err.splitlines():
+                if l.startswith("TPSHAPE "):
+                    print("TPSHAPE", d.name, l[8:20000]); continue
                 if re.search(r"\b(WARN|ERROR)\b", l) or "PROBE_WARN: " in l:
                     cur = l.split("PROBE_WARN: ", 1)[1] if "PROBE_WARN: " in l else re.sub(r"^.*?(WARN|ERROR) ", r"\1 ", l)
                     joined.append(cur.strip())
@@ -109,7 +111,8 @@ for d in sorted(p for p in corpus.iterdir() if p.is_dir()):
                 row["diff"], row["stddev"] = diff, std
                 row["status"] = "blank" if std is not None and std < 2 else "rendered"
                 if row["status"] == "blank":
-                    q = subprocess.run([str(probe), str(d), str(core), str(png) + ".nofx.png", "60"], env=dict(env, PROBE_NOFX="1"), capture_output=True, text=True, timeout=300)
+                    q = subprocess.run([str(probe), str(d), str(core), str(png) + ".nofx.png", "60"], env=dict(env, PROBE_NOFX="1", PROBE_LIST="1"), capture_output=True, text=True, timeout=300)
+                    print("BLANKLAYERS", d.name, " | ".join(l.strip() for l in re.sub(r"\x1b\[[0-9;]*m", "", q.stderr).splitlines() if "TPSHAPE" not in l)[-4000:])
                     nofx = Path(str(png) + ".nofx.png")
                     if nofx.exists():
                         print("BLANK", d.name, "without effects stddev", round(sum(ImageStat.Stat(Image.open(nofx).convert("RGB")).stddev) / 3, 1))
@@ -133,7 +136,15 @@ for d in sorted(p for p in corpus.iterdir() if p.is_dir()):
                                 for v in o: walk(v)
                         for obj in scene.get("objects", []):
                             if str(obj.get("name")) == m.group(1): walk(obj)
-                        print("SCRIPTCALLS", d.name, m.group(2), sorted(names - {"if", "for", "while", "switch", "return", "function", "catch"}))
+                        at = re.search(r"\(__slot\d+:(\d+):(\d+)\)", w)
+                        for obj in scene.get("objects", []):
+                            pv = obj.get(m.group(2)) if str(obj.get("name")) == m.group(1) else None
+                            if at and isinstance(pv, dict) and isinstance(pv.get("script"), str):
+                                ln, col = int(at.group(1)) - 2, int(at.group(2))
+                                lines = pv["script"].split("\n")
+                                if 1 <= ln <= len(lines):
+                                    L = lines[ln - 1]
+                                    print("SCRIPTAT", d.name, m.group(2), repr(L[max(0, col - 120):col + 40]), "^", col)
                 png.unlink()
         except subprocess.TimeoutExpired:
             row["status"] = "timeout"

@@ -8,6 +8,8 @@ permissions:
 concurrency:
   group: we-sweep
   cancel-in-progress: true
+env:
+  ONLY: "3462491575 3486806915 3351179520 3396722575 3019043758 3219908811 3257043844 3302695207 3395777145 3404976219 3450697231 3025975631 3146703458 3147346398 3288381550 3510729512"
 jobs:
   sweep:
     runs-on: macos-latest
@@ -37,11 +39,18 @@ jobs:
           B=src-tauri/target/release/examples/zz_sweep
           C=$RUNNER_TEMP/corpus
           mkdir -p $C
-          $B $C 100 12 subs Scene 200 || true
-          $B $C 30 6 top Scene 200 365 || true
-          $B $C 20 4 top Scene 200 30 || true
-          $B $C 20 4 subs Video 200 || true
-          $B $C 20 4 subs Web 100 || true
+          if [ -n "$ONLY" ]; then
+            $B $C 100 12 subs Scene 200 || true
+            $B $C 30 6 top Scene 200 365 || true
+            $B $C 20 4 top Scene 200 30 || true
+            for d in $C/*; do case " $ONLY " in *" $(basename $d) "*) ;; *) rm -rf "$d";; esac; done
+          else
+            $B $C 100 12 subs Scene 200 || true
+            $B $C 30 6 top Scene 200 365 || true
+            $B $C 20 4 top Scene 200 30 || true
+            $B $C 20 4 subs Video 200 || true
+            $B $C 20 4 subs Web 100 || true
+          fi
           du -sh $C; ls $C | wc -l
       - name: Test
         run: |

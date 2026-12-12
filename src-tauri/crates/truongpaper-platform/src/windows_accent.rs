@@ -383,11 +383,6 @@ pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
             "could not snapshot a current accent value; refusing to overwrite it".to_string(),
         );
     }
-    // One shared deadline across every window of the apply broadcast (see
-    // BROADCAST_BUDGET). A rollback re-broadcast gets a fresh budget window
-    // below: the apply attempt may already have exhausted this deadline, and
-    // reusing it would skip reloading the restored accent.
-    let broadcast_deadline = std::time::Instant::now() + BROADCAST_BUDGET;
     // Track the touched prefix: an entry is touched only once its write
     // succeeds (round-28). Rolling back the whole snapshot would issue a
     // spurious, failing `RegDeleteKeyValueW` for never-written `Missing`
@@ -406,6 +401,14 @@ pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
         }
     }
     if attempt.is_ok() {
+        // One shared deadline across every window of the apply broadcast (see
+        // BROADCAST_BUDGET), created only now — after the registry writes —
+        // so write latency cannot consume the per-broadcast budget and
+        // spuriously fail the broadcast (zero accepted, then rollback) on
+        // slow-but-successful writes. A rollback re-broadcast gets a fresh
+        // budget window below: this deadline may already be exhausted, and
+        // reusing it would skip reloading the restored accent.
+        let broadcast_deadline = std::time::Instant::now() + BROADCAST_BUDGET;
         attempt = broadcast_setting_change(broadcast_deadline);
     }
     if let Err(err) = attempt {

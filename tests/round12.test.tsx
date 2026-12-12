@@ -228,7 +228,11 @@ describe('Escape layering', () => {
     // Open the real Steam sign-in modal over it.
     await act(async () => { useAppStore.setState({ authModalOpen: true }); });
     await screen.findByRole('dialog', { name: 'Sign in to Steam' });
+    // Round-31 #33: initial focus lands EXACTLY on the QR tab button (the
+    // modal's firstRef target) — a not-body pin alone would pass with
+    // focus stranded on the close button or a tabbable heading.
     expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Steam app (QR)' }));
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     // The modal (capture listener) took the Escape; the drawer's App-level
     // bubble listener must not also fire.

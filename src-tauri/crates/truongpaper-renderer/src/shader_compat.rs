@@ -389,12 +389,15 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 }
             }
         }
-        let bytes = body.as_bytes();
+        // Paren scans run on the comment-stripped body (like the
+        // segment scans above): a commented-out signature
+        // (`/* vec2 f(bool x) */`) must not poison the bool set.
+        let bytes = comment_stripped_body.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == b'(' {
-                if let Some(close) = matching_close_paren(body, i) {
-                    let inner = &body[i + 1..close];
+                if let Some(close) = matching_close_paren(&comment_stripped_body, i) {
+                    let inner = &comment_stripped_body[i + 1..close];
                     let mut inherited_bool = false;
                     for segment in split_top_level(inner) {
                         for (clause_idx, clause) in segment.split(';').enumerate() {
@@ -658,12 +661,15 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 }
             }
         }
-        let bytes = body.as_bytes();
+        // Comment-stripped body here too (see the bool scan above): a
+        // commented signature must not overwrite a real declarator's
+        // recorded type (`vec2 tint` after a commented `vec3 tint`).
+        let bytes = comment_stripped_body.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == b'(' {
-                if let Some(close) = matching_close_paren(body, i) {
-                    let inner = &body[i + 1..close];
+                if let Some(close) = matching_close_paren(&comment_stripped_body, i) {
+                    let inner = &comment_stripped_body[i + 1..close];
                     let mut inherited: Option<&str> = None;
                     for segment in split_top_level(inner) {
                         for (clause_idx, clause) in segment.split(';').enumerate() {
@@ -1091,12 +1097,15 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     }
                 }
             }
-            let bytes_nc = body.as_bytes();
+            // Comment-stripped body (see the bool scan above): a
+            // commented signature must not register its parameters as
+            // declared names.
+            let bytes_nc = comment_stripped_body.as_bytes();
             let mut i = 0usize;
             while i < bytes_nc.len() {
                 if bytes_nc[i] == b'(' {
-                    if let Some(close) = matching_close_paren(body, i) {
-                        let inner = &body[i + 1..close];
+                    if let Some(close) = matching_close_paren(&comment_stripped_body, i) {
+                        let inner = &comment_stripped_body[i + 1..close];
                         let mut inherited: Option<&str> = None;
                         // Declarator-aware position tracking: a bare
                         // identifier segment AFTER a complete declarator
@@ -3843,6 +3852,24 @@ fn wrap_bool_chain_indices_conv(
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> String {
+    wrap_bool_chain_indices_conv_depth(chain, bools, conv, struct_fields, var_structs, 0)
+}
+fn wrap_bool_chain_indices_conv_depth(
+    chain: &str,
+    bools: &HashSet<String>,
+    conv: &str,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+    // Named unlike the bracket-depth local below, which shadows it.
+    rec_depth: usize,
+) -> String {
+    // Paren-interior recursion (and the mutual bool-call recursion
+    // through `wrap_bare_bool_operands_typed_depth`) is one frame per
+    // nesting level: thousands of nested parens/calls overflowed the
+    // stack. Past the cap, fail soft to the text unchanged.
+    if rec_depth >= 64 {
+        return chain.to_string();
+    }
     let bytes = chain.as_bytes();
     let mut out = String::with_capacity(chain.len() + 8);
     let mut last = 0usize;
@@ -3858,12 +3885,13 @@ fn wrap_bool_chain_indices_conv(
                     // argument itself stays bool, arithmetic inside
                     // converts through `conv`.
                     let synthetic = format!("__tp_bool_call__({})", &chain[i + 1..close]);
-                    let wrapped = wrap_bare_bool_operands_typed(
+                    let wrapped = wrap_bare_bool_operands_typed_depth(
                         &synthetic,
                         bools,
                         conv,
                         struct_fields,
                         var_structs,
+                        rec_depth + 1,
                     );
                     let inner = wrapped
                         .strip_prefix("__tp_bool_call__(")
@@ -3871,12 +3899,13 @@ fn wrap_bool_chain_indices_conv(
                         .unwrap_or(&wrapped);
                     out.push_str(inner);
                 } else {
-                    out.push_str(&wrap_bool_chain_indices_conv(
+                    out.push_str(&wrap_bool_chain_indices_conv_depth(
                         &chain[i + 1..close],
                         bools,
                         conv,
                         struct_fields,
                         var_structs,
+                        rec_depth + 1,
                     ));
                 }
                 out.push(')');
@@ -3903,12 +3932,13 @@ fn wrap_bool_chain_indices_conv(
             }
             if let Some(close) = close {
                 out.push_str(&chain[last..=i]);
-                out.push_str(&wrap_bare_bool_operands_typed(
+                out.push_str(&wrap_bare_bool_operands_typed_depth(
                     &chain[i + 1..close - 1],
                     bools,
                     "int",
                     struct_fields,
                     var_structs,
+                    rec_depth + 1,
                 ));
                 out.push(']');
                 last = close;
@@ -3943,6 +3973,22 @@ fn wrap_bare_bool_operands_typed(
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> String {
+    wrap_bare_bool_operands_typed_depth(s, bools, conv, struct_fields, var_structs, 0)
+}
+fn wrap_bare_bool_operands_typed_depth(
+    s: &str,
+    bools: &HashSet<String>,
+    conv: &str,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+    depth: usize,
+) -> String {
+    // Mutual recursion with `wrap_bool_chain_indices_conv_depth`
+    // (extended-chain rescans): past the shared cap, fail soft to
+    // the text unchanged instead of overflowing the stack.
+    if depth >= 64 {
+        return s.to_string();
+    }
     #[derive(Clone, Copy, PartialEq)]
     enum Frame {
         Call,
@@ -4173,12 +4219,13 @@ fn wrap_bare_bool_operands_typed(
                 // leaving the interiors unscanned, and the wrapping
                 // path wraps the rescanned chain.
                 let extended_rescan = if chain_end > i {
-                    Some(wrap_bool_chain_indices_conv(
+                    Some(wrap_bool_chain_indices_conv_depth(
                         &s[start..chain_end],
                         bools,
                         conv,
                         struct_fields,
                         var_structs,
+                        depth + 1,
                     ))
                 } else {
                     None
@@ -4327,11 +4374,13 @@ fn wrap_bare_bool_operands_typed(
                 out.push('(');
                 match &extended_rescan {
                     Some(rescanned) => out.push_str(rescanned),
-                    None => out.push_str(&wrap_bool_chain_indices_typed(
+                    None => out.push_str(&wrap_bool_chain_indices_conv_depth(
                         &s[start..chain_end],
                         bools,
+                        "float",
                         struct_fields,
                         var_structs,
+                        depth + 1,
                     )),
                 }
                 out.push(')');
@@ -4469,6 +4518,15 @@ fn compound_logical_ternary_condition_bool(line: &str, bools: &HashSet<String>) 
     /// negation of a bool operand, a `bool(...)` cast, or a simple
     /// chain over a known-bool base.
     fn operand_is_bool_producing(s: &str, bools: &HashSet<String>) -> bool {
+        operand_is_bool_producing_depth(s, bools, 0)
+    }
+    fn operand_is_bool_producing_depth(s: &str, bools: &HashSet<String>, depth: usize) -> bool {
+        // Negation-run recursion is one frame per `!`: a crafted
+        // thousands-deep run overflowed the stack. Past the cap,
+        // fail soft to "not bool-producing" (the caller wraps).
+        if depth >= 64 {
+            return false;
+        }
         let mut t = s.trim();
         loop {
             t = t.trim_start();
@@ -4498,7 +4556,7 @@ fn compound_logical_ternary_condition_bool(line: &str, bools: &HashSet<String>) 
             }
         }
         if let Some((_, rest)) = strip_negation_run(t) {
-            return operand_is_bool_producing(rest, bools);
+            return operand_is_bool_producing_depth(rest, bools, depth + 1);
         }
         if whole_call_callee(t) == Some("bool") {
             return true;
@@ -6407,6 +6465,16 @@ fn is_scalar_typed_expr_depth(expr: &str, widths: &HashMap<String, usize>, depth
                 {
                     return true;
                 }
+                // Always-scalar results, whatever the argument width
+                // (`dot(vec, vec)`, `length(vec)`): a scalar store or
+                // splat applies even to vector arguments.
+                const ALWAYS_SCALAR_BUILTINS: &[&str] =
+                    &["dot", "length", "distance", "determinant"];
+                if ALWAYS_SCALAR_BUILTINS.contains(&callee) {
+                    return true;
+                }
+                // Elementwise builtins: scalar exactly when their
+                // arguments are (the `vec_arg` check below).
                 const SCALAR_BUILTINS: &[&str] = &[
                     "step",
                     "smoothstep",
@@ -6420,7 +6488,40 @@ fn is_scalar_typed_expr_depth(expr: &str, widths: &HashMap<String, usize>, depth
                     "mix",
                     "fmod",
                     "frac",
+                    "fract",
                     "mod",
+                    "modf",
+                    "fma",
+                    "abs",
+                    "sin",
+                    "cos",
+                    "tan",
+                    "asin",
+                    "acos",
+                    "atan",
+                    "atan2",
+                    "sinh",
+                    "cosh",
+                    "tanh",
+                    "asinh",
+                    "acosh",
+                    "atanh",
+                    "sqrt",
+                    "inversesqrt",
+                    "rsqrt",
+                    "exp",
+                    "exp2",
+                    "log",
+                    "log2",
+                    "floor",
+                    "ceil",
+                    "trunc",
+                    "round",
+                    "roundEven",
+                    "isnan",
+                    "isinf",
+                    "ldexp",
+                    "frexp",
                 ];
                 if SCALAR_BUILTINS.contains(&callee) {
                     // Generic-math overloads follow their arguments: a
@@ -7503,8 +7604,12 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             // Indexed writes count too (`v_P[0] = …`, `v_P[0].x += …`):
             // an optional index chain sits between the name and any
             // swizzle/assignment operator.
+            // Balanced index pattern (three nesting levels spelled
+            // out — the regex crate has no recursion): a nested index
+            // (`v_P[idx[0]] = …`) stopped the old `[^\]]*` at the inner
+            // `]`, so the write never localized its varying.
             let written = Regex::new(&format!(
-            r"\b{name}\b(?:\s*\[[^\]]*\])*(?:\s*\.\s*\w+)?\s*(?:<<=|>>=|%=|&=|\|=|\^=|=[^=]|\+=|-=|\*=|/=|\+\+|--)|(?:\+\+|--)\s*{name}\b"
+            r"\b{name}\b(?:\s*\[(?:[^\[\]]|\[(?:[^\[\]]|\[(?:[^\[\]]|\[[^\[\]]*\])*\])*\])*\])*(?:\s*\.\s*\w+)?\s*(?:<<=|>>=|%=|&=|\|=|\^=|=[^=]|\+=|-=|\*=|/=|\+\+|--)|(?:\+\+|--)\s*{name}\b"
         ))
         .map(|r| r.is_match(&frag_joined))
         .unwrap_or(false);
@@ -7833,8 +7938,25 @@ fn matching_close_paren(s: &str, open: usize) -> Option<usize> {
 /// a vec) — except grouping parens that are themselves a condition (followed by `?`,
 /// or an `if(`/`while(` header), which must stay bool.
 fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
+    wrap_compound_rhs_depth(rhs, bools, conv, 0)
+}
+fn wrap_compound_rhs_depth(
+    rhs: &str,
+    bools: &HashSet<String>,
+    conv: &str,
+    // Named unlike the bracket-depth locals below, which shadow it.
+    rec_depth: usize,
+) -> String {
     let rhs = rhs.trim();
     if rhs.is_empty() {
+        return rhs.to_string();
+    }
+    // Cast-unwrap (and ternary-group) recursion is one frame per
+    // nesting level: `float(float(float(…)))` thousands deep
+    // overflowed the stack. Past the cap, fail soft to the text
+    // unchanged (each unwinding level then also returns its own
+    // cast verbatim), never a stack overflow.
+    if rec_depth >= 64 {
         return rhs.to_string();
     }
     // Ternary: wrap the condition (before the top-level `?`) only.
@@ -8014,7 +8136,7 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
         let prefix = format!("{cast}(");
         if rhs.starts_with(&prefix) && call_spans_whole_expression(rhs) {
             let inner = rhs[prefix.len()..rhs.len() - 1].trim();
-            let processed = wrap_compound_rhs(inner, bools, conv);
+            let processed = wrap_compound_rhs_depth(inner, bools, conv, rec_depth + 1);
             if processed != inner {
                 return processed;
             }
@@ -8119,7 +8241,8 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
                         // the group whole, which left the bool branch to fail
                         // branch unification. A vector ternary recurses to
                         // itself unchanged and stays untouched.
-                        let processed = wrap_compound_rhs(inner, bools, group_conv);
+                        let processed =
+                            wrap_compound_rhs_depth(inner, bools, group_conv, rec_depth + 1);
                         let processed = processed.trim();
                         if processed != inner.trim() {
                             // A `!` directly before the group negates the
@@ -8842,7 +8965,16 @@ pub fn lax_builtin_overloads(source: &str) -> String {
             let widths: Vec<usize> = (0..arity)
                 .map(|k| WIDTHS[(code / kinds.pow(k as u32)) % kinds])
                 .collect();
-            let w = widths.iter().copied().filter(|&w| w > 1).min().unwrap_or(1);
+            // Return width follows the argument types: the all-int
+            // overload (`min(int, int)`, `max`, `step`, `pow`) returns
+            // `int` (width 0), not `float` — a float result hijacked
+            // every int store (`int x = min(a, b)` failed to compile).
+            // Mixed int/float scalars keep the float result.
+            let w = if widths.iter().all(|&w| w == 0) {
+                0
+            } else {
+                widths.iter().copied().filter(|&w| w > 1).min().unwrap_or(1)
+            };
             let params: Vec<String> = widths
                 .iter()
                 .enumerate()
@@ -8858,11 +8990,19 @@ pub fn lax_builtin_overloads(source: &str) -> String {
                     (_, b) => format!("a{k}.{}", &"xyzw"[..b]),
                 })
                 .collect();
+            // `step`/`pow` are float-only builtins: called with int
+            // arguments they promote to float, so the int overload
+            // converts the result back (`min`/`max` stay direct — the
+            // builtin already returns int there).
+            let call = if w == 0 && matches!(name, "step" | "pow") {
+                format!("int({name}({}))", args.join(", "))
+            } else {
+                format!("{name}({})", args.join(", "))
+            };
             defs.push_str(&format!(
-                "{} {tp}({}) {{ return {name}({}); }}\n",
+                "{} {tp}({}) {{ return {call}; }}\n",
                 glsl_type(w),
                 params.join(", "),
-                args.join(", ")
             ));
         }
         routes.push_str(&format!("#undef {name}\n#define {name} {tp}\n"));
@@ -10552,5 +10692,105 @@ mod tests {
         // fn_stack entry depth (the bool return typing survives).
         let out = fixup_hlsl_source("float strength;\n/* { */ bool f() {\nreturn strength;\n}\n");
         assert!(out.contains("return bool(strength);"), "{out}");
+    }
+
+    #[test]
+    fn round31_lax_int_overloads_comment_scans_scalars_and_depth_caps() {
+        // (5) All-int lax overloads return int, not float.
+        let out = lax_builtin_overloads("x = min(a, b) + max(c, d) + step(e, f) + pow(g, h);");
+        assert!(
+            out.contains("int tp_min(int a0, int a1) { return min(a0, a1); }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("int tp_max(int a0, int a1) { return max(a0, a1); }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("int tp_step(int a0, int a1) { return int(step(a0, a1)); }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("int tp_pow(int a0, int a1) { return int(pow(a0, a1)); }"),
+            "{out}"
+        );
+        assert!(!out.contains("float tp_min(int a0, int a1)"), "{out}");
+        // Mixed int/float scalars keep the float overload.
+        assert!(
+            out.contains("float tp_min(int a0, float a1) { return min(float(a0), a1); }"),
+            "{out}"
+        );
+        // (6) Commented signatures do not poison the paren scans: a
+        // commented `bool ghost` parameter is not a known bool.
+        let out =
+            fixup_hlsl_source("/* void f(bool ghost) */\nvoid main() { float x = ghost * 2.0; }\n");
+        assert!(!out.contains("float(ghost)"), "{out}");
+        assert!(out.contains("ghost * 2.0"), "{out}");
+        // (7) Scalar-result builtins splat into vector stores.
+        let widths: HashMap<String, usize> = [
+            ("a".to_string(), 3usize),
+            ("b".to_string(), 3usize),
+            ("v".to_string(), 4usize),
+            ("s".to_string(), 1usize),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            convert_vector_statement("vec3 c = dot(a, b);", &widths, &HashMap::new()),
+            "vec3 c = vec3(dot(a, b));"
+        );
+        assert_eq!(
+            convert_vector_statement("vec2 c = length(v);", &widths, &HashMap::new()),
+            "vec2 c = vec2(length(v));"
+        );
+        assert_eq!(
+            convert_vector_statement("vec2 c = sin(s);", &widths, &HashMap::new()),
+            "vec2 c = vec2(sin(s));"
+        );
+        assert_eq!(
+            convert_vector_statement("vec3 c = sqrt(s);", &widths, &HashMap::new()),
+            "vec3 c = vec3(sqrt(s));"
+        );
+        // (8) Nested-index writes localize the varying.
+        let out = localize_fragment_varyings(
+            "varying vec4 v_P;\n",
+            "varying vec4 v_P;\nvoid main() { v_P[idx[0]] = c; }\n",
+        );
+        assert!(out.contains("tp_local_v_P[idx[0]]"), "{out}");
+        assert!(out.contains("vec4 tp_local_v_P;"), "{out}");
+        // (9) Deep negation/paren alternation terminates fail-soft.
+        let mut nested = "h".to_string();
+        for _ in 0..500 {
+            nested = format!("!({nested})");
+        }
+        let bools: HashSet<String> = HashSet::new();
+        let out = compound_logical_ternary_condition_bool(
+            &format!("x = {nested} && ready ? a : b;"),
+            &bools,
+        );
+        assert!(out.contains("bool("), "{out}");
+        // (10) Deep cast unwraps terminate fail-soft, text unchanged.
+        let deep_cast = format!("{}(a < b){}", "float(".repeat(500), ")".repeat(500));
+        let out = wrap_compound_rhs(&deep_cast, &bools, "float");
+        assert_eq!(out, deep_cast.trim(), "{out}");
+        // (11) Deep paren/call nesting in bool chains terminates.
+        let deep_paren = format!("{}{}flag * 2.0{}", "(".repeat(500), "", ")".repeat(500));
+        let bool_flags: HashSet<String> = ["flag".to_string()].into_iter().collect();
+        let out = wrap_bool_chain_indices_conv(
+            &deep_paren,
+            &bool_flags,
+            "float",
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(out, deep_paren, "{out}");
+        let deep_call = format!("{}flag * 2.0{}", "isEnabled(".repeat(200), ")".repeat(200));
+        let bool_fns: HashSet<String> = ["flag".to_string(), "isEnabled".to_string()]
+            .into_iter()
+            .collect();
+        let out = wrap_bare_bool_operands(&deep_call, &bool_fns, "float");
+        // Terminates fail-soft below the cap; the outermost bool-call
+        // result still wraps exactly once.
+        assert_eq!(out, format!("float({deep_call})"), "{out}");
     }
 }

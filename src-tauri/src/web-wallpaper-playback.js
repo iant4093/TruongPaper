@@ -177,7 +177,14 @@
   // a `play()` recorded after the leg was detected bumps `gen` and
   // survives. Pending async clears are flushed synchronously where
   // intent is consumed (thaw, reattach), so a same-task
-  // thaw/reinsertion still observes the clear.
+  // thaw/reinsertion still observes the clear. Observer legs capture
+  // their intent generation at callback/drain ENTRY (`detectionGen`,
+  // round-31): same-callback prune/reattach recordings made after
+  // detection must not be folded into the episode/token generation at
+  // schedule time — post-detection intent is spared by the same
+  // `gen` vs `resetGen` rule, and the `<source>` legs are scheduled
+  // before any prune/reattach leg of the batch so a reattach flushes
+  // the pending clear before it can play a swapped resource.
   const mediaIntentStates = new WeakMap();
   const pendingAsyncResetMedia = new Set();
   function mediaIntentState(element) {
@@ -231,7 +238,50 @@
     state.resetToggle = hostToggleSeq;
     clearDeferredPlay(element);
   }
-  function scheduleAsyncResetClear(element, observerDetected) {
+  // Intent generation captured at observer-callback ENTRY (round-31):
+  // the batch's prune/reattach legs run inside the same callback and can
+  // record deferred intent (`recordDeferredPlay` in reattach/`pauseMedia`)
+  // AFTER detection but BEFORE the `<source>` leg for a record was
+  // scheduled. Keying the observer episode/token on the generation at
+  // schedule time would fold those post-detection recordings into the
+  // clear — discarding intent recorded after the reset was detected,
+  // which the synchronous-leg analog spares via `resetGen`. The entry
+  // snapshot (per target element) is passed as `detectionGen` below.
+  function observerDetectionGens(records) {
+    const gens = new Map();
+    try {
+      for (const record of records ?? []) {
+        const target = record?.target;
+        if (!target || (typeof target !== 'object' && typeof target !== 'function')) continue;
+        if (!gens.has(target)) gens.set(target, mediaIntentStates.get(target)?.gen ?? 0);
+      }
+    } catch {}
+    return gens;
+  }
+  // The `<source>`-reset legs for a whole observer batch (round-31):
+  // scheduled FIRST, before any prune/reattach leg of the same batch
+  // (see the callback/drain call sites). A same-batch reinsertion whose
+  // element also swapped a `<source>` must not be reattached+played
+  // (natively, when unpaused) by the prune leg and only THEN have its
+  // intent cleared by this leg — the clear drops the intent, not the
+  // native playback already started. Scheduling first means the
+  // reattach's `flushAsyncResetClear` lands the clear (and withdraws
+  // the park it targets) before any play.
+  function processSourceResetRecords(records, detectionGens) {
+    if (typeof HTMLSourceElement === 'undefined') return;
+    for (const record of records ?? []) {
+      if (!(record.target instanceof HTMLMediaElement)) continue;
+      for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
+        if (node instanceof HTMLSourceElement) {
+          scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target));
+          // Map-form resets on this (possibly newly inserted) source
+          // child must clear its parent media too (see wrapSourceAttrMap).
+          wrapSourceAttrMap(node, record.target);
+        }
+      }
+    }
+  }
+  function scheduleAsyncResetClear(element, observerDetected, detectionGen) {
     if (!element) return;
     const state = mediaIntentState(element);
     // Episode captured at detection time (this call runs in the
@@ -257,9 +307,19 @@
       // `gen` vs `resetGen`, exactly as before).
       state.resetEpisode += 1;
       episode = state.resetEpisode;
-      state.resetGen = state.gen;
+      // Stamp the episode with the generation AT DETECTION (observer
+      // callback/drain entry, captured by the caller), not the
+      // generation at this schedule point (round-31): intent recorded
+      // after detection — a `play()` issued after the callback ran, or
+      // a recording made by a same-callback leg — bumps `gen` past
+      // `resetGen` and is SPARED below, exactly like the synchronous
+      // `src`-setter analog; keying on the schedule-time generation
+      // folded those post-detection recordings into the clear and the
+      // thaw never played the new source.
+      state.resetGen = detectionGen !== undefined ? detectionGen : state.gen;
       state.resetToggle = hostToggleSeq;
       state.handledResetEpisode = episode;
+      if (detectionGen !== undefined && state.gen !== detectionGen) return;
     } else if (liveEpisode) {
       // Dedupe by element+episode: only the first async leg of this
       // reset acts (spare or schedule the single clear below);
@@ -279,7 +339,10 @@
       // clear keyed on the current `gen` (a `play()` recorded after
       // this leg bumps `gen` and survives it, as before).
     }
-    const gen = state.gen;
+    // Deferred clear keyed on the DETECTION generation for observer
+    // legs (see above): a `play()` recorded after detection bumps
+    // `gen` past it and survives the microtask/flush recheck.
+    const gen = observerDetected && detectionGen !== undefined ? detectionGen : state.gen;
     if (state.pending && state.pending.gen === gen) return;
     const token = { gen, episode };
     state.pending = token;
@@ -1652,6 +1715,17 @@
     // for as long as the page stays paused (strong refs): drop them on
     // every sweep — this prune runs from the observer and animation sweeps.
     liveSuspendedContexts();
+    // Take queued records UP FRONT (round-31) so their `<source>`-reset
+    // legs can be scheduled — keyed on the generations at this drain's
+    // entry — BEFORE the prune/reattach leg below: a queued
+    // reinsertion+swap drained here must not be reattached+played by
+    // `pruneDetachedMedia` and only then cleared by the drain's source
+    // leg (the clear drops intent, not native playback already
+    // started). The records are held and drained through the scan at
+    // the end of this prune, exactly as before.
+    let queuedRecords = null;
+    try { queuedRecords = shadowObserver?.takeRecords() ?? null; } catch {}
+    try { processSourceResetRecords(queuedRecords ?? [], observerDetectionGens(queuedRecords ?? [])); } catch {}
     // Tracked media whose element left the document drops out of the
     // resume/volume sets on every sweep (see `dropRemovedMediaNodes`).
     try { pruneDetachedMedia(); } catch {}
@@ -1699,49 +1773,50 @@
     }
     // Drain queued records *through the scan* instead of discarding them:
     // takeRecords() alone dropped insertions queued before this prune (a new
-    // shadow host that would then never be scanned or wired).
+    // shadow host that would then never be scanned or wired). The up-front
+    // batch's `<source>` legs already ran above (before the prune/reattach
+    // leg); this drain does the remaining per-record work — removal drop,
+    // reinsertion restore, target/added scans.
     try {
-      const queued = shadowObserver?.takeRecords();
-      if (queued && scanForShadowRootsFn) {
+      if (scanForShadowRootsFn) {
         // Batch-shared dedupe sets (as in the observer callback): a subtree
         // reachable through several drained records — or through a record's
         // target and its `addedNodes` — is walked once.
         const drainQueued = new Set();
         const drainSeen = new Set();
-        for (const record of queued) {
-          // A media element removed *itself* (or inside a removed
-          // subtree) leaves the resume sets here too, not only in the
-          // observer callback below.
-          try { dropRemovedMediaNodes(record.removedNodes); } catch {}
-          // Drained records run the observer callback's other per-record
-          // work too, or takes through this prune would lose it: a
-          // `<source>` add/remove under a media element resets that
-          // element's deferred play (unconditionally, like the other
-          // resource resets, so detached parks are withdrawn too).
-          if (typeof HTMLSourceElement !== 'undefined'
-              && record.target instanceof HTMLMediaElement) {
-            for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
-              if (node instanceof HTMLSourceElement) {
-                scheduleAsyncResetClear(record.target, true);
-                wrapSourceAttrMap(node, record.target);
-              }
+        const drainRecords = (recordsToDrain) => {
+          for (const record of recordsToDrain) {
+            // A media element removed *itself* (or inside a removed
+            // subtree) leaves the resume sets here too, not only in the
+            // observer callback below.
+            try { dropRemovedMediaNodes(record.removedNodes); } catch {}
+            // A reinsertion drained here restores parked resume intent
+            // (after this record's removal/source handling, in order);
+            // a pending source-reset clear scheduled above flushes in
+            // the reattach before any play.
+            try { restoreDetachedMediaNodes(record.addedNodes); } catch {}
+            // Target scan too (see the observer callback): a declarative
+            // shadow root attaching to an already-scanned host queues no
+            // `addedNodes` under it, so a drain through `addedNodes` alone
+            // would lose it exactly like the callback used to.
+            try { scanForShadowRootsFn(record.target, drainQueued); } catch {}
+            try { syncInsertedSubframes(record.target, drainSeen); } catch {}
+            for (const node of record.addedNodes ?? []) {
+              scanForShadowRootsFn(node, drainQueued);
+              // Subframe insertion sync (after the scan wires any shadow
+              // roots in the subtree, so shadow-tree iframes are found).
+              try { syncInsertedSubframes(node, drainSeen); } catch {}
             }
           }
-          // A reinsertion drained here restores parked resume intent
-          // (after this record's removal/source handling, in order).
-          try { restoreDetachedMediaNodes(record.addedNodes); } catch {}
-          // Target scan too (see the observer callback): a declarative
-          // shadow root attaching to an already-scanned host queues no
-          // `addedNodes` under it, so a drain through `addedNodes` alone
-          // would lose it exactly like the callback used to.
-          try { scanForShadowRootsFn(record.target, drainQueued); } catch {}
-          try { syncInsertedSubframes(record.target, drainSeen); } catch {}
-          for (const node of record.addedNodes ?? []) {
-            scanForShadowRootsFn(node, drainQueued);
-            // Subframe insertion sync (after the scan wires any shadow
-            // roots in the subtree, so shadow-tree iframes are found).
-            try { syncInsertedSubframes(node, drainSeen); } catch {}
-          }
+        };
+        if (queuedRecords?.length) drainRecords(queuedRecords);
+        // Records queued while this prune ran (no page code runs during
+        // most of it, but getters/scan wiring can mutate): drain them
+        // the same way, `<source>` legs first for this late batch.
+        const lateQueued = shadowObserver?.takeRecords();
+        if (lateQueued?.length) {
+          try { processSourceResetRecords(lateQueued, observerDetectionGens(lateQueued)); } catch {}
+          drainRecords(lateQueued);
         }
       }
     } catch {}
@@ -2480,6 +2555,21 @@
     };
     scanForShadowRootsFn = scanForShadowRoots;
     shadowObserver = new MutationObserver((records) => {
+      // `<source>`-reset legs FIRST (round-31), keyed on the intent
+      // generations captured at callback entry: a same-batch
+      // reinsertion+swap (or a swap of a detached-parked element) must
+      // have its pending clear scheduled BEFORE the prune/reattach legs
+      // below can restore+play the parked intent — those legs played
+      // the swapped resource natively (when unpaused) and the later
+      // clear only dropped the intent, not the playback. Scheduled
+      // first, the reattach's flush lands the clear (withdrawing the
+      // park) before any play, and post-detection recordings are
+      // spared by the detection-generation key (see
+      // `scheduleAsyncResetClear`). Unconditional (not paused-only),
+      // like the other resource resets, so a detached park is
+      // withdrawn by a reset while detached too.
+      const detectionGens = observerDetectionGens(records);
+      try { processSourceResetRecords(records, detectionGens); } catch {}
       pruneDisconnectedShadowRoots();
       try { pruneDetachedMedia(); } catch {}
       // The media element itself removed (or inside a removed subtree):
@@ -2487,23 +2577,6 @@
       // detached ghost element.
       for (const record of records) {
         try { dropRemovedMediaNodes(record.removedNodes); } catch {}
-      }
-      // A `<source>` child added/removed under a media element resets its
-      // resource (like a `src` swap): clear any deferred play intent.
-      // Unconditional (not paused-only), like the other resource resets,
-      // so a detached park is withdrawn by a reset while detached too.
-      if (typeof HTMLSourceElement !== 'undefined') {
-        for (const record of records) {
-          if (!(record.target instanceof HTMLMediaElement)) continue;
-          for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
-            if (node instanceof HTMLSourceElement) {
-              scheduleAsyncResetClear(record.target, true);
-              // Map-form resets on this (possibly newly inserted) source
-              // child must clear its parent media too (see wrapSourceAttrMap).
-              wrapSourceAttrMap(node, record.target);
-            }
-          }
-        }
       }
       // Media reinserted in this batch (moved while paused): restore the
       // resume intent parked by the removal leg above. Runs after the
@@ -2753,8 +2826,24 @@
     for (const entry of pendingTimers.values()) scheduleTimer(entry);
   }
   if (typeof realSetTimeout === 'function') {
-    window.setTimeout = (handler, delay, ...args) => addTimer(handler, delay, null, args);
+    // Native timer wrappers throw a TypeError for a handler that is
+    // neither callable nor a string (`setTimeout(null)`, an object, a
+    // number…); accepting them here left a dead entry in `pendingTimers`
+    // — for intervals, one rescheduling forever as a no-op in
+    // `fireTimer`. Validate at the wrapper (mirroring the native
+    // error shape) so no such entry is ever created; function and
+    // string handlers keep their exact existing semantics.
+    const validateTimerHandler = (handler, api) => {
+      if (typeof handler !== 'function' && typeof handler !== 'string') {
+        throw new TypeError(`Failed to execute '${api}' on 'Window': parameter 1 is not of type 'Function'.`);
+      }
+    };
+    window.setTimeout = (handler, delay, ...args) => {
+      validateTimerHandler(handler, 'setTimeout');
+      return addTimer(handler, delay, null, args);
+    };
     window.setInterval = (handler, delay, ...args) => {
+      validateTimerHandler(handler, 'setInterval');
       const ms = Math.max(1, Number(delay) || 0);
       return addTimer(handler, ms, ms, args);
     };

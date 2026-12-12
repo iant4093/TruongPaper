@@ -101,6 +101,12 @@ mod sync {
                 if !requested.swap(false, Ordering::SeqCst) {
                     let _ = tokio::time::timeout(retry_wait, notify.notified()).await;
                     requested.store(false, Ordering::SeqCst);
+                } else {
+                    // Drain the stored permit `request_sync`'s `notify_one`
+                    // left behind, so the next loop's wait still backs off
+                    // instead of waking instantly for one unbacked pass.
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::ZERO, notify.notified()).await;
                 }
                 let state = app.state::<AppState>();
                 if !state.settings.lock().sync_lock_screen {

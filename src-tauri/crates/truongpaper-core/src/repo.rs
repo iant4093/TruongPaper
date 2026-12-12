@@ -1640,7 +1640,16 @@ pub fn evictable_cache_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResu
     Ok(rows
         .into_iter()
         .filter(|(rel_path, _)| {
-            is_evictable_confined_cached_photo_path(&app_data_dir.join(rel_path), app_data_dir)
+            let full = app_data_dir.join(rel_path);
+            // A row whose final file was deleted externally still claims
+            // `file_present = 1` and its recorded bytes, but those bytes are
+            // phantom: the confinement-missing gate may still let eviction
+            // select the row to clear its confined siblings, yet the missing
+            // final itself must count 0 toward the budget total — otherwise
+            // `bytes_to_free` is inflated by bytes no deletion can reclaim
+            // (an unshown missing row can never even be credited by the
+            // planner, so real photos were evicted to cover it).
+            full.exists() && is_evictable_confined_cached_photo_path(&full, app_data_dir)
         })
         .fold(0u64, |total, (_, bytes)| total.saturating_add(bytes)))
 }
@@ -1763,9 +1772,14 @@ fn plan_cache_eviction_excluding(
         // bytes come from the plan's single batched scan above.
         let kept_bytes: u64 = kept_bytes_by_path.get(&full_path).copied().unwrap_or(0);
         let preview_bytes = preview_sidecar_bytes(&full_path);
+        // A missing final file frees none of its recorded bytes (the row is
+        // still selected so its confined siblings are cleared and credited
+        // at their real on-disk sizes above); crediting the phantom count
+        // would let this row cover `bytes_to_free` without freeing it.
+        let freed_file_bytes = if full_path.exists() { file_bytes } else { 0 };
         selected.push((id, full_path));
         bytes_to_free = bytes_to_free
-            .saturating_sub(file_bytes)
+            .saturating_sub(freed_file_bytes)
             .saturating_sub(kept_bytes)
             .saturating_sub(preview_bytes);
     }

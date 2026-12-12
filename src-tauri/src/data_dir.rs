@@ -287,12 +287,29 @@ fn same_dir_suffix_canonical(a: &str, b: &str) -> bool {
     // junction/physical pair then compared unequal, merged in separate
     // passes, and the exact key created by the first pass (holding the
     // legacy token) outranked the canonical-head row in the second.
-    fn canonical_suffix_key(value: &str) -> String {
+    //
+    // Canonicalization alone is not enough: for a *dangling* alias (link
+    // target already deleted) `canonicalize` fails and collapses to the
+    // supplied spelling, so an alias-spelling suffix and the physical
+    // spelling of the same folder canonicalize to two different strings
+    // and never group — duplicate `pending_delete_owner` rows under alias
+    // and physical spellings then merge in separate passes, with the
+    // synthetic exact key outranking the canonical head. Group by every
+    // `read_link`-resolved variant instead (`expanded_dir_variants`):
+    // two suffixes denote the same folder iff any spelling variant of
+    // one lexically matches any variant of the other.
+    fn suffix_variants(value: &str) -> Vec<String> {
         let lex = lexical_normalize_dir(value);
         let os_form = lex.replace('\\', &std::path::MAIN_SEPARATOR.to_string());
-        canonical_dir_string(Path::new(&os_form))
+        let mut variants = expanded_dir_variants(&[lex, os_form]);
+        variants.push(canonical_dir_string(Path::new(value)));
+        variants
     }
-    same_dir_suffix(&canonical_suffix_key(a), &canonical_suffix_key(b))
+    let a_variants = suffix_variants(a);
+    let b_variants = suffix_variants(b);
+    a_variants
+        .iter()
+        .any(|x| b_variants.iter().any(|y| same_dir_suffix(x, y)))
 }
 
 /// Canonicalizes the longest existing ancestor of `path` and appends the
@@ -704,7 +721,9 @@ fn verified_identity(metadata: &std::fs::Metadata) -> VerifiedFileIdentity {
 /// (`unlinkat` on its dirfd) after re-opening the name through that dirfd
 /// no-follow and matching its identity — a parent-path swap cannot redirect
 /// the unlink, and a name swap since verification fails the identity check
-/// instead of deleting the wrong file. Other platforms have no
+/// instead of deleting the wrong file. The parent is canonicalized first
+/// (a symlinked final parent component would `ELOOP` the `O_NOFOLLOW`
+/// parent open), then pinned by the opened dirfd. Other platforms have no
 /// unlink-by-handle: identity is re-verified immediately before
 /// `remove_file`, leaving a residual race (a swap in the same parent dir
 /// between the verify and the path-based removal) that Windows cannot
@@ -750,10 +769,18 @@ fn remove_verified_file(path: &Path, expected: VerifiedFileIdentity) -> std::io:
     let name_c = std::ffi::CString::new(name.as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in name"))?;
     use std::os::unix::fs::OpenOptionsExt;
+    // Canonicalize the parent first: a symlinked final component of the
+    // parent path (a junctioned/symlinked app-data parent is common, and
+    // the migration races exactly such a layout) makes the `O_NOFOLLOW`
+    // directory open below fail `ELOOP`, wedging the migration forever.
+    // Resolving the parent once up front and opening the canonical path
+    // no-follow still pins the opened directory by fd for the `openat`/
+    // `unlinkat` pair, and the final file component stays `O_NOFOLLOW`.
+    let canonical_parent = parent.canonicalize()?;
     let dir = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        .open(parent)?;
+        .open(&canonical_parent)?;
     let dirfd = dir.as_raw_fd();
     // SAFETY: plain openat/unlinkat on a NUL-terminated name relative to the
     // opened parent dirfd; the opened fd is wrapped in a File immediately.

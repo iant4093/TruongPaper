@@ -602,7 +602,23 @@ fn plausible_header(bytes: &[u8], pos: usize) -> bool {
             name = r.cstr("name")?;
         }
         let _ = name;
-        let _mode = r.cstr("mode")?;
+        // Bounded mode scan: the mode cstr must terminate within 64
+        // bytes (the fallback prefilter's existing cap). The unbounded
+        // `cstr` scanned — and copied — to the next NUL however far
+        // away it was, per candidate, in every scan pass that reaches
+        // this check (score, peer, anchored and fallback); a candidate
+        // whose mode runs past the cap is rejected in O(64) instead.
+        {
+            let start = r.pos;
+            let limit = start.saturating_add(65).min(bytes.len());
+            match bytes
+                .get(start..limit)
+                .and_then(|w| w.iter().position(|&b| b == 0))
+            {
+                Some(rel) => r.pos = start + rel + 1,
+                None => return Ok(false),
+            }
+        }
         let _fps = r.f32("fps")?;
         let _length = r.i32("length")?;
         let _ = r.i32("unk2")?;
@@ -634,11 +650,17 @@ fn header_mode_is_anchor(bytes: &[u8], pos: usize) -> bool {
         if name.is_empty() {
             r.cstr("name").ok()?;
         }
-        let mode = r.cstr("mode").ok()?;
+        // Bounded mode scan (anchors are ≤6 bytes; a mode that does
+        // not terminate within 64 bytes can never anchor, and must not
+        // scan/copy to a distant NUL per candidate).
+        let start = r.pos;
+        let limit = start.saturating_add(65).min(bytes.len());
+        let rel = bytes.get(start..limit)?.iter().position(|&b| b == 0)?;
+        let mode = &bytes[start..start + rel];
         const ANCHORS: &[&str] = &["loop", "single", "mirror"];
         ANCHORS
             .iter()
-            .any(|a| mode.eq_ignore_ascii_case(a))
+            .any(|a| mode.eq_ignore_ascii_case(a.as_bytes()))
             .then_some(())
     }
     check(bytes, pos).is_some()

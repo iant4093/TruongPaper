@@ -1753,6 +1753,16 @@ fn id3v2_tag_frames_dangerous(bytes: &[u8], tag_start: usize) -> bool {
                 if body.get(pos).copied() != Some(1) {
                     return false;
                 }
+                // Restrictions byte (the byte after the length byte): a
+                // set 0x40 bit (tag-size restriction) reaches symphonia's
+                // `unreachable!()` in its v2.4 extended-header reader —
+                // reject the tag as dangerous before the reader can hit it.
+                let Some(restrictions) = body.get(pos + 1).copied() else {
+                    return false;
+                };
+                if restrictions & 0x40 != 0 {
+                    return true;
+                }
                 pos += 2;
             }
         }
@@ -2117,6 +2127,8 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
 /// - dimensions == 0 for ANY lookup type: lookup-1's float root +
 ///   `pow` asserts panic, and lookup-0/2 zero-dimension books hit
 ///   `chunks_exact_mut(0)` / zero-step panics in the residue decoders;
+/// - entries == 0 for ANY lookup type: an empty codebook breaks
+///   symphonia's setup/build paths (value roots, builder vecs, LUT);
 /// - lookup type 1 whose float root fails those asserts in checked
 ///   arithmetic;
 /// - total codebook allocations (the f32 VQ lookup tables at
@@ -2174,6 +2186,14 @@ fn vorbis_setup_packet_codebooks_dangerous(packet: &[u8], max_alloc: u64) -> boo
             return false;
         };
         let dimensions = dimensions as u16;
+        // A codebook with zero entries is dangerous for EVERY lookup
+        // type: symphonia's setup/build paths assume at least one entry
+        // (lookup-1 value roots, builder vecs and the Huffman LUT all
+        // break down or panic on an empty book), so reject it here
+        // before any lookup-specific handling.
+        if entries == 0 {
+            return true;
+        }
         // Skip the codeword-length list exactly as the spec packs it.
         if ordered == 0 {
             let Some(sparse) = br.read_bits(1) else {
@@ -3475,15 +3495,19 @@ impl<B: Backend> SceneSoundPlayer<B> {
                     // tick record it finished (under the NEW candidates)
                     // and remove it without ever playing the new list.
                     // Keep-anywhere applies to a finished Single only
-                    // for an unchanged list sitting on its first
-                    // candidate (the natural-finish suppression case);
-                    // anything else replaces the layer to play the new
-                    // list from its first candidate.
-                    let keep_index = keep_index.filter(|&new_index| {
+                    // for an IDENTICAL candidate list (the natural-finish
+                    // suppression case) — identity is the list itself,
+                    // not the index the layer finished on: a Single that
+                    // finished on a non-first candidate (earlier
+                    // candidates failed to decode) is still the same
+                    // finished layer under an identical replan and must
+                    // not be replayed from candidate 0. Anything else
+                    // replaces the layer to play the new list from its
+                    // first candidate.
+                    let keep_index = keep_index.filter(|_| {
                         let finished_stopped_single = plan.mode == SoundPlaybackMode::Single
                             && old.handle.state() == kira::sound::PlaybackState::Stopped;
-                        !(finished_stopped_single
-                            && (plan.candidates != old.plan.candidates || new_index != 0))
+                        !(finished_stopped_single && plan.candidates != old.plan.candidates)
                     });
                     match keep_index {
                         Some(new_index) => {

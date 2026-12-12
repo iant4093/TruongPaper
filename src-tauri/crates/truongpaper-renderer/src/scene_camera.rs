@@ -560,21 +560,25 @@ fn active_camera_inner(
         type Mat3x3 = [[f64; 3]; 3];
         let rot_scale = |quat: Quat, scale: Vec3| -> Mat3x3 {
             let r = Mat3::from_quat(quat);
+            // Clamped like the ancestor-composed products below: each
+            // entry stays in the finite f32 range in f64, so the
+            // f64→f32 cast of the composed orientation cannot overflow
+            // to infinity while the true product is representable.
             [
                 [
-                    r.x_axis.x as f64 * scale.x as f64,
-                    r.x_axis.y as f64 * scale.x as f64,
-                    r.x_axis.z as f64 * scale.x as f64,
+                    clamp64(r.x_axis.x as f64 * scale.x as f64),
+                    clamp64(r.x_axis.y as f64 * scale.x as f64),
+                    clamp64(r.x_axis.z as f64 * scale.x as f64),
                 ],
                 [
-                    r.y_axis.x as f64 * scale.y as f64,
-                    r.y_axis.y as f64 * scale.y as f64,
-                    r.y_axis.z as f64 * scale.y as f64,
+                    clamp64(r.y_axis.x as f64 * scale.y as f64),
+                    clamp64(r.y_axis.y as f64 * scale.y as f64),
+                    clamp64(r.y_axis.z as f64 * scale.y as f64),
                 ],
                 [
-                    r.z_axis.x as f64 * scale.z as f64,
-                    r.z_axis.y as f64 * scale.z as f64,
-                    r.z_axis.z as f64 * scale.z as f64,
+                    clamp64(r.z_axis.x as f64 * scale.z as f64),
+                    clamp64(r.z_axis.y as f64 * scale.z as f64),
+                    clamp64(r.z_axis.z as f64 * scale.z as f64),
                 ],
             ]
         };
@@ -627,19 +631,19 @@ fn active_camera_inner(
         );
         let orient = Mat3::from_cols(
             Vec3::new(
-                orient[0][0] as f32,
-                orient[0][1] as f32,
-                orient[0][2] as f32,
+                clamp64(orient[0][0]) as f32,
+                clamp64(orient[0][1]) as f32,
+                clamp64(orient[0][2]) as f32,
             ),
             Vec3::new(
-                orient[1][0] as f32,
-                orient[1][1] as f32,
-                orient[1][2] as f32,
+                clamp64(orient[1][0]) as f32,
+                clamp64(orient[1][1]) as f32,
+                clamp64(orient[1][2]) as f32,
             ),
             Vec3::new(
-                orient[2][0] as f32,
-                orient[2][1] as f32,
-                orient[2][2] as f32,
+                clamp64(orient[2][0]) as f32,
+                clamp64(orient[2][1]) as f32,
+                clamp64(orient[2][2]) as f32,
             ),
         );
         let (eye, center, up) = camera_basis_from_axes(

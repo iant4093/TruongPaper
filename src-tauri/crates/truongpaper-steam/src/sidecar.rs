@@ -67,6 +67,36 @@ pub fn is_valid_guard_code(code: &str) -> bool {
     (4..=10).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// Drains a detected prompt's bytes (through its terminating colon) from
+/// the unterminated stdout tail `pending`, mirroring the password-prompt
+/// drain in `pump_stdout_inner`. Without this, the prompt text stays at
+/// the head of `pending` and the next real output line is glued onto it —
+/// prefix-anchored matches (e.g. `Got … licenses for account!`) then
+/// never fire and the `Authenticated` event is lost. The prompt text is
+/// the scanner's trimmed prompt slice; a prompt that cannot be located
+/// verbatim (lossy-decoding differences) is left in place.
+fn drain_prompt_from_pending(pending: &mut Vec<u8>, prompt: &TwoFaPrompt) {
+    let needle = prompt.prompt.as_bytes();
+    if needle.is_empty() || needle.len() > pending.len() {
+        return;
+    }
+    if let Some(pos) = pending.windows(needle.len()).position(|w| w == needle) {
+        pending.drain(..pos + needle.len());
+    }
+}
+
+/// Trims the unterminated stdout tail to `MAX_PENDING_LINE`, retaining a
+/// tail overlap (the password prompt may start inside the retained tail,
+/// split across the cap boundary, and the tail is the final line scanned
+/// at EOF) — factored out so the 2FA-wait interim loop trims too, not
+/// only the post-wait path.
+fn trim_pending_line(pending: &mut Vec<u8>) {
+    if pending.len() > MAX_PENDING_LINE {
+        let keep = (MAX_PENDING_LINE / 16).min(pending.len());
+        pending.drain(..pending.len() - keep);
+    }
+}
+
 /// Returns the byte offset just past a complete password prompt in `buf`, if present.
 /// Byte-based search: invalid UTF-8 elsewhere in the buffer (e.g. a mangled progress line)
 /// must not hide the ASCII prompt the child is now waiting on.
@@ -578,6 +608,10 @@ where
                 None
             };
             if let Some(mut prompt) = detected {
+                // Drain the prompt text from the unterminated tail (like
+                // the password path above) so the next output line is not
+                // glued onto the prompt head.
+                drain_prompt_from_pending(&mut pending, &prompt);
                 if !codes_enabled {
                     // No codes channel wired: never emit `Need2Fa`; shut
                     // stdin down so the blocked child can exit, then keep
@@ -636,6 +670,14 @@ where
                                                 if let Some(p) =
                                                     stdout_scanner.push(&buf[..m])
                                                 {
+                                                    // Same pending drain as
+                                                    // the initial prompt: the
+                                                    // queued prompt's text must
+                                                    // not glue onto the next
+                                                    // output line either.
+                                                    drain_prompt_from_pending(
+                                                        &mut pending, &p,
+                                                    );
                                                     const MAX_INTERIM_PROMPTS: usize = 16;
                                                     while interim_prompts.len()
                                                         >= MAX_INTERIM_PROMPTS
@@ -644,6 +686,15 @@ where
                                                     }
                                                     interim_prompts.push_back(p);
                                                 }
+                                                // Trim the unterminated tail
+                                                // during the wait too (the
+                                                // post-wait trim below never
+                                                // runs while waiting): a
+                                                // child printing unbounded
+                                                // interim stdout without a
+                                                // newline must not grow
+                                                // `pending` without bound.
+                                                trim_pending_line(&mut pending);
                                             }
                                         }
                                     }
@@ -696,13 +747,7 @@ where
                 }
             }
         }
-        if pending.len() > MAX_PENDING_LINE {
-            // Retain a tail overlap instead of clearing: the password prompt may start
-            // inside the retained tail (split across the cap boundary), and the tail is
-            // also the final line's content scanned at EOF.
-            let keep = (MAX_PENDING_LINE / 16).min(pending.len());
-            pending.drain(..pending.len() - keep);
-        }
+        trim_pending_line(&mut pending);
     }
     if !pending.is_empty() {
         let line = String::from_utf8_lossy(&pending).into_owned();

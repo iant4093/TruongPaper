@@ -65,16 +65,32 @@ pub fn mat4_mul_sane(a: Mat4, b: Mat4) -> Mat4 {
 pub fn alignment_offset(alignment: &str, size: Vec2) -> Vec2 {
     let hw = size.x * 0.5;
     let hh = size.y * 0.5;
-    match alignment.trim().to_ascii_lowercase().as_str() {
-        "top-left" | "topleft" => Vec2::new(hw, -hh),
-        "top" => Vec2::new(0.0, -hh),
-        "top-right" | "topright" => Vec2::new(-hw, -hh),
-        "left" => Vec2::new(hw, 0.0),
-        "right" => Vec2::new(-hw, 0.0),
-        "bottom-left" | "bottomleft" => Vec2::new(hw, hh),
-        "bottom" => Vec2::new(0.0, hh),
-        "bottom-right" | "bottomright" => Vec2::new(-hw, hh),
-        _ => Vec2::ZERO,
+    // Case-insensitive anchor match on the trimmed slice, no
+    // whole-string lowercase copy: the longest anchor is 12 bytes
+    // ("bottom-right"), so anything longer cannot match and falls to
+    // the center default without scanning the input per anchor.
+    let a = alignment.trim();
+    if a.len() > "bottom-right".len() {
+        return Vec2::ZERO;
+    }
+    if a.eq_ignore_ascii_case("top-left") || a.eq_ignore_ascii_case("topleft") {
+        Vec2::new(hw, -hh)
+    } else if a.eq_ignore_ascii_case("top") {
+        Vec2::new(0.0, -hh)
+    } else if a.eq_ignore_ascii_case("top-right") || a.eq_ignore_ascii_case("topright") {
+        Vec2::new(-hw, -hh)
+    } else if a.eq_ignore_ascii_case("left") {
+        Vec2::new(hw, 0.0)
+    } else if a.eq_ignore_ascii_case("right") {
+        Vec2::new(-hw, 0.0)
+    } else if a.eq_ignore_ascii_case("bottom-left") || a.eq_ignore_ascii_case("bottomleft") {
+        Vec2::new(hw, hh)
+    } else if a.eq_ignore_ascii_case("bottom") {
+        Vec2::new(0.0, hh)
+    } else if a.eq_ignore_ascii_case("bottom-right") || a.eq_ignore_ascii_case("bottomright") {
+        Vec2::new(-hw, hh)
+    } else {
+        Vec2::ZERO
     }
 }
 

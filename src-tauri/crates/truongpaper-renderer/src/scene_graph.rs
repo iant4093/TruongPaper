@@ -415,7 +415,11 @@ fn sane_perspective_params(
     let valid_dir = forward_dir.filter(|d| d.is_finite() && d.length_squared() > 0.0);
     let center = if let Some(dir) = valid_dir {
         point_along(eye, dir, surviving_distance(eye))
-    } else if diff_length_squared_f64(center, eye) <= f32::EPSILON as f64 {
+    } else if diff_length_squared_f64(center, eye) <= (f32::EPSILON as f64).powi(2) {
+        // Squared length vs EPSILON_SQUARED (not EPSILON): a tiny but
+        // nonzero delta (length between EPSILON and sqrt(EPSILON))
+        // keeps its direction — the f64 re-anchor below normalizes it
+        // — instead of collapsing to the -Z fallback.
         point_along(eye, Vec3::NEG_Z, surviving_distance(eye))
     } else {
         center
@@ -1266,14 +1270,37 @@ where
                         // `Some("null")`/a JSON rendering, which
                         // evaluated as a bogus condition string, and
                         // numeric/bool conditions were dropped).
-                        condition: obj.get("condition").and_then(|v| match v {
-                            Value::String(s) => Some(s.clone()),
-                            Value::Bool(b) => Some(b.to_string()),
-                            Value::Number(n) => Some(n.to_string()),
-                            // Big integers keep their verbatim lexeme,
-                            // like serde's `Number::to_string`.
-                            Value::BigNumber(_, lexeme) => Some(lexeme.clone()),
-                            _ => None,
+                        condition: obj.get("condition").and_then(|mut v| {
+                            // Mirror `de_condition` fully, its
+                            // single-key `{"value": …}` wrapper unwrap
+                            // included (repeatedly): a wrapped scalar
+                            // (`{"value": 2}`, `{"value": {"value":
+                            // true}}`) normalizes like the bare scalar.
+                            loop {
+                                match v {
+                                    Value::Object(entries) if entries.len() == 1 => {
+                                        match entries.first() {
+                                            Some((k, inner)) if k == "value" => {
+                                                v = inner;
+                                                continue;
+                                            }
+                                            _ => break,
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            match v {
+                                Value::String(s) => Some(s.clone()),
+                                Value::Bool(b) => Some(b.to_string()),
+                                Value::Number(n) => Some(n.to_string()),
+                                // Big integers keep their verbatim lexeme,
+                                // like serde's `Number::to_string`.
+                                Value::BigNumber(_, lexeme) => Some(lexeme.clone()),
+                                // Only null/array/object conditions are
+                                // no condition at all.
+                                _ => None,
+                            }
                         }),
                     })
             }
@@ -3911,6 +3938,11 @@ mod round2_tests {
             ("null", None),
             ("[1]", None),
             ("{\"a\":1}", None),
+            // `de_condition` unwraps single-key `{"value": …}` layers.
+            ("{\"value\":2}", Some("2")),
+            ("{\"value\":{\"value\":true}}", Some("true")),
+            ("{\"value\":null}", None),
+            ("{\"value\":2,\"x\":1}", None),
         ] {
             let src =
                 format!(r#"{{"user":{{"name":"mode","condition":{cond_json}}},"value":"x"}}"#);
@@ -3930,5 +3962,38 @@ mod round2_tests {
         assert_eq!(value_to_i32(&Value::parse("\"2.5\"").unwrap()), None);
         assert_eq!(value_to_i32(&Value::parse("\" 3e0 \"").unwrap()), Some(3));
         assert_eq!(value_to_i32(&Value::parse("\"-4.0\"").unwrap()), Some(-4));
+    }
+
+    #[test]
+    fn round31_sane_perspective_preserves_tiny_direction() {
+        // (15) A tiny nonzero eye→center delta (squared length between
+        // EPSILON² and EPSILON) keeps its direction instead of
+        // collapsing to the -Z fallback.
+        let (_, _, _, _, _, center, _) = sane_perspective_params(
+            50.0,
+            1.0,
+            0.01,
+            100.0,
+            Vec3::ZERO,
+            Vec3::new(1e-5, 0.0, 0.0),
+            Vec3::Y,
+            None,
+        );
+        assert!(
+            center.x > 0.9 && center.y.abs() < 1e-6 && center.z.abs() < 1e-6,
+            "tiny +X direction lost: {center:?}"
+        );
+        // A zero delta still falls back to -Z.
+        let (_, _, _, _, _, center0, _) = sane_perspective_params(
+            50.0,
+            1.0,
+            0.01,
+            100.0,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::Y,
+            None,
+        );
+        assert!(center0.z < -0.9, "zero delta fallback: {center0:?}");
     }
 }

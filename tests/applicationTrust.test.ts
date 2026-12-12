@@ -187,6 +187,21 @@ describe('applicationTrust (round-27 #20)', () => {
     });
     // Rejection propagates before any post-write re-read/verdict.
     expect(countCmd(calls, 'application_is_trusted')).toBe(2);
+    // Round-31 #13: the dedup entry is cleared on reject — a retry for the
+    // SAME id must start a FRESH flight (re-prompt + re-write), not return
+    // the settled rejected promise. Script the backend to accept now:
+    // false (pre) → false (recheck) → true (final verdict).
+    const retryCalls = scriptBackend({
+      trusted: [false, false, true],
+      fingerprints: ['fp-reviewed'],
+      setTrustedRejects: false,
+    });
+    await expect(ensureApplicationTrusted(app('workshop:app-rejected'))).resolves.toBe(true);
+    expect(confirmMock).toHaveBeenCalledTimes(2); // re-prompted on retry
+    expect(countCmd(retryCalls, 'application_set_trusted')).toBe(1);
+    expect(retryCalls.find(([c]) => c === 'application_set_trusted')?.[1]).toEqual({
+      wallpaperId: 'workshop:app-rejected', expectedFingerprint: 'fp-reviewed',
+    });
   });
 
   it('round-29 #9: CONCURRENT calls for DIFFERENT wallpapers keep distinct prompts and verdicts (no global flight)', async () => {

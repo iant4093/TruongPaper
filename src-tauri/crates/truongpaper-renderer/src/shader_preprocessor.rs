@@ -2698,21 +2698,27 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
     let is_wide_texcoord = joined_varying_decl_lines(frag_src).iter().any(|l| {
         let t = l.trim();
         let core = t.split("//").next().unwrap_or(t).trim();
-        parse_varying_decl(core)
-            .filter(|decl| decl.1 >= 3 && matches!(decl.0, "varying" | "in"))
-            .map(|decl| decl.2)
-            .is_some_and(|rest| {
-                split_top_level_commas(rest.trim().trim_end_matches(';'))
-                    .iter()
-                    .any(|seg| {
-                        seg.trim()
-                            .split(['[', '=', ';'])
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            == "v_TexCoord"
-                    })
-            })
+        // Statement-boundary segments, like the linked-varying scan: a
+        // declaration sharing its line after a completed statement
+        // (`stmt; varying vec4 v_TexCoord;`) never parses whole-line,
+        // so the wide check missed it and truncation was skipped.
+        core.split([';', '{', '}']).any(|seg| {
+            parse_varying_decl(seg.trim())
+                .filter(|decl| decl.1 >= 3 && matches!(decl.0, "varying" | "in"))
+                .map(|decl| decl.2)
+                .is_some_and(|rest| {
+                    split_top_level_commas(rest.trim().trim_end_matches(';'))
+                        .iter()
+                        .any(|seg| {
+                            seg.trim()
+                                .split(['[', '=', ';'])
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                == "v_TexCoord"
+                        })
+                })
+        })
     });
 
     if !is_wide_texcoord {
@@ -5844,6 +5850,141 @@ fn left_operand_start(s: &str) -> usize {
     }
 }
 
+/// Advance past whitespace and `//`/`/* */` comments at `pos` (an
+/// unterminated block comment consumes the rest): the modulo operand
+/// search skips comments so `x % /* note */ y` still finds its right
+/// operand instead of reading the comment opener as a terminator.
+fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos) == Some(&b'/') && bytes.get(pos + 1) == Some(&b'*') {
+            let mut i = pos + 2;
+            let mut closed = None;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    closed = Some(i + 2);
+                    break;
+                }
+                i += 1;
+            }
+            match closed {
+                Some(end) => {
+                    pos = end;
+                    continue;
+                }
+                None => return bytes.len(),
+            }
+        }
+        if bytes.get(pos) == Some(&b'/') && bytes.get(pos + 1) == Some(&b'/') {
+            let mut i = pos + 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            pos = i;
+            continue;
+        }
+        return pos;
+    }
+}
+
+/// Whether the `%` at `pos` sits inside a `//` or `/* */` comment (then
+/// it is comment text, not an operator, and the rewrite skips it).
+fn percent_inside_comment(s: &str, pos: usize) -> bool {
+    let bytes = s.as_bytes();
+    let (mut block, mut line) = (false, false);
+    let mut i = 0usize;
+    while i < pos {
+        if block {
+            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                block = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if line {
+            if bytes[i] == b'\n' {
+                line = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            block = true;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            line = true;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    block || line
+}
+
+/// Strip consecutive trailing block comments from `s` (the code before
+/// them plus the comment text): `a /*c*/ % b` reads its left operand as
+/// `a`, not as the comment tail. The caller re-emits the comments.
+fn strip_trailing_block_comments(s: &str) -> (&str, String) {
+    let mut code = s.trim_end();
+    let mut comments: Vec<&str> = Vec::new();
+    while code.ends_with("*/") {
+        let Some(start) = code.rfind("/*") else {
+            break;
+        };
+        // A `/*` inside a `//` comment on the same line is line-comment
+        // text, not a block opener.
+        let line_start = code[..start].rfind('\n').map_or(0, |at| at + 1);
+        if code[line_start..start].contains("//") {
+            break;
+        }
+        comments.push(code[start..].trim_end());
+        code = code[..start].trim_end();
+    }
+    comments.reverse();
+    (code, comments.join(" "))
+}
+
+/// `s` with every comment replaced by a space (newlines kept): the
+/// operand analysis view, so width/int classification sees the operand
+/// tokens, never comment words.
+fn comments_removed(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push(' ');
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            out.push(' ');
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            let ch_len = s[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&s[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
 /// Byte length of the operand at the start of `s` (see [`left_operand_start`]), or 0 when
 /// `s` does not start with an operand.
 fn right_operand_end(s: &str) -> usize {
@@ -5851,22 +5992,16 @@ fn right_operand_end(s: &str) -> usize {
     if bytes.is_empty() {
         return 0;
     }
-    // Leading whitespace before the operand (and between a unary sign and
-    // its operand: `% - (…)` / `% - vec4(…)`) is part of the extraction
-    // span, not a terminator.
-    let mut pos = 0usize;
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
+    // Leading whitespace/comments before the operand (and between a
+    // unary sign and its operand: `% - (…)` / `% - vec4(…)` /
+    // `% /*c*/ y`) are part of the extraction span, not a terminator.
+    let mut pos = skip_ws_and_comments(bytes, 0);
     if pos >= bytes.len() {
         return 0;
     }
     // A unary sign belongs to the operand (`% -b`).
     if bytes[pos] == b'-' || bytes[pos] == b'+' {
-        let mut after_sign = pos + 1;
-        while after_sign < bytes.len() && bytes[after_sign].is_ascii_whitespace() {
-            after_sign += 1;
-        }
+        let after_sign = skip_ws_and_comments(bytes, pos + 1);
         if after_sign < bytes.len()
             && (bytes[after_sign].is_ascii_alphanumeric()
                 || bytes[after_sign] == b'_'
@@ -5915,10 +6050,7 @@ fn right_operand_end(s: &str) -> usize {
     // with whitespace allowed before the suffix operator (and after `.`):
     // `f (x)`, `arr [0]`, `v .xy` extract whole.
     loop {
-        let mut j = end;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
+        let j = skip_ws_and_comments(bytes, end);
         if j >= bytes.len() {
             break;
         }
@@ -6550,8 +6682,17 @@ fn rewrite_modulo_typed_dims(
             break;
         };
         let pos = searched + rel;
+        // A `%` inside a comment is text, not an operator: skip it and
+        // keep scanning (the old break abandoned every later `%`).
+        if percent_inside_comment(&s, pos) {
+            searched = pos + 1;
+            continue;
+        }
         let (left, right) = (&s[..pos], &s[pos + 1..]);
-        let l = left.trim_end();
+        // Trailing block comments between the operand and `%` are not
+        // part of the operand (`a /*c*/ % b`); they are re-emitted
+        // after the wrapped left operand below.
+        let (l, left_comment) = strip_trailing_block_comments(left.trim_end());
         let mut lstart = left_operand_start(l);
         // Extend over a multiplicative chain at the same precedence: `a * b % c`
         // is `(a * b) % c`, so the left operand is the whole chain, not just `b`
@@ -6572,8 +6713,9 @@ fn rewrite_modulo_typed_dims(
             if prev.is_empty() {
                 break;
             }
-            let prev_start = left_operand_start(prev);
-            if prev_start >= prev.len() {
+            let (prev_code, _) = strip_trailing_block_comments(prev);
+            let prev_start = left_operand_start(prev_code);
+            if prev_start >= prev_code.len() {
                 break;
             }
             lstart = prev_start;
@@ -6581,8 +6723,19 @@ fn rewrite_modulo_typed_dims(
         let r = right.trim_start();
         let rlen = right_operand_end(r);
         if rlen == 0 || lstart >= l.len() {
-            break;
+            // No operand span on one side (e.g. a `%` whose right side
+            // is only a comment): skip THIS `%` and keep scanning
+            // instead of abandoning every later operator.
+            searched = pos + 1;
+            continue;
         }
+        let left_op = &l[lstart..];
+        let right_op = &r[..rlen];
+        // Analysis views with comments removed (width/int reads see
+        // operand tokens only); the originals (comments included) are
+        // what gets wrapped, so comments survive inside the operand.
+        let left_clean = comments_removed(left_op);
+        let right_clean = comments_removed(right_op);
         // Integer contexts keep `%`: inside an index bracket the result must
         // stay int, and only an operation whose operands are *both*
         // integer-typed is integer arithmetic (whose `%` GLSL accepts with
@@ -6593,12 +6746,12 @@ fn rewrite_modulo_typed_dims(
         // Int-vector constructors (parenthesized/swizzled/indexed) are
         // integer-typed too: `ivec2(-5, 3) % 2` must keep its `%` —
         // converting through float `mod()` flips negative remainders.
-        let left_int = operand_is_integer_typed(&l[lstart..], int_names)
-            || operand_is_int_literal(&l[lstart..])
-            || operand_is_int_vector_ctor(&l[lstart..]);
-        let right_int = operand_is_integer_typed(&r[..rlen], int_names)
-            || operand_is_int_literal(&r[..rlen])
-            || operand_is_int_vector_ctor(&r[..rlen]);
+        let left_int = operand_is_integer_typed(&left_clean, int_names)
+            || operand_is_int_literal(&left_clean)
+            || operand_is_int_vector_ctor(&left_clean);
+        let right_int = operand_is_integer_typed(&right_clean, int_names)
+            || operand_is_int_literal(&right_clean)
+            || operand_is_int_vector_ctor(&right_clean);
         if inside_index_bracket(&s, pos) || (left_int && right_int) {
             searched = pos + 1;
             continue;
@@ -6608,10 +6761,8 @@ fn rewrite_modulo_typed_dims(
         // to the vector width (`vecN(float(x))`), and an int-vector operand
         // converts to the float vector (`vecN(ivec)`), so `mod()` always
         // sees two same-width float vectors — or two scalars, as before.
-        let left_op = &l[lstart..];
-        let right_op = &r[..rlen];
-        let lw = modulo_operand_width_typed(left_op, widths, array_dims);
-        let rw = modulo_operand_width_typed(right_op, widths, array_dims);
+        let lw = modulo_operand_width_typed(&left_clean, widths, array_dims);
+        let rw = modulo_operand_width_typed(&right_clean, widths, array_dims);
         let target = lw
             .filter(|w| *w > 0)
             .unwrap_or(1)
@@ -6628,16 +6779,26 @@ fn rewrite_modulo_typed_dims(
                 }
             }
         };
-        let left_wrapped = wrap(left_op, lw, left_int || operand_is_int_vector_ctor(left_op));
+        let left_wrapped = wrap(
+            left_op,
+            lw,
+            left_int || operand_is_int_vector_ctor(&left_clean),
+        );
         let right_wrapped = wrap(
             right_op,
             rw,
-            right_int || operand_is_int_vector_ctor(right_op),
+            right_int || operand_is_int_vector_ctor(&right_clean),
         );
+        let left_suffix = if left_comment.is_empty() {
+            String::new()
+        } else {
+            format!(" {left_comment}")
+        };
         let candidate = format!(
-            "{}mod({}, {}){}",
+            "{}mod({}{}, {}){}",
             &l[..lstart],
             left_wrapped,
+            left_suffix,
             right_wrapped,
             &r[rlen..]
         );
@@ -6887,7 +7048,23 @@ fn drop_unwritten_fragment_inputs(frag_450: &str, vert: &naga::Module) -> String
             if written.contains(&loc) {
                 return None;
             }
-            let after = inner[close + 1..].trim_start();
+            let mut after = inner[close + 1..].trim_start();
+            // Interpolation qualifiers sit between the layout and `in`
+            // (`layout(location = 0) flat in vec4 …`, as the 450 rewrite
+            // now emits): skip them so an unwritten flat input is still
+            // recognised (and dropped to a plain private global below).
+            loop {
+                let first = after.split_whitespace().next().unwrap_or("");
+                if matches!(
+                    first,
+                    "flat" | "centroid" | "noperspective" | "sample" | "smooth"
+                ) && after.len() > first.len()
+                {
+                    after = after[first.len()..].trim_start();
+                } else {
+                    break;
+                }
+            }
             let decl = after.strip_prefix("in")?;
             if !decl.is_empty() && !decl.starts_with(char::is_whitespace) {
                 return None;
@@ -7479,9 +7656,20 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
             {
                 // Shared joining rule with the 450 rewrite (every wrap
                 // shape, `in` included) so reflected locations advance
-                // exactly as the rewrite's do.
-                if wrapped_decl_starter(&joined_text, &["attribute", "in"]) {
-                    while !joined_text.contains(';') {
+                // exactly as the rewrite's do. The starter test runs on
+                // the statement-boundary TAIL segment (after the last
+                // `;`/`}`), not the whole line: a same-line preceding
+                // statement (`float g; attribute vec4 a,`) suppressed
+                // the whole-line test and orphaned the continuation.
+                // Only a brace-balanced prefix joins — an attribute
+                // inside a function body is not a global declaration.
+                let tail_start = joined_text.rfind([';', '}']).map_or(0, |at| at + 1);
+                let balanced = joined_text[..tail_start].matches('{').count()
+                    == joined_text[..tail_start].matches('}').count();
+                if balanced
+                    && wrapped_decl_starter(joined_text[tail_start..].trim(), &["attribute", "in"])
+                {
+                    while !joined_text[tail_start..].contains(';') {
                         match lines.next() {
                             Some(cont) => {
                                 joined_text.push(' ');
@@ -7494,6 +7682,60 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                 }
             }
             let t = joined_text.trim();
+            // Same-line statement split (mirroring the 450 rewrite): an
+            // attribute after a completed same-line statement
+            // (`float g; attribute vec4 a;`) never matched the
+            // whole-line keyword check below, so reflection missed it
+            // (and every later location) even though the rewrite
+            // assigns it one. Split at `;` boundaries (brace-balanced
+            // prefixes only, so a function-body `attribute` is not
+            // lifted out) and requeue each chunk in order.
+            let midline_attr = {
+                let mut found = false;
+                let mut seg_start = 0usize;
+                for seg in t.split(';') {
+                    if seg_start > 0 {
+                        let prefix = &t[..seg_start];
+                        if prefix.matches('{').count() == prefix.matches('}').count() {
+                            let mut rest = seg.trim();
+                            loop {
+                                let first = rest.split_whitespace().next().unwrap_or("");
+                                if matches!(
+                                    first,
+                                    "highp"
+                                        | "mediump"
+                                        | "lowp"
+                                        | "flat"
+                                        | "smooth"
+                                        | "centroid"
+                                        | "noperspective"
+                                        | "sample"
+                                ) && rest.len() > first.len()
+                                {
+                                    rest = rest[first.len()..].trim_start();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let first = rest.split_whitespace().next().unwrap_or("");
+                            if (first == "attribute" || first == "in")
+                                && rest.split_whitespace().count() >= 2
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    seg_start += seg.len() + 1;
+                }
+                found
+            };
+            if midline_attr {
+                for chunk in t.split_inclusive(';').collect::<Vec<_>>().into_iter().rev() {
+                    pending.push_front(chunk.to_string());
+                }
+                continue;
+            }
             // Precision qualifiers may precede the keyword, as in the
             // translator's `attr_input` strip.
             let mut r = t;
@@ -7516,7 +7758,40 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                     break;
                 }
             }
-            let Some(rest) = attr_keyword_rest(r) else {
+            let rest_opt = attr_keyword_rest(r).or_else(|| {
+                // Segment-aware fallback: an attribute after a balanced
+                // same-line `}` (`void m() {} attribute vec4 a;`) never
+                // starts the logical line, so the whole-line check
+                // above missed it. The tail segment after the last `}`
+                // (brace-balanced prefix only) parses as the attribute.
+                let at = t.rfind('}')?;
+                let prefix = &t[..=at];
+                if prefix.matches('{').count() != prefix.matches('}').count() {
+                    return None;
+                }
+                let mut tail = t[at + 1..].trim();
+                loop {
+                    let first = tail.split_whitespace().next().unwrap_or("");
+                    if matches!(
+                        first,
+                        "highp"
+                            | "mediump"
+                            | "lowp"
+                            | "flat"
+                            | "smooth"
+                            | "centroid"
+                            | "noperspective"
+                            | "sample"
+                    ) && tail.len() > first.len()
+                    {
+                        tail = tail[first.len()..].trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                attr_keyword_rest(tail)
+            });
+            let Some(rest) = rest_opt else {
                 continue;
             };
             let (decl_rest, remainder) = match rest.find(';') {
@@ -9434,6 +9709,35 @@ fn upgrade_to_naga_glsl450(
                 let ty = ty_owned.as_str();
                 let decl = rest.split(';').next().unwrap_or(rest).trim();
                 let qualifier = if is_vert { "out" } else { "in" };
+                // Preserve interpolation qualifiers (`flat`/`centroid`/
+                // `noperspective`/`sample`, before or after the storage
+                // keyword) instead of dropping them: a `flat` varying
+                // re-emitted as a plain `in`/`out` silently switches to
+                // smooth interpolation. `smooth` is the GLSL default and
+                // stays implicit; precision qualifiers are dropped.
+                let interp_prefix: String = {
+                    let mut seen: Vec<&str> = Vec::new();
+                    for tok in t.split_whitespace() {
+                        let tok = tok.trim_end_matches(';');
+                        if matches!(tok, "flat" | "centroid" | "noperspective" | "sample") {
+                            if !seen.contains(&tok) {
+                                seen.push(tok);
+                            }
+                        } else if matches!(
+                            tok,
+                            "highp" | "mediump" | "lowp" | "smooth" | "varying" | "in" | "out"
+                        ) {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                    if seen.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} ", seen.join(" "))
+                    }
+                };
                 // One layout line per declarator (grouped `varying vec2 a, b;` works too),
                 // keyed by the base name so `v_X[4]` in one stage links with `v_X` (or
                 // `v_X[4]`) in the other. `varying vec2 v_TexCoord[4];` occupies one
@@ -9465,7 +9769,7 @@ fn upgrade_to_naga_glsl450(
                             l
                         });
                         out.push_str(&format!(
-                            "layout(location = {loc}) {qualifier} {ty} {segment};\n"
+                            "layout(location = {loc}) {interp_prefix}{qualifier} {ty} {segment};\n"
                         ));
                     }
                 }
@@ -10244,7 +10548,7 @@ mod compat_tests {
         let frag = "flat varying vec4 v_X;\nvarying vec3 v_Y;\ncentroid varying vec2 v_Z;\nvoid main() {}\n";
         let (v450, f450, _, _) = upgrade_to_naga_glsl450(vert, frag);
         assert!(
-            v450.contains("layout(location = 0) out vec4 v_X;"),
+            v450.contains("layout(location = 0) flat out vec4 v_X;"),
             "{v450}"
         );
         assert!(
@@ -10252,11 +10556,17 @@ mod compat_tests {
             "{v450}"
         );
         assert!(
-            v450.contains("layout(location = 2) out vec2 v_Z;"),
+            v450.contains("layout(location = 2) flat out vec2 v_Z;"),
             "{v450}"
         );
-        assert!(f450.contains("layout(location = 0) in vec4 v_X;"), "{f450}");
-        assert!(f450.contains("layout(location = 2) in vec2 v_Z;"), "{f450}");
+        assert!(
+            f450.contains("layout(location = 0) flat in vec4 v_X;"),
+            "{f450}"
+        );
+        assert!(
+            f450.contains("layout(location = 2) centroid in vec2 v_Z;"),
+            "{f450}"
+        );
         // Attribute locations advance by array length x matrix columns.
         let vert = "attribute mat4 a_M;\nattribute vec4 a_P;\nattribute vec4 a_Arr[4];\nattribute vec2 a_T;\nvoid main() {}\n";
         let (v450, _, _, _) = upgrade_to_naga_glsl450(vert, "void main() {}\n");
@@ -11750,5 +12060,65 @@ mod compat_tests {
             init_at > comment_end,
             "init inside trailing comment: {f450}"
         );
+    }
+
+    #[test]
+    fn round31_interp_qualifiers_segment_scans_and_modulo_comments() {
+        // (1) Interpolation qualifiers survive the 450 conversion.
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(
+            "noperspective varying vec2 v_N;\nsample varying float v_S;\nvoid main() {}\n",
+            "centroid varying vec2 v_N;\nvarying float v_S;\nvoid main() {}\n",
+        );
+        assert!(
+            v450.contains("layout(location = 0) noperspective out vec2 v_N;"),
+            "{v450}"
+        );
+        assert!(
+            v450.contains("layout(location = 1) sample out float v_S;"),
+            "{v450}"
+        );
+        assert!(
+            f450.contains("layout(location = 0) centroid in vec2 v_N;"),
+            "{f450}"
+        );
+        // (2) Wide texcoord declared after a same-line statement counts.
+        let out = apply_fragment_texcoord_compatibility(
+            "float g; varying vec4 v_TexCoord;\nvoid main() { vec4 c = v_TexCoord + CAST2(1.0); }\n",
+        );
+        assert!(out.contains("v_TexCoord.xy + CAST2("), "{out}");
+        // (3) Attribute after a same-line statement reflects a location.
+        let decls = attribute_declarations(
+            "attribute vec4 a_P;\nfloat g; attribute vec3 a_N;\nvoid m() {} attribute vec2 a_T;\nvoid main() {}\n",
+        );
+        assert_eq!(
+            decls,
+            vec![
+                (0, "vec4".to_string(), "a_P".to_string()),
+                (1, "vec3".to_string(), "a_N".to_string()),
+                (2, "vec2".to_string(), "a_T".to_string()),
+            ],
+            "{decls:?}"
+        );
+        // (3b) Wrapped same-line attribute joins its continuation.
+        let decls = attribute_declarations("float g; attribute vec4 a_P,\n a_T;\nvoid main() {}\n");
+        assert_eq!(decls.len(), 2, "{decls:?}");
+        assert_eq!(decls[1].2, "a_T", "{decls:?}");
+        // (4) A `%` inside a block comment, and a comment before the
+        // right operand, do not stop the modulo rewrite.
+        let out = rewrite_modulo_typed_dims(
+            "vec2 a = x /* % */ % y;",
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(out.contains("mod("), "commented % blocked rewrite: {out}");
+        assert!(out.contains("/* % */"), "comment lost: {out}");
+        let out = rewrite_modulo_typed_dims(
+            "vec2 a = x % /* note */ y;",
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(out.contains("mod("), "comment RHS blocked rewrite: {out}");
     }
 }

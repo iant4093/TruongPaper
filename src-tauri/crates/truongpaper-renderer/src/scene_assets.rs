@@ -927,5 +927,15 @@ mod tests {
         let out = parse_conditions(&v);
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].op, "le");
+        // Unnamed list-item objects are list entries too: both bounds
+        // keep (dedupe scope is the single item object, not the list).
+        let v = Value::parse(
+            r#"{"conditions":[{"x":{"op":"ge","value":1}},{"x":{"op":"le","value":5}}]}"#,
+        )
+        .unwrap();
+        let out = parse_conditions(&v);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].op, "ge");
+        assert_eq!(out[1].op, "le");
     }
 }

@@ -649,7 +649,16 @@ export function legacyAlbumsToMigrate(local: SavedAlbum[], backend: SavedAlbum[]
   const backendList = Array.isArray(backend) ? backend : [];
   const backendBySlug = new Map<string, SavedAlbum>();
   for (const a of backendList) {
-    if (a && typeof a.albumSlug === 'string') backendBySlug.set(a.albumSlug, a);
+    if (a && typeof a.albumSlug === 'string') {
+      backendBySlug.set(a.albumSlug, a);
+      // The backend canonicalizes slugs (lowercase etc.): a backend row
+      // stored under a non-canonical spelling must still be found by the
+      // legacy row's canonical slug (and vice versa below), or a
+      // `Cape-Horn` legacy record would re-migrate over the `cape-horn`
+      // backend row it already matches.
+      const canonical = parseCanonicalAlbumSlug(a.albumSlug);
+      if (canonical && !backendBySlug.has(canonical)) backendBySlug.set(canonical, a);
+    }
   }
   return localList.filter((a) => {
     if (!a || typeof a.albumSlug !== 'string') return false;
@@ -660,7 +669,9 @@ export function legacyAlbumsToMigrate(local: SavedAlbum[], backend: SavedAlbum[]
     // like a non-string slug instead (the migration then completes).
     const legacyDisplayName: unknown = (a as { displayName?: unknown }).displayName;
     if (legacyDisplayName !== undefined && legacyDisplayName !== null && typeof legacyDisplayName !== 'string') return false;
-    const backendAlbum = backendBySlug.get(a.albumSlug);
+    const canonicalLocal = parseCanonicalAlbumSlug(a.albumSlug);
+    const backendAlbum = backendBySlug.get(a.albumSlug)
+      ?? (canonicalLocal ? backendBySlug.get(canonicalLocal) : undefined);
     if (!backendAlbum) return true;
     return a.isEnabled === false && backendAlbum.isEnabled !== false;
   });
@@ -1100,13 +1111,68 @@ export const useAppStore = create<AppState>((set, get) => {
    *  snapshot fetch started and skip resurrecting/overwriting those
    *  entries. The post-invoke stamp is kept as well (returned slug). */
   let albumMutationSeq = 0;
+  /** STARTED stamps: set at action start (and again post-invoke). Protect an
+   *  in-flight user op from a racing migration, but a failed-before-commit
+   *  op CLEARS its started stamp (see `clearAlbumMutationStart`), so a
+   *  started stamp alone must never permanently skip a legacy album. */
   const albumMutationSeqBySlug = new Map<string, number>();
-  const noteAlbumMutation = (albumSlug: string): void => {
+  /** COMMITTED stamps: set only after the backend invoke succeeds. The
+   *  migration's PERMANENT skip keys on these — a committed user op owns
+   *  the slug's backend state; a started-but-failed op owns nothing. */
+  const albumCommittedSeqBySlug = new Map<string, number>();
+  /** Remove START stamps (same seq domain as started stamps): lets a
+   *  migration add tell whether a user REMOVE landed during its flight —
+   *  started or committed — so it can re-remove instead of resurrecting. */
+  const albumRemoveSeqBySlug = new Map<string, number>();
+  const albumSlugStampKeys = (albumSlug: string): string[] => {
+    if (typeof albumSlug !== 'string' || !albumSlug) return [];
+    const canonical = parseCanonicalAlbumSlug(albumSlug);
+    return canonical && canonical !== albumSlug ? [albumSlug, canonical] : [albumSlug];
+  };
+  const noteAlbumMutation = (albumSlug: string, isRemove = false): number => {
+    if (typeof albumSlug !== 'string' || !albumSlug) return 0;
+    albumMutationSeq += 1;
+    for (const key of albumSlugStampKeys(albumSlug)) {
+      albumMutationSeqBySlug.set(key, albumMutationSeq);
+      if (isRemove) albumRemoveSeqBySlug.set(key, albumMutationSeq);
+    }
+    return albumMutationSeq;
+  };
+  const noteAlbumCommitted = (albumSlug: string): void => {
     if (typeof albumSlug !== 'string' || !albumSlug) return;
     albumMutationSeq += 1;
-    albumMutationSeqBySlug.set(albumSlug, albumMutationSeq);
-    const canonical = parseCanonicalAlbumSlug(albumSlug);
-    if (canonical && canonical !== albumSlug) albumMutationSeqBySlug.set(canonical, albumMutationSeq);
+    for (const key of albumSlugStampKeys(albumSlug)) albumCommittedSeqBySlug.set(key, albumMutationSeq);
+  };
+  /** Pre-start stamp snapshot for `clearAlbumMutationStart`: the started/
+   *  remove values each stamp key held before this op stamped them. */
+  const snapshotAlbumStamps = (albumSlug: string): { started: Map<string, number | undefined>; remove: Map<string, number | undefined> } => {
+    const started = new Map<string, number | undefined>();
+    const remove = new Map<string, number | undefined>();
+    for (const key of albumSlugStampKeys(albumSlug)) {
+      started.set(key, albumMutationSeqBySlug.get(key));
+      remove.set(key, albumRemoveSeqBySlug.get(key));
+    }
+    return { started, remove };
+  };
+  /** Undo a failed-before-commit op's START stamp: restore each key this
+   *  op stamped to its pre-start value, but only while the map still holds
+   *  THIS op's seq (a newer concurrent op's stamp must survive). */
+  const clearAlbumMutationStart = (
+    albumSlug: string,
+    startedSeq: number,
+    previous: { started: Map<string, number | undefined>; remove: Map<string, number | undefined> },
+  ): void => {
+    if (!startedSeq) return;
+    for (const key of albumSlugStampKeys(albumSlug)) {
+      if (albumMutationSeqBySlug.get(key) === startedSeq) {
+        const prev = previous.started.get(key);
+        if (prev === undefined) albumMutationSeqBySlug.delete(key); else albumMutationSeqBySlug.set(key, prev);
+      }
+      if (albumRemoveSeqBySlug.get(key) === startedSeq) {
+        const prevRemove = previous.remove.get(key);
+        if (prevRemove === undefined) albumRemoveSeqBySlug.delete(key); else albumRemoveSeqBySlug.set(key, prevRemove);
+      }
+    }
   };
   /** Policy-event epoch: bumped per `policy://state-changed`, tracked per monitor so a
    *  snapshot landing can tell events newer than itself (kept) from older ones. */
@@ -1448,12 +1514,12 @@ export const useAppStore = create<AppState>((set, get) => {
    *  migration-start baseline and the loop misses it (re-adding a removed
    *  album / toggling off a user's toggle). Falls back to a start-of-run
    *  capture only for a caller with no snapshot read to pair with. */
-  const migrateLegacyLists = (backendAlbums: SavedAlbum[], mutationSeqBaseline?: Map<string, number>): Promise<void> => {
+  const migrateLegacyLists = (backendAlbums: SavedAlbum[], mutationSeqBaseline?: Map<string, number>, committedSeqBaseline?: Map<string, number>): Promise<void> => {
     if (migrating) return migrating;
-    migrating = runMigration(backendAlbums, mutationSeqBaseline).finally(() => { migrating = null; });
+    migrating = runMigration(backendAlbums, mutationSeqBaseline, committedSeqBaseline).finally(() => { migrating = null; });
     return migrating;
   };
-  const runMigration = async (backendAlbums: SavedAlbum[], mutationSeqBaseline?: Map<string, number>) => {
+  const runMigration = async (backendAlbums: SavedAlbum[], mutationSeqBaseline?: Map<string, number>, committedSeqBaseline?: Map<string, number>) => {
     if (readJson<boolean>(MIGRATED_KEY, false)) return;
     try {
       // Validate the stored payload: `readJson` returns whatever JSON was
@@ -1472,34 +1538,58 @@ export const useAppStore = create<AppState>((set, get) => {
       // that load flight — already backend-committed by migration start —
       // is > baseline here and owns its slug.
       const mutationSeqBySlugAtMigrationStart = mutationSeqBaseline ?? new Map(albumMutationSeqBySlug);
-      const albumMutatedDuringMigration = (slug: string): boolean => {
+      const committedSeqBySlugAtMigrationStart = committedSeqBaseline ?? new Map(albumCommittedSeqBySlug);
+      const stampKeysForSlug = (slug: string): string[] => {
         const canonical = parseCanonicalAlbumSlug(slug);
-        const keys = canonical && canonical !== slug ? [slug, canonical] : [slug];
-        return keys.some(
+        return canonical && canonical !== slug ? [slug, canonical] : [slug];
+      };
+      // STARTED > baseline: a user op is (or was) in flight for this slug —
+      // skip while in flight, recheck at the end (committed → user owns;
+      // failed-and-cleared → migrate now; still in flight → retry next launch).
+      const albumStartedDuringMigration = (slug: string): boolean =>
+        stampKeysForSlug(slug).some(
           (k) => (albumMutationSeqBySlug.get(k) ?? 0) > (mutationSeqBySlugAtMigrationStart.get(k) ?? 0),
         );
-      };
+      // COMMITTED > baseline: a user op actually landed backend-side — the
+      // only stamp that permanently skips a legacy album (its backend state
+      // already reflects the user's intent, so the legacy key may go).
+      const albumCommittedDuringMigration = (slug: string): boolean =>
+        stampKeysForSlug(slug).some(
+          (k) => (albumCommittedSeqBySlug.get(k) ?? 0) > (committedSeqBySlugAtMigrationStart.get(k) ?? 0),
+        );
+      const albumMutatedDuringMigration = (slug: string): boolean =>
+        albumStartedDuringMigration(slug) || albumCommittedDuringMigration(slug);
       let failed = false;
-      for (const album of legacy) {
-        // An unparseable legacy slug will NEVER succeed (the backend rejects
-        // it before any network/limiter spend with "Invalid album URL or
-        // slug"): drop the entry as migrated-skip instead of marking the
-        // migration failed — otherwise MIGRATED_KEY is never written, the
-        // legacy keys are never removed, and every launch re-runs the
-        // doomed `photo_add_album` network+limiter attempt forever.
-        // Retryable failures (offline/budget) still set `failed` below.
-        if (typeof album.albumSlug !== 'string' || parseCanonicalAlbumSlug(album.albumSlug) === null) continue;
-        // Defense in depth (see `legacyAlbumsToMigrate`): a present non-string
-        // displayName is a permanent rejection, never a retryable failure —
-        // skip it as migrated-skip so the flag can still be written.
-        const migrationDisplayName: unknown = (album as { displayName?: unknown }).displayName;
-        if (migrationDisplayName !== undefined && migrationDisplayName !== null && typeof migrationDisplayName !== 'string') continue;
-        // A user add/toggle/remove for this slug landed after migration
-        // started (e.g. while an earlier album's invoke was in flight): the
-        // user's op owns the slug now, so skip the migration add entirely.
-        if (albumMutatedDuringMigration(album.albumSlug)) continue;
+      // Slugs skipped only because a user op was IN FLIGHT (started stamp,
+      // not yet committed): rechecked after the main loop — committed by
+      // then → user owns the slug (permanent skip); failed-and-cleared →
+      // migrate now; still in flight → `failed` (retry next launch, legacy
+      // keys kept). A started stamp alone must never reach the flag/key
+      // deletion below as a silent skip: a failed-before-commit op would
+      // otherwise lose a never-migrated album for good.
+      const deferredAlbums: SavedAlbum[] = [];
+      const migrateOneAlbum = async (album: SavedAlbum): Promise<void> => {
+        const removeSeqAtAddStart = new Map(
+          stampKeysForSlug(album.albumSlug).map((k) => [k, albumRemoveSeqBySlug.get(k) ?? 0] as const),
+        );
         try {
           await invoke<SavedAlbum>('photo_add_album', { urlOrSlug: album.albumSlug, displayName: album.displayName });
+          // Recheck after the add too: a user REMOVE started/committed while
+          // THIS add was in flight must not be undone by the add landing
+          // after it — remove the just-migrated album again so the user's
+          // removal stands. (A remove that failed-and-cleared its stamp
+          // before this recheck does not trigger it.)
+          const removedDuringAdd = stampKeysForSlug(album.albumSlug).some(
+            (k) => (albumRemoveSeqBySlug.get(k) ?? 0) > (removeSeqAtAddStart.get(k) ?? 0),
+          );
+          if (removedDuringAdd) {
+            try {
+              await get().removeAlbum(album.albumSlug);
+            } catch {
+              failed = true;
+            }
+            return;
+          }
           // Recheck before the disable toggle too: a user toggle/remove
           // landing while THIS add was in flight must not be overwritten by
           // the migration's legacy `isEnabled: false`.
@@ -1525,10 +1615,64 @@ export const useAppStore = create<AppState>((set, get) => {
             ? message === `Album '${canonicalSlug}' not found or has no public photos`
             : /^Album '[^']+' not found or has no public photos$/.test(message);
           const invalidSlug = message === 'Invalid album URL or slug' || message === 'Invalid album slug';
-          if (!albumGone && !invalidSlug) failed = true; // offline, budget, or transient endpoint: try next launch
+          // "is not saved" after a user remove (mutation seq advanced during
+          // migration): the slug was intentionally removed, so dropping the
+          // legacy entry is permanent — NOT a retryable failure that would
+          // resurrect it on the next launch. Without the remove evidence,
+          // "is not saved" stays retryable like any other failure.
+          const albumNotSaved = canonicalSlug !== null
+            ? message === `Album '${canonicalSlug}' is not saved`
+            : /^Album '[^']+' is not saved$/.test(message);
+          const notSavedAfterRemove = albumNotSaved && albumMutatedDuringMigration(album.albumSlug);
+          if (!albumGone && !invalidSlug && !notSavedAfterRemove) failed = true; // offline, budget, or transient endpoint: try next launch
         }
+      };
+      for (const album of legacy) {
+        // An unparseable legacy slug will NEVER succeed (the backend rejects
+        // it before any network/limiter spend with "Invalid album URL or
+        // slug"): drop the entry as migrated-skip instead of marking the
+        // migration failed — otherwise MIGRATED_KEY is never written, the
+        // legacy keys are never removed, and every launch re-runs the
+        // doomed `photo_add_album` network+limiter attempt forever.
+        // Retryable failures (offline/budget) still set `failed` below.
+        if (typeof album.albumSlug !== 'string' || parseCanonicalAlbumSlug(album.albumSlug) === null) continue;
+        // Defense in depth (see `legacyAlbumsToMigrate`): a present non-string
+        // displayName is a permanent rejection, never a retryable failure —
+        // skip it as migrated-skip so the flag can still be written.
+        const migrationDisplayName: unknown = (album as { displayName?: unknown }).displayName;
+        if (migrationDisplayName !== undefined && migrationDisplayName !== null && typeof migrationDisplayName !== 'string') continue;
+        // A user add/toggle/remove for this slug COMMITTED after the
+        // snapshot baseline (e.g. while an earlier album's invoke was in
+        // flight): the user's op owns the slug now — permanent skip, the
+        // legacy key may go with the rest.
+        if (albumCommittedDuringMigration(album.albumSlug)) continue;
+        // STARTED but not committed: a user op is in flight for this slug.
+        // Defer and recheck after the loop instead of skipping permanently.
+        if (albumStartedDuringMigration(album.albumSlug)) {
+          deferredAlbums.push(album);
+          continue;
+        }
+        await migrateOneAlbum(album);
       }
-      if (failed) return;
+      for (const album of deferredAlbums) {
+        if (albumCommittedDuringMigration(album.albumSlug)) continue;
+        if (albumStartedDuringMigration(album.albumSlug)) {
+          // Still in flight at the end: retry next launch with keys intact
+          // rather than dropping a never-migrated album.
+          failed = true;
+          continue;
+        }
+        // The in-flight op failed before commit and cleared its started
+        // stamp: nothing owns this slug, so migrate it now.
+        await migrateOneAlbum(album);
+      }
+      // Only a fully-accounted migration writes the flag and deletes the
+      // legacy keys: every slug above either migrated, hit a permanent
+      // shape, or was permanently skipped by a COMMITTED user op. On
+      // failure the flag/keys stay for the next launch — but the reload
+      // below still lands (best-effort) so albums migrated before the
+      // failure show up now instead of at some later load.
+      if (!failed) {
       writeJson(MIGRATED_KEY, true);
       // Presets need no import: older builds saved each one through `wallpaper_save_preset`
       // (the backend table) and only mirrored it into localStorage, so the key is a stale copy.
@@ -1538,6 +1682,10 @@ export const useAppStore = create<AppState>((set, get) => {
           localStorage.removeItem(LEGACY_PRESETS_KEY);
         }
       } catch { /* storage unavailable */ }
+      }
+      // Best-effort reload landing (also on the retryable-failure path):
+      // albums migrated earlier in this run land in `savedAlbums` now.
+      try {
       if (legacy.length > 0) {
         // Guarded landing like `loadAll`'s albums slice: capture `albumsSeq` at
         // fetch start and never land the snapshot over an add/toggle/remove
@@ -1614,6 +1762,7 @@ export const useAppStore = create<AppState>((set, get) => {
           setSavedAlbums(mergedAlbums);
         }
       }
+      } catch { /* best-effort reload: a landing failure must not fail (or un-fail) the migration */ }
     } catch {
       // Any other migration error (a payload/argument shape the guards above
       // did not absorb) must never surface as the unhandled rejection of the
@@ -1720,6 +1869,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // then > baseline and the migration loop skips that slug, instead of
       // the op already sitting inside a migration-start baseline (missed).
       const albumMutationSeqBySlugAtLoadStart = new Map(albumMutationSeqBySlug);
+      const albumCommittedSeqBySlugAtLoadStart = new Map(albumCommittedSeqBySlug);
       const startPresetsSeq = presetsSeq;
       const startPolicySeq = policyEventSeq;
       const startDiagnosticsSeq = diagnosticsArrivalSeq;
@@ -1937,7 +2087,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // Monitor-removal / supersede landing (same rule as the light path):
       // evict a trust occupant this landing orphaned and promote the queue.
       promoteQueuedUntrustedApplication();
-      if (savedAlbums) void migrateLegacyLists(savedAlbums, albumMutationSeqBySlugAtLoadStart);
+      if (savedAlbums) void migrateLegacyLists(savedAlbums, albumMutationSeqBySlugAtLoadStart, albumCommittedSeqBySlugAtLoadStart);
   };
 
   /**
@@ -1947,11 +2097,15 @@ export const useAppStore = create<AppState>((set, get) => {
    * settles empty (confirm success/failure without restore, dismiss, delete scrub).
    */
   /** Whether a slot occupant no longer owns its prompt: superseded by a
-   *  newer apply for its monitor (seq mismatch), or its monitor is gone
-   *  from the live list. Such occupants are evicted (never promoted over,
+   *  newer apply for its monitor (seq mismatch), its wallpaper is delete-
+   *  tombstoned (an uncertain failed delete keeps the tombstone; the dead
+   *  occupant must not block the queue — promotion already skips tombstoned
+   *  heads), or its monitor is gone from the live list. Such occupants are
+   *  evicted (never promoted over,
    *  never queued behind) at every slot-freeing point. */
   const pendingOccupantStaleOrGone = (occupant: PendingUntrustedApplication): boolean =>
     (occupant.applySeq !== undefined && applySeqByMonitor.get(occupant.monitorId) !== occupant.applySeq)
+    || deletedWallpaperTombstones.has(occupant.wallpaperId)
     || !get().monitors.some((m) => m.monitorId === occupant.monitorId);
 
   const promoteQueuedUntrustedApplication = (): void => {
@@ -2878,9 +3032,21 @@ export const useAppStore = create<AppState>((set, get) => {
       // add before its invoke resolves back here, so a migration recheck
       // during the flight must already see this slug as user-owned. The
       // post-invoke stamp below additionally covers the returned slug.
-      noteAlbumMutation(urlOrSlug);
-      const album = await invoke<SavedAlbum>('photo_add_album', { urlOrSlug, displayName });
+      const stampsBeforeStart = snapshotAlbumStamps(urlOrSlug);
+      const startedSeq = noteAlbumMutation(urlOrSlug);
+      let album: SavedAlbum;
+      try {
+        album = await invoke<SavedAlbum>('photo_add_album', { urlOrSlug, displayName });
+      } catch (error) {
+        // Failed before commit: clear the START stamp so the migration does
+        // not permanently skip a never-added legacy album (the commit stamp
+        // below is only ever set on success).
+        clearAlbumMutationStart(urlOrSlug, startedSeq, stampsBeforeStart);
+        throw error;
+      }
       noteAlbumMutation(album.albumSlug);
+      noteAlbumCommitted(urlOrSlug);
+      if (album.albumSlug !== urlOrSlug) noteAlbumCommitted(album.albumSlug);
       setSavedAlbums(upsertSavedAlbum(get().savedAlbums, album));
       return album;
     },
@@ -2891,9 +3057,16 @@ export const useAppStore = create<AppState>((set, get) => {
       // work after committing), so a migration post-add recheck during the
       // flight must already see this slug as user-owned — otherwise the
       // migration toggles it back over the user's committed op.
+      const stampsBeforeStart = snapshotAlbumStamps(albumSlug);
+      const startedSeq = noteAlbumMutation(albumSlug);
+      try {
+        await invoke('photo_toggle_album', { albumSlug, enabled });
+      } catch (error) {
+        clearAlbumMutationStart(albumSlug, startedSeq, stampsBeforeStart);
+        throw error;
+      }
       noteAlbumMutation(albumSlug);
-      await invoke('photo_toggle_album', { albumSlug, enabled });
-      noteAlbumMutation(albumSlug);
+      noteAlbumCommitted(albumSlug);
       // The backend canonicalizes the slug (URL/case/whitespace spellings all
       // resolve to the canonical row), so match local rows by canonical slug
       // too — an exact-only match would leave the canonical row's `isEnabled`
@@ -2919,9 +3092,16 @@ export const useAppStore = create<AppState>((set, get) => {
       // removal before this invoke resolves, so a migration recheck during
       // the flight must already see this slug as user-owned — otherwise
       // the migration resurrects the album on the next launch.
-      noteAlbumMutation(albumSlug);
-      await invoke('photo_remove_album', { albumSlug });
-      noteAlbumMutation(albumSlug);
+      const stampsBeforeStart = snapshotAlbumStamps(albumSlug);
+      const startedSeq = noteAlbumMutation(albumSlug, true);
+      try {
+        await invoke('photo_remove_album', { albumSlug });
+      } catch (error) {
+        clearAlbumMutationStart(albumSlug, startedSeq, stampsBeforeStart);
+        throw error;
+      }
+      noteAlbumMutation(albumSlug, true);
+      noteAlbumCommitted(albumSlug);
       // Canonical-slug match like `toggleAlbum`: the backend removes the
       // canonical row for any URL/case/whitespace spelling, so an exact-only
       // local filter would leave a ghost card behind.
@@ -4254,10 +4434,41 @@ export const useAppStore = create<AppState>((set, get) => {
               set({ settings: guardedSettings });
             }
           } catch {
-            // Both calls failed: publish the last CONFIRMED settings, not this
-            // write's (possibly unconfirmed) predecessor optimistic value.
-            const rollbackSettings = confirmedSettings ?? before;
-            if (seq === settingsSeq && rollbackSettings) { settingsLandedSeq += 1; set({ settings: rollbackSettings }); }
+            if (updateLanded) {
+              // The backend accepted `settings_update` (persisted Ok is
+              // authoritative) and only BOTH verification reads failed:
+              // never throw as-if-failed and never rollback-publish the
+              // pre-write state over a landed write. Resolve with the
+              // intended CANONICAL value noted confirmed instead — the
+              // same canonicalization the re-read match above compares
+              // against, applied over the last confirmed base.
+              rollbackShowsIntended = true;
+              const intendedBase = confirmedSettings ?? before;
+              if (intendedBase) {
+                const intendedSettings: AppSettings = { ...intendedBase };
+                for (const [key, intended] of Object.entries(partial)) {
+                  if (intended === undefined) continue;
+                  (intendedSettings as unknown as Record<string, unknown>)[key] = canonicalizeSettingsPatchValue(key, intended);
+                }
+                // A cache-limit landing during this write predates the base
+                // snapshot: merge the latest confirmed limit when this
+                // write did not itself patch that field.
+                const guardedIntended = (partial as Record<string, unknown>).maxPhotoCacheBytes === undefined
+                  && settingsCacheLandedSeq !== cacheLandedAtWriteStart
+                  ? withLatestCacheLimit(intendedSettings) : intendedSettings;
+                noteConfirmedSettings(seq, guardedIntended);
+                settingsWriteConfirmedSeq = Math.max(settingsWriteConfirmedSeq, seq);
+                if (seq === settingsSeq) {
+                  settingsLandedSeq += 1;
+                  set({ settings: guardedIntended });
+                }
+              }
+            } else {
+              // Both calls failed: publish the last CONFIRMED settings, not this
+              // write's (possibly unconfirmed) predecessor optimistic value.
+              const rollbackSettings = confirmedSettings ?? before;
+              if (seq === settingsSeq && rollbackSettings) { settingsLandedSeq += 1; set({ settings: rollbackSettings }); }
+            }
           }
         }
         if (rollbackShowsIntended) return;

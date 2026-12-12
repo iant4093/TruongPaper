@@ -413,18 +413,33 @@ describe('store → invoke() contract', () => {
         fingerprint: 'fp-generic-92e', expectedFingerprint: 'fp-generic-92e',
       } as never,
     });
+    let failTrust = true;
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'application_is_trusted') return false;
-      if (cmd === 'application_set_trusted') throw new Error('trust backend generic refusal');
+      if (cmd === 'application_is_trusted') return !failTrust;
+      if (cmd === 'application_set_trusted') {
+        if (failTrust) throw new Error('trust backend generic refusal');
+        return null;
+      }
       return responses[cmd] ?? null;
     });
     await expect(useAppStore.getState().confirmApplicationTrust(appId)).rejects.toThrow('trust backend generic refusal');
     expect(calls()).toContainEqual(['application_set_trusted', { wallpaperId: appId, expectedFingerprint: 'fp-generic-92e' }]);
     // Restored (not cleared, not refreshed): the user can retry the prompt.
+    // Round-31 #3: pin the WHOLE parked shape — including the replay
+    // `source` — not just an id/fingerprint subset (a restore that dropped
+    // or rebuilt the source would pass toMatchObject but retry wrong).
     expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
       wallpaperId: appId, monitorId: 'M1', fingerprint: 'fp-generic-92e', expectedFingerprint: 'fp-generic-92e',
     });
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appId });
+    expect(useAppStore.getState().pendingUntrustedApplication?.probeParked).toBeUndefined(); // hand-seeded park, not a probe park
     expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+    // Retry the restored prompt with the backend now accepting: trust is
+    // recorded and the parked source replays onto its monitor.
+    failTrust = false;
+    await useAppStore.getState().confirmApplicationTrust(appId);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(calls()).toContainEqual(['monitor_apply_wallpaper', { monitorId: 'M1', source: { kind: 'workshop', wallpaperId: appId } }]);
   });
 
   it('round-30 #17 generic failure with a SEQ-PRESENT park (real applyMonitorSource park): restore carries the parked applySeq', async () => {
@@ -440,11 +455,16 @@ describe('store → invoke() contract', () => {
       wallpapers: [], // locally unknown: probe-park path
     });
     let trusted = false;
+    let failTrust = true;
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'library_list_wallpapers') return [];
       if (cmd === 'application_fingerprint') return 'fp-seq-generic-30';
       if (cmd === 'application_is_trusted') return trusted;
-      if (cmd === 'application_set_trusted') throw new Error('trust backend generic refusal (seq-present)');
+      if (cmd === 'application_set_trusted') {
+        if (failTrust) throw new Error('trust backend generic refusal (seq-present)');
+        trusted = true;
+        return null;
+      }
       if (cmd === 'monitors_list') return [{ monitorId, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
       return responses[cmd] ?? null;
     });
@@ -461,7 +481,20 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
       wallpaperId: appId, monitorId, fingerprint: 'fp-seq-generic-30', expectedFingerprint: 'fp-seq-generic-30', applySeq: parkedSeq,
     });
+    // Round-31 #3: the WHOLE parked shape survives the restore — replay
+    // `source` and the probe-park marker (this park came from the probe
+    // path for a locally-unknown wallpaper), not just the id/fingerprint
+    // subset a rebuilt pending would also satisfy.
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appId });
+    expect(useAppStore.getState().pendingUntrustedApplication?.probeParked).toBe(true);
     expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+    // Retry the restored prompt with the backend now accepting: trust is
+    // recorded bound to the SAME fingerprint and the parked apply replays.
+    failTrust = false;
+    await useAppStore.getState().confirmApplicationTrust(appId);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(calls()).toContainEqual(['application_set_trusted', { wallpaperId: appId, expectedFingerprint: 'fp-seq-generic-30' }]);
+    expect(calls()).toContainEqual(['monitor_apply_wallpaper', { monitorId, source: { kind: 'workshop', wallpaperId: appId } }]);
   });
 
   it('confirmApplicationTrust SUPERSEDED mid-confirm cancels BEFORE recording trust (no application_set_trusted, no restore, no replay)', async () => {
@@ -619,6 +652,103 @@ describe('store → invoke() contract', () => {
     // The action's own command first, then the photo-status refresh that
     // brings the queue/history/cache counters back in sync.
     expect(calls()).toEqual([[cmd, expectedArgs], ['photo_get_status', undefined]]);
+  });
+
+  it('round-31 #28: toggleAlbum flips the CANONICAL row for a non-canonical (URL) spelling and refreshes photo status', async () => {
+    const cape = { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 1 };
+    const bald = { albumSlug: 'bald-mountain-11-1', displayName: 'Bald Mountain', albumUrl: '', isEnabled: true, addedAt: 2 };
+    useAppStore.setState({ savedAlbums: [cape, bald] as never, photoStatus: status as never });
+    // Sentinel status: historyCount only changes if the post-toggle
+    // photo_get_status refresh actually lands.
+    responses.photo_get_status = { ...status, historyCount: 777 };
+    const urlSpelling = 'https://iantruongphotography.com/album/CAPE-HORN-11-7/';
+    await useAppStore.getState().toggleAlbum(urlSpelling, false);
+    // The invoke carries the caller's spelling verbatim (the backend
+    // canonicalizes), but the LOCAL flip must match by canonical slug.
+    expect(calls()[0]).toEqual(['photo_toggle_album', { albumSlug: urlSpelling, enabled: false }]);
+    const albums = useAppStore.getState().savedAlbums;
+    expect(albums.find((a) => a.albumSlug === 'cape-horn-11-7')?.isEnabled).toBe(false);
+    expect(albums.find((a) => a.albumSlug === 'bald-mountain-11-1')?.isEnabled).toBe(true);
+    // Status refreshed after the toggle (not just the invoke).
+    expect(calls().map(([cmd]) => cmd)).toEqual(['photo_toggle_album', 'photo_get_status']);
+    expect(useAppStore.getState().photoStatus?.historyCount).toBe(777);
+  });
+
+  it('round-31 #29: setCacheLimit success mirrors the limit into local settings + refreshes status (in order)', async () => {
+    const MB = 1024 * 1024;
+    useAppStore.setState({
+      settings: { maxPhotoCacheBytes: 100 * MB, transitionType: 'crossfade' } as never,
+      photoStatus: status as never,
+    });
+    responses.photo_get_status = { ...status, maxCacheBytes: 200 * MB, historyCount: 9 };
+    await useAppStore.getState().setCacheLimit(200 * MB);
+    expect(calls()).toEqual([
+      ['photo_set_cache_limit', { maxBytes: 200 * MB }],
+      ['photo_get_status', undefined],
+    ]);
+    // Mirror landed locally (other settings fields untouched) …
+    expect(useAppStore.getState().settings?.maxPhotoCacheBytes).toBe(200 * MB);
+    expect(useAppStore.getState().settings?.transitionType).toBe('crossfade');
+    // …and the status refresh landed the backend counters.
+    expect(useAppStore.getState().photoStatus?.maxCacheBytes).toBe(200 * MB);
+    expect(useAppStore.getState().photoStatus?.historyCount).toBe(9);
+  });
+
+  it('round-31 #29: setCacheLimit error converges settings+status from the backend, then surfaces the ORIGINAL error', async () => {
+    const MB = 1024 * 1024;
+    useAppStore.setState({
+      settings: { maxPhotoCacheBytes: 100 * MB, transitionType: 'crossfade' } as never,
+      photoStatus: status as never,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_set_cache_limit') throw new Error('eviction exploded');
+      if (cmd === 'photo_get_status') return { ...status, maxCacheBytes: 300 * MB, historyCount: 5 };
+      if (cmd === 'settings_get') return { maxPhotoCacheBytes: 300 * MB, transitionType: 'crossfade' };
+      return responses[cmd] ?? null;
+    });
+    // The backend commits the limit BEFORE the failing eviction step, so
+    // the error must still surface — never swallowed into a false success.
+    await expect(useAppStore.getState().setCacheLimit(300 * MB)).rejects.toThrow('eviction exploded');
+    // Converge order: status refresh first, then the settings re-read.
+    expect(calls().map(([cmd]) => cmd)).toEqual(['photo_set_cache_limit', 'photo_get_status', 'settings_get']);
+    expect(useAppStore.getState().settings?.maxPhotoCacheBytes).toBe(300 * MB);
+    expect(useAppStore.getState().photoStatus?.maxCacheBytes).toBe(300 * MB);
+    expect(useAppStore.getState().photoStatus?.historyCount).toBe(5);
+  });
+
+  it('round-31 #29: concurrent setCacheLimit calls serialize backend invokes in call order (second waits for first)', async () => {
+    const MB = 1024 * 1024;
+    useAppStore.setState({
+      settings: { maxPhotoCacheBytes: 100 * MB, transitionType: 'crossfade' } as never,
+      photoStatus: status as never,
+    });
+    const backendOrder: number[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'photo_set_cache_limit') {
+        backendOrder.push((args as { maxBytes: number }).maxBytes);
+        if (backendOrder.length === 1) await firstGate;
+        return null;
+      }
+      return responses[cmd] ?? null;
+    });
+    const first = useAppStore.getState().setCacheLimit(200 * MB);
+    const second = useAppStore.getState().setCacheLimit(400 * MB);
+    await vi.waitFor(() => expect(backendOrder).toEqual([200 * MB]));
+    // Let microtasks/macrotasks run: the second invoke must still be
+    // serialized behind the gated first call (an unserialized second call
+    // would have recorded 400MB by now).
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(backendOrder).toEqual([200 * MB]);
+    releaseFirst();
+    await Promise.all([first, second]);
+    expect(backendOrder).toEqual([200 * MB, 400 * MB]);
+    // Each call's mirror+refresh completed before the next invoke started.
+    expect(calls().filter(([cmd]) => cmd === 'photo_set_cache_limit' || cmd === 'photo_get_status').map(([cmd, args]) =>
+      cmd === 'photo_set_cache_limit' ? (args as { maxBytes: number }).maxBytes : 'status'))
+      .toEqual([200 * MB, 'status', 400 * MB, 'status']);
+    expect(useAppStore.getState().settings?.maxPhotoCacheBytes).toBe(400 * MB);
   });
 
   it('best-effort refresh failure: photo_get_status rejecting AFTER a landed mutation does not reject the rotate wrapper (and rotate never re-executes)', async () => {
@@ -822,10 +952,15 @@ describe('store → invoke() contract', () => {
     const applying = useAppStore.getState().applyPreset('workshop:1', 'p1');
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'wallpaper_apply_preset')).toBe(true));
     // A slider write scheduled while the preset invoke is in flight is AFTER
-    // the drain: its optimistic local values must survive the preset landing
-    // (fields it touches keep the newer local value, untouched fields take
-    // the preset's), for BOTH the property and the adjustments blobs.
-    const localAdjustments = { ...presetAdjustments, volume: 0.11, brightness: 0.9 };
+    // the drain: its optimistic local values must survive the preset landing.
+    // Properties merge PER KEY (the touched rain_speed stays local, the
+    // untouched `other` takes the preset's), but adjustments merge
+    // WHOLE-OBJECT: the local adjustments object wins wholesale over the
+    // preset's — including `contrast`, which differs from the preset's (2.5
+    // vs 1) even though volume/brightness are the fields the write "touches".
+    // A field-wise-from-preset adjustments merge would land contrast=1 and
+    // fail the toEqual below (round-31 #1).
+    const localAdjustments = { ...presetAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5 };
     const propWrite = useAppStore.getState().updateWallpaperProperty('workshop:1', 'rain_speed', 9.9);
     const adjWrite = useAppStore.getState().updateWallpaperAdjustments('workshop:1', localAdjustments as never);
     releaseApply();
@@ -858,7 +993,7 @@ describe('store → invoke() contract', () => {
     // preset invoke is still gated. Preservation must key off the schedule
     // generation, not liveness: a pending-only check would let the preset
     // landing clobber these settled values.
-    const localAdjustments = { ...presetAdjustments, volume: 0.11, brightness: 0.9 };
+    const localAdjustments = { ...presetAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5 };
     await useAppStore.getState().updateWallpaperProperty('workshop:1', 'rain_speed', 9.9);
     await useAppStore.getState().updateWallpaperAdjustments('workshop:1', localAdjustments as never);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_property')).toBe(true);
@@ -2119,6 +2254,10 @@ describe('error cards, diagnostics and downloads', () => {
       }
       return responses[cmd] ?? null;
     });
+    // Round-31 #4: clear stale calls first (round-29 pattern) so the
+    // waitFor below can only pass on THIS gated fetch, never a leftover
+    // library_list call from listener init earlier in the test.
+    invokeMock.mockClear();
     const loading = useAppStore.getState().refreshAll({ light: true });
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_list_wallpapers')).toBe(true));
     // During the flight: a FRESH diagnostics arrival for the pre-existing
@@ -2163,6 +2302,7 @@ describe('error cards, diagnostics and downloads', () => {
       }
       return responses[cmd] ?? null;
     });
+    invokeMock.mockClear(); // round-31 #4: only THIS gated fetch may satisfy the waitFor
     const loading = useAppStore.getState().refreshAll();
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_list_wallpapers')).toBe(true));
     const diagnostics = listeners.get('wallpaper://diagnostics')!;
@@ -3524,12 +3664,14 @@ describe('round-9 landing/tombstone race pins', () => {
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_import_local')).toBe(true));
     // A debounced property + adjustments edit lands locally while the
     // re-import flight is pending (its optimistic values are not yet sent).
-    const localAdjustments = { ...importedAdjustments, volume: 0.11, brightness: 0.9 };
+    const localAdjustments = { ...importedAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5 };
     const propWrite = useAppStore.getState().updateWallpaperProperty(id, 'rain_speed', 9.9);
     const adjWrite = useAppStore.getState().updateWallpaperAdjustments(id, localAdjustments as never);
     // The re-import snapshot carries stale values for BOTH touched fields:
-    // the pending local edits must win the merge, untouched fields take
-    // the imported snapshot's.
+    // properties merge PER KEY (rain_speed stays local, `other` takes the
+    // snapshot's), while adjustments merge WHOLE-OBJECT — the local object
+    // wins wholesale, including contrast (2.5 local vs 1 imported), which a
+    // field-wise-from-imported merge would overwrite (round-31 #2).
     releaseImport({ wallpaperId: id, title: 'clip', userProperties: { rain_speed: 2.5, other: 'imported-other' }, adjustments: importedAdjustments });
     await importing;
     const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id)!;
@@ -3562,13 +3704,15 @@ describe('round-9 landing/tombstone race pins', () => {
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_import_local')).toBe(true));
     // Both post-flight-start writes SETTLE (backend invokes land, nothing
     // debounced-pending remains) while the import is still gated.
-    const localAdjustments = { ...importedAdjustments, volume: 0.11, brightness: 0.9 };
+    const localAdjustments = { ...importedAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5 };
     await useAppStore.getState().updateWallpaperProperty(id, 'rain_speed', 9.9);
     await useAppStore.getState().updateWallpaperAdjustments(id, localAdjustments as never);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_property')).toBe(true);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_adjustments')).toBe(true);
-    // The stale imported snapshot must not clobber the settled edits for
-    // the touched fields; untouched fields take the snapshot's values.
+    // The stale imported snapshot must not clobber the settled edits: the
+    // property merges per-key, but the adjustments object wins WHOLESALE
+    // from the settled write — contrast included (2.5 local vs 1 imported,
+    // round-31 #2 twin).
     releaseImport({ wallpaperId: id, title: 'clip', userProperties: { rain_speed: 2.5, other: 'imported-other' }, adjustments: importedAdjustments });
     await importing;
     const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id)!;

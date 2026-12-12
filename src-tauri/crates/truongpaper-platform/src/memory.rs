@@ -574,9 +574,14 @@ fn ancestor_chain_bound_ok(
         }
         cur = pp;
     }
-    // 64 hops without reaching `root` or an absent ancestor: the chain
-    // cannot be verified within the cap, so reject rather than admit.
-    false
+    // 64 hops traversed without an iteration noticing the terminus: the
+    // 64th link check may have just moved `cur` ONTO `root` (or onto an
+    // ancestor absent from the snapshot), which only the next iteration's
+    // checks above would observe — admit exactly that reach-the-root-on-
+    // the-64th-check case instead of rejecting it off-by-one, and reject
+    // anything still mid-chain here (the chain cannot be verified within
+    // the cap).
+    cur == root || !parents.iter().any(|&(p, _)| p == cur)
 }
 
 /// Every pid below `root` in the `(pid, parent)` tree. Windows reuses pids, so a parent that
@@ -726,16 +731,50 @@ mod tree_tests {
 
     #[test]
     fn ancestor_chain_rejects_overlong_and_cyclic_chains() {
-        // 70-hop chain that never reaches root within the 64-hop cap:
-        // reject instead of silently admitting.
+        // 71-edge chain that never reaches root within the 64-hop cap:
+        // reject instead of silently admitting. Creation times DECREASE
+        // along the upward chain (each link's child is newer than its
+        // parent: 999, 998, ..., so every per-link `creation_parent_bound_ok`
+        // passes) — the hop cap is the ONLY rejecting bound here. (Times
+        // increasing with pid would fail the very first link check and
+        // never exercise the cap at all.)
         let mut parents: Vec<(u32, u32)> = (1..=70).map(|p| (p, p + 1)).collect();
         parents.push((71, 0));
         let mut created: std::collections::HashMap<u32, u64> =
-            (1..=71).map(|p| (p, 100 + u64::from(p))).collect();
+            (1..=71).map(|p| (p, 1000 - u64::from(p))).collect();
         assert!(!super::ancestor_chain_bound_ok(
             &parents,
             &mut created,
             999,
+            1,
+            &mut |_| 0
+        ));
+        // Cap boundary, same monotonic-times shape: exactly 64 edges from
+        // the parent up to `root` is admitted (the 64th link check lands
+        // ON root), while 65 edges is rejected by the cap alone — every
+        // link bound passes in both chains.
+        let root = 999;
+        let mut parents64: Vec<(u32, u32)> = (1..=63).map(|p| (p, p + 1)).collect();
+        parents64.push((64, root));
+        let mut created64: std::collections::HashMap<u32, u64> =
+            (1..=64).map(|p| (p, 1000 - u64::from(p))).collect();
+        created64.insert(root, 100);
+        assert!(super::ancestor_chain_bound_ok(
+            &parents64,
+            &mut created64,
+            root,
+            1,
+            &mut |_| 0
+        ));
+        let mut parents65: Vec<(u32, u32)> = (1..=64).map(|p| (p, p + 1)).collect();
+        parents65.push((65, root));
+        let mut created65: std::collections::HashMap<u32, u64> =
+            (1..=65).map(|p| (p, 1000 - u64::from(p))).collect();
+        created65.insert(root, 100);
+        assert!(!super::ancestor_chain_bound_ok(
+            &parents65,
+            &mut created65,
+            root,
             1,
             &mut |_| 0
         ));

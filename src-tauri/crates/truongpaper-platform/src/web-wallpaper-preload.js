@@ -194,6 +194,20 @@
   // cloned as themselves.
   const PAYLOAD_COPY_MAX_DEPTH = 32;
   const PAYLOAD_COPY_MAX_NODES = 10000;
+  // Deep-copied delivery payload -> the canonical payload it was copied
+  // from (WeakMap: copies die with the callback's retention). The
+  // assignment-fallback wrapper below receives only the COPY handed to
+  // the callback; recording delivery under that copy never identity-
+  // matches the canonical cached/delta payload the dispatch, setter and
+  // watcher paths record (and coverage-check with `Object.is` on nested
+  // values), so each fallback delivery consumed TWO of the bounded
+  // 32-entry dedupe records — halving the effective bound for sealed
+  // listeners (a duplicate replay became possible after 16 deliveries
+  // instead of 32). Interning the copy to its source lets the wrapper
+  // record under the canonical reference, so its record collapses onto
+  // the dispatch path's (same payload identity, LRU-touched, no extra
+  // slot consumed).
+  const deliveryCopySources = new WeakMap();
   const copyPayloadForDelivery = (payload) => {
     if (!payload || typeof payload !== 'object') return payload;
     const seen = new Map();
@@ -247,7 +261,25 @@
       }
       return copy;
     };
-    return cloneValue(payload, 0);
+    const result = cloneValue(payload, 0);
+    if (result !== payload) {
+      try { deliveryCopySources.set(result, payload); } catch (err) { /* best-effort interning */ }
+    }
+    return result;
+  };
+  // The canonical payload a delivered copy was made from (see
+  // `deliveryCopySources` above), or the payload itself when it is not
+  // one of our delivery copies (a direct page call with its own object).
+  // Exactly one level: the recorded source is the payload the dispatch /
+  // setter / watcher paths themselves record and coverage-check against.
+  const canonicalDeliveredPayload = (payload) => {
+    try {
+      if (payload && typeof payload === 'object') {
+        const source = deliveryCopySources.get(payload);
+        if (source !== undefined) return source;
+      }
+    } catch (err) { /* fall through to the payload itself */ }
+    return payload;
   };
   // Materialize a dispatched payload as a fresh plain object graph with any
   // literal-arrived `__proto__` (at any depth) as own keys: deep copy for
@@ -1309,11 +1341,11 @@
             activeWrapperTarget = target;
             wrapperDispatchDepth += 1;
             try {
-              if (args.length) recordDelivery(listener, name, target, args[0]);
+              if (args.length) recordDelivery(listener, name, target, canonicalDeliveredPayload(args[0]));
               const result = target.apply(this, args);
               return result;
             } catch (err) {
-              if (args.length) recordDelivery(listener, name, target, args[0]);
+              if (args.length) recordDelivery(listener, name, target, canonicalDeliveredPayload(args[0]));
               throw err;
             } finally {
               wrapperDispatchDepth -= 1;
@@ -1341,12 +1373,17 @@
             try {
               // Record before invoking (see `deliverProperties`) so a
               // reentrant reassignment during the target call cannot
-              // duplicate-apply via an inner replay.
-              if (args.length) recordDelivery(listener, name, target, args[0]);
+              // duplicate-apply via an inner replay. `args[0]` here is
+              // the deep copy handed to the callback: record under its
+              // canonical source payload (interned in
+              // `copyPayloadForDelivery`) so the record identity-matches
+              // the cached/delta payload the other paths recorded,
+              // instead of consuming a second dedupe slot per delivery.
+              if (args.length) recordDelivery(listener, name, target, canonicalDeliveredPayload(args[0]));
               const result = target.apply(this, args);
               return result;
             } catch (err) {
-              if (args.length) recordDelivery(listener, name, target, args[0]);
+              if (args.length) recordDelivery(listener, name, target, canonicalDeliveredPayload(args[0]));
               throw err;
             } finally {
               wrapperDispatchDepth -= 1;

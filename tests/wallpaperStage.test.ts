@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const stage = readFileSync(new URL('../src-tauri/src/wallpaper-stage.js', import.meta.url), 'utf8');
 
-function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean } = {}) {
+function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean } = {}) {
   // Stateful cover presence (round-28 #3): the conceal CSS zeroes the
   // root's opacity while the cover is appended AND ACTIVE, so a
   // faithful getComputedStyle fake must return 0 in exactly that
@@ -20,6 +20,15 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   // element (display:none alone does NOT deactivate its sheet), so a
   // display-only fake could not distinguish the load-bearing leg.
   const cover = { textContent: '', style: { display: '' }, disabled: false, remove: vi.fn(() => { coverAppended = false; }) };
+  // Round-31 #26: a cover whose `style` GETTER throws (exotic fake/engine):
+  // the stage's guarded captures must not let it abort the reveal before
+  // the load-bearing `disabled` leg runs.
+  if (opts.throwingStyleGetter) {
+    Object.defineProperty(cover, 'style', {
+      configurable: true,
+      get: () => { throw new Error('style getter exploded'); },
+    });
+  }
   const root = {
     append: vi.fn((el: unknown) => { if (el === cover) coverAppended = true; }),
     animate: vi.fn(() => ({})),
@@ -71,13 +80,15 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   const getComputedStyle = vi.fn((_el: unknown) => {
     if (opts.computedOpacityThrows) throw new Error('getComputedStyle unavailable');
     disabledDuringReads.push(cover.disabled);
-    displayDuringReads.push(cover.style.display);
+    try { displayDuringReads.push(cover.style.display); } catch { displayDuringReads.push('<style getter throws>'); }
     // While the cover is appended and active the root computes to
     // opacity 0 (`:root { opacity: 0 !important; }`) — keyed on cover
     // presence + neutralization state: the cover is neutralized only
     // when BOTH display:none AND the sheet disabled are in effect (a
     // real <style> stays in the cascade under display:none alone).
-    const covered = coverAppended && cover.style.display !== 'none' && !cover.disabled;
+    let displayDuringRead = '';
+    try { displayDuringRead = cover.style.display; } catch { displayDuringRead = ''; }
+    const covered = coverAppended && displayDuringRead !== 'none' && !cover.disabled;
     return { opacity: covered ? '0' : (opts.computedOpacity ?? '1') };
   });
   // Queued (NOT synchronous) frame/timer clocks: the ready handshake is a
@@ -119,6 +130,11 @@ it('round-26: normal load conceals IMMEDIATELY (cover appended before any reveal
   expect(p.root.append).toHaveBeenCalledWith(p.cover);
   expect(p.cover.remove).not.toHaveBeenCalled();
   expect(p.dispatched).toEqual([]);
+  // Round-31 #23: with a root present at load, NO retry observer is
+  // registered (it exists only for the null-root-at-load path below) — a
+  // mutant registering it unconditionally would leak an observer that
+  // re-conceals/disconnects on some later <html> insertion.
+  expect(p.observers).toHaveLength(0);
 });
 
 it('stage reveal latches after a successful reveal (single dispatch, single fade)', () => {
@@ -389,6 +405,51 @@ it('round-30 #19: a NON-DEFAULT prior cover disabled state is restored verbatim 
   expect(p.cover.remove).not.toHaveBeenCalled();
   // Retry succeeds and removes the cover exactly once.
   p.reveal();
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-31 #25: cover.remove() THROWING at reveal restores display/disabled to prior and does not latch; retry succeeds', () => {
+  const p = page();
+  // Non-default priors again (round-30 #19 style): the restore after the
+  // remove-throw must reproduce THESE, not hardcoded ''/false.
+  p.cover.disabled = true;
+  p.cover.style.display = 'block';
+  // The fade succeeds, then cover.remove() itself throws (the fallible
+  // leg AFTER animate in the guarded sequence).
+  p.cover.remove.mockImplementationOnce(() => { throw new Error('remove exploded'); });
+  expect(() => p.reveal()).toThrow(/remove exploded/);
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual([]); // no latch, no dispatch
+  expect(p.cover.style.display).toBe('block'); // restored to prior, not stuck 'none'
+  expect(p.cover.disabled).toBe(true); // restored to prior, not stuck at the neutralizing true-by-force or false
+  // Retry (host eval-with-retry): the whole reveal re-runs and succeeds;
+  // remove is attempted again (2 total calls, 1 success) and dispatches once.
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(2);
+  expect(p.cover.remove).toHaveBeenCalledTimes(2);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal();
+  expect(p.cover.remove).toHaveBeenCalledTimes(2); // latched now
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-31 #26: a THROWING cover.style getter does not abort reveal — the disabled leg still neutralizes and the reveal completes', () => {
+  const p = page({ throwingStyleGetter: true });
+  // Precondition: reading cover.style really throws on this fake.
+  expect(() => p.cover.style).toThrow(/style getter exploded/);
+  // Reveal must still run: the guarded capture skips the display leg,
+  // the load-bearing `disabled` neutralization + live read + fade +
+  // remove + dispatch all happen (an unguarded capture would abort
+  // before any of them).
+  p.reveal();
+  expect(p.disabledDuringReads).toEqual([true]); // sheet disabled during the live read
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.root.animate).toHaveBeenCalledWith(
+    [{ opacity: 0 }, { opacity: '1' }],
+    { id: 'truongpaper-reveal', duration: 180, easing: 'ease-out' },
+  );
+  expect(p.cover.disabled).toBe(false); // restored after the read
   expect(p.cover.remove).toHaveBeenCalledTimes(1);
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
 });

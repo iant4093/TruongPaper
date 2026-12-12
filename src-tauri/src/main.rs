@@ -18,7 +18,26 @@ fn main() {
         Ok(raw) => {
             let normalized = raw
                 .split(',')
-                .map(|directive| directive.trim())
+                .map(|directive| {
+                    // Trim padding *around* `=` too (`"truongpaper =debug"`,
+                    // `"truongpaper= debug"`): the parser would otherwise
+                    // read the padded side as part of the target/level and
+                    // the directive never matches.
+                    let directive = directive.trim();
+                    match directive.split_once('=') {
+                        Some((target, level)) => {
+                            let (target, level) = (target.trim(), level.trim());
+                            if target.is_empty() {
+                                level.to_string()
+                            } else if level.is_empty() {
+                                target.to_string()
+                            } else {
+                                format!("{target}={level}")
+                            }
+                        }
+                        None => directive.to_string(),
+                    }
+                })
                 .filter(|directive| !directive.is_empty())
                 .collect::<Vec<_>>()
                 .join(",");

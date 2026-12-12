@@ -522,7 +522,17 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
                 // runs after), so flagged payloads are exempt here too instead of being
                 // rejected for exceeding the pixel-data bound.
                 let video_flagged = header.flags & tex_flags::IS_VIDEO_TEXTURE != 0;
-                if free_image_format < 0 && !video_flagged && width > 0 && height > 0 {
+                if free_image_format < 0 && !video_flagged {
+                    // A zero-dimension raw mipmap has a zero pixel-data
+                    // bound: decompressing up to the per-mipmap cap into a
+                    // 0xN (or Nx0) texture is malformed, not merely
+                    // oversized — reject it like the other consistency
+                    // failures instead of skipping the bound entirely.
+                    if width == 0 || height == 0 {
+                        return Err(invalid(format!(
+                            "LZ4 raw mipmap has zero dimension {width}x{height}"
+                        )));
+                    }
                     let padded = |d: i32| (d as usize).div_ceil(4) * 4;
                     let max_raw = padded(width) * padded(height) * 4;
                     if decompressed_len as usize > max_raw {
@@ -2647,6 +2657,66 @@ fn embedded_gif_retained_bound(raw: &[u8]) -> u64 {
     }
 }
 
+/// Reflected CRC-32 table (IEEE polynomial, as PNG chunk CRCs use);
+/// mirrors photo-api's `png_chunk_crc_valid`.
+const PNG_CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Whether the PNG chunk whose length field sits at `rel` in `raw`
+/// (declared data length `chunk_len`) carries a valid CRC over its
+/// type + data. The png decoder validates the CRC while reading a
+/// chunk and skips the ancillary parse entirely on a mismatch, so a
+/// bad-CRC `iCCP`/`eXIf` never sets the decoder's seen state and a
+/// following good chunk is still the first (inflated/cloned/charged).
+/// Truncated chunks (data or CRC bytes past the buffer) are invalid:
+/// charged compressed-only and never marked seen.
+fn embedded_png_chunk_crc_valid(raw: &[u8], rel: usize, chunk_len: usize) -> bool {
+    let Some(type_start) = rel.checked_add(4) else {
+        return false;
+    };
+    let Some(data_start) = type_start.checked_add(4) else {
+        return false;
+    };
+    let Some(data_end) = data_start.checked_add(chunk_len) else {
+        return false;
+    };
+    let Some(crc_end) = data_end.checked_add(4) else {
+        return false;
+    };
+    if crc_end > raw.len() {
+        return false;
+    }
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in &raw[type_start..data_end] {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = PNG_CRC_TABLE[idx] ^ (crc >> 8);
+    }
+    let stored = u32::from_be_bytes([
+        raw[data_end],
+        raw[data_end + 1],
+        raw[data_end + 2],
+        raw[data_end + 3],
+    ]);
+    stored == crc ^ 0xFFFF_FFFF
+}
+
 /// Capacity a doubling-grown Vec holds for `len` bytes: the next power
 /// of two at/above the length (0 for empty). Mirrors photo-api's PNG
 /// ancillary model exactly (same constants): the png decoder's chunk,
@@ -2813,7 +2883,11 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
             // inflate; a malformed profile charges only the compressed
             // buffer peak (no profile is retained then).
             b"iCCP" => {
-                if seen_iccp {
+                if seen_iccp || !embedded_png_chunk_crc_valid(raw, rel, chunk_len as usize) {
+                    // Duplicate or bad-CRC (png skips bad-CRC chunks
+                    // pre-parse, so they don't set have-iccp either and a
+                    // later good iCCP is still inflated): compressed
+                    // growth peak only.
                     png_growth_peak(u64::from(chunk_len))
                 } else {
                     seen_iccp = true;
@@ -2867,7 +2941,10 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
             // retained buffer + entry overhead. Duplicates are
             // benignly rejected pre-clone: compressed growth peak only.
             b"eXIf" => {
-                if seen_exif {
+                if seen_exif || !embedded_png_chunk_crc_valid(raw, rel, chunk_len as usize) {
+                    // Duplicate or bad-CRC (see the iCCP arm): compressed
+                    // growth peak only, and the chunk does not count as
+                    // the seen first eXIf.
                     png_growth_peak(u64::from(chunk_len))
                 } else {
                     seen_exif = true;
@@ -4066,7 +4143,15 @@ mod tests {
             out.extend_from_slice(&(data.len() as u32).to_be_bytes());
             out.extend_from_slice(ty);
             out.extend_from_slice(data);
-            out.extend_from_slice(&[0, 0, 0, 0]); // CRC not consulted by the walk
+            // Valid CRC over type+data: the walk CRC-validates iCCP/eXIf
+            // before marking them seen, so the first iCCP below must be a
+            // good-CRC chunk to be inflated/charged as the first.
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in ty.iter().chain(data.iter()) {
+                let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+                crc = PNG_CRC_TABLE[idx] ^ (crc >> 8);
+            }
+            out.extend_from_slice(&(crc ^ 0xFFFF_FFFF).to_be_bytes());
         }
         use std::io::Write as _;
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());

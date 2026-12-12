@@ -246,7 +246,8 @@ const sliceBooleanFlag = (rec: Record<string, unknown>, names: readonly string[]
  * an export gated only on playlists would silently omit those sections and
  * an import's existing-album/preset checks would miss entries. Per-slice
  * loaded/failed flags win when the store exposes them; otherwise fall back
- * to the general loaded && !loadFailed gate.
+ * to the general `loaded && !loadFailed` gate. The global `!loadFailed`
+ * is required conjunctively either way (see below).
  */
 const albumsPresetsLoadReady = (s: SliceStateLike): boolean => {
   const sliceReady = (loadedNames: readonly string[], failedNames: readonly string[]): boolean => {
@@ -263,7 +264,11 @@ const albumsPresetsLoadReady = (s: SliceStateLike): boolean => {
     if (loadedFlag !== undefined) return loadedFlag;
     return !failedFlag;
   };
-  return s.playlistsLoaded
+  // The global loadFailed vetoes conjunctively even when per-slice flags
+  // are present: after a successful load a FAILED REFRESH sets loadFailed
+  // while the per-slice loaded flags stay true over the stale snapshot —
+  // export/import must not present that snapshot as authoritative.
+  return s.playlistsLoaded && !s.loadFailed
     && sliceReady(
       ['savedAlbumsLoaded', 'albumsLoaded', 'savedAlbumsReady', 'albumsReady', 'photoAlbumsLoaded', 'savedAlbumsLoadState', 'albumsLoadState'],
       ['savedAlbumsLoadFailed', 'albumsLoadFailed', 'savedAlbumsFailed', 'albumsFailed'],
@@ -833,12 +838,18 @@ export const PlaylistsView: React.FC<{
     // values for its keys and the live values for everything else.
     const filledAdjustments = { ...snapshotAdjustments, ...preset.adjustments };
     let rollbackMissingKeys = missingKeys;
+    // Imported keys ACTUALLY WRITTEN (successful invoke) before any failure:
+    // the rollback's remain-live recount must only include these — a key
+    // writeProps never reached (after a throwing write) was never made
+    // live, so counting it would disclose a phantom leftover.
+    const writtenImportedKeys = new Set<string>();
     const writeProps = async (props: Record<string, string | number | boolean>, continueOnError = false) => {
       let firstError: unknown = null;
       let failed = false;
       for (const [propKey, propValue] of Object.entries(props)) {
         try {
           await invoke('monitor_update_property', { wallpaperId: preset.wallpaperId, propKey, propValue });
+          writtenImportedKeys.add(propKey);
         } catch (err) {
           // Rollback attempts every key even when one fails, instead of
           // stranding the remaining keys at their imported values.
@@ -869,6 +880,10 @@ export const PlaylistsView: React.FC<{
         let effectiveMissing = 0;
         if (fresh) {
           for (const key of Object.keys(importedProps)) {
+            // Only keys actually written before any failure can remain
+            // live: never-reached keys (after a throwing writeProps) keep
+            // their prior (absent) state and must not be recounted.
+            if (!writtenImportedKeys.has(key)) continue;
             const freshValue = Object.hasOwn(fresh.userProperties, key) ? fresh.userProperties[key] : undefined;
             if (freshValue !== undefined && !sameValue(freshValue, importedProps[key]) && !sameValue(freshValue, rollbackProps[key])) {
               effectiveRollback[key] = freshValue;
@@ -877,7 +892,7 @@ export const PlaylistsView: React.FC<{
             }
           }
         } else {
-          effectiveMissing = missingKeys;
+          effectiveMissing = [...writtenImportedKeys].filter((key) => !Object.hasOwn(rollbackProps, key)).length;
         }
         rollbackMissingKeys = effectiveMissing;
         // Adjustments roll back PER KEY (not whole-object): a key edited

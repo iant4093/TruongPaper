@@ -233,6 +233,11 @@ describe('Playlist export', () => {
     expect(exported).toMatchObject({ format: 'truongpaper-playlists', playlists: [{ playlistId: 'pl1' }] });
     expect(exported.presets).toEqual([referenced]);
     expect(exported.albumSlugs).toEqual(['cape-horn-11-7', 'bald-mountain-11-1']);
+    // Round-31 #32: the success TOAST is asserted too — the invokes above
+    // passing with the toast deleted (or error-toned) would otherwise pass.
+    await waitFor(() => expect(useFeedback.getState().toasts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ tone: 'success', message: 'Playlists saved to a file' })]),
+    ));
   });
 
   it('does nothing when the dialog is cancelled', async () => {
@@ -244,5 +249,13 @@ describe('Playlist export', () => {
     expect(saveMock).toHaveBeenCalledTimes(1);
     // …but cancelling it writes nothing through the backend.
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
+    // Round-31 #31: the exporting flag is RELEASED after a cancel — an
+    // immediate re-click runs a fresh export to success (a leaked flag
+    // would leave the button disabled / the handler early-returning).
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    expect(saveMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'playlist_export')).toHaveLength(1);
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+      t.tone === 'success' && t.message === 'Playlists saved to a file')).toBe(true));
   });
 });

@@ -43,6 +43,12 @@ struct WebpPrescan {
     animated: bool,
     canvas: Option<(u32, u32)>,
     has_vp8l: bool,
+    /// The consumed VP8L stream carries alpha (its header
+    /// `alpha_is_used` bit, or the VP8X alpha flag on the extended
+    /// path): image-webp then decodes straight into the RGBA output
+    /// instead of through the no-alpha temporary, so the static VP8L
+    /// retained floor is lower (see `check_decoder_limits`).
+    vp8l_alpha: bool,
     alph_lossless: bool,
     /// An uncompressed ALPH plane (1 B/px) was seen.
     alph_raw: bool,
@@ -230,7 +236,13 @@ fn iccp_profile_len<R: BufRead + Seek>(
                     return Some(MAX_DECODE_BYTES);
                 }
             }
-            Err(_) => return Some(total),
+            // Inflate error: the partial count plus one read-buffer
+            // allowance (the 64 KiB scratch buffer the counting inflate
+            // holds, mirroring we-formats' embedded ICCP measure) — the
+            // real decoder's inflate Vec may already hold up to a buffer
+            // more than the bytes this counting pass managed to read out
+            // before the error.
+            Err(_) => return Some(total.saturating_add(64 * 1024)),
         }
     }
 }
@@ -602,26 +614,50 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
     // png's `parse_exif` accepts only the FIRST eXIf chunk (a duplicate
     // is a benign DuplicateChunk error, never cloned/retained).
     let mut seen_exif = false;
+    // Retained text entries per Vec kind (png's `Info` holds one Vec per
+    // text-chunk kind): the entry overhead is charged once for the whole
+    // Vec at its pow2 CAPACITY (`png_capacity_bound(count) *
+    // PNG_ENTRY_OVERHEAD_BYTES`), not flat per entry — 524289 minimal
+    // iTXt entries retain a 1048576-slot Vec (~117 MiB of entry structs),
+    // roughly double the flat per-entry charge.
+    let mut ztxt_entries: u64 = 0;
+    let mut itxt_entries: u64 = 0;
+    let mut text_entries: u64 = 0;
+    macro_rules! finish_bound {
+        () => {
+            bound
+                .saturating_add(
+                    png_capacity_bound(ztxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES),
+                )
+                .saturating_add(
+                    png_capacity_bound(itxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES),
+                )
+                .saturating_add(
+                    png_capacity_bound(text_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES),
+                )
+                .min(MAX_DECODE_BYTES)
+        };
+    }
     for _ in 0..(1 << 20) {
         if stream_len_rel.is_some_and(|len| rel.saturating_add(8) > len) {
-            return bound.min(MAX_DECODE_BYTES);
+            return finish_bound!();
         }
         if reader
             .seek(SeekFrom::Start(start.saturating_add(rel)))
             .is_err()
         {
-            return bound.min(MAX_DECODE_BYTES);
+            return finish_bound!();
         }
         let mut header = [0u8; 8];
         if reader.read_exact(&mut header).is_err() {
-            return bound.min(MAX_DECODE_BYTES);
+            return finish_bound!();
         }
         let chunk_len = u64::from(u32::from_be_bytes([
             header[0], header[1], header[2], header[3],
         ]));
         let ty = &header[4..8];
         if ty == b"IEND" || ty == b"IDAT" {
-            return bound.min(MAX_DECODE_BYTES);
+            return finish_bound!();
         }
         let charge = |bound: &mut u64, extra: u64| -> bool {
             *bound = bound.saturating_add(extra);
@@ -676,8 +712,14 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 // rejected by png before retention: compressed chunk
                 // buffer growth peak only. Otherwise: raw chunk buffer
                 // growth peak + the retained compressed copy (`to_vec`,
-                // exact length) + keyword/string capacities
-                // (next-pow2 bound) + entry overhead.
+                // exact length) + keyword/string buffers. The entry
+                // overhead is NOT charged flat here: it is charged for
+                // the whole Vec at its pow2 capacity in `finish_bound!`.
+                // zTXt's string buffers grow by doubling, so their
+                // realloc transient (old+new buffers at the final growth)
+                // is the growth peak, not merely the retained capacity;
+                // iTXt's keyword/string capacities are charged at their
+                // next-pow2 bound.
                 let validity = png_text_chunk_validity(
                     reader,
                     start.saturating_add(rel).saturating_add(8),
@@ -687,10 +729,18 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 let extra = if validity == PngTextValidity::Invalid {
                     png_growth_peak(chunk_len)
                 } else {
+                    if ty == b"zTXt" {
+                        ztxt_entries = ztxt_entries.saturating_add(1);
+                    } else {
+                        itxt_entries = itxt_entries.saturating_add(1);
+                    }
                     png_growth_peak(chunk_len)
                         .saturating_add(chunk_len)
-                        .saturating_add(png_capacity_bound(chunk_len))
-                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
+                        .saturating_add(if ty == b"zTXt" {
+                            png_growth_peak(chunk_len)
+                        } else {
+                            png_capacity_bound(chunk_len)
+                        })
                 };
                 if charge(&mut bound, extra) {
                     return MAX_DECODE_BYTES;
@@ -711,9 +761,13 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 let extra = if validity == PngTextValidity::Invalid {
                     png_growth_peak(chunk_len)
                 } else {
+                    // Entry overhead charged for the whole tEXt Vec at
+                    // its pow2 capacity in `finish_bound!` (see above);
+                    // the retained Latin-1 string's realloc transient is
+                    // already its doubling-growth peak here.
+                    text_entries = text_entries.saturating_add(1);
                     png_growth_peak(chunk_len)
                         .saturating_add(png_growth_peak(chunk_len.saturating_mul(2)))
-                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
                 };
                 if charge(&mut bound, extra) {
                     return MAX_DECODE_BYTES;
@@ -1311,6 +1365,14 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         let data = read_span_at(reader, payload_rel, len)?;
         truongpaper_we_formats::binary::vp8l_meta_group_info(&data, implicit)
     };
+    // Whether a VP8L stream's header carries `alpha_is_used`: signature
+    // byte, then the LSB-first 14+14+1+3 bit header — the alpha bit is
+    // bit 28 overall, i.e. 0x10 of the fifth payload byte.
+    let vp8l_alpha_at = |reader: &mut R, payload_rel: u64, size: u64| -> bool {
+        size >= 5
+            && read_span_at(reader, payload_rel, 5)
+                .is_some_and(|h| h[0] == 0x2f && h[4] & 0x10 != 0)
+    };
     let mut seen_top_alph = false;
     // Path-prioritized candidates (charged only on the vendored decoder's
     // consumed path after the walk — see the post-loop resolution): first
@@ -1590,6 +1652,7 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             }
             Some((fc, payload, size, _)) if fc == b"VP8L" => {
                 out.has_vp8l = true;
+                out.vp8l_alpha = vp8l_alpha_at(reader, *payload, *size);
                 set_meta(reader, &mut out, *payload, *size, None);
             }
             Some((fc, payload, size, lossless)) if fc == b"ALPH" => {
@@ -1632,6 +1695,7 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
     } else if &first_chunk == b"VP8L" {
         if let Some((payload, size)) = top_vp8l {
             out.has_vp8l = true;
+            out.vp8l_alpha = vp8l_alpha_at(reader, payload, size);
             set_meta(reader, &mut out, payload, size, None);
         }
     } else if &first_chunk == b"VP8X" {
@@ -1650,6 +1714,7 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             top_vp8l.or_else(|| reg_find(b"VP8L").map(|(p, s, _)| (p, s)))
         {
             out.has_vp8l = true;
+            out.vp8l_alpha = vp8x_alpha || vp8l_alpha_at(reader, payload, size);
             set_meta(reader, &mut out, payload, size, None);
         } else {
             let mut vp8_consumed = false;
@@ -2199,6 +2264,24 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             if peek_len > 0 && reader.read_exact(&mut peek).is_err() {
                 return Some(acc);
             }
+            if marker == 0xDA {
+                // SOS segment validity: Ls == 6 + 2*Ns with Ns in 1..=4
+                // (Ns byte + 2 bytes per scanned component + 3 scan
+                // parameter bytes, plus the 2 length bytes). A malformed
+                // SOS makes zune's scan setup fail, so no dims from this
+                // walk may be answered from the prescan.
+                let sos_valid = payload_len >= 1 && {
+                    let mut ns = [0u8; 1];
+                    reader.seek(SeekFrom::Start(payload_start)).is_ok()
+                        && reader.read_exact(&mut ns).is_ok()
+                        && (1..=4).contains(&ns[0])
+                        && seg_len == 6 + 2 * u64::from(ns[0])
+                };
+                if !sos_valid {
+                    acc.header_rejected = true;
+                }
+                let _ = reader.seek(SeekFrom::Start(payload_start));
+            }
             match marker {
                 0xE1 => {
                     // Orientation comes from the LAST pre-SOS Exif APP1
@@ -2221,9 +2304,13 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                             );
                         // zune pushes an ExtendedXmpSegment only with a
                         // full 40-byte segment header (guid+total+offset)
-                        // after the prefix.
+                        // after the prefix; a shorter Extended-XMP segment
+                        // fails its header decode, so no dims from this
+                        // walk may be trusted.
                         if payload_len.saturating_sub(EXT_XMP_PREFIX.len() as u64) >= 40 {
                             acc.ext_xmp_entries = acc.ext_xmp_entries.saturating_add(1);
+                        } else {
+                            acc.header_rejected = true;
                         }
                     }
                 }
@@ -2366,7 +2453,12 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             .header_metadata_bytes
             .saturating_add(png_capacity_bound(entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
     }
-    if acc.sof_rejected || acc.header_rejected {
+    // An unfinished walk that never reached a SOS (EOF, scan/segment
+    // budget exhaustion, or a `seg_len < 2` breakdown before any SOS)
+    // likewise cannot answer dims: every such exit returns with
+    // `finished == false` and `saw_sos == false`, whatever SOF was
+    // recorded along the way.
+    if acc.sof_rejected || acc.header_rejected || (!acc.finished && !acc.saw_sos) {
         info.dims = None;
         info.num_components = 0;
     } else {
@@ -2528,6 +2620,11 @@ fn check_decoder_limits<D: ImageDecoder>(
             if prescan.animated {
                 // Transform subimages of the frame stream (~1/2 B/px).
                 retained_peak = retained_peak.saturating_add(frame_px / 2);
+            } else if prescan.vp8l_alpha || prescan.alph_lossless || prescan.alph_raw {
+                // Alpha VP8L decodes directly into the RGBA output:
+                // ~4.5 B/px (4 B/px output + transform subimages), no
+                // no-alpha temporary buffer.
+                retained_peak = retained_peak.max(canvas_px.saturating_mul(9) / 2);
             } else {
                 // Static VP8L retained peak ~7.5 B/px: 3 B/px output
                 // (already in `total_bytes` for a no-alpha stream; the
@@ -3221,7 +3318,7 @@ mod tests {
             .saturating_add(3 * PNG_ENTRY_OVERHEAD_BYTES + PNG_ENTRY_OVERHEAD_BYTES)
             .saturating_add(png_growth_peak(ztxt_len as u64))
             .saturating_add(ztxt_len as u64)
-            .saturating_add(png_capacity_bound(ztxt_len as u64))
+            .saturating_add(png_growth_peak(ztxt_len as u64))
             .saturating_add(png_growth_peak(1000))
             .saturating_add(png_growth_peak(2000))
             .saturating_add(png_growth_peak(2000))
@@ -3513,7 +3610,7 @@ mod tests {
         ];
         jpeg.extend(seg(0xC2, &sof));
         sof.clear();
-        jpeg.extend(seg(0xDA, &[0u8; 6])); // SOS ends the walk
+        jpeg.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // SOS ends the walk
         jpeg.extend_from_slice(&[0xFF, 0xD9]);
         let info = jpeg_prescan(&mut Cursor::new(&jpeg), 0);
         assert_eq!(info.dims, Some((800, 800)));
@@ -3536,6 +3633,10 @@ mod tests {
         // zune retains full-frame coefficient vectors, charged like SOF2.
         let mut partial = baseline.clone();
         partial[sos + 4] = 1;
+        // Shrink the SOS segment to the Ns=1 form (Ls = 6 + 2*1 = 8):
+        // drop the last 4 payload bytes and fix the length field.
+        partial.drain(sos + 10..sos + 14);
+        partial[sos + 2..sos + 4].copy_from_slice(&8u16.to_be_bytes());
         let info = jpeg_prescan(&mut Cursor::new(&partial), 0);
         assert_eq!(info.dims, Some((800, 800)));
         assert_eq!(info.coeff_bytes, 15_000 * 128);
@@ -3549,7 +3650,7 @@ mod tests {
                 8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
             ],
         ));
-        junky.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0]));
+        junky.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         let info = jpeg_prescan(&mut Cursor::new(&junky), 0);
         assert_eq!(info.dims, Some((800, 800)));
         assert_eq!(info.coeff_bytes, 15_000 * 128);
@@ -3563,7 +3664,7 @@ mod tests {
                 8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
             ],
         ));
-        fake.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0]));
+        fake.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         let info = jpeg_prescan(&mut Cursor::new(&fake), 0);
         assert_eq!(info.dims, Some((800, 800)));
         assert_eq!(info.coeff_bytes, 15_000 * 128);
@@ -3626,7 +3727,7 @@ mod tests {
         // restart): the inter-scan APP2 is counted too.
         let mut base = vec![0xFF, 0xD8];
         base.extend(sof(0xC0));
-        base.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0]));
+        base.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         base.extend_from_slice(&entropy);
         base.extend(app2_icc(700));
         base.extend_from_slice(&[0xFF, 0xD9]);

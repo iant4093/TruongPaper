@@ -2253,6 +2253,15 @@ fn upsert_synced(
     // for a folder that is gone/being deleted. The caller holds the DB
     // lock, so the row deletions are atomic with the upserts above.
     for (wallpaper_id, install_dir) in &upserted {
+        // An import in flight for this folder (mid install-swap: the old
+        // folder moved aside, `project.json` not yet in place) must not
+        // lose its just-upserted row to the missing-file recheck below —
+        // the import's own commit owns the row. Skip the delete; the
+        // scan that finds the folder gone on a later sync (no import in
+        // flight then) still cleans it up.
+        if crate::commands::library::wallpaper_importing_contains(install_dir) {
+            continue;
+        }
         let gone = !Path::new(install_dir).join("project.json").is_file();
         if gone || crate::commands::library::wallpaper_deleting_contains(install_dir) {
             db::delete_wallpaper(conn, wallpaper_id)?;

@@ -177,7 +177,11 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
         .into_iter()
         .map(|p| p.playlist_id)
         .collect();
-    let sources_before = db::monitor_sources(conn).unwrap_or_default();
+    // Propagate: a DB error here must abort the reapply pass with the
+    // pending record intact for retry. Reading it as "no sources" dropped
+    // the deferred entries as superseded, or applied them over a newer
+    // user choice the snapshot could no longer detect.
+    let sources_before = db::monitor_sources(conn)?;
     let mut applied = 0usize;
     let mut changed = false;
     let ready_wallpapers: Vec<String> = pending
@@ -334,10 +338,16 @@ pub(crate) async fn drain_pending_monitor_refresh(
     state: &AppState,
     extra: &[(String, WallpaperSource)],
 ) {
-    let mut queued = PENDING_MONITOR_REFRESH
+    // Peek, do not take: the queue is only rewritten at the end with the
+    // entries this pass could not finish (DB error, updater shutdown).
+    // Taking up front lost the whole queue when the photo service was not
+    // ready yet, and a silent `continue` on a DB error dropped the entry
+    // without a trace.
+    let queued_snapshot = PENDING_MONITOR_REFRESH
         .lock()
-        .map(|mut queue| std::mem::take(&mut *queue))
+        .map(|queue| queue.clone())
         .unwrap_or_default();
+    let mut queued = queued_snapshot.clone();
     queued.extend(extra.iter().cloned());
     if queued.is_empty() {
         return;
@@ -349,12 +359,24 @@ pub(crate) async fn drain_pending_monitor_refresh(
     }
     let sources: Vec<(String, WallpaperSource)> = by_monitor.into_iter().collect();
     let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() else {
-        // No photo service (early startup/tests): the sources stay persisted
-        // and restore on launch/reconnect.
+        // No photo service (early startup/tests): leave the queued entries
+        // queued (and queue the caller's extras) for a later drain; the
+        // sources also stay persisted and restore on launch/reconnect.
+        if !extra.is_empty() {
+            queue_pending_monitor_refresh(extra.to_vec());
+        }
         return;
     };
-    for (monitor_id, source) in &sources {
+    // Entries that must stay queued for a later drain.
+    let mut retained: Vec<(String, WallpaperSource)> = Vec::new();
+    for (idx, (monitor_id, source)) in sources.iter().enumerate() {
+        // Apply lock first, then recheck connected/updater *inside* it:
+        // both are sampled under the lock an apply must hold, so a
+        // disconnect or the updater window opening while this pass waited
+        // for the lock cannot be missed by stale pre-lock samples.
+        let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
         if crate::commands::updater::updater_shutdown_requested() {
+            retained.extend(sources[idx..].iter().cloned());
             break;
         }
         if !crate::commands::monitor::live_monitors(app)
@@ -363,10 +385,19 @@ pub(crate) async fn drain_pending_monitor_refresh(
         {
             continue;
         }
-        let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
-        let still_persisted = db::monitor_sources(&state.db.lock())
-            .map(|sources| sources.get(monitor_id) == Some(source))
-            .unwrap_or(false);
+        let still_persisted = match db::monitor_sources(&state.db.lock()) {
+            Ok(sources) => sources.get(monitor_id) == Some(source),
+            Err(err) => {
+                // DB error is not "superseded": log and keep the entry
+                // queued so a later drain retries it.
+                tracing::warn!(
+                    "backup: could not verify the persisted source for {monitor_id} ({err}); \
+                     keeping its materialized source queued for a later drain"
+                );
+                retained.push((monitor_id.clone(), source.clone()));
+                continue;
+            }
+        };
         if !still_persisted {
             continue;
         }
@@ -386,6 +417,23 @@ pub(crate) async fn drain_pending_monitor_refresh(
                 "backup: materialized source for {monitor_id} is persisted but was not shown ({err}); it applies on the next restore"
             ),
         }
+    }
+    // Rewrite the queue: retained entries (plus anything enqueued
+    // concurrently during this pass) stay; every other peeked entry is
+    // done (applied, superseded, already showing, shadowed, or its
+    // monitor is gone — the persisted source restores on reconnect).
+    if let Ok(mut queue) = PENDING_MONITOR_REFRESH.lock() {
+        let mut next: Vec<(String, WallpaperSource)> = queue
+            .iter()
+            .filter(|entry| retained.contains(entry) || !queued_snapshot.contains(entry))
+            .cloned()
+            .collect();
+        for entry in &retained {
+            if !next.contains(entry) {
+                next.push(entry.clone());
+            }
+        }
+        *queue = next;
     }
 }
 
@@ -506,12 +554,12 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
             .map(album_backup)
             .collect(),
         photo_favorites: Vec::new(),
-        photo_filter: truongpaper_core::load_photo_settings(conn)
-            .ok()
-            .map(|p| PhotoFilterBackup {
+        photo_filter: Some(truongpaper_core::load_photo_settings(conn).map_err(s)?).map(|p| {
+            PhotoFilterBackup {
                 mode: p.filter_mode,
                 featured_only: p.featured_only,
-            }),
+            }
+        }),
         wallpaper_properties: BTreeMap::new(),
         wallpaper_adjustments: BTreeMap::new(),
         wallpaper_presets: BTreeMap::new(),
@@ -559,11 +607,16 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
         if !props.is_empty() {
             backup.wallpaper_properties.insert(id.clone(), props);
         }
-        let stored: Value = serde_json::from_str(&row.adjustments_json).unwrap_or(Value::Null);
-        if stored.as_object().is_some_and(|o| !o.is_empty()) {
-            backup
-                .wallpaper_adjustments
-                .insert(id.clone(), row.adjustments(IpcFitMode::Fill));
+        // Gate on the sanitizing reader (`row.adjustments` ->
+        // `from_stored_json`, which neutralizes overflowing numeric
+        // literals), not a raw `from_str` of the stored blob: one `1e999`
+        // literal failed the whole-document parse and omitted the entire
+        // adjustments entry even though every other field was readable.
+        // An entry is stored iff the sanitized value differs from the
+        // default (Fill fit), matching the old non-empty-object gate.
+        let adjustments = row.adjustments(IpcFitMode::Fill);
+        if adjustments != UniversalAdjustments::default() {
+            backup.wallpaper_adjustments.insert(id.clone(), adjustments);
         }
         let presets = list_presets(conn, &id)?;
         if !presets.is_empty() {
@@ -1222,7 +1275,11 @@ pub fn apply_backup(
     // per-wallpaper customizations above, snapshot against the persisted
     // source each monitor shows at import time (superseded check at
     // reapply time in `apply_pending_wallpaper_customizations`).
-    let sources_before_import = db::monitor_sources(conn).unwrap_or_default();
+    // Propagate: swallowing the error recorded `expected_current: None`
+    // for monitors that do show a source, so the deferred entry later
+    // mismatched (or matched wrongly) and was dropped/applied against the
+    // wrong snapshot. Failing the import recording keeps the retry honest.
+    let sources_before_import = db::monitor_sources(conn)?;
     let mut deferred_monitor_sources: BTreeMap<String, PendingMonitorSource> = BTreeMap::new();
     let mut seen_deferred_monitors: BTreeSet<String> = BTreeSet::new();
     for (monitor, source) in backup.monitor_sources.iter() {

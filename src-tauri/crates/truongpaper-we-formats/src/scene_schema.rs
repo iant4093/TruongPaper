@@ -344,7 +344,11 @@ where
         }
         other => match serde_json::from_value::<T>(other.clone()) {
             Ok(v) if !is_nonfinite_poison(&v, &other) => Some(UserBoundValue::Plain(v)),
-            _ => None,
+            // Plain-path tolerant fallback (mirroring the bound path's
+            // `bound_value_or`): integer strings / integer-valued floats
+            // (`"2"`, `2.0` for an `i32`/`f32` field) convert through the
+            // tolerant-int form instead of dropping the whole field.
+            _ => int_float_fallback::<T>(&other).map(UserBoundValue::Plain),
         },
     })
 }
@@ -1238,7 +1242,7 @@ fn unwrap_authored_value(mut v: serde_json::Value) -> serde_json::Value {
 fn unbound<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
-    T: serde::de::DeserializeOwned,
+    T: serde::de::DeserializeOwned + Serialize,
 {
     let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     if v.is_null() {
@@ -1256,7 +1260,13 @@ where
         }
     }
     // One mistyped known field must not abort the whole scene parse: treat it as missing.
-    Ok(serde_json::from_value(v).ok())
+    // Integer strings convert through the tolerant fallback first (an
+    // `f32` mintime/maxtime authored as `"2"` is `Some(2.0)`, not missing):
+    // serde_json refuses a string for a numeric target, so retry through
+    // the integer form the bound paths already accept.
+    Ok(serde_json::from_value(v.clone())
+        .ok()
+        .or_else(|| int_float_fallback::<T>(&v)))
 }
 
 /// Model dimensions (`width`/`height`): like [`unbound`] (a user-property binding

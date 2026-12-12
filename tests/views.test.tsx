@@ -378,8 +378,23 @@ describe('Main studio window', () => {
       await act(async () => { await emit('playback://pause-changed', { monitorId: 'DISPLAY-1', paused: true }); });
       expect(trayUi.getByRole('button', { name: 'Resume this display' })).toBeTruthy();
       expect(useAppStore.getState().monitors[1].userPaused).toBe(false);
+      // Round-31 #5: seed DISPLAY-2 PAUSED in the backend before the tray
+      // resume, so a resume-all regression (dropped monitorId) would flip
+      // it too and fail the backend still-paused pin below — with
+      // DISPLAY-2 unpaused, that regression passed the tray-only assert.
+      await act(async () => { await useAppStore.getState().setPlaybackPaused(true, 'DISPLAY-2'); });
+      await vi.waitFor(async () => {
+        const seeded = await invoke<Array<{ monitorId: string; userPaused: boolean }>>('monitors_list');
+        expect(seeded.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(true);
+      });
       await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Resume this display' })); });
       expect(trayUi.getByRole('button', { name: 'Pause this display' })).toBeTruthy();
+      // DISPLAY-1 resumed in the BACKEND; DISPLAY-2 stays paused there.
+      await vi.waitFor(async () => {
+        const backendMonitors = await invoke<Array<{ monitorId: string; userPaused: boolean }>>('monitors_list');
+        expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused).toBe(false);
+        expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(true);
+      });
     } finally {
       // Independent cleanup ops: a throwing pause-reset must not skip the
       // source restore (and vice versa), or the shared backend leaks the

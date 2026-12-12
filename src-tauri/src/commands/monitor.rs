@@ -1281,6 +1281,26 @@ fn hash_open_exe_inner(
             if verify_fingerprint != fingerprint {
                 continue;
             }
+            // Final pass after the exe re-read: companions hashed *before*
+            // the exe could have been rewritten (same size, restored
+            // mtime) between their hash and the exe read, and the exe
+            // comparison above would still match the first pass. Re-
+            // enumerate and re-hash the companions now — after the exe —
+            // and require the same set (relative paths) and segment.
+            let final_candidates = companion_candidates(&canon, install_root)?;
+            let final_companions =
+                companion_library_fingerprints(&canon, &final_candidates, identity.len)?;
+            let final_segment = final_companions
+                .iter()
+                .map(|(name, hash)| format!("{}={hash}", escape_fingerprint_name(name)))
+                .collect::<Vec<_>>()
+                .join(",");
+            if final_segment != verify_segment
+                || companion_listing_key(&final_candidates)
+                    != companion_listing_key(&verify_candidates)
+            {
+                continue;
+            }
         }
         if allow_memo {
             fingerprint_cache_put(&canon, &cache_key, &fingerprint);
@@ -3875,7 +3895,12 @@ pub(crate) fn forward_adjustments(
         let Some(now) = state.host.monitor(&snap.id) else {
             continue;
         };
-        if now.generation != rt.generation {
+        // Generation *and* pending wallpaper id, like the shadow/drawn
+        // restore below: a concurrent apply's `set_source` can land with
+        // the same generation (overwritten in place) while changing the
+        // pending wallpaper, and restoring the snapshot runtime over it
+        // would clobber that newer apply.
+        if now.generation != rt.generation || now.wallpaper_id != rt.wallpaper_id {
             continue;
         }
         let uniforms = if snap.in_showing {
@@ -3980,8 +4005,15 @@ pub(crate) async fn show_photo(
     // Last resort when nothing else can be drawn: a photo in the other orientation beats an
     // empty display.
     let current_any = current.clone();
+    // Existence is part of the resume filter, not just orientation: a
+    // missing assigned file would install `Photo{Some(missing)}`, decode
+    // to `None`, emit `current` as `Ok`, and the `Photo{None}` recovery
+    // (draw a new photo) would never fire — the display stays blank.
+    // Treating it as no current photo takes the draw path below instead.
     let current = current.filter(|item| {
-        !match_orientation || crate::commands::photo::photo_matches_display(app, monitor_id, item)
+        PathBuf::from(&item.file_path).is_file()
+            && (!match_orientation
+                || crate::commands::photo::photo_matches_display(app, monitor_id, item))
     });
     match current {
         Some(item) => {

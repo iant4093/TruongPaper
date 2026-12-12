@@ -181,7 +181,18 @@
         window.__truongpaper_signal_ready?.();
       });
       video.addEventListener('pause', () => {
-        if (video.paused) showHeldFrame();
+        // Refresh the held snapshot on EVERY platform first (like the
+        // `waiting` handler below, and unlike the host-pause path in
+        // syncPlayback which trusts macOS's continuous snapshots): a
+        // browser-driven pause after seeking/looping would otherwise
+        // freeze a stale held frame — showHeldFrame clears awaitingFrame,
+        // so a later resume through `playing` cannot unhide/replace it
+        // either. A pause fires rarely, so the extra drawImage is cheap;
+        // it no-ops when no current data is available.
+        if (video.paused) {
+          rememberFrame();
+          showHeldFrame();
+        }
       });
       video.addEventListener('waiting', () => {
         // Refresh the held canvas from the last decoded frame while stalled: on

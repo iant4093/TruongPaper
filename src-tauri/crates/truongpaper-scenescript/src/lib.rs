@@ -1006,6 +1006,11 @@ globalThis.__WEColor = {
     // Round-30: character sets are mode-aware — `.` matches line
     // terminators under s, non-u legacy-octal/`\c<digit>`/`{` literals
     // decode per Annex B, and u-mode surrogate pairs are one atom.
+    // Round-31: a non-u decimal escape resolves against the TOTAL
+    // capture count (`\12` is a backreference only when the pattern
+    // has >=12 groups, else the legacy-octal LF atom — QuickJS
+    // libregexp `re_count_captures` semantics), and a u-mode
+    // surrogate pair inside a character class is one astral item.
     // Precise residual: shapes outside this heuristic (differently-spelled
     // overlapping classes, backreference-driven backtracking) can still be
     // slow on a bounded 64 KiB subject; the interrupt handler alone does
@@ -1068,6 +1073,44 @@ globalThis.__WEColor = {
         const stack = [{ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: false, fixedToks: [], varToks: [], dotAll: dotAll === true, consume: { neg: false, ranges: [] } }];
         const top = () => stack[stack.length - 1];
         const isHexDigit = (c) => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        // Round-31 #1: decoded codepoint for a decimal escape the
+        // tokenizer resolved as a plain character (legacy octal in
+        // non-u mode, or literal `\8`/`\9`); null for a genuine
+        // backreference. Set only around the synchronous `afterAtom`
+        // call for that escape token (see the scan loop).
+        let rxDigitCode = null;
+        // Total capturing groups in the whole pattern (plain `(`
+        // and named `(?<name>` only; classes and escapes skipped).
+        // QuickJS resolves a decimal escape against this total
+        // (`c >= capture_count && c >= re_count_captures` falls back
+        // to octal), so a forward `\12` with 12 groups anywhere in
+        // the pattern is still backreference 12, not octal LF.
+        const __rxCountCaptureGroups = () => {
+            let total = 0;
+            let p = 0;
+            while (p < src.length) {
+                const c = src[p];
+                if (c === '\\') { p += 2; continue; }
+                if (c === '[') {
+                    p++;
+                    if (src[p] === '^') p++;
+                    if (src[p] === ']') p++;
+                    while (p < src.length && src[p] !== ']') {
+                        if (src[p] === '\\') p++;
+                        p++;
+                    }
+                    if (p < src.length) p++;
+                    continue;
+                }
+                if (c === '(') {
+                    if (src[p + 1] !== '?') total++;
+                    else if (src[p + 2] === '<' && src[p + 3] !== '=' && src[p + 3] !== '!') total++;
+                }
+                p++;
+            }
+            return total;
+        };
+        const totalCaptureGroups = __rxCountCaptureGroups();
         // Fixed consumptive atom (round-28 #2): a literal or character
         // class (class escapes such as `\d` included) matching exactly
         // one unit when unquantified / exactly quantified. Anchors and
@@ -1077,7 +1120,12 @@ globalThis.__WEColor = {
             if (tok[0] === '[') return true;
             if (tok[0] === '\\') {
                 const c = tok[1];
-                return !(c === 'b' || c === 'B' || c === 'k' || (c >= '0' && c <= '9'));
+                // Round-31 #1: a decimal escape resolved by the
+                // tokenizer to a plain character (legacy octal, or
+                // literal `\8`/`\9`) IS a fixed token; a genuine
+                // backreference (`rxDigitCode === null`) is not.
+                if (c >= '0' && c <= '9') return rxDigitCode !== null;
+                return !(c === 'b' || c === 'B' || c === 'k');
             }
             return tok !== '.' && tok !== '^' && tok !== '$';
         };
@@ -1172,19 +1220,29 @@ globalThis.__WEColor = {
             }
             if ((c === 'p' || c === 'P') && tok[2] === '{') return __rxAny();
             if (c === 'k' && tok[2] === '<') return __rxAny();
-            if (c >= '1' && c <= '9') return __rxAny();
-            if (c === '0') {
-                // Round-30 #4: a non-u legacy-octal token (`\01`, `\012`)
-                // is the single code point of its octal value, not NUL
-                // followed by literal digits (the tokenizer consumes it
-                // whole; in u-mode the token is just `\0`).
-                let v = 0;
-                for (let k = 1; k < tok.length; k++) {
-                    const d = tok[k];
-                    if (d < '0' || d > '7') break;
-                    v = v * 8 + (tok.charCodeAt(k) - 48);
+            if (c >= '0' && c <= '9') {
+                // Round-31 #1: the tokenizer sets `rxDigitCode` when
+                // this decimal escape is a plain character atom —
+                // a legacy-octal escape (`\12` = LF, `\41` = `!`,
+                // `\77` = `?`) whenever the maximal decimal number
+                // exceeds the pattern's total capture count, or a
+                // literal `\8`/`\9`. Its set is that single decoded
+                // codepoint, NOT a backreference (ANY). `\0…` octal
+                // tokens take the same path (round-30 #4 decoded
+                // them from the token text; the `\0` fallback below
+                // is kept for any token reached without the flag).
+                if (rxDigitCode !== null) return __rxCodeSet(rxDigitCode);
+                if (c === '0') {
+                    let v = 0;
+                    for (let k = 1; k < tok.length; k++) {
+                        const d = tok[k];
+                        if (d < '0' || d > '7') break;
+                        v = v * 8 + (tok.charCodeAt(k) - 48);
+                    }
+                    return __rxCodeSet(v);
                 }
-                return __rxCodeSet(v);
+                // Genuine backreference: unmodelled set (ANY).
+                return __rxAny();
             }
             return __rxCodeSet(c.charCodeAt(0));
         };
@@ -1224,7 +1282,26 @@ globalThis.__WEColor = {
                         continue;
                     }
                     if (e === 'u' && p + 5 < tok.length && isHexDigit(tok[p + 2]) && isHexDigit(tok[p + 3]) && isHexDigit(tok[p + 4]) && isHexDigit(tok[p + 5])) {
-                        items.push({ ch: __rxHexVal(tok.slice(p + 2, p + 6)), esc: true }); p += 6; continue;
+                        const hiUv = __rxHexVal(tok.slice(p + 2, p + 6));
+                        // Round-31 #2: in u-mode a `\uXXXX` high
+                        // surrogate immediately followed by a
+                        // `\uXXXX` low-surrogate escape is ONE astral
+                        // codepoint class item (QuickJS
+                        // `lre_parse_escape` with allow_utf16==2
+                        // converts the pair), not the two code-unit
+                        // items {D83D, DE00} — the latter are disjoint
+                        // from `[^\x00-\uFFFF]` while the astral pair
+                        // is exactly what that negated class matches.
+                        if (unicode && hiUv !== null && hiUv >= 55296 && hiUv <= 56319
+                            && tok[p + 6] === '\\' && tok[p + 7] === 'u' && p + 11 < tok.length
+                            && isHexDigit(tok[p + 8]) && isHexDigit(tok[p + 9]) && isHexDigit(tok[p + 10]) && isHexDigit(tok[p + 11])) {
+                            const loUv = __rxHexVal(tok.slice(p + 8, p + 12));
+                            if (loUv !== null && loUv >= 56320 && loUv <= 57343) {
+                                items.push({ ch: 65536 + ((hiUv - 55296) << 10) + (loUv - 56320), esc: true });
+                                p += 12; continue;
+                            }
+                        }
+                        items.push({ ch: hiUv, esc: true }); p += 6; continue;
                     }
                     // Round-30 #6: in non-u class decoding `\c` also takes
                     // a digit or `_` (Annex B): `\c0` = U+0010, `\c_` =
@@ -1249,19 +1326,31 @@ globalThis.__WEColor = {
                         continue;
                     }
                     if (e >= '0' && e <= '9') {
-                        if (e === '0' && !unicode) {
-                            // Round-30 #5: non-u `\0` plus up to two octal
-                            // digits is one legacy-octal class item
-                            // (`\012` = \n), not {0} plus literal digits.
+                        if (!unicode && e >= '0' && e <= '7') {
+                            // Round-30 #5 / round-31 #1 (class side):
+                            // a non-u legacy-octal escape is ONE class
+                            // item — first digit 0-3 takes up to 3 octal
+                            // digits (`\012` = \n, `\123` = S), first
+                            // digit 4-7 up to 2 (`\41` = !, `\400` = a
+                            // space item plus a literal `0` item) —
+                            // never a backreference (classes have none)
+                            // and not {0} plus literal digits.
+                            const maxOct = e <= '3' ? 3 : 2;
                             let v = 0;
                             let q = p + 1;
                             let n = 0;
-                            while (n < 3 && q < tok.length - 1 && tok[q] >= '0' && tok[q] <= '7') {
+                            while (n < maxOct && q < tok.length - 1 && tok[q] >= '0' && tok[q] <= '7') {
                                 v = v * 8 + (tok.charCodeAt(q) - 48);
                                 q++; n++;
                             }
                             items.push({ ch: v, esc: true });
                             p = q; continue;
+                        }
+                        if (!unicode && (e === '8' || e === '9')) {
+                            // Annex B: `\8`/`\9` in a non-u class is
+                            // the literal digit character.
+                            items.push({ ch: e.charCodeAt(0), esc: true });
+                            p += 2; continue;
                         }
                         if (e === '0') items.push({ ch: 0, esc: true });
                         else items.push({ complex: true });
@@ -1270,6 +1359,17 @@ globalThis.__WEColor = {
                     items.push({ ch: e.charCodeAt(0), esc: true }); p += 2; continue;
                 }
                 if (c === '[' || (c === '&' && tok[p + 1] === '&')) { items.push({ complex: true }); p++; continue; }
+                // Round-31 #2: a raw surrogate pair inside a u-mode
+                // class is one astral codepoint item (the pattern
+                // string's UTF-16 pair decodes to a single code
+                // point), not two code-unit items.
+                if (unicode && p + 1 < tok.length - 1) {
+                    const u0 = tok.charCodeAt(p), u1 = tok.charCodeAt(p + 1);
+                    if (u0 >= 55296 && u0 <= 56319 && u1 >= 56320 && u1 <= 57343) {
+                        items.push({ ch: 65536 + ((u0 - 55296) << 10) + (u1 - 56320), esc: false });
+                        p += 2; continue;
+                    }
+                }
                 items.push({ ch: c.charCodeAt(0), esc: false }); p++;
             }
             // Assemble with the precise set union so complement members
@@ -1288,7 +1388,14 @@ globalThis.__WEColor = {
                     } else complex = true;
                     idx += 3; continue;
                 }
-                acc = __rxUnion(acc, __rxCodeSet(it.ch)); idx++;
+                // Round-31 #2: an astral class item (from a combined
+                // surrogate pair above, the only source of `ch`
+                // values > 0xFFFF here) is its finite codepoint
+                // range — it overlaps `[^\x00-\uFFFF]` exactly as a
+                // real astral codepoint does, and a negated class
+                // keeps the precise complement instead of collapsing
+                // through ANY to the empty set.
+                acc = __rxUnion(acc, it.ch > 65535 ? __rxFinite([[it.ch, it.ch]]) : __rxCodeSet(it.ch)); idx++;
             }
             if (complex) return __rxAny();
             if (!neg) return acc;
@@ -1518,6 +1625,7 @@ globalThis.__WEColor = {
                 // are likewise single atoms (their following digits /
                 // name letters are not separate literal atoms).
                 let end = i + 2;
+                let digitCode = null;
                 const e = src[i + 1];
                 if (unicode && e === 'u' && src[i + 2] === '{') {
                     let j = i + 3;
@@ -1537,15 +1645,73 @@ globalThis.__WEColor = {
                     if (src[j] === '>') end = j + 1;
                 } else if (e === 'c' && ((src[i + 2] >= 'A' && src[i + 2] <= 'Z') || (src[i + 2] >= 'a' && src[i + 2] <= 'z'))) {
                     end = i + 3;
+                } else if (unicode && e >= '0' && e <= '9') {
+                    // Round-31 #1 (u-mode): `\0` is the NUL char
+                    // (a digit after it is invalid in a genuine
+                    // pattern); `\1`…`\9` is a backreference over
+                    // the maximal decimal run (`\12` needs >=12
+                    // groups in u-mode), so consume the whole run
+                    // as one backreference atom instead of splitting
+                    // off trailing digits as literal atoms.
+                    if (e === '0') {
+                        end = i + 2;
+                        digitCode = 0;
+                    } else {
+                        let j = i + 1;
+                        while (j < src.length && src[j] >= '0' && src[j] <= '9') j++;
+                        end = j;
+                    }
+                } else if (!unicode && e >= '1' && e <= '9') {
+                    // Round-31 #1: parse the maximal decimal run. If
+                    // its number fits the pattern's TOTAL capture
+                    // count it is one backreference atom over the
+                    // whole run; otherwise QuickJS falls back to a
+                    // legacy-octal atom (Annex B): first digit 1-3
+                    // takes up to 3 octal digits (`\12` = LF,
+                    // `\123` = S), first digit 4-7 up to 2 (`\41` =
+                    // !, `\77` = ?), stopping before a non-octal
+                    // digit (`\18` = \x01 then a literal `8`, `\777`
+                    // = ? then `7`); `\8`/`\9` are literal digits.
+                    // Splitting `\12` as backreference `\1` plus a
+                    // literal `2` made `(\12?\n)+$` look disjoint
+                    // while QuickJS runs `(LF?LF)+$`.
+                    let j = i + 1;
+                    let dec = 0;
+                    while (j < src.length && src[j] >= '0' && src[j] <= '9') {
+                        if (dec <= 1000000) dec = dec * 10 + (src.charCodeAt(j) - 48);
+                        j++;
+                    }
+                    if (dec <= totalCaptureGroups) {
+                        end = j;
+                    } else if (e <= '7') {
+                        const maxOct = e <= '3' ? 3 : 2;
+                        let k = i + 1;
+                        let v = 0;
+                        let nDig = 0;
+                        while (nDig < maxOct && k < src.length && src[k] >= '0' && src[k] <= '7') {
+                            v = v * 8 + (src.charCodeAt(k) - 48);
+                            k++; nDig++;
+                        }
+                        end = k;
+                        digitCode = v;
+                    } else {
+                        end = i + 2;
+                        digitCode = src.charCodeAt(i + 1);
+                    }
                 } else if (!unicode && e === '0') {
                     // Round-30 #4: in non-u mode `\0` followed by up to two
                     // octal digits is one legacy-octal atom (`\01`, `\012`);
                     // in u-mode `\0` is a lone atom (a digit after it is
-                    // invalid there), so it keeps the default length.
+                    // invalid there), handled by the u-mode branch above.
                     let j = i + 2;
                     let n = 0;
-                    while (n < 2 && j < src.length && src[j] >= '0' && src[j] <= '7') { j++; n++; }
+                    let v = 0;
+                    while (n < 2 && j < src.length && src[j] >= '0' && src[j] <= '7') {
+                        v = v * 8 + (src.charCodeAt(j) - 48);
+                        j++; n++;
+                    }
                     end = j;
+                    digitCode = v;
                 }
                 // Round-30 #3: in u-mode a `\uXXXX` high surrogate
                 // immediately followed by a `\uXXXX` low-surrogate escape
@@ -1560,7 +1726,9 @@ globalThis.__WEColor = {
                 }
                 const tok = src.slice(i, end);
                 i = end;
+                rxDigitCode = digitCode;
                 afterAtom(tok, null);
+                rxDigitCode = null;
             } else if (ch === '[') {
                 let j = i + 1;
                 if (src[j] === '^') j++;
@@ -10713,6 +10881,60 @@ export function update(v) { return v; }",
         assert_eq!(
             step(&e)["r"],
             "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T|T|T|T|T|T"
+        );
+    }
+
+    #[test]
+    fn regexp_legacy_octal_and_class_surrogate_pair_bypasses_are_rejected() {
+        // Round-31: #1 legacy octal only handled `\0…`, so `\12`/`\41`/
+        // `\77` were split as a modelled backreference plus a literal
+        // digit: `(\12?\n)+$` (one capture group) parsed in QuickJS as
+        // a single octal-LF atom, i.e. `(LF?LF)+$`, but the checker saw
+        // an optional `2` disjoint from the mandatory `\n`. Decimal
+        // escapes now resolve like QuickJS libregexp (maximal decimal
+        // run vs the TOTAL capture count; overflow falls back to a
+        // legacy-octal atom — first digit 0-3 up to 3 digits, 4-7 up
+        // to 2 — or a literal `\8`/`\9`), in the tokenizer, the escape
+        // set decoder, and the class decoder. #2 a u-mode surrogate
+        // pair inside a character class was modelled as the two code
+        // units {D83D, DE00}, disjoint from `[^\x00-\uFFFF]`, while
+        // both atoms match one astral emoji in u-mode; escape and raw
+        // pairs now combine into one astral codepoint class item.
+        // Legit counterparts still pass: disjoint octal/class atoms,
+        // a genuine `\1` backreference, and a forward `\12` in a
+        // 12-group pattern (exec index 1 proves QuickJS treats it as
+        // the empty backreference, not an octal LF at index 0).
+        // Rejected cases use tiny subjects so a guard regression
+        // fails fast instead of hanging in native backtracking.
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            r#"export function update(v) {
+             const t = (p, s, f) => { try { return new RegExp(p, f).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+             const emoji = '\uD83D\uDE00';
+             const out = [
+              t('(\\12?\\n)+$', '\n\n!', ''),
+              t('(\\41?\\x21)+$', '!!#', ''),
+              t('(\\77?\\x3f)+$', '??#', ''),
+              t('([^\\x00-\\uFFFF]?[\\uD83D\\uDE00])+$', emoji + emoji + '!', 'u'),
+              t('([^\\x00-\\uFFFF]?[' + emoji + '])+$', emoji + emoji + '!', 'u'),
+              t('([\\12]?\\n)+$', '\n\n!', ''),
+              t('(ab?)+$', 'abab', ''),
+              t('(\\r?\\n)+$', '\r\n\r\n', ''),
+              t('(a)\\1+$', 'aaa', ''),
+              t('(\\12?a)+$', '\na\na', ''),
+              t('([\\uD83D\\uDE00]?a)+$', emoji + 'a' + emoji + 'a', 'u'),
+              t('(\\8?\\n)+$', '8\n8\n', ''),
+              (() => { try { const m = new RegExp('\\12(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)').exec('\nabcdefghijkl'); return m ? String(m.index) : 'null'; } catch (err) { return 'X' + err.name; } })(),
+             ];
+             return out.join('|'); }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T|T|1"
         );
     }
 

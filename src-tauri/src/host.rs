@@ -9,7 +9,7 @@
 
 use crate::models::{UniversalAdjustments, WallpaperSource};
 use parking_lot::{Condvar, Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -89,7 +89,14 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
             .iter()
             .any(|root| path == root || path.starts_with(root))
     };
-    let mut pending: Vec<(PathBuf, u32)> = roots.iter().map(|root| (root.clone(), 0)).collect();
+    // FIFO queue: roots are walked in caller order, so the first root
+    // (the install dir) claims the entry-cap budget before later roots
+    // (core assets). A LIFO stack seeded `[install, core]` popped core
+    // first, and past the cap the install root was never visited at all
+    // — in-place scene edits stayed invisible (only the root's own
+    // metadata hashed in the capped marker below).
+    let mut pending: VecDeque<(PathBuf, u32)> =
+        roots.iter().map(|root| (root.clone(), 0)).collect();
     let mut visited_dirs = std::collections::HashSet::new();
     let mut visited = 0usize;
     let mut capped = false;
@@ -112,7 +119,7 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
             }
         }};
     }
-    'walk: while let Some((path, depth)) = pending.pop() {
+    'walk: while let Some((path, depth)) = pending.pop_front() {
         visited += 1;
         if visited > REVISION_MAX_ENTRIES {
             capped = true;
@@ -233,7 +240,7 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
                         capped = true;
                         break;
                     }
-                    pending.push((entry.path(), depth + 1));
+                    pending.push_back((entry.path(), depth + 1));
                 }
             }
         } else {
@@ -3002,6 +3009,51 @@ impl WallpaperHost {
             fit.to_renderer() as u32,
             transition.to_renderer() as u32,
         );
+        // Cascade predecessors paired with the `previous` snapshots the two
+        // refreshes below move to the new globals (the pending-photo loop's
+        // photo `previous`, and every skipped-source photo `previous`): a
+        // same-source entry whose `written` matches such a `previous`
+        // *before* the move is the predecessor the cascade guard compares
+        // against the restored `previous` (see
+        // `refresh_clobbered_photo_defaults_locked`). Refreshing the
+        // `previous` alone left the predecessor's `written` at the old fit,
+        // so the guard missed after the restore and the pending photo
+        // behind it landed at the pre-change fit. Collected from
+        // pre-refresh clones here and applied after both loops, so neither
+        // loop's guards see half-moved snapshots. Every link of a chain is
+        // itself a refreshee above (its own `previous` is in the set), so
+        // this one pass pairs the whole cascade transitively.
+        let paired_predecessor_written: std::collections::HashSet<(String, String)> = {
+            let mut refreshed_previous: Vec<((String, String), SpanSourceSnapshot)> = Vec::new();
+            for (key, entry) in stash.iter() {
+                let written_is_pending_photo = entry.written.source == WallpaperSource::PhotoApi
+                    || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
+                        && entry.written.wallpaper_id.is_none());
+                let pending_photo_entry = !entry.landed
+                    && written_is_pending_photo
+                    && !monitors
+                        .get(&key.0)
+                        .is_some_and(|rt| !entry.written.matches(rt));
+                if !pending_photo_entry && !skipped_live_photo_sources.contains(&key.0) {
+                    continue;
+                }
+                if let Some(previous) = &entry.previous {
+                    if previous.is_photo_snapshot() {
+                        refreshed_previous.push((key.clone(), previous.clone()));
+                    }
+                }
+            }
+            stash
+                .iter()
+                .filter(|(key, entry)| {
+                    entry.written.is_photo_snapshot()
+                        && refreshed_previous.iter().any(|(previous_key, previous)| {
+                            previous_key.0 == key.0 && entry.written.matches_snapshot(previous)
+                        })
+                })
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
         for (key, entry) in stash.iter_mut() {
             let written_is_pending_photo = entry.written.source == WallpaperSource::PhotoApi
                 || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
@@ -3054,6 +3106,19 @@ impl WallpaperHost {
                     previous.adjustments.fit_mode = fit;
                 }
             }
+        }
+        // Paired predecessor `written` refresh (pairing collected above):
+        // the predecessor whose `written` matched a just-refreshed
+        // `previous` takes the same globals, or its cascade guard misses
+        // against the restored fields and strands the unwind there.
+        for (key, entry) in stash.iter_mut() {
+            if !paired_predecessor_written.contains(key) {
+                continue;
+            }
+            entry.written.uniforms.from_fit_mode = from_fit;
+            entry.written.uniforms.to_fit_mode = to_fit;
+            entry.written.uniforms.transition_mode = transition_mode;
+            entry.written.adjustments.fit_mode = fit;
         }
         drop(monitors);
         drop(stash);
@@ -3885,6 +3950,37 @@ mod tests {
         let revision = || scene_content_revision(std::slice::from_ref(&base)).unwrap();
         let initial = revision();
         assert_eq!(initial, revision(), "capped flat walk is stable");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scene_revision_first_root_claims_the_entry_cap_before_later_roots() {
+        // Roots are walked in caller order (install dir first, core assets
+        // second): with the second root alone exceeding the 8192-entry cap,
+        // an in-place edit under the first root must still change the
+        // revision. A LIFO walk visited core first and never reached the
+        // install root past the cap (only its root metadata hashed).
+        let base =
+            std::env::temp_dir().join(format!("truongpaper-revision-roots-{}", std::process::id()));
+        let install = base.join("install");
+        let core = base.join("core");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&core).unwrap();
+        std::fs::write(install.join("scene.json"), b"{}").unwrap();
+        for i in 0..8300 {
+            std::fs::write(core.join(format!("f{i:05}.txt")), b"x").unwrap();
+        }
+        let roots = vec![install.clone(), core.clone()];
+        let revision = || scene_content_revision(&roots).unwrap();
+        let initial = revision();
+        assert_eq!(initial, revision(), "capped multi-root walk is stable");
+        std::fs::write(install.join("scene.json"), b"{\"changed\":true}").unwrap();
+        assert_ne!(
+            initial,
+            revision(),
+            "an install-root edit is seen even when a later root saturates the cap"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -5000,6 +5096,81 @@ mod tests {
                 .to_fit_mode,
             scene_fit,
             "its previous snapshot keeps the scene fit too"
+        );
+    }
+
+    #[test]
+    fn photo_defaults_refresh_the_predecessor_paired_with_a_skipped_live_photos_previous() {
+        use crate::models::{IpcFitMode, IpcTransitionType};
+        // Span source S shows a landed photo, but a standing pending scene
+        // write owns it (its `written` carries the Workshop fields while
+        // `active` still shows the photo), so the live photo is skipped by
+        // the defaults update. The standing entry's photo `previous` is
+        // refreshed for its later restore; the predecessor entry whose
+        // `written` is that same photo snapshot must move with it, or the
+        // cascade guard (`written.matches(restored)`) misses on the fit.
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("S".to_string()));
+        host.set_photo("S", PathBuf::from("/s.jpg"), None);
+        let photo_previous = SpanSourceSnapshot::of(&host.monitor("S").unwrap());
+        assert!(photo_previous.is_photo_snapshot());
+        host.set_source(
+            "S",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-id".to_string(),
+            },
+            Some("scene-id".to_string()),
+            CompositorUniforms::default(),
+        );
+        let scene_written = SpanSourceSnapshot::of(&host.monitor("S").unwrap());
+        let scene_fit = scene_written.uniforms.to_fit_mode;
+        {
+            let mut stash = host.clobbered_span_source.lock();
+            stash.insert(
+                ("S".to_string(), "P".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(photo_previous.clone()),
+                    written: photo_previous.clone(),
+                    landed: true,
+                    seq: 1,
+                },
+            );
+            stash.insert(
+                ("S".to_string(), "A".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(photo_previous),
+                    written: scene_written,
+                    landed: false,
+                    seq: 2,
+                },
+            );
+        }
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        let fill = truongpaper_renderer::FitMode::Fill as u32;
+        let stash = host.clobbered_span_source.lock();
+        let standing = &stash[&("S".to_string(), "A".to_string())];
+        let predecessor = &stash[&("S".to_string(), "P".to_string())];
+        let restored = standing.previous.as_ref().expect("previous snapshot");
+        assert_eq!(
+            restored.uniforms.to_fit_mode, fill,
+            "the skipped photo's previous takes the new globals for its restore"
+        );
+        assert_eq!(
+            standing.written.uniforms.to_fit_mode, scene_fit,
+            "the standing scene write keeps its own fit"
+        );
+        assert_eq!(
+            predecessor.written.uniforms.to_fit_mode, fill,
+            "the predecessor written paired with that previous moves with it"
+        );
+        assert_eq!(
+            predecessor.written.adjustments.fit_mode,
+            IpcFitMode::Fill,
+            "…in adjustments too"
+        );
+        assert!(
+            predecessor.written.matches_snapshot(restored),
+            "the cascade guard still recognises the predecessor after the restore"
         );
     }
 

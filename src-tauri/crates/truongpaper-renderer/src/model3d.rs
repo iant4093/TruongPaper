@@ -1120,42 +1120,11 @@ impl ModelResources {
         diffuse: &wgpu::TextureView,
         mask: &wgpu::TextureView,
     ) -> GpuModel {
-        let finite3 = |a: [f32; 3], fallback: [f32; 3]| {
-            if a.iter().all(|x| x.is_finite()) {
-                a
-            } else {
-                fallback
-            }
-        };
-        let vertices: Vec<ModelVertex> = mesh
-            .vertices
-            .iter()
-            .map(|v| ModelVertex {
-                position: finite3(v.position, [0.0; 3]),
-                // Zero (or overflowing-length) normals normalise to NaN in the shader;
-                // replace them with the fallback, and unit-normalise the rest in f64.
-                normal: {
-                    let n = finite3(v.normal, [0.0, 1.0, 0.0]);
-                    let len =
-                        ((n[0] as f64).powi(2) + (n[1] as f64).powi(2) + (n[2] as f64).powi(2))
-                            .sqrt();
-                    if len > 0.0 && len.is_finite() {
-                        [
-                            (n[0] as f64 / len) as f32,
-                            (n[1] as f64 / len) as f32,
-                            (n[2] as f64 / len) as f32,
-                        ]
-                    } else {
-                        [0.0, 1.0, 0.0]
-                    }
-                },
-                uv: if v.uv.iter().all(|x| x.is_finite()) {
-                    v.uv
-                } else {
-                    [0.0; 2]
-                },
-            })
-            .collect();
+        // Cache lookup FIRST (by model-path key): on a hit the
+        // normalized vertex vector is never built — building it (one
+        // allocation plus an f64 normalisation per vertex) before the
+        // lookup charged that work to every repeated layer of an
+        // already-cached mesh.
         let cached = cache_key.and_then(|k| {
             self.mesh_cache
                 .try_borrow()
@@ -1165,6 +1134,45 @@ impl ModelResources {
         let (vertex_buffer, index_buffer, index_count) = match cached {
             Some((vb, ib, n)) => (vb, ib, n),
             None => {
+                // Build (and f64-normalize) the vertex vector only on
+                // a cache miss — see the lookup above.
+                let finite3 = |a: [f32; 3], fallback: [f32; 3]| {
+                    if a.iter().all(|x| x.is_finite()) {
+                        a
+                    } else {
+                        fallback
+                    }
+                };
+                let vertices: Vec<ModelVertex> = mesh
+                    .vertices
+                    .iter()
+                    .map(|v| ModelVertex {
+                        position: finite3(v.position, [0.0; 3]),
+                        // Zero (or overflowing-length) normals normalise to NaN in the shader;
+                        // replace them with the fallback, and unit-normalise the rest in f64.
+                        normal: {
+                            let n = finite3(v.normal, [0.0, 1.0, 0.0]);
+                            let len = ((n[0] as f64).powi(2)
+                                + (n[1] as f64).powi(2)
+                                + (n[2] as f64).powi(2))
+                            .sqrt();
+                            if len > 0.0 && len.is_finite() {
+                                [
+                                    (n[0] as f64 / len) as f32,
+                                    (n[1] as f64 / len) as f32,
+                                    (n[2] as f64 / len) as f32,
+                                ]
+                            } else {
+                                [0.0, 1.0, 0.0]
+                            }
+                        },
+                        uv: if v.uv.iter().all(|x| x.is_finite()) {
+                            v.uv
+                        } else {
+                            [0.0; 2]
+                        },
+                    })
+                    .collect();
                 let vb = std::sync::Arc::new(device.create_buffer_init(
                     &wgpu::util::BufferInitDescriptor {
                         label: Some("model3d_vertices"),

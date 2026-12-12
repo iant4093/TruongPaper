@@ -2338,7 +2338,7 @@ static LIVE_POSITION_PREV: Mutex<std::collections::BTreeMap<String, (String, usi
 
 /// Manual notes drained from `MANUAL_NOTES` during the current tick (as
 /// `(monitor_id, restart_playlist)`), mirrored by
-/// [`mirror_drained_manual_note`] so `live_reset_snapshot` keeps seeing a
+/// [`mirror_drained_manual_notes_locked`] so `live_reset_snapshot` keeps seeing a
 /// drained note's index effect (`manual_revert_index`) between the drain and
 /// the end-of-`plan` mirror refresh, which clears the set authoritatively
 /// under the same lock order the snapshot reads (see the plan-end mirror).
@@ -2372,42 +2372,73 @@ fn mirror_live_schedule(monitor_id: &str, s: &MonitorSchedule) {
     mirror_live_schedule_locked(&mut LIVE_SCHEDULES.lock(), monitor_id, s);
 }
 
-/// Updates the queued-restart mirrors for one manual note the moment
-/// `run_tick` drains it — not only at the end of `plan`. Draining removes
-/// the note from `MANUAL_NOTES`, so between the drain and the end-of-plan
-/// mirror refresh `controls` would see neither the queued note
-/// (`queued_playlist_restart_pending` reads `MANUAL_NOTES`) nor the
-/// deferred restart in the live mirror, and its forced-Next simulation
-/// would miss the pending first-item reset. A drained *non-restart* note is
-/// mirrored the same way (`LIVE_DRAINED_MANUAL_NOTES`): between the drain
-/// and the plan-end mirror its revert effect (`manual_revert_index`) would
-/// otherwise vanish entirely. A `None` (global Photo API) note is not
-/// mirrored (it never carries a playlist restart or revert); `plan`
-/// re-mirrors authoritatively afterwards (consuming the entry for monitors
-/// it applies the note to this tick, and clearing the drained set).
+/// Updates the queued-restart mirrors for the notes a tick drains — at
+/// drain time inside the take (see
+/// `take_manual_notes_with_snapshot_and_routed_groups`), not only at the
+/// end of `plan`. Draining removes a note from `MANUAL_NOTES`, so between
+/// the drain and the end-of-plan mirror refresh `controls` would see
+/// neither the queued note (`queued_playlist_restart_pending` reads
+/// `MANUAL_NOTES`) nor the deferred restart in the live mirror, and its
+/// forced-Next simulation would miss the pending first-item reset. A
+/// drained *non-restart* note is mirrored the same way
+/// (`LIVE_DRAINED_MANUAL_NOTES`): between the drain and the plan-end
+/// mirror its revert effect (`manual_revert_index`) would otherwise
+/// vanish entirely. A `None` (global Photo API) note is not mirrored (it
+/// never carries a playlist restart or revert); `plan` re-mirrors
+/// authoritatively afterwards (consuming the entry for monitors it applies
+/// the note to this tick, and clearing the drained set).
+/// Mirrors drained notes into the live registries against guards the
+/// caller already holds (in `live_reset_snapshot` order: schedules ->
+/// pending restarts -> drained notes; the production drain also holds
+/// `MANUAL_NOTES` between pending restarts and drained notes, see
+/// `take_manual_notes_with_snapshot_and_routed_groups`). Recording every
+/// drained note covers the snapshot window (see
+/// `LIVE_DRAINED_MANUAL_NOTES`): restart notes additionally set the
+/// restart flags, but a non-restart note's only snapshot-visible effect —
+/// the `manual_revert_index` revert — would otherwise vanish with the
+/// note until the end-of-`plan` mirror.
+fn mirror_drained_manual_notes_locked(
+    notes: &[ManualNote],
+    live: &mut std::collections::BTreeMap<String, LiveScheduleMirror>,
+    pending_restarts: &mut std::collections::BTreeSet<String>,
+    drained_notes: &mut std::collections::BTreeSet<(String, bool)>,
+) {
+    for note in notes {
+        let Some(monitor_id) = &note.monitor_id else {
+            continue;
+        };
+        drained_notes.insert((monitor_id.clone(), note.restart_playlist));
+        if !note.restart_playlist {
+            continue;
+        }
+        pending_restarts.insert(monitor_id.clone());
+        if let Some(mirror) = live.get_mut(monitor_id) {
+            mirror.restart_playlist_pending = true;
+        }
+    }
+}
+
+/// Single-note form of [`mirror_drained_manual_notes_locked`] for callers
+/// outside the drain's combined hold (tests replaying `run_tick`'s
+/// per-note mirror). The production drain mirrors inside the take, under
+/// the same hold as the `MANUAL_NOTES` drain itself.
+#[cfg(test)]
 fn mirror_drained_manual_note(note: &ManualNote) {
-    let Some(monitor_id) = &note.monitor_id else {
+    if note.monitor_id.is_none() {
         return;
-    };
+    }
     // One simultaneous hold in the snapshot's lock order (schedules ->
     // pending restarts -> drained notes): a snapshot either sees the whole
     // drained-note mirror or none of it, never a mix.
     let mut live = LIVE_SCHEDULES.lock();
     let mut pending_restarts = LIVE_PENDING_PLAYLIST_RESTARTS.lock();
     let mut drained_notes = LIVE_DRAINED_MANUAL_NOTES.lock();
-    // Record every drained note for the snapshot window (see
-    // `LIVE_DRAINED_MANUAL_NOTES`): restart notes additionally set the
-    // restart flags below, but a non-restart note's only snapshot-visible
-    // effect — the `manual_revert_index` revert — would otherwise vanish
-    // with the note until the end-of-`plan` mirror.
-    drained_notes.insert((monitor_id.clone(), note.restart_playlist));
-    if !note.restart_playlist {
-        return;
-    }
-    pending_restarts.insert(monitor_id.clone());
-    if let Some(mirror) = live.get_mut(monitor_id) {
-        mirror.restart_playlist_pending = true;
-    }
+    mirror_drained_manual_notes_locked(
+        std::slice::from_ref(note),
+        &mut live,
+        &mut pending_restarts,
+        &mut drained_notes,
+    );
 }
 
 /// The live schedule entry's raw playlist index for `monitor_id`, if one exists.
@@ -3281,7 +3312,12 @@ fn routed_entry_for_group(host: &crate::host::WallpaperHost, monitor_id: &str) -
 /// happen while `MANUAL_GENERATIONS` is held (lock order generations ->
 /// host stash/monitors): manual bumps land under that lock after their
 /// install writes have released the host locks, so no path holds them in
-/// the opposite order across a bump.
+/// the opposite order across a bump. The drain is also mirrored to the
+/// live registries before `MANUAL_NOTES` is released (lock order
+/// generations -> schedules -> pending restarts -> `MANUAL_NOTES` ->
+/// drained notes — the snapshot's subsequence), so a concurrent
+/// `live_reset_snapshot` sees each note queued or mirrored, never in
+/// neither place.
 fn take_manual_notes_with_snapshot_and_routed_groups(
     host: Option<&crate::host::WallpaperHost>,
     candidate_ids: &[String],
@@ -3298,7 +3334,29 @@ fn take_manual_notes_with_snapshot_and_routed_groups(
     let disconnected_peek = DISCONNECTED.lock().clone();
     let generations = MANUAL_GENERATIONS.lock();
     let snapshot = manual_generations_snapshot(&generations);
-    let notes = std::mem::take(&mut *MANUAL_NOTES.lock());
+    // Drain + mirror under one combined hold, in `live_reset_snapshot`'s
+    // lock order after the generations lock (schedules -> pending restarts
+    // -> `MANUAL_NOTES` -> drained notes): the snapshot reads queued and
+    // drained notes under a simultaneous hold of those statics, so it
+    // either still sees the note queued or already sees it mirrored —
+    // never neither (mirroring after this take returned let a snapshot
+    // land in the window and mis-simulate the forced Next). No path takes
+    // the generations lock while holding a live mirror, so prefixing the
+    // snapshot subsequence with it cannot invert.
+    let notes = {
+        let mut live = LIVE_SCHEDULES.lock();
+        let mut pending_restarts = LIVE_PENDING_PLAYLIST_RESTARTS.lock();
+        let mut queued_notes = MANUAL_NOTES.lock();
+        let mut drained_notes = LIVE_DRAINED_MANUAL_NOTES.lock();
+        let notes = std::mem::take(&mut *queued_notes);
+        mirror_drained_manual_notes_locked(
+            &notes,
+            &mut live,
+            &mut pending_restarts,
+            &mut drained_notes,
+        );
+        notes
+    };
     let mut groups: HashMap<String, Vec<(String, u64)>> = HashMap::new();
     if let Some(host) = host {
         let mut candidates: Vec<String> = candidate_ids.to_vec();
@@ -3617,10 +3675,10 @@ async fn run_tick(
             &tick_monitor_ids,
         );
     for note in manual_notes {
-        // Mirror the queued restart at drain time: the note has just left
-        // `MANUAL_NOTES`, so until `plan` re-mirrors at its end this is the
-        // only place `controls` can still see the pending reset.
-        mirror_drained_manual_note(&note);
+        // The take already mirrored each drained note into the live
+        // registries under the same hold as the `MANUAL_NOTES` drain, so
+        // `controls` never sees the note in neither place; only the
+        // in-memory scheduler application remains here.
         scheduler.note_manual(note);
     }
     for id in take_disconnected() {
@@ -6241,6 +6299,70 @@ mod tests {
             group.iter().any(|(id, _)| id == "SRC-DISC"),
             "span source itself in its group: {group:?}"
         );
+    }
+
+    #[test]
+    fn drain_take_mirrors_notes_before_returning_so_no_snapshot_window_loses_them() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let host = crate::host::WallpaperHost::new();
+
+        // Restart note: the production take drains AND mirrors under one
+        // hold, so by the time it returns the queued note is gone from
+        // `MANUAL_NOTES` and the entry-less restart flag already carries
+        // its effect — no window where `live_reset_snapshot` sees neither.
+        let restart_id = "TAKE-MIRROR-RESTART";
+        note_manual_rotation(Some(restart_id), true);
+        assert!(queued_playlist_restart_pending(restart_id));
+        let (notes, _snapshot, _groups) = take_manual_notes_with_snapshot_and_routed_groups(
+            None,
+            std::slice::from_ref(&restart_id.to_string()),
+            std::slice::from_ref(&restart_id.to_string()),
+        );
+        assert!(notes.iter().any(|note| {
+            note.monitor_id.as_deref() == Some(restart_id) && note.restart_playlist
+        }));
+        assert!(!queued_playlist_restart_pending(restart_id));
+        assert!(
+            live_playlist_restart_pending(restart_id),
+            "the drained restart is mirrored by the take itself"
+        );
+        let snap = live_reset_snapshot(&host, restart_id, &WallpaperSource::PhotoApi);
+        assert!(snap.entryless_playlist_restart_pending);
+        assert!(!snap.queued_playlist_restart_pending);
+        LIVE_PENDING_PLAYLIST_RESTARTS.lock().remove(restart_id);
+        LIVE_DRAINED_MANUAL_NOTES
+            .lock()
+            .remove(&(restart_id.to_string(), true));
+
+        // Non-restart note: its revert effect is likewise mirrored by the
+        // take (the drained set), so the snapshot still reports the
+        // rollback base after the note leaves `MANUAL_NOTES`.
+        let revert_id = "TAKE-MIRROR-REVERT";
+        let source = WallpaperSource::Playlist {
+            playlist_id: "p1".to_string(),
+        };
+        LIVE_POSITION_PREV
+            .lock()
+            .insert(revert_id.to_string(), ("p1".to_string(), 1));
+        note_manual_rotation(Some(revert_id), false);
+        let (notes, _snapshot, _groups) = take_manual_notes_with_snapshot_and_routed_groups(
+            None,
+            std::slice::from_ref(&revert_id.to_string()),
+            std::slice::from_ref(&revert_id.to_string()),
+        );
+        assert!(notes.iter().any(|note| {
+            note.monitor_id.as_deref() == Some(revert_id) && !note.restart_playlist
+        }));
+        let snap = live_reset_snapshot(&host, revert_id, &source);
+        assert_eq!(
+            snap.manual_revert_index,
+            Some(1),
+            "the drained non-restart note still reverts in the snapshot window"
+        );
+        LIVE_POSITION_PREV.lock().remove(revert_id);
+        LIVE_DRAINED_MANUAL_NOTES
+            .lock()
+            .remove(&(revert_id.to_string(), false));
     }
 
     #[test]

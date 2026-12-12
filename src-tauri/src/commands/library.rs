@@ -1686,21 +1686,34 @@ pub async fn library_import_local(
     // covering the destination plus a live row denoting it (and no
     // live-row override) is the startup sweep's stranded-restore criteria.
     // Judged under the DB lock here, before the copy starts.
-    let (snap_tombstone, snap_live_row, snap_override) = match &planned_dest {
+    let (snap_tombstone, snap_live_row, snap_override, snap_failed) = match &planned_dest {
         Some(dest) => {
             let dest_string = dest.to_string_lossy().into_owned();
             let conn = state.db.lock();
+            // Fail closed: a DB read error must not read as "no tombstone /
+            // no live row" — that disabled the stranded protection below
+            // and let the stale cleanup delete an aside that is the sole
+            // copy behind a refused destination. On error `snap_failed`
+            // skips the stale cleanup for this whole pass instead.
+            let tombstone = db::pending_delete_dirs(&conn)
+                .map(|pending| tombstone_covers(&pending, &dest_string));
+            let live_row = live_row_dirs_covering(&conn, &dest_string).map(|rows| !rows.is_empty());
+            let failed = tombstone.is_err() || live_row.is_err();
+            if failed {
+                tracing::warn!(
+                    "import of {} could not snapshot the stranded-aside state; \
+                     skipping stale-aside cleanup this pass",
+                    dest_string
+                );
+            }
             (
-                db::pending_delete_dirs(&conn)
-                    .map(|pending| tombstone_covers(&pending, &dest_string))
-                    .unwrap_or(false),
-                live_row_dirs_covering(&conn, &dest_string)
-                    .map(|rows| !rows.is_empty())
-                    .unwrap_or(false),
+                tombstone.unwrap_or(false),
+                live_row.unwrap_or(false),
                 !live_row_override_keys_covering(&conn, &dest_string).is_empty(),
+                failed,
             )
         }
-        None => (false, false, false),
+        None => (false, false, false, false),
     };
     let join_result = tokio::task::spawn_blocking(move || {
         let mut backup: Option<(PathBuf, PathBuf)> = None;
@@ -1751,7 +1764,11 @@ pub async fn library_import_local(
                                 None => true,
                             }
                         };
-                    if stale && !stranded_restorable && std::fs::symlink_metadata(dest).is_ok() {
+                    if stale
+                        && !snap_failed
+                        && !stranded_restorable
+                        && std::fs::symlink_metadata(dest).is_ok()
+                    {
                         let _ = std::fs::remove_dir_all(entry.path());
                         let _ = std::fs::remove_file(import_backup_marker_path(&entry.path()));
                         let _ =
@@ -2094,12 +2111,23 @@ pub async fn library_import_local(
                 // below must not throw away the planned folder's aside
                 // copy on that suspicion alone. Decides the rollback below
                 // (a completed delete keeps no copy).
+                // Also when the source changed mid-copy (actual ≠ planned):
+                // the snapshot generation belongs to the *planned* folder,
+                // so a completed delete of the planned folder proves
+                // completion just as directly — checking only the actual
+                // folder missed it and the rollback below restored the
+                // previous (planned) copy over the refused one, resurrecting
+                // the folder the user deleted while the deleted files
+                // lingered for the session. Both copies are discarded then.
                 refused_delete_completed = import_guard.is_some()
-                    && dest_matches_planned
-                    && wallpaper_completed_delete_changed_since(
-                        &found.install_dir,
-                        import_generation,
-                    );
+                    && ((dest_matches_planned
+                        && wallpaper_completed_delete_changed_since(
+                            &found.install_dir,
+                            import_generation,
+                        ))
+                        || planned_dest_string.as_deref().is_some_and(|planned| {
+                            wallpaper_completed_delete_changed_since(planned, import_generation)
+                        }));
                 return Err(
                     "That wallpaper is being deleted; please try importing it again in a moment"
                         .to_string(),
@@ -2925,7 +2953,7 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
             // validated decision. Any read failure leaves every aside for
             // a later sweep.
             let dest_string = dest.to_string_lossy().into_owned();
-            let (stranded, stranded_except_leftover) = match (
+            let (stranded, _stranded_except_leftover) = match (
                 db::pending_delete_dirs(conn),
                 live_row_dirs_covering(conn, &dest_string),
             ) {
@@ -3020,16 +3048,20 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                         selected.display()
                     );
                 }
-            } else if superseded_leftover && stranded_except_leftover {
-                // A discard-marked leftover blocked the stranded restore
-                // above (its removal failed this sweep): retain every
-                // candidate for the next sweep instead of discarding the
-                // newest previous copy as superseded — the refused `dest`
-                // copy stays as-is (no tombstone clear either: the pending
-                // sweep below keeps the tombstone deferred while a
-                // non-discard-marked candidate restore is still pending,
-                // see `import_aside_still_pending_for_dir`), and the
-                // leftover's discard is retried at the next startup.
+            } else if superseded_leftover {
+                // A discard-marked leftover remained this sweep (its
+                // removal failed above): retain every candidate for the
+                // next sweep instead of discarding the newest previous
+                // copy as superseded — the destination copy stays as-is
+                // (no tombstone clear either: the pending sweep below
+                // keeps the tombstone deferred while a non-discard-marked
+                // candidate restore is still pending, see
+                // `import_aside_still_pending_for_dir`), and the leftover's
+                // discard is retried at the next startup. Retained
+                // whenever a leftover blocks the group decision, not only
+                // on the stranded path: discarding candidates while a
+                // discard already failed once risks losing the newest
+                // previous copy on a misjudged "legit dest" read.
                 tracing::warn!(
                     "startup sweep keeps the import asides for {} and the destination \
                      as-is: a discard-marked leftover blocks the stranded restore and \

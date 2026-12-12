@@ -1405,10 +1405,17 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // searches and membership tests are count lookups, so a deep
         // segment (800k nested divs in one foreignObject) stays linear.
         // DOCTYPE scan state machine (shared by the main and template
-        // bogus-comment handlers): `phase` 0 = before-name, 1 = name,
-        // 2 = after-name. Quotes are literal name characters in phases
-        // 0-1 (no quote tracking); only after the name do quotes open
-        // quoted identifiers (public/system ids) whose `>` is data.
+        // bogus-comment handlers; input is the lowercased copy):
+        // `phase` 0 = before-name, 1 = name, 2 = after-name (no keyword
+        // yet), 3 = after a PUBLIC keyword, 4 = after a SYSTEM keyword,
+        // 5 = bogus, 6..=10 = matching "public" (progress 1..=5),
+        // 11..=15 = matching "system" (progress 1..=5). Quotes are
+        // literal in phases 0-1 (name characters — a `>` there ends the
+        // declaration) and in after-name BEFORE any PUBLIC/SYSTEM
+        // keyword has been seen (an invalid character sequence after the
+        // name goes bogus, where the next `>` ends it). Only once the
+        // keyword has been seen do quotes open quoted identifiers
+        // (phase 3/4) whose `>` is data until the matching quote.
         // Returns true when `b` closes the declaration (`>` outside a
         // quoted identifier).
         fn doctype_scan_byte(phase: &mut u8, quote: &mut Option<u8>, b: u8) -> bool {
@@ -1433,11 +1440,59 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         *phase = 2;
                     }
                 }
-                _ => {
-                    if b == b'"' || b == b'\'' {
-                        *quote = Some(b);
+                2 => {
+                    if !is_ws {
+                        *phase = match b {
+                            b'p' => 6,
+                            b's' => 11,
+                            _ => 5, // invalid sequence after the name: bogus
+                        };
                     }
                 }
+                3 | 4 => {
+                    if b == b'"' || b == b'\'' {
+                        *quote = Some(b);
+                    } else if !is_ws {
+                        *phase = 5; // missing quote before identifier: bogus
+                    }
+                }
+                6..=10 => {
+                    let want = match *phase {
+                        6 => b'u',
+                        7 => b'b',
+                        8 => b'l',
+                        9 => b'i',
+                        _ => b'c',
+                    };
+                    *phase = if b == want {
+                        if want == b'c' {
+                            3
+                        } else {
+                            *phase + 1
+                        }
+                    } else {
+                        5
+                    };
+                }
+                11..=15 => {
+                    let want = match *phase {
+                        11 => b'y',
+                        12 => b's',
+                        13 => b't',
+                        14 => b'e',
+                        _ => b'm',
+                    };
+                    *phase = if b == want {
+                        if want == b'm' {
+                            4
+                        } else {
+                            *phase + 1
+                        }
+                    } else {
+                        5
+                    };
+                }
+                _ => {}
             }
             false
         }
@@ -1484,7 +1539,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             stack: &mut ForeignHtmlStack,
             depth: usize,
             targets: &[&str],
-            exclude: Option<&str>,
         ) -> bool {
             let scope_tag = if targets.contains(&"li") { "li" } else { "dd" };
             let Some(pos) = targets
@@ -1499,7 +1553,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             {
                 return false;
             }
-            pop_implied_foreign_html_end_tags(stack, depth, exclude);
+            // Generate implied end tags EXCEPT for the encountered
+            // dd/dt element (the one the scope loop found at `pos`), not
+            // the incoming start-tag name: excluding the incoming name
+            // would pop the encountered element as an implied end and
+            // then truncate through the NEXT dd/dt below it (past a
+            // special barrier), closing elements the spec loop stops at.
+            let encountered = stack.open[pos].clone();
+            pop_implied_foreign_html_end_tags(stack, depth, Some(&encountered));
             let Some(pos) = targets
                 .iter()
                 .filter_map(|t| stack.segment_rposition(depth, t))
@@ -1597,11 +1658,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             match eff {
                 "li" => {
                     foreign_html_close_in_segment(stack, depth, "p");
-                    foreign_html_close_list_item(stack, depth, &["li"], Some("li"));
+                    foreign_html_close_list_item(stack, depth, &["li"]);
                 }
                 "dd" | "dt" => {
                     foreign_html_close_in_segment(stack, depth, "p");
-                    foreign_html_close_list_item(stack, depth, &["dd", "dt"], Some(eff));
+                    foreign_html_close_list_item(stack, depth, &["dd", "dt"]);
                 }
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     foreign_html_close_in_segment(stack, depth, "p");
@@ -2006,7 +2067,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             seqs: &mut Vec<u64>,
             base: usize,
             targets: &[&str],
-            exclude: Option<&str>,
         ) -> bool {
             let scope_tag = if targets.contains(&"li") { "li" } else { "dd" };
             let Some(pos) = targets
@@ -2021,7 +2081,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             {
                 return false;
             }
-            html_ancestor_pop_implied(stack, counts, seqs, base, exclude);
+            // Exclude the ENCOUNTERED dd/dt at `pos` from the implied
+            // pops, not the incoming tag name (foreign twin above): the
+            // incoming exclusion popped the encountered element as
+            // implied and truncated through the next dd/dt below it.
+            let encountered = stack[pos].clone();
+            html_ancestor_pop_implied(stack, counts, seqs, base, Some(&encountered));
             let Some(pos) = targets
                 .iter()
                 .filter_map(|t| counts.rposition_from(t, base))
@@ -2125,18 +2190,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             match eff {
                 "li" => {
                     html_ancestor_close_in(stack, counts, seqs, base, "p");
-                    html_ancestor_close_list_item(stack, counts, seqs, base, &["li"], Some("li"));
+                    html_ancestor_close_list_item(stack, counts, seqs, base, &["li"]);
                 }
                 "dd" | "dt" => {
                     html_ancestor_close_in(stack, counts, seqs, base, "p");
-                    html_ancestor_close_list_item(
-                        stack,
-                        counts,
-                        seqs,
-                        base,
-                        &["dd", "dt"],
-                        Some(eff),
-                    );
+                    html_ancestor_close_list_item(stack, counts, seqs, base, &["dd", "dt"]);
                 }
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     html_ancestor_close_in(stack, counts, seqs, base, "p");
@@ -3097,11 +3155,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             i += 4;
                             continue;
                         }
-                        if template_script_escape > 0 && window.starts_with(b"--!>") {
-                            template_script_escape = 0;
-                            i += 4;
-                            continue;
-                        }
+                        // No `--!>` exit here: per WHATWG §13.2.5.22/29 the
+                        // escaped and double-escaped dash-dash states have
+                        // no `!` transition — `!` is ordinary escaped data
+                        // (anything-else → back to the escaped/double-
+                        // escaped state, reconsume), so `--!>` stays in the
+                        // current escape state; only `-->` (`>` in the
+                        // dash-dash state) returns to plain script data.
                         if template_script_escape > 0 && window.starts_with(b"-->") {
                             template_script_escape = 0;
                             i += 3;
@@ -3873,11 +3933,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         i += 4;
                         continue;
                     }
-                    if script_escape > 0 && window.starts_with(b"--!>") {
-                        script_escape = 0;
-                        i += 4;
-                        continue;
-                    }
+                    // No `--!>` exit: WHATWG §13.2.5.22/29 escaped and
+                    // double-escaped dash-dash states have no `!`
+                    // transition (`!` is ordinary escaped data reconsumed
+                    // in the same state), so `--!>` does not leave the
+                    // escaped/double-escaped state — the following
+                    // `</script>` in double-escaped data still only drops
+                    // back to single-escaped. Only `-->` exits (to plain).
                     if script_escape > 0 && window.starts_with(b"-->") {
                         script_escape = 0;
                         i += 3;
@@ -4849,11 +4911,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 i += 4;
                 continue;
             }
-            if script_escape > 0 && lower_bytes[i..].starts_with(b"--!>") {
-                script_escape = 0;
-                i += 4;
-                continue;
-            }
+            // No `--!>` exit (WHATWG §13.2.5.22/29: no `!` transition in
+            // the escaped/double-escaped dash-dash states; `!` is
+            // ordinary escaped data) — only `-->` leaves the escape.
             if script_escape > 0 && lower_bytes[i..].starts_with(b"-->") {
                 script_escape = 0;
                 i += 3;

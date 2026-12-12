@@ -26,6 +26,16 @@ export function editableTarget(target: EventTarget | null): Editable | null {
   return null;
 }
 
+/** Inert fields are treated exactly like disabled ones: an inert subtree
+ *  behind the menu must not allow Copy/Cut/Paste/Select-all (focus() no-ops
+ *  there, but the setRangeText/native-setter fallbacks would still mutate
+ *  the hidden field). The property, an attribute on the field itself, or
+ *  any inert ancestor (closest covers self) all count. */
+function fieldIsInert(field: Editable): boolean {
+  try { if ((field as HTMLElement).inert) return true; } catch { /* fall through */ }
+  try { return !!field.closest?.('[inert]'); } catch { return false; }
+}
+
 function hasSelection(field: Editable): boolean {
   try {
     return (field.selectionStart ?? 0) !== (field.selectionEnd ?? 0);
@@ -96,6 +106,25 @@ const windowSelectionMatches = (snap: SelectionSnapshot): boolean => {
 
 /** Replaces the field's selection with `text` the way typing would (React sees the change). */
 function insertText(field: Editable, text: string) {
+  // Inert backstop: never mutate a hidden/inert field through the
+  // setRangeText/native-setter fallbacks below (focus() no-ops there, but
+  // the direct value writes would still land).
+  if (fieldIsInert(field)) return;
+  // Native paste respects maxLength; the fallbacks below do not, so
+  // truncate like native paste: the inserted text may fill only what the
+  // selection replacement leaves of the limit (a whole-value native-setter
+  // write replaces everything, so it may fill the whole limit).
+  const truncateToMaxLength = (toInsert: string, replacedLength: number | null): string => {
+    try {
+      const maxLength = field.maxLength;
+      if (typeof maxLength !== 'number' || maxLength < 0) return toInsert;
+      const currentLength = field.value?.length ?? 0;
+      const allowed = replacedLength === null
+        ? maxLength
+        : maxLength - Math.max(0, currentLength - replacedLength);
+      return toInsert.slice(0, Math.max(0, allowed));
+    } catch { return toInsert; }
+  };
   field.focus();
   let inserted = false;
   try { inserted = document.execCommand('insertText', false, text); } catch { inserted = false; }
@@ -109,7 +138,7 @@ function insertText(field: Editable, text: string) {
     const start = field.selectionStart;
     const end = field.selectionEnd;
     if (start === null || end === null) throw new Error('selection API unavailable');
-    field.setRangeText(text, start, end, 'end');
+    field.setRangeText(truncateToMaxLength(text, end - start), start, end, 'end');
   } catch {
     // Write through the NATIVE value setter, bypassing React's tracked
     // instance setter: `field.value = text` updates React's value tracker to
@@ -118,8 +147,9 @@ function insertText(field: Editable, text: string) {
     // invalid number text sanitized to '' with no onChange at all).
     const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value')
       ?? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-    if (descriptor?.set) descriptor.set.call(field, text);
-    else field.value = text;
+    const truncated = truncateToMaxLength(text, null);
+    if (descriptor?.set) descriptor.set.call(field, truncated);
+    else field.value = truncated;
   }
   field.dispatchEvent(new Event('input', { bubbles: true }));
 }
@@ -133,7 +163,9 @@ export function contextMenuItems(
   const field = editableTarget(target);
   const selected = field ? '' : window.getSelection()?.toString() ?? '';
   if (field) {
-    const readOnly = field.readOnly || field.disabled;
+    // Inert counts as disabled for every field command (Copy included).
+    const inert = fieldIsInert(field);
+    const readOnly = field.readOnly || field.disabled || inert;
     const some = hasSelection(field);
     // Build-time snapshot: typing/Backspace behind a mouse-opened menu (focus
     // stays in the field) must not desync Cut/Copy — at activation the field
@@ -169,7 +201,8 @@ export function contextMenuItems(
       if (fieldDriftedSinceBuild()) return;
       // Disabled-drift aborts ALL field commands (Copy included — it used
       // to check only Cut, so Copy proceeded from a disabled field).
-      if (field.disabled || (command === 'cut' && field.readOnly)) return;
+      // Inert is disabled-equivalent here too.
+      if (field.disabled || fieldIsInert(field) || (command === 'cut' && field.readOnly)) return;
       field.focus();
       // Intent snapshot at start (same pattern as Paste below): after the
       // clipboard await, a detached field, a focus the user has since
@@ -192,7 +225,7 @@ export function contextMenuItems(
       } catch { selAtStart = null; }
       const intentLost = (): boolean => {
         if (!field.isConnected) return true;
-        if (field.disabled || (command === 'cut' && field.readOnly)) return true;
+        if (field.disabled || fieldIsInert(field) || (command === 'cut' && field.readOnly)) return true;
         if (valueAtStart !== null) {
           try { if (field.value !== valueAtStart) return true; } catch { /* unreadable: skip */ }
         }
@@ -226,11 +259,11 @@ export function contextMenuItems(
     };
     items.push(
       { label: 'Cut', icon: <Scissors size={14} />, disabled: readOnly || !some || field.type === 'password', run: () => runFieldCommand('cut') },
-      { label: 'Copy', icon: <Copy size={14} />, disabled: field.disabled || !some || field.type === 'password', run: () => runFieldCommand('copy') },
+      { label: 'Copy', icon: <Copy size={14} />, disabled: field.disabled || inert || !some || field.type === 'password', run: () => runFieldCommand('copy') },
       {
         label: 'Paste', icon: <ClipboardPaste size={14} />, disabled: readOnly,
         run: async () => {
-          if (!field.isConnected || field.readOnly || field.disabled) return;
+          if (!field.isConnected || field.readOnly || field.disabled || fieldIsInert(field)) return;
           // Intent snapshot at start: paste only lands if the user has not
           // moved on during the clipboard await — a field that unmounted
           // (detached), stopped being editable, changed value/selection,
@@ -250,7 +283,7 @@ export function contextMenuItems(
             }
           } catch { selAtStart = null; }
           const intentLost = (): boolean => {
-            if (!field.isConnected || field.readOnly || field.disabled) return true;
+            if (!field.isConnected || field.readOnly || field.disabled || fieldIsInert(field)) return true;
             if (valueAtStart !== null) {
               try { if (field.value !== valueAtStart) return true; } catch { /* skip */ }
             }
@@ -282,7 +315,7 @@ export function contextMenuItems(
           }
         },
       },
-      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled || !fieldSupportsSelection(field), run: () => { if (!field.isConnected || field.disabled || !fieldSupportsSelection(field)) return; field.focus(); field.select(); } },
+      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled || inert || !fieldSupportsSelection(field), run: () => { if (!field.isConnected || field.disabled || fieldIsInert(field) || !fieldSupportsSelection(field)) return; field.focus(); field.select(); } },
     );
   } else if (selected) {
     // Build-time selection snapshot (string + range): revalidated at
@@ -421,19 +454,22 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     } catch { /* selection API unavailable */ }
     // Disabled-drift counts as drift for EVERY field command: a field
     // merely disabled after build must abort (Copy included), not just
-    // value/selection/connection changes.
+    // value/selection/connection changes. Inert is disabled-equivalent.
     let disabledDrift = false;
+    let inertDrift = false;
     try { disabledDrift = !!field.isConnected && !!field.disabled; } catch { disabledDrift = false; }
+    try { inertDrift = !!field.isConnected && fieldIsInert(field); } catch { inertDrift = false; }
+    const inertNow = inertDrift;
     const current = menuRef.current;
     if (current && field.isConnected) {
       const hasSel = hasSelection(field);
       let changed = false;
       const nextItems = current.items.map((it) => {
         let disabled: boolean;
-        if (it.label === 'Cut') disabled = drifted || field.disabled || !hasSel || field.type === 'password' || field.readOnly;
-        else if (it.label === 'Copy') disabled = drifted || field.disabled || !hasSel || field.type === 'password';
-        else if (it.label === 'Paste') disabled = field.readOnly || field.disabled;
-        else if (it.label === 'Select all') disabled = field.disabled || !fieldSupportsSelection(field);
+        if (it.label === 'Cut') disabled = drifted || field.disabled || inertNow || !hasSel || field.type === 'password' || field.readOnly;
+        else if (it.label === 'Copy') disabled = drifted || field.disabled || inertNow || !hasSel || field.type === 'password';
+        else if (it.label === 'Paste') disabled = field.readOnly || field.disabled || inertNow;
+        else if (it.label === 'Select all') disabled = field.disabled || inertNow || !fieldSupportsSelection(field);
         else return it;
         if (it.disabled === disabled) return it;
         changed = true;
@@ -454,7 +490,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const h = highlightRef.current;
       if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
     }
-    return drifted || disabledDrift;
+    return drifted || disabledDrift || inertDrift;
   }, []);
 
   // Held-key repeat swallower, armed when an Enter/Space press ACTIVATES a
@@ -503,6 +539,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
+      // Re-arm the safety deadline on EACH swallowed repeat: a press held
+      // past the fixed 5s arm would otherwise expire mid-hold and let a
+      // later repeat (or the keyup) through to the opener. The keyup (or
+      // blur) still cleans up; the timer only bounds a missed keyup,
+      // measured from the LAST repeat.
+      window.clearTimeout(safetyTimer);
+      safetyTimer = window.setTimeout(cleanup, 5000);
     };
     const onRepeatKeyUp = (event: KeyboardEvent): void => {
       if (event.key !== activationKey) return;
@@ -515,7 +558,8 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     };
     // Safety timeout + blur cleanup: a missed keyup (Alt-Tab away and back)
     // must not leak this listener swallowing the next genuine Space keyup.
-    const safetyTimer = window.setTimeout(cleanup, 5000);
+    // Re-armed per swallowed repeat above (a held press can outlast 5s).
+    let safetyTimer = window.setTimeout(cleanup, 5000);
     swallowerCleanupRef.current?.();
     swallowerCleanupRef.current = cleanup;
     window.addEventListener('keydown', onRepeatKeyDown, true);
@@ -548,7 +592,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const field = fieldSnap.field;
       let stateBlocked = false;
       try {
-        stateBlocked = !field.isConnected || field.disabled
+        stateBlocked = !field.isConnected || field.disabled || fieldIsInert(field)
           || ((item.label === 'Paste' || item.label === 'Cut') && field.readOnly)
           || (item.label === 'Select all' && !fieldSupportsSelection(field));
       } catch { stateBlocked = true; }
@@ -787,8 +831,33 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // Resize/scroll closes go through closeAndRestore like Escape/Tab: a
     // keyboard-invoked menu holds list focus, and a plain close() unmount
     // would strand focus on <body> instead of returning it to the opener.
+    // Scrolls that do NOT move the anchor are exempt: the menu's own
+    // overflow scroll (target inside the list) and the opener field's
+    // caret scroll (target is / is inside the opener field — the menu is
+    // anchored to the field's position, which a caret scroll inside it
+    // does not detach). Only scrolls that move the anchor (window/document
+    // scroll and other scroll containers) dismiss.
+    const onScrollDismiss = (event: Event) => {
+      try {
+        const target = event.target;
+        const list = listRef.current;
+        if (list && (target === list || (target instanceof Node && list.contains(target)))) return;
+        const opener = openerRef.current;
+        if (opener && opener !== document.body && opener !== document.documentElement) {
+          // Exactly the opener field itself (its caret scroll): a scroll
+          // on any OTHER element — even inside the opener's subtree —
+          // moves the anchor and dismisses below.
+          if (target === opener) return;
+          try {
+            const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+            if (list && path.includes(list)) return;
+          } catch { /* target checks above stand */ }
+        }
+      } catch { /* fall through to dismissal */ }
+      closeAndRestore();
+    };
     window.addEventListener('resize', closeAndRestore);
-    document.addEventListener('scroll', closeAndRestore, true);
+    document.addEventListener('scroll', onScrollDismiss, true);
     return () => {
       popEscapeLayer(layer);
       if (layerRef.current === layer) layerRef.current = null;
@@ -801,7 +870,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       document.removeEventListener('keydown', onNavKey, true);
       window.removeEventListener('blur', close);
       window.removeEventListener('resize', closeAndRestore);
-      document.removeEventListener('scroll', closeAndRestore, true);
+      document.removeEventListener('scroll', onScrollDismiss, true);
     };
   }, [menuInstance, close, closeAndRestore, armRepeatSwallower, refreshMenuForFieldDrift, activateMenuItem]);
 

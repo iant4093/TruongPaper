@@ -487,11 +487,25 @@ impl Timeline {
                     } else {
                         0.0
                     };
+                    // A non-finite computed frame (a poisoned frozen)
+                    // must not overwrite the recorded shown frame:
+                    // fall back to the last finite wall frame (or 0
+                    // when nothing was ever shown) so the recording
+                    // below always holds a finite shown frame.
+                    let frame = if frame.is_finite() {
+                        frame
+                    } else if s.last_wall_frame.is_finite() {
+                        s.last_wall_frame
+                    } else {
+                        0.0
+                    };
                     // Record the shown frame on EVERY paused sample: a
                     // paused sample at frame 0 counts as shown. Without
                     // this, play() -> pause() with no playing sample in
                     // between fell back to the current system wall clock
                     // in `pause()` instead of holding the shown frame.
+                    // The wall-clock fallback in `pause()` therefore
+                    // only fires when nothing was ever sampled.
                     let mut s = s;
                     s.last_wall_frame = frame;
                     if frame.is_finite() && self.fps.is_finite() && self.fps > 0.0 {

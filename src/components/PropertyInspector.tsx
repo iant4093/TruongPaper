@@ -725,6 +725,13 @@ export function evaluatePropertyCondition(
       const member = (peek() as { member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'toUpperCase' | 'trim' | 'replace' | 'join' }).member;
       pos += 1;
       if (member === 'length') {
+        // Charge per .length member (plain per-token step, like the other
+        // members' entry charges): the paren backtracking in parseOperand
+        // re-parses a chain ~1000x, and an uncharged .length loop let that
+        // reparse work run unbounded under MAX_STEPS (reading a length is
+        // O(1), but CONSUMING the token is the work being repeated).
+        steps += 1;
+        if (steps > MAX_STEPS) return PARSE_FAILURE;
         value = value === undefined || value === null ? 0 : Array.isArray(value) ? value.length : String(value).length;
         continue;
       }

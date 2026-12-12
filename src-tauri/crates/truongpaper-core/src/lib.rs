@@ -416,6 +416,15 @@ fn sync_parent_dir(path: &Path) {
 /// kept forever as the "oldest snapshot" while holding no usable data.
 fn backup_is_valid(path: &Path) -> bool {
     use std::io::Read as _;
+    // Stat the file type BEFORE opening: opening a FIFO (or other
+    // non-regular file placed at the backup path) can block indefinitely,
+    // while `metadata` does not open the file at all.
+    let Ok(stat) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !stat.file_type().is_file() || stat.len() == 0 {
+        return false;
+    }
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
@@ -557,14 +566,43 @@ fn backup_before_migration(
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
+    // Validate the copied snapshot itself before it can be rename-published:
+    // a torn/short copy (or one whose bytes were corrupted after the copy)
+    // must never become the kept backup — once published, its stamped
+    // `user_version` would suppress re-validation on later opens. Failing
+    // here leaves no published backup, so the next open retries the prep.
+    if !backup_is_valid(&tmp) {
+        tracing::warn!("copied database backup before migration failed validation");
+        let _ = std::fs::remove_file(&tmp);
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some("copied migration backup failed quick_check".to_string()),
+        ));
+    }
     if backup.exists() && backup_is_valid(&backup) {
         let _ = std::fs::remove_file(&tmp);
         return Ok(());
     }
     // Replacing an invalid pre-existing backup: remove it first (a rename
-    // onto an existing destination is not portable to Windows).
-    if backup.exists() {
-        let _ = std::fs::remove_file(&backup);
+    // onto an existing destination is not portable to Windows). A failure
+    // here must not be ignored: a directory (or other unremovable entry) at
+    // the backup path would make every later launch fail at the rename
+    // instead of healing. Directories are removed recursively so the
+    // publication can proceed; any other removal failure propagates.
+    if let Ok(meta) = std::fs::symlink_metadata(&backup) {
+        let removed = if meta.is_dir() {
+            std::fs::remove_dir_all(&backup)
+        } else {
+            std::fs::remove_file(&backup)
+        };
+        if let Err(err) = removed {
+            tracing::warn!(
+                "could not remove invalid existing database backup {}: {err}",
+                backup.display()
+            );
+            let _ = std::fs::remove_file(&tmp);
+            return Err(sqlite_io_error(err));
+        }
     }
     if let Err(err) = std::fs::rename(&tmp, &backup) {
         tracing::warn!("could not publish database backup before migration: {err}");

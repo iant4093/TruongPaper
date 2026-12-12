@@ -67,11 +67,20 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn plain_response(status: StatusCode, body: &'static [u8]) -> Response<Cow<'static, [u8]>> {
+fn plain_response(
+    status: StatusCode,
+    body: &'static [u8],
+    include_body: bool,
+) -> Response<Cow<'static, [u8]>> {
+    // HEAD answers carry no body (like the platform handler's): the
+    // would-be body length still goes out as `Content-Length`, or a HEAD
+    // caller reads the error text as the start of the *next* response on
+    // a keep-alive connection.
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Cow::Borrowed(body))
+        .header(header::CONTENT_LENGTH, body.len().to_string())
+        .body(Cow::Borrowed(if include_body { body } else { &b""[..] }))
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
 }
 
@@ -121,7 +130,11 @@ fn serve_video_host_builtin(request: &Request<Vec<u8>>) -> Response<Cow<'static,
             .body(Cow::Borrowed(&b""[..]))
             .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..]))),
         _ => {
-            let mut resp = plain_response(StatusCode::METHOD_NOT_ALLOWED, b"Method Not Allowed");
+            let mut resp = plain_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                b"Method Not Allowed",
+                *request.method() != Method::HEAD,
+            );
             resp.headers_mut().insert(
                 header::ALLOW,
                 header::HeaderValue::from_static("GET, HEAD, OPTIONS"),
@@ -146,12 +159,13 @@ pub fn serve(
     webview_label: &str,
     request: Request<Vec<u8>>,
 ) -> Response<Cow<'static, [u8]>> {
+    let include_body = *request.method() != Method::HEAD;
     let uri = request.uri();
     if !request_origin_allowed(uri.scheme_str(), uri.host()) {
-        return plain_response(StatusCode::FORBIDDEN, b"Forbidden");
+        return plain_response(StatusCode::FORBIDDEN, b"Forbidden", include_body);
     }
     if !webview_label_allowed(webview_label) {
-        return plain_response(StatusCode::NOT_FOUND, b"No active wallpaper");
+        return plain_response(StatusCode::NOT_FOUND, b"No active wallpaper", include_body);
     }
     // Belt-and-braces: percent-decode before the reserved-name predicate too (the
     // predicate decodes itself, but a doubly-encoded reserved name must never reach the
@@ -174,13 +188,13 @@ pub fn serve(
         return serve_video_host_builtin(&request);
     }
     if decoded_twice.contains('\0') {
-        return plain_response(StatusCode::BAD_REQUEST, b"Bad Request");
+        return plain_response(StatusCode::BAD_REQUEST, b"Bad Request", include_body);
     }
     // No `Access-Control-Allow-Origin: *` here (the platform handler only echoes our own
     // origins): an error page must not tell arbitrary origins this scheme answered.
     match host.and_then(|h| h.vfs_for_webview(webview_label)) {
         Some(vfs) => handle_wpe_protocol_request(vfs.as_ref(), request),
-        None => plain_response(StatusCode::NOT_FOUND, b"No active wallpaper"),
+        None => plain_response(StatusCode::NOT_FOUND, b"No active wallpaper", include_body),
     }
 }
 

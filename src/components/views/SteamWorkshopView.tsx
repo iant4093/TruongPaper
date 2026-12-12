@@ -140,6 +140,15 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // reset by every initiation erased another flight's recorded away.
   const downloadAwayByIdRef = useRef(new Map<string, boolean>());
   const downloadInFlightRef = useRef(new Set<string>());
+  // Per-download flight generation: a dismiss that handles a settle bumps
+  // it, so a late settle of an earlier flight (e.g. a cancel still pending
+  // when the failed card is dismissed) can tell its flight was already
+  // handled and suppress its duplicate toast/recovery.
+  const downloadFlightGenRef = useRef(new Map<string, number>());
+  // The generation value a dismiss bumped to when it handled a shared
+  // flight: that flight's late settle may still END the flight (no newer
+  // flight has begun), but a begin after the dismiss supersedes it.
+  const downloadDismissHandledGenRef = useRef(new Map<string, number>());
   // Settle-time snapshot for recoverFocus's deferred frame, keyed by
   // workshop id (mirroring AllWallpapersView): minted when a settle
   // schedules its recovery and cleared by any away move after that
@@ -242,6 +251,8 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     };
   }, []);
   const beginDownloadFlight = useCallback((workshopId: string) => {
+    downloadFlightGenRef.current.set(workshopId, (downloadFlightGenRef.current.get(workshopId) ?? 0) + 1);
+    downloadDismissHandledGenRef.current.delete(workshopId);
     const activeAtStart = document.activeElement;
     const derived = activeAtStart instanceof Element ? activeAtStart.closest('.download-card') : null;
     // Prefer the card the pointerdown tracker already captured for this id:
@@ -420,25 +431,56 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     // The cancel settle must not end a flight a still-pending retry owns:
     // away moves after the ack would stop being recorded, and the retry
     // settle would then steal focus back. The retry's own settle ends it.
+    // Dismiss handled this settle while the cancel was pending (it bumps
+    // the flight generation): suppress the late toast/recovery instead of
+    // re-minting a recovery snapshot that steals focus again.
+    const flightGen = downloadFlightGenRef.current.get(workshopId) ?? 0;
+    const dismissHandledThisSettle = () => downloadFlightGenRef.current.get(workshopId) !== flightGen;
     const endFlightUnlessRetrying = () => {
-      if (!isDownloadRetrying(workshopId)) endDownloadFlight(workshopId);
+      if (isDownloadRetrying(workshopId)) return;
+      // End only the flight this settle owns: its own generation, or the
+      // generation a dismiss bumped to when it handled this settle. A
+      // newer flight begun after that dismissal owns the record now.
+      const genNow = downloadFlightGenRef.current.get(workshopId) ?? 0;
+      if (genNow === flightGen || genNow === downloadDismissHandledGenRef.current.get(workshopId)) {
+        endDownloadFlight(workshopId);
+      }
     };
     cancelWorkshopDownload(workshopId)
       .then((found) => {
         if (found) { endFlightUnlessRetrying(); return; }
         clear();
+        if (dismissHandledThisSettle()) { endFlightUnlessRetrying(); return; }
         toast.info('That download is not running yet. Try again in a moment.');
         recoverFocus(hadFocusAtInitiation, workshopId);
         endFlightUnlessRetrying();
       })
-      .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); recoverFocus(hadFocusAtInitiation, workshopId); endFlightUnlessRetrying(); });
+      .catch((e) => {
+        clear();
+        if (dismissHandledThisSettle()) { endFlightUnlessRetrying(); return; }
+        toast.error(e, 'Could not cancel the download');
+        recoverFocus(hadFocusAtInitiation, workshopId);
+        endFlightUnlessRetrying();
+      });
   };
   const dismiss = (workshopId: string) => {
     const hadFocusAtInitiation = hadFocusInDownloadCardAtActivation(workshopId);
-    beginDownloadFlight(workshopId);
+    // A flight tracked for this id is owned by a still-pending settle
+    // (a cancel whose download failed underneath it, or a retry): the
+    // cancelling mark alone is not proof, since the error flip clears
+    // it while the cancel promise is still pending. Like cancel/retry,
+    // don't begin a fresh flight over it (that would erase its away
+    // record) and don't end it from here — its settle ends it. Bump the
+    // flight generation instead, so that late settle knows this dismiss
+    // already handled it and suppresses its toast/recovery.
+    const sharedFlight = downloadInFlightRef.current.has(workshopId);
+    const handledGen = (downloadFlightGenRef.current.get(workshopId) ?? 0) + 1;
+    downloadFlightGenRef.current.set(workshopId, handledGen);
+    downloadDismissHandledGenRef.current.set(workshopId, handledGen);
+    if (!sharedFlight) beginDownloadFlight(workshopId);
     dismissDownload(workshopId);
     recoverFocus(hadFocusAtInitiation, workshopId);
-    endDownloadFlight(workshopId);
+    if (!sharedFlight) endDownloadFlight(workshopId);
   };
   if (active.length === 0) return null;
   return (
@@ -464,14 +506,22 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                   const cancelFlightShared = downloadInFlightRef.current.has(d.workshopId) && isDownloadCancelling(d.workshopId);
                   if (!cancelFlightShared) beginDownloadFlight(d.workshopId);
                   markDownloadRetrying(d.workshopId);
+                  // Same generation guard as cancel: a dismiss that handled
+                  // this settle already recovered focus — don't re-mint it.
+                  const flightGen = downloadFlightGenRef.current.get(d.workshopId) ?? 0;
                   // Keep the failed card until the retry makes progress (or fails again):
                   // the store replaces it with the downloading state on the first progress event.
                   downloadWorkshopItem(d.workshopId)
                     .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
                     .finally(() => {
                       clearDownloadRetrying(d.workshopId);
-                      recoverFocus(hadFocusAtInitiation, d.workshopId);
-                      if (!isDownloadCancelling(d.workshopId)) endDownloadFlight(d.workshopId);
+                      const genNow = downloadFlightGenRef.current.get(d.workshopId) ?? 0;
+                      const ownsFlight = genNow === flightGen
+                        || genNow === downloadDismissHandledGenRef.current.get(d.workshopId);
+                      if (genNow === flightGen) {
+                        recoverFocus(hadFocusAtInitiation, d.workshopId);
+                      }
+                      if (!isDownloadCancelling(d.workshopId) && ownsFlight) endDownloadFlight(d.workshopId);
                     });
                 }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>
                 <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Dismiss download: ${d.title}`} onClick={() => dismiss(d.workshopId)}>Dismiss</button>

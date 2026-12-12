@@ -836,6 +836,60 @@ export function createMockBackend(
     }
     clobberedSpanSources.clear();
   };
+  // `wallpaper://span-unsupported` (Rust render loop): emitted ONCE per
+  // (monitor, generation) while span is on for a monitor whose installed
+  // runtime is Web/Video/Application. A generation bumps on every pinned
+  // INSTALL on that monitor (direct apply or playlist item), so a
+  // reinstall re-notifies but a span off→on toggle or an unrelated
+  // settings update does not.
+  const spanUnsupportedGenerationByMonitor = new Map<string, number>();
+  const spanUnsupportedNotified = new Set<string>();
+  const maybeEmitSpanUnsupported = (monitorId: string, wallpaperId: string | null): void => {
+    if (!spanSourceMonitor()) return;
+    let generation = spanUnsupportedGenerationByMonitor.get(monitorId);
+    if (generation === undefined) {
+      // Pinned runtime with no install note (initial fixtures): synthesize
+      // a generation so a switch-to-span still notifies exactly once.
+      generation = 1;
+      spanUnsupportedGenerationByMonitor.set(monitorId, generation);
+    }
+    const key = `${monitorId}\0${generation}`;
+    if (spanUnsupportedNotified.has(key)) return;
+    spanUnsupportedNotified.add(key);
+    emitEvent('wallpaper://span-unsupported', {
+      monitorId,
+      wallpaperId,
+      message: 'Span applies to photos and scenes; this wallpaper stays on its own display.',
+    });
+  };
+  const noteSpanUnsupportedInstall = (monitorId: string, wallpaperId: string | null): void => {
+    const type = wallpaperId ? wallpapers.find((w) => w.wallpaperId === wallpaperId)?.type : undefined;
+    if (type !== 'web' && type !== 'video' && type !== 'application') return;
+    spanUnsupportedGenerationByMonitor.set(monitorId, (spanUnsupportedGenerationByMonitor.get(monitorId) ?? 0) + 1);
+    maybeEmitSpanUnsupported(monitorId, wallpaperId);
+  };
+  const emitSpanUnsupportedForInstalledPinned = (): void => {
+    for (const m of monitors) {
+      if (isNativePinnedMonitor(m)) maybeEmitSpanUnsupported(m.monitorId, m.activeWallpaperId);
+    }
+  };
+  /** Pinned-draw refusal (Rust `rotate_photo_for_locked_monitor` guard):
+   *  the REQUESTED monitor is pinned to its own Web/Video/Application
+   *  runtime but the draw would land on a DIFFERENT routed (span-source)
+   *  entry — drawing would clobber the span source while the pinned
+   *  display never changes. Checked against the entries as they are
+   *  BEFORE any source rewrite (a rewrite to photo_api/null destroys the
+   *  pinned evidence `rotate`'s own guard keys on). Returns the refusal
+   *  message, or null when the draw may proceed (including routing that
+   *  lands on the monitor itself, which replaces its own runtime). */
+  const pinnedDrawRefusal = (monitorId: string, landedId: string): string | null => {
+    if (landedId === monitorId) return null;
+    const requested = monitors.find((m) => m.monitorId === monitorId);
+    if (requested && isNativePinnedMonitor(requested)) {
+      return `display ${monitorId} is showing a Web, video or application wallpaper; photo rotation would land on the span source instead`;
+    }
+    return null;
+  };
   /** `monitors_list` read (Rust `monitors_list` +
    *  `reported_drawn_source_wallpaper`, commands/monitor.rs): a spanned
    *  secondary reports the DRAWN (routed span-source) entry's
@@ -1673,11 +1727,21 @@ export function createMockBackend(
    *  (Rust persisted source) and the landed entry. */
   const showPlaylistItem = (monitorId: string, playlist: Playlist, index: number, drawPhoto: boolean) => {
     const item = playlist.items[index];
-    playlistIndexByMonitor.set(monitorId, { playlistId: playlist.playlistId, index });
     const source: WallpaperSource = { kind: 'playlist', playlistId: playlist.playlistId };
     const incomingGpu = item.kind === 'photo_api_draw'
       || (item.kind === 'workshop' && wallpapers.find((w) => w.wallpaperId === item.wallpaperId)?.type === 'scene');
     const landedId = routedApplyId(monitorId, incomingGpu);
+    // Pinned guard BEFORE any entry rewrite (and before the playlist
+    // position records): a photo item on a pinned secondary would rewrite
+    // both entries to playlist/null first, destroying the pinned evidence
+    // `rotate`'s guard keys on, then draw onto the span source. Refuse
+    // like Rust (`show_photo` surfaces the rotate refusal) with every
+    // entry untouched.
+    if (item.kind !== 'workshop') {
+      const refusal = pinnedDrawRefusal(monitorId, landedId);
+      if (refusal) throw new Error(refusal);
+    }
+    playlistIndexByMonitor.set(monitorId, { playlistId: playlist.playlistId, index });
     if (item.kind === 'workshop') {
       const wallpaper = findWallpaper(item.wallpaperId);
       // A Workshop item replaces the photo runtime: no photo is on screen any more.
@@ -1695,6 +1759,7 @@ export function createMockBackend(
       // target), never the routed source entry it installed on.
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: resolveWallpaperForRead(wallpaper), transitionUsed: playlist.transition?.type ?? settings.transitionType });
       emitEvent('wallpaper://loaded', { monitorId: landedId, wallpaperId: item.wallpaperId });
+      noteSpanUnsupportedInstall(monitorId, item.wallpaperId);
       return wallpaper;
     }
     stashClobberedSpanSource(landedId, monitorId, { activeSource: source, activeWallpaperId: null });
@@ -2258,7 +2323,32 @@ export function createMockBackend(
       shownPool.delete(id);
       queue = queue.filter((p) => p.id !== id);
       if (cachedPhoto && !wasBlacklisted) cachedBytes = Math.max(0, cachedBytes - cachedPhoto.bytes);
-      for (const [monitorId, p] of Object.entries(currentByMonitor)) {
+      // Group holders by routed entry, ONE draw per entry (Rust
+      // `photo_blacklist_and_skip` grouping, mirroring `playlist_delete`'s
+      // span-shadow handling): span siblings share one drawn runtime on the
+      // routed source, so rotating each holder would draw repeatedly onto
+      // that entry. The carrier is the routed entry's own monitor when it
+      // is among the holders, else the first holder; every other holder's
+      // assignment is cleared (the carrier's single replacement draw is
+      // what the shared runtime shows).
+      const holderMonitorIds = Object.entries(currentByMonitor)
+        .filter(([, p]) => p?.id === id)
+        .map(([mid]) => mid);
+      const routedGroups: Array<{ routedId: string; members: string[] }> = [];
+      for (const mid of holderMonitorIds) {
+        const routedId = routedApplyId(mid, true);
+        const group = routedGroups.find((g) => g.routedId === routedId);
+        if (group) group.members.push(mid);
+        else routedGroups.push({ routedId, members: [mid] });
+      }
+      const carriers = routedGroups.map((g) => g.members.find((m) => m === g.routedId) ?? g.members[0]);
+      for (const mid of holderMonitorIds) {
+        if (!carriers.includes(mid) && currentByMonitor[mid]?.id === id) {
+          currentByMonitor = { ...currentByMonitor, [mid]: null };
+        }
+      }
+      for (const monitorId of carriers) {
+        const p = currentByMonitor[monitorId];
         if (p?.id !== id) continue;
         const showing = monitors.find((m) => m.monitorId === monitorId);
         if (showing && showing.activeSource.kind !== 'workshop' && showing.activeSource.kind !== 'none') {
@@ -2986,6 +3076,7 @@ export function createMockBackend(
         playlistIndexByMonitor.delete(monitorId);
         emitEvent('wallpaper://changed', { monitorId, source, currentItem: resolveWallpaperForRead(target), transitionUsed: settings.transitionType });
         emitEvent('wallpaper://loaded', { monitorId: effectiveMonitorId, wallpaperId: source.wallpaperId });
+        noteSpanUnsupportedInstall(monitorId, source.wallpaperId);
         return null;
       }
       if (source.kind === 'playlist') {
@@ -3019,6 +3110,24 @@ export function createMockBackend(
       const previousBeforeApply = source.kind === 'photo_api'
         ? previousNonPhotoRuntime(monitorId, effectiveMonitorId)
         : null;
+      // Snapshot BOTH entries this apply is about to overwrite, BEFORE the
+      // rewrite below: a failed draw's rollback restores every overwritten
+      // entry, not just the requested monitor's.
+      const entriesBeforeApply = new Map(
+        [...new Set([monitorId, effectiveMonitorId])].flatMap((id) => {
+          const entry = monitors.find((m) => m.monitorId === id);
+          return entry ? [[id, { activeSource: entry.activeSource, activeWallpaperId: entry.activeWallpaperId }] as const] : [];
+        }),
+      );
+      // Pinned guard BEFORE the rewrite: the rewrite to photo_api/null
+      // below would destroy the pinned evidence `rotate`'s guard keys on,
+      // letting a pinned secondary's draw land on (and clobber) the span
+      // source. Refuse like Rust with every entry untouched; when routing
+      // lands on the monitor itself the draw replaces its own runtime.
+      if (source.kind === 'photo_api') {
+        const refusal = pinnedDrawRefusal(monitorId, effectiveMonitorId);
+        if (refusal) throw new Error(refusal);
+      }
       if (source.kind === 'none') {
         retireDisplayPhoto(effectiveMonitorId);
         currentByMonitor = { ...currentByMonitor, [effectiveMonitorId]: null };
@@ -3051,11 +3160,17 @@ export function createMockBackend(
             return null;
           }
           if (previous) {
-            // Rollback + error (Rust `show_photo`): persist the previous
-            // source for the requested monitor and surface the draw error
-            // instead of succeeding empty over a Scene/pinned runtime.
-            monitors = monitors.map((m) => (m.monitorId === monitorId
-              ? { ...m, activeSource: previous.activeSource, activeWallpaperId: previous.activeWallpaperId } : m));
+            // Rollback + error (Rust `show_photo`): restore EVERY entry
+            // this apply overwrote (requested and routed) to its
+            // pre-rewrite fields — the requested monitor's previous source
+            // included — and surface the draw error instead of succeeding
+            // empty over a Scene/pinned runtime.
+            monitors = monitors.map((m) => {
+              const snapshot = entriesBeforeApply.get(m.monitorId);
+              if (snapshot) return { ...m, activeSource: snapshot.activeSource, activeWallpaperId: snapshot.activeWallpaperId };
+              return m.monitorId === monitorId
+                ? { ...m, activeSource: previous.activeSource, activeWallpaperId: previous.activeWallpaperId } : m;
+            });
             throw error;
           }
           // No fallback and no previous runtime: empty Photo{None} change, Ok.
@@ -3175,7 +3290,13 @@ export function createMockBackend(
         ((presetCreatedAtById.get(a.presetId) ?? 0) - (presetCreatedAtById.get(b.presetId) ?? 0))
         || (a.presetId < b.presetId ? -1 : a.presetId > b.presetId ? 1 : 0));
       for (const preset of ordered) (byWallpaper[preset.wallpaperId] ??= []).push(preset);
-      return byWallpaper;
+      // The backend returns a `BTreeMap<String, …>`: keys serialize in
+      // sorted (BINARY) order, whatever order presets were saved in.
+      const sortedByWallpaper: Record<string, WallpaperPreset[]> = {};
+      for (const wallpaperId of Object.keys(byWallpaper).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+        sortedByWallpaper[wallpaperId] = byWallpaper[wallpaperId];
+      }
+      return sortedByWallpaper;
     },
     wallpaper_apply_preset: (args) => {
       const preset = presets.find((p) => p.presetId === args.presetId && p.wallpaperId === args.wallpaperId);
@@ -3646,6 +3767,10 @@ export function createMockBackend(
       // the applied source it recorded at apply time).
       if ((spanSourceMonitor()?.monitorId ?? null) !== spanSourceBefore) drainClobberedSpanSources();
       emitEvent('settings://changed', settings);
+      // Switching TO span (Rust render loop): every already-installed
+      // Web/Video/Application runtime now needs its once-per-generation
+      // span-unsupported notice.
+      if (spanSourceBefore === null && spanSourceMonitor()) emitSpanUnsupportedForInstalledPinned();
       return null;
     },
     update_feed_status: () => 'ok',

@@ -447,11 +447,21 @@ thread_local! {
     static FACE_GVAR_TABLES_CACHE: std::cell::RefCell<
         HashMap<(usize, usize, u64), Rc<Vec<(usize, usize)>>>,
     > = std::cell::RefCell::new(HashMap::new());
+    /// Whole-font contents hash memoised per buffer identity
+    /// (pointer + length + directory hash): the hash itself is
+    /// computed ONCE per face buffer instead of re-reading the whole
+    /// font on every advance miss (per distinct glyph). The directory
+    /// hash in the key is cheap (directory records only, not the
+    /// whole font) and invalidates the memo when a different font
+    /// reuses the address with a different directory.
+    static FACE_CONTENTS_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64), u64>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
-/// FNV-1a update over 8-byte chunks (fast enough to hash a whole face
-/// per distinct glyph the precheck sees, which the per-instance
-/// advance cache already bounds to once per distinct char).
+/// FNV-1a update over 8-byte chunks (the whole-face contents hash is
+/// memoised once per buffer identity — see
+/// [`font_contents_hash_memoized`] — so this runs once per face, not
+/// per distinct glyph).
 fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut chunks = bytes.chunks_exact(8);
@@ -472,6 +482,24 @@ fn font_contents_hash(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut h, &(data.len() as u64).to_le_bytes());
     fnv1a_update(&mut h, data);
+    h
+}
+
+/// [`font_contents_hash`] memoised once per buffer identity
+/// (pointer + length + [`font_dir_hash`]): per-call cost after the
+/// first miss is the small directory hash plus a map lookup, never
+/// another whole-font read. A different font at a reused address
+/// misses whenever its directory bytes differ (the cheap check); the
+/// memo is bounded like the other per-face caches.
+fn font_contents_hash_memoized(data: &[u8]) -> u64 {
+    let key = (data.as_ptr() as usize, data.len(), font_dir_hash(data));
+    if let Some(h) = FACE_CONTENTS_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return h;
+    }
+    let h = font_contents_hash(data);
+    FACE_CONTENTS_HASH_CACHE.with(|c| {
+        cache_insert_bounded(&mut c.borrow_mut(), key, h);
+    });
     h
 }
 
@@ -593,7 +621,7 @@ fn glyph_gvar_work_over_budget<F: Font>(font: &F, glyph_id: u32) -> bool {
     let key = (
         data.as_ptr() as usize,
         data.len(),
-        font_contents_hash(data),
+        font_contents_hash_memoized(data),
         glyph_id,
     );
     if let Some(verdict) = FACE_GVAR_PRECHECK_CACHE.with(|c| c.borrow().get(&key).copied()) {
@@ -1708,9 +1736,12 @@ fn glyph_expansion_exceeds_cap_in_face(
                 }
                 if let Some(last) = sfnt_be_u16(data, start + 10 + 2 * (n - 1)) {
                     expanded_points = expanded_points.saturating_add(last as usize + 1);
-                    if expanded_points > MAX_EXPANDED_GLYPH_POINTS {
-                        return true;
-                    }
+                    // Charge this glyph's tuple×point work BEFORE the
+                    // points-cap early return: the advance gate reads
+                    // (exceeds && work > MAX_GVAR_WORK), and returning
+                    // first left `work` at the byte charge alone, so a
+                    // >16384-point glyph's phantom work in `h_advance`
+                    // was never gated.
                     if let (Some(info), Some((go, ge))) = (&gvar_parsed, gvar_range_opt) {
                         let w = gvar_work_for_glyph(
                             &data[go..ge],
@@ -1724,6 +1755,9 @@ fn glyph_expansion_exceeds_cap_in_face(
                         if gvar_work_total > MAX_GVAR_WORK {
                             return true;
                         }
+                    }
+                    if expanded_points > MAX_EXPANDED_GLYPH_POINTS {
+                        return true;
                     }
                 }
             }
@@ -1753,6 +1787,7 @@ fn glyph_expansion_exceeds_cap_in_face(
         }
         let mut p = start + 10;
         let mut comp_count = 0usize;
+        let mut components_overflow = false;
         loop {
             let Some(record_end) = p.checked_add(4).filter(|e| *e <= end) else {
                 break;
@@ -1783,9 +1818,35 @@ fn glyph_expansion_exceeds_cap_in_face(
             pushed += 1;
             comp_count += 1;
             if pushed > MAX_EXPANDED_GLYPH_COMPONENTS {
-                return true;
+                if gid == glyph_id {
+                    // Root glyph: keep counting its remaining records
+                    // (bounded by this one record's length, walked
+                    // once) so the phantom-points charge below uses
+                    // the FULL component count — the parser's
+                    // `points_len` for a composite — instead of the
+                    // partial count at the early return, which left
+                    // the advance gate's tuple×points estimate short.
+                    // Nothing further is pushed.
+                    components_overflow = true;
+                } else {
+                    // Non-root glyph (the root's own charge already
+                    // ran): charge this glyph's partial tuple×points
+                    // work before returning, mirroring the simple arm.
+                    if let (Some(info), Some((go, ge))) = (&gvar_parsed, gvar_range_opt) {
+                        let w = gvar_work_for_glyph(
+                            &data[go..ge],
+                            info,
+                            gvar_coords_len,
+                            gid,
+                            comp_count,
+                        );
+                        *work = work.saturating_add(w);
+                    }
+                    return true;
+                }
+            } else {
+                stack.push(comp as u32);
             }
-            stack.push(comp as u32);
             p += total;
             if flags & 0x0020 == 0 {
                 break;
@@ -1801,6 +1862,9 @@ fn glyph_expansion_exceeds_cap_in_face(
             if gvar_work_total > MAX_GVAR_WORK {
                 return true;
             }
+        }
+        if components_overflow {
+            return true;
         }
     }
     cff_exceeds
@@ -5581,6 +5645,110 @@ mod tests {
         assert!(
             calm_adv > 0.0 && calm_adv != metrics.scale.x,
             "calm advance: {calm_adv}"
+        );
+    }
+
+    #[test]
+    fn round31_gvar_charge_survives_outline_early_returns() {
+        // Face builder mirroring round21: 1-axis fvar, short gvar
+        // offsets, one shared peak-0 tuple record with a shared
+        // packed-points blob (points-carrying tuples), `tuples`
+        // near-identical headers for glyph 0; glyph 1 (when present)
+        // has empty variation data.
+        let build = |tuples: u16, glyph_count: u16, glyf: Vec<u8>, loca: Vec<u8>| -> Vec<u8> {
+            let mut var = Vec::new();
+            var.extend((0x8000u16 | tuples).to_be_bytes());
+            var.extend(((4 + 4 * tuples as usize) as u16).to_be_bytes());
+            for _ in 0..tuples {
+                var.extend(2u16.to_be_bytes());
+                var.extend(0u16.to_be_bytes());
+            }
+            var.extend([1u8, 0x00, 0x00]);
+            var.extend(vec![0u8; 2 * tuples as usize]);
+            if var.len() % 2 == 1 {
+                var.push(0);
+            }
+            let mut gvar = Vec::new();
+            gvar.extend(0x0001_0000u32.to_be_bytes());
+            gvar.extend(1u16.to_be_bytes());
+            gvar.extend(1u16.to_be_bytes());
+            // Shared tuples sit right after the offsets array.
+            let shared_off = 20u32 + 2 * (glyph_count as u32 + 1);
+            gvar.extend(shared_off.to_be_bytes());
+            gvar.extend(glyph_count.to_be_bytes());
+            gvar.extend(0u16.to_be_bytes());
+            // Short offsets: glyph0 at 0, glyph1 (if any) at var.len()/2.
+            let data_off = shared_off + 2;
+            gvar.extend(data_off.to_be_bytes());
+            gvar.extend(0u16.to_be_bytes());
+            gvar.extend(((var.len() / 2) as u16).to_be_bytes());
+            if glyph_count > 1 {
+                gvar.extend(((var.len() / 2) as u16).to_be_bytes());
+            }
+            gvar.extend(0i16.to_be_bytes());
+            assert_eq!(gvar.len(), data_off as usize);
+            gvar.extend(&var);
+            let mut fvar = Vec::new();
+            fvar.extend(0x0001_0000u32.to_be_bytes());
+            fvar.extend(16u16.to_be_bytes());
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend(1u16.to_be_bytes());
+            fvar.extend(20u16.to_be_bytes());
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend([0u8; 20]);
+            let mut head = vec![0u8; 54];
+            head[50..52].copy_from_slice(&0i16.to_be_bytes());
+            let mut maxp = vec![0u8; 6];
+            maxp[4..6].copy_from_slice(&glyph_count.to_be_bytes());
+            build_sfnt(&[
+                (b"glyf", glyf),
+                (b"loca", loca),
+                (b"head", head),
+                (b"maxp", maxp),
+                (b"gvar", gvar),
+                (b"fvar", fvar),
+            ])
+        };
+        // (18a) Simple glyph past the 16384-point cap: one shared-points
+        // tuple over 20001 points charges points² even though the
+        // points-cap return fires first in the outline walk.
+        let glyf = simple_glyph(20_000);
+        let mut loca = Vec::new();
+        loca.extend(0u16.to_be_bytes());
+        loca.extend(((glyf.len() / 2) as u16).to_be_bytes());
+        let bomb = build(1, 1, glyf, loca);
+        let (exceeds, work) = glyph_expansion_exceeds_cap_charged(&bomb, 0);
+        assert!(exceeds, "points-cap glyph must exceed");
+        assert!(
+            work > MAX_GVAR_WORK,
+            "points-cap early return skipped the gvar charge: {work}"
+        );
+        // (18b) Composite glyph past the 1024-component cap: the root
+        // charge uses the FULL direct component count (2000), the
+        // parser's composite `points_len`, not the partial count at
+        // the overflow return.
+        let mut composite = Vec::new();
+        composite.extend((-1i16).to_be_bytes());
+        composite.extend([0u8; 8]);
+        for i in 0..2000u16 {
+            let flags: u16 = if i + 1 < 2000 { 0x0020 } else { 0 };
+            composite.extend(flags.to_be_bytes());
+            composite.extend(1u16.to_be_bytes());
+        }
+        let simple = simple_glyph(0);
+        let composite_len = composite.len();
+        composite.extend(&simple);
+        let mut loca = Vec::new();
+        loca.extend(0u16.to_be_bytes());
+        loca.extend(((composite_len / 2) as u16).to_be_bytes());
+        loca.extend(((composite.len() / 2) as u16).to_be_bytes());
+        let bomb = build(10, 2, composite, loca);
+        let (exceeds, work) = glyph_expansion_exceeds_cap_charged(&bomb, 0);
+        assert!(exceeds, "component-cap glyph must exceed");
+        assert!(
+            work > MAX_GVAR_WORK,
+            "component-cap early return skipped the gvar charge: {work}"
         );
     }
 

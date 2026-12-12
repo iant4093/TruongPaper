@@ -1117,9 +1117,23 @@ describe('Settings: backup & restore', () => {
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
     const summary = await screen.findByText(/Restored settings, \d+ playlists?/);
     expect(summary.textContent).toBe(expectedRestoreSummary);
+    // Round-31 #11: the summary lives in the module registry, so it (and
+    // the Download-missing offer) must survive a tab switch away and back
+    // (Settings unmounts/remounts) unchanged.
+    await goto('Photography', /^Ian Truong Photography$/);
+    await goto('Settings', /^Settings$/);
+    expect(screen.getByText(expectedRestoreSummary)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Download missing (2)' })).toBeTruthy();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
     try {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download missing (2)' })); });
       expect(downloads).toEqual(['3800000001', '3800000002']);
+      // Round-31 #10 (success branch): both downloads resolve, so the
+      // completion success toast fires — asserted HERE, before the
+      // finally's cancel-all cleanup can mask the outcome.
+      await waitFor(() => expect(useFeedback.getState().toasts).toEqual(
+        expect.arrayContaining([expect.objectContaining({ tone: 'success', message: 'Downloaded 2 wallpapers' })]),
+      ));
     } finally {
       // The downloads started above run on mock timers: await their cancels
       // in finally so no progress events land after this test has ended,
@@ -1269,6 +1283,93 @@ describe('Settings: backup & restore', () => {
     }
   });
 
+  it('round-31 #9: backup_export rejection surfaces an error toast (no Backup saved)', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'backup_export') throw new Error('export disk full');
+      return realInvoke(cmd, args);
+    });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save backup/ })); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('Could not save the backup') && t.message.includes('export disk full'))).toBe(true));
+      expect(screen.queryByText('Backup saved')).toBeNull();
+      await waitFor(() => expect((screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement).disabled).toBe(false));
+    } finally {
+      invokeSpy.mockRestore();
+    }
+  });
+
+  it('round-31 #9: backup_import rejection surfaces an error toast and leaves the prior summary unchanged', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const summaryBefore = screen.queryByText(/Restored/)?.textContent ?? null;
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'backup_import') throw new Error('backup file corrupt');
+      return realInvoke(cmd, args);
+    });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('Could not restore the backup') && t.message.includes('backup file corrupt'))).toBe(true));
+      // No new summary replaced the prior one, and the busy gate cleared.
+      expect(screen.queryByText(/Restored/)?.textContent ?? null).toBe(summaryBefore);
+      await waitFor(() => expect((screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement).disabled).toBe(false));
+    } finally {
+      invokeSpy.mockRestore();
+    }
+  });
+
+  it('round-31 #10 failure leg: Download missing with one per-id failure toasts success for the done count AND the per-id error; only the failed id stays missing', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const realImportBackup = useAppStore.getState().importBackup;
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    const attempts: string[] = [];
+    await act(async () => {
+      useAppStore.setState({
+        importBackup: async () => ({
+          settings: true, hotkeysSkipped: false, autostartSkipped: false, refreshFailures: [],
+          playlists: 0, favorites: 0, wallpapers: 0, missingWorkshopIds: ['3800000001', '3800000002'],
+        } as never),
+        downloadWorkshopItem: async (id: string) => {
+          attempts.push(id);
+          if (id === '3800000002') throw new Error('download two exploded');
+        },
+      });
+    });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
+      const missingBtn = await screen.findByRole('button', { name: 'Download missing (2)' });
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      await act(async () => { fireEvent.click(missingBtn); });
+      expect(attempts).toEqual(['3800000001', '3800000002']);
+      // Both completion branches: the done-count success toast AND the
+      // per-id failure error toast (asserted without any cancel-all).
+      await waitFor(() => {
+        const toasts = useFeedback.getState().toasts;
+        expect(toasts.some((t) => t.tone === 'success' && t.message === 'Downloaded 1 wallpaper')).toBe(true);
+        expect(toasts.some((t) => t.tone === 'error' && t.message.includes('Some wallpapers could not be downloaded') && t.message.includes('download two exploded'))).toBe(true);
+      });
+      // Only the DOWNLOADED id left the missing list; the failed one stays offered.
+      expect(await screen.findByRole('button', { name: 'Download missing (1)' })).toBeTruthy();
+    } finally {
+      await act(async () => {
+        useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
+      });
+    }
+  });
+
   it('confirms before signing out of Steam and says when a setting was saved', async () => {
     await openApp();
     useAppStore.setState({ steamAccount: 'ian' });
@@ -1281,6 +1382,15 @@ describe('Settings: backup & restore', () => {
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Sign out' })); });
     await waitFor(() => expect(useAppStore.getState().steamAccount).toBeNull());
     expect(await screen.findByText('Signed out of Steam')).toBeTruthy();
+    // Round-31 #12: restore the BACKEND signed-in state, not just the
+    // local mirror — the sign-out above really signed the mock backend
+    // out, and a local-only setState leaves later download legs hitting
+    // the backend's signed-out gate. Re-login through the real backend
+    // flow (the beforeAll pattern) and pin the backend account.
+    const relogin = invoke('steam_login_credentials', { username: 'ian', password: 'secret' });
+    await invoke('steam_submit_2fa_code', { code: '12345' });
+    await relogin;
+    expect(await invoke('steam_account')).toBe('ian');
     useAppStore.setState({ steamAccount: 'ian' });
     const fpsCapBefore = useAppStore.getState().settings!.fpsCap;
     try {
@@ -1387,6 +1497,85 @@ describe('backup-import gate (round-27 #19)', () => {
       }
     } finally {
       Object.defineProperty(navigator, 'platform', { value: originalPlatform, configurable: true });
+    }
+  });
+
+  it('round-31 #8: details-drawer photo settings (fit/rotation/orientation/transition) are refused during a backup import (zero settings_update invokes)', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Ian Truong Photography' })); });
+    const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
+    const invokeSpy = vi.spyOn(internalsOf(), 'invoke');
+    const before = useAppStore.getState().settings!;
+    const picked = {
+      defaultFitMode: before.defaultFitMode,
+      rotationIntervalSeconds: before.rotationIntervalSeconds,
+      skipMismatchedOrientation: before.skipMismatchedOrientation,
+      transitionType: before.transitionType,
+      transitionDurationSeconds: before.transitionDurationSeconds,
+    };
+    const updatesBefore = settingsUpdateCalls(invokeSpy);
+    // Each attempt must surface the gate's error toast (toasts cleared
+    // per attempt so a stale earlier toast cannot satisfy a later leg).
+    const attempt = async (actFn: () => Promise<void> | void) => {
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      await act(async () => { await actFn(); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('A backup is being restored'))).toBe(true));
+    };
+    try {
+      await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+      // Photo fit (drawer combobox → gatedSettingsSave).
+      const fitLabels: Record<string, string> = { fit_blur: 'Fit, blurred edges', fill: 'Fill screen (crop)', fit_black: 'Fit, black bars', stretch: 'Stretch' };
+      const otherFit = Object.entries(fitLabels).find(([value]) => value !== picked.defaultFitMode)!;
+      await attempt(async () => {
+        fireEvent.click(drawer.getByRole('combobox', { name: 'Photo fit' }));
+        fireEvent.click(await screen.findByRole('option', { name: otherFit[1] }));
+      });
+      // Rotation interval (drawer combobox → gatedSettingsSave).
+      const [rotLabel] = picked.rotationIntervalSeconds === 3600 ? ['15 min'] : ['1 hour'];
+      await attempt(async () => {
+        fireEvent.click(drawer.getByRole('combobox', { name: 'Change photo every' }));
+        fireEvent.click(await screen.findByRole('option', { name: rotLabel }));
+      });
+      // Orientation toggle (drawer ToggleRow → gatedSettingsSave).
+      await attempt(async () => {
+        fireEvent.click(drawer.getByRole('checkbox', { name: 'Match photo orientation to display' }));
+      });
+      // Transition type + effect length (drawer PhotoTransitionControls).
+      const transitionLabels: Record<string, string> = { crossfade: 'Crossfade', blur_dissolve: 'Blur dissolve', liquid_glass: 'Liquid morph' };
+      const otherTransition = Object.entries(transitionLabels).find(([value]) => value !== picked.transitionType)!;
+      await attempt(async () => {
+        fireEvent.click(drawer.getByRole('combobox', { name: 'Photo transition' }));
+        fireEvent.click(await screen.findByRole('option', { name: otherTransition[1] }));
+      });
+      const otherLengthLabel = picked.transitionDurationSeconds === 0.5 ? '1 s' : '0.5 s';
+      await attempt(async () => {
+        fireEvent.click(drawer.getByRole('combobox', { name: 'Photo effect length' }));
+        fireEvent.click(await screen.findByRole('option', { name: otherLengthLabel }));
+      });
+      // EVERY drawer write was refused: zero settings_update invokes, and
+      // neither the local store nor the backend settings changed.
+      expect(settingsUpdateCalls(invokeSpy)).toBe(updatesBefore);
+      const localAfter = useAppStore.getState().settings!;
+      expect({
+        defaultFitMode: localAfter.defaultFitMode,
+        rotationIntervalSeconds: localAfter.rotationIntervalSeconds,
+        skipMismatchedOrientation: localAfter.skipMismatchedOrientation,
+        transitionType: localAfter.transitionType,
+        transitionDurationSeconds: localAfter.transitionDurationSeconds,
+      }).toEqual(picked);
+      const saved = await invoke<typeof picked>('settings_get');
+      expect({
+        defaultFitMode: saved.defaultFitMode,
+        rotationIntervalSeconds: saved.rotationIntervalSeconds,
+        skipMismatchedOrientation: saved.skipMismatchedOrientation,
+        transitionType: saved.transitionType,
+        transitionDurationSeconds: saved.transitionDurationSeconds,
+      }).toEqual(picked);
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
     }
   });
 });
@@ -1586,6 +1775,14 @@ describe('Workshop page', () => {
     } finally {
       await act(async () => { useAppStore.setState({ syncLocalSteamFolders: originalSync }); });
     }
+    // Round-31 #12: this leg signed the BACKEND out in its arrange step;
+    // restore the backend signed-in state so later legs exercise the
+    // real download path (the local store reset in afterEach cannot
+    // reach the mock backend's account).
+    const relogin = invoke('steam_login_credentials', { username: 'ian', password: 'secret' });
+    await invoke('steam_submit_2fa_code', { code: '12345' });
+    await relogin;
+    expect(await invoke('steam_account')).toBe('ian');
   });
 
   it('never pops the Steam sign-in on its own; it offers a Sign in button instead', async () => {

@@ -337,8 +337,18 @@ fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
         // the salvaged span and failed the member parse. Trim FEFF at
         // the span end first, then whitespace again (mirrors the typed
         // salvage in `scene_schema`).
-        let raw_value = json[value_start..value_end].trim();
-        let raw_value = raw_value.trim_end_matches('\u{FEFF}').trim_end();
+        let mut raw_value = json[value_start..value_end].trim();
+        // Alternate FEFF/whitespace trailing trims until stable: a
+        // BOM-ws-BOM tail (`123<BOM> <BOM>,`) needs a second pass —
+        // the first FEFF trim exposes whitespace whose trim in turn
+        // exposes the earlier BOM, which a single pass retained.
+        loop {
+            let next = raw_value.trim_end_matches('\u{FEFF}').trim_end();
+            if next.len() == raw_value.len() {
+                break;
+            }
+            raw_value = next;
+        }
         members.push((key, raw_value));
         i = skip_ws(value_end);
         match bytes.get(i) {

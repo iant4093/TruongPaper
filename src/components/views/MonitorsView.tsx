@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Copy, Lock } from 'lucide-react';
-import { currentWallpaperForMonitor, useAppStore } from '../../store/useAppStore';
+import { currentWallpaperForMonitor, type PendingUntrustedApplication, useAppStore } from '../../store/useAppStore';
 import { sourceFromKey, sourceKey } from '../../lib/format';
 import { CancelledError, toast } from '../../store/feedback';
 import { Dropdown } from '../Dropdown';
@@ -205,6 +205,32 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
   );
 };
 
+/** Picker/clone flight state and the trust-recheck derivation live at
+ *  module level, shared across mounts (like the other shared registries):
+ *  this view unmounts on a tab switch, but its picker/clone applies, a
+ *  grant flight and the pending-slot clear that follows it do not — a
+ *  per-mount ref would lose the clone epoch (a remount clone would not
+ *  supersede the still-running old one, interleaving applies across
+ *  displays) and the observed-park derivation (a remount during the grant
+ *  flight would derive no cleared id, arm no recheck, and the stale
+ *  "(Application — not trusted)" label would stick). Sequences stay
+ *  monotonic across mounts so a stale flight from a previous mount is
+ *  still recognised as superseded. */
+let sharedTrustCheckSeq = 0;
+const sharedJustTrustedApps = new Set<string>();
+const sharedTrustRecheckIds = new Set<string>();
+let sharedPrevPending: PendingUntrustedApplication | null = null;
+let sharedObservedPending: PendingUntrustedApplication | null = null;
+let sharedCommittedPendingSeq = 0;
+let sharedObservedPendingSeq = 0;
+let sharedTrustRecheckSeq = 0;
+let sharedCloneEpoch = 0;
+const sharedShowsSeqByMonitor = new Map<string, number>();
+let sharedPickerInFlight: Promise<void> | null = null;
+const sharedPickerFlightsByMonitor = new Map<string, Set<Promise<void>>>();
+const sharedPickerFlights = (): Promise<void>[] =>
+  [...sharedPickerFlightsByMonitor.values()].flatMap((flights) => [...flights]);
+
 export const MonitorsView: React.FC = () => {
   const loaded = useAppStore((s) => s.loaded);
   const loadFailed = useAppStore((s) => s.loadFailed);
@@ -227,99 +253,92 @@ export const MonitorsView: React.FC = () => {
   // Application wallpapers the backend has not trusted yet (current executable fingerprint).
   const [untrustedApps, setUntrustedApps] = useState<ReadonlySet<string>>(new Set());
   // Bumped per whole-list check; a locally granted trust invalidates only its own entry
-  // (tracked in `justTrustedRef` and filtered out of any still-pending pre-grant check),
+  // (tracked in `sharedJustTrustedApps` and filtered out of any still-pending pre-grant check),
   // instead of discarding every other app's pending result with it.
-  const trustCheckSeq = useRef(0);
-  const justTrustedRef = useRef<Set<string>>(new Set());
   // Post-clear recheck target: a clear at confirm start may have published
   // a pre-trust verdict whose bounded recheck gets ABORTED by a superseding
   // check (seq bump) while the confirm's hash/set_trusted flight is still
   // running. The replay landing afterwards changes only `monitors`, which
   // retriggered nothing — the stale untrusted label stuck until the
   // wallpaper list changed or a remount. The monitors effect below watches
-  // landings while this ref is non-empty and rechecks every id it holds.
+  // landings while this set is non-empty and rechecks every id it holds.
   // A SET, not a single id: two parks can be awaiting recheck at once (a
   // second confirm flights while the first park's timed recheck was
   // seq-aborted by the superseding check) — overwriting one id would drop
   // the earlier park's landing watch and its "(Application — not trusted)"
   // label would stick when its grant lands.
-  const trustRecheckRef = useRef<Set<string>>(new Set());
   // The pending slot as of the last trust check: a clear (non-null → null)
   // at confirm START is pre-trust (the store clears the slot before it
   // records trust), so that pass's false verdict must not stick — see the
   // bounded recheck after the initial publish below.
-  const prevPendingRef = useRef<typeof pendingUntrustedApplication>(null);
-  // Any park ever OBSERVED by a check run, seeded at run start: prevPendingRef
+  // Any park ever OBSERVED by a check run, seeded at run start: sharedPrevPending
   // only advances when a run commits, so a first-seen park whose run is
   // superseded before committing would otherwise be lost entirely — the
   // later clear then derives no cleared id and the pre-trust false verdict
-  // sticks as "(Application — not trusted)" forever. This ref is the seed
+  // sticks as "(Application — not trusted)" forever. This state is the seed
   // fallback for that derivation and syncs to the slot on every commit.
-  const observedPendingRef = useRef<typeof pendingUntrustedApplication>(null);
-  // Observation sequences for the two refs above (trust-check run numbers,
+  // Observation sequences for the two slots above (trust-check run numbers,
   // monotonic): the committed park's seq is the run that committed it, the
   // observed park's seq is the latest run that seeded it. A committed P1
   // must not shadow a NEWER observed P2 from a superseded run — preferring
   // P1 armed no recheck for P2 and its label stuck after trust landed.
-  const committedPendingSeqRef = useRef(0);
-  const observedPendingSeqRef = useRef(0);
   const forgetUntrusted = (wallpaperId: string) => {
-    justTrustedRef.current.add(wallpaperId);
+    sharedJustTrustedApps.add(wallpaperId);
     setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaperId); return next; });
   };
   useEffect(() => {
     let alive = true;
-    const seq = ++trustCheckSeq.current;
+    const seq = ++sharedTrustCheckSeq;
     // A fresh check is authoritative again (the program may have changed since a grant).
-    justTrustedRef.current.clear();
-    // Do NOT consume prevPendingRef at run start: a superseding run that
+    sharedJustTrustedApps.clear();
+    // Do NOT consume sharedPrevPending at run start: a superseding run that
     // starts before this run's checks settle would see the slot already
     // advanced, compute clearedPendingId=null for the same clear, and
     // publish the pre-trust false with no recheck loop — the label sticks
-    // "not trusted" forever. The ref only advances when a run COMMITS
+    // "not trusted" forever. The slot only advances when a run COMMITS
     // (below), so a superseded run leaves the clear for its successor to
     // re-derive and recheck when its verdict lands.
     const pendingAtStart = pendingUntrustedApplication;
     // Seed the derivation from any park observed before, preferring the
     // NEWEST observed park: if the observed seed differs from the committed
     // park and was seen after it (higher observation seq — e.g. a P2 a
-    // superseded run recorded while the committed ref still holds P1), the
+    // superseded run recorded while the committed slot still holds P1), the
     // observed one wins; otherwise the committed park (falling back to the
     // observed seed when nothing was ever committed).
-    const prevPending = (observedPendingRef.current
-      && observedPendingSeqRef.current > committedPendingSeqRef.current
-      && observedPendingRef.current.wallpaperId !== prevPendingRef.current?.wallpaperId
-      ? observedPendingRef.current
-      : prevPendingRef.current) ?? observedPendingRef.current;
+    const prevPending = (sharedObservedPending
+      && sharedObservedPendingSeq > sharedCommittedPendingSeq
+      && sharedObservedPending.wallpaperId !== sharedPrevPending?.wallpaperId
+      ? sharedObservedPending
+      : sharedPrevPending) ?? sharedObservedPending;
     const clearedPendingId = prevPending && pendingAtStart?.wallpaperId !== prevPending.wallpaperId
       ? prevPending.wallpaperId : null;
-    if (pendingAtStart) { observedPendingRef.current = pendingAtStart; observedPendingSeqRef.current = seq; }
+    if (pendingAtStart) { sharedObservedPending = pendingAtStart; sharedObservedPendingSeq = seq; }
     const apps = wallpapers.filter((w) => w.type === 'application');
     if (apps.length === 0) {
-      prevPendingRef.current = pendingAtStart;
-      observedPendingRef.current = pendingAtStart;
-      committedPendingSeqRef.current = seq;
-      observedPendingSeqRef.current = seq;
-      trustRecheckRef.current.clear();
+      sharedPrevPending = pendingAtStart;
+      sharedObservedPending = pendingAtStart;
+      sharedCommittedPendingSeq = seq;
+      sharedObservedPendingSeq = seq;
+      sharedTrustRecheckIds.clear();
       setUntrustedApps(new Set());
       return;
     }
     void Promise.allSettled(apps.map((w) => isApplicationTrusted(w.wallpaperId))).then((results) => {
-      if (!alive || seq !== trustCheckSeq.current) return;
-      prevPendingRef.current = pendingAtStart;
-      observedPendingRef.current = pendingAtStart;
-      committedPendingSeqRef.current = seq;
-      observedPendingSeqRef.current = seq;
+      if (!alive || seq !== sharedTrustCheckSeq) return;
+      sharedPrevPending = pendingAtStart;
+      sharedObservedPending = pendingAtStart;
+      sharedCommittedPendingSeq = seq;
+      sharedObservedPendingSeq = seq;
       const next = new Set(apps.filter((_, i) => {
-        if (justTrustedRef.current.has(apps[i].wallpaperId)) return false;
+        if (sharedJustTrustedApps.has(apps[i].wallpaperId)) return false;
         const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false;
       }).map((w) => w.wallpaperId));
       setUntrustedApps(next);
       // An authoritative commit that no longer lists a recheck target as
       // untrusted retires the landing watch for it (per id: other parks
       // still awaiting recheck keep their watches).
-      for (const pendingId of [...trustRecheckRef.current]) {
-        if (!next.has(pendingId)) trustRecheckRef.current.delete(pendingId);
+      for (const pendingId of [...sharedTrustRecheckIds]) {
+        if (!next.has(pendingId)) sharedTrustRecheckIds.delete(pendingId);
       }
       // The slot cleared at confirm START, before trust was recorded, so
       // this pass may have read the pre-trust false for the cleared item.
@@ -331,15 +350,15 @@ export const MonitorsView: React.FC = () => {
         // Add to the watch set rather than overwriting a single target: an
         // earlier park whose timed recheck was seq-aborted keeps its
         // landing watch below until its own grant lands.
-        trustRecheckRef.current.add(clearedPendingId);
+        sharedTrustRecheckIds.add(clearedPendingId);
         void (async () => {
           for (const delay of [0, 100, 250, 500, 1000, 2000]) {
             await new Promise((resolve) => { setTimeout(resolve, delay); });
-            if (!alive || seq !== trustCheckSeq.current) return;
+            if (!alive || seq !== sharedTrustCheckSeq) return;
             try {
               if (await isApplicationTrusted(clearedPendingId)) {
-                if (!alive || seq !== trustCheckSeq.current) return;
-                trustRecheckRef.current.delete(clearedPendingId);
+                if (!alive || seq !== sharedTrustCheckSeq) return;
+                sharedTrustRecheckIds.delete(clearedPendingId);
                 forgetUntrusted(clearedPendingId);
                 return;
               }
@@ -351,7 +370,7 @@ export const MonitorsView: React.FC = () => {
           // drags — indefinitely. A seq-aborted exit above deliberately
           // does NOT retire it: the landing watch is then the remaining
           // retrigger for a grant still in flight.
-          if (alive && seq === trustCheckSeq.current) trustRecheckRef.current.delete(clearedPendingId);
+          if (alive && seq === sharedTrustCheckSeq) sharedTrustRecheckIds.delete(clearedPendingId);
         })();
       }
     });
@@ -364,13 +383,12 @@ export const MonitorsView: React.FC = () => {
   // clears the stale "(Application — not trusted)" label. Every pending
   // park id is checked: an earlier park dropped here would stick forever
   // when its grant lands after a later park overwrote a single target.
-  const trustRecheckSeqRef = useRef(0);
   useEffect(() => {
-    if (trustRecheckRef.current.size === 0) return;
+    if (sharedTrustRecheckIds.size === 0) return;
     const wallpapersNow = useAppStore.getState().wallpapers;
-    const ids = [...trustRecheckRef.current].filter((id) => {
+    const ids = [...sharedTrustRecheckIds].filter((id) => {
       if (wallpapersNow.some((w) => w.wallpaperId === id)) return true;
-      trustRecheckRef.current.delete(id);
+      sharedTrustRecheckIds.delete(id);
       return false;
     });
     if (ids.length === 0) return;
@@ -380,15 +398,15 @@ export const MonitorsView: React.FC = () => {
     // recheck token. A pre-swap `true` resolving after either must not
     // commit — forgetUntrusted would suppress the fresh untrusted label
     // for the swapped-in executable.
-    const token = ++trustRecheckSeqRef.current;
-    const mainSeq = trustCheckSeq.current;
+    const token = ++sharedTrustRecheckSeq;
+    const mainSeq = sharedTrustCheckSeq;
     let alive = true;
     for (const id of ids) {
       void isApplicationTrusted(id).then((ok) => {
         if (!alive || !ok) return;
-        if (token !== trustRecheckSeqRef.current || mainSeq !== trustCheckSeq.current) return;
+        if (token !== sharedTrustRecheckSeq || mainSeq !== sharedTrustCheckSeq) return;
         if (!useAppStore.getState().wallpapers.some((w) => w.wallpaperId === id)) return;
-        trustRecheckRef.current.delete(id);
+        sharedTrustRecheckIds.delete(id);
         forgetUntrusted(id);
       }).catch(() => { /* keep watching until a landing reads trusted */ });
     }
@@ -406,30 +424,23 @@ export const MonitorsView: React.FC = () => {
   // the first display's still-pending (trust-awaiting) apply, so the picker
   // sequence is keyed by monitor and a re-pick supersedes only that same
   // display's earlier pick.
-  const showsSeqByMonitor = useRef(new Map<string, number>());
   // Clone-to-all epoch (the former shared picker sequence): a clone bumps
   // it to supersede every picker's still-deciding apply, and checks it to
   // bail when superseded itself. Picker picks no longer bump it (they bump
-  // only their own display's sequence above).
-  const showsSeq = useRef(0);
-  // The in-flight picker applies, so clone-to-all can wait ALL of them out
-  // (serialized behind them) instead of racing the same displays from a
-  // captured snapshot. A single latest-ref is not enough: an earlier flight
-  // overwritten by a later picker change can still land after the clone on
-  // the origin (never applied-to, so not seq-superseded there) and overwrite
-  // the cloned source after the success toast.
-  const pickerInFlightRef = useRef<Promise<void> | null>(null);
-  const pickerFlightsRef = useRef<Set<Promise<void>>>(new Set());
+  // only their own display's sequence above). The in-flight picker applies
+  // (keyed by monitor, module-level above) let clone-to-all wait ALL of
+  // them out: a single latest flight is not enough, since an earlier flight
+  // overwritten by a later picker change can still land after the clone.
   const setShows = (monitor: MonitorInfo, key: string): Promise<void> => {
     const run = (async (): Promise<void> => {
     const monitorId = monitor.monitorId;
-    const seq = (showsSeqByMonitor.current.get(monitorId) ?? 0) + 1;
-    showsSeqByMonitor.current.set(monitorId, seq);
+    const seq = (sharedShowsSeqByMonitor.get(monitorId) ?? 0) + 1;
+    sharedShowsSeqByMonitor.set(monitorId, seq);
     // A clone starting after this pick began supersedes it (epoch bump);
     // a pick on ANOTHER display does neither of those things.
-    const cloneEpoch = showsSeq.current;
+    const cloneEpoch = sharedCloneEpoch;
     const isCurrent = () =>
-      showsSeqByMonitor.current.get(monitorId) === seq && showsSeq.current === cloneEpoch;
+      sharedShowsSeqByMonitor.get(monitorId) === seq && sharedCloneEpoch === cloneEpoch;
     const source = sourceFromKey(key);
     let label = showsOptions.find(([k]) => k === key)?.[1] ?? 'Photos';
     const name = monitorLabel(monitor);
@@ -461,11 +472,19 @@ export const MonitorsView: React.FC = () => {
       if (isCurrent()) toast.error(err, `Could not change ${name}`);
     }
     })();
-    pickerInFlightRef.current = run;
-    pickerFlightsRef.current.add(run);
+    sharedPickerInFlight = run;
+    const pickerMonitorId = monitor.monitorId;
+    let flightsForMonitor = sharedPickerFlightsByMonitor.get(pickerMonitorId);
+    if (!flightsForMonitor) {
+      flightsForMonitor = new Set();
+      sharedPickerFlightsByMonitor.set(pickerMonitorId, flightsForMonitor);
+    }
+    flightsForMonitor.add(run);
     void run.finally(() => {
-      pickerFlightsRef.current.delete(run);
-      if (pickerInFlightRef.current === run) pickerInFlightRef.current = null;
+      const flights = sharedPickerFlightsByMonitor.get(pickerMonitorId);
+      flights?.delete(run);
+      if (flights?.size === 0) sharedPickerFlightsByMonitor.delete(pickerMonitorId);
+      if (sharedPickerInFlight === run) sharedPickerInFlight = null;
     });
     return run;
   };
@@ -540,7 +559,7 @@ export const MonitorsView: React.FC = () => {
     // Supersede any picker apply still deciding (its late apply/toast is then
     // seq-guarded off), and wait out one already in flight so the clone does
     // not race it on the same displays from a stale snapshot.
-    const seq = ++showsSeq.current;
+    const seq = ++sharedCloneEpoch;
     let stopSlotTracker: (() => void) | null = null;
     // Confirm-replay window timers (hoisted for the finally cleanup below).
     const confirmReplayTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -548,12 +567,12 @@ export const MonitorsView: React.FC = () => {
       // Wait ALL picker flights (not only the latest ref): loop until the
       // flight set quiesces, so flights started while waiting are waited too.
       for (;;) {
-        const flights = [...pickerFlightsRef.current];
+        const flights = sharedPickerFlights();
         if (flights.length === 0) break;
         await Promise.allSettled(flights);
-        if (seq !== showsSeq.current) return;
+        if (seq !== sharedCloneEpoch) return;
       }
-      if (seq !== showsSeq.current) return;
+      if (seq !== sharedCloneEpoch) return;
       // Read the source at apply time, not from the click-time render
       // snapshot: the picker/trust awaits above can outlive a source change
       // on the active display, and cloning the stale source would overwrite
@@ -594,7 +613,7 @@ export const MonitorsView: React.FC = () => {
             forgetUntrusted(wallpaper.wallpaperId);
           }
         }
-        if (seq !== showsSeq.current) return;
+        if (seq !== sharedCloneEpoch) return;
         const reread = readActiveSource();
         if (!reread) { originVanishedToast(); return; }
         if (sourceKey(reread) === sourceKey(activeSource)) break;
@@ -707,7 +726,7 @@ export const MonitorsView: React.FC = () => {
         // in this loop) means this monitor's apply queued behind it rather
         // than failing. An occupant from outside this clone does not qualify.
         if (queuedParkList() !== null) return hasQueuedEntry(monitorId);
-        if (seq !== showsSeq.current || !parkedIds.has(slot.monitorId)) return false;
+        if (seq !== sharedCloneEpoch || !parkedIds.has(slot.monitorId)) return false;
         // Re-derive the basis per verify from queue ORDER for THIS display,
         // not from a captured occupant identity: the occupant settles
         // mid-loop (dismissed/promoted past), and a captured basis then
@@ -854,9 +873,13 @@ export const MonitorsView: React.FC = () => {
       const applyTo = async (ids: string[]): Promise<void> => {
         for (const monitorId of ids) {
           if (monitorId === activeId) continue;
-          if (seq !== showsSeq.current) return;
+          if (seq !== sharedCloneEpoch) return;
           try {
             await applyMonitorSource(monitorId, activeSource);
+            // Checked per apply: a newer clone (possibly from a remount,
+            // via the module epoch) supersedes this one mid-flight — bail
+            // before counting/verifying or applying anything further.
+            if (seq !== sharedCloneEpoch) return;
             // A resolved apply whose result never landed (superseded in the
             // store, or a backend no-op) must not count as cloned: verify the
             // display actually ended up showing the cloned source.
@@ -868,6 +891,7 @@ export const MonitorsView: React.FC = () => {
             } else cloned += 1;
           }
           catch (err) {
+            if (seq !== sharedCloneEpoch) return;
             if (err instanceof CancelledError && stillPendingFor(monitorId)) {
               parkedIds.add(monitorId);
               if (!parkedOrder.includes(monitorId)) parkedOrder.push(monitorId);
@@ -881,7 +905,7 @@ export const MonitorsView: React.FC = () => {
         }
       };
       await applyTo(targets);
-      if (seq !== showsSeq.current) return;
+      if (seq !== sharedCloneEpoch) return;
       // Hot-plugged displays during the apply loop: keep making passes
       // (bounded) until a pass sees no new arrivals, so displays plugged in
       // DURING a late pass are applied too and the all-success toast only
@@ -900,7 +924,7 @@ export const MonitorsView: React.FC = () => {
         for (const m of lateMonitors) labelByMonitor.set(m.monitorId, monitorLabel(m));
         targets.push(...lateIds);
         await applyTo(lateIds);
-        if (seq !== showsSeq.current) return;
+        if (seq !== sharedCloneEpoch) return;
       }
       // Re-verify EVERY display after the loop (not only at apply time and
       // not only the origin): a display cloned early can be rotated or

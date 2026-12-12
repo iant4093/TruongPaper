@@ -181,10 +181,14 @@ pub struct PhotoServiceState {
     /// downloading): displays whose timers fire together would otherwise both pick (and show)
     /// the same photo while the first one is still decoding.
     pub rotation_mutex: Arc<tokio::sync::Mutex<()>>,
-    /// Filters whose last refill found nothing new to download, with when. Automatic refills
-    /// skip them until the stored time ([`quiet_period`]) instead of asking the API again after
-    /// every photo.
-    pub quiet_filters: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Filters whose last refill found nothing new to download, with when.
+    /// Automatic refills skip them until the stored time ([`quiet_period`])
+    /// instead of asking the API again after every photo. The `u64` stamps
+    /// the quiet-filter generation current when that refill *started*
+    /// (`crate::commands::settings::quiet_filter_clear_generation`), so a
+    /// budget-change bump's deferred clear can drop exactly the pre-bump
+    /// refills' entries even when they insert after the bump.
+    pub quiet_filters: Arc<Mutex<HashMap<String, (std::time::Instant, u64)>>>,
     /// Shared with `AppState` (for `transitionUsed` and the cache budget mirror).
     pub settings: Arc<Mutex<AppSettings>>,
 }
@@ -515,12 +519,17 @@ impl PhotoServiceState {
         force_deck_refresh: bool,
     ) -> PhotoApiResult<RefillOutcome> {
         let key = format!("{filter:?}");
+        // Generation stamp captured at refill *start*: a refill already in
+        // flight when a settings budget bump lands inserts its quiet entry
+        // afterwards, but must carry the pre-bump generation so the
+        // bump's deferred clear removes it (see settings.rs).
+        let refill_generation = crate::commands::settings::quiet_filter_clear_generation();
         if !force_deck_refresh {
             let quiet = self
                 .quiet_filters
                 .lock()
                 .get(&key)
-                .is_some_and(|until| std::time::Instant::now() < *until);
+                .is_some_and(|(until, _)| std::time::Instant::now() < *until);
             if quiet {
                 return Ok(RefillOutcome::FilterExhaustedHoldingLast);
             }
@@ -557,7 +566,7 @@ impl PhotoServiceState {
         if let Some(quiet) = outcome.as_ref().ok().and_then(quiet_period) {
             self.quiet_filters
                 .lock()
-                .insert(key, std::time::Instant::now() + quiet);
+                .insert(key, (std::time::Instant::now() + quiet, refill_generation));
         } else if outcome.is_ok() {
             self.quiet_filters.lock().remove(&key);
         }
@@ -1039,16 +1048,24 @@ async fn drop_undecodable_photo(state: &PhotoServiceState, item: &PhotoItem) {
                 // `photo_clear_cache` uses). The photo is skipped for this
                 // rotation either way via `displayed_ids` at the call site.
                 let conn = state.db.lock();
-                let _ = conn.execute(
+                match conn.execute(
                     "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                     rusqlite::params![item.id],
-                );
-                tracing::warn!(
-                    "could not remove undecodable photo file {} (removal task failed: {}); \
-                     restored its cache row",
-                    check_path.display(),
-                    removed.is_err()
-                );
+                ) {
+                    Ok(_) => tracing::warn!(
+                        "could not remove undecodable photo file {} (removal task failed: {}); \
+                         restored its cache row",
+                        check_path.display(),
+                        removed.is_err()
+                    ),
+                    Err(err) => tracing::warn!(
+                        "could not remove undecodable photo file {} (removal task failed: {}); \
+                         restoring its cache row also failed ({err}) — bytes remain on disk \
+                         with the row claiming them gone, retained for a later sweep retry",
+                        check_path.display(),
+                        removed.is_err()
+                    ),
+                }
             }
         }
         Err(err) => tracing::warn!("could not evict undecodable photo {}: {err}", item.id),
@@ -1101,7 +1118,10 @@ pub(crate) fn drop_cached_photos_without_camera_settings(
             // Only a confined file with genuinely no EXIF line is stale;
             // an unconfined file is skipped here and re-checked before
             // any delete below, never dropped on the refused read alone.
-            path.exists()
+            // `is_file`, not `exists`: a directory at the cache path would
+            // be claimed below, fail removal every launch, restore the
+            // flag, and repeat this sweep forever.
+            path.is_file()
                 && crate::photo_caption::is_confined_cache_path(path, &photos_root)
                 && crate::photo_caption::read_exif_line_in(path, Some(&photos_root)).is_none()
         })
@@ -1147,14 +1167,20 @@ pub(crate) fn drop_cached_photos_without_camera_settings(
                 // EXIF-less file forever.
                 removal_failed = true;
                 let conn = db.lock();
-                let _ = conn.execute(
+                match conn.execute(
                     "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                     rusqlite::params![id],
-                );
-                tracing::warn!(
-                    "could not remove stale photo file {}; will retry next launch",
-                    path.display()
-                );
+                ) {
+                    Ok(_) => tracing::warn!(
+                        "could not remove stale photo file {}; will retry next launch",
+                        path.display()
+                    ),
+                    Err(err) => tracing::warn!(
+                        "could not remove stale photo file {} and restoring its cache row \
+                         also failed ({err}); will retry next launch",
+                        path.display()
+                    ),
+                }
                 continue;
             }
             dropped += 1;
@@ -1848,7 +1874,7 @@ async fn rotate_photo_targets(
                                 rusqlite::params![chosen.id],
                                 |r| r.get(0),
                             )
-                            .unwrap_or(false);
+                            .map_err(e)?;
                         Ok(get_cached_photo(&conn, &chosen.id)
                             .map_err(e)?
                             .is_some_and(|row| {
@@ -1918,6 +1944,33 @@ async fn rotate_photo_targets(
                         h.monitor(mid)
                             .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
                     });
+                // Monitor liveness, mirroring the favorite path: a display
+                // live at rotation entry but disconnected during the
+                // refill/decode must not show here — the install below
+                // would resurrect a ghost entry (and count it shown).
+                // A target never in the entry live list keeps entry-time
+                // behaviour (targets are built from the live list, so this
+                // is the entry snapshot for every carrier).
+                let was_live = target_monitors.iter().any(|(live_id, _)| live_id == mid);
+                let disconnected = was_live
+                    && !live_monitor_orientations(app)
+                        .iter()
+                        .any(|(live_id, _)| live_id == mid);
+                if disconnected {
+                    tracing::warn!(
+                        "photo {} not shown on {mid}: the display disconnected during \
+                         refill/decode; skipping until it reconnects",
+                        chosen.id
+                    );
+                    if first_recording_error.is_none() {
+                        first_recording_error = Some(format!(
+                            "display {mid} disconnected while its photo was being prepared; \
+                             photo rotation skipped it"
+                        ));
+                    }
+                    displayed_ids.push(chosen.id.clone());
+                    break;
+                }
                 if pinned_now || routed_now != *group_routed {
                     tracing::warn!(
                         "photo {} not shown on {mid}: its routing changed during \
@@ -1967,7 +2020,7 @@ async fn rotate_photo_targets(
                         rusqlite::params![chosen.id],
                         |r| r.get(0),
                     )
-                    .unwrap_or(false);
+                    .map_err(e)?;
                 let assigned_elsewhere = photo_assigned_elsewhere(&conn, &chosen.id, mid)?;
                 let still_eligible = !blacklisted
                     && !assigned_elsewhere
@@ -3021,6 +3074,11 @@ pub async fn photo_apply_favorite(
     // rolling the source back would clear it while `unshow_photo` restores that very
     // photo on screen (evictable while displayed, invisible to status). Captured here
     // so the rollback can put it back.
+    // A query error here must surface rather than read as "no previous
+    // assignment": swallowing it lost the assignment the rollback below
+    // restores, leaving the previous photo unassigned while its source
+    // was rolled back. Propagating aborts the favorite apply before any
+    // commit, with the previous state intact.
     let previous_current_photo_id: Option<String> = {
         use rusqlite::OptionalExtension as _;
         let conn = state.db.lock();
@@ -3030,8 +3088,7 @@ pub async fn photo_apply_favorite(
             |r| r.get::<_, Option<String>>(0),
         )
         .optional()
-        .ok()
-        .flatten()
+        .map_err(e)?
         .flatten()
     };
     let rollback_db_source = |_state: &PhotoServiceState| {
@@ -3293,16 +3350,25 @@ pub async fn photo_blacklist_and_skip(
             // on disk. The blacklist row itself is untouched, so the photo still never
             // rotates back in; a later cache clear can retry the removal.
             let conn = state.db.lock();
-            let _ = conn.execute(
+            match conn.execute(
                 "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                 rusqlite::params![photo_id],
-            );
-            tracing::warn!(
-                "photo_blacklist_and_skip: could not remove {} (removal task failed: {}); \
-                 restored its cache row (blacklist still applies)",
-                check_path.display(),
-                removed.is_err()
-            );
+            ) {
+                Ok(_) => tracing::warn!(
+                    "photo_blacklist_and_skip: could not remove {} (removal task failed: {}); \
+                     restored its cache row (blacklist still applies)",
+                    check_path.display(),
+                    removed.is_err()
+                ),
+                Err(err) => tracing::warn!(
+                    "photo_blacklist_and_skip: could not remove {} (removal task failed: {}) \
+                     and restoring its cache row also failed ({err}); bytes remain on disk \
+                     with the row claiming them gone (blacklist still applies), retained \
+                     for a later cache-clear retry",
+                    check_path.display(),
+                    removed.is_err()
+                ),
+            }
         }
     }
 
@@ -3571,13 +3637,19 @@ pub async fn photo_set_cache_limit(
                 .ok();
             if let Some(rel) = still_there {
                 if state.app_data_dir.join(&rel).exists() {
-                    let _ = conn.execute(
+                    match conn.execute(
                         "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                         rusqlite::params![id],
-                    );
-                    tracing::warn!(
-                        "photo_set_cache_limit: could not remove evicted photo file {rel}; restored its cache row"
-                    );
+                    ) {
+                        Ok(_) => tracing::warn!(
+                            "photo_set_cache_limit: could not remove evicted photo file {rel}; restored its cache row"
+                        ),
+                        Err(err) => tracing::warn!(
+                            "photo_set_cache_limit: could not remove evicted photo file {rel} \
+                             and restoring its cache row also failed ({err}); bytes remain on \
+                             disk with the row claiming them gone, retained for a later retry"
+                        ),
+                    }
                 }
             }
         }
@@ -3653,14 +3725,21 @@ pub async fn photo_clear_cache(
             // already restored `file_present = 1` for the new bytes; an unguarded
             // restore here must not resurrect bytes this call failed to remove over
             // a row a concurrent writer now owns.
-            let _ = conn.execute(
+            match conn.execute(
                 "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                 rusqlite::params![id],
-            );
-            tracing::warn!(
-                "photo_clear_cache: could not remove {}; restored its cache row",
-                full_path.display()
-            );
+            ) {
+                Ok(_) => tracing::warn!(
+                    "photo_clear_cache: could not remove {}; restored its cache row",
+                    full_path.display()
+                ),
+                Err(err) => tracing::warn!(
+                    "photo_clear_cache: could not remove {} and restoring its cache row \
+                     also failed ({err}); bytes remain on disk with the row claiming them \
+                     gone, retained for the next clear retry",
+                    full_path.display()
+                ),
+            }
         }
     }
 
@@ -3880,7 +3959,10 @@ mod tests {
         let filter = PhotoFilter::default();
         svc.quiet_filters.lock().insert(
             format!("{filter:?}"),
-            std::time::Instant::now() + QUIET_REFILL,
+            (
+                std::time::Instant::now() + QUIET_REFILL,
+                crate::commands::settings::quiet_filter_clear_generation(),
+            ),
         );
         // Answered without touching the network.
         let outcome = tauri::async_runtime::block_on(svc.refill(&filter, 0, &[], false)).unwrap();

@@ -531,6 +531,64 @@ describe('settings and displays additions', () => {
     expect(saved.pauseHotkey).toBe(pauseBefore);
   });
 
+  it('round-31 #17: hotkey draft + error status survive a tab switch away and back (Settings remount)', async () => {
+    await open('Settings');
+    const savedNext = useAppStore.getState().settings!.nextHotkey;
+    const pause = await screen.findByPlaceholderText('CmdOrCtrl+Alt+P');
+    // A DISTINCT typed draft in both fields, made a failing duplicate save
+    // (pause := the typed next) so there is an error status to preserve
+    // alongside the unsaved draft.
+    const next = screen.getByPlaceholderText('CmdOrCtrl+Alt+Right');
+    fireEvent.change(next, { target: { value: 'CmdOrCtrl+Alt+N' } });
+    fireEvent.change(pause, { target: { value: 'CmdOrCtrl+Alt+N' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save shortcuts' })); });
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Next and Pause cannot use the same shortcut');
+    expect((screen.getByPlaceholderText('CmdOrCtrl+Alt+Right') as HTMLInputElement).value).toBe('CmdOrCtrl+Alt+N');
+    expect(savedNext).not.toBe('CmdOrCtrl+Alt+N');
+    // Tab away (Settings unmounts) and back (GlobalShortcuts remounts):
+    // the registry-held draft + status must come back verbatim — a
+    // per-instance draft would reseed from the saved props here.
+    const studioNav = () => within(screen.getByRole('navigation', { name: 'Studio views' }));
+    await act(async () => { fireEvent.click(studioNav().getByRole('button', { name: 'Library' })); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    await act(async () => { fireEvent.click(studioNav().getByRole('button', { name: 'Settings' })); });
+    const pauseAfter = await screen.findByPlaceholderText('CmdOrCtrl+Alt+P') as HTMLInputElement;
+    expect(pauseAfter.value).toBe('CmdOrCtrl+Alt+N'); // draft preserved, not the saved prop
+    expect((screen.getByPlaceholderText('CmdOrCtrl+Alt+Right') as HTMLInputElement).value).toBe('CmdOrCtrl+Alt+N');
+    const alertAfter = await screen.findByRole('alert');
+    expect(alertAfter.textContent).toContain('Next and Pause cannot use the same shortcut');
+    expect(useAppStore.getState().settings!.nextHotkey).toBe(savedNext); // still unsaved
+  });
+
+  it('round-31 #18: a settings_update rejection via a Settings toggle surfaces an error toast and rolls the toggle back', async () => {
+    await open('Settings');
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = useAppStore.getState().settings!.pauseOnFullscreen;
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'settings_update') throw new Error('settings backend refused');
+      return realInvoke(cmd, args);
+    });
+    try {
+      const toggle = screen.getByRole('checkbox', { name: 'Pause when a fullscreen app or game is active' }) as HTMLInputElement;
+      expect(toggle.checked).toBe(before);
+      await act(async () => { fireEvent.click(toggle); });
+      await vi.waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('Could not save') && t.message.includes('settings backend refused'))).toBe(true));
+      // Rolled back locally (the optimistic flip does not stick)…
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.pauseOnFullscreen).toBe(before));
+      expect((screen.getByRole('checkbox', { name: 'Pause when a fullscreen app or game is active' }) as HTMLInputElement).checked).toBe(before);
+      // …and nothing landed in the backend.
+      const { invoke } = await import('@tauri-apps/api/core');
+      const saved = await invoke<{ pauseOnFullscreen: boolean }>('settings_get');
+      expect(saved.pauseOnFullscreen).toBe(before);
+    } finally {
+      invokeSpy.mockRestore();
+    }
+  });
+
   it('round-27 #15: pause-on-fullscreen / pause-on-maximized / launch-at-login toggles persist to the backend (autostart result)', async () => {
     await open('Settings');
     const { invoke } = await import('@tauri-apps/api/core');

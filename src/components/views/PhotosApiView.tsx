@@ -1199,6 +1199,17 @@ export const PhotosApiView: React.FC = () => {
               <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending || photoStatus?.isRefilling} data-settle-key={`album-toggle:${album.albumSlug}`}
                 onChange={(e) => {
                   settleFocusKeyRef.current = `album-toggle:${album.albumSlug}`;
+                  const slug = album.albumSlug;
+                  const next = e.target.checked;
+                  const previous = album.isEnabled;
+                  // Optimistic flip (featured-only pattern): the toggle
+                  // awaits the backend refill before the store lands the
+                  // new value, so binding straight to the store snapped
+                  // the checkbox back until then. Flip the store row now
+                  // and roll it back below if the toggle fails.
+                  useAppStore.setState((state) => ({
+                    savedAlbums: state.savedAlbums.map((a) => (a.albumSlug === slug ? { ...a, isEnabled: next } : a)),
+                  }));
                   // Seq bump INSIDE the action (after runPhotoAction's
                   // backup-import gate, like catalog-add): a backup-
                   // rejected toggle must not discard an in-flight albums
@@ -1207,10 +1218,17 @@ export const PhotosApiView: React.FC = () => {
                   void runPhotoAction(async () => {
                     discarded = albumsLoadInFlightRef.current;
                     albumsSeq.current += 1;
-                    await toggleAlbum(album.albumSlug, e.target.checked);
+                    await toggleAlbum(slug, next);
                   }).then((ok) => {
                     if (ok) settleAlbumsAfterMutation(discarded);
-                    else if (discarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
+                    else {
+                      if (discarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
+                      // Roll back only if the row still shows the
+                      // optimistic value (a newer landing wins).
+                      useAppStore.setState((state) => ({
+                        savedAlbums: state.savedAlbums.map((a) => (a.albumSlug === slug && a.isEnabled === next ? { ...a, isEnabled: previous } : a)),
+                      }));
+                    }
                   });
                 }} />
               <span>{album.isEnabled ? 'On' : 'Off'}</span>

@@ -1,7 +1,7 @@
 // src/components/WorkshopPreviewModal.tsx
 // Floating Liquid Glass "Workshop Preview & Download" modal driven by
 // `steam_inspect_url` + `steam-download://progress` events.
-import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { MonitorSmartphone, X } from 'lucide-react';
 import { errorMessage, isCancelMessage, useAppStore } from '../store/useAppStore';
@@ -16,6 +16,29 @@ import type { GuestAvailability, WorkshopDownloadSource } from '../types/ipc';
 
 /** Hosts the backend accepts preview images from (`trusted_image_url` in truongpaper-steam). */
 const TRUSTED_PREVIEW_HOSTS = ['steamusercontent.com', 'steamstatic.com', 'akamaihd.net'];
+
+/**
+ * Linear single-pass BBCode tag strip: removes `[tag]...[/tag]`-style
+ * bracket tokens (`[x]` where x is non-empty and contains no `]`), exactly
+ * the brackets the old `/\[[^\]]+\]/g` removed. The regex is quadratic on
+ * unclosed `[` runs (each `[` rescans to end-of-string looking for `]`);
+ * here each `indexOf(']')` scan either consumes through its close (the
+ * cursor jumps past it), is empty `[]` (O(1)), or finds no close at all
+ * (append the rest and stop) — total work is linear.
+ */
+const stripBBCodeTags = (text: string): string => {
+  if (!text.includes('[')) return text;
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== '[') { out += text[i]; i += 1; continue; }
+    const close = text.indexOf(']', i + 1);
+    if (close === -1) { out += text.slice(i); break; }
+    if (close === i + 1) { out += '['; i += 1; continue; }
+    i = close + 1;
+  }
+  return out;
+};
 
 /**
  * A Workshop preview is a remote image. Mirror the backend rule exactly: https only, no
@@ -733,7 +756,15 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
           if (originForPreview && !originStillCurrent()) return;
           if (previewWorkshopId && useAppStore.getState().inspectedWorkshop?.workshopId !== previewWorkshopId) return;
           if (document.activeElement === document.body) {
-            (downloadCancelBtnRef.current ?? dialogRef.current?.querySelector<HTMLElement>('.button:not(:disabled)'))?.focus();
+            // A disabled (cancel-in-flight) Cancel button's focus() is a
+            // no-op that would strand focus on <body> and supersede the
+            // cancel-ack refocus: only focus it when enabled, otherwise
+            // fall back to Close (then any enabled button).
+            const cancelBtn = downloadCancelBtnRef.current;
+            const cancelTarget = cancelBtn && !cancelBtn.disabled ? cancelBtn : null;
+            (cancelTarget
+              ?? dialogRef.current?.querySelector<HTMLElement>('[aria-label="Close preview"]')
+              ?? dialogRef.current?.querySelector<HTMLElement>('.button:not(:disabled)'))?.focus();
           }
         });
       }
@@ -790,7 +821,8 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // BBCode-stripped description: a BBCode-only description strips to
   // empty — rendered focusable with an empty title it was a meaningless
   // tab stop, so the empty case renders neither tabIndex nor title.
-  const strippedDescription = preview?.description?.replace(/\[[^\]]+\]/g, '') ?? '';
+  const previewDescription = preview?.description;
+  const strippedDescription = useMemo(() => stripBBCodeTags(previewDescription ?? ''), [previewDescription]);
   const descriptionEmpty = strippedDescription.trim() === '';
 
   return (

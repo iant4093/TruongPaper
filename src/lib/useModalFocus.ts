@@ -146,49 +146,97 @@ function stripImportantPriority(value: string): string {
   return value.trim().toLowerCase().replace(/\s*!\s*important\s*$/, '').trim();
 }
 
+/** All inline declarations of `property` in source order (real declaration
+ *  boundaries only — a `--property` custom property must not match), each
+ *  with its priority stripped value and !important flag. */
+function inlineDeclarationsFor(el: Element, property: string): Array<{ value: string; important: boolean }> {
+  const styleAttr = (el as HTMLElement).getAttribute?.('style') ?? '';
+  const pattern = new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;]*)`, 'gi');
+  const decls: Array<{ value: string; important: boolean }> = [];
+  for (const match of styleAttr.matchAll(pattern)) {
+    const rawValue = match[1] ?? '';
+    decls.push({
+      value: stripImportantPriority(rawValue),
+      important: /!\s*important\s*$/i.test(rawValue),
+    });
+  }
+  return decls;
+}
+
+/** Cascade order for duplicate declarations: !important layer first (last
+ *  wins within it), then normal (last wins). Invalid declarations are
+ *  dropped at parse in CSS, so callers scan this order for the first VALID
+ *  value — an invalid last duplicate must not shadow an earlier valid one
+ *  (and an invalid !important must not shadow an earlier valid normal). */
+function inlineCascadeOrder(decls: ReadonlyArray<{ value: string; important: boolean }>): Array<{ value: string; important: boolean }> {
+  return [
+    ...decls.filter((d) => d.important).reverse(),
+    ...decls.filter((d) => !d.important).reverse(),
+  ];
+}
+
+/** The computed integer value of a camelCase property, or null when the
+ *  engine reports no valid integer (unknown property in jsdom, empty). */
+function computedIntegerValue(el: Element, camelProperty: 'readingOrder' | 'order'): number | null {
+  try {
+    if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return null;
+    const raw = (window.getComputedStyle(el as HTMLElement) as unknown as Record<string, unknown>)[camelProperty];
+    if (typeof raw !== 'string') return null;
+    const value = stripImportantPriority(raw);
+    return /^[+-]?\d+$/.test(value) ? Number.parseInt(value, 10) : null;
+  } catch { return null; }
+}
+
+const READING_FLOW_VALUES = new Set([
+  'normal', 'source-order',
+  'flex-visual', 'flex-flow',
+  'grid-rows', 'grid-columns', 'grid-order',
+]);
+
 function isReadingFlowContainer(el: Element): boolean {
   try {
-    const styleAttr = (el as HTMLElement).getAttribute?.('style') ?? '';
     // Parse declarations properly: only a real `reading-flow` property at a
     // declaration boundary counts (a `--reading-flow` custom property must
-    // not match), and among duplicate declarations the last one of the
-    // winning priority wins (!important beats normal, as in the cascade) —
-    // a first-match regex misclassified both duplicates and customs.
-    let chosen: string | null = null;
-    let chosenImportant = false;
-    for (const match of styleAttr.matchAll(/(?:^|;)\s*reading-flow\s*:\s*([^;]*)/gi)) {
-      const rawValue = match[1] ?? '';
-      const important = /!\s*important\s*$/i.test(rawValue);
-      if (chosen === null || important === chosenImportant || (important && !chosenImportant)) {
-        chosen = stripImportantPriority(rawValue);
-        chosenImportant = important;
+    // not match). Duplicates scan in CASCADE order (!important layer, last
+    // first; then normal, last first) for the first VALID value: CSS drops
+    // an invalid declaration at parse, so an invalid last duplicate must
+    // not shadow an earlier valid one (the old pick-last-then-discard
+    // lost it). The valid set is SINGLE spec keywords only (incl. the
+    // hyphenated layout keywords) — values like `columns` / `rows` /
+    // `flex-source-order` are not valid, space-separated combos are
+    // invalid, and CSS-wide keywords / var()/calc() are not inline-valid:
+    // all of those fall through to the computed style, which resolves
+    // what the stylesheet actually applies, exactly as before.
+    let chosen: { value: string; important: boolean } | null = null;
+    for (const decl of inlineCascadeOrder(inlineDeclarationsFor(el, 'reading-flow'))) {
+      const tokens = decl.value.split(/\s+/).filter(Boolean);
+      if (tokens.length === 1 && READING_FLOW_VALUES.has(tokens[0])) {
+        chosen = { value: tokens[0], important: decl.important };
+        break;
       }
     }
-    // Only a VALID explicit inline value is authoritative: CSS-wide
-    // keywords (inherit/initial/unset/revert…), var()/calc() references,
-    // empty declarations (dropped at parse) and invalid values all fall
-    // through to the computed style, which resolves what the stylesheet
-    // actually applies. Treating any non-'normal' captured text as a
-    // reading-flow container misclassified all of those.
-    if (chosen !== null && chosen !== '') {
-      // The complete valid set is SINGLE keywords only (incl. the hyphenated
-      // layout keywords): space-separated combos are invalid declarations
-      // and must fall through to the computed style, and a lone hyphenated
-      // keyword is a real container the computed style may not report.
-      const tokens = chosen.split(/\s+/).filter(Boolean);
-      // The spec's reading-flow keyword set ONLY (CSS Reading Flow): values
-      // like `columns` / `rows` / `flex-source-order` are not valid
-      // keywords — keeping them made an invalid declaration count as a
-      // reading-flow container from the inline text alone. `source-order`
-      // IS in the current keyword set and must validate inline.
-      const validValues = new Set([
-        'normal', 'source-order',
-        'flex-visual', 'flex-flow',
-        'grid-rows', 'grid-columns', 'grid-order',
-      ]);
-      if (tokens.length === 1 && validValues.has(tokens[0])) {
-        return tokens[0] !== 'normal';
+    if (chosen !== null) {
+      if (chosen.important) {
+        // Inline !important beats a stylesheet !important: authoritative.
+        return chosen.value !== 'normal';
       }
+      // Inline NORMAL loses to a stylesheet !important: when the engine
+      // reports a valid computed value that DIFFERS from the inline one,
+      // the computed (cascaded) value is the real one — trust it. No
+      // valid computed value (jsdom drops the unknown property) keeps
+      // the inline verdict.
+      try {
+        if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+          const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingFlow?: string }).readingFlow;
+          const computedValue = raw ? stripImportantPriority(raw) : '';
+          const computedTokens = computedValue.split(/\s+/).filter(Boolean);
+          if (computedTokens.length === 1 && READING_FLOW_VALUES.has(computedTokens[0])
+            && computedTokens[0] !== chosen.value) {
+            return computedTokens[0] !== 'normal';
+          }
+        }
+      } catch { /* keep the inline verdict */ }
+      return chosen.value !== 'normal';
     }
   } catch { /* fall through to computed style */ }
   try {
@@ -207,29 +255,21 @@ function isReadingFlowContainer(el: Element): boolean {
  *  Only meaningful inside a reading-flow container — the tab-order sort
  *  applies it there as the PRIMARY key (before rect and DOM order), per
  *  the reading-flow spec's simplified traversal. */
-/** An element's explicit INLINE integer declaration for `property`
- *  (last winning declaration, !important beats normal like the cascade),
- *  or null when no valid inline declaration exists — distinguishing an
+/** An element's explicit INLINE integer declaration for `property`, or
+ *  null when no VALID inline declaration exists — distinguishing an
  *  explicit `0` from "not specified", which the computed style's default
- *  makes indistinguishable. */
-function parseInlineIntegerDeclaration(el: Element, property: string): number | null {
+ *  makes indistinguishable. Duplicates scan in cascade order for the
+ *  first valid integer (CSS drops invalid declarations at parse, so an
+ *  invalid last duplicate — same-priority or !important — must not
+ *  shadow an earlier valid one). The winning priority rides along: a
+ *  NORMAL inline loses to a stylesheet !important (callers compare
+ *  against the computed value), an inline !important does not. */
+function parseInlineIntegerDeclaration(el: Element, property: string): { value: number; important: boolean } | null {
   try {
-    const styleAttr = (el as HTMLElement).getAttribute?.('style') ?? '';
-    let chosen: string | null = null;
-    let chosenImportant = false;
-    const pattern = new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;]*)`, 'gi');
-    for (const match of styleAttr.matchAll(pattern)) {
-      const rawValue = match[1] ?? '';
-      const important = /!\s*important\s*$/i.test(rawValue);
-      if (chosen === null || important === chosenImportant || (important && !chosenImportant)) {
-        chosen = rawValue;
-        chosenImportant = important;
+    for (const decl of inlineCascadeOrder(inlineDeclarationsFor(el, property))) {
+      if (/^[+-]?\d+$/.test(decl.value)) {
+        return { value: Number.parseInt(decl.value, 10), important: decl.important };
       }
-    }
-    if (chosen !== null) {
-      const value = stripImportantPriority(chosen);
-      if (/^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
-      // An invalid inline value drops the declaration: no explicit value.
     }
   } catch { /* no explicit inline value */ }
   return null;
@@ -238,15 +278,15 @@ function parseInlineIntegerDeclaration(el: Element, property: string): number | 
 function readingOrderOf(el: Element | null): number {
   if (!el) return 0;
   const inline = parseInlineIntegerDeclaration(el, 'reading-order');
-  if (inline !== null) return inline;
-  try {
-    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingOrder?: string }).readingOrder;
-      const value = raw ? stripImportantPriority(raw) : raw;
-      if (value && /^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
-    }
-  } catch { /* not a reading-order item */ }
-  return 0;
+  if (inline !== null) {
+    if (inline.important) return inline.value;
+    // Inline normal loses to a stylesheet !important: a differing valid
+    // computed value is the cascaded truth; otherwise inline stands.
+    const computed = computedIntegerValue(el, 'readingOrder');
+    return computed !== null && computed !== inline.value ? computed : inline.value;
+  }
+  const computed = computedIntegerValue(el, 'readingOrder');
+  return computed !== null ? computed : 0;
 }
 
 /** Effective reading-order for flow sorting: the nearest ancestor-or-self
@@ -260,25 +300,26 @@ function readingOrderOf(el: Element | null): number {
 function explicitReadingOrderOf(el: Element | null): number | null {
   if (!el) return null;
   const inline = parseInlineIntegerDeclaration(el, 'reading-order');
-  if (inline !== null) return inline;
-  try {
-    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingOrder?: string }).readingOrder;
-      const value = raw ? stripImportantPriority(raw) : raw;
-      if (value && /^[+-]?\d+$/.test(value)) {
-        const parsed = Number.parseInt(value, 10);
-        // A computed "0" in a supporting engine is the DEFAULT for every
-        // element, indistinguishable from an explicit stylesheet 0: treat
-        // it as UNSET and keep walking ancestors (a wrapper's non-zero
-        // reading-order must position its descendants). Only an INLINE
-        // 0 (handled above) is authoritative here. If the whole chain
-        // is computed-zero, effectiveReadingOrderOf falls back to the
-        // element's own readingOrderOf — 0 either way.
-        if (parsed !== 0) return parsed;
-        return null;
-      }
-    }
-  } catch { /* no computed value */ }
+  if (inline !== null) {
+    if (inline.important) return inline.value;
+    // Inline normal loses to a stylesheet !important: a differing valid
+    // computed value wins (read with the same computed-zero-as-unset rule
+    // as the no-inline branch below).
+    const computed = computedIntegerValue(el, 'readingOrder');
+    if (computed !== null && computed !== inline.value) return computed !== 0 ? computed : null;
+    return inline.value;
+  }
+  const parsed = computedIntegerValue(el, 'readingOrder');
+  if (parsed !== null) {
+    // A computed "0" in a supporting engine is the DEFAULT for every
+    // element, indistinguishable from an explicit stylesheet 0: treat
+    // it as UNSET and keep walking ancestors (a wrapper's non-zero
+    // reading-order must position its descendants). Only an INLINE
+    // 0 (handled above) is authoritative here. If the whole chain
+    // is computed-zero, effectiveReadingOrderOf falls back to the
+    // element's own readingOrderOf — 0 either way.
+    return parsed !== 0 ? parsed : null;
+  }
   return null;
 }
 
@@ -300,15 +341,15 @@ function effectiveReadingOrderOf(el: Element | null, scopeEl: Element | null): n
 function cssOrderOf(el: Element | null): number {
   if (!el) return 0;
   const inline = parseInlineIntegerDeclaration(el, 'order');
-  if (inline !== null) return inline;
-  try {
-    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { order?: string }).order;
-      const value = raw ? stripImportantPriority(raw) : raw;
-      if (value && /^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
-    }
-  } catch { /* default order */ }
-  return 0;
+  if (inline !== null) {
+    if (inline.important) return inline.value;
+    // Inline normal loses to a stylesheet !important: a differing valid
+    // computed value is the cascaded truth; otherwise inline stands.
+    const computed = computedIntegerValue(el, 'order');
+    return computed !== null && computed !== inline.value ? computed : inline.value;
+  }
+  const computed = computedIntegerValue(el, 'order');
+  return computed !== null ? computed : 0;
 }
 
 /** Explicit CSS `order` of ONE element: inline declaration, else the
@@ -319,18 +360,16 @@ function cssOrderOf(el: Element | null): number {
 function explicitCssOrderOf(el: Element | null): number | null {
   if (!el) return null;
   const inline = parseInlineIntegerDeclaration(el, 'order');
-  if (inline !== null) return inline;
-  try {
-    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { order?: string }).order;
-      const value = raw ? stripImportantPriority(raw) : raw;
-      if (value && /^[+-]?\d+$/.test(value)) {
-        const parsed = Number.parseInt(value, 10);
-        return parsed !== 0 ? parsed : null;
-      }
-    }
-  } catch { /* no computed value */ }
-  return null;
+  if (inline !== null) {
+    if (inline.important) return inline.value;
+    // Inline normal loses to a stylesheet !important: a differing valid
+    // computed value wins (with the computed-zero-as-unset rule below).
+    const computed = computedIntegerValue(el, 'order');
+    if (computed !== null && computed !== inline.value) return computed !== 0 ? computed : null;
+    return inline.value;
+  }
+  const parsed = computedIntegerValue(el, 'order');
+  return parsed !== null && parsed !== 0 ? parsed : null;
 }
 
 /** Effective CSS `order` for reading-flow tie-breaks: the nearest
@@ -1937,7 +1976,15 @@ export function useModalFocus(
   // outside capture instead of recording our own element.
   const previousLayoutRef = useRef<{ captured: boolean; element: HTMLElement | null }>({ captured: false, element: null });
   useLayoutEffect(() => {
-    if (!active) return;
+    if (!active) {
+      // Deactivation resets the layout capture: a later activation of this
+      // same hook instance must recapture (including the inside-focus
+      // fallback below), not restore to the FIRST session's opener. (The
+      // passive cleanup's restore uses its own closure-captured previous,
+      // so resetting the ref here cannot starve it.)
+      previousLayoutRef.current = { captured: false, element: null };
+      return;
+    }
     try {
       ensureFocusOutsideTracker();
       const el = deepActiveElement(document) as HTMLElement | null;
@@ -1987,7 +2034,20 @@ export function useModalFocus(
     const onScopeFocusIn = (event: FocusEvent) => {
       const target = event.target;
       const dialog = dialogRef.current;
-      if (dialog && target instanceof Element && composedContains(dialog, target)) {
+      // Store the DEEP target: for focus inside a shadow tree the event
+      // target is retargeted to the shadow HOST, and recording the host as
+      // lastFocused made a later restore focus the host instead of the
+      // actual inner control. composedPath()[0] is the real target;
+      // deepActiveElement is the fallback when no path is available.
+      let deepTarget: Element | null = target instanceof Element ? target : null;
+      try {
+        const first = typeof event.composedPath === 'function' ? event.composedPath()[0] : undefined;
+        if (first instanceof Element) deepTarget = first;
+      } catch { /* keep the retargeted target */ }
+      if (!deepTarget) {
+        try { deepTarget = deepActiveElement(document); } catch { deepTarget = null; }
+      }
+      if (dialog && deepTarget && composedContains(dialog, deepTarget)) {
         // Ignore focus inside a DESCENDANT scope: that focus is the child's
         // lastFocused, not this scope's. Recording it here made a child
         // exit-animation close restore to the exiting element, whose
@@ -1996,9 +2056,9 @@ export function useModalFocus(
           if (other === scopeRecord) continue;
           const otherDialog = other.dialogRef.current;
           if (otherDialog && otherDialog !== dialog
-            && composedContains(dialog, otherDialog) && composedContains(otherDialog, target)) return;
+            && composedContains(dialog, otherDialog) && composedContains(otherDialog, deepTarget)) return;
         }
-        scopeRecord.lastFocused = target as HTMLElement;
+        scopeRecord.lastFocused = deepTarget as HTMLElement;
       }
     };
     document.addEventListener('focusin', onScopeFocusIn, true);
@@ -2048,7 +2108,37 @@ export function useModalFocus(
         if (!isTopEscapeLayer(layer)) return; // a newer layer (a confirm dialog) owns this key press
         event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); closeRef.current(); return;
       }
-      if (event.key !== 'Tab' || !dialogRef.current || !isTopEscapeLayer(layer)) return;
+      if (event.key !== 'Tab' || !dialogRef.current) return;
+      if (!isTopEscapeLayer(layer)) {
+        // A DIRECT layer (dropdown / color picker / context menu pushed via
+        // pushEscapeLayer, not a useModalFocus scope) is on top: it owns
+        // most keys and closes on Tab WITHOUT trapping it, so at this
+        // modal's edge the default Tab would escape the dialog entirely.
+        // Only the NEAREST modal scope under that direct layer intervenes,
+        // and only at the boundary: wrap to first/last so focus cannot
+        // leave. Mid-dialog Tabs are left alone (the direct layer closes
+        // and the default move stays inside). A newer MODAL scope on top
+        // owns the trap wholesale — stand down completely then.
+        const order = escapeLayerOrder();
+        let nearestModalToken: symbol | null = null;
+        for (let i = order.length - 1; i >= 0; i -= 1) {
+          if (openModalScopes.some((scope) => scope.token === order[i])) { nearestModalToken = order[i]; break; }
+        }
+        if (nearestModalToken !== layer) return;
+        const dialogNow = dialogRef.current;
+        const directItems = focusable();
+        const directActive = deepActiveElement(document) as HTMLElement | null;
+        const activeOutside = !directActive
+          || (!composedContains(dialogNow, directActive) && !directItems.includes(directActive));
+        const atBoundary = activeOutside || directItems.length === 0
+          || (event.shiftKey
+            ? directActive === directItems[0]
+            : directActive === directItems[directItems.length - 1]);
+        if (!atBoundary) return;
+        event.preventDefault();
+        (event.shiftKey ? directItems[directItems.length - 1] : directItems[0])?.focus();
+        return;
+      }
       const items = focusable();
       const dialog = dialogRef.current;
       if (iframeElement) {
@@ -2480,7 +2570,12 @@ export function useModalFocus(
         enteredInaccessibleFrame = enteredFrame;
         return;
       }
-      if (dialogRef.current.contains(target)) {
+      // Composed containment, NOT light-DOM contains: a slotted element
+      // (light parent outside the dialog, assigned inside it) or a shadow
+      // target (host inside, deep element in the shadow tree) is INSIDE
+      // the dialog in flat-tree terms — light-DOM contains false-positived
+      // those as frame exits and rescued focus away from legitimate stops.
+      if (dialogRef.current && composedContains(dialogRef.current, target)) {
         enteredInaccessibleFrame = null;
         return;
       }
@@ -2488,10 +2583,28 @@ export function useModalFocus(
       const frame = enteredInaccessibleFrame;
       enteredInaccessibleFrame = null;
       const items = focusable();
+      // Direction by COMPOSED (flat-tree) position, not
+      // compareDocumentPosition: a slotted/shadow frame and the exit
+      // target in different trees compare as DISCONNECTED there, so the
+      // light-DOM bits misread the exit direction. Flat position under
+      // their shared composed root orders them; light-DOM comparison is
+      // only the fallback for truly incomparable pairs.
       let backward = false;
+      let composedOrderDecided = false;
       try {
-        backward = !!(frame.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_PRECEDING);
-      } catch { backward = false; }
+        const flat = flatElements(topmostComposedAncestor(frame));
+        const framePos = flat.indexOf(frame);
+        const targetPos = flat.indexOf(target);
+        if (framePos >= 0 && targetPos >= 0 && framePos !== targetPos) {
+          backward = targetPos < framePos;
+          composedOrderDecided = true;
+        }
+      } catch { /* fall back to document position below */ }
+      if (!composedOrderDecided) {
+        try {
+          backward = !!(frame.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_PRECEDING);
+        } catch { backward = false; }
+      }
       const at = items.indexOf(frame);
       let rescue: HTMLElement | undefined;
       if (at >= 0) {
@@ -2513,13 +2626,29 @@ export function useModalFocus(
           }
         } catch { rescue = undefined; }
         if (!rescue) {
-          rescue = backward
-            ? [...items].reverse().find(
-              (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING),
-            ) ?? items[items.length - 1]
-            : items.find(
-              (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING),
-            ) ?? items[0];
+          // Flat-tree neighbour search first (composed position orders
+          // slotted/shadow frames that compareDocumentPosition reports
+          // as disconnected); light-DOM comparison only as last resort.
+          try {
+            const flat = flatElements(topmostComposedAncestor(frame));
+            const flatPos = new Map<Element, number>();
+            flat.forEach((el, i) => flatPos.set(el, i));
+            const framePos = flatPos.get(frame);
+            if (framePos !== undefined) {
+              rescue = backward
+                ? [...items].reverse().find((item) => (flatPos.get(item) ?? Number.POSITIVE_INFINITY) < framePos)
+                : items.find((item) => (flatPos.get(item) ?? -1) > framePos);
+            }
+          } catch { rescue = undefined; }
+          if (!rescue) {
+            rescue = backward
+              ? [...items].reverse().find(
+                (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING),
+              ) ?? items[items.length - 1]
+              : items.find(
+                (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING),
+              ) ?? items[0];
+          }
         }
       }
       rescue?.focus();

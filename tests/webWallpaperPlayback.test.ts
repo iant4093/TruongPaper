@@ -152,6 +152,25 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       const key = String(name).toLowerCase();
       return this.attrs.has(key) ? this.attrs.get(key)! : null;
     }
+    // Presence probes (round-31 #22): the preload's attributePresence
+    // prefers hasAttribute/hasAttributeNS, then getAttributeNS — without
+    // these on the fakes the NS branch fell back to "assumed present" for
+    // foreign namespaces and absence legs could never execute. NS arg
+    // order is (namespace, name): swapping them must miss, pinned below.
+    hasAttribute(name: string) {
+      return this.attrs.has(String(name).toLowerCase());
+    }
+    hasAttributeNS(namespace: string | null, name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      return ns !== null ? this.nsAttrs.has(`${ns}|${key}`) : this.attrs.has(key);
+    }
+    getAttributeNS(namespace: string | null, name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) return this.nsAttrs.has(`${ns}|${key}`) ? this.nsAttrs.get(`${ns}|${key}`)! : null;
+      return this.attrs.has(key) ? this.attrs.get(key)! : null;
+    }
     removeAttribute(name: string) {
       const key = String(name).toLowerCase();
       const prevNode = this.attrNodes.get(key);
@@ -396,9 +415,18 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // Set by the rejected-play() pin: the native play rejects (autoplay
     // policy style) and leaves the element paused.
     failPlay = false;
-    async play() {
-      if (this.failPlay) { this.paused = true; throw new Error('NotAllowedError: play() was rejected'); }
+    // Round-31 #27: synchronous-throw option — a real native play() THROWS
+    // synchronously (not just rejects) for e.g. a removed element / invalid
+    // state. An `async` fake method can never reproduce that (its throw
+    // becomes a rejection the preload's `?.catch` then handles), so the
+    // thaw-loop try/catch leg needs this non-async throw path. The normal
+    // and failPlay paths still return promises like the real API.
+    failPlaySync = false;
+    play(): Promise<void> {
+      if (this.failPlaySync) { this.paused = true; throw new Error('NotAllowedError: play() threw synchronously'); }
+      if (this.failPlay) { this.paused = true; return Promise.reject(new Error('NotAllowedError: play() was rejected')); }
       this.paused = false;
+      return Promise.resolve();
     }
   }
   class AudioNode {
@@ -729,6 +757,25 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     }
     getAttribute(name: string) {
       const key = String(name).toLowerCase();
+      return this.attrs.has(key) ? this.attrs.get(key)! : null;
+    }
+    // Presence probes (round-31 #22): the preload's attributePresence
+    // prefers hasAttribute/hasAttributeNS, then getAttributeNS — without
+    // these on the fakes the NS branch fell back to "assumed present" for
+    // foreign namespaces and absence legs could never execute. NS arg
+    // order is (namespace, name): swapping them must miss, pinned below.
+    hasAttribute(name: string) {
+      return this.attrs.has(String(name).toLowerCase());
+    }
+    hasAttributeNS(namespace: string | null, name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      return ns !== null ? this.nsAttrs.has(`${ns}|${key}`) : this.attrs.has(key);
+    }
+    getAttributeNS(namespace: string | null, name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) return this.nsAttrs.has(`${ns}|${key}`) ? this.nsAttrs.get(`${ns}|${key}`)! : null;
       return this.attrs.has(key) ? this.attrs.get(key)! : null;
     }
     removeAttribute(name: string) {
@@ -1701,6 +1748,42 @@ it('SMIL page-call wraps (SVGSVGElement exposed): a page unpauseAnimations() whi
   expect(svg.animationsPaused()).toBe(true); // the page's own pause stands
 });
 
+it('round-31 #24: SMIL setCurrentTime wrap host-record CONDITION — a page seek on a PAGE-paused svg during host pause creates NO host record (thaw leaves it paused)', () => {
+  const p = page();
+  const { win } = p;
+  // Created already page-paused (pausedLevel=true from birth): the host
+  // pause sweep must NOT record it (it never paused it).
+  const svg = p.makeSvg(3, true);
+  p.documentSvgs.push(svg);
+  expect(svg.animationsPaused()).toBe(true);
+  win.__truongpaper_set_paused(true);
+  expect(svg.pauseCalls).toBe(0); // host pause did not touch the page-paused svg
+  // PAGE seek while host-paused: lands natively. The wrap updates the
+  // host record ONLY when one exists (`paused && hostPausedSmil.has(this)`
+  // — deleting that condition would CREATE a record here and the thaw
+  // would seek+unpause this timeline behind the page's back).
+  svg.setCurrentTime(7);
+  expect(svg.setTimeCalls).toEqual([7]);
+  expect(svg.getCurrentTime()).toBe(7);
+  win.__truongpaper_set_paused(false);
+  expect(svg.unpauseCalls).toBe(0); // no host record → thaw never unpauses it
+  expect(svg.setTimeCalls).toEqual([7]); // no thaw seek either
+  expect(svg.animationsPaused()).toBe(true); // the page's own pause stands
+  // Control: a RUNNING svg host-paused in the same session DOES get a
+  // record, and a page seek on it updates that record (thaw seeks to
+  // the seeked time and unpauses) — the leg above is the condition's
+  // absent-branch, this is its present-branch.
+  const running = p.makeSvg(2.5);
+  p.documentSvgs.push(running);
+  win.__truongpaper_set_paused(true);
+  expect(running.animationsPaused()).toBe(true);
+  running.setCurrentTime(9);
+  win.__truongpaper_set_paused(false);
+  expect(running.setTimeCalls).toEqual([9, 9]); // page seek + thaw seek to the updated record
+  expect(running.unpauseCalls).toBe(1);
+  expect(running.animationsPaused()).toBe(false);
+});
+
 it('round-29 #18: SMIL sweep re-pause branch — a recorded-but-RUNNING svg (unwrapped escape) is re-paused by the sweep; thaw resumes at the sweep-captured time', async () => {
   const p = page();
   const { win } = p;
@@ -2493,6 +2576,45 @@ it('Attr value writes and <source> src swaps while paused discard the deferred p
   source.setAttributeNode({ name: 'poster', value: 'poster.png' });
   win.__truongpaper_set_paused(false);
   expect(idle.paused).toBe(false); // replayed
+});
+
+it('round-31 #21: observer-episode legs — pure source append + post-detection play survives the paired emptied; handled-sync-then-observer-swap discards the post-sync intent', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  // Leg A — PURE source append (observer-detected, no preceding sync
+  // reset in this toggle period): the detection schedules a clear keyed
+  // on the intent generation AT DETECTION; a play() recorded AFTER the
+  // detection bumps the generation and must survive — including against
+  // the paired `emptied` for the same swap (same handled episode).
+  const appended = new p.FakeSourceElement();
+  appended.parentNode = idle;
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  p.mutationObservers[0].cb([{ target: idle, addedNodes: [appended], removedNodes: [] }]);
+  await idle.play(); // post-detection intent (generation advances past the detection key)
+  idle.dispatchEvent(new Event('emptied')); // paired leg of the same episode: deduped
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // SURVIVED: post-detection play replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg B — HANDLED-SYNC-then-observer-swap: a sync src swap opens an
+  // episode; its `emptied` leg lands first (handled, sparing the
+  // post-sync play recorded after it). A LATER pure observer append is
+  // then an INDEPENDENT reset (not another leg of the sync swap): it
+  // must discard the post-sync intent instead of deduping against the
+  // handled sync episode and letting the swapped source replay.
+  const swapped = new p.FakeSourceElement();
+  swapped.parentNode = idle;
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  idle.src = 'sync-swap.mp4'; // synchronous reset: clears intent, opens the episode
+  await idle.play(); // post-sync intent for the NEW resource
+  idle.dispatchEvent(new Event('emptied')); // first async leg of the sync episode: handled, spares post-sync intent
+  p.mutationObservers[0].cb([{ target: idle, addedNodes: [swapped], removedNodes: [] }]); // independent observer swap
+  win.__truongpaper_set_paused(false); // same-task thaw flushes the observer leg's clear
+  expect(idle.paused).toBe(true); // NOT replayed: observer swap discarded the post-sync intent
+  expect(playing.paused).toBe(false); // control replayed
 });
 
 it('a dispatched emptied after a DEFERRED (suppressed) play discards that deferred play', async () => {
@@ -4703,6 +4825,41 @@ it('a rejected native play() removes the element from the active-media set', asy
   expect(extra.outputLevel()).toBeCloseTo(0.5);
 });
 
+it('round-31 #27: a SYNCHRONOUSLY throwing native play() at thaw is caught per-element (thaw continues, intent dropped)', async () => {
+  const p = page();
+  const { win, playing } = p;
+  // An element NOT in the sandbox querySelectorAll set (like the
+  // rejected-play pin above), so activeMedia membership is observable
+  // through volume syncs — the document-set fixture would be re-synced
+  // by the document sweep regardless of activeMedia.
+  const MediaCtor = p.playing.constructor as unknown as new () => typeof p.playing;
+  const extra = new MediaCtor();
+  await extra.play();
+  await playing.play();
+  expect(extra.paused).toBe(false);
+  expect(playing.paused).toBe(false);
+  win.__truongpaper_set_paused(true);
+  expect(extra.paused).toBe(true);
+  expect(playing.paused).toBe(true);
+  // extra's native play will now throw SYNCHRONOUSLY at the thaw (the
+  // async-rejection path above cannot reach the thaw loop's try/catch —
+  // `element.play()?.catch(...)` never sees a synchronous throw).
+  extra.failPlaySync = true;
+  expect(() => win.__truongpaper_set_paused(false)).not.toThrow();
+  expect(extra.paused).toBe(true); // sync throw: never started
+  expect(playing.paused).toBe(false); // control still resumed: the throw did not abort the loop
+  // The thrower's intent was dropped (clearDeferredPlay in the catch,
+  // which also removes a paused element from activeMedia): a later
+  // volume sweep no longer syncs it.
+  const levelBefore = extra.outputLevel();
+  win.__truongpaper_set_volume(0.25);
+  expect(extra.outputLevel()).toBe(levelBefore);
+  expect(playing.outputLevel()).toBeCloseTo(0.25);
+  // And a direct page play() surfaces the synchronous throw verbatim
+  // (an async fake would turn this into a rejection instead).
+  expect(() => extra.play()).toThrow('threw synchronously');
+});
+
 it('resume skips media that ended WHILE paused (the !ended guard, isolated)', async () => {
   const { win, playing, idle } = page();
   await playing.play();
@@ -6282,6 +6439,114 @@ it('round-24: detached-withdrawal at NS/attr reset sites while detached+unpaused
   expect(source.src).toBe('source-ns-detached.mp4');
   reinsert();
   expect(playing.paused).toBe(true); // NOT played
+});
+
+it('round-31 #20/#22: ABSENT-attribute removes and force-MATCHED toggles are spec no-ops (deferred play SURVIVES); seeded-present controls discard; NS arg order pinned', async () => {
+  const p = page();
+  const { win } = p;
+  const FOREIGN_NS = 'http://example.com/ns';
+  // Helper: a fresh media element with a deferred (suppressed) play
+  // recorded while host-paused, then `op`, then thaw. `seeded` legs
+  // install the attribute BEFORE the pause/play so no seeding reset can
+  // mask the leg under test.
+  const runLeg = async (el: InstanceType<typeof p.Media>, op: () => void): Promise<boolean> => {
+    win.__truongpaper_set_paused(true);
+    await el.play();
+    expect(el.paused).toBe(true); // suppressed: deferred intent recorded
+    op();
+    win.__truongpaper_set_paused(false);
+    return el.paused === false; // true = deferred play survived the op
+  };
+  // Leg 1 — removeAttribute('src') ABSENT survives.
+  const absentRemove = new p.Media();
+  expect(absentRemove.hasAttribute('src')).toBe(false);
+  expect(await runLeg(absentRemove, () => absentRemove.removeAttribute('src'))).toBe(true);
+  // Leg 2 — removeAttribute('src') SEEDED-PRESENT discards (control).
+  const presentRemove = new p.Media();
+  presentRemove.setAttribute('src', 'present.mp4');
+  expect(presentRemove.hasAttribute('src')).toBe(true);
+  expect(await runLeg(presentRemove, () => presentRemove.removeAttribute('src'))).toBe(false);
+  expect(presentRemove.hasAttribute('src')).toBe(false);
+  // Leg 3 — removeAttributeNS(null,'src') ABSENT survives.
+  const absentRemoveNS = new p.Media();
+  expect(absentRemoveNS.hasAttributeNS(null, 'src')).toBe(false);
+  expect(await runLeg(absentRemoveNS, () => absentRemoveNS.removeAttributeNS(null, 'src'))).toBe(true);
+  // Leg 4 — removeAttributeNS(foreign,'src') ABSENT in that namespace
+  // survives — even though the NO-NAMESPACE src is present (presence is
+  // judged per (namespace, local name), and NS arg order matters).
+  const foreignAbsent = new p.Media();
+  foreignAbsent.setAttribute('src', 'no-ns-src.mp4');
+  expect(foreignAbsent.hasAttributeNS(FOREIGN_NS, 'src')).toBe(false);
+  expect(foreignAbsent.getAttributeNS(FOREIGN_NS, 'src')).toBeNull();
+  expect(await runLeg(foreignAbsent, () => foreignAbsent.removeAttributeNS(FOREIGN_NS, 'src'))).toBe(true);
+  expect(foreignAbsent.getAttribute('src')).toBe('no-ns-src.mp4'); // untouched
+  // Leg 5 — foreign-ns PRESENT discards; the swapped-args probes miss
+  // (hasAttributeNS('src', FOREIGN_NS) reads namespace 'src' / local
+  // 'ns' — absent), pinning the fake's (namespace, name) arg order.
+  const foreignPresent = new p.Media();
+  foreignPresent.setAttributeNS(FOREIGN_NS, 'src', 'foreign.mp4');
+  expect(foreignPresent.hasAttributeNS(FOREIGN_NS, 'src')).toBe(true);
+  expect(foreignPresent.hasAttributeNS('src', FOREIGN_NS)).toBe(false);
+  expect(foreignPresent.getAttributeNS(FOREIGN_NS, 'src')).toBe('foreign.mp4');
+  expect(foreignPresent.getAttributeNS('src', FOREIGN_NS)).toBeNull();
+  expect(foreignPresent.src).toBe(''); // foreign ns never reflects into src
+  expect(await runLeg(foreignPresent, () => foreignPresent.removeAttributeNS(FOREIGN_NS, 'src'))).toBe(false);
+  expect(foreignPresent.hasAttributeNS(FOREIGN_NS, 'src')).toBe(false);
+  // Leg 6 — toggleAttribute('src', false) ABSENT (force matches absence:
+  // returns false, changes nothing) survives.
+  const absentToggle = new p.Media();
+  expect(await runLeg(absentToggle, () => {
+    expect(absentToggle.toggleAttribute('src', false)).toBe(false);
+  })).toBe(true);
+  expect(absentToggle.hasAttribute('src')).toBe(false);
+  // Leg 7 — toggleAttribute('src', true) PRESENT (force matches presence:
+  // returns true, changes nothing) survives.
+  const presentToggle = new p.Media();
+  presentToggle.setAttribute('src', 'kept.mp4');
+  expect(await runLeg(presentToggle, () => {
+    expect(presentToggle.toggleAttribute('src', true)).toBe(true);
+  })).toBe(true);
+  expect(presentToggle.getAttribute('src')).toBe('kept.mp4');
+  // Leg 8 — toggleAttribute('src', false) PRESENT discards (force MISMATCH
+  // control: the toggle really removes, a resource reset).
+  const mismatchToggle = new p.Media();
+  mismatchToggle.setAttribute('src', 'gone.mp4');
+  expect(await runLeg(mismatchToggle, () => {
+    expect(mismatchToggle.toggleAttribute('src', false)).toBe(false);
+  })).toBe(false);
+  expect(mismatchToggle.hasAttribute('src')).toBe(false);
+  // Leg 9 — <source> removeAttribute('src') ABSENT: the PARENT's deferred
+  // play survives.
+  const parentAbsent = new p.Media();
+  const absentSource = new p.FakeSourceElement();
+  absentSource.parentNode = parentAbsent;
+  expect(absentSource.hasAttribute('src')).toBe(false);
+  expect(await runLeg(parentAbsent, () => absentSource.removeAttribute('src'))).toBe(true);
+  // Leg 10 — <source> removeAttribute('src') SEEDED-PRESENT discards the
+  // parent's deferred play (control).
+  const parentPresent = new p.Media();
+  const presentSource = new p.FakeSourceElement();
+  presentSource.parentNode = parentPresent;
+  presentSource.setAttribute('src', 'child.mp4');
+  expect(await runLeg(parentPresent, () => presentSource.removeAttribute('src'))).toBe(false);
+  // Leg 11 — <source> toggleAttribute('src', true) PRESENT (force-match)
+  // survives; toggleAttribute('src', false) PRESENT then discards.
+  const parentToggle = new p.Media();
+  const toggleSource = new p.FakeSourceElement();
+  toggleSource.parentNode = parentToggle;
+  toggleSource.setAttribute('src', 'child-toggle.mp4');
+  win.__truongpaper_set_paused(true);
+  await parentToggle.play();
+  expect(parentToggle.paused).toBe(true);
+  expect(toggleSource.toggleAttribute('src', true)).toBe(true); // force-match: no-op
+  win.__truongpaper_set_paused(false);
+  expect(parentToggle.paused).toBe(false); // survived
+  win.__truongpaper_set_paused(true);
+  await parentToggle.play();
+  expect(toggleSource.hasAttribute('src')).toBe(true);
+  expect(toggleSource.toggleAttribute('src', false)).toBe(false); // force-mismatch: removes
+  win.__truongpaper_set_paused(false);
+  expect(parentToggle.paused).toBe(true); // NOT replayed
 });
 
 it('round-25: toggleAttribute + NamedNodeMap resource resets (media and <source>) discard the deferred play while paused and withdraw detached parks', async () => {

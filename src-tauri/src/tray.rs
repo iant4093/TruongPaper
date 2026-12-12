@@ -107,6 +107,13 @@ fn studio_window(app: &AppHandle) -> Option<WebviewWindow> {
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
+            // Save now as well: an update or a shutdown can end the app without an exit event.
+            if !studio.is_fullscreen().unwrap_or(false) {
+                let _ = tauri_plugin_window_state::AppHandleExt::save_window_state(
+                    studio.app_handle(),
+                    crate::WINDOW_STATE,
+                );
+            }
             let _ = studio.hide();
         }
     });

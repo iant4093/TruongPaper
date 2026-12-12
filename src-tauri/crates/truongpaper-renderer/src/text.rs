@@ -400,6 +400,14 @@ const CJK_FALLBACK_FONTS: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
 ];
 
+/// Indices in [`CJK_FALLBACK_FONTS`] of the fonts that have Hangul (Arial Unicode, Malgun
+/// Gothic, Noto Sans CJK).
+const HANGUL_FONTS: &[usize] = &[2, 6, 10, 11];
+
+fn is_hangul(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF)
+}
+
 /// The `idx`th fallback font, read from disk on first use and then shared. `None` when the
 /// file is missing or unreadable.
 fn cjk_fallback_font(idx: usize) -> Option<&'static FontVec> {
@@ -434,8 +442,13 @@ fn fallback_font_for(font: &FontVec, c: char) -> Option<&'static FontVec> {
     {
         return None;
     }
-    // Later fonts are only read when the earlier ones lack the glyph.
-    let found = (0..CJK_FALLBACK_FONTS.len())
+    // Later fonts are only read when the earlier ones lack the glyph. Hangul goes to the
+    // fonts that have it first, so Korean text never reads the large Japanese/Chinese files.
+    let hangul = is_hangul(c);
+    let preferred = (0..CJK_FALLBACK_FONTS.len()).filter(|&i| hangul && HANGUL_FONTS.contains(&i));
+    let rest = (0..CJK_FALLBACK_FONTS.len()).filter(|&i| !(hangul && HANGUL_FONTS.contains(&i)));
+    let found = preferred
+        .chain(rest)
         .filter_map(cjk_fallback_font)
         .find(|f| f.glyph_id(c).0 != 0);
     if found.is_none() {
@@ -498,28 +511,62 @@ const SYSTEM_FONT_FALLBACKS: &[&str] = &[
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
 ];
 
-/// System font file for a `systemfont_<name>` value, when one is known.
-fn system_font_candidates(font: &str) -> Vec<&'static str> {
-    match font
+/// System font files for a `systemfont_<name>` value (the fonts Wallpaper Engine's text layer
+/// offers), when one is known. Names compare without case, spaces, `-` or `_`.
+fn system_font_candidates(font: &str) -> &'static [&'static str] {
+    let name: String = font
         .trim()
         .to_ascii_lowercase()
         .trim_start_matches("systemfont_")
-    {
-        "arial" => vec![
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_'))
+        .collect();
+    match name.as_str() {
+        "arial" => &[
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/Library/Fonts/Arial.ttf",
             r"C:\Windows\Fonts\arial.ttf",
         ],
-        "segoeui" | "segoe ui" => vec![r"C:\Windows\Fonts\segoeui.ttf"],
-        "times" | "timesnewroman" | "times new roman" => vec![
+        "arialblack" => &[
+            "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+            r"C:\Windows\Fonts\ariblk.ttf",
+        ],
+        "segoeui" => &[r"C:\Windows\Fonts\segoeui.ttf"],
+        "times" | "timesnewroman" => &[
             "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
             r"C:\Windows\Fonts\times.ttf",
         ],
-        "courier" | "couriernew" | "courier new" => vec![
+        "courier" | "couriernew" => &[
             "/System/Library/Fonts/Supplemental/Courier New.ttf",
             r"C:\Windows\Fonts\cour.ttf",
         ],
-        _ => Vec::new(),
+        "comicsans" | "comicsansms" => &[
+            "/System/Library/Fonts/Supplemental/Comic Sans MS.ttf",
+            r"C:\Windows\Fonts\comic.ttf",
+        ],
+        "georgia" => &[
+            "/System/Library/Fonts/Supplemental/Georgia.ttf",
+            r"C:\Windows\Fonts\georgia.ttf",
+        ],
+        "impact" => &[
+            "/System/Library/Fonts/Supplemental/Impact.ttf",
+            r"C:\Windows\Fonts\impact.ttf",
+        ],
+        "tahoma" => &[
+            "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+            r"C:\Windows\Fonts\tahoma.ttf",
+        ],
+        "trebuchet" | "trebuchetms" => &[
+            "/System/Library/Fonts/Supplemental/Trebuchet MS.ttf",
+            r"C:\Windows\Fonts\trebuc.ttf",
+        ],
+        "verdana" => &[
+            "/System/Library/Fonts/Supplemental/Verdana.ttf",
+            r"C:\Windows\Fonts\verdana.ttf",
+        ],
+        "consolas" => &[r"C:\Windows\Fonts\consola.ttf"],
+        "lucidaconsole" => &[r"C:\Windows\Fonts\lucon.ttf"],
+        _ => &[],
     }
 }
 
@@ -838,6 +885,20 @@ mod tests {
         let ratio = font.height_unscaled() / font.units_per_em().unwrap();
         assert!((h - em * ratio).abs() < 0.5, "{h} vs {}", em * ratio);
         assert!((37.0..38.0).contains(&em));
+    }
+
+    #[test]
+    fn system_font_names_ignore_case_and_separators() {
+        assert_eq!(
+            system_font_candidates("systemfont_Comic Sans MS"),
+            system_font_candidates("comicsansms")
+        );
+        assert!(!system_font_candidates("SYSTEMFONT_TREBUCHET_MS").is_empty());
+        assert!(system_font_candidates("systemfont_unknown").is_empty());
+        assert!(is_hangul('\u{D55C}') && !is_hangul('\u{3042}'));
+        for &i in HANGUL_FONTS {
+            assert!(i < CJK_FALLBACK_FONTS.len());
+        }
     }
 
     #[test]

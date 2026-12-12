@@ -8,11 +8,12 @@
 //! (`SetLoop`), playback rate and volume all come from the engine.
 //!
 //! Each decoder owns a dedicated `truongpaper-video` thread (COM MTA) with its own D3D11 device.
-//! The thread polls `OnVideoStreamTick`, and for every new presentation frame it calls
+//! The thread asks `OnVideoStreamTick` for a frame when the next one is due (the gap between
+//! presentation times, at the playback rate), and for every new presentation frame it calls
 //! `TransferVideoFrame` into a `B8G8R8A8` render target, copies it to a staging texture, maps it
-//! and stores tightly packed BGRA rows (alpha forced to 255) as the latest frame. The render
-//! thread takes that frame without decoding anything itself; buffers rotate between the two
-//! threads, so steady-state playback does not allocate.
+//! and stores tightly packed BGRA rows (alpha 255) as the latest frame. The render thread takes
+//! that frame without decoding anything itself; buffers rotate between the two threads, so
+//! steady-state playback does not allocate.
 //!
 //! Opening is asynchronous like `AVPlayerItem`: [`WinVideoDecoder::open`] fails only when the file
 //! is missing or Media Foundation / the engine cannot be created. A file the installed codecs
@@ -28,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::Mutex;
@@ -61,8 +62,16 @@ use windows::Win32::System::Com::{
 pub const MIN_VIDEO_RATE: f32 = 0.1;
 pub const MAX_VIDEO_RATE: f32 = 2.0;
 
-/// Poll interval for `OnVideoStreamTick` while playing (well under one frame at 120 fps).
+/// Poll interval for `OnVideoStreamTick` until the frame rate is known (two frames decoded).
 const PLAYING_POLL: Duration = Duration::from_millis(4);
+/// Retry interval when a frame was due but not ready yet.
+const FRAME_RETRY: Duration = Duration::from_millis(2);
+/// Bounds of the measured frame interval (wall time at the playback rate).
+const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(4);
+const MAX_FRAME_INTERVAL: Duration = Duration::from_secs(1);
+/// Frames between checks that the decoder already writes opaque alpha (after the first check
+/// that found it does, the per-pixel alpha fix-up is skipped).
+const ALPHA_CHECK_EVERY: u32 = 240;
 /// Poll interval while paused after a first frame, or after a failure (only commands matter).
 const IDLE_POLL: Duration = Duration::from_millis(100);
 /// Upper bound for engine creation in [`WinVideoDecoder::open`] (D3D11 device + engine).
@@ -259,14 +268,16 @@ impl Drop for WinVideoDecoder {
 }
 
 /// Copies `height` rows of `width` BGRA pixels from `src` (row pitch `pitch`) into `dst` as
-/// tightly packed rows and forces every alpha byte to 255 (video is opaque; some drivers leave
-/// the X channel of `B8G8R8X8`-style output undefined). Returns `false` when `src` is too short.
-fn copy_rows_opaque(
+/// tightly packed rows. With `force_alpha`, every alpha byte becomes 255 (video is opaque; some
+/// drivers leave the X channel of `B8G8R8X8`-style output undefined). Returns `false` when `src`
+/// is too short.
+fn copy_rows(
     dst: &mut Vec<u8>,
     src: &[u8],
     width: usize,
     height: usize,
     pitch: usize,
+    force_alpha: bool,
 ) -> bool {
     let row = width * 4;
     if width == 0 || height == 0 || pitch < row {
@@ -277,15 +288,36 @@ fn copy_rows_opaque(
         return false;
     }
     dst.clear();
-    dst.reserve(row * height);
-    for y in 0..height {
-        let start = y * pitch;
-        dst.extend_from_slice(&src[start..start + row]);
+    if pitch == row {
+        dst.extend_from_slice(&src[..row * height]);
+    } else {
+        dst.reserve(row * height);
+        for y in 0..height {
+            let start = y * pitch;
+            dst.extend_from_slice(&src[start..start + row]);
+        }
     }
-    for alpha in dst.iter_mut().skip(3).step_by(4) {
-        *alpha = 255;
+    if force_alpha {
+        for alpha in dst.iter_mut().skip(3).step_by(4) {
+            *alpha = 255;
+        }
     }
     true
+}
+
+/// `true` when every alpha byte of the BGRA pixels in `data` is already 255.
+fn alpha_is_opaque(data: &[u8]) -> bool {
+    data.iter().skip(3).step_by(4).all(|&a| a == 255)
+}
+
+/// Wall time between two frames `media_gap` (100 ns units) apart at `rate`; `None` for a gap
+/// that is not a forward step (the loop restarting, a seek).
+fn frame_interval(media_gap: i64, rate: f64) -> Option<Duration> {
+    if media_gap <= 0 || !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    let secs = media_gap as f64 / 10_000_000.0 / rate;
+    Some(Duration::from_secs_f64(secs).clamp(MIN_FRAME_INTERVAL, MAX_FRAME_INTERVAL))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -380,6 +412,10 @@ struct Engine {
     context: ID3D11DeviceContext,
     _manager: IMFDXGIDeviceManager,
     targets: Option<RenderTargets>,
+    /// The last alpha check found the decoder's output already opaque.
+    alpha_opaque: bool,
+    /// Frames until the next alpha check (0 = check the next frame).
+    alpha_check_in: u32,
 }
 
 /// Creates a D3D11 device suitable for the media engine (video decode + BGRA render targets).
@@ -487,6 +523,8 @@ impl Engine {
             context,
             _manager: manager,
             targets: None,
+            alpha_opaque: false,
+            alpha_check_in: 0,
         })
     }
 
@@ -501,11 +539,19 @@ impl Engine {
         let mut delivered = false;
         let mut failed = false;
         let mut back: Vec<u8> = Vec::new();
+        let mut rate = 1.0f64;
+        // Presentation time of the last frame, the media-time gap between the last two frames,
+        // and when the next frame is due (commands still wake the thread at once).
+        let mut last_pts: Option<i64> = None;
+        let mut media_gap: Option<i64> = None;
+        let mut due: Option<Instant> = None;
         loop {
             let timeout = if failed || (paused && delivered) {
                 IDLE_POLL
             } else {
-                PLAYING_POLL
+                due.map_or(PLAYING_POLL, |at| {
+                    at.saturating_duration_since(Instant::now())
+                })
             };
             let mut next = match commands.recv_timeout(timeout) {
                 Ok(cmd) => Some(cmd),
@@ -513,6 +559,9 @@ impl Engine {
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             while let Some(cmd) = next {
+                if let Command::Rate(r) = &cmd {
+                    rate = f64::from(*r);
+                }
                 if !self.apply(cmd, &mut paused) {
                     return;
                 }
@@ -538,17 +587,35 @@ impl Engine {
             }
 
             // SAFETY: the engine and device live on this thread (see `Engine::create`).
+            let now = Instant::now();
             match unsafe { self.next_frame(&mut back) } {
-                Ok(Some((width, height))) => {
+                Ok(Some((width, height, pts))) => {
                     let mut slot = shared.slot.lock();
                     std::mem::swap(&mut slot.data, &mut back);
                     slot.width = width;
                     slot.height = height;
                     slot.fresh = true;
+                    drop(slot);
                     delivered = true;
+                    if let Some(prev) = last_pts {
+                        // The loop restarting (a backwards step) keeps the last known gap.
+                        if pts > prev {
+                            media_gap = Some(pts - prev);
+                        }
+                    }
+                    last_pts = Some(pts);
+                    due = media_gap
+                        .and_then(|gap| frame_interval(gap, rate))
+                        .map(|interval| now + interval);
                 }
-                Ok(None) => {}
-                Err(err) => tracing::debug!("video frame transfer for {}: {err}", path.display()),
+                Ok(None) => {
+                    // Not ready yet: ask again shortly once the frame rate is known.
+                    due = media_gap.map(|_| now + FRAME_RETRY);
+                }
+                Err(err) => {
+                    due = media_gap.map(|_| now + FRAME_RETRY);
+                    tracing::debug!("video frame transfer for {}: {err}", path.display());
+                }
             }
         }
     }
@@ -619,11 +686,11 @@ impl Engine {
     }
 
     /// Transfers the next presentation frame, if the engine has one, into `out` (tightly packed
-    /// BGRA). Returns its size.
+    /// BGRA). Returns its size and presentation time (100 ns units).
     ///
     /// # Safety
     /// Must run on the engine's thread.
-    unsafe fn next_frame(&mut self, out: &mut Vec<u8>) -> Result<Option<(u32, u32)>> {
+    unsafe fn next_frame(&mut self, out: &mut Vec<u8>) -> Result<Option<(u32, u32, i64)>> {
         let mut pts = 0i64;
         // Raw vtable call: the safe wrapper maps `S_FALSE` ("no new frame") to `Ok` as well.
         let hr = (Interface::vtable(&self.engine).OnVideoStreamTick)(
@@ -665,15 +732,38 @@ impl Engine {
             .context("Map staging texture")?;
         let pitch = mapped.RowPitch as usize;
         let row = width as usize * 4;
+        let check_alpha = self.alpha_check_in == 0;
         let copied = if mapped.pData.is_null() || pitch < row {
             false
         } else {
             let len = pitch * (height as usize - 1) + row;
             let src = std::slice::from_raw_parts(mapped.pData as *const u8, len);
-            copy_rows_opaque(out, src, width as usize, height as usize, pitch)
+            copy_rows(
+                out,
+                src,
+                width as usize,
+                height as usize,
+                pitch,
+                !self.alpha_opaque && !check_alpha,
+            )
         };
         self.context.Unmap(&staging, 0);
-        Ok(copied.then_some((width, height)))
+        if !copied {
+            return Ok(None);
+        }
+        if check_alpha {
+            // Most drivers already write alpha 255; then the per-pixel fix-up is skipped until
+            // the next check.
+            self.alpha_opaque = alpha_is_opaque(out);
+            self.alpha_check_in = ALPHA_CHECK_EVERY;
+            if !self.alpha_opaque {
+                for alpha in out.iter_mut().skip(3).step_by(4) {
+                    *alpha = 255;
+                }
+            }
+        }
+        self.alpha_check_in -= 1;
+        Ok(Some((width, height, pts)))
     }
 
     /// (Re)creates the render target and staging textures for `width x height`.
@@ -706,6 +796,8 @@ impl Engine {
             self.device
                 .CreateTexture2D(&desc, None, Some(&mut staging))
                 .context("create video staging texture")?;
+            // New targets (size or format change): check the alpha again.
+            self.alpha_check_in = 0;
             self.targets = Some(RenderTargets {
                 width,
                 height,
@@ -860,15 +952,36 @@ mod tests {
             10, 11, 12, 13, 14, 15, 16, 0,
         ];
         let mut dst = Vec::new();
-        assert!(copy_rows_opaque(&mut dst, &src, 2, 2, 12));
+        assert!(copy_rows(&mut dst, &src, 2, 2, 12, true));
         assert_eq!(
             dst,
             [1, 2, 3, 255, 4, 5, 6, 255, 10, 11, 12, 255, 14, 15, 16, 255]
         );
-        assert!(!copy_rows_opaque(&mut dst, &src[..19], 2, 2, 12));
-        assert!(!copy_rows_opaque(&mut dst, &src, 2, 2, 7));
-        assert!(!copy_rows_opaque(&mut dst, &src, 0, 2, 12));
-        assert!(!copy_rows_opaque(&mut dst, &src, 2, 0, 12));
+        assert!(copy_rows(&mut dst, &src, 2, 2, 12, false));
+        assert_eq!(dst, [1, 2, 3, 0, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 0]);
+        assert!(!alpha_is_opaque(&dst));
+        assert!(!copy_rows(&mut dst, &src[..19], 2, 2, 12, true));
+        assert!(!copy_rows(&mut dst, &src, 2, 2, 7, true));
+        assert!(!copy_rows(&mut dst, &src, 0, 2, 12, true));
+        assert!(!copy_rows(&mut dst, &src, 2, 0, 12, true));
+        // Unpadded rows are copied in one piece.
+        let packed = [1, 2, 3, 255, 4, 5, 6, 255];
+        assert!(copy_rows(&mut dst, &packed, 1, 2, 4, false));
+        assert_eq!(dst, packed);
+        assert!(alpha_is_opaque(&dst));
+    }
+
+    #[test]
+    fn frame_interval_follows_presentation_times_and_rate() {
+        // 30 fps clip (333_333 x 100 ns per frame).
+        let at_1x = frame_interval(333_333, 1.0).unwrap();
+        assert!((at_1x.as_secs_f64() - 1.0 / 30.0).abs() < 1e-4);
+        let at_2x = frame_interval(333_333, 2.0).unwrap();
+        assert!((at_2x.as_secs_f64() - 1.0 / 60.0).abs() < 1e-4);
+        assert_eq!(frame_interval(0, 1.0), None);
+        assert_eq!(frame_interval(-5, 1.0), None);
+        assert_eq!(frame_interval(10, 1.0), Some(MIN_FRAME_INTERVAL));
+        assert_eq!(frame_interval(100_000_000, 0.1), Some(MAX_FRAME_INTERVAL));
     }
 
     #[test]

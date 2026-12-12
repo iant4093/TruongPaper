@@ -303,6 +303,23 @@ where
         .map_err(serde::de::Error::custom)
 }
 
+/// A flag that is never worth failing the scene over: bools and numbers (also behind a
+/// `{ "value": .. }` binding); anything else is `None`.
+fn loose_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut v = serde_json::Value::deserialize(deserializer)?;
+    if let Some(inner) = v.as_object_mut().and_then(|o| o.remove("value")) {
+        v = inner;
+    }
+    Ok(match v {
+        serde_json::Value::Bool(b) => Some(b),
+        serde_json::Value::Number(n) => n.as_f64().map(|f| f != 0.0),
+        _ => None,
+    })
+}
+
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -457,6 +474,12 @@ pub struct SceneObject {
     pub mintime: Option<f32>,
     #[serde(default, deserialize_with = "unbound")]
     pub maxtime: Option<f32>,
+    /// Sound layers: "Start silent" (played only when a script calls `play()`).
+    #[serde(default, deserialize_with = "loose_bool")]
+    pub startsilent: Option<bool>,
+    /// "Enable click events" (`false`: cursor events pass through the layer).
+    #[serde(default, deserialize_with = "loose_bool")]
+    pub solid: Option<bool>,
     #[serde(default)]
     pub text: Option<UserBoundValue<String>>,
     /// Text layers: font size in scene units.

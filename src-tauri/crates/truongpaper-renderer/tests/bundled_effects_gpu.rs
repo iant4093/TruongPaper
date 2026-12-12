@@ -74,6 +74,16 @@ fn render(
     pixel: impl Fn(u32, u32) -> [u8; 4],
     effects: &str,
 ) -> Option<(Vec<f32>, Vec<String>)> {
+    render_scaled(t, pixel, effects, 1.0)
+}
+
+/// Like `render`, with the scene drawn at `scale` times its authored size.
+fn render_scaled(
+    t: &TempDir,
+    pixel: impl Fn(u32, u32) -> [u8; 4],
+    effects: &str,
+    scale: f32,
+) -> Option<(Vec<f32>, Vec<String>)> {
     let (device, queue) = device()?;
     let rgba: Vec<u8> = (0..SIZE * SIZE)
         .flat_map(|i| pixel(i % SIZE, i / SIZE))
@@ -102,7 +112,8 @@ fn render(
     let vfs = WeVirtualFileSystem::mount(t.path().to_path_buf(), t.path().join("no-core"))
         .with_bundled_assets_dir(Some(bundled));
     let graph = SceneGraph::load(&vfs, "scene.json", None, Vec2::splat(SIZE as f32)).unwrap();
-    let mut renderer = SceneRenderer::new(&device, &queue, HDR_FORMAT, graph.scene_size);
+    let mut renderer =
+        SceneRenderer::new_scaled(&device, &queue, HDR_FORMAT, graph.scene_size, scale);
     let warnings = renderer.load(&device, &queue, &vfs, &graph);
     assert!(warnings.is_empty(), "{warnings:?}");
     let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -213,6 +224,32 @@ fn bundled_blur_softens_a_hard_edge() {
             at(&blurred, 4, 32)[0] < 0.02,
             "{effect}: far pixels stay dark"
         );
+    }
+}
+
+#[test]
+fn blur_keeps_its_reach_when_the_scene_renders_larger() {
+    let edge = |x: u32, _y: u32| {
+        if x < 32 {
+            [0, 0, 0, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    };
+    let effects = r#"[ { "file": "effects/blurprecise/effect.json",
+        "passes": [ { "constantshadervalues": { "scale": "2 2" } },
+                    { "constantshadervalues": { "scale": "2 2" } } ] } ]"#;
+    let t = TempDir::new("gpu-blur-scale-1");
+    let Some((base, _)) = render_scaled(&t, edge, effects, 1.0) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let t = TempDir::new("gpu-blur-scale-2");
+    let (big, diag) = render_scaled(&t, edge, effects, 2.0).unwrap();
+    assert_no_skips(&diag);
+    for x in [26, 29, 30, 33, 36] {
+        let (a, b) = (at(&base, x, 32)[0], at(&big, x, 32)[0]);
+        assert!((a - b).abs() < 0.08, "x {x}: scale 1 {a}, scale 2 {b}");
     }
 }
 

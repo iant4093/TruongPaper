@@ -37,9 +37,11 @@ const WEB_PLAYBACK_PRELOAD_JS: &str = include_str!("web-wallpaper-playback.js");
 
 /// Minimum spacing of `__truongpaper_dispatch_audio` pushes (60 Hz).
 pub const AUDIO_PUSH_INTERVAL: Duration = Duration::from_nanos(16_666_667);
-/// Bridge tick while a webview wallpaper is playing / while idle.
+/// Bridge tick while a webview wallpaper is playing.
 const ACTIVE_TICK: Duration = Duration::from_millis(16);
-const IDLE_TICK: Duration = Duration::from_millis(250);
+/// Bridge sleep with no wallpaper windows: host changes and power events wake it at once, so
+/// this only paces the display check (hotplug, Application wallpapers kept in place).
+const IDLE_TICK: Duration = GEOMETRY_REFRESH;
 /// Bridge tick while only Video windows (or paused pages) exist: keeps volume edits responsive.
 /// Longest bridge sleep while windows exist but nothing is a live Web page: host changes wake
 /// the bridge immediately, this only covers state without a signal (display sleep).
@@ -441,7 +443,7 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 /// The host, so page-load callbacks can wake the bridge.
 static BRIDGE_HOST: OnceLock<Arc<WallpaperHost>> = OnceLock::new();
 
-fn wake_bridge() {
+pub(crate) fn wake_bridge() {
     if let Some(host) = BRIDGE_HOST.get() {
         host.wake();
     }

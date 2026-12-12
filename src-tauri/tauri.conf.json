@@ -15,6 +15,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "TruongPaper",
         "visible": false,
         "url": "index.html",

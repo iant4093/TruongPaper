@@ -85,22 +85,9 @@ const AUTOSTART_ARG: &str = "--autostart";
 
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let clock = StartupClock(std::time::Instant::now());
-    // Studio is created hidden (tauri.conf.json), so a login start never flashes it.
+    // Studio is only built when it is opened, so a login start never loads it.
     if !std::env::args().any(|a| a == AUTOSTART_ARG) {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-    }
-    // Closing Studio hides it. The tray keeps running and uses it for Pause and Next.
-    if let Some(window) = app.get_webview_window("main") {
-        let studio = window.clone();
-        window.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = studio.hide();
-            }
-        });
+        tray::show_studio(app.handle());
     }
     register_bundled_core_assets(app);
     let (app_data_dir, moved_from) = data_dir(app)?;
@@ -129,6 +116,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     clock.mark("http client ready");
 
+    scene_runtime::set_script_storage_root(app_data_dir.join("scene-storage"));
     let state = AppState::new(conn, app_data_dir.clone(), http.clone());
     if cfg!(target_os = "windows") {
         let conn = state.db.lock();
@@ -387,6 +375,11 @@ pub fn run() {
     app.run(|handle, event| match event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => tray::show_studio(handle),
+        // Without Studio, closing the last other window (tray popover, a Web wallpaper) would
+        // quit; TruongPaper keeps running in the tray. Quit asks with a code and still exits.
+        tauri::RunEvent::ExitRequested {
+            code: None, api, ..
+        } => api.prevent_exit(),
         tauri::RunEvent::Exit => {
             if let Some(state) = handle.try_state::<AppState>() {
                 state.shutdown_now();

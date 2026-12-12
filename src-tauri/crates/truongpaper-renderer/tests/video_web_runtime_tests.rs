@@ -140,7 +140,7 @@ fn fake_mp4(len: usize) -> Vec<u8> {
     bytes
 }
 
-fn tex_with(free_image_format: i32, payload: Vec<u8>) -> ParsedTex {
+fn tex_with(free_image_format: i32, payload: Vec<u8>) -> ParsedTex<'static> {
     ParsedTex {
         header: TexHeader {
             format: TexFormat::RGBA8888,
@@ -158,7 +158,7 @@ fn tex_with(free_image_format: i32, payload: Vec<u8>) -> ParsedTex {
             height: 1080,
             is_lz4_compressed: false,
             decompressed_bytes_count: 0,
-            raw_bytes: payload,
+            raw_bytes: payload.into(),
         }]],
         sprite_frames: None,
     }

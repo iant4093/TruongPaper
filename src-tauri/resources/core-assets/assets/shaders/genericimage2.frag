@@ -9,6 +9,12 @@ uniform vec3 g_Color;
 
 void main() {
 	vec4 albedo = texSample2D(g_Texture0, v_TexCoord);
+#ifdef TEX0FORMAT
+#if TEX0FORMAT == 8
+	// RG88 image: luminance in R, alpha in G.
+	albedo = albedo.rrrg;
+#endif
+#endif
 	albedo.rgb *= g_Color * g_Brightness;
 	albedo.a *= g_Alpha;
 	gl_FragColor = albedo;

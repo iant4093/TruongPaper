@@ -957,8 +957,9 @@ fn upgrade_to_naga_glsl450(
 
     // std140 gives every array element a 16-byte stride, which `naga` only accepts for vector
     // elements. Scalar arrays (`float g_AudioSpectrum16Left[16]`) live in the block as
-    // `vec4 <name>_WeArr[N]` and are copied into a private `float <name>[N]` at the top of
-    // `main`, so indexing and passing the array keep working. Byte layout is unchanged.
+    // `vec4 <name>_WeArr[N]`; indexed uses read `<name>_WeArr[i].x` directly. Only a stage that
+    // also uses the array whole (passes it to a function) gets a private `float <name>[N]` copy
+    // at the top of `main`: that copy runs per pixel and grows with N. Byte layout is unchanged.
     let scalar_arrays: Vec<(String, String, String)> = uniform_fields
         .iter()
         .filter_map(|f| {
@@ -978,6 +979,15 @@ fn upgrade_to_naga_glsl450(
                          varying_locs: &mut HashMap<String, u32>,
                          next_loc: &mut u32|
      -> String {
+        let mut src = std::borrow::Cow::Borrowed(src);
+        let mut copied = Vec::new();
+        for (name, _, _) in &scalar_arrays {
+            let (rewritten, whole_use) = index_packed_array(&src, name);
+            if let Some(r) = rewritten {
+                src = std::borrow::Cow::Owned(r);
+            }
+            copied.push(whole_use);
+        }
         let mut out = String::from("#version 450\n");
         if !uniform_fields.is_empty() {
             out.push_str("layout(std140, set = 0, binding = 0) uniform WePassUniformBlock {\n");
@@ -997,14 +1007,16 @@ fn upgrade_to_naga_glsl450(
                 }
             }
             out.push_str("};\n");
-            for (name, vec, len) in &scalar_arrays {
+            for ((name, vec, len), _) in scalar_arrays.iter().zip(&copied).filter(|(_, c)| **c) {
                 let scalar = if vec == "ivec4" { "int" } else { "float" };
                 out.push_str(&format!("{scalar} {name}[{len}];\n"));
             }
         }
         let array_init: String = scalar_arrays
             .iter()
-            .map(|(name, _, len)| {
+            .zip(&copied)
+            .filter(|(_, c)| **c)
+            .map(|((name, _, len), _)| {
                 format!(
                     "for (int we_i = 0; we_i < {len}; ++we_i) {{ {name}[we_i] = {name}_WeArr[we_i].x; }}\n"
                 )
@@ -1101,6 +1113,60 @@ fn upgrade_to_naga_glsl450(
         &mut next_varying_loc,
     );
     (v450, f450, uniform_fields, total_ubo_size)
+}
+
+/// Rewrites every `name[expr]` outside `uniform` declarations to `name_WeArr[expr].x`.
+/// Returns the new source (`None` when nothing changed) and whether `name` is still used
+/// without an index (so the stage needs the private array copy).
+fn index_packed_array(src: &str, name: &str) -> (Option<String>, bool) {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut copied_to = 0;
+    let mut whole_use = false;
+    let mut search = 0;
+    while let Some(found) = src[search..].find(name) {
+        let start = search + found;
+        let end = start + name.len();
+        search = end;
+        if src[..start].chars().next_back().is_some_and(is_ident)
+            || src[end..].chars().next().is_some_and(is_ident)
+        {
+            continue;
+        }
+        let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
+        if src[line_start..].trim_start().starts_with("uniform ") {
+            continue;
+        }
+        let after = src[end..].trim_start();
+        let open = src.len() - after.len();
+        let close = after.strip_prefix('[').and_then(|inner| {
+            let mut depth = 1;
+            inner.char_indices().find_map(|(i, c)| {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(open + 1 + i)
+            })
+        });
+        let Some(close) = close else {
+            whole_use = true;
+            continue;
+        };
+        out.push_str(&src[copied_to..start]);
+        out.push_str(name);
+        out.push_str("_WeArr");
+        out.push_str(&src[open..=close]);
+        out.push_str(".x");
+        copied_to = close + 1;
+        search = close + 1;
+    }
+    if copied_to == 0 {
+        return (None, whole_use);
+    }
+    out.push_str(&src[copied_to..]);
+    (Some(out), whole_use)
 }
 
 fn std140_align_and_size(glsl_type: &str, raw_name: &str) -> (usize, usize) {

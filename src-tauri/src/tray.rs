@@ -83,8 +83,38 @@ fn refresh_pause_label(app: &AppHandle) {
     let _ = item.0.set_text(pause_label(all_paused));
 }
 
+const STUDIO_LABEL: &str = "main";
+
+/// Studio, built from its `tauri.conf.json` entry on first open (`create: false`), so a login
+/// start never loads its web view.
+fn studio_window(app: &AppHandle) -> Option<WebviewWindow> {
+    if let Some(window) = app.get_webview_window(STUDIO_LABEL) {
+        return Some(window);
+    }
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == STUDIO_LABEL)?
+        .clone();
+    let window = WebviewWindowBuilder::from_config(app, &config)
+        .and_then(|builder| builder.build())
+        .map_err(|err| tracing::warn!("studio window: {err}"))
+        .ok()?;
+    // Closing Studio hides it. The tray keeps running and uses it for Pause and Next.
+    let studio = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = studio.hide();
+        }
+    });
+    Some(window)
+}
+
 pub(crate) fn show_studio(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = studio_window(app) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();

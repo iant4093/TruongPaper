@@ -479,3 +479,26 @@ fn downscale_for_display_resizes_large_images_and_keeps_small_ones() {
     let same = downscale_for_display(big.clone(), (4000, 2000));
     assert!(std::sync::Arc::ptr_eq(&same, &big));
 }
+
+#[test]
+fn blur_is_skipped_when_the_backdrop_cannot_show() {
+    let mut u = CompositorUniforms {
+        to_fit_mode: FitMode::FitBlur as u32,
+        ..Default::default()
+    };
+    // Same aspect as the monitor, no zoom or pan: no bars, nothing to blur.
+    assert!(!blur_backdrop_visible(&u, true));
+    assert!(!blur_backdrop_visible(&u, false));
+    u.to_image_aspect = 1.0;
+    assert!(blur_backdrop_visible(&u, true));
+    u.to_image_aspect = u.monitor_aspect;
+    u.zoom = 0.8;
+    assert!(blur_backdrop_visible(&u, true));
+    u.zoom = 1.0;
+    u.to_fit_mode = FitMode::Fill as u32;
+    u.progress = 0.5;
+    u.transition_mode = TransitionMode::BlurDissolve as u32;
+    assert!(blur_backdrop_visible(&u, true) && blur_backdrop_visible(&u, false));
+    u.transition_mode = TransitionMode::Crossfade as u32;
+    assert!(!blur_backdrop_visible(&u, true));
+}

@@ -8,6 +8,7 @@
 use kira::manager::backend::{Backend, DefaultBackend};
 use kira::manager::{AudioManager, AudioManagerSettings};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
+use kira::sound::PlaybackState;
 use kira::tween::Tween;
 use rand::seq::SliceRandom;
 use rand::Rng;
@@ -133,8 +134,9 @@ pub struct SceneSoundPlayer<B: Backend = DefaultBackend> {
     manager: Option<AudioManager<B>>,
     /// Opening the output failed once; not retried for this player.
     unavailable: bool,
-    /// Playing handles with their own layer volume (before the master volume).
-    active_handles: Vec<(StaticSoundHandle, f64)>,
+    /// Playing handles with their layer (`SoundLayerPlan::object_name`) and own layer volume
+    /// (before the master volume).
+    active_handles: Vec<(StaticSoundHandle, f64, String)>,
     master_volume: f64,
 }
 
@@ -239,7 +241,7 @@ where
             }
             sound_data = sound_data.volume(plan.volume * master);
             match manager.play(sound_data) {
-                Ok(handle) => started_handles.push((handle, plan.volume)),
+                Ok(handle) => started_handles.push((handle, plan.volume, plan.object_name)),
                 Err(e) => tracing::warn!("Sound layer '{}': play failed: {e}", plan.object_name),
             }
         }
@@ -254,13 +256,13 @@ where
     /// Changes the master volume of the playing sounds in place (no restart, no re-decode).
     pub fn set_master_volume(&mut self, master_volume: f32) {
         self.master_volume = effective_volume(master_volume, 1.0);
-        for (handle, layer_volume) in &mut self.active_handles {
+        for (handle, layer_volume, _) in &mut self.active_handles {
             handle.set_volume(*layer_volume * self.master_volume, Tween::default());
         }
     }
 
     pub fn set_paused(&mut self, paused: bool) {
-        for (handle, _) in &mut self.active_handles {
+        for (handle, _, _) in &mut self.active_handles {
             if paused {
                 handle.pause(Tween::default());
             } else {
@@ -271,11 +273,73 @@ where
 
     /// Stops and releases every active sound and closes the audio output.
     pub fn stop_all(&mut self) {
-        for (handle, _) in &mut self.active_handles {
+        for (handle, _, _) in &mut self.active_handles {
             handle.stop(Tween::default());
         }
         self.active_handles.clear();
         self.manager = None;
+    }
+
+    /// Stops and forgets the sounds of one layer. Returns `true` when it had any.
+    pub fn stop_layer(&mut self, layer: &str) -> bool {
+        let before = self.active_handles.len();
+        self.active_handles.retain_mut(|(handle, _, name)| {
+            if name == layer {
+                handle.stop(Tween::default());
+                false
+            } else {
+                true
+            }
+        });
+        before != self.active_handles.len()
+    }
+
+    /// Pauses one layer's sounds where they are.
+    pub fn pause_layer(&mut self, layer: &str) {
+        for (handle, _, _) in self.layer_handles(layer) {
+            handle.pause(Tween::default());
+        }
+    }
+
+    /// Resumes one layer's paused sounds. Returns `true` when there was one to resume.
+    pub fn resume_layer(&mut self, layer: &str) -> bool {
+        let mut resumed = false;
+        for (handle, _, _) in self.layer_handles(layer) {
+            if matches!(
+                handle.state(),
+                PlaybackState::Paused | PlaybackState::Pausing
+            ) {
+                handle.resume(Tween::default());
+                resumed = true;
+            }
+        }
+        resumed
+    }
+
+    /// Changes one layer's own volume (the master volume still applies).
+    pub fn set_layer_volume(&mut self, layer: &str, volume: f32) {
+        let volume = effective_volume(volume, 1.0);
+        let master = self.master_volume;
+        for (handle, layer_volume, _) in self.layer_handles(layer) {
+            *layer_volume = volume;
+            handle.set_volume(volume * master, Tween::default());
+        }
+    }
+
+    /// Whether any sound of the layer is playing (not paused, stopped or finished).
+    pub fn is_layer_playing(&self, layer: &str) -> bool {
+        self.active_handles
+            .iter()
+            .any(|(h, _, name)| name == layer && h.state() == PlaybackState::Playing)
+    }
+
+    fn layer_handles<'a>(
+        &'a mut self,
+        layer: &'a str,
+    ) -> impl Iterator<Item = &'a mut (StaticSoundHandle, f64, String)> + 'a {
+        self.active_handles
+            .iter_mut()
+            .filter(move |(_, _, name)| name == layer)
     }
 
     pub fn active_sound_count(&self) -> usize {
@@ -500,10 +564,20 @@ mod tests {
         assert!(player
             .active_handles
             .iter()
-            .all(|(h, _)| h.state() == PlaybackState::Playing));
+            .all(|(h, _, _)| h.state() == PlaybackState::Playing));
 
         player.set_paused(true);
         player.set_paused(false);
+
+        // Script controls act on one layer only.
+        assert!(player.is_layer_playing("Ambience"));
+        player.set_layer_volume("Ambience", 0.25);
+        assert_eq!(player.active_handles[0].1, 0.25);
+        assert!(!player.resume_layer("Ambience"), "nothing paused yet");
+        assert!(player.stop_layer("Ambience"));
+        assert!(!player.is_layer_playing("Ambience"));
+        assert_eq!(player.active_sound_count(), 1);
+        assert!(!player.stop_layer("Ambience"));
 
         let bad = SoundLayerPlan {
             object_name: "bad".into(),

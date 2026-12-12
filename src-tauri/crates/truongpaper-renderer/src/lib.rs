@@ -25,11 +25,11 @@ pub mod video_runtime;
 pub mod web_runtime;
 
 pub use compositor::{
-    clamp_transition_duration, downscale_for_display, fitted_layer_sample, load_rgba_image,
-    next_view_id, photo_display_target, transition_progress, upload_rgba_texture, BlurUniforms,
-    CompositorPipeline, CompositorUniforms, FitMode, FittedSample, RgbaImageData, TransitionMode,
-    DEFAULT_TRANSITION_DURATION_SECS, MAX_PHOTO_TEXTURE_DIMENSION, MAX_TRANSITION_DURATION_SECS,
-    MIN_TRANSITION_DURATION_SECS, PHOTO_DISPLAY_HEADROOM,
+    blur_backdrop_visible, clamp_transition_duration, downscale_for_display, fitted_layer_sample,
+    load_rgba_image, next_view_id, photo_display_target, transition_progress, upload_rgba_texture,
+    BlurUniforms, CompositorPipeline, CompositorUniforms, FitMode, FittedSample, RgbaImageData,
+    TransitionMode, DEFAULT_TRANSITION_DURATION_SECS, MAX_PHOTO_TEXTURE_DIMENSION,
+    MAX_TRANSITION_DURATION_SECS, MIN_TRANSITION_DURATION_SECS, PHOTO_DISPLAY_HEADROOM,
 };
 pub use diagnostics::{DiagnosticsLog, MAX_DIAGNOSTICS};
 pub use effect_chain::{
@@ -53,8 +53,8 @@ pub use scene_assets::{
     ModelJsonFile, SceneAssetError,
 };
 pub use scene_graph::{
-    camera_shake_offset, CameraRuntime, CameraState, PropertyScriptSlot, SceneGraph, SceneLayer,
-    SceneLayerKind, SceneLoadError, SceneProjection, ScriptProperty,
+    camera_shake_offset, AnimationInfo, CameraRuntime, CameraState, PropertyScriptSlot, SceneGraph,
+    SceneLayer, SceneLayerKind, SceneLoadError, SceneProjection, ScriptProperty, TextureAnimState,
 };
 pub use scene_math::{
     alignment_offset, build_pass_matrices, layer_model_matrix, layer_pivot_matrix,

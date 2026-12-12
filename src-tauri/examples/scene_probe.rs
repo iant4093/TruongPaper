@@ -3,7 +3,7 @@
 //! `cargo run --example scene_probe -- <wallpaper dir> <core assets dir> <out.png>`
 //! Set `PROBE_TEXTURE=<path in package>` to save one decoded texture instead.
 use std::path::PathBuf;
-use truongpaper_lib::scene_runtime::SceneRuntime;
+use truongpaper_lib::scene_runtime::{SceneRuntime, ScriptStorage};
 use truongpaper_renderer::{scene_renderer::FrameUniformInputs, SceneRenderer};
 use truongpaper_we_formats::WeVirtualFileSystem;
 
@@ -51,6 +51,7 @@ async fn render() -> anyhow::Result<()> {
     let (device, queue) = adapter
         .request_device(
             &wgpu::DeviceDescriptor {
+                required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
                 required_limits: adapter.limits(),
                 ..Default::default()
             },
@@ -128,11 +129,16 @@ async fn render() -> anyhow::Result<()> {
             .unwrap_or(default)
     };
     let (mon_w, mon_h) = dims("PROBE_MONITOR", (1280, 720));
-    let mut runtime = SceneRuntime::load(
+    // PROBE_STORAGE=dir keeps the scripts' localStorage there (as the app does per wallpaper).
+    let storage = std::env::var("PROBE_STORAGE")
+        .ok()
+        .map(|dir| ScriptStorage::new(std::path::Path::new(&dir), "probe", "probe"));
+    let mut runtime = SceneRuntime::load_with_storage(
         &vfs,
         "scene.json",
         defaults.as_deref(),
         [mon_w as f32, mon_h as f32],
+        storage,
     )?;
     // PROBE_LIST=1 prints layers; PROBE_SHOW="i,j,.." renders only those layer indices.
     if std::env::var("PROBE_LIST").is_ok() {
@@ -183,7 +189,18 @@ async fn render() -> anyhow::Result<()> {
         }
     }
     let fmt = wgpu::TextureFormat::Rgba8Unorm;
-    let mut renderer = SceneRenderer::new(&device, &queue, fmt, runtime.graph().scene_size);
+    // PROBE_SCALE=2: render targets at twice the authored size (the desktop host's render scale).
+    let render_scale: f32 = std::env::var("PROBE_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
+    let mut renderer = SceneRenderer::new_scaled(
+        &device,
+        &queue,
+        fmt,
+        runtime.graph().scene_size,
+        render_scale,
+    );
     if std::env::var("PROBE_LOADTIME").is_ok() {
         // Render-thread stall of a scene switch: `load` decodes on the calling thread, the new
         // path decodes on a worker (`predecode_textures`) and only uploads here.
@@ -196,7 +213,10 @@ async fn render() -> anyhow::Result<()> {
         let _ = device.poll(wgpu::Maintain::Wait);
         let before = t.elapsed();
         let t = std::time::Instant::now();
-        let pre = truongpaper_renderer::predecode_textures(&vfs, runtime.graph(), &|| true);
+        let bc = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let pre = truongpaper_renderer::predecode_textures(&vfs, runtime.graph(), &|| true, bc);
         let worker = t.elapsed();
         let n = pre.len();
         let t = std::time::Instant::now();
@@ -211,6 +231,7 @@ async fn render() -> anyhow::Result<()> {
         );
     }
     let warnings = renderer.load(&device, &queue, &vfs, runtime.graph());
+    runtime.set_texture_frames(renderer.sprite_frame_durations());
     if std::env::var("PROBE_RELOADTIME").is_ok() {
         // Property-change reload: `load` (old behaviour, drops and re-decodes every texture)
         // against `reload` (keeps decoded textures).
@@ -317,6 +338,15 @@ async fn render() -> anyhow::Result<()> {
     let mut pending_props = (!at_load && !probe_props.is_empty())
         .then(|| serde_json::Value::Object(probe_props.clone()).to_string());
     let frame_count: u32 = args.get(4).map(|v| v.parse().unwrap()).unwrap_or(2);
+    // PROBE_CLICK=x,y@n: before frame n the cursor moves to normalized (x, y) and clicks.
+    let click = std::env::var("PROBE_CLICK").ok().and_then(|v| {
+        let (pos, frame) = v.split_once('@')?;
+        let (x, y) = pos.split_once(',')?;
+        Some((
+            [x.parse::<f32>().ok()?, y.parse::<f32>().ok()?],
+            frame.parse::<u32>().ok()?,
+        ))
+    });
     // PROBE_AUDIO=sine: synthetic 64-band spectrum that moves per frame, to check that
     // audio-reactive layers and scripts respond (silence otherwise).
     let synth_audio = std::env::var("PROBE_AUDIO").is_ok_and(|v| v == "sine");
@@ -334,17 +364,24 @@ async fn render() -> anyhow::Result<()> {
             [0.0; 64]
         };
         let t_step = std::time::Instant::now();
+        if let Some((pos, _)) = click.filter(|(_, n)| *n == i) {
+            use truongpaper_scenescript::CursorEventKind as K;
+            for kind in [K::Move, K::Down, K::Up, K::Click] {
+                runtime.dispatch_cursor(kind, pos)?;
+            }
+        }
         runtime.step(1.0 / 30.0, [0.5, 0.5], false, &audio, &audio);
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
         if i == 1 {
             if let Some(json) = pending_props.take() {
                 runtime.apply_user_properties(&json)?;
-                if runtime.graph().render_epoch() != loaded_epoch {
-                    loaded_epoch = runtime.graph().render_epoch();
-                    renderer.load(&device, &queue, &vfs, runtime.graph());
-                    eprintln!("renderer reloaded");
-                }
             }
+        }
+        // Property changes and scripts toggling effects rebuild the GPU plans.
+        if runtime.graph().render_epoch() != loaded_epoch {
+            loaded_epoch = runtime.graph().render_epoch();
+            renderer.load(&device, &queue, &vfs, runtime.graph());
+            eprintln!("renderer reloaded");
         }
         let t_render = std::time::Instant::now();
         renderer.render(

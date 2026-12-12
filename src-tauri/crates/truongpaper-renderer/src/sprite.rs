@@ -58,6 +58,21 @@ impl SpriteSheet {
         self.frames.len()
     }
 
+    /// Display time of every frame, in seconds.
+    pub fn durations(&self) -> Vec<f32> {
+        self.frames.iter().map(|f| f.duration).collect()
+    }
+
+    /// `t` (seconds, any size) wrapped onto one loop of the sheet.
+    pub fn wrap_time(&self, t: f64) -> f32 {
+        let total = f64::from(self.total);
+        if total > 0.0 && t.is_finite() {
+            t.rem_euclid(total) as f32
+        } else {
+            0.0
+        }
+    }
+
     /// Index of the frame shown at `time` seconds (the animation loops).
     pub fn frame_index(&self, time: f32) -> usize {
         if self.total <= 0.0 || !time.is_finite() {

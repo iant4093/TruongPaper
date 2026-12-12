@@ -217,19 +217,29 @@ pub async fn library_delete_wallpaper(
     state: State<'_, AppState>,
     wallpaper_id: String,
 ) -> Result<(), String> {
-    let switched = switch_monitors_off(&app, &state, &wallpaper_id).await;
     let row = {
         let conn = state.db.lock();
-        db::delete_wallpaper(&conn, &wallpaper_id)?
+        db::get_wallpaper(&conn, &wallpaper_id)?
     }
     .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
+    // Displays whose playlist is showing it go back to that playlist afterwards; switching off
+    // saves photos as their source.
+    let saved = db::monitor_sources(&state.db.lock()).unwrap_or_default();
+    let playlists: Vec<(String, crate::models::WallpaperSource)> = state
+        .host
+        .monitors_showing(&wallpaper_id)
+        .into_iter()
+        .filter_map(|(id, _)| match saved.get(&id) {
+            Some(source @ crate::models::WallpaperSource::Playlist { .. }) => {
+                Some((id, source.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let switched = switch_monitors_off(&app, &state, &wallpaper_id).await;
     state.host.unmount_if(&wallpaper_id);
 
     let install_dir = PathBuf::from(&row.install_dir);
-    state.library.invalidate(&install_dir);
-    if let Some(preview) = &row.preview_path {
-        state.library.forget_preview(Path::new(preview));
-    }
     let workshop_root = state.workshop_dir();
     let local_root = local_dir(&state);
     // The render thread releases the scene (and its mmap of scene.pkg) a moment after the
@@ -239,21 +249,43 @@ pub async fn library_delete_wallpaper(
     } else {
         Duration::ZERO
     };
-    tokio::task::spawn_blocking(move || {
-        if is_strictly_within(&install_dir, &workshop_root)
-            || is_direct_child(&install_dir, &local_root)
-        {
+    let dir = install_dir.clone();
+    // Files go first: the row stays when they can't be deleted, so the user can try again.
+    let deleted = tokio::task::spawn_blocking(move || {
+        if is_strictly_within(&dir, &workshop_root) || is_direct_child(&dir, &local_root) {
             std::thread::sleep(first_delay);
-            remove_dir_all_with_retry(&install_dir, DELETE_RETRY_DELAYS, |p| {
-                std::fs::remove_dir_all(p)
-            })
-            .map_err(|e| format!("Removed from library but deleting files failed: {e}"))
+            remove_dir_all_with_retry(&dir, DELETE_RETRY_DELAYS, |p| std::fs::remove_dir_all(p))
+                .map_err(|e| format!("Deleting the wallpaper's files failed: {e}"))
         } else {
             Ok(())
         }
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+    .and_then(|result| result)
+    .and_then(|()| db::delete_wallpaper(&state.db.lock(), &wallpaper_id).map(|_| ()));
+
+    if deleted.is_ok() {
+        crate::scheduler::invalidate_playlist_cache();
+        state.library.invalidate(&install_dir);
+        if let Some(preview) = &row.preview_path {
+            state.library.forget_preview(Path::new(preview));
+        }
+        crate::wallpaper_preview::remove_cached(&state.app_data_dir, &wallpaper_id);
+    }
+
+    if let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() {
+        for (monitor_id, source) in &playlists {
+            let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
+            if let Err(err) =
+                crate::commands::monitor::apply_source(&app, &state, &photo, monitor_id, source)
+                    .await
+            {
+                tracing::warn!("could not return {monitor_id} to its playlist: {err}");
+            }
+        }
+    }
+    deleted
 }
 
 /// Time the render thread gets to drop a scene after its monitor switched away.

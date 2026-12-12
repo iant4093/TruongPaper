@@ -680,8 +680,8 @@ pub fn same_scene(a: &SceneDescriptor, b: &SceneDescriptor) -> bool {
 }
 
 /// Which monitor plays the sounds of each scene: for every scene key (`None` = no scene), the
-/// first playing monitor showing it, or the first one showing it when all are paused (so its
-/// paused sound layers are kept rather than restarted).
+/// first playing monitor showing it, or the first one showing it when all are paused (so the
+/// owner does not move while everything is paused).
 pub fn sound_owners(scenes: &[Option<(String, bool)>]) -> Vec<bool> {
     let owner_of = |key: &str| {
         let showing = || {
@@ -2058,7 +2058,7 @@ struct SceneState {
     /// sound layers / embedded-video audio, so a scene on several monitors is heard once.
     sounds: Option<truongpaper_audio::SceneSoundPlayer>,
     sound_owner: bool,
-    sound_unavailable: bool,
+    /// Master volume the sound layers were last set to (`0` = stopped: muted or paused).
     sound_volume: Option<f32>,
     videos: Vec<EmbeddedVideo>,
     video_settings: Option<VideoPlaybackSettings>,
@@ -2158,9 +2158,14 @@ impl SceneState {
         }
         self.paused = paused;
         self.runtime.set_paused(paused);
-        if let Some(sounds) = &mut self.sounds {
-            sounds.set_paused(paused);
+        // Paused sounds are stopped (closing the audio output); the next
+        // `apply_adjustments` after resuming starts them again.
+        if paused {
+            if let Some(sounds) = &mut self.sounds {
+                sounds.stop_all();
+            }
         }
+        self.sound_volume = None;
         for v in &mut self.videos {
             v.source.set_paused(paused);
         }
@@ -2168,23 +2173,17 @@ impl SceneState {
         self.last_frame = Instant::now();
     }
 
-    /// Opens (owner) or releases (non-owner) the scene's audio output. The next
-    /// [`Self::apply_adjustments`] (re)starts the sound layers and re-applies the embedded-video
-    /// mute state.
+    /// Creates (owner) or releases (non-owner) the scene's sound player; the audio output only
+    /// opens once there is something to hear. The next [`Self::apply_adjustments`] (re)starts
+    /// the sound layers and re-applies the embedded-video mute state.
     fn set_sound_owner(&mut self, owner: bool) {
         if self.sound_owner == owner {
             return;
         }
         self.sound_owner = owner;
         if owner {
-            if self.sounds.is_none() && !self.sound_unavailable {
-                match truongpaper_audio::SceneSoundPlayer::new() {
-                    Ok(player) => self.sounds = Some(player),
-                    Err(err) => {
-                        tracing::warn!("scene sounds disabled (audio output unavailable): {err}");
-                        self.sound_unavailable = true;
-                    }
-                }
+            if self.sounds.is_none() {
+                self.sounds = Some(truongpaper_audio::SceneSoundPlayer::new());
             }
         } else if let Some(mut sounds) = self.sounds.take() {
             sounds.stop_all();
@@ -2195,7 +2194,7 @@ impl SceneState {
 
     /// Applies volume / mute / speed changes to the sound layers and embedded videos.
     fn apply_adjustments(&mut self, adj: &UniversalAdjustments) {
-        let volume = if self.sound_owner {
+        let volume = if self.sound_owner && !self.paused {
             scene_master_volume(adj)
         } else {
             0.0
@@ -2203,10 +2202,15 @@ impl SceneState {
         if self.sound_volume != Some(volume) {
             self.sound_volume = Some(volume);
             if let Some(sounds) = &mut self.sounds {
-                sounds.stop_all();
-                let plans = self.runtime.sound_plans(&self.vfs, volume, &mut self.rng);
-                sounds.play_plans(plans);
-                sounds.set_paused(self.paused);
+                if volume <= 0.0 {
+                    sounds.stop_all();
+                } else if sounds.active_sound_count() > 0 {
+                    sounds.set_master_volume(volume);
+                } else {
+                    // Plans carry each layer's own volume; the master is applied on the handles.
+                    let plans = self.runtime.sound_plans(&self.vfs, 1.0, &mut self.rng);
+                    sounds.play_plans_with_master(plans, volume);
+                }
             }
         }
         self.speed = truongpaper_renderer::clamp_playback_speed(adj.playback_speed);
@@ -2734,6 +2738,8 @@ impl MonitorRenderer {
         cursor: &mut CursorPoller,
         overlay: Option<&truongpaper_renderer::OverlayText>,
     ) -> bool {
+        // Only an acquire in this pass may ask for a retry (a suspended monitor skips it).
+        self.stalled = false;
         // WindowServer can discard a drawable while hidden/asleep. Static photos must
         // repaint once on resume even though their compositor settings did not change.
         if should_render && !self.was_rendering {
@@ -2983,6 +2989,7 @@ impl MonitorRenderer {
             for v in &mut scene.videos {
                 if let Some(frame) = v.source.latest_frame() {
                     scene.renderer.upload_video_frame(queue, &v.path, &frame);
+                    v.source.recycle_frame(frame);
                 }
             }
 
@@ -3158,7 +3165,6 @@ fn finish_scene_gpu(
         aspect: w as f32 / h as f32,
         sounds: None,
         sound_owner: false,
-        sound_unavailable: false,
         sound_volume: None,
         videos,
         video_settings: None,
@@ -3310,6 +3316,8 @@ enum RunEnd {
     Shutdown,
     /// No desktop surface or GPU could be created.
     SetupFailed,
+    /// No usable GPU adapter on the instance's backends.
+    NoAdapter,
     /// The wgpu device was lost; everything must be recreated.
     DeviceLost,
     /// The GPU setting changed; rebuild at once on the newly chosen adapter.
@@ -3336,13 +3344,22 @@ fn render_main(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<App
     }
     let mut desktop = platform::DesktopSurfaces::new();
     let mut backoff = INITIAL_BACKOFF;
+    // `WGPU_BACKEND=dx12|vulkan|metal` forces a backend for testing.
+    let env_backends = wgpu::util::backend_bits_from_env();
+    // DX12 / Metal only, so Windows does not also start GL and Vulkan just to drop them;
+    // every backend once no adapter was found that way.
+    let mut all_backends = false;
     while !host.is_shutting_down() {
         let started = Instant::now();
         // A fresh instance per run: reusing a Vulkan instance after its device on another GPU
         // was destroyed crashed in the NVIDIA driver when switching GPUs.
-        // `WGPU_BACKEND=dx12|vulkan|metal` forces a backend for testing.
+        let backends = env_backends.unwrap_or(if all_backends {
+            wgpu::Backends::all()
+        } else {
+            wgpu::Backends::DX12 | wgpu::Backends::METAL
+        });
         let instance = Arc::new(wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::util::backend_bits_from_env().unwrap_or_default(),
+            backends,
             ..Default::default()
         }));
         let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -3353,7 +3370,14 @@ fn render_main(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<App
         desktop.teardown(&app);
         match outcome {
             Ok(RunEnd::Shutdown) => break,
-            Ok(RunEnd::SetupFailed) => tracing::warn!("desktop renderer setup failed"),
+            Ok(RunEnd::NoAdapter) if env_backends.is_none() && !all_backends => {
+                tracing::info!("no DX12/Metal adapter; retrying with every wgpu backend");
+                all_backends = true;
+                continue;
+            }
+            Ok(RunEnd::SetupFailed | RunEnd::NoAdapter) => {
+                tracing::warn!("desktop renderer setup failed")
+            }
             Ok(RunEnd::DeviceLost) => tracing::warn!("wgpu device lost; recreating the renderer"),
             Ok(RunEnd::GpuChanged) => {
                 tracing::info!("GPU setting changed; recreating the renderer");
@@ -3404,7 +3428,7 @@ fn run_renderer(
     let Some(gpu) = create_gpu(instance, &first.surface, &render_gpu, host) else {
         tracing::warn!("no compatible wgpu adapter; desktop renderer not attached");
         drop(targets);
-        return RunEnd::SetupFailed;
+        return RunEnd::NoAdapter;
     };
     let device_lost = Arc::new(AtomicBool::new(false));
     {
@@ -3739,6 +3763,7 @@ fn run_renderer(
                 m.dirty = true;
             }
             if hide {
+                m.stalled = false;
                 continue;
             }
             let should_render = playing(&m.monitor_id);

@@ -1059,6 +1059,9 @@ struct LiveWebPage {
 
 fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
     let mut throttle = AudioPushThrottle::new();
+    // Last spectrum pushed and the audio-reactive pages it went to: an unchanged frame is not
+    // re-sent, but a page that just joined gets one.
+    let mut audio_pushed: Option<(Arc<truongpaper_audio::AudioSpectrumFrame>, Vec<String>)> = None;
     let mut cursor = CursorPoller::new();
     let mut geoms = Vec::new();
     let mut geoms_at: Option<Instant> = None;
@@ -1257,10 +1260,23 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             let now = Instant::now();
             if live.iter().any(|p| p.audio_reactive) && throttle.ready(now) {
                 if let Some(frame) = crate::audio_bridge::latest_frame() {
-                    let js =
-                        audio_dispatch_js(&pack_web_audio_frame(&frame.left_64, &frame.right_64));
-                    for page in live.iter().filter(|p| p.audio_reactive) {
-                        eval(&app, &page.label, &js);
+                    let labels: Vec<String> = live
+                        .iter()
+                        .filter(|p| p.audio_reactive)
+                        .map(|p| p.label.clone())
+                        .collect();
+                    let unchanged = audio_pushed
+                        .as_ref()
+                        .is_some_and(|(f, l)| Arc::ptr_eq(f, &frame) && *l == labels);
+                    if !unchanged {
+                        let js = audio_dispatch_js(&pack_web_audio_frame(
+                            &frame.left_64,
+                            &frame.right_64,
+                        ));
+                        for label in &labels {
+                            eval(&app, label, &js);
+                        }
+                        audio_pushed = Some((frame, labels));
                     }
                 }
             }

@@ -94,6 +94,8 @@ swap("'Audio Orb Visualizer'", `'${q(walls.web.title)}'`);
 swap("'Audio Orb'", `'${q(walls.web.title)}'`);
 swap("'Desktop Aquarium (EXE)'", `'${q(walls.app.title)}'`);
 swap("'Desktop Aquarium'", `'${q(walls.app.title)}'`);
+src = src.replace(/        return backend\.handle\(cmd, args\);\n    \}\n  \}\);\n\}\s*$/, (m) => m.replace(/\}\s*$/, '  (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__.convertFileSrc = (p: string) => p;\n}\n'));
+if (!src.includes('convertFileSrc = (p: string) => p')) throw new Error('convertFileSrc patch failed');
 fs.writeFileSync(mockPath, src);
 const picks = { photos: photos.map((a) => a.slug), catalog: catalog.map((a) => a.slug), walls: Object.fromEntries(Object.entries(walls).map(([k, v]) => [k, [v.album.slug, v.title]])) };
 fs.writeFileSync(path.join(root, 'tools', 'readme-shots', 'picks.out.json'), JSON.stringify(picks));

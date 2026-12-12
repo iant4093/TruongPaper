@@ -71,6 +71,11 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             }
         }
         let mut l = line.to_string();
+        // `#elif X == 32;`: Wallpaper Engine's preprocessor ignores a stray semicolon after the
+        // condition, but GLSL's rejects the whole shader.
+        if let Some(c) = re!(r"^(\s*#\s*(?:if|elif)\b.*?)\s*;\s*(//.*)?$").captures(&l.clone()) {
+            l = c[1].to_string();
+        }
         if let Some(c) = re!(r"^(\s*)float\s+(\w+)\s*\[\s*\]\s*=\s*(\w+)\s*;").captures(&l.clone())
         {
             l = format!("{}#define {} {}", &c[1], &c[2], &c[3]);
@@ -504,7 +509,6 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         .collect();
     let width_of = |ty: &str| ty.strip_prefix("vec").and_then(|w| w.parse::<usize>().ok());
     let mut init = String::new();
-    let mut globals = String::new();
     let mut result = frag.to_string();
     for c in decl.captures_iter(frag) {
         let (ty, name) = (&c[1], &c[2]);
@@ -529,8 +533,10 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                 let t = l.trim_start();
                 if t.starts_with('#') {
                     l.to_string()
-                } else if decl.is_match(l) && l.contains(name) {
-                    l.replacen(ty, input_type, 1)
+                } else if decl.captures(l).is_some_and(|d| &d[2] == name) {
+                    // The writable copy sits right under the input, ahead of any helper
+                    // function above `main` that reads it.
+                    format!("{}\n{ty} {local};", l.replacen(ty, input_type, 1))
                 } else {
                     word.replace_all(l, local.as_str()).into_owned()
                 }
@@ -538,7 +544,6 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n");
         result.push('\n');
-        globals.push_str(&format!("{ty} {local};\n"));
         match (wider_in_vertex, width_of(ty)) {
             (Some(_), Some(w)) => init.push_str(&format!("{local} = {name}.{}; ", &"xyzw"[..w])),
             _ => init.push_str(&format!("{local} = {name}; ")),
@@ -558,7 +563,7 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         .map(|m| m.start())
         .unwrap_or(at);
     format!(
-        "{}{globals}{}{init}{}",
+        "{}{}{init}{}",
         &result[..entry_start],
         &result[entry_start..at],
         &result[at..]
@@ -662,6 +667,125 @@ pub fn lax_builtin_overloads(source: &str) -> String {
         routes.push_str(&format!("#undef {name}\n#define {name} {tp}\n"));
     }
     format!("{defs}{routes}")
+}
+
+/// HLSL passes a wider vector to a narrower parameter by dropping the extra components
+/// (`rotateVec2(v_Direction.xyzw, a)` against `vec2 rotateVec2(vec2, float)`); GLSL has no such
+/// conversion. Adds, after each user function with `vec2`/`vec3` parameters, overloads that take
+/// a wider vector in one of them and forward the leading components.
+pub fn lax_user_function_overloads(source: &str) -> String {
+    let def = re!(
+        r"(?m)^[ \t]*(?:(?:highp|mediump|lowp)\s+)?(void|float|int|bool|vec[234]|mat[234])\s+(\w+)\s*\(([^()]*)\)\s*\{"
+    );
+    struct Func {
+        ret: String,
+        name: String,
+        types: Vec<String>,
+        body_end: usize,
+    }
+    let mut funcs = Vec::new();
+    for c in def.captures_iter(source) {
+        let name = c[2].to_string();
+        if name == "main" {
+            continue;
+        }
+        let mut types = Vec::new();
+        let mut usable = true;
+        for param in c[3]
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != "void")
+        {
+            let words: Vec<&str> = param
+                .split_whitespace()
+                .filter(|w| !matches!(*w, "in" | "const" | "highp" | "mediump" | "lowp"))
+                .collect();
+            if param.contains('[') || words.len() != 2 || words.iter().any(|w| w.contains("out")) {
+                usable = false;
+                break;
+            }
+            types.push(words[0].to_string());
+        }
+        // The body ends at the brace that closes the one the match ended on.
+        let open = c.get(0).expect("match").end() - 1;
+        let mut depth = 0usize;
+        let mut body_end = None;
+        for (i, b) in source.bytes().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let (true, Some(body_end)) = (usable, body_end) {
+            funcs.push(Func {
+                ret: c[1].to_string(),
+                name,
+                types,
+                body_end,
+            });
+        }
+    }
+    let mut known: HashSet<(String, Vec<String>)> = funcs
+        .iter()
+        .map(|f| (f.name.clone(), f.types.clone()))
+        .collect();
+    let mut inserts: Vec<(usize, String)> = Vec::new();
+    for f in &funcs {
+        let mut extra = String::new();
+        for (k, ty) in f.types.iter().enumerate() {
+            let Some(n) = ty.strip_prefix("vec").and_then(|w| w.parse::<usize>().ok()) else {
+                continue;
+            };
+            for m in n + 1..=4 {
+                let mut types = f.types.clone();
+                types[k] = format!("vec{m}");
+                if !known.insert((f.name.clone(), types.clone())) {
+                    continue;
+                }
+                let params: Vec<String> = types
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| format!("{t} a{i}"))
+                    .collect();
+                let args: Vec<String> = (0..types.len())
+                    .map(|i| {
+                        if i == k {
+                            format!("a{i}.{}", &"xyzw"[..n])
+                        } else {
+                            format!("a{i}")
+                        }
+                    })
+                    .collect();
+                let call = format!("{}({})", f.name, args.join(", "));
+                let body = if f.ret == "void" {
+                    format!("{call};")
+                } else {
+                    format!("return {call};")
+                };
+                extra.push_str(&format!(
+                    "\n{} {}({}) {{ {body} }}",
+                    f.ret,
+                    f.name,
+                    params.join(", ")
+                ));
+            }
+        }
+        if !extra.is_empty() {
+            inserts.push((f.body_end, extra));
+        }
+    }
+    let mut out = source.to_string();
+    for (at, text) in inserts.into_iter().rev() {
+        out.insert_str(at, &text);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -842,6 +966,28 @@ mod tests {
     }
 
     #[test]
+    fn stray_semicolon_after_preprocessor_condition_is_ignored() {
+        let out = fixup_hlsl_source(
+            "#if A == 16\nx\n#elif A == 32;\ny\n#elif A == 64; // big\nz\n#endif\n",
+        );
+        assert!(out.contains("#elif A == 32\n"), "{out}");
+        assert!(out.contains("#elif A == 64\n"), "{out}");
+    }
+
+    #[test]
+    fn local_copy_is_declared_before_helpers_that_read_it() {
+        let frag = "varying vec2 v_TexCoord;\nvarying vec2 v_TexCoord2;\nvec2 sway() { return v_TexCoord * 2.0; }\nvoid main() {\n\tv_TexCoord += sway();\n\tx = v_TexCoord2;\n}\n";
+        let out = localize_fragment_varyings("", frag);
+        let global = out
+            .find("vec2 tp_local_v_TexCoord;")
+            .expect("copy declared");
+        assert!(global < out.find("vec2 sway()").expect("helper"), "{out}");
+        assert_eq!(out.matches("tp_local_v_TexCoord;").count(), 1, "{out}");
+        assert!(out.contains("varying vec2 v_TexCoord2;"), "{out}");
+        assert!(out.contains("x = v_TexCoord2;"), "{out}");
+    }
+
+    #[test]
     fn fragment_varying_narrower_than_the_vertex_one_takes_the_vertex_type() {
         let vert = "varying vec4 v_TexCoord;\nvoid main() { v_TexCoord.xy = a; }\n";
         let frag = "varying vec2 v_TexCoord;\nvoid main() { x = tex(v_TexCoord); }\n";
@@ -853,6 +999,21 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("tex(tp_local_v_TexCoord)"), "{out}");
+    }
+
+    #[test]
+    fn user_functions_take_wider_vectors_like_hlsl() {
+        let src = "vec2 rotateVec2(vec2 v, float angle) {\n\tif (angle > 0.0) { v = v.yx; }\n\treturn v;\n}\nvoid main() {\n\td.zw = rotateVec2(d, a);\n}\n";
+        let out = lax_user_function_overloads(src);
+        assert!(
+            out.contains("vec2 rotateVec2(vec4 a0, float a1) { return rotateVec2(a0.xy, a1); }"),
+            "{out}"
+        );
+        assert!(out.contains("vec2 rotateVec2(vec3 a0, float a1)"), "{out}");
+        assert!(out.find("vec2 rotateVec2(vec3").unwrap() < out.find("void main").unwrap());
+        assert!(!out.contains("main(vec"), "{out}");
+        let outs = "void f(out vec2 r) { r = vec2(0.0); }\n";
+        assert_eq!(lax_user_function_overloads(outs), outs);
     }
 
     #[test]

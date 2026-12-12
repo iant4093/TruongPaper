@@ -2371,6 +2371,22 @@ impl SceneRenderer {
                     .and_then(|b| decode_tex_file(&b, bc))
             }
         };
+        // Stock particle sprites that are not bundled draw with a similar built-in one instead of
+        // a flat white square.
+        let decoded = match decoded {
+            Err(e) if e.contains("not found") => {
+                match particle_stand_in(path).and_then(|alt| Some((alt, vfs.read_bytes(alt).ok()?)))
+                {
+                    Some((alt, bytes)) => decode_tex_file(&bytes, bc).inspect(|_| {
+                        warnings.push(format!(
+                            "texture {path}: {e}; drawn with the built-in {alt}"
+                        ));
+                    }),
+                    None => Err(e),
+                }
+            }
+            other => other,
+        };
         let in_use: u64 = self
             .textures
             .values()
@@ -4915,7 +4931,10 @@ impl SceneRenderer {
                     source,
                 } => {
                     if let Some(output) = layer.id.and_then(|id| self.layer_outputs.get(&id)) {
-                        if let Some(source) = fx.targets.get(source) {
+                        // A float effect buffer can't be copied into the 8-bit layer output.
+                        if let Some(source) =
+                            fx.targets.get(source).filter(|s| s.format == output.format)
+                        {
                             encoder.copy_texture_to_texture(
                                 source.texture.as_image_copy(),
                                 output.texture.as_image_copy(),
@@ -4977,6 +4996,93 @@ impl SceneRenderer {
                     });
                 }
             }
+        }
+    }
+}
+
+/// A bundled texture that can stand in for a missing one: a flat normal for any missing normal
+/// map (an empty one would bend everything behind it), and for a stock Wallpaper Engine particle
+/// sprite this app does not ship, a similar bundled one (`misc/star_3.tex` -> the bundled star).
+fn particle_stand_in(path: &str) -> Option<&'static str> {
+    let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if file.contains("normal") {
+        return Some("materials/util/flatnormal.tex");
+    }
+    let rest = path.strip_prefix("materials/particle/")?;
+    let name = rest.rsplit('/').next().unwrap_or(rest).to_ascii_lowercase();
+    let has = |w: &str| name.contains(w);
+    Some(if has("star") {
+        "materials/particle/star1.tex"
+    } else if has("spark") || has("glint") || has("twinkle") {
+        "materials/particle/sparkle1.tex"
+    } else if has("smoke") || has("cloud") || has("fog") || has("mist") {
+        "materials/particle/smoke/smoke1.tex"
+    } else if has("snow") {
+        "materials/particle/nature/snow0.tex"
+    } else if has("rain") || has("drop") {
+        "materials/particle/nature/rain0.tex"
+    } else if has("leaf") || has("leaves") {
+        "materials/particle/nature/leaves0.tex"
+    } else if has("petal") {
+        "materials/particle/nature/petal1.tex"
+    } else if has("ember") || has("fire") || has("flame") {
+        "materials/particle/ember1.tex"
+    } else if has("dust") {
+        "materials/particle/dust1.tex"
+    } else if has("bubble") {
+        "materials/particle/bubbles/bubble1.tex"
+    } else if has("halo") {
+        "materials/particle/halo.tex"
+    } else if has("ring") {
+        "materials/particle/ring.tex"
+    } else {
+        "materials/particle/glow1.tex"
+    })
+}
+
+#[cfg(test)]
+mod particle_stand_in_tests {
+    use super::particle_stand_in;
+
+    #[test]
+    fn missing_stock_particle_sprites_get_a_similar_bundled_one() {
+        assert_eq!(
+            particle_stand_in("materials/particle/misc/star_3.tex"),
+            Some("materials/particle/star1.tex")
+        );
+        assert_eq!(
+            particle_stand_in("materials/particle/magic/glyph_2.tex"),
+            Some("materials/particle/glow1.tex")
+        );
+        assert_eq!(
+            particle_stand_in("materials/particle/water/drop_normal.tex"),
+            Some("materials/util/flatnormal.tex")
+        );
+        assert_eq!(
+            particle_stand_in("materials/particle/sharp_halo.tex"),
+            Some("materials/particle/halo.tex")
+        );
+        assert_eq!(particle_stand_in("materials/workshop/star.tex"), None);
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/core-assets/assets");
+        for p in [
+            "misc/star_1",
+            "spark",
+            "smoke",
+            "snow",
+            "rain",
+            "leaf",
+            "petal",
+            "ember",
+            "dust",
+            "bubble",
+            "sharp_halo",
+            "ring2",
+            "x_normal",
+            "glyph",
+        ] {
+            let alt = particle_stand_in(&format!("materials/particle/{p}.tex")).expect("stand-in");
+            assert!(core.join(alt).is_file(), "{alt} is bundled");
         }
     }
 }

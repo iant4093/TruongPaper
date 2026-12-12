@@ -295,6 +295,11 @@ fn fbo_helpers() {
     );
     assert_eq!(fbo_texture_format("r8"), wgpu::TextureFormat::R8Unorm);
     assert_eq!(fbo_texture_format("rg88"), wgpu::TextureFormat::Rg8Unorm);
+    assert_eq!(
+        fbo_texture_format("rgb16f"),
+        wgpu::TextureFormat::Rgba16Float
+    );
+    assert_eq!(fbo_texture_format("r32f"), wgpu::TextureFormat::R16Float);
     assert_eq!(fbo_texture_format("?"), wgpu::TextureFormat::Rgba8Unorm);
 }
 

@@ -246,6 +246,11 @@ pub fn fbo_texture_format(format: &str) -> wgpu::TextureFormat {
         "" | "rgba8888" | "rgba_backbuffer" => wgpu::TextureFormat::Rgba8Unorm,
         "r8" => wgpu::TextureFormat::R8Unorm,
         "rg88" => wgpu::TextureFormat::Rg8Unorm,
+        // Float buffers hold values outside 0..1 (masks, offsets, simulations), so an 8-bit
+        // target would clamp them. 32-bit float isn't filterable everywhere; 16-bit is enough.
+        "rgba16f" | "rgb16f" | "rgba32f" | "rgb32f" => wgpu::TextureFormat::Rgba16Float,
+        "rg16f" | "rg32f" => wgpu::TextureFormat::Rg16Float,
+        "r16f" | "r32f" => wgpu::TextureFormat::R16Float,
         other => {
             tracing::warn!("unknown fbo format '{other}', using rgba8888");
             wgpu::TextureFormat::Rgba8Unorm

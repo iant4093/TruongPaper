@@ -504,7 +504,6 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         .collect();
     let width_of = |ty: &str| ty.strip_prefix("vec").and_then(|w| w.parse::<usize>().ok());
     let mut init = String::new();
-    let mut globals = String::new();
     let mut result = frag.to_string();
     for c in decl.captures_iter(frag) {
         let (ty, name) = (&c[1], &c[2]);
@@ -529,8 +528,10 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                 let t = l.trim_start();
                 if t.starts_with('#') {
                     l.to_string()
-                } else if decl.is_match(l) && l.contains(name) {
-                    l.replacen(ty, input_type, 1)
+                } else if decl.captures(l).is_some_and(|d| &d[2] == name) {
+                    // The writable copy sits right under the input, ahead of any helper
+                    // function above `main` that reads it.
+                    format!("{}\n{ty} {local};", l.replacen(ty, input_type, 1))
                 } else {
                     word.replace_all(l, local.as_str()).into_owned()
                 }
@@ -538,7 +539,6 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n");
         result.push('\n');
-        globals.push_str(&format!("{ty} {local};\n"));
         match (wider_in_vertex, width_of(ty)) {
             (Some(_), Some(w)) => init.push_str(&format!("{local} = {name}.{}; ", &"xyzw"[..w])),
             _ => init.push_str(&format!("{local} = {name}; ")),
@@ -558,7 +558,7 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         .map(|m| m.start())
         .unwrap_or(at);
     format!(
-        "{}{globals}{}{init}{}",
+        "{}{}{init}{}",
         &result[..entry_start],
         &result[entry_start..at],
         &result[at..]
@@ -839,6 +839,19 @@ mod tests {
         );
         let untouched = "varying vec2 v_A;\nvoid main() { x = v_A; }\n";
         assert_eq!(localize_fragment_varyings("", untouched), untouched);
+    }
+
+    #[test]
+    fn local_copy_is_declared_before_helpers_that_read_it() {
+        let frag = "varying vec2 v_TexCoord;\nvarying vec2 v_TexCoord2;\nvec2 sway() { return v_TexCoord * 2.0; }\nvoid main() {\n\tv_TexCoord += sway();\n\tx = v_TexCoord2;\n}\n";
+        let out = localize_fragment_varyings("", frag);
+        let global = out
+            .find("vec2 tp_local_v_TexCoord;")
+            .expect("copy declared");
+        assert!(global < out.find("vec2 sway()").expect("helper"), "{out}");
+        assert_eq!(out.matches("tp_local_v_TexCoord;").count(), 1, "{out}");
+        assert!(out.contains("varying vec2 v_TexCoord2;"), "{out}");
+        assert!(out.contains("x = v_TexCoord2;"), "{out}");
     }
 
     #[test]

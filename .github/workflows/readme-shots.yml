@@ -1,0 +1,35 @@
+# Temporary: builds the README screenshots. Removed with this branch.
+name: readme-shots
+on:
+  push:
+    branches: [temp/readme-shots]
+permissions:
+  contents: write
+jobs:
+  shots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm i --no-save playwright@1 && npx playwright install --with-deps chromium
+      - run: node tools/readme-shots/prepare.mjs
+      - name: Capture
+        run: |
+          npx vite --port 1420 --strictPort > vite.log 2>&1 &
+          npx --yes wait-on@8 -t 60000 http://localhost:1420/ || (cat vite.log; exit 1)
+          node tools/readme-shots/capture.mjs
+          cat vite.log | tail -20
+      - name: Push results to a temp branch
+        run: |
+          cd shots-out
+          git init -q -b out
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp ../tools/readme-shots/picks.out.json .
+          git add -A && git commit -qm "temp screenshots"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" out:temp/readme-shots-out

@@ -2,6 +2,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import './styles/theme.css';
 
 async function boot() {
@@ -9,7 +10,9 @@ async function boot() {
   if (import.meta.env.DEV) (await import('./dev/mockTauri')).installBrowserPreviewMocksIfNeeded();
   ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
     <React.StrictMode>
-      <App />
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
     </React.StrictMode>
   );
 }

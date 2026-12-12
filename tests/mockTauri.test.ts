@@ -60,7 +60,7 @@ describe('createMockBackend (browser preview)', () => {
   it('answers the plugin commands used by the UI', () => {
     const backend = createMockBackend();
     expect(backend.handle('plugin:app|version')).toBe('1.0.0');
-    expect(backend.handle('plugin:updater|check', {})).toBeNull();
+    expect(backend.handle('check_update_feed', {})).toBeNull();
     expect(backend.handle('plugin:window|get_all_windows')).toEqual(['main', 'tray-popover']);
     expect(backend.handle('plugin:window|hide')).toBeNull();
   });

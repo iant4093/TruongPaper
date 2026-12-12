@@ -251,7 +251,6 @@ pub fn run() {
             Some(vec![AUTOSTART_ARG]),
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -366,7 +365,8 @@ pub fn run() {
             commands::settings::settings_update,
             commands::settings::gpu_list_adapters,
             commands::updater::update_feed_status,
-            commands::updater::runtime_shutdown_for_update,
+            commands::updater::check_update_feed,
+            commands::updater::install_native_update,
             commands::updater::restart_app_after_update,
             commands::runtime::runtime_get_memory_usage,
             commands::backup::backup_export,

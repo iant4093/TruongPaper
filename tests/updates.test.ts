@@ -1,15 +1,22 @@
-// tests/updates.test.ts — signed auto-updater service with a mocked plugin-updater.
+// tests/updates.test.ts — signed auto-updater service over the Rust update commands.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const checkMock = vi.fn();
 const invokeMock = vi.fn();
 const getVersionMock = vi.fn(async () => '1.0.0');
+type ProgressHandler = (e: { payload: { downloaded: number; total: number | null } }) => void;
+let progressHandler: ProgressHandler | null = null;
+const unlistenMock = vi.fn();
 
-vi.mock('@tauri-apps/plugin-updater', () => ({ check: (...a: unknown[]) => checkMock(...a) }));
 const messageMock = vi.fn(async (_text: string, _options?: unknown) => {});
 vi.mock('@tauri-apps/plugin-dialog', () => ({ message: (text: string, options?: unknown) => messageMock(text, options) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (...a: unknown[]) => invokeMock(...a) }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: () => getVersionMock() }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (_name: string, cb: ProgressHandler) => {
+    progressHandler = cb;
+    return unlistenMock;
+  },
+}));
 
 type UpdatesModule = typeof import('../src/services/updates');
 
@@ -18,24 +25,27 @@ async function freshModule(): Promise<UpdatesModule> {
   return import('../src/services/updates');
 }
 
-function fakeUpdate(events: Array<{ event: string; data: Record<string, number> }> = []) {
-  return {
-    version: '1.1.0',
-    currentVersion: '1.0.0',
-    date: '2025-01-02T00:00:00Z',
-    body: 'Faster Liquid Glass transitions',
-    download: vi.fn(async (cb: (e: unknown) => void) => {
-      for (const e of events) cb(e);
-    }),
-    install: vi.fn(async () => {}),
-  };
+const UPDATE = {
+  version: '1.1.0',
+  currentVersion: '1.0.0',
+  date: '2025-01-02T00:00:00Z',
+  notes: 'Faster Liquid Glass transitions',
+};
+
+/** Routes `invoke` by command; `feed` answers `check_update_feed`. */
+function backend(feed: () => unknown, install: () => unknown = async () => undefined) {
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'check_update_feed') return feed();
+    if (cmd === 'install_native_update') return install();
+    return undefined;
+  });
 }
 
 beforeEach(() => {
-  checkMock.mockReset();
   messageMock.mockClear();
   invokeMock.mockReset();
-  invokeMock.mockResolvedValue(undefined);
+  unlistenMock.mockReset();
+  progressHandler = null;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -49,27 +59,22 @@ describe('services/updates', () => {
 
   it('returns null and notifies listeners when no update is available', async () => {
     const m = await freshModule();
-    checkMock.mockResolvedValue(null);
+    backend(() => null);
     const seen: unknown[] = [];
     m.onUpdateChange((u) => seen.push(u));
     await expect(m.checkForUpdate()).resolves.toBeNull();
-    expect(checkMock).toHaveBeenCalledWith({ timeout: 20000 });
+    expect(invokeMock).toHaveBeenCalledWith('check_update_feed');
     expect(seen).toEqual([null]);
     expect(m.availableUpdate()).toBeNull();
   });
 
-  it('summarizes an available update and lets listeners unsubscribe', async () => {
+  it('keeps an available update and lets listeners unsubscribe', async () => {
     const m = await freshModule();
-    checkMock.mockResolvedValue(fakeUpdate());
+    backend(() => UPDATE);
     const listener = vi.fn();
     const off = m.onUpdateChange(listener);
     const info = await m.checkForUpdate();
-    expect(info).toEqual({
-      version: '1.1.0',
-      currentVersion: '1.0.0',
-      date: '2025-01-02T00:00:00Z',
-      notes: 'Faster Liquid Glass transitions',
-    });
+    expect(info).toEqual(UPDATE);
     expect(listener).toHaveBeenCalledWith(info);
     off();
     await m.checkForUpdate();
@@ -79,31 +84,39 @@ describe('services/updates', () => {
   it('retries once after a transient failure', async () => {
     vi.useFakeTimers();
     const m = await freshModule();
-    checkMock.mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce(fakeUpdate());
+    let calls = 0;
+    backend(() => {
+      calls += 1;
+      if (calls === 1) throw 'network';
+      return UPDATE;
+    });
     const p = m.checkForUpdate();
     await vi.advanceTimersByTimeAsync(1500);
     await expect(p).resolves.toMatchObject({ version: '1.1.0' });
-    expect(checkMock).toHaveBeenCalledTimes(2);
-    expect(invokeMock).not.toHaveBeenCalled();
+    expect(calls).toBe(2);
+    expect(invokeMock).not.toHaveBeenCalledWith('update_feed_status');
   });
 
   it('explains that a missing feed requires a release', async () => {
     vi.useFakeTimers();
     const m = await freshModule();
-    checkMock.mockRejectedValue(new Error('boom'));
-    invokeMock.mockResolvedValue('feed_not_found');
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'update_feed_status') return 'feed_not_found';
+      throw 'boom';
+    });
     const p = m.checkForUpdate();
     const assertion = expect(p).rejects.toThrow('No update feed is available yet. In-app updates start when a release is published.');
     await vi.advanceTimersByTimeAsync(1500);
     await assertion;
-    expect(invokeMock).toHaveBeenCalledWith('update_feed_status');
   });
 
   it('rethrows the original error when the feed is healthy', async () => {
     vi.useFakeTimers();
     const m = await freshModule();
-    checkMock.mockRejectedValue(new Error('signature mismatch'));
-    invokeMock.mockResolvedValue('ok');
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'update_feed_status') return 'ok';
+      throw 'signature mismatch';
+    });
     const p = m.checkForUpdate();
     const assertion = expect(p).rejects.toThrow('signature mismatch');
     await vi.advanceTimersByTimeAsync(1500);
@@ -115,46 +128,35 @@ describe('services/updates', () => {
     await expect(m.installUpdate(() => {})).rejects.toThrow('No update available');
   });
 
-  it('downloads first, then shuts the runtime down, installs and relaunches', async () => {
+  it('installs in Rust and passes the download progress on', async () => {
     const m = await freshModule();
-    const update = fakeUpdate([
-      { event: 'Started', data: { contentLength: 300 } },
-      { event: 'Progress', data: { chunkLength: 100 } },
-      { event: 'Progress', data: { chunkLength: 200 } },
-      { event: 'Finished', data: {} },
-    ]);
-    checkMock.mockResolvedValue(update);
+    backend(
+      () => UPDATE,
+      async () => {
+        progressHandler?.({ payload: { downloaded: 100, total: 300 } });
+        progressHandler?.({ payload: { downloaded: 300, total: 300 } });
+      },
+    );
     await m.checkForUpdate();
-
-    const order: string[] = [];
-    invokeMock.mockImplementation(async (cmd: string) => {
-      order.push(cmd);
-    });
-    update.download.mockImplementationOnce(async (cb: (e: unknown) => void) => {
-      order.push('download');
-      cb({ event: 'Started', data: { contentLength: 300 } });
-      cb({ event: 'Progress', data: { chunkLength: 100 } });
-      cb({ event: 'Progress', data: { chunkLength: 200 } });
-    });
-    update.install.mockImplementationOnce(async () => { order.push('install'); });
-
     const progress: Array<[number, number | null]> = [];
     await m.installUpdate((d, t) => progress.push([d, t]));
-    expect(order).toEqual(['download', 'runtime_shutdown_for_update', 'install', 'restart_app_after_update']);
+    expect(invokeMock).toHaveBeenCalledWith('install_native_update');
     expect(progress).toEqual([
-      [0, 300],
       [100, 300],
       [300, 300],
     ]);
+    expect(unlistenMock).toHaveBeenCalled();
   });
 
   it('relaunches (wallpapers come back) and reports the error when install fails', async () => {
     const m = await freshModule();
-    const update = fakeUpdate();
-    checkMock.mockResolvedValue(update);
+    backend(
+      () => UPDATE,
+      () => {
+        throw { message: 'admin prompt cancelled', hostsStopped: true };
+      },
+    );
     await m.checkForUpdate();
-    invokeMock.mockResolvedValue(undefined);
-    update.install.mockRejectedValueOnce(new Error('admin prompt cancelled'));
     await expect(m.installUpdate(() => {})).rejects.toThrow('admin prompt cancelled');
     expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('admin prompt cancelled'), expect.anything());
     expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
@@ -162,36 +164,29 @@ describe('services/updates', () => {
 
   it('does not relaunch when macOS could not put the previous app back', async () => {
     const m = await freshModule();
-    const update = fakeUpdate();
-    checkMock.mockResolvedValue(update);
+    backend(
+      () => UPDATE,
+      () => {
+        throw { message: 'failed to install the update and to restore the previous app, which was left at /tmp/x', hostsStopped: true };
+      },
+    );
     await m.checkForUpdate();
-    invokeMock.mockResolvedValue(undefined);
-    update.install.mockRejectedValueOnce(new Error('failed to install the update and to restore the previous app, which was left at /tmp/x'));
     await expect(m.installUpdate(() => {})).rejects.toThrow('restore the previous app');
     expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('/tmp/x'), expect.anything());
     expect(invokeMock).not.toHaveBeenCalledWith('restart_app_after_update');
   });
 
-  it('still installs if runtime_shutdown_for_update fails', async () => {
-    const m = await freshModule();
-    const update = fakeUpdate();
-    checkMock.mockResolvedValue(update);
-    await m.checkForUpdate();
-    invokeMock.mockRejectedValueOnce(new Error('not running')).mockResolvedValueOnce(undefined);
-    await m.installUpdate(() => {});
-    expect(update.install).toHaveBeenCalled();
-    expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
-  });
-
   it('keeps the wallpapers running when the download fails', async () => {
     const m = await freshModule();
-    const update = fakeUpdate();
-    checkMock.mockResolvedValue(update);
+    backend(
+      () => UPDATE,
+      () => {
+        throw { message: 'network down', hostsStopped: false };
+      },
+    );
     await m.checkForUpdate();
-    update.download.mockRejectedValueOnce(new Error('network down'));
     await expect(m.installUpdate(() => {})).rejects.toThrow('network down');
-    expect(invokeMock).not.toHaveBeenCalledWith('runtime_shutdown_for_update', undefined);
-    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'runtime_shutdown_for_update')).toBe(false);
-    expect(update.install).not.toHaveBeenCalled();
+    expect(messageMock).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalledWith('restart_app_after_update');
   });
 });

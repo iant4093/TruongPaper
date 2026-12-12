@@ -788,7 +788,8 @@ export function createMockBackend(
       return null;
     },
     update_feed_status: () => 'ok',
-    runtime_shutdown_for_update: () => null,
+    check_update_feed: () => null,
+    install_native_update: () => null,
     restart_app_after_update: () => null,
     runtime_get_memory_usage: () => ({ residentBytes: 164 * MB }),
   };
@@ -834,8 +835,6 @@ export function createMockBackend(
         return '1.0.0';
       case 'plugin:app|name':
         return 'TruongPaper';
-      case 'plugin:updater|check':
-        return null; // No update available in browser preview
       case 'plugin:shell|open':
         if (typeof window !== 'undefined' && typeof args.path === 'string') window.open(args.path, '_blank', 'noopener');
         return null;

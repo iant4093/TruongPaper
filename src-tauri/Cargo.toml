@@ -64,6 +64,7 @@ tauri-plugin-dialog.workspace = true
 tauri-plugin-autostart.workspace = true
 tauri-plugin-updater.workspace = true
 tauri-plugin-single-instance.workspace = true
+tauri-plugin-window-state.workspace = true
 tauri-plugin-global-shortcut.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -118,6 +119,7 @@ tauri-plugin-dialog = "2.2"
 tauri-plugin-autostart = "2.2"
 tauri-plugin-updater = "2.2"
 tauri-plugin-single-instance = "2.2"
+tauri-plugin-window-state = "2.5.0"
 tauri-plugin-global-shortcut = "2.2"
 windows = { version = "0.62", features = [
     "Win32_Foundation",

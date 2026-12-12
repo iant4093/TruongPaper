@@ -18,8 +18,12 @@ async function settle(page) {
 
 const ctx = await browser.newContext({ viewport: { width: 1044, height: 988 }, deviceScaleFactor: 2, colorScheme: 'dark' });
 const page = await ctx.newPage();
-page.on('console', (m) => { if (m.type() === 'error') console.log('CONSOLE', m.text()); });
-await page.goto(base + '/');
+page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') console.log('CONSOLE', m.type(), m.text().slice(0, 300)); });
+page.on('pageerror', (e) => console.log('PAGEERROR', e.message.slice(0, 300)));
+for (let attempt = 0; attempt < 4; attempt++) {
+  await page.goto(base + '/');
+  try { await page.waitForSelector('button.nav-item', { timeout: 30000 }); break; } catch { console.log('RETRY load', attempt); }
+}
 await settle(page);
 const snap = async (name) => {
   await settle(page);
@@ -51,7 +55,9 @@ await snap('settings');
 
 const tctx = await browser.newContext({ viewport: { width: 360, height: 480 }, deviceScaleFactor: 2, colorScheme: 'dark' });
 const tray = await tctx.newPage();
+tray.on('pageerror', (e) => console.log('TRAYERROR', e.message.slice(0, 300)));
 await tray.goto(base + '/tray.html');
+await tray.waitForTimeout(5000);
 await settle(tray);
 await tray.screenshot({ path: `${out}/tray-popover.jpg`, type: 'jpeg', quality: 84 });
 console.log('SHOT tray-popover');

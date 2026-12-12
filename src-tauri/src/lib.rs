@@ -11,6 +11,7 @@ pub mod host;
 pub mod models;
 pub mod photo_caption;
 mod photo_preview;
+mod post_update;
 pub mod power;
 pub mod protocol;
 pub mod scene_runtime;
@@ -85,8 +86,9 @@ const AUTOSTART_ARG: &str = "--autostart";
 
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let clock = StartupClock(std::time::Instant::now());
-    // Studio is only built when it is opened, so a login start never loads it.
-    if !std::env::args().any(|a| a == AUTOSTART_ARG) {
+    // Studio is only built when it is opened, so a login start never loads it. After an in-app
+    // update it opens even if the old copy was started at login.
+    if post_update::take(app.handle()) || !std::env::args().any(|a| a == AUTOSTART_ARG) {
         tray::show_studio(app.handle());
     }
     register_bundled_core_assets(app);

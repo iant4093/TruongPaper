@@ -126,7 +126,10 @@ pub async fn install_native_update(
 
     // Detach the desktop wallpaper hosts before the installer replaces the executable.
     state.shutdown_all_wallpaper_hosts().await;
+    // The copy that starts after the install opens Studio again.
+    crate::post_update::mark(&app);
     if let Err(e) = update.install(bytes) {
+        crate::post_update::clear(&app);
         return Err(InstallError {
             message: e.to_string(),
             hosts_stopped: true,
@@ -177,6 +180,7 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
 /// launch the `.app` bundle with plain `/usr/bin/open` (no `-n`) so the pinned Dock tile is reused.
 #[tauri::command]
 pub fn restart_app_after_update(app: tauri::AppHandle) {
+    crate::post_update::mark(&app);
     if let Some(state) = app.try_state::<crate::AppState>() {
         state.shutdown_now();
     }

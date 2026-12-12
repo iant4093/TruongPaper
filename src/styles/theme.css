@@ -45,6 +45,8 @@ button svg { flex-shrink: 0; }
 .app-brand { display: flex; align-items: center; gap: 10px; padding: 16px 19px 26px; font-size: 14px; font-weight: 600; letter-spacing: -.2px; }
 .app-brand svg { color: #bbb; }
 .sidebar-nav { display: flex; flex-direction: column; flex: 1; padding: 0 10px 12px; gap: 3px; min-height: 0; }
+/* Same status tile as the other Truong apps (TruongTemplate codex-dark theme). */
+.sidebar-resources { width: 100%; box-sizing: border-box; margin-bottom: 6px; padding: 9px 11px; color: var(--text-secondary); background: rgba(255, 255, 255, 0.025); border: 1px solid #2c2c2c; border-radius: 9px; }
 .nav-item { width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 10px; border: 0; background: transparent; border-radius: 6px; color: #b4b4b4; text-align: left; font-size: 13px; }
 .nav-item:hover { background: #252525; color: #eee; }
 .nav-item.is-active { background: #2c2c2c; color: #f0f0f0; }
@@ -260,7 +262,6 @@ input.button { cursor: text; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
-.sidebar-resources { padding: 10px; margin-bottom: 6px; border-bottom: 1px solid #2d2d2d; }
 .resource-row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .resource-row > span:first-child { color: var(--text-secondary); }
 

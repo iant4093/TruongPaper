@@ -177,3 +177,18 @@ it('goes straight to a typed page number, kept within the page count', async () 
   fireEvent.blur(box);
   expect(box.value).toBe('3');
 });
+it('fills a short last row with a Next page tile', async () => {
+  const { emptyCells } = await import('../src/components/WorkshopBrowser');
+  expect(emptyCells(28, 3)).toBe(2);
+  expect(emptyCells(30, 3)).toBe(0);
+  expect(emptyCells(29, 5)).toBe(1);
+  expect(emptyCells(0, 3)).toBe(0);
+  const items = Array.from({ length: 28 }, (_, i) => ({ ...item, workshopId: String(1000 + i), title: `Item ${i}` }));
+  invokeMock.mockImplementation(async (cmd: string, args?: {query?: {page:number}}) => cmd === 'steam_browse_workshop'
+    ? { ...page, items, page: args?.query?.page ?? 1 } : {});
+  render(<WorkshopBrowser />);
+  const tile = await screen.findByRole('button', { name: 'Next page' });
+  expect(tile.style.gridColumn).toBe('span 2');
+  await act(async () => { fireEvent.click(tile); });
+  expectLastBrowse({query:expect.objectContaining({page:2})});
+});

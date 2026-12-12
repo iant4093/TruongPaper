@@ -20,6 +20,12 @@ float greyscale(vec3 rgb) {
     return dot(rgb, vec3(0.299, 0.587, 0.114));
 }
 
+// Unpacks a tangent-space normal stored in a texture's red and green channels.
+vec3 DecompressNormal(vec4 n) {
+    vec2 xy = n.xy * 2.0 - 1.0;
+    return vec3(xy, sqrt(max(0.0, 1.0 - dot(xy, xy))));
+}
+
 vec3 rgb2hsv(vec3 c) {
     vec4 k = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
     vec4 p = mix(vec4(c.bg, k.wz), vec4(c.gb, k.xy), step(c.b, c.g));

@@ -255,3 +255,33 @@ fn absurdly_nested_shader_is_rejected_instead_of_overflowing_the_stack() {
     let err = translate_we_shader_pair("deep", vert, &deep).unwrap_err();
     assert!(err.contains("nests brackets"), "{err}");
 }
+
+#[test]
+fn decompress_normal_from_common_resolves() {
+    translate(&format!(
+        "#include \"common.h\"\n{FRAG_HEAD}uniform sampler2D g_Texture1;
+void main() {{
+	vec3 n = DecompressNormal(texSample2D(g_Texture1, v_TexCoord.xy));
+	gl_FragColor = texSample2D(g_Texture0, v_TexCoord.xy + n.xy * 0.1);
+}}
+"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn audio_sample_count_with_stray_semicolon_compiles() {
+    translate(&format!(
+        "{FRAG_HEAD}#define SAMPLES 32
+void main() {{
+#if SAMPLES == 16
+	float k = 0.0625;
+#elif SAMPLES == 32;
+	float k = 0.03125;
+#endif
+	gl_FragColor = texSample2D(g_Texture0, v_TexCoord.xy) * k;
+}}
+"
+    ))
+    .unwrap();
+}

@@ -285,3 +285,100 @@ void main() {{
     ))
     .unwrap();
 }
+
+#[test]
+fn varyings_declared_in_one_line_get_their_own_locations() {
+    translate_with(
+        "uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+#define POINTS 3
+varying vec4 v_TexCoord;
+varying vec2 v_A, v_B;
+varying vec2 v_P[POINTS];
+varying vec2 v_C;
+void main() {
+	gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+	v_TexCoord = a_TexCoord.xyxy;
+	v_A = a_TexCoord;
+	v_B = a_TexCoord * 2.0;
+	v_P[0] = a_TexCoord; v_P[1] = a_TexCoord; v_P[2] = a_TexCoord;
+	v_C = a_TexCoord;
+}
+",
+        &format!(
+            "{FRAG_HEAD}#define POINTS 3
+varying vec2 v_A, v_B;
+varying vec2 v_P[POINTS];
+varying vec2 v_C;
+void main() {{
+	gl_FragColor = texSample2D(g_Texture0, v_A + v_B + v_P[2] + v_C);
+}}
+"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn decompress_normal_from_common_fragment_resolves() {
+    translate(&format!(
+        "#include \"common_fragment.h\"\n{FRAG_HEAD}uniform sampler2D g_Texture1;
+void main() {{
+	vec3 normal = DecompressNormal(texSample2D(g_Texture1, v_TexCoord.xy));
+	gl_FragColor = texSample2D(g_Texture0, v_TexCoord.xy + normal.xy * 0.1);
+}}
+"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn wide_argument_in_vertex_and_conditional_header_in_fragment_compile() {
+    translate_with(
+        "#include \"common.h\"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_TexCoord;
+varying vec4 v_Direction;
+void main() {
+	gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+	v_TexCoord = a_TexCoord.xyxy;
+	v_Direction = vec4(1.0, 0.0, 0.0, 0.0);
+	v_Direction.zw = rotateVec2(v_Direction, 0.5);
+}
+",
+        &format!(
+            "{FRAG_HEAD}#define GLOBAL_ROTATION 0
+varying vec4 v_Direction;
+#if GLOBAL_ROTATION
+vec2 wave(vec2 uv, float a) {{
+#else
+vec2 wave(vec2 uv) {{
+#endif
+	return uv * 0.5;
+}}
+void main() {{
+	gl_FragColor = texSample2D(g_Texture0, wave(v_TexCoord.xy) + v_Direction.zw);
+}}
+"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn function_without_a_final_return_compiles() {
+    translate(&format!(
+        "{FRAG_HEAD}vec3 mask(float x) {{
+	if (x > 0.5) {{ return vec3(1.0); }}
+	else if (x <= 0.5) {{ return vec3(0.0); }}
+}}
+void main() {{
+	gl_FragColor = texSample2D(g_Texture0, v_TexCoord.xy) * vec4(mask(v_TexCoord.x), 1.0);
+}}
+"
+    ))
+    .unwrap();
+}

@@ -13,4 +13,13 @@ vec3 tpGradient2(vec3 a, vec3 b, float t) {
     return mix(a, b, clamp(t, 0.0, 1.0));
 }
 
+#ifndef TP_DECOMPRESS_NORMAL
+#define TP_DECOMPRESS_NORMAL
+// Unpacks a tangent-space normal stored in a texture's red and green channels.
+vec3 DecompressNormal(vec4 n) {
+    vec2 xy = n.xy * 2.0 - 1.0;
+    return vec3(xy, sqrt(max(0.0, 1.0 - dot(xy, xy))));
+}
+#endif
+
 #endif

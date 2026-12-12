@@ -165,6 +165,15 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
   }, [project]);
 
+  // Conditions see each property's default until the user changes it.
+  const effectiveValues = useMemo(() => {
+    const merged: Record<string, string | number | boolean> = {};
+    for (const prop of sortedProperties) {
+      if (prop.value !== undefined) merged[prop.key] = prop.value;
+    }
+    return { ...merged, ...values };
+  }, [sortedProperties, values]);
+
   const onWriteErrorRef = useRef(onWriteError);
   onWriteErrorRef.current = onWriteError;
   const adjustmentsRef = useRef(adjustments);
@@ -257,7 +266,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       {sortedProperties.length > 0 && <section>
         <h4>Wallpaper properties</h4>
         {sortedProperties.map((prop) => {
-          const isVisible = evaluatePropertyCondition(prop.condition, values);
+          const isVisible = evaluatePropertyCondition(prop.condition, effectiveValues);
           if (!isVisible) return null;
 
           const label = resolveLocalizedText(prop.text, project) || prop.key;
@@ -266,6 +275,15 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (prop.type === 'group') {
             return (
               <div key={prop.key} className="property-group">
+                {label}
+              </div>
+            );
+          }
+
+          // Wallpaper Engine shows "text" properties as plain read-only labels.
+          if (prop.type === 'text') {
+            return (
+              <div key={prop.key} className="property-field">
                 {label}
               </div>
             );
@@ -323,12 +341,15 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'combo') {
+            const options = prop.options ?? [];
+            // Send the option's own value so numeric combos stay numbers.
+            const pick = (value: string) => options.find((o) => String(o.value) === value)?.value ?? value;
             return (
               <div key={prop.key} className="property-field">
                 <span>{label}</span>
                 <Dropdown label={label} value={String(currentVal)}
-                  options={(prop.options ?? []).map((option) => [String(option.value), resolveLocalizedText(option.label, project)])}
-                  onChange={(value) => handleChange(prop.key, value)} />
+                  options={options.map((option) => [String(option.value), resolveLocalizedText(option.label, project)])}
+                  onChange={(value) => handleChange(prop.key, pick(value))} />
               </div>
             );
           }

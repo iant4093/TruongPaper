@@ -89,6 +89,8 @@ pub struct CompositorPipeline {
     blur_fixed_bgs: [wgpu::BindGroup; 4],
     /// Source key last blurred into (from, to); the blur is skipped while it matches.
     blur_keys: [Option<u64>; 2],
+    /// First blur pass bind group of (from, to), keyed by the source view id.
+    blur_source_bgs: [Option<(u64, wgpu::BindGroup)>; 2],
     /// `(from_id, to_id, shared_blur)` -> compositor bind group for the last keyed draw.
     cached_bg: Option<(u64, u64, bool, wgpu::BindGroup)>,
     /// Uniforms currently in `compositor_uniform_buf` (skip identical uploads).
@@ -320,6 +322,7 @@ impl CompositorPipeline {
         Self {
             blur_fixed_bgs,
             blur_keys: [None, None],
+            blur_source_bgs: [None, None],
             cached_bg: None,
             written_uniforms: None,
             blur_bgl,
@@ -387,8 +390,17 @@ impl CompositorPipeline {
         src_view: &wgpu::TextureView,
         is_target_to: bool,
     ) {
-        // Only pass 0 depends on the source; the other passes reuse prebuilt bind groups.
-        let first_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let first_bg = self.blur_source_bg(device, src_view);
+        self.run_blur(encoder, &first_bg, is_target_to);
+    }
+
+    /// Bind group of blur pass 0, the only pass that depends on the source.
+    fn blur_source_bg(
+        &self,
+        device: &wgpu::Device,
+        src_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kawase_pass_bg"),
             layout: &self.blur_bgl,
             entries: &[
@@ -405,7 +417,15 @@ impl CompositorPipeline {
                     resource: self.blur_pass_uniform_bufs[0].as_entire_binding(),
                 },
             ],
-        });
+        })
+    }
+
+    fn run_blur(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        first_bg: &wgpu::BindGroup,
+        is_target_to: bool,
+    ) {
         let final_dest = if is_target_to {
             &self.to_blurred_view
         } else {
@@ -413,7 +433,7 @@ impl CompositorPipeline {
         };
         let final_bg = &self.blur_fixed_bgs[if is_target_to { 3 } else { 2 }];
         let passes: [(&wgpu::BindGroup, &wgpu::TextureView, bool); 4] = [
-            (&first_bg, &self.ping_view, true),
+            (first_bg, &self.ping_view, true),
             (&self.blur_fixed_bgs[0], &self.pong_view, true),
             (&self.blur_fixed_bgs[1], &self.ping_view, false),
             (final_bg, final_dest, false),
@@ -447,12 +467,13 @@ impl CompositorPipeline {
 
     /// [`Self::precompute_kawase_blur`], skipped while `content_key` is the key last blurred
     /// into the same target (the caller bumps the key whenever the source pixels change).
-    /// Returns `true` when the blur ran.
+    /// `src` is the source view and its id ([`next_view_id`]); its bind group is reused while
+    /// the id stays the same. Returns `true` when the blur ran.
     pub fn precompute_kawase_blur_keyed(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        src_view: &wgpu::TextureView,
+        src: (&wgpu::TextureView, u64),
         is_target_to: bool,
         content_key: u64,
     ) -> bool {
@@ -460,7 +481,12 @@ impl CompositorPipeline {
         if self.blur_keys[slot] == Some(content_key) {
             return false;
         }
-        self.precompute_kawase_blur(device, encoder, src_view, is_target_to);
+        if !matches!(&self.blur_source_bgs[slot], Some((id, _)) if *id == src.1) {
+            self.blur_source_bgs[slot] = Some((src.1, self.blur_source_bg(device, src.0)));
+        }
+        if let Some((_, bg)) = &self.blur_source_bgs[slot] {
+            self.run_blur(encoder, bg, is_target_to);
+        }
         self.blur_keys[slot] = Some(content_key);
         true
     }
@@ -468,11 +494,13 @@ impl CompositorPipeline {
     /// Drops only the cached compositor bind group (and the texture references it holds).
     pub fn release_bind_group(&mut self) {
         self.cached_bg = None;
+        self.blur_source_bgs = [None, None];
     }
 
     /// Forgets cached blur results and bind groups (releases the textures they reference).
     pub fn invalidate_caches(&mut self) {
         self.blur_keys = [None, None];
+        self.blur_source_bgs = [None, None];
         self.cached_bg = None;
         self.written_uniforms = None;
     }
@@ -820,6 +848,33 @@ impl TransitionMode {
             _ => None,
         }
     }
+}
+
+/// Whether the blurred backdrop of the `to` (or `from`) slot can show with `u`, mirroring
+/// `compositor.wgsl`: a Fit + Blur image whose aspect matches the monitor, unzoomed and not
+/// panned, has no bars, so its blur would be wasted GPU work.
+pub fn blur_backdrop_visible(u: &CompositorUniforms, is_target_to: bool) -> bool {
+    let transitioning = u.progress < 1.0;
+    if !is_target_to && !transitioning {
+        return false;
+    }
+    if transitioning && u.transition_mode == TransitionMode::BlurDissolve as u32 {
+        return true;
+    }
+    let (fit, aspect) = if is_target_to {
+        (u.to_fit_mode, u.to_image_aspect)
+    } else {
+        (u.from_fit_mode, u.from_image_aspect)
+    };
+    if fit != FitMode::FitBlur as u32 {
+        return false;
+    }
+    // Liquid Glass displaces samples into the bars while it runs.
+    if transitioning {
+        return true;
+    }
+    let ratio = u.monitor_aspect / aspect.max(0.001);
+    (ratio - 1.0).abs() > 1e-3 || u.zoom < 1.0 || u.offset_x != 0.0 || u.offset_y != 0.0
 }
 
 pub const MIN_TRANSITION_DURATION_SECS: f32 = 0.3;

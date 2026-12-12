@@ -22,7 +22,7 @@
 use crate::commands::monitor::live_monitors;
 use crate::host::{ActiveRuntime, MonitorRuntime, RenderEvent, SceneDescriptor, WallpaperHost};
 use crate::models::{UniversalAdjustments, WallpaperSource};
-use crate::scene_runtime::{SceneRuntime, SoundRng};
+use crate::scene_runtime::{SceneRuntime, ScriptStorage, SoundCommand, SoundRng};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -36,9 +36,10 @@ use tauri::{AppHandle, Emitter};
 use truongpaper_core::AppSettings;
 use truongpaper_platform::ScreenRect;
 use truongpaper_renderer::{
-    clamp_transition_duration, downscale_for_display, next_view_id, transition_progress,
-    upload_rgba_texture, CompositorPipeline, CompositorUniforms, FitMode, FrameUniformInputs,
-    RgbaImageData, SceneRenderer, VideoFrameSource, VideoPlaybackSettings, WebCursorEventKind,
+    blur_backdrop_visible, clamp_transition_duration, downscale_for_display, next_view_id,
+    transition_progress, upload_rgba_texture, CompositorPipeline, CompositorUniforms, FitMode,
+    FrameUniformInputs, RgbaImageData, SceneRenderer, VideoFrameSource, VideoPlaybackSettings,
+    WebCursorEventKind,
 };
 use truongpaper_scenescript::CursorEventKind;
 use truongpaper_we_formats::WeVirtualFileSystem;
@@ -59,6 +60,8 @@ const GEOMETRY_REFRESH: Duration = Duration::from_secs(15);
 const LIVE_MONITORS_TTL: Duration = Duration::from_secs(5);
 /// Largest offscreen scene target edge.
 const MAX_SCENE_TARGET_DIMENSION: f32 = 8192.0;
+/// Most target pixels per authored scene unit: a 1080p scene on a 4K display renders at 2x.
+const MAX_SCENE_RENDER_SCALE: f32 = 2.0;
 /// Scene load failed on a monitor: `{ monitorId, wallpaperId, message }`.
 pub const EVENT_WALLPAPER_ERROR: &str = "wallpaper://error";
 /// Non-fatal scene problems (skipped scripts, fallback shaders, ...):
@@ -377,6 +380,29 @@ fn scene_blocked(desc: &SceneDescriptor) -> bool {
 
 /// Pixel size of the host scene target: finite, within `1..=MAX_SCENE_TARGET_DIMENSION`.
 /// (`f32::clamp` passes NaN through and `NaN as u32` is 0, which `create_texture` rejects.)
+/// Pixels per authored scene unit for a scene of `scene_size` shown on `display_px` (the display,
+/// or the whole canvas in span mode): the size `fit_mode` shows it at, so a 4K scene on a 1080p
+/// display is not drawn at 4K and a 1080p scene on a 4K display is not upscaled from 1080p.
+/// Capped at [`MAX_SCENE_RENDER_SCALE`].
+pub fn scene_render_scale(scene_size: [f32; 2], display_px: (u32, u32), fit_mode: u32) -> f32 {
+    let [w, h] = scene_size;
+    if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0)
+        || display_px.0 == 0
+        || display_px.1 == 0
+    {
+        return 1.0;
+    }
+    let sx = display_px.0 as f32 / w;
+    let sy = display_px.1 as f32 / h;
+    // Cover and stretch fill the display along both axes; the fit modes fit it inside.
+    let scale = if fit_mode == FitMode::Fill as u32 || fit_mode == FitMode::Stretch as u32 {
+        sx.max(sy)
+    } else {
+        sx.min(sy)
+    };
+    scale.min(MAX_SCENE_RENDER_SCALE)
+}
+
 fn scene_target_dimension(v: f32) -> u32 {
     let v = if v.is_finite() { v } else { 1.0 };
     v.clamp(1.0, MAX_SCENE_TARGET_DIMENSION).round() as u32
@@ -1600,8 +1626,9 @@ fn open_embedded_videos(
         let extracted = vfs
             .read_bytes(&path)
             .map_err(|e| e.to_string())
-            .and_then(|b| truongpaper_we_formats::parse_tex(&b).map_err(|e| e.to_string()))
-            .and_then(|tex| {
+            .and_then(|b| {
+                // The parsed payload borrows `b`, so the MP4 is written without another copy.
+                let tex = truongpaper_we_formats::parse_tex(&b).map_err(|e| e.to_string())?;
                 truongpaper_renderer::extract_embedded_tex_mp4(&tex, &desc.install_dir, &path)
                     .map_err(|e| e.to_string())
             });
@@ -1819,6 +1846,10 @@ struct SceneJob {
     generation: u64,
     desc: SceneDescriptor,
     monitor_size: [f32; 2],
+    /// The device samples BC textures, so DXT blocks are uploaded without decoding.
+    bc_textures: bool,
+    /// Keys the scene's saved `localStorage`.
+    wallpaper_id: Option<String>,
 }
 
 /// CPU half of a scene: the mounted VFS and the runtime (graph + script context). The GPU half
@@ -1896,6 +1927,8 @@ fn run_scene_job(job: SceneJob, is_current: &(dyn Fn() -> bool + Sync)) -> Optio
         generation,
         desc,
         monitor_size,
+        bc_textures,
+        wallpaper_id,
     } = job;
     let started = std::time::Instant::now();
     if !is_current() {
@@ -1905,11 +1938,15 @@ fn run_scene_job(job: SceneJob, is_current: &(dyn Fn() -> bool + Sync)) -> Optio
     if !is_current() {
         return None;
     }
-    let runtime = SceneRuntime::load(
+    let storage = wallpaper_id
+        .as_deref()
+        .and_then(|id| ScriptStorage::for_wallpaper(id, &monitor_id));
+    let runtime = SceneRuntime::load_with_storage(
         &vfs,
         &desc.scene_file,
         Some(&desc.user_properties_json),
         monitor_size,
+        storage,
     );
     let result = match runtime {
         Ok(runtime) => {
@@ -1918,8 +1955,12 @@ fn run_scene_job(job: SceneJob, is_current: &(dyn Fn() -> bool + Sync)) -> Optio
                 return None;
             }
             let decode_started = std::time::Instant::now();
-            let textures =
-                truongpaper_renderer::predecode_textures(&vfs, runtime.graph(), is_current);
+            let textures = truongpaper_renderer::predecode_textures(
+                &vfs,
+                runtime.graph(),
+                is_current,
+                bc_textures,
+            );
             tracing::debug!(
                 "scene {}: worker stage {:?} (texture decode {:?}, {} textures)",
                 desc.scene_file,
@@ -2048,7 +2089,10 @@ struct SceneState {
     vfs: WeVirtualFileSystem,
     _target: wgpu::Texture,
     render_view: wgpu::TextureView,
-    sample_view: wgpu::TextureView,
+    /// Shared with the other displays of a span (see [`SpanSource`]).
+    sample_view: Arc<wgpu::TextureView>,
+    /// Display (or span canvas) pixel size the target was sized for.
+    render_px: (u32, u32),
     /// Cache id of `sample_view` (compositor bind group).
     view_id: u64,
     /// Changes whenever the scene texture got new pixels (fit-blur is recomputed only then).
@@ -2225,12 +2269,81 @@ impl SceneState {
     }
 }
 
+impl SceneState {
+    /// Runs the sound-layer actions scripts asked for and hands the real playing state back to
+    /// their `isPlaying()`. Only the audible sound owner plays; elsewhere the actions are only
+    /// remembered by the runtime for the next (re)start of the scene's sounds.
+    fn sync_script_sounds(&mut self) {
+        let cmds = self.runtime.take_sound_commands();
+        let volume = self.sound_volume.unwrap_or(0.0);
+        let Some(sounds) = self.sounds.as_mut().filter(|_| volume > 0.0) else {
+            return;
+        };
+        for cmd in cmds {
+            match cmd {
+                SoundCommand::Play(key) => {
+                    // Already playing: keep it (no restart / re-decode each call).
+                    if sounds.is_layer_playing(&key) || sounds.resume_layer(&key) {
+                        continue;
+                    }
+                    sounds.stop_layer(&key);
+                    if let Some(plan) = self.runtime.sound_plan(&self.vfs, &key, 1.0, &mut self.rng)
+                    {
+                        sounds.play_plans_with_master(vec![plan], volume);
+                    }
+                }
+                SoundCommand::Stop(key) => {
+                    sounds.stop_layer(&key);
+                }
+                SoundCommand::Pause(key) => sounds.pause_layer(&key),
+                SoundCommand::Volume(key, v) => sounds.set_layer_volume(&key, v),
+            }
+        }
+        self.runtime
+            .update_sound_states(|key| sounds.is_layer_playing(key));
+    }
+}
+
 enum Content {
     /// Nothing loaded (no source yet, webview / application wallpaper, or load failure).
     None,
     Photo,
     WebviewPreview,
     Scene(Box<SceneState>),
+    /// Span mode: this display shows its crop of the span leader's scene texture.
+    SpanScene(SpanScene),
+}
+
+/// The span leader's scene texture as a follower display sees it.
+struct SpanScene {
+    view: Arc<wgpu::TextureView>,
+    view_id: u64,
+    /// The leader's `content_serial`: changes whenever the scene drew new pixels.
+    serial: u64,
+    /// `serial` at this display's last present.
+    drawn: Option<u64>,
+    aspect: f32,
+}
+
+/// What the span leader shows this pass. The other spanned displays draw their crop of it
+/// instead of loading and running their own copy of the scene or photo.
+enum SpanSource {
+    Scene {
+        view: Arc<wgpu::TextureView>,
+        view_id: u64,
+        serial: u64,
+        aspect: f32,
+    },
+    Photo {
+        preview: bool,
+        from: Option<Arc<LayerTexture>>,
+        to: Option<Arc<LayerTexture>>,
+        transition_started: Option<Instant>,
+        awaiting: Option<u64>,
+    },
+    Empty {
+        failed: bool,
+    },
 }
 
 struct MonitorRenderer {
@@ -2241,11 +2354,13 @@ struct MonitorRenderer {
     compositor: CompositorPipeline,
     generation: Option<u64>,
     content: Content,
-    from: Option<LayerTexture>,
-    to: Option<LayerTexture>,
+    from: Option<Arc<LayerTexture>>,
+    to: Option<Arc<LayerTexture>>,
     transition_started: Option<Instant>,
     last_uniforms: Option<CompositorUniforms>,
     dirty: bool,
+    /// Span mode on a display other than the leader: content comes from [`SpanSource`].
+    following: bool,
     was_rendering: bool,
     started: Instant,
     /// The last scene load failed and nothing could be kept: show black.
@@ -2273,8 +2388,8 @@ struct MonitorRenderer {
 struct Carry {
     generation: Option<u64>,
     content: Content,
-    from: Option<LayerTexture>,
-    to: Option<LayerTexture>,
+    from: Option<Arc<LayerTexture>>,
+    to: Option<Arc<LayerTexture>>,
     transition_started: Option<Instant>,
     last_uniforms: Option<CompositorUniforms>,
     started: Instant,
@@ -2339,6 +2454,7 @@ impl MonitorRenderer {
             transition_started: None,
             last_uniforms: None,
             dirty: true,
+            following: false,
             was_rendering: false,
             started: Instant::now(),
             load_failed: false,
@@ -2443,6 +2559,132 @@ impl MonitorRenderer {
         });
     }
 
+    /// What this display shows, for the other displays of a span to draw their crop of.
+    fn span_source(&self) -> SpanSource {
+        match &self.content {
+            Content::Scene(scene) => SpanSource::Scene {
+                view: Arc::clone(&scene.sample_view),
+                view_id: scene.view_id,
+                serial: scene.content_serial,
+                aspect: scene.aspect,
+            },
+            Content::Photo | Content::WebviewPreview => SpanSource::Photo {
+                preview: matches!(self.content, Content::WebviewPreview),
+                from: self.from.clone(),
+                to: self.to.clone(),
+                transition_started: self.transition_started,
+                awaiting: self.awaiting_photo,
+            },
+            Content::None | Content::SpanScene(_) => SpanSource::Empty {
+                failed: self.load_failed,
+            },
+        }
+    }
+
+    /// Span mode on a display other than the leader: drops its own scene / photo and any load
+    /// in flight; [`Self::follow_span`] then shows the leader's content.
+    fn start_following(&mut self, device: &wgpu::Device, scene_worker: &SceneLoadWorker) {
+        if self.following {
+            return;
+        }
+        self.following = true;
+        let had_scene = matches!(self.content, Content::Scene(_));
+        if let Content::Scene(old) = &self.content {
+            self.diag_clear = Some(old.wallpaper_id.clone());
+        }
+        self.content = Content::None;
+        self.from = None;
+        self.to = None;
+        self.transition_started = None;
+        self.compositor.invalidate_caches();
+        // `None` makes the display load its own source again once span mode ends.
+        self.generation = None;
+        self.awaiting_photo = None;
+        self.load_failed = false;
+        self.dirty = true;
+        if let Some(stale) = self.ready_scene.take() {
+            discard(stale);
+        }
+        // No generation matches: a scene load still running for this display stops early.
+        scene_worker.note_generation(&self.monitor_id, u64::MAX);
+        if had_scene {
+            release_gpu_and_heap(device);
+        }
+    }
+
+    /// Takes over what the span leader shows this pass (its scene texture or photo layers,
+    /// shared, not copied).
+    fn follow_span(&mut self, source: &SpanSource) {
+        match source {
+            SpanSource::Scene {
+                view,
+                view_id,
+                serial,
+                aspect,
+            } => {
+                match &mut self.content {
+                    Content::SpanScene(s) if s.view_id == *view_id => s.serial = *serial,
+                    _ => {
+                        self.content = Content::SpanScene(SpanScene {
+                            view: Arc::clone(view),
+                            view_id: *view_id,
+                            serial: *serial,
+                            drawn: None,
+                            aspect: *aspect,
+                        });
+                        self.from = None;
+                        self.to = None;
+                        self.transition_started = None;
+                        self.compositor.invalidate_caches();
+                        self.dirty = true;
+                    }
+                }
+                self.load_failed = false;
+            }
+            SpanSource::Photo {
+                preview,
+                from,
+                to,
+                transition_started,
+                awaiting,
+            } => {
+                let same_kind = matches!(
+                    (&self.content, preview),
+                    (Content::Photo, false) | (Content::WebviewPreview, true)
+                );
+                let id = |layer: &Option<Arc<LayerTexture>>| layer.as_ref().map(|l| l.id);
+                if !same_kind || id(&self.to) != id(to) || id(&self.from) != id(from) {
+                    self.compositor.invalidate_caches();
+                    self.dirty = true;
+                }
+                self.content = if *preview {
+                    Content::WebviewPreview
+                } else {
+                    Content::Photo
+                };
+                self.from = from.clone();
+                self.to = to.clone();
+                self.transition_started = *transition_started;
+                self.awaiting_photo = *awaiting;
+                self.load_failed = false;
+            }
+            SpanSource::Empty { failed } => {
+                if !matches!(self.content, Content::None) {
+                    self.content = Content::None;
+                    self.from = None;
+                    self.to = None;
+                    self.transition_started = None;
+                    self.compositor.invalidate_caches();
+                    self.dirty = true;
+                }
+                if self.load_failed != *failed {
+                    self.load_failed = *failed;
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
     /// Drops the scene and shows the failure state (black surface plus the error card), as for
     /// a scene that failed to load. The scene is not restored again.
     fn fail_scene(&mut self, device: &wgpu::Device, rt: Option<&MonitorRuntime>, message: String) {
@@ -2467,12 +2709,16 @@ impl MonitorRenderer {
         queue: &wgpu::Queue,
         host: &WallpaperHost,
         workers: (&PhotoWorker, &SceneLoadWorker),
-        max_display: (u32, u32),
+        (max_display, render_px): ((u32, u32), (u32, u32)),
         rt: Option<&MonitorRuntime>,
     ) {
         let (worker, scene_worker) = workers;
         let generation = rt.map_or(0, |r| r.generation);
-        if self.generation == Some(generation) {
+        // A scene sized for another display size (span turned on or off) loads again, once:
+        // the old one keeps running while the new one loads.
+        let resized = matches!(&self.content, Content::Scene(s) if s.render_px != render_px)
+            && self.awaiting_photo != Some(generation);
+        if self.generation == Some(generation) && !resized {
             return;
         }
         if let Some(ActiveRuntime::Webview {
@@ -2539,7 +2785,7 @@ impl MonitorRenderer {
                 // Re-applying / restoring the scene already on screen keeps it running; only
                 // changed user properties are pushed to it.
                 if let Content::Scene(scene) = &mut self.content {
-                    if same_scene(&scene.desc, &desc) {
+                    if same_scene(&scene.desc, &desc) && scene.render_px == render_px {
                         if scene.desc.user_properties_json != desc.user_properties_json {
                             scene.apply_properties(device, queue, &desc.user_properties_json);
                         }
@@ -2558,12 +2804,12 @@ impl MonitorRenderer {
                 scene_worker.submit(SceneJob {
                     monitor_id: self.monitor_id.clone(),
                     generation,
-                    monitor_size: scene_monitor_size(
-                        self.config.width,
-                        self.config.height,
-                        self.scale_factor,
-                    ),
+                    monitor_size: scene_monitor_size(render_px.0, render_px.1, self.scale_factor),
                     desc,
+                    bc_textures: device
+                        .features()
+                        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+                    wallpaper_id: rt.and_then(|r| r.wallpaper_id.clone()),
                 });
             }
             ActiveRuntime::Webview {
@@ -2606,6 +2852,7 @@ impl MonitorRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         rt: Option<&MonitorRuntime>,
+        render_px: (u32, u32),
     ) {
         let Some(done) = self.ready_scene.take() else {
             return;
@@ -2632,7 +2879,8 @@ impl MonitorRenderer {
         let desc = done.desc;
         with_faults(|l| l.set_current(Some(&scene_key(&desc))));
         let loaded = done.result.and_then(|cpu| {
-            finish_scene_gpu(device, queue, cpu, &desc, rt).map_err(|err| err.to_string())
+            finish_scene_gpu(device, queue, cpu, &desc, rt, render_px)
+                .map_err(|err| err.to_string())
         });
         match loaded {
             Ok(state) => {
@@ -2682,12 +2930,12 @@ impl MonitorRenderer {
         };
         let texture = upload_rgba_texture(device, queue, &image, label);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let layer = LayerTexture {
+        let layer = Arc::new(LayerTexture {
             _texture: texture,
             view,
             aspect: image.aspect(),
             id: next_view_id(),
-        };
+        });
         if done.preview {
             self.to = Some(layer);
             self.content = Content::WebviewPreview;
@@ -2780,8 +3028,31 @@ impl MonitorRenderer {
         let time = self.started.elapsed().as_secs_f32();
         let monitor_aspect = span.map_or_else(|| self.monitor_aspect(), |s| s.aspect);
         if matches!(self.content, Content::Scene(_)) {
-            self.render_scene(device, queue, &base, monitor_aspect, geoms, cursor);
+            self.render_scene(
+                device,
+                queue,
+                &base,
+                monitor_aspect,
+                geoms,
+                span.is_some(),
+                cursor,
+            );
             return should_render;
+        }
+        if let Content::SpanScene(shared) = &self.content {
+            // Span just ended: keep this crop on screen until the display's own source is ready.
+            if span.is_none() {
+                return false;
+            }
+            let fresh = should_render && shared.drawn != Some(shared.serial);
+            let moved = self
+                .last_uniforms
+                .as_ref()
+                .is_none_or(|u| !same_uniforms(u, &base));
+            if self.dirty || fresh || moved {
+                self.render_span_scene(device, queue, &base, monitor_aspect, time);
+            }
+            return false;
         }
         if matches!(self.content, Content::None) {
             if self.dirty
@@ -2888,28 +3159,30 @@ impl MonitorRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("desktop_photo"),
         });
-        let blur = uniforms.from_fit_mode == FitMode::FitBlur as u32
-            || uniforms.to_fit_mode == FitMode::FitBlur as u32;
-        // The backdrop is blurred once per source texture; without a transition source
-        // (`from` is `to`) one blur serves both slots.
+        // The backdrop is blurred once per source texture, and only while its bars can show;
+        // without a transition source (`from` is `to`) one blur serves both slots.
         let shared_blur = self.from.is_none();
-        if blur {
+        let (blur_to, blur_from) = (
+            blur_backdrop_visible(uniforms, true),
+            blur_backdrop_visible(uniforms, false),
+        );
+        if blur_to || (shared_blur && blur_from) {
             self.compositor.precompute_kawase_blur_keyed(
                 device,
                 &mut encoder,
-                &to.view,
+                (&to.view, to.id),
                 true,
                 to.id,
             );
-            if !shared_blur {
-                self.compositor.precompute_kawase_blur_keyed(
-                    device,
-                    &mut encoder,
-                    from_view,
-                    false,
-                    from_id,
-                );
-            }
+        }
+        if !shared_blur && blur_from {
+            self.compositor.precompute_kawase_blur_keyed(
+                device,
+                &mut encoder,
+                (from_view, from_id),
+                false,
+                from_id,
+            );
         }
         self.compositor.render_frame_keyed(
             device,
@@ -2935,6 +3208,7 @@ impl MonitorRenderer {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_scene(
         &mut self,
         device: &wgpu::Device,
@@ -2942,6 +3216,7 @@ impl MonitorRenderer {
         base: &CompositorUniforms,
         monitor_aspect: f32,
         geoms: &[MonitorGeometry],
+        spanning: bool,
         cursor: &mut CursorPoller,
     ) {
         let time = self.started.elapsed().as_secs_f32();
@@ -2967,9 +3242,23 @@ impl MonitorRenderer {
             let (left, right) = crate::audio_bridge::latest_frame()
                 .map(|f| (f.left_64, f.right_64))
                 .unwrap_or(([0.0; 64], [0.0; 64]));
-            let sample = cursor
-                .poll(geoms, &self.monitor_id)
-                .and_then(|sample| scene_cursor_sample(sample, &uniforms));
+            // A spanned scene follows the cursor on every display of the span.
+            let sample = if spanning {
+                geoms.iter().find_map(|g| {
+                    let span = span_transform(geoms, &g.id)?;
+                    let sample = cursor.poll(geoms, &g.id)?;
+                    let mut u = uniforms;
+                    u.span_offset_x = span.offset[0];
+                    u.span_offset_y = span.offset[1];
+                    u.span_scale_x = span.scale[0];
+                    u.span_scale_y = span.scale[1];
+                    scene_cursor_sample(sample, &u)
+                })
+            } else {
+                cursor
+                    .poll(geoms, &self.monitor_id)
+                    .and_then(|sample| scene_cursor_sample(sample, &uniforms))
+            };
             for (kind, pos) in cursor_transitions(scene.last_cursor, sample) {
                 if let Err(err) = scene.runtime.dispatch_cursor(scene_cursor_kind(kind), pos) {
                     tracing::debug!("scene cursor event: {err}");
@@ -2986,6 +3275,7 @@ impl MonitorRenderer {
                 left_down: false,
             });
             scene.runtime.step(dt, c.pos, c.left_down, &left, &right);
+            scene.sync_script_sounds();
             for v in &mut scene.videos {
                 if let Some(frame) = v.source.latest_frame() {
                     scene.renderer.upload_video_frame(queue, &v.path, &frame);
@@ -3010,12 +3300,12 @@ impl MonitorRenderer {
             scene.content_serial = next_view_id();
         }
         // `from` and `to` are the same scene texture: blur it once, and only when the scene
-        // actually drew new pixels this frame.
-        if uniforms.to_fit_mode == FitMode::FitBlur as u32 {
+        // actually drew new pixels this frame and the blurred bars can show.
+        if blur_backdrop_visible(&uniforms, true) {
             self.compositor.precompute_kawase_blur_keyed(
                 device,
                 &mut encoder,
-                &scene.sample_view,
+                (&scene.sample_view, scene.view_id),
                 true,
                 scene.content_serial,
             );
@@ -3024,14 +3314,69 @@ impl MonitorRenderer {
             device,
             queue,
             &mut encoder,
-            (&scene.sample_view, scene.view_id),
-            (&scene.sample_view, scene.view_id),
+            (&*scene.sample_view, scene.view_id),
+            (&*scene.sample_view, scene.view_id),
             true,
             &view,
             &uniforms,
         );
         queue.submit(Some(encoder.finish()));
         frame.present();
+        self.last_uniforms = Some(*base);
+        self.dirty = false;
+    }
+
+    /// Presents this display's crop of the span leader's scene texture.
+    fn render_span_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        base: &CompositorUniforms,
+        monitor_aspect: f32,
+        time: f32,
+    ) {
+        let Some(frame) = self.acquire(device) else {
+            return;
+        };
+        let Content::SpanScene(shared) = &mut self.content else {
+            return;
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("desktop_span_scene"),
+        });
+        let uniforms = frame_uniforms(
+            base,
+            1.0,
+            monitor_aspect,
+            shared.aspect,
+            shared.aspect,
+            time,
+        );
+        if uniforms.to_fit_mode == FitMode::FitBlur as u32 {
+            self.compositor.precompute_kawase_blur_keyed(
+                device,
+                &mut encoder,
+                (&*shared.view, shared.view_id),
+                true,
+                shared.serial,
+            );
+        }
+        self.compositor.render_frame_keyed(
+            device,
+            queue,
+            &mut encoder,
+            (&*shared.view, shared.view_id),
+            (&*shared.view, shared.view_id),
+            true,
+            &view,
+            &uniforms,
+        );
+        queue.submit(Some(encoder.finish()));
+        frame.present();
+        shared.drawn = Some(shared.serial);
         self.last_uniforms = Some(*base);
         self.dirty = false;
     }
@@ -3092,6 +3437,7 @@ fn finish_scene_gpu(
     cpu: SceneCpu,
     desc: &SceneDescriptor,
     rt: Option<&MonitorRuntime>,
+    render_px: (u32, u32),
 ) -> anyhow::Result<SceneState> {
     let stage_started = std::time::Instant::now();
     let SceneCpu {
@@ -3100,9 +3446,11 @@ fn finish_scene_gpu(
         textures,
     } = cpu;
     let scene_size = runtime.graph().scene_size;
+    let fit_mode = rt.map_or(FitMode::Fill as u32, |r| r.uniforms.to_fit_mode);
+    let scale = scene_render_scale(scene_size.to_array(), render_px, fit_mode);
     let (w, h) = (
-        scene_target_dimension(scene_size.x),
-        scene_target_dimension(scene_size.y),
+        scene_target_dimension(scene_size.x * scale),
+        scene_target_dimension(scene_size.y * scale),
     );
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("desktop_scene_target"),
@@ -3125,13 +3473,19 @@ fn finish_scene_gpu(
         format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
         ..Default::default()
     });
-    let mut renderer =
-        SceneRenderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, scene_size);
+    let mut renderer = SceneRenderer::new_scaled(
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        scene_size,
+        scale,
+    );
     let load_started = std::time::Instant::now();
     let load_warnings = renderer.load_with_decoded(device, queue, &vfs, runtime.graph(), textures);
     let load_time = load_started.elapsed();
     // Skipped effect passes and shader fallbacks join the scene report.
     runtime.add_diagnostics(renderer.diagnostics());
+    runtime.set_texture_frames(renderer.sprite_frame_durations());
     for warning in &load_warnings {
         tracing::debug!("scene {}: {warning}", desc.scene_file);
     }
@@ -3159,7 +3513,8 @@ fn finish_scene_gpu(
         vfs,
         _target: target,
         render_view,
-        sample_view,
+        sample_view: Arc::new(sample_view),
+        render_px,
         view_id: next_view_id(),
         content_serial: next_view_id(),
         aspect: w as f32 / h as f32,
@@ -3275,10 +3630,13 @@ fn create_gpu(
 
 fn open_device(adapter: wgpu::Adapter) -> Option<Gpu> {
     let limits = wgpu::Limits::default().using_resolution(adapter.limits());
+    // DXT wallpaper textures upload as BC blocks where the GPU samples them (Apple Silicon,
+    // DX12); elsewhere they are decoded to RGBA.
+    let features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
     match pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("truongpaper-desktop"),
-            required_features: wgpu::Features::empty(),
+            required_features: features,
             required_limits: limits,
             memory_hints: wgpu::MemoryHints::default(),
         },
@@ -3706,25 +4064,61 @@ fn run_renderer(
                 snapshot.iter().find(|(m, _)| m == id).map(|(_, rt)| rt)
             }
         };
-        let playing = |id: &str| !suspended && host.monitor_should_render(id);
+        // Span mode: one display (the span source when it has a surface) loads and runs the
+        // scene or photo; the others draw their crop of its texture.
+        let span_leader: Option<String> = span_on
+            .then(|| {
+                let source = span_source_monitor(&geoms);
+                monitors
+                    .iter()
+                    .find(|m| Some(m.monitor_id.as_str()) == source)
+                    .or_else(|| monitors.first())
+                    .map(|m| m.monitor_id.clone())
+            })
+            .flatten();
+        let follows = |id: &str| span_leader.as_deref().is_some_and(|leader| leader != id);
+        let span_playing = span_on
+            && !suspended
+            && monitors
+                .iter()
+                .any(|m| host.monitor_should_render(&m.monitor_id));
+        // The leader keeps the shared scene running while any spanned display shows it.
+        let playing = |id: &str| {
+            if span_leader.as_deref() == Some(id) {
+                span_playing
+            } else {
+                !suspended && host.monitor_should_render(id)
+            }
+        };
         let newly_blocked = with_faults(FaultLedger::take_newly_blocked);
         for m in &mut monitors {
             let rt = rt_of(&m.monitor_id);
+            if follows(&m.monitor_id) {
+                m.start_following(&gpu.device, &scene_worker);
+                continue;
+            }
+            m.following = false;
             if let Content::Scene(scene) = &m.content {
                 if newly_blocked.contains(&scene_key(&scene.desc)) {
                     m.fail_scene(&gpu.device, rt, SCENE_BLOCKED_MESSAGE.into());
                 }
             }
+            // Scenes render at the size they are shown at: the display, or the span canvas.
+            let render_px = if span_on {
+                max_display
+            } else {
+                (m.config.width, m.config.height)
+            };
             m.mark_current();
             m.sync_content(
                 &gpu.device,
                 &gpu.queue,
                 host,
                 (&worker, &scene_worker),
-                max_display,
+                (max_display, render_px),
                 rt,
             );
-            m.finish_scene(&gpu.device, &gpu.queue, rt);
+            m.finish_scene(&gpu.device, &gpu.queue, rt, render_px);
             if let Content::Scene(scene) = &mut m.content {
                 for RenderEvent::SceneProperties {
                     wallpaper_id,
@@ -3754,8 +4148,22 @@ fn run_renderer(
                 })
                 .collect::<Vec<_>>(),
         );
-        for (m, sound_owner) in monitors.iter_mut().zip(owners) {
+        // The span leader draws first, so the others crop this pass's frame.
+        let mut order: Vec<usize> = (0..monitors.len()).collect();
+        if let Some(leader) = &span_leader {
+            order.sort_by_key(|&i| monitors[i].monitor_id != *leader);
+        }
+        let mut span_frame: Option<SpanSource> = None;
+        for i in order {
+            let m = &mut monitors[i];
+            let sound_owner = owners[i];
             let rt = rt_of(&m.monitor_id);
+            if m.following {
+                match &span_frame {
+                    Some(source) => m.follow_span(source),
+                    None => m.follow_span(&SpanSource::Empty { failed: false }),
+                }
+            }
             let hide = shows_system_wallpaper(rt);
             if hide != m.hidden {
                 desktop.set_visible(app, &m.monitor_id, !hide);
@@ -3796,6 +4204,9 @@ fn run_renderer(
                 &mut cursor,
                 overlay.as_ref(),
             );
+            if span_leader.as_deref() == Some(m.monitor_id.as_str()) {
+                span_frame = Some(m.span_source());
+            }
             if let Some(rt) = rt {
                 if m.generation == Some(rt.generation)
                     && rt.presented_generation != rt.generation
@@ -4253,6 +4664,38 @@ mod tests {
     }
 
     #[test]
+    fn scenes_render_at_the_size_they_are_shown() {
+        let fill = FitMode::Fill as u32;
+        let fit = FitMode::FitBlack as u32;
+        // 4K scene on a 1080p display: half size.
+        assert_eq!(
+            scene_render_scale([3840.0, 2160.0], (1920, 1080), fill),
+            0.5
+        );
+        // 1080p scene on a 4K display: twice the size (the cap).
+        assert_eq!(
+            scene_render_scale([1920.0, 1080.0], (3840, 2160), fill),
+            2.0
+        );
+        assert_eq!(
+            scene_render_scale([1920.0, 1080.0], (7680, 4320), fill),
+            2.0
+        );
+        // 16:9 scene on a 32:9 display: cover scales to the width, fit to the height.
+        assert_eq!(
+            scene_render_scale([1920.0, 1080.0], (3840, 1080), fill),
+            2.0
+        );
+        assert_eq!(scene_render_scale([1920.0, 1080.0], (3840, 1080), fit), 1.0);
+        // Nonsense sizes keep the authored size.
+        assert_eq!(
+            scene_render_scale([f32::NAN, 1080.0], (1920, 1080), fill),
+            1.0
+        );
+        assert_eq!(scene_render_scale([1920.0, 1080.0], (0, 1080), fill), 1.0);
+    }
+
+    #[test]
     fn repeated_gpu_errors_block_only_the_scene_that_caused_them() {
         let mut l = FaultLedger::default();
         let t0 = Instant::now();
@@ -4399,6 +4842,8 @@ mod tests {
                 user_properties_json: "{}".into(),
             },
             monitor_size: [1920.0, 1080.0],
+            bc_textures: false,
+            wallpaper_id: None,
         }
     }
 

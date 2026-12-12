@@ -59,9 +59,10 @@ pub struct ParticleFile {
     /// The parsed file of each entry of `children` (`None` when it could not be loaded); filled
     /// by [`ParticleFile::resolve_children`].
     pub child_files: Vec<Option<std::sync::Arc<ParticleFile>>>,
-    /// `operator` compiled into typed structs on first use (shared by every instance of this
-    /// file). Edit `operator` before the first step; the cache is not invalidated.
-    compiled_operators: std::sync::OnceLock<std::sync::Arc<[Operator]>>,
+    /// Emitters, initializers, operators and renderer compiled into typed structs on first use
+    /// (shared by every instance of this file). Edit the spec before the first step; the cache
+    /// is not invalidated.
+    compiled: std::sync::OnceLock<std::sync::Arc<CompiledFile>>,
 }
 
 /// How a child system is spawned from its parent.
@@ -131,6 +132,10 @@ pub struct ParticleRendererSpec {
     pub length: f32,
     pub maxlength: f32,
     pub subdivision: u32,
+    /// `spritetrail`: shortest stretch at low speed.
+    pub minlength: f32,
+    /// `ropetrail`: points along each particle's trail.
+    pub segments: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -221,6 +226,8 @@ impl Default for ParticleRendererSpec {
             length: 1.0,
             maxlength: 10.0,
             subdivision: 0,
+            minlength: 0.0,
+            segments: 4,
         }
     }
 }
@@ -228,15 +235,24 @@ impl Default for ParticleRendererSpec {
 impl ParticleRendererSpec {
     pub fn from_json(v: &Value) -> Result<Self, ParticleSpecError> {
         let d = Self::default();
+        let name = v
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or(ParticleSpecError::MissingName("renderer"))?
+            .to_string();
+        // Wallpaper Engine's sprite trail stretches by `speed * 0.05` unless told otherwise.
+        let length = if name.eq_ignore_ascii_case("spritetrail") {
+            0.05
+        } else {
+            d.length
+        };
         Ok(Self {
-            name: v
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or(ParticleSpecError::MissingName("renderer"))?
-                .to_string(),
-            length: json_f32(v, "length", d.length),
+            name,
+            length: json_f32(v, "length", length),
             maxlength: json_f32(v, "maxlength", d.maxlength),
             subdivision: json_u32(v, "subdivision", d.subdivision),
+            minlength: json_f32(v, "minlength", d.minlength),
+            segments: json_u32(v, "segments", d.segments),
         })
     }
 }
@@ -257,9 +273,15 @@ impl ParticleControlPointSpec {
 
 impl ParticleFile {
     /// The compiled operator list, built once per file.
+    #[cfg(test)]
     pub(crate) fn operators(&self) -> std::sync::Arc<[Operator]> {
-        self.compiled_operators
-            .get_or_init(|| self.operator.iter().map(Operator::compile).collect())
+        self.compiled().operators.clone()
+    }
+
+    /// Everything parsed from JSON that the simulation needs, built once per file.
+    pub(crate) fn compiled(&self) -> std::sync::Arc<CompiledFile> {
+        self.compiled
+            .get_or_init(|| std::sync::Arc::new(CompiledFile::new(self)))
             .clone()
     }
 
@@ -301,7 +323,7 @@ impl ParticleFile {
                 .map(ParticleChildSpec::from_json)
                 .collect(),
             child_files: Vec::new(),
-            compiled_operators: std::sync::OnceLock::new(),
+            compiled: std::sync::OnceLock::new(),
         })
     }
 
@@ -361,6 +383,47 @@ pub struct SingleParticle {
     pub alive: bool,
     /// Unique within the system; child instances use it to find the particle they follow.
     pub id: u64,
+    /// Recent positions, newest first (`ropetrail` systems only).
+    pub trail: Option<Box<TrailPoints>>,
+}
+
+/// Most points kept per particle for a `ropetrail`.
+pub const MAX_TRAIL_POINTS: usize = 8;
+
+/// A particle's recent path, sampled every `length / segments` seconds.
+#[derive(Debug, Clone)]
+pub struct TrailPoints {
+    pub points: [Vec3; MAX_TRAIL_POINTS],
+    pub len: usize,
+    timer: f32,
+}
+
+impl TrailPoints {
+    fn new() -> Self {
+        Self {
+            points: [Vec3::ZERO; MAX_TRAIL_POINTS],
+            len: 0,
+            timer: 0.0,
+        }
+    }
+
+    fn advance(&mut self, position: Vec3, dt: f32, interval: f32, max_points: usize) {
+        self.timer += dt;
+        if self.timer < interval {
+            return;
+        }
+        self.timer = (self.timer - interval).min(interval);
+        let n = max_points.clamp(1, MAX_TRAIL_POINTS);
+        self.len = (self.len + 1).min(n);
+        self.points.copy_within(0..n - 1, 1);
+        self.points[0] = position;
+    }
+
+    pub(crate) fn offset(&mut self, by: Vec3) {
+        for p in &mut self.points[..self.len] {
+            *p += by;
+        }
+    }
 }
 
 /// Scene-object `instanceoverride` multipliers applied on top of the particle preset.
@@ -415,6 +478,13 @@ pub struct ParticleSystemInstance {
     pub(crate) next_id: u64,
     /// Distinguishes instances of one particle file (mixed into `randomframe`).
     pub(crate) instance_seed: u64,
+    /// Rotation of the system (a child's `angles`), applied to particles as they spawn.
+    pub(crate) rotation: glam::Quat,
+    /// Control-point velocities over the last step (`inheritcontrolpointvelocity`).
+    cp_velocity: [Vec3; 8],
+    cps_started: bool,
+    /// Next index of each sequence initializer (`mapsequence*`), by initializer index.
+    pub(crate) sequence: Vec<u32>,
     /// Layer-space positions of particles spawned / dead during the last step.
     pub(crate) spawn_events: Vec<Vec3>,
     pub(crate) death_events: Vec<Vec3>,
@@ -443,10 +513,11 @@ impl ParticleSystemInstance {
 
     pub fn new_unwarmed(spec: std::sync::Arc<ParticleFile>) -> Self {
         let max_count = spec.maxcount.clamp(1, 10_000) as usize;
+        let compiled = spec.compiled();
         let mut control_points = [Vec3::ZERO; 8];
-        for cp in &spec.controlpoint {
+        for (cp, offset) in spec.controlpoint.iter().zip(compiled.cp_offsets.iter()) {
             if cp.id < 8 {
-                control_points[cp.id] = parse_vec3_str(&cp.offset, Vec3::ZERO);
+                control_points[cp.id] = *offset;
             }
         }
         let inst = Self {
@@ -457,6 +528,10 @@ impl ParticleSystemInstance {
             emit_until: None,
             next_id: 0,
             instance_seed: 0,
+            rotation: glam::Quat::IDENTITY,
+            cp_velocity: [Vec3::ZERO; 8],
+            cps_started: false,
+            sequence: Vec::new(),
             spawn_events: Vec::new(),
             death_events: Vec::new(),
             groups: Vec::new(),
@@ -471,6 +546,7 @@ impl ParticleSystemInstance {
             spec,
         };
         let mut inst = inst;
+        inst.sequence = vec![0; compiled.initializers.len()];
         inst.groups = crate::particle_tree::ChildGroup::build(&inst.spec);
         inst
     }
@@ -524,18 +600,36 @@ impl ParticleSystemInstance {
         {
             self.emitting = false;
         }
+        let compiled = self.spec.compiled();
 
         // 1. Update cursor-bound control points
-        for cp in &self.spec.controlpoint {
+        let previous_cps = self.control_points;
+        for (cp, offset) in self
+            .spec
+            .controlpoint
+            .iter()
+            .zip(compiled.cp_offsets.iter())
+        {
             if cp.id < 8 && (cp.locktopointer || (cp.flags & 1) != 0) {
-                self.control_points[cp.id] =
-                    cursor_layer_pos + parse_vec3_str(&cp.offset, Vec3::ZERO);
+                self.control_points[cp.id] = cursor_layer_pos + *offset;
             }
         }
+        // The first step only places the points; it is not movement.
+        if self.cps_started {
+            for (v, (now, before)) in self
+                .cp_velocity
+                .iter_mut()
+                .zip(self.control_points.iter().zip(previous_cps.iter()))
+            {
+                *v = (*now - *before) / dt;
+            }
+        }
+        self.cps_started = true;
 
         // 2. Spawn new particles from emitters
         let max_count = self.max_count();
         let spec = self.spec.clone();
+        let trail = compiled.trail_interval();
         for (e_idx, emitter) in spec.emitter.iter().enumerate() {
             let mut to_spawn = 0usize;
             if !self.spawned_instantaneous && emitter.instantaneous > 0 {
@@ -553,10 +647,18 @@ impl ParticleSystemInstance {
                 if self.particles.len() >= max_count {
                     break;
                 }
-                let mut p = self.spawn_one_particle(emitter);
+                let mut p = self.spawn_one_particle(emitter, &compiled.emitters[e_idx], &compiled);
+                if self.rotation != glam::Quat::IDENTITY {
+                    p.position = self.rotation * p.position;
+                    p.initial_position = p.position;
+                    p.velocity = self.rotation * p.velocity;
+                }
                 if self.worldspace {
                     p.position += self.anchor;
                     p.initial_position += self.anchor;
+                }
+                if trail.is_some() {
+                    p.trail = Some(Box::new(TrailPoints::new()));
                 }
                 self.next_id += 1;
                 p.id = self.next_id;
@@ -571,7 +673,7 @@ impl ParticleSystemInstance {
         self.spawned_instantaneous = true;
 
         // 3. Run operators and integrate active particles
-        let operators = self.spec.operators();
+        let operators = &compiled.operators;
         let cps = self.control_points;
         let time = self.elapsed_time as f32;
 
@@ -589,8 +691,23 @@ impl ParticleSystemInstance {
             }
             let life_frac = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
 
+            // Fades, size and colour changes all scale the spawn values each step, so several
+            // of them (and the oscillators) combine instead of overwriting each other.
+            p.alpha = p.initial_alpha;
+            p.size = p.initial_size;
+            p.color = p.initial_color;
+            let ctx = OpContext {
+                dt,
+                life_frac,
+                time,
+                cps: &cps,
+                frame_start: p.position,
+            };
             for op in operators.iter() {
-                op.apply(p, dt, life_frac, time, &cps);
+                op.apply(p, &ctx);
+            }
+            if let (Some((interval, points)), Some(t)) = (trail, p.trail.as_deref_mut()) {
+                t.advance(p.position, dt, interval, points);
             }
             // A NaN / inf from a bad expression would corrupt the vertex buffer.
             p.position.is_finite()
@@ -602,33 +719,38 @@ impl ParticleSystemInstance {
         self.death_events = deaths;
     }
 
-    fn spawn_one_particle(&mut self, emitter: &ParticleEmitterSpec) -> SingleParticle {
+    fn spawn_one_particle(
+        &mut self,
+        emitter: &ParticleEmitterSpec,
+        shape: &EmitterShape,
+        compiled: &CompiledFile,
+    ) -> SingleParticle {
         let cp_pos = self
             .control_points
             .get(emitter.controlpoint)
             .copied()
             .unwrap_or(Vec3::ZERO);
-        let origin = cp_pos + parse_vec3_str(&emitter.origin, Vec3::ZERO);
-        let dirs = parse_vec3_str(&emitter.directions, Vec3::ONE);
+        let origin = cp_pos + shape.origin;
+        let dirs = shape.directions;
 
-        let pos = if emitter.name == "boxrandom" {
-            let dmax = parse_vec3_json(Some(&emitter.distancemax), Vec3::splat(100.0));
-            let rx = self.rand_range(-dmax.x, dmax.x);
-            let ry = self.rand_range(-dmax.y, dmax.y);
-            let rz = self.rand_range(-dmax.z, dmax.z);
-            origin + Vec3::new(rx * dirs.x, ry * dirs.y, rz * dirs.z)
-        } else {
-            let r_min = emitter.distancemin.as_f64().unwrap_or(0.0) as f32;
-            let r_max = emitter.distancemax.as_f64().unwrap_or(100.0) as f32;
-            let radius = self.rand_range(r_min, r_max);
-            let theta = self.rand_range(0.0, std::f32::consts::TAU);
-            let phi = self.rand_range(-1.0, 1.0).acos();
-            let dir = Vec3::new(
-                phi.sin() * theta.cos() * dirs.x,
-                phi.sin() * theta.sin() * dirs.y,
-                phi.cos() * dirs.z,
-            );
-            origin + dir * radius
+        let pos = match shape.kind {
+            EmitterKind::Box(dmax) => {
+                let rx = self.rand_range(-dmax.x, dmax.x);
+                let ry = self.rand_range(-dmax.y, dmax.y);
+                let rz = self.rand_range(-dmax.z, dmax.z);
+                origin + Vec3::new(rx * dirs.x, ry * dirs.y, rz * dirs.z)
+            }
+            EmitterKind::Sphere { min, max } => {
+                let radius = self.rand_range(min, max);
+                let theta = self.rand_range(0.0, std::f32::consts::TAU);
+                let phi = self.rand_range(-1.0, 1.0).acos();
+                let dir = Vec3::new(
+                    phi.sin() * theta.cos() * dirs.x,
+                    phi.sin() * theta.sin() * dirs.y,
+                    phi.cos() * dirs.z,
+                );
+                origin + dir * radius
+            }
         };
 
         let mut p = SingleParticle {
@@ -648,68 +770,11 @@ impl ParticleSystemInstance {
             noise_seed: self.rand01(),
             alive: true,
             id: 0,
+            trail: None,
         };
 
-        let spec = self.spec.clone();
-        for init in &spec.initializer {
-            let name = init.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            match name {
-                "lifetimerandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(5.0) as f32;
-                    p.lifetime = self.rand_range(min, max).max(0.05);
-                }
-                "sizerandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(10.0) as f32;
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(30.0) as f32;
-                    p.size = self.rand_range(min, max);
-                    p.initial_size = p.size;
-                }
-                "alpharandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                    p.alpha = self.rand_range(min, max);
-                    p.initial_alpha = p.alpha;
-                }
-                "colorrandom" => {
-                    let cmin = parse_vec3_json(init.get("min"), Vec3::ZERO) / 255.0;
-                    let cmax = parse_vec3_json(init.get("max"), Vec3::splat(255.0)) / 255.0;
-                    let t = self.rand01();
-                    p.color = cmin.lerp(cmax, t);
-                    p.initial_color = p.color;
-                }
-                "velocityrandom" => {
-                    let vmin = parse_vec3_json(init.get("min"), Vec3::splat(-20.0));
-                    let vmax = parse_vec3_json(init.get("max"), Vec3::splat(20.0));
-                    p.velocity = Vec3::new(
-                        self.rand_range(vmin.x, vmax.x),
-                        self.rand_range(vmin.y, vmax.y),
-                        self.rand_range(vmin.z, vmax.z),
-                    );
-                }
-                "rotationrandom" => {
-                    let rmin = parse_vec3_json(init.get("min"), Vec3::ZERO);
-                    let rmax = parse_vec3_json(
-                        init.get("max"),
-                        Vec3::new(0.0, 0.0, std::f32::consts::TAU),
-                    );
-                    p.rotation = Vec3::new(
-                        self.rand_range(rmin.x, rmax.x),
-                        self.rand_range(rmin.y, rmax.y),
-                        self.rand_range(rmin.z, rmax.z),
-                    );
-                }
-                "angularvelocityrandom" => {
-                    let amin = parse_vec3_json(init.get("min"), Vec3::ZERO);
-                    let amax = parse_vec3_json(init.get("max"), Vec3::new(0.0, 0.0, 1.0));
-                    p.angular_velocity = Vec3::new(
-                        self.rand_range(amin.x, amax.x),
-                        self.rand_range(amin.y, amax.y),
-                        self.rand_range(amin.z, amax.z),
-                    );
-                }
-                _ => {}
-            }
+        for (i, init) in compiled.initializers.iter().enumerate() {
+            self.apply_initializer(init, i, &mut p, origin, compiled.flat);
         }
 
         let ov = self.overrides;
@@ -722,6 +787,155 @@ impl ParticleSystemInstance {
         p.color *= ov.color * ov.brightness;
         p.initial_color *= ov.color * ov.brightness;
         p
+    }
+
+    /// Applies one initializer to a particle being spawned at `p.position` by an emitter centred
+    /// on `origin`. `flat` keeps generated directions in the XY plane (2D systems).
+    fn apply_initializer(
+        &mut self,
+        init: &Initializer,
+        index: usize,
+        p: &mut SingleParticle,
+        origin: Vec3,
+        flat: bool,
+    ) {
+        match *init {
+            Initializer::Lifetime { min, max } => {
+                p.lifetime = self.rand_range(min, max).max(0.05);
+            }
+            Initializer::Size { min, max } => {
+                p.size = self.rand_range(min, max);
+                p.initial_size = p.size;
+            }
+            Initializer::Alpha { min, max } => {
+                p.alpha = self.rand_range(min, max);
+                p.initial_alpha = p.alpha;
+            }
+            Initializer::Color { min, max } => {
+                let t = self.rand01();
+                p.color = min.lerp(max, t);
+                p.initial_color = p.color;
+            }
+            Initializer::Velocity { min, max } => {
+                p.velocity = self.rand_vec3(min, max);
+            }
+            Initializer::Rotation { min, max } => {
+                p.rotation = self.rand_vec3(min, max);
+            }
+            Initializer::AngularVelocity { min, max } => {
+                p.angular_velocity = self.rand_vec3(min, max);
+            }
+            Initializer::TurbulentVelocity {
+                speed,
+                scale,
+                offset,
+                forward,
+                right,
+                time_scale,
+                phase,
+            } => {
+                let speed = self.rand_range(speed.0, speed.1);
+                let phase = self.rand_range(phase.0, phase.1);
+                let time = self.elapsed_time as f32;
+                let dir = turbulent_direction(
+                    p.position, time, time_scale, phase, scale, offset, forward, right, flat,
+                );
+                p.velocity += dir * speed;
+            }
+            Initializer::SequenceBetween {
+                count,
+                start,
+                end,
+                bounds,
+                mirror,
+                arc,
+                size_reduction,
+            } => {
+                let k = self.next_in_sequence(index);
+                let t = lerp(
+                    bounds.0,
+                    bounds.1,
+                    sequence_fraction(k, count, mirror, true),
+                );
+                let a = self.control_points[start];
+                let b = self.control_points[end];
+                let mut point = a.lerp(b, t);
+                if let Some((amount, dir)) = arc {
+                    let line = b - a;
+                    // No direction given: bend sideways in the XY plane.
+                    let side = dir
+                        .or_else(|| Some(Vec3::new(-line.y, line.x, 0.0)))
+                        .map(Vec3::normalize_or_zero)
+                        .unwrap_or(Vec3::ZERO);
+                    point += side * (amount * line.length() * 0.5 * 4.0 * t * (1.0 - t));
+                }
+                p.position = point + (p.position - origin);
+                p.initial_position = p.position;
+                if size_reduction > 0.0 {
+                    let edge = (2.0 * t - 1.0).abs();
+                    p.size *= (1.0 - size_reduction * edge).max(0.0);
+                    p.initial_size = p.size;
+                }
+            }
+            Initializer::SequenceAround {
+                control_point,
+                count,
+                bounds,
+                mirror,
+                axis,
+                speed_min,
+                speed_max,
+            } => {
+                let k = self.next_in_sequence(index);
+                let t = lerp(
+                    bounds.0,
+                    bounds.1,
+                    sequence_fraction(k, count, mirror, false),
+                );
+                let angle = t * std::f32::consts::TAU;
+                let (u, v) = axis.any_orthonormal_pair();
+                let radial = u * angle.cos() + v * angle.sin();
+                let tangent = v * angle.cos() - u * angle.sin();
+                // The emitter's spawn distance becomes the circle's radius.
+                let radius = (p.position - origin).length();
+                p.position = self.control_points[control_point] + radial * radius;
+                p.initial_position = p.position;
+                let s = self.rand_vec3(speed_min, speed_max);
+                p.velocity = tangent * s.x + radial * s.y + axis * s.z;
+            }
+            Initializer::InheritControlPointVelocity {
+                control_point,
+                min,
+                max,
+            } => {
+                let share = self.rand_range(min, max);
+                p.velocity += self.cp_velocity[control_point] * share;
+            }
+            Initializer::Remap(ref remap) => {
+                let time = self.elapsed_time as f32;
+                remap.apply(p, time, &self.control_points, true);
+            }
+            Initializer::Other => {}
+        }
+    }
+
+    fn rand_vec3(&mut self, min: Vec3, max: Vec3) -> Vec3 {
+        Vec3::new(
+            self.rand_range(min.x, max.x),
+            self.rand_range(min.y, max.y),
+            self.rand_range(min.z, max.z),
+        )
+    }
+
+    fn next_in_sequence(&mut self, index: usize) -> u32 {
+        match self.sequence.get_mut(index) {
+            Some(k) => {
+                let now = *k;
+                *k = k.wrapping_add(1);
+                now
+            }
+            None => 0,
+        }
     }
 
     /// Emits 4 vertices (68 bytes each) and 6 indices per alive particle for `genericparticle.vert`.
@@ -818,6 +1032,716 @@ impl ParticleSystemInstance {
     }
 }
 
+/// Emitter placement parsed once from its JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EmitterShape {
+    origin: Vec3,
+    directions: Vec3,
+    kind: EmitterKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EmitterKind {
+    /// `boxrandom`: half extents.
+    Box(Vec3),
+    /// Any other emitter: a random point on a shell between the two radii.
+    Sphere { min: f32, max: f32 },
+}
+
+impl EmitterShape {
+    fn compile(e: &ParticleEmitterSpec) -> Self {
+        let kind = if e.name == "boxrandom" {
+            EmitterKind::Box(parse_vec3_json(Some(&e.distancemax), Vec3::splat(100.0)))
+        } else {
+            EmitterKind::Sphere {
+                min: e.distancemin.as_f64().unwrap_or(0.0) as f32,
+                max: e.distancemax.as_f64().unwrap_or(100.0) as f32,
+            }
+        };
+        Self {
+            origin: parse_vec3_str(&e.origin, Vec3::ZERO),
+            directions: parse_vec3_str(&e.directions, Vec3::ONE),
+            kind,
+        }
+    }
+}
+
+/// How a system draws its own particles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum DrawStyle {
+    Sprite,
+    /// Quads stretched along the velocity by `speed * length`, clamped to `min..max` sizes.
+    SpriteTrail {
+        length: f32,
+        min: f32,
+        max: f32,
+    },
+    Rope,
+    /// A ribbon along each particle's last `length` seconds of path, `points` samples long.
+    RopeTrail {
+        length: f32,
+        points: usize,
+    },
+}
+
+/// A particle file's JSON definitions in typed form, built once per file.
+#[derive(Debug)]
+pub(crate) struct CompiledFile {
+    pub(crate) operators: std::sync::Arc<[Operator]>,
+    pub(crate) initializers: Box<[Initializer]>,
+    pub(crate) emitters: Box<[EmitterShape]>,
+    /// Parsed `offset` of each `controlpoint` entry.
+    pub(crate) cp_offsets: Box<[Vec3]>,
+    pub(crate) draw: DrawStyle,
+    /// 2D system (`flags` bit 2 clear): generated directions stay in the XY plane.
+    pub(crate) flat: bool,
+}
+
+impl CompiledFile {
+    fn new(file: &ParticleFile) -> Self {
+        let draw = match file.renderer.first() {
+            Some(r) => match r.name.to_ascii_lowercase().as_str() {
+                "rope" => DrawStyle::Rope,
+                "ropetrail" => DrawStyle::RopeTrail {
+                    length: r.length,
+                    points: (r.segments as usize).clamp(1, MAX_TRAIL_POINTS),
+                },
+                "spritetrail" => DrawStyle::SpriteTrail {
+                    length: r.length,
+                    min: r.minlength,
+                    max: r.maxlength,
+                },
+                _ => DrawStyle::Sprite,
+            },
+            None => DrawStyle::Sprite,
+        };
+        Self {
+            operators: file.operator.iter().map(Operator::compile).collect(),
+            initializers: file.initializer.iter().map(Initializer::compile).collect(),
+            emitters: file.emitter.iter().map(EmitterShape::compile).collect(),
+            cp_offsets: file
+                .controlpoint
+                .iter()
+                .map(|cp| parse_vec3_str(&cp.offset, Vec3::ZERO))
+                .collect(),
+            draw,
+            flat: file.flags & 4 == 0,
+        }
+    }
+
+    /// Sampling interval and point count of a `ropetrail`.
+    pub(crate) fn trail_interval(&self) -> Option<(f32, usize)> {
+        match self.draw {
+            DrawStyle::RopeTrail { length, points } if length > 0.0 => {
+                Some((length / points as f32, points))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A particle initializer parsed once from its JSON object (defaults match Wallpaper
+/// Engine's where known).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Initializer {
+    Lifetime {
+        min: f32,
+        max: f32,
+    },
+    Size {
+        min: f32,
+        max: f32,
+    },
+    Alpha {
+        min: f32,
+        max: f32,
+    },
+    /// Colours in 0..1.
+    Color {
+        min: Vec3,
+        max: Vec3,
+    },
+    Velocity {
+        min: Vec3,
+        max: Vec3,
+    },
+    Rotation {
+        min: Vec3,
+        max: Vec3,
+    },
+    AngularVelocity {
+        min: Vec3,
+        max: Vec3,
+    },
+    /// A random speed along a noise direction whose angle from `forward` is scaled by `scale`
+    /// (`scale >= 1` allows any direction), turned by `offset` radians around `right`.
+    TurbulentVelocity {
+        speed: (f32, f32),
+        scale: f32,
+        offset: f32,
+        forward: Vec3,
+        right: Vec3,
+        time_scale: f32,
+        phase: (f32, f32),
+    },
+    /// Spawns in sequence along the line between two control points.
+    SequenceBetween {
+        count: u32,
+        start: usize,
+        end: usize,
+        bounds: (f32, f32),
+        mirror: bool,
+        /// Bulge relative to the line length, and its direction (`None`: sideways).
+        arc: Option<(f32, Option<Vec3>)>,
+        size_reduction: f32,
+    },
+    /// Spawns in sequence around a circle on a control point. Speed `x` runs along the
+    /// circle, `y` outwards and `z` along `axis`.
+    SequenceAround {
+        control_point: usize,
+        count: u32,
+        bounds: (f32, f32),
+        mirror: bool,
+        axis: Vec3,
+        speed_min: Vec3,
+        speed_max: Vec3,
+    },
+    InheritControlPointVelocity {
+        control_point: usize,
+        min: f32,
+        max: f32,
+    },
+    Remap(Box<Remap>),
+    /// Unknown initializer: ignored.
+    Other,
+}
+
+impl Initializer {
+    pub(crate) fn compile(init: &Value) -> Self {
+        let num = |key: &str, default: f32| json_f32(init, key, default);
+        let vec3 = |key: &str, default: Vec3| parse_vec3_json(init.get(key), default);
+        let cp = |key: &str, default: usize| (json_u32(init, key, default as u32) as usize).min(7);
+        match init.get("name").and_then(Value::as_str).unwrap_or("") {
+            "lifetimerandom" => Self::Lifetime {
+                min: num("min", 1.0),
+                max: num("max", 5.0),
+            },
+            "sizerandom" => Self::Size {
+                min: num("min", 10.0),
+                max: num("max", 30.0),
+            },
+            "alpharandom" => Self::Alpha {
+                min: num("min", 0.5),
+                max: num("max", 1.0),
+            },
+            "colorrandom" => Self::Color {
+                min: vec3("min", Vec3::ZERO) / 255.0,
+                max: vec3("max", Vec3::splat(255.0)) / 255.0,
+            },
+            "velocityrandom" => Self::Velocity {
+                min: vec3("min", Vec3::splat(-20.0)),
+                max: vec3("max", Vec3::splat(20.0)),
+            },
+            "rotationrandom" => Self::Rotation {
+                min: vec3("min", Vec3::ZERO),
+                max: vec3("max", Vec3::new(0.0, 0.0, std::f32::consts::TAU)),
+            },
+            "angularvelocityrandom" => Self::AngularVelocity {
+                min: vec3("min", Vec3::ZERO),
+                max: vec3("max", Vec3::new(0.0, 0.0, 1.0)),
+            },
+            "turbulentvelocityrandom" => Self::TurbulentVelocity {
+                speed: (num("speedmin", 100.0), num("speedmax", 250.0)),
+                scale: num("scale", 1.0),
+                offset: num("offset", 0.0),
+                forward: vec3("forward", Vec3::Y).normalize_or(Vec3::Y),
+                right: vec3("right", Vec3::Z).normalize_or(Vec3::Z),
+                time_scale: num("timescale", 1.0),
+                phase: (num("phasemin", 0.0), num("phasemax", 0.1)),
+            },
+            "mapsequencebetweencontrolpoints" => {
+                let arc_amount = num("arcamount", 0.0);
+                let arc_dir = init
+                    .get("arcdirection")
+                    .map(|v| parse_vec3_json(Some(v), Vec3::ZERO))
+                    .filter(|d| *d != Vec3::ZERO);
+                Self::SequenceBetween {
+                    count: json_u32(init, "count", 1).max(1),
+                    start: cp("controlpointstart", 0),
+                    end: cp("controlpointend", 1),
+                    bounds: bounds(init),
+                    mirror: mirror(init),
+                    arc: (arc_amount != 0.0).then_some((arc_amount, arc_dir)),
+                    size_reduction: num("sizereductionamount", 0.0).clamp(0.0, 1.0),
+                }
+            }
+            "mapsequencearoundcontrolpoint" => Self::SequenceAround {
+                control_point: cp("controlpoint", 0),
+                count: json_u32(init, "count", 1).max(1),
+                bounds: bounds(init),
+                mirror: mirror(init),
+                axis: vec3("axis", Vec3::Z).normalize_or(Vec3::Z),
+                speed_min: vec3("speedmin", Vec3::ZERO),
+                speed_max: vec3("speedmax", Vec3::splat(100.0)),
+            },
+            "inheritcontrolpointvelocity" => Self::InheritControlPointVelocity {
+                control_point: cp("controlpoint", 0),
+                min: num("min", num("speedmin", 1.0)),
+                max: num("max", num("speedmax", 1.0)),
+            },
+            "remapinitialvalue" => Remap::compile(init)
+                .map(|r| Self::Remap(Box::new(r)))
+                .unwrap_or(Self::Other),
+            _ => Self::Other,
+        }
+    }
+}
+
+/// `bounds` of a sequence initializer: the used part of the line or circle, 0..1.
+fn bounds(v: &Value) -> (f32, f32) {
+    let b = parse_vec3_json(v.get("bounds"), Vec3::new(0.0, 1.0, 0.0));
+    (b.x, b.y)
+}
+
+/// Sequence initializers run back and forth instead of restarting.
+fn mirror(v: &Value) -> bool {
+    v.get("mirror").and_then(Value::as_bool).unwrap_or(false)
+        || ["limitbehavior", "behavior"].iter().any(|k| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("mirror"))
+        })
+}
+
+/// Position `k` of a sequence of `count` steps as 0..1. A `closed` sequence (a line) reaches
+/// both ends; an open one (a circle) stops one step short of where it started.
+fn sequence_fraction(k: u32, count: u32, mirror: bool, closed: bool) -> f32 {
+    if count <= 1 {
+        return 0.0;
+    }
+    if mirror {
+        let period = 2 * (count - 1);
+        let i = k % period;
+        let j = if i < count { i } else { period - i };
+        return j as f32 / (count - 1) as f32;
+    }
+    let i = k % count;
+    if closed {
+        i as f32 / (count - 1) as f32
+    } else {
+        i as f32 / count as f32
+    }
+}
+
+/// Direction for `turbulentvelocityrandom`: a smooth noise field sampled at the spawn point.
+#[allow(clippy::too_many_arguments)]
+fn turbulent_direction(
+    position: Vec3,
+    time: f32,
+    time_scale: f32,
+    phase: f32,
+    scale: f32,
+    offset: f32,
+    forward: Vec3,
+    right: Vec3,
+    flat: bool,
+) -> Vec3 {
+    let t = wrap_turbulence_time(time_scale, time) + phase;
+    let q = position * 0.01 + Vec3::new(t, t * 0.7, t * 1.3);
+    let mut dir = noise_field(q);
+    if flat {
+        dir.z = 0.0;
+    }
+    dir = dir.normalize_or(forward);
+    // `scale` 0 keeps to `forward`, 1 and above allow every direction; in between the angle
+    // from `forward` shrinks (a cone of `scale * pi`, still spread across it).
+    if scale < 1.0 {
+        let angle = dir.dot(forward).clamp(-1.0, 1.0).acos() * scale.max(0.0);
+        let side = (dir - forward * dir.dot(forward)).normalize_or_zero();
+        dir = forward * angle.cos() + side * angle.sin();
+    }
+    if offset != 0.0 {
+        dir = glam::Quat::from_axis_angle(right, offset) * dir;
+    }
+    if flat {
+        dir.z = 0.0;
+    }
+    dir.normalize_or(forward)
+}
+
+/// A cheap smooth vector field (not divergence free, which a spawn direction does not need).
+fn noise_field(q: Vec3) -> Vec3 {
+    Vec3::new(
+        (q.y * 1.31 + (q.z * 0.73).sin() * 2.0).sin() + (q.z * 1.7 + 1.3).cos(),
+        (q.z * 1.13 + (q.x * 0.91).sin() * 2.0).sin() + (q.x * 1.5 + 2.1).cos(),
+        (q.x * 1.27 + (q.y * 0.67).sin() * 2.0).sin() + (q.y * 1.9 + 0.7).cos(),
+    )
+}
+
+/// What `remapvalue` / `remapinitialvalue` read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RemapInput {
+    /// Seconds since the system started.
+    SystemTime,
+    /// Particle age as a fraction of its lifetime.
+    LifetimeFraction,
+    /// Particle lifetime in seconds.
+    Lifetime,
+    /// Particle age in seconds.
+    Age,
+    DistanceToControlPoint,
+    Speed,
+    Velocity,
+    Position,
+    Size,
+    Alpha,
+    /// A stable random value per particle.
+    Random,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RemapOutput {
+    Size,
+    Alpha,
+    Lifetime,
+    Velocity,
+    Color,
+    Rotation,
+    AngularVelocity,
+    Position,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RemapOp {
+    Assign,
+    Multiply,
+    Add,
+    Subtract,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RemapTransform {
+    None,
+    Sine,
+    Square,
+    Saw,
+    Triangle,
+    Noise,
+    Fbm,
+}
+
+/// Maps a particle or system value from an input range onto a particle property.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Remap {
+    input: RemapInput,
+    /// How a vector input becomes one number: 0..=2 an axis, 3 sum, 4 average, 5 max, 6 min.
+    input_component: u8,
+    output: RemapOutput,
+    /// Axis written of a vector output (`None`: all).
+    output_component: Option<usize>,
+    input_range: (f32, f32),
+    output_range: (f32, f32),
+    clamp_input: bool,
+    clamp_output: bool,
+    op: RemapOp,
+    transform: RemapTransform,
+    transform_scale: f32,
+    octaves: u32,
+    control_point: usize,
+}
+
+impl Remap {
+    /// `None` when the input or output is not one this renderer knows.
+    fn compile(v: &Value) -> Option<Self> {
+        let key = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase().replace(['_', ' '], ""))
+        };
+        let flag = |k: &str| match v.get(k) {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => *n != 0.0,
+            _ => false,
+        };
+        let input = match key("input")?.as_str() {
+            "particlesystemtime" | "systemtime" | "time" | "runtime" => RemapInput::SystemTime,
+            "particlelifetime" | "lifetimefraction" | "normalizedlifetime" | "lifetimepos" => {
+                RemapInput::LifetimeFraction
+            }
+            "lifetime" => RemapInput::Lifetime,
+            "age" | "particleage" => RemapInput::Age,
+            "distancetocontrolpoint" | "controlpointdistance" => RemapInput::DistanceToControlPoint,
+            "speed" => RemapInput::Speed,
+            "velocity" => RemapInput::Velocity,
+            "position" => RemapInput::Position,
+            "size" => RemapInput::Size,
+            "alpha" | "opacity" => RemapInput::Alpha,
+            "random" => RemapInput::Random,
+            _ => return None,
+        };
+        let output = match key("output")?.as_str() {
+            "size" => RemapOutput::Size,
+            "alpha" | "opacity" => RemapOutput::Alpha,
+            "lifetime" => RemapOutput::Lifetime,
+            "velocity" => RemapOutput::Velocity,
+            "color" | "colour" => RemapOutput::Color,
+            "rotation" => RemapOutput::Rotation,
+            "angularvelocity" => RemapOutput::AngularVelocity,
+            "position" => RemapOutput::Position,
+            _ => return None,
+        };
+        let input_component = match key("inputcomponent").as_deref() {
+            Some("y") => 1,
+            Some("z") => 2,
+            Some("sum") => 3,
+            Some("average") => 4,
+            Some("max") => 5,
+            Some("min") => 6,
+            _ => 0,
+        };
+        let output_component = match key("outputcomponent").as_deref() {
+            Some("x") => Some(0),
+            Some("y") => Some(1),
+            Some("z") => Some(2),
+            _ => None,
+        };
+        let op = match v.get("operation") {
+            Some(Value::Number(n)) => match *n as i64 {
+                1 => RemapOp::Multiply,
+                2 => RemapOp::Add,
+                3 => RemapOp::Subtract,
+                _ => RemapOp::Assign,
+            },
+            _ => match key("operation").as_deref() {
+                Some("multiply" | "mul") => RemapOp::Multiply,
+                Some("add") => RemapOp::Add,
+                Some("subtract" | "sub") => RemapOp::Subtract,
+                _ => RemapOp::Assign,
+            },
+        };
+        const TRANSFORMS: [RemapTransform; 7] = [
+            RemapTransform::None,
+            RemapTransform::Sine,
+            RemapTransform::Square,
+            RemapTransform::Saw,
+            RemapTransform::Triangle,
+            RemapTransform::Noise,
+            RemapTransform::Fbm,
+        ];
+        let transform = match v.get("transformfunction") {
+            Some(Value::Number(n)) => TRANSFORMS
+                .get(*n as usize)
+                .copied()
+                .unwrap_or(RemapTransform::None),
+            _ => match key("transformfunction") {
+                Some(s) if s.contains("fbm") || s.contains("organic") => RemapTransform::Fbm,
+                Some(s) if s.contains("noise") || s.contains("simplex") => RemapTransform::Noise,
+                Some(s) if s.contains("sin") => RemapTransform::Sine,
+                Some(s) if s.contains("square") => RemapTransform::Square,
+                Some(s) if s.contains("saw") => RemapTransform::Saw,
+                Some(s) if s.contains("triangle") => RemapTransform::Triangle,
+                _ => RemapTransform::None,
+            },
+        };
+        Some(Self {
+            input,
+            input_component,
+            output,
+            output_component,
+            input_range: (
+                json_f32(v, "inputrangemin", 0.0),
+                json_f32(v, "inputrangemax", 1.0),
+            ),
+            output_range: (
+                json_f32(v, "outputrangemin", 0.0),
+                json_f32(v, "outputrangemax", 1.0),
+            ),
+            clamp_input: flag("clampinput"),
+            clamp_output: flag("clampoutput"),
+            op,
+            transform,
+            transform_scale: json_f32(v, "transforminputscale", 1.0),
+            octaves: json_u32(v, "transformoctaves", 3).clamp(1, 8),
+            control_point: (json_u32(v, "controlpoint", 0) as usize).min(7),
+        })
+    }
+
+    fn read(&self, p: &SingleParticle, time: f32, cps: &[Vec3; 8]) -> f32 {
+        let vector = |v: Vec3| match self.input_component {
+            0 => v.x,
+            1 => v.y,
+            2 => v.z,
+            3 => v.x + v.y + v.z,
+            4 => (v.x + v.y + v.z) / 3.0,
+            5 => v.max_element(),
+            _ => v.min_element(),
+        };
+        match self.input {
+            RemapInput::SystemTime => time,
+            RemapInput::LifetimeFraction => p.age / p.lifetime.max(0.0001),
+            RemapInput::Lifetime => p.lifetime,
+            RemapInput::Age => p.age,
+            RemapInput::DistanceToControlPoint => p.position.distance(cps[self.control_point]),
+            RemapInput::Speed => p.velocity.length(),
+            RemapInput::Velocity => vector(p.velocity),
+            RemapInput::Position => vector(p.position),
+            RemapInput::Size => p.size,
+            RemapInput::Alpha => p.alpha,
+            RemapInput::Random => seeded(p.noise_seed, 31.0),
+        }
+    }
+
+    /// The output-range value for a particle.
+    fn value(&self, p: &SingleParticle, time: f32, cps: &[Vec3; 8]) -> f32 {
+        let (lo, hi) = self.input_range;
+        let span = hi - lo;
+        let mut x = if span.abs() > 1e-6 {
+            (self.read(p, time, cps) - lo) / span
+        } else {
+            0.0
+        };
+        if self.clamp_input {
+            x = x.clamp(0.0, 1.0);
+        }
+        let k = x * self.transform_scale;
+        let y = match self.transform {
+            RemapTransform::None => x,
+            // `transforminputscale` 2 fits one whole wave into the input range.
+            RemapTransform::Sine => 0.5 - 0.5 * (k * std::f32::consts::PI).cos(),
+            RemapTransform::Square => {
+                if (k * 0.5).rem_euclid(1.0) < 0.5 {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+            RemapTransform::Saw => (k * 0.5).rem_euclid(1.0),
+            RemapTransform::Triangle => 1.0 - (1.0 - 2.0 * (k * 0.5).rem_euclid(1.0)).abs(),
+            RemapTransform::Noise => value_noise(k * 4.0),
+            RemapTransform::Fbm => {
+                let (mut sum, mut amp, mut freq, mut norm) = (0.0, 1.0, 4.0, 0.0);
+                for _ in 0..self.octaves {
+                    sum += value_noise(k * freq) * amp;
+                    norm += amp;
+                    amp *= 0.5;
+                    freq *= 2.0;
+                }
+                sum / norm
+            }
+        };
+        let (a, b) = self.output_range;
+        lerp(a, b, y)
+    }
+
+    /// Writes the remapped value into the particle. `initial` also sets the spawn values that
+    /// the per-step operators start from.
+    fn apply(&self, p: &mut SingleParticle, time: f32, cps: &[Vec3; 8], initial: bool) {
+        let v = self.value(p, time, cps);
+        let (a, b) = self.output_range;
+        let op = self.op;
+        let clamp = |x: f32| {
+            if self.clamp_output {
+                x.clamp(a.min(b), a.max(b))
+            } else {
+                x
+            }
+        };
+        let combine = |cur: f32| {
+            clamp(match op {
+                RemapOp::Assign => v,
+                RemapOp::Multiply => cur * v,
+                RemapOp::Add => cur + v,
+                RemapOp::Subtract => cur - v,
+            })
+        };
+        let combine3 = |cur: Vec3| match self.output_component {
+            Some(i) => {
+                let mut out = cur;
+                out[i] = combine(cur[i]);
+                out
+            }
+            None => Vec3::new(combine(cur.x), combine(cur.y), combine(cur.z)),
+        };
+        match self.output {
+            RemapOutput::Size => {
+                p.size = combine(p.size);
+                if initial {
+                    p.initial_size = p.size;
+                }
+            }
+            RemapOutput::Alpha => {
+                p.alpha = combine(p.alpha);
+                if initial {
+                    p.initial_alpha = p.alpha;
+                }
+            }
+            RemapOutput::Color => {
+                p.color = combine3(p.color);
+                if initial {
+                    p.initial_color = p.color;
+                }
+            }
+            RemapOutput::Lifetime => p.lifetime = combine(p.lifetime).max(0.05),
+            RemapOutput::Velocity => p.velocity = combine3(p.velocity),
+            RemapOutput::Rotation => p.rotation = combine3(p.rotation),
+            RemapOutput::AngularVelocity => p.angular_velocity = combine3(p.angular_velocity),
+            RemapOutput::Position => p.position = combine3(p.position),
+        }
+    }
+}
+
+/// Smooth 1D value noise in 0..1.
+fn value_noise(x: f32) -> f32 {
+    let hash = |i: f32| ((i * 127.1).sin() * 43_758.547).fract().abs();
+    let i = x.floor();
+    let f = x - i;
+    let s = f * f * (3.0 - 2.0 * f);
+    lerp(hash(i), hash(i + 1.0), s)
+}
+
+/// What an operator sees besides the particle.
+pub(crate) struct OpContext<'a> {
+    pub dt: f32,
+    /// Normalized particle age.
+    pub life_frac: f32,
+    /// System clock.
+    pub time: f32,
+    pub cps: &'a [Vec3; 8],
+    /// Particle position before this step's operators ran.
+    pub frame_start: Vec3,
+}
+
+/// Per-particle oscillation ranges (each particle picks its own values inside them).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Oscillation {
+    frequency: (f32, f32),
+    scale: (f32, f32),
+    phase: (f32, f32),
+}
+
+impl Oscillation {
+    fn compile(op: &Value, frequency_max: f32, scale: (f32, f32)) -> Self {
+        let num = |key: &str, default: f32| json_f32(op, key, default);
+        Self {
+            frequency: (num("frequencymin", 0.0), num("frequencymax", frequency_max)),
+            scale: (num("scalemin", scale.0), num("scalemax", scale.1)),
+            phase: (num("phasemin", 0.0), num("phasemax", std::f32::consts::TAU)),
+        }
+    }
+
+    /// `scalemin..scalemax` swept by a cosine of the particle's own frequency and phase.
+    fn multiplier(&self, p: &SingleParticle, key: f32) -> f32 {
+        let w = lerp(
+            self.frequency.0,
+            self.frequency.1,
+            seeded(p.noise_seed, key),
+        );
+        let ph = lerp(self.phase.0, self.phase.1, seeded(p.noise_seed, key + 1.0));
+        let wave = ((w * p.age + ph).cos() + 1.0) * 0.5;
+        lerp(self.scale.0, self.scale.1, wave)
+    }
+}
+
 /// A particle operator parsed once from its JSON object (defaults match Wallpaper Engine's).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Operator {
@@ -839,6 +1763,12 @@ pub(crate) enum Operator {
         start_value: f32,
         end_value: f32,
     },
+    AlphaChange {
+        start: f32,
+        end: f32,
+        start_value: f32,
+        end_value: f32,
+    },
     ColorChange {
         start: f32,
         end: f32,
@@ -853,6 +1783,8 @@ pub(crate) enum Operator {
         phase: (f32, f32),
         mask: Vec3,
     },
+    OscillateAlpha(Oscillation),
+    OscillateSize(Oscillation),
     /// Noise force of strength `speed` (the middle of `speedmin..speedmax`).
     Turbulence {
         speed: f32,
@@ -876,19 +1808,35 @@ pub(crate) enum Operator {
         scale: f32,
         threshold: f32,
     },
+    CapVelocity {
+        max_speed: f32,
+    },
+    /// Pulls particles onto a sphere of radius `distance` around a control point; `strength`
+    /// 1 holds them on it exactly.
+    MaintainDistance {
+        control_point: usize,
+        distance: f32,
+        strength: f32,
+    },
+    /// Scales each step's movement by `1 - reduction`, `reduction` going from the inner value
+    /// at `inner` to the outer value at `outer`; no effect beyond `outer`.
+    ReduceMovement {
+        control_point: usize,
+        inner: f32,
+        outer: f32,
+        reduction_inner: f32,
+        reduction_outer: f32,
+    },
+    Remap(Box<Remap>),
     /// Unknown operator: ignored.
     Other,
 }
 
 impl Operator {
     pub(crate) fn compile(op: &Value) -> Self {
-        let num = |key: &str, default: f32| {
-            op.get(key)
-                .and_then(|v| v.as_f64())
-                .map_or(default, |n| n as f32)
-        };
+        let num = |key: &str, default: f32| json_f32(op, key, default);
         let vec3 = |key: &str, default: Vec3| parse_vec3_json(op.get(key), default);
-        let index = |key: &str| op.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let index = |key: &str| (op.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as usize).min(7);
         match op.get("name").and_then(|v| v.as_str()).unwrap_or("") {
             "movement" => Self::Movement {
                 gravity: vec3("gravity", Vec3::ZERO),
@@ -910,6 +1858,12 @@ impl Operator {
                 start_value: num("startvalue", 1.0),
                 end_value: num("endvalue", 0.0),
             },
+            "alphachange" => Self::AlphaChange {
+                start: num("starttime", 0.0),
+                end: num("endtime", 1.0),
+                start_value: num("startvalue", 1.0),
+                end_value: num("endvalue", 0.0),
+            },
             "colorchange" => Self::ColorChange {
                 start: num("starttime", 0.0),
                 end: num("endtime", 1.0),
@@ -922,6 +1876,8 @@ impl Operator {
                 phase: (num("phasemin", 0.0), num("phasemax", std::f32::consts::TAU)),
                 mask: vec3("mask", Vec3::new(1.0, 1.0, 0.0)),
             },
+            "oscillatealpha" => Self::OscillateAlpha(Oscillation::compile(op, 10.0, (0.0, 1.0))),
+            "oscillatesize" => Self::OscillateSize(Oscillation::compile(op, 10.0, (0.8, 1.2))),
             "turbulence" => {
                 let max = num("speedmax", 50.0);
                 let min = num("speedmin", max);
@@ -948,24 +1904,43 @@ impl Operator {
                 scale: num("scale", 200.0),
                 threshold: num("threshold", 512.0),
             },
+            "capvelocity" => Self::CapVelocity {
+                max_speed: num("maxspeed", 100.0).max(0.0),
+            },
+            "maintaindistancetocontrolpoint" => Self::MaintainDistance {
+                control_point: index("controlpoint"),
+                distance: num("distance", 100.0),
+                strength: num("variablestrength", 1.0).clamp(0.0, 1.0),
+            },
+            "reducemovementnearcontrolpoint" => Self::ReduceMovement {
+                control_point: index("controlpoint"),
+                inner: num("distanceinner", 100.0),
+                outer: num("distanceouter", 500.0),
+                reduction_inner: num("reductioninner", 1.0),
+                reduction_outer: num("reductionouter", 0.0),
+            },
+            "remapvalue" => Remap::compile(op)
+                .map(|r| Self::Remap(Box::new(r)))
+                .unwrap_or(Self::Other),
             _ => Self::Other,
         }
     }
 
-    /// Advances one particle by `dt` (`life_frac` is its normalized age, `time` the system clock).
-    fn apply(&self, p: &mut SingleParticle, dt: f32, life_frac: f32, time: f32, cps: &[Vec3; 8]) {
-        match *self {
+    /// Advances one particle by one step.
+    fn apply(&self, p: &mut SingleParticle, ctx: &OpContext) {
+        let (dt, life_frac, time, cps) = (ctx.dt, ctx.life_frac, ctx.time, ctx.cps);
+        match self {
             Self::Movement { gravity, drag } => {
-                p.velocity += gravity * dt;
+                p.velocity += *gravity * dt;
                 p.velocity *= (1.0 - drag * dt).max(0.0);
                 p.position += p.velocity * dt;
             }
             Self::AngularMovement { drag, force } => {
-                p.angular_velocity += force * dt;
+                p.angular_velocity += *force * dt;
                 p.angular_velocity *= (1.0 - drag * dt).max(0.0);
                 p.rotation += p.angular_velocity * dt;
             }
-            Self::AlphaFade { fade_in, fade_out } => {
+            &Self::AlphaFade { fade_in, fade_out } => {
                 let factor = if life_frac < fade_in && fade_in > 0.0 {
                     life_frac / fade_in
                 } else if life_frac > fade_out && fade_out < 1.0 {
@@ -973,27 +1948,34 @@ impl Operator {
                 } else {
                     1.0
                 };
-                p.alpha = p.initial_alpha * factor.clamp(0.0, 1.0);
+                p.alpha *= factor.clamp(0.0, 1.0);
             }
-            Self::SizeChange {
+            &Self::SizeChange {
+                start,
+                end,
+                start_value,
+                end_value,
+            } => {
+                p.size *= fade_value(life_frac, start, end, start_value, end_value);
+            }
+            &Self::AlphaChange {
+                start,
+                end,
+                start_value,
+                end_value,
+            } => {
+                p.alpha *= fade_value(life_frac, start, end, start_value, end_value);
+            }
+            &Self::ColorChange {
                 start,
                 end,
                 start_value,
                 end_value,
             } => {
                 let t = ((life_frac - start) / (end - start).max(0.0001)).clamp(0.0, 1.0);
-                p.size = p.initial_size * (start_value + (end_value - start_value) * t);
+                p.color *= start_value.lerp(end_value, t);
             }
-            Self::ColorChange {
-                start,
-                end,
-                start_value,
-                end_value,
-            } => {
-                let t = ((life_frac - start) / (end - start).max(0.0001)).clamp(0.0, 1.0);
-                p.color = p.initial_color * start_value.lerp(end_value, t);
-            }
-            Self::OscillatePosition {
+            &Self::OscillatePosition {
                 frequency,
                 scale,
                 phase,
@@ -1010,7 +1992,9 @@ impl Operator {
                 }
                 p.position += delta * mask;
             }
-            Self::Turbulence {
+            Self::OscillateAlpha(o) => p.alpha *= o.multiplier(p, 11.0),
+            Self::OscillateSize(o) => p.size *= o.multiplier(p, 13.0),
+            &Self::Turbulence {
                 speed,
                 scale,
                 time_scale,
@@ -1024,7 +2008,7 @@ impl Operator {
                 let dir = Vec3::new(nx, ny, 0.0).normalize_or_zero();
                 p.velocity += dir * mask * speed * dt;
             }
-            Self::Vortex {
+            &Self::Vortex {
                 control_point,
                 offset,
                 axis,
@@ -1033,7 +2017,7 @@ impl Operator {
                 speed_inner,
                 speed_outer,
             } => {
-                let center = cps.get(control_point).copied().unwrap_or(Vec3::ZERO) + offset;
+                let center = cps[control_point] + offset;
                 let r_vec = p.position - center;
                 let dist = r_vec.length().max(0.001);
                 let t = ((dist - inner) / (outer - inner).max(0.001)).clamp(0.0, 1.0);
@@ -1041,13 +2025,13 @@ impl Operator {
                 let tangent = axis.cross(r_vec / dist).normalize_or_zero();
                 p.velocity += tangent * speed * dt;
             }
-            Self::ControlPointAttract {
+            &Self::ControlPointAttract {
                 control_point,
                 origin,
                 scale,
                 threshold,
             } => {
-                let center = cps.get(control_point).copied().unwrap_or(Vec3::ZERO) + origin;
+                let center = cps[control_point] + origin;
                 let to_cp = center - p.position;
                 let dist = to_cp.length();
                 if dist > 0.001 && dist < threshold {
@@ -1055,9 +2039,44 @@ impl Operator {
                     p.velocity += (to_cp / dist) * scale * falloff * dt;
                 }
             }
+            &Self::CapVelocity { max_speed } => {
+                p.velocity = p.velocity.clamp_length_max(max_speed);
+            }
+            &Self::MaintainDistance {
+                control_point,
+                distance,
+                strength,
+            } => {
+                let center = cps[control_point];
+                let dir = (p.position - center).normalize_or(Vec3::X);
+                // Frame-rate independent pull: `strength` of the gap per 1/60 s.
+                let k = 1.0 - (1.0 - strength).powf(dt * 60.0);
+                p.position = p.position.lerp(center + dir * distance, k);
+            }
+            &Self::ReduceMovement {
+                control_point,
+                inner,
+                outer,
+                reduction_inner,
+                reduction_outer,
+            } => {
+                let dist = p.position.distance(cps[control_point]);
+                if dist < outer {
+                    let t = ((dist - inner) / (outer - inner).max(0.001)).clamp(0.0, 1.0);
+                    let keep = (1.0 - lerp(reduction_inner, reduction_outer, t)).max(0.0);
+                    p.position = ctx.frame_start + (p.position - ctx.frame_start) * keep;
+                }
+            }
+            Self::Remap(r) => r.apply(p, time, cps, false),
             Self::Other => {}
         }
     }
+}
+
+/// `start_value` before `start`, `end_value` after `end`, linear in between.
+fn fade_value(life: f32, start: f32, end: f32, start_value: f32, end_value: f32) -> f32 {
+    let t = ((life - start) / (end - start).max(0.0001)).clamp(0.0, 1.0);
+    lerp(start_value, end_value, t)
 }
 
 pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
@@ -1165,7 +2184,24 @@ mod override_tests {
             noise_seed: 0.0,
             alive: true,
             id: 1,
+            trail: None,
         }
+    }
+
+    /// Runs one operator step the way `step` does: spawn values first, then the operator.
+    fn run(op: &Operator, p: &mut SingleParticle, dt: f32, life_frac: f32) {
+        p.alpha = p.initial_alpha;
+        p.size = p.initial_size;
+        p.color = p.initial_color;
+        let cps = [Vec3::ZERO; 8];
+        let ctx = OpContext {
+            dt,
+            life_frac,
+            time: 0.0,
+            cps: &cps,
+            frame_start: p.position,
+        };
+        op.apply(p, &ctx);
     }
 
     fn compile(json: &str) -> Operator {
@@ -1194,21 +2230,20 @@ mod override_tests {
 
     #[test]
     fn compiled_operators_move_and_fade_a_particle() {
-        let cps = [Vec3::ZERO; 8];
         let mut p = particle();
         let gravity = compile(r#"{"name":"movement","gravity":"0 -10 0"}"#);
-        gravity.apply(&mut p, 0.5, 0.0, 0.0, &cps);
+        run(&gravity, &mut p, 0.5, 0.0);
         assert_eq!(p.velocity, Vec3::new(0.0, -5.0, 0.0));
         assert_eq!(p.position, Vec3::new(0.0, -2.5, 0.0));
 
         let fade = compile(r#"{"name":"alphafade","fadeintime":0.5,"fadeouttime":0.5}"#);
-        fade.apply(&mut p, 0.0, 0.25, 0.0, &cps);
+        run(&fade, &mut p, 0.0, 0.25);
         assert!((p.alpha - 0.5).abs() < 1e-6);
-        fade.apply(&mut p, 0.0, 0.75, 0.0, &cps);
+        run(&fade, &mut p, 0.0, 0.75);
         assert!((p.alpha - 0.5).abs() < 1e-6);
 
         let size = compile(r#"{"name":"sizechange","startvalue":1,"endvalue":0}"#);
-        size.apply(&mut p, 0.0, 0.5, 0.0, &cps);
+        run(&size, &mut p, 0.0, 0.5);
         assert!((p.size - 5.0).abs() < 1e-6);
     }
 
@@ -1239,5 +2274,333 @@ mod round13_tests {
         assert_eq!(wrap_turbulence_time(0.0, 5.0), 0.0);
         assert_eq!(wrap_turbulence_time(-1.5, 3.0), -4.5);
         assert_eq!(wrap_turbulence_time(1.0, f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod initializer_operator_tests {
+    use super::*;
+
+    fn system(json: &str) -> ParticleSystemInstance {
+        ParticleSystemInstance::new(ParticleFile::from_json_str(json).unwrap())
+    }
+
+    fn particle() -> SingleParticle {
+        SingleParticle {
+            position: Vec3::ZERO,
+            initial_position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            rotation: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            color: Vec3::ONE,
+            initial_color: Vec3::ONE,
+            alpha: 1.0,
+            initial_alpha: 1.0,
+            size: 10.0,
+            initial_size: 10.0,
+            age: 0.0,
+            lifetime: 1.0,
+            noise_seed: 0.3,
+            alive: true,
+            id: 1,
+            trail: None,
+        }
+    }
+
+    fn ops(json: &str) -> Vec<Operator> {
+        let v = Value::parse(json).unwrap();
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(Operator::compile)
+            .collect()
+    }
+
+    /// One step of `ops` the way the system runs them.
+    fn run(ops: &[Operator], p: &mut SingleParticle, dt: f32, life_frac: f32, cps: &[Vec3; 8]) {
+        p.alpha = p.initial_alpha;
+        p.size = p.initial_size;
+        p.color = p.initial_color;
+        let ctx = OpContext {
+            dt,
+            life_frac,
+            time: 0.0,
+            cps,
+            frame_start: p.position,
+        };
+        for op in ops {
+            op.apply(p, &ctx);
+        }
+    }
+
+    const NO_CPS: [Vec3; 8] = [Vec3::ZERO; 8];
+
+    fn close(a: Vec3, b: Vec3) -> bool {
+        (a - b).length() < 1e-3
+    }
+
+    #[test]
+    fn sequences_walk_their_steps() {
+        let line: Vec<f32> = (0..6)
+            .map(|k| sequence_fraction(k, 5, false, true))
+            .collect();
+        assert_eq!(line, [0.0, 0.25, 0.5, 0.75, 1.0, 0.0]);
+        let mirrored: Vec<f32> = (0..7)
+            .map(|k| sequence_fraction(k, 3, true, true))
+            .collect();
+        assert_eq!(mirrored, [0.0, 0.5, 1.0, 0.5, 0.0, 0.5, 1.0]);
+        let circle: Vec<f32> = (0..5)
+            .map(|k| sequence_fraction(k, 4, false, false))
+            .collect();
+        assert_eq!(circle, [0.0, 0.25, 0.5, 0.75, 0.0]);
+        assert_eq!(sequence_fraction(9, 1, false, true), 0.0);
+    }
+
+    #[test]
+    fn map_sequence_between_control_points_lines_particles_up() {
+        let mut sys = system(
+            r#"{"maxcount":3,"controlpoint":[{"id":0,"offset":"0 0 0"},{"id":1,"offset":"100 20 0"}],
+                "emitter":[{"name":"sphererandom","rate":0,"instantaneous":3,"distancemin":0,"distancemax":0}],
+                "initializer":[{"name":"mapsequencebetweencontrolpoints","count":3,
+                                "sizereductionamount":1},
+                               {"name":"lifetimerandom","min":9,"max":9}]}"#,
+        );
+        sys.step(0.01, Vec3::ZERO);
+        let xs: Vec<Vec3> = sys.particles.iter().map(|p| p.position).collect();
+        assert!(close(xs[0], Vec3::ZERO));
+        assert!(close(xs[1], Vec3::new(50.0, 10.0, 0.0)));
+        assert!(close(xs[2], Vec3::new(100.0, 20.0, 0.0)));
+        // Full size in the middle, none at the control points.
+        assert!(sys.particles[0].size.abs() < 1e-4);
+        assert!(sys.particles[1].size > 9.0);
+    }
+
+    #[test]
+    fn map_sequence_arc_bends_the_middle_sideways() {
+        let mut sys = system(
+            r#"{"maxcount":3,"controlpoint":[{"id":1,"offset":"100 0 0"}],
+                "emitter":[{"name":"sphererandom","rate":0,"instantaneous":3,"distancemin":0,"distancemax":0}],
+                "initializer":[{"name":"mapsequencebetweencontrolpoints","count":3,"arcamount":0.5}]}"#,
+        );
+        sys.step(0.01, Vec3::ZERO);
+        let mid = sys.particles[1].position;
+        assert!(close(mid, Vec3::new(50.0, 25.0, 0.0)), "{mid}");
+        assert!(close(sys.particles[2].position, Vec3::new(100.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn map_sequence_around_control_point_sends_particles_outwards() {
+        let mut sys = system(
+            r#"{"maxcount":4,"emitter":[{"name":"sphererandom","rate":0,"instantaneous":4,"distancemin":10,"distancemax":10}],
+                "initializer":[{"name":"mapsequencearoundcontrolpoint","count":4,
+                                "speedmin":"0 10 0","speedmax":"0 10 0"}]}"#,
+        );
+        sys.step(0.01, Vec3::ZERO);
+        let expected = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+        for (p, dir) in sys.particles.iter().zip(expected) {
+            assert!(close(p.velocity, dir * 10.0), "{}", p.velocity);
+            // The emitter distance is the circle's radius.
+            assert!(close(p.position, dir * 10.0), "{}", p.position);
+        }
+    }
+
+    #[test]
+    fn turbulent_velocity_stays_on_forward_at_scale_zero_and_in_plane() {
+        let mut sys = system(
+            r#"{"maxcount":50,"emitter":[{"name":"sphererandom","rate":0,"instantaneous":50,"distancemin":0,"distancemax":300}],
+                "initializer":[{"name":"turbulentvelocityrandom","scale":0,"speedmin":40,"speedmax":40}]}"#,
+        );
+        sys.step(0.01, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 50);
+        for p in &sys.particles {
+            assert!(
+                close(p.velocity, Vec3::new(0.0, 40.0, 0.0)),
+                "{}",
+                p.velocity
+            );
+        }
+        let mut wide = system(
+            r#"{"maxcount":50,"emitter":[{"name":"sphererandom","rate":0,"instantaneous":50,"distancemin":0,"distancemax":300}],
+                "initializer":[{"name":"turbulentvelocityrandom","phasemax":6}]}"#,
+        );
+        wide.step(0.01, Vec3::ZERO);
+        let mut spread = false;
+        for p in &wide.particles {
+            let speed = p.velocity.length();
+            assert!((100.0 - 1e-3..=250.0 + 1e-3).contains(&speed), "{speed}");
+            assert_eq!(p.velocity.z, 0.0);
+            spread |= p.velocity.y < 0.0;
+        }
+        assert!(spread, "scale 1 allows directions away from forward");
+    }
+
+    #[test]
+    fn inherit_control_point_velocity_follows_the_cursor() {
+        let mut sys = system(
+            r#"{"maxcount":10,"controlpoint":[{"id":1,"locktopointer":true}],
+                "emitter":[{"name":"sphererandom","rate":10,"distancemin":0,"distancemax":0}],
+                "initializer":[{"name":"inheritcontrolpointvelocity","controlpoint":1,"min":0.5,"max":0.5}]}"#,
+        );
+        sys.step(0.1, Vec3::new(500.0, 0.0, 0.0));
+        // The first step only places the control point.
+        assert!(close(sys.particles[0].velocity, Vec3::ZERO));
+        sys.step(0.1, Vec3::new(510.0, 0.0, 0.0));
+        assert!(close(sys.particles[1].velocity, Vec3::new(50.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn remap_initial_value_maps_distance_to_size() {
+        let mut sys = system(
+            r#"{"maxcount":5,"emitter":[{"name":"sphererandom","rate":0,"instantaneous":5,"distancemin":50,"distancemax":50}],
+                "initializer":[{"name":"remapinitialvalue","input":"distancetocontrolpoint","output":"size",
+                                "inputrangemin":0,"inputrangemax":100,"outputrangemin":0,"outputrangemax":10}]}"#,
+        );
+        sys.step(0.01, Vec3::ZERO);
+        for p in &sys.particles {
+            assert!((p.size - 5.0).abs() < 1e-3 && (p.initial_size - 5.0).abs() < 1e-3);
+        }
+        let r = Remap::compile(
+            &Value::parse(
+                r#"{"input":"lifetime","output":"alpha","operation":"multiply",
+                              "outputrangemin":0,"outputrangemax":1,"transformfunction":"sine",
+                              "transforminputscale":2}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut p = particle();
+        p.lifetime = 0.5;
+        // Half way through one whole sine wave: the top.
+        assert!((r.value(&p, 0.0, &NO_CPS) - 1.0).abs() < 1e-5);
+        assert!(
+            Remap::compile(&Value::parse(r#"{"input":"nope","output":"size"}"#).unwrap()).is_none()
+        );
+    }
+
+    #[test]
+    fn new_operators_compile_with_wallpaper_engine_defaults() {
+        let o = ops(
+            r#"[{"name":"alphachange"},{"name":"oscillatealpha"},{"name":"oscillatesize"},
+                {"name":"capvelocity","maxspeed":5}]"#,
+        );
+        assert_eq!(
+            o[0],
+            Operator::AlphaChange {
+                start: 0.0,
+                end: 1.0,
+                start_value: 1.0,
+                end_value: 0.0
+            }
+        );
+        let tau = std::f32::consts::TAU;
+        assert_eq!(
+            o[1],
+            Operator::OscillateAlpha(Oscillation {
+                frequency: (0.0, 10.0),
+                scale: (0.0, 1.0),
+                phase: (0.0, tau)
+            })
+        );
+        assert_eq!(
+            o[2],
+            Operator::OscillateSize(Oscillation {
+                frequency: (0.0, 10.0),
+                scale: (0.8, 1.2),
+                phase: (0.0, tau)
+            })
+        );
+        assert_eq!(o[3], Operator::CapVelocity { max_speed: 5.0 });
+    }
+
+    #[test]
+    fn fades_and_oscillators_combine_without_compounding() {
+        let o = ops(r#"[{"name":"alphafade","fadeintime":0.5,"fadeouttime":0.5},
+                {"name":"oscillatealpha","frequencymin":0,"frequencymax":0,"phasemin":0,"phasemax":0,
+                 "scalemin":0.2,"scalemax":0.4},
+                {"name":"alphachange","startvalue":1,"endvalue":0},
+                {"name":"oscillatesize","frequencymin":0,"frequencymax":0,"phasemin":3.14159265,"phasemax":3.14159265}]"#);
+        let mut p = particle();
+        // Run many steps: a value that multiplied itself would shrink each time.
+        for _ in 0..5 {
+            run(&o, &mut p, 0.01, 0.25, &NO_CPS);
+        }
+        // fade 0.5 * oscillate 0.4 (cos 0 is the top of the wave) * change 0.75
+        assert!((p.alpha - 0.5 * 0.4 * 0.75).abs() < 1e-5, "{}", p.alpha);
+        // cos(pi) is the bottom of the wave: scalemin 0.8.
+        assert!((p.size - 8.0).abs() < 1e-3, "{}", p.size);
+    }
+
+    #[test]
+    fn cap_maintain_and_reduce_shape_movement() {
+        let mut p = particle();
+        p.velocity = Vec3::new(300.0, 400.0, 0.0);
+        run(
+            &ops(r#"[{"name":"capvelocity","maxspeed":50}]"#),
+            &mut p,
+            0.1,
+            0.0,
+            &NO_CPS,
+        );
+        assert!((p.velocity.length() - 50.0).abs() < 1e-3);
+
+        let mut p = particle();
+        p.position = Vec3::new(10.0, 0.0, 0.0);
+        let keep = ops(r#"[{"name":"maintaindistancetocontrolpoint","distance":80}]"#);
+        run(&keep, &mut p, 0.016, 0.0, &NO_CPS);
+        assert!(close(p.position, Vec3::new(80.0, 0.0, 0.0)));
+
+        let reduce = ops(
+            r#"[{"name":"movement"},{"name":"reducemovementnearcontrolpoint","controlpoint":2,
+                 "distanceinner":50,"distanceouter":150,"reductioninner":1,"reductionouter":0.5}]"#,
+        );
+        let mut cps = NO_CPS;
+        cps[2] = Vec3::new(1000.0, 0.0, 0.0);
+        let mut far = particle();
+        far.velocity = Vec3::new(100.0, 0.0, 0.0);
+        run(&reduce, &mut far, 0.1, 0.0, &cps);
+        assert!(close(far.position, Vec3::new(10.0, 0.0, 0.0)));
+        let mut near = particle();
+        near.position = cps[2];
+        near.velocity = Vec3::new(100.0, 0.0, 0.0);
+        run(&reduce, &mut near, 0.1, 0.0, &cps);
+        assert!(
+            close(near.position, cps[2]),
+            "inside the inner circle movement stops"
+        );
+        let mut mid = particle();
+        mid.position = cps[2] - Vec3::new(100.0, 0.0, 0.0);
+        mid.velocity = Vec3::new(0.0, 100.0, 0.0);
+        run(&reduce, &mut mid, 0.1, 0.0, &cps);
+        // About half way between the circles: reduction about 0.75, so a quarter of the step.
+        assert!(
+            close(mid.position, cps[2] + Vec3::new(-100.0, 2.525, 0.0)),
+            "{}",
+            mid.position
+        );
+    }
+
+    #[test]
+    fn remap_value_operator_updates_every_step() {
+        let o = ops(
+            r#"[{"name":"remapvalue","input":"particlelifetime","output":"size","operation":"multiply",
+                 "outputrangemin":1,"outputrangemax":3}]"#,
+        );
+        let mut p = particle();
+        p.age = 0.5;
+        run(&o, &mut p, 0.01, 0.5, &NO_CPS);
+        run(&o, &mut p, 0.01, 0.5, &NO_CPS);
+        assert!((p.size - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn initializers_are_parsed_once_per_file() {
+        let file = ParticleFile::from_json_str(
+            r#"{"maxcount":1,"initializer":[{"name":"sizerandom","min":3,"max":3},{"name":"nope"}]}"#,
+        )
+        .unwrap();
+        let a = file.compiled();
+        assert!(std::sync::Arc::ptr_eq(&a, &file.compiled()));
+        assert_eq!(a.initializers[0], Initializer::Size { min: 3.0, max: 3.0 });
+        assert_eq!(a.initializers[1], Initializer::Other);
     }
 }

@@ -196,7 +196,8 @@ globalThis.thisScene = {
         return null;
     },
     enumerateLayers() {
-        return Object.entries(globalThis.__layers).filter(([, l]) => !l.__group)
+        return Object.entries(globalThis.__layers)
+            .filter(([k, l]) => !l.__group && !globalThis.__destroyed.has(k))
             .map(([k, l]) => { globalThis.__touched.add(k); return l; });
     },
 };
@@ -267,14 +268,52 @@ globalThis.__WEColor = {
     hsv2hex(c) { return globalThis.__WEColor.rgb2hex(globalThis.__WEColor.hsv2rgb(c)); },
 };
 (function () {
-    const store = {};
-    globalThis.localStorage = {
-        get(k) { return store[k]; },
-        set(k, v) { store[k] = v; },
-        getItem(k) { return k in store ? store[k] : null; },
-        setItem(k, v) { store[k] = String(v); },
-        removeItem(k) { delete store[k]; },
-        clear() { for (const k of Object.keys(store)) delete store[k]; },
+    // Values are kept as JSON text (what is persisted), so `get` hands out plain copies like
+    // Wallpaper Engine. Each location holds at most STORAGE_LIMIT characters.
+    const stores = { global: new Map(), screen: new Map() };
+    const dirty = new Set();
+    const where = (l) => (l === 'global' ? 'global' : 'screen');
+    const used = (m) => { let n = 2; for (const [k, v] of m) n += k.length + v.length + 4; return n; };
+    const ls = {
+        LOCATION_GLOBAL: 'global',
+        LOCATION_SCREEN: 'screen',
+        get(k, l) { const v = stores[where(l)].get(String(k)); return v === undefined ? undefined : JSON.parse(v); },
+        set(k, v, l) {
+            const m = stores[where(l)], key = String(k), j = JSON.stringify(v), old = m.get(key);
+            if (j === undefined) { if (m.delete(key)) dirty.add(where(l)); return; }
+            if (j === old) return;
+            m.set(key, j);
+            if (used(m) > globalThis.__storageLimit) {
+                if (old === undefined) m.delete(key); else m.set(key, old);
+                throw new Error('localStorage: value does not fit in the storage limit');
+            }
+            dirty.add(where(l));
+        },
+        delete(k, l) { const ok = stores[where(l)].delete(String(k)); if (ok) dirty.add(where(l)); return ok; },
+        clear(l) { if (stores[where(l)].size) dirty.add(where(l)); stores[where(l)].clear(); return true; },
+        getItem(k) { const v = ls.get(k); return v === undefined ? null : v; },
+        setItem(k, v) { ls.set(k, String(v)); },
+        removeItem(k) { ls.delete(k); },
+    };
+    globalThis.localStorage = ls;
+    globalThis.__storageLimit = 100000;
+    // Host: load a location's saved object, and take the JSON of locations changed since.
+    globalThis.__storageLoad = function (l, json) {
+        const m = stores[where(l)];
+        m.clear();
+        let o = {};
+        try { o = JSON.parse(json); } catch (e) { o = {}; }
+        if (o && typeof o === 'object') for (const k of Object.keys(o)) m.set(k, JSON.stringify(o[k]));
+    };
+    globalThis.__storageTake = function () {
+        const out = [];
+        for (const l of dirty) {
+            const parts = [];
+            for (const [k, v] of stores[l]) parts.push(JSON.stringify(k) + ':' + v);
+            out.push(l, '{' + parts.join(',') + '}');
+        }
+        dirty.clear();
+        return out;
     };
     globalThis.engine.AUDIO_RESOLUTION_16 = 16;
     globalThis.engine.AUDIO_RESOLUTION_32 = 32;
@@ -392,13 +431,213 @@ globalThis.__videoStub = function () {
     v.getCurrentTime = function () { return v._pos; };
     return v;
 };
+// Host-backed controls. Script calls queue commands (`__cmds`, four strings each: kind, layer
+// key, name, argument) that the host applies after the call; state needed synchronously
+// (getFrame, isPlaying) is mirrored here with the host's own formulas.
+globalThis.__cmds = [];
+globalThis.__destroyed = new Set();
+globalThis.__anims = {};
+globalThis.__texAnims = {};
+globalThis.__effects = {};
+globalThis.__sounds = {};
+(function () {
+    const g = globalThis;
+    const cmd = (kind, layer, name, arg) => { g.__cmds.push(String(kind), String(layer), String(name), String(arg)); };
+    const now = () => Number(g.engine.runtime) || 0;
+    const num = (v, d) => { v = Number(v); return Number.isFinite(v) ? v : d; };
+    // Timeline animations: unfolded frame `frame0 + (t - t0) * fps * rate` while playing.
+    const pos = (a, t) => (a.playing ? a.frame0 + (t - a.t0) * a.fps * a.rate : a.frame0);
+    const wrap = (p, l) => ((p % l) + l) % l;
+    const fold = (a, p) => {
+        const L = Math.max(a.len, 1e-6);
+        if (a.mode === 2) return Math.min(Math.max(p, 0), L);
+        if (a.mode === 1) { const q = wrap(p, 2 * L); return q > L ? 2 * L - q : q; }
+        return wrap(p, L);
+    };
+    const rebase = (a, t) => {
+        const p = pos(a, t), L = Math.max(a.len, 1e-6);
+        a.frame0 = a.mode === 2 ? Math.min(Math.max(p, 0), L) : wrap(p, a.mode === 1 ? 2 * L : L);
+        a.t0 = t;
+    };
+    const ended = (a) => a.mode === 2 && (a.rate >= 0 ? a.frame0 >= a.len : a.frame0 <= 0);
+    const sendAnim = (layer, a) => cmd('anim', layer, a.prop, `${a.frame0} ${a.t0} ${a.playing ? 1 : 0} ${a.rate}`);
+    const animCtl = (layer, a) => ({
+        get name() { return a.name; },
+        get fps() { return a.fps; },
+        get frameCount() { return a.len; },
+        get duration() { return a.len / a.fps; },
+        get rate() { return a.rate; },
+        set rate(r) {
+            r = Number(r);
+            if (!Number.isFinite(r) || r === a.rate) return;
+            rebase(a, now()); a.rate = r; sendAnim(layer, a);
+        },
+        play() {
+            rebase(a, now());
+            if (ended(a)) a.frame0 = a.rate >= 0 ? 0 : a.len;
+            a.playing = true; sendAnim(layer, a);
+        },
+        pause() { rebase(a, now()); a.playing = false; sendAnim(layer, a); },
+        stop() { a.frame0 = 0; a.t0 = now(); a.playing = false; sendAnim(layer, a); },
+        isPlaying() {
+            if (!a.playing) return false;
+            const p = pos(a, now());
+            return !(a.mode === 2 && (a.rate >= 0 ? p >= a.len : p <= 0));
+        },
+        getFrame() { return fold(a, pos(a, now())); },
+        setFrame(f) {
+            rebase(a, now());
+            a.frame0 = Math.min(Math.max(num(f, 0), 0), a.len);
+            sendAnim(layer, a);
+        },
+    });
+    // Sprite sheets: sheet time `s0 + (t - t0) * rate` while playing; the defaults follow the
+    // scene clock exactly, like a layer no script touched.
+    const texState = (layer) => g.__texAnims[layer] || (g.__texAnims[layer] = {
+        durs: [], total: 0, s0: 0, t0: 0, playing: true, rate: 1, pending: undefined, sent: false,
+    });
+    const texPos = (s, t) => (s.playing ? s.s0 + (t - s.t0) * s.rate : s.s0);
+    const texIndex = (s, t) => {
+        if (!(s.total > 0)) return s.pending ?? 0;
+        let x = wrap(texPos(s, t), s.total);
+        for (let i = 0; i < s.durs.length; i++) { if (x < s.durs[i]) return i; x -= s.durs[i]; }
+        return s.durs.length - 1;
+    };
+    // A point just inside frame `f` (float sums differ slightly between here and the GPU side).
+    const texStart = (s, f) => {
+        let x = 0;
+        for (let i = 0; i < f; i++) x += s.durs[i];
+        return x + Math.min(0.001, s.durs[f] / 2);
+    };
+    const sendTex = (layer, s) => { s.sent = true; cmd('tex', layer, '', `${s.s0} ${s.t0} ${s.playing ? 1 : 0} ${s.rate}`); };
+    const texRebase = (s, t) => { const p = texPos(s, t); s.s0 = s.total > 0 ? wrap(p, s.total) : p; s.t0 = t; };
+    const texSeek = (s, i) => {
+        if (s.total > 0) { s.s0 = texStart(s, Math.min(i, s.durs.length - 1)); s.pending = undefined; }
+        else { s.s0 = 0; s.pending = i; }
+    };
+    const texCtl = (layer) => {
+        const s = texState(layer);
+        return s.ctl || (s.ctl = {
+            get frameCount() { return Math.max(s.durs.length, 1); },
+            get duration() { return s.total; },
+            get rate() { return s.rate; },
+            set rate(r) {
+                r = Number(r);
+                if (!Number.isFinite(r) || r === s.rate) return;
+                texRebase(s, now()); s.rate = r; sendTex(layer, s);
+            },
+            play() { texRebase(s, now()); s.playing = true; sendTex(layer, s); },
+            pause() { texRebase(s, now()); s.playing = false; sendTex(layer, s); },
+            stop() { s.t0 = now(); s.playing = false; texSeek(s, 0); sendTex(layer, s); },
+            isPlaying() { return s.playing; },
+            getFrame() { return texIndex(s, now()); },
+            setFrame(f) {
+                texRebase(s, now());
+                texSeek(s, Math.max(0, Math.floor(num(f, 0))));
+                sendTex(layer, s);
+            },
+            join() {
+                Object.assign(s, { s0: 0, t0: 0, playing: true, rate: 1, pending: undefined, sent: false });
+                cmd('tex', layer, '', '');
+            },
+        });
+    };
+    const inertEffect = () => ({
+        name: '', visible: true, getMaterial() { return null; }, getMaterialCount() { return 1; },
+        setMaterialProperty() {}, executeMaterialFunction() {}, getAnimation() { return null; },
+    });
+    const effectCtl = (layer, i, name, visible) => {
+        let on = !!visible;
+        const e = inertEffect();
+        e.name = name;
+        Object.defineProperty(e, 'visible', {
+            get() { return on; },
+            set(v) { v = !!v; if (v === on) return; on = v; cmd('effect', layer, i, v ? 1 : 0); },
+            enumerable: true,
+        });
+        return e;
+    };
+    const animOf = (layer, name) => {
+        const list = g.__anims[layer];
+        if (!list) return null;
+        let a;
+        if (name === undefined || name === null) {
+            // The animation of the property the calling script is bound to.
+            const slot = g.__curSlot;
+            const prop = typeof slot === 'string' ? slot.slice(slot.lastIndexOf('/') + 1) : '';
+            a = list.find((x) => x.prop === prop);
+        } else {
+            const n = String(name);
+            a = list.find((x) => x.name === n) || list.find((x) => x.prop === n);
+        }
+        return a ? a.ctl : null;
+    };
+    g.__layerControls = {
+        getAnimation(name) { return animOf(this.name, name); },
+        getTextureAnimation() { return texCtl(this.name); },
+        getEffect(n) {
+            const list = g.__effects[this.name] || [];
+            const e = typeof n === 'number' ? list[n] : list.find((x) => x.name === String(n));
+            return e || inertEffect();
+        },
+        getEffectCount() { return (g.__effects[this.name] || []).length; },
+        play() { const s = g.__sounds[this.name]; if (s) { s.playing = true; cmd('sound', this.name, 'play', ''); } },
+        stop() { const s = g.__sounds[this.name]; if (s) { s.playing = false; cmd('sound', this.name, 'stop', ''); } },
+        pause() { const s = g.__sounds[this.name]; if (s) { s.playing = false; cmd('sound', this.name, 'pause', ''); } },
+        isPlaying() { const s = g.__sounds[this.name]; return !!s && s.playing; },
+        setVolume(v) { this.volume = v; },
+        getVolume() { const s = g.__sounds[this.name]; return s ? s.volume : num(this.volume, 1); },
+    };
+    g.__sceneAnimation = function (name) {
+        for (const k of Object.keys(g.__anims)) { const c = animOf(k, String(name)); if (c) return c; }
+        return null;
+    };
+    // Host -> script, at load: timeline animations, effects and sound layers.
+    g.__regControls = function (c) {
+        for (const r of c.animations) {
+            const a = {
+                prop: r.property, name: r.name, fps: r.fps > 0 ? r.fps : 30, len: r.length > 0 ? r.length : 1,
+                mode: r.mode, frame0: 0, t0: 0, playing: !!r.playing, rate: 1,
+            };
+            a.ctl = animCtl(r.layer, a);
+            (g.__anims[r.layer] || (g.__anims[r.layer] = [])).push(a);
+        }
+        for (const r of c.effects) {
+            g.__effects[r.layer] = r.effects.map(([name, visible], i) => effectCtl(r.layer, i, name, visible));
+        }
+        for (const r of c.sounds) {
+            const s = { playing: !!r.playing, volume: r.volume };
+            g.__sounds[r.layer] = s;
+            const l = g.__layers[r.layer];
+            if (l) Object.defineProperty(l, 'volume', {
+                get() { return s.volume; },
+                set(v) {
+                    v = Math.min(Math.max(num(v, s.volume), 0), 1);
+                    if (v === s.volume) return;
+                    s.volume = v; cmd('sound', r.layer, 'volume', v);
+                },
+                enumerable: true, configurable: true,
+            });
+        }
+    };
+    // Host -> script, once the renderer knows them: sprite-sheet frame durations per layer.
+    g.__regTex = function (layer, durs) {
+        const s = texState(layer);
+        s.durs = durs.map((d) => Math.max(num(d, 0), 0));
+        s.total = s.durs.reduce((x, y) => x + y, 0);
+        if (s.pending !== undefined) texSeek(s, s.pending);
+        if (s.sent) sendTex(layer, s);
+    };
+    g.__soundStates = function (keys, flags) {
+        for (let i = 0; i < keys.length; i++) { const s = g.__sounds[keys[i]]; if (s) s.playing = !!flags[i]; }
+    };
+    g.__takeCmds = function () { const out = g.__cmds.slice(); g.__cmds.length = 0; return out; };
+})();
 globalThis.__layerStubs = function () {
     return {
-        getAnimation() { return globalThis.__animStub(); },
+        ...globalThis.__layerControls,
         getAnimationLayer() { return globalThis.__animStub(); },
-        getTextureAnimation() { return globalThis.__animStub(); },
-        play() {}, stop() {}, pause() {}, isPlaying() { return false; },
-        setVolume() {}, getVolume() { return 1; }, volume: 1,
+        volume: 1,
         getTransformMatrix() {
             let m = globalThis.__localMatrix(this), cur = globalThis.__parents[this.name], hops = 0;
             while (cur !== undefined && globalThis.__layers[cur] && hops++ < 256) {
@@ -433,23 +672,31 @@ globalThis.__layerStubs = function () {
     const stubLayer = (name) => Object.assign({
         name, origin: new Vec3(0, 0, 0), scale: new Vec3(1, 1, 1), angles: new Vec3(0, 0, 0),
         size: new Vec2(0, 0), color: new Vec3(1, 1, 1), alpha: 1, visible: true, text: '',
-        getEffect() { return { visible: true }; },
     }, globalThis.__layerStubs());
-    globalThis.thisScene.getAnimation = function () { return globalThis.__animStub(); };
-    globalThis.thisScene.destroyLayer = function () {};
+    globalThis.thisScene.getAnimation = function (name) { return globalThis.__sceneAnimation(name); };
+    // Removed by the host once the current call (e.g. this frame's updates) has finished.
+    globalThis.thisScene.destroyLayer = function (x) {
+        const key = x !== null && typeof x === 'object' ? x.name : String(x);
+        const l = globalThis.__layers[key];
+        if (!l || l.__group || globalThis.__destroyed.has(key)) return false;
+        globalThis.__destroyed.add(key);
+        globalThis.__cmds.push('destroy', String(key), '', '');
+        return true;
+    };
     globalThis.thisScene.createLayer = function (d) { return stubLayer(typeof d === 'string' ? d : 'layer'); };
     globalThis.thisScene.sortLayer = function () {};
     globalThis.thisScene.getLayerIndex = function () { return 0; };
     globalThis.thisScene.bloom = {}; globalThis.thisScene.camera = {};
     globalThis.thisScene.clearColor = new Vec3(0, 0, 0);
 }
-// Host-side helper: call `fname(arg)` on every slot that exports it; one failing script
-// must not take down the others.
-globalThis.__callAll = function (fname, arg) {
+// Host-side helper: call `fname(arg)` on every slot that exports it (only the slots of the
+// layer keys in `layers`, when given); one failing script must not take down the others.
+globalThis.__callAll = function (fname, arg, layers) {
     const outer = globalThis.__curSlot;
     for (const [k, slot] of Object.entries(globalThis.__scripts)) {
         const f = slot.exports[fname];
         if (typeof f !== 'function') continue;
+        if (layers !== undefined && !layers.includes(slot.layer)) continue;
         // So a handler that runs out of time is blamed on its own script.
         globalThis.__curSlot = k;
         try {
@@ -561,7 +808,6 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 alpha: nums[b + 14],
                 visible: nums[b + 15] !== 0,
                 text: strs[2 * i + 1],
-                getEffect() { return { visible: true }; },
                 ...g.__layerStubs(),
             };
             remember(name, g.__layers[name]);
@@ -638,7 +884,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         collect(nums, strs);
         for (let i = 0; i < PENDING.length; i += 2) LAST.set(PENDING[i], PENDING[i + 1]);
         PENDING.length = 0;
-        return [out, nums, strs, slow, failed];
+        return [out, nums, strs, slow, failed, g.__takeCmds()];
     };
     // A frame that failed may have handed out values the host never received: forget what was
     // reported so the next frame sends every slot again.
@@ -652,11 +898,20 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         for (const k in g.__scripts) if (typeof g.__scripts[k].exports[name] === 'function') return true;
         return false;
     };
-    // mode: 0 keep the button state, 1 pressed, 2 released.
-    g.__cursor = function (cb, x, y, mode, call) {
+    // mode: 0 keep the button state, 1 pressed, 2 released. `targets`: layer keys whose
+    // scripts get the callback.
+    g.__cursor = function (cb, x, y, mode, call, targets) {
         const w = g.input.cursorWorldPosition; w.x = x; w.y = y;
         if (mode === 1) g.input.cursorLeftDown = true; else if (mode === 2) g.input.cursorLeftDown = false;
-        if (call) g.__callAll(cb, { x, y, worldPosition: new Vec3(x, y, 0) });
+        if (call && (targets === undefined || targets.length)) g.__callAll(cb, { x, y, worldPosition: new Vec3(x, y, 0) }, targets);
+    };
+    // A layer removed by `thisScene.destroyLayer()`: its scripts are gone, it is no longer listed.
+    g.__removeLayer = function (k) {
+        for (const s of Object.keys(g.__scripts)) {
+            if (g.__scripts[s].layer === k) { delete g.__scripts[s]; LAST.delete(s); ERR.delete(s); g.__timersOff.add(s); }
+        }
+        delete g.__layers[k];
+        g.__touched.delete(k);
     };
     // Lock the host internals (`__*`) only. Public globals (`shared`, `console`, `engine`,
     // `Vec3`, ...) stay writable: real Workshop scripts reassign them at module top level
@@ -665,7 +920,9 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__log', '__now', '__resetDiff', '__callAll', '__fireTimers', '__step', '__sync', '__register', '__collectLayers',
         '__disable', '__timersOff', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers',
-        '__touched', '__clearTimers']) {
+        '__touched', '__clearTimers', '__cmds', '__destroyed', '__anims', '__texAnims', '__effects',
+        '__sounds', '__layerControls', '__sceneAnimation', '__regControls', '__regTex', '__soundStates',
+        '__takeCmds', '__removeLayer', '__storageLoad', '__storageTake', '__storageLimit']) {
         const d = Object.getOwnPropertyDescriptor(g, n);
         if (d) Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: d.enumerable });
     }
@@ -811,7 +1068,8 @@ impl Breaker {
 #[derive(Debug, Clone, Copy)]
 pub struct FrameInput<'a> {
     pub dt: f32,
-    pub runtime: f32,
+    /// `engine.runtime` (f64: scripts keep sub-millisecond time after days of uptime).
+    pub runtime: f64,
     /// `input.cursorWorldPosition` (x, y used).
     pub cursor_world: [f32; 3],
     /// Cursor screen position, button state and `engine.timeOfDay` (`time_of_day: None` uses
@@ -837,6 +1095,8 @@ pub struct FrameOutput {
     pub slots: Vec<(String, String)>,
     /// Layers whose script-side state differs from the last state exchanged with the host.
     pub layers: Vec<LayerState>,
+    /// Host actions queued by scripts during the frame.
+    pub commands: Vec<ScriptCommand>,
 }
 
 /// Layers, groups and hierarchy registered in one script call at load.
@@ -900,24 +1160,104 @@ fn unpack_layers(nums: &[f64], strs: Vec<String>) -> Vec<LayerState> {
         .collect()
 }
 
-/// Desktop cursor events forwarded to `cursorMove/Down/Up/Click`.
+/// Desktop cursor events forwarded to `cursorMove/Down/Up/Click/Enter/Leave`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorEventKind {
     Move,
     Down,
     Up,
     Click,
+    Enter,
+    Leave,
 }
 
 impl CursorEventKind {
+    pub const ALL: [CursorEventKind; 6] = [
+        Self::Move,
+        Self::Down,
+        Self::Up,
+        Self::Click,
+        Self::Enter,
+        Self::Leave,
+    ];
+
     fn callback(self) -> &'static str {
         match self {
             Self::Move => "cursorMove",
             Self::Down => "cursorDown",
             Self::Up => "cursorUp",
             Self::Click => "cursorClick",
+            Self::Enter => "cursorEnter",
+            Self::Leave => "cursorLeave",
         }
     }
+}
+
+/// A host action queued by a script call (`getAnimation().play()`, `getEffect().visible = ..`,
+/// a sound layer's `play()`, `thisScene.destroyLayer()`, ...).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptCommand {
+    /// `anim`, `tex`, `effect`, `sound` or `destroy`.
+    pub kind: String,
+    /// Layer key.
+    pub layer: String,
+    /// Animated property (`anim`), effect index (`effect`) or sound action (`sound`).
+    pub name: String,
+    /// `anim`/`tex`: `"start t0 playing rate"` (`tex` empty: back to the scene clock);
+    /// `effect`: `1`/`0`; `sound volume`: the volume.
+    pub arg: String,
+}
+
+fn unpack_commands(strs: Vec<String>) -> Vec<ScriptCommand> {
+    let mut it = strs.into_iter();
+    let mut out = Vec::new();
+    while let (Some(kind), Some(layer), Some(name), Some(arg)) =
+        (it.next(), it.next(), it.next(), it.next())
+    {
+        out.push(ScriptCommand {
+            kind,
+            layer,
+            name,
+            arg,
+        });
+    }
+    out
+}
+
+/// A timeline animation handed to the script runtime at load (see `IAnimation`).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AnimationControl {
+    pub layer: String,
+    pub property: String,
+    pub name: String,
+    pub fps: f32,
+    pub length: f32,
+    /// 0 loop, 1 mirror, 2 single.
+    pub mode: u8,
+    pub playing: bool,
+}
+
+/// A layer's effects: `(name, visible)` per effect, in order.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct EffectControls {
+    pub layer: String,
+    pub effects: Vec<(String, bool)>,
+}
+
+/// A sound layer as scripts see it.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SoundControl {
+    pub layer: String,
+    pub volume: f32,
+    pub playing: bool,
+}
+
+/// Script-controllable parts of a scene, registered once at load.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct SceneControls {
+    pub animations: Vec<AnimationControl>,
+    pub effects: Vec<EffectControls>,
+    pub sounds: Vec<SoundControl>,
 }
 
 /// Layer state as left behind by scripts (read back by the renderer each frame).
@@ -1157,7 +1497,7 @@ pub struct SceneScriptEngine {
     load_deadline: Cell<Option<Instant>>,
     breaker: RefCell<Breaker>,
     /// Per cursor event kind: does any script define the callback? (`None`: not computed.)
-    handlers: Cell<[Option<bool>; 4]>,
+    handlers: Cell<[Option<bool>; 6]>,
     /// Last value of every slot, for the all-slots view of [`Self::step_frame`].
     slot_values: RefCell<HashMap<String, String>>,
 }
@@ -1226,7 +1566,7 @@ impl SceneScriptEngine {
             slow_off: RefCell::new(std::collections::HashSet::new()),
             load_deadline: Cell::new(None),
             breaker: RefCell::new(Breaker::default()),
-            handlers: Cell::new([None; 4]),
+            handlers: Cell::new([None; 6]),
             slot_values: RefCell::new(HashMap::new()),
         })
     }
@@ -1416,7 +1756,6 @@ impl SceneScriptEngine {
                     alpha: {},
                     visible: {},
                     text: '',
-                    getEffect() {{ return {{ visible: true }}; }},
                     ...__layerStubs()
                 }};
                 globalThis.__touched.add({name});",
@@ -1555,7 +1894,7 @@ impl SceneScriptEngine {
             }
             None => INIT_BUDGET,
         };
-        self.handlers.set([None; 4]);
+        self.handlers.set([None; 6]);
         let res = self.guarded(budget, |ctx| {
             eval_js::<()>(
                 ctx,
@@ -1602,11 +1941,12 @@ impl SceneScriptEngine {
                             const r = exports.init(val);
                             if (r !== undefined) val = r;
                         }}
-                        globalThis.__scripts[{slot_key}] = {{ exports, thisLayer: cur.thisLayer, currentValue: val, scriptProperties: cur.store }};
+                        globalThis.__scripts[{slot_key}] = {{ exports, layer: {layer_name}, thisLayer: cur.thisLayer, currentValue: val, scriptProperties: cur.store }};
                         globalThis.__curSlot = undefined;
                         return String(val);
                     }})()",
                     slot_key = js_str(slot_key),
+                    layer_name = js_str(layer_name),
                 ),
             )
         });
@@ -1756,6 +2096,161 @@ impl SceneScriptEngine {
         res
     }
 
+    /// Whether any script defines any cursor callback.
+    pub fn has_any_cursor_handler(&self) -> bool {
+        CursorEventKind::ALL
+            .iter()
+            .any(|k| self.has_cursor_handler(*k))
+    }
+
+    /// Like [`Self::dispatch_cursor_event`], but only the scripts of the layers in `targets`
+    /// (layer keys) get the callback; the cursor input changes either way.
+    pub fn dispatch_cursor_to(
+        &self,
+        kind: CursorEventKind,
+        world_x: f32,
+        world_y: f32,
+        targets: &[String],
+    ) -> anyhow::Result<()> {
+        let mode = match kind {
+            CursorEventKind::Down => 1,
+            CursorEventKind::Up => 2,
+            _ => 0,
+        };
+        let call = !targets.is_empty() && self.has_cursor_handler(kind);
+        let budget = self.frame_budget.get();
+        let started = Instant::now();
+        let res = self.guarded(budget, |ctx| {
+            let f: Function = ctx.globals().get("__cursor").map_err(|e| js_err(ctx, e))?;
+            f.call::<_, ()>((
+                kind.callback(),
+                num(world_x),
+                num(world_y),
+                mode,
+                call,
+                targets.to_vec(),
+            ))
+            .map_err(|e| js_err(ctx, e))
+        });
+        if res.is_err() && started.elapsed() >= budget {
+            self.record_cursor_overrun();
+        } else if call && res.is_ok() {
+            self.breaker.borrow_mut().cursor_ok();
+        }
+        res
+    }
+
+    /// Registers the script-controllable animations, effects and sound layers (once, after the
+    /// layers and before any script runs).
+    pub fn register_controls(&self, controls: &SceneControls) -> anyhow::Result<()> {
+        let json = serde_json::to_string(controls)?;
+        self.guarded(INIT_BUDGET, |ctx| {
+            eval_js::<()>(ctx, format!("globalThis.__regControls({json});"))
+        })
+    }
+
+    /// Sprite-sheet frame durations (seconds) per layer key, for `getTextureAnimation()`.
+    pub fn set_texture_frames(&self, frames: &[(String, Vec<f32>)]) -> anyhow::Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        self.guarded(INIT_BUDGET, |ctx| {
+            let f: Function = ctx.globals().get("__regTex").map_err(|e| js_err(ctx, e))?;
+            for (layer, durs) in frames {
+                let durs: Vec<f64> = durs.iter().map(|d| num(*d)).collect();
+                f.call::<_, ()>((layer.as_str(), durs))
+                    .map_err(|e| js_err(ctx, e))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether each sound layer (by key) is really playing (`isPlaying()`).
+    pub fn set_sound_states(&self, states: &[(String, bool)]) -> anyhow::Result<()> {
+        if states.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<String> = states.iter().map(|(k, _)| k.clone()).collect();
+        let flags: Vec<bool> = states.iter().map(|(_, b)| *b).collect();
+        self.guarded(INIT_BUDGET, |ctx| {
+            let f: Function = ctx
+                .globals()
+                .get("__soundStates")
+                .map_err(|e| js_err(ctx, e))?;
+            f.call::<_, ()>((keys, flags)).map_err(|e| js_err(ctx, e))
+        })
+    }
+
+    /// Host actions queued by scripts since the last frame step or call to this.
+    pub fn take_commands(&self) -> anyhow::Result<Vec<ScriptCommand>> {
+        self.guarded(INIT_BUDGET, |ctx| {
+            let f: Function = ctx
+                .globals()
+                .get("__takeCmds")
+                .map_err(|e| js_err(ctx, e))?;
+            let strs: Vec<String> = f.call(()).map_err(|e| js_err(ctx, e))?;
+            Ok(unpack_commands(strs))
+        })
+    }
+
+    /// Finishes `thisScene.destroyLayer()`: the layer's scripts stop and it leaves
+    /// `thisScene`. Returns the slots that were removed.
+    pub fn remove_layer(&self, layer_key: &str) -> anyhow::Result<Vec<String>> {
+        let prefix = format!("{layer_key}/");
+        let slots: Vec<String> = self
+            .registrations
+            .borrow()
+            .iter()
+            .filter(|(k, r)| r.layer == layer_key || k.starts_with(&prefix))
+            .map(|(k, _)| k.clone())
+            .collect();
+        self.guarded(INIT_BUDGET, |ctx| {
+            let f: Function = ctx
+                .globals()
+                .get("__removeLayer")
+                .map_err(|e| js_err(ctx, e))?;
+            f.call::<_, ()>((layer_key,)).map_err(|e| js_err(ctx, e))
+        })?;
+        let mut regs = self.registrations.borrow_mut();
+        let mut values = self.slot_values.borrow_mut();
+        for s in &slots {
+            regs.remove(s);
+            values.remove(s);
+        }
+        self.off_slots.borrow_mut().retain(|s| !slots.contains(s));
+        self.handlers.set([None; 6]);
+        Ok(slots)
+    }
+
+    /// Loads one `localStorage` location (`"global"` or `"screen"`) from its saved JSON object.
+    pub fn load_storage(&self, location: &str, json: &str) -> anyhow::Result<()> {
+        self.guarded(INIT_BUDGET, |ctx| {
+            let f: Function = ctx
+                .globals()
+                .get("__storageLoad")
+                .map_err(|e| js_err(ctx, e))?;
+            f.call::<_, ()>((location, json))
+                .map_err(|e| js_err(ctx, e))
+        })
+    }
+
+    /// `(location, JSON object)` of every `localStorage` location changed since the last call.
+    pub fn take_storage(&self) -> anyhow::Result<Vec<(String, String)>> {
+        self.guarded(INIT_BUDGET, |ctx| {
+            let f: Function = ctx
+                .globals()
+                .get("__storageTake")
+                .map_err(|e| js_err(ctx, e))?;
+            let strs: Vec<String> = f.call(()).map_err(|e| js_err(ctx, e))?;
+            let mut it = strs.into_iter();
+            let mut out = Vec::new();
+            while let (Some(l), Some(j)) = (it.next(), it.next()) {
+                out.push((l, j));
+            }
+            Ok(out)
+        })
+    }
+
     /// Tells every script that no media is playing, as Wallpaper Engine does at load when
     /// nothing is playing: `mediaStatusChanged`, `mediaPlaybackChanged`,
     /// `mediaPropertiesChanged`, `mediaThumbnailChanged` (`hasThumbnail: false`, black colors)
@@ -1826,7 +2321,11 @@ impl SceneScriptEngine {
         };
         p.extend([
             num(input.dt),
-            num(input.runtime),
+            if input.runtime.is_finite() {
+                input.runtime
+            } else {
+                0.0
+            },
             num(input.cursor_world[0]),
             num(input.cursor_world[1]),
             has_input,
@@ -1848,10 +2347,11 @@ impl SceneScriptEngine {
             let strs: Vec<String> = arr.get(2).map_err(|e| js_err(ctx, e))?;
             let slow: Vec<String> = arr.get(3).map_err(|e| js_err(ctx, e))?;
             let failed: Vec<String> = arr.get(4).map_err(|e| js_err(ctx, e))?;
-            Ok((slots, nums, strs, slow, failed))
+            let cmds: Vec<String> = arr.get(5).map_err(|e| js_err(ctx, e))?;
+            Ok((slots, nums, strs, slow, failed, cmds))
         });
         match res {
-            Ok((slots, nums, strs, slow, failed)) => {
+            Ok((slots, nums, strs, slow, failed, cmds)) => {
                 self.breaker.borrow_mut().frame_ok();
                 let tripped = self.breaker.borrow_mut().slow_frame(&slow);
                 for slot in tripped {
@@ -1884,6 +2384,7 @@ impl SceneScriptEngine {
                 Ok(FrameOutput {
                     slots: changed,
                     layers: unpack_layers(&nums, strs),
+                    commands: unpack_commands(cmds),
                 })
             }
             Err(err) => {
@@ -1950,7 +2451,7 @@ impl SceneScriptEngine {
                 .map_err(|e| js_err(ctx, e))
         });
         self.slot_values.borrow_mut().remove(slot);
-        self.handlers.set([None; 4]);
+        self.handlers.set([None; 6]);
         let mut off = self.off_slots.borrow_mut();
         if !off.iter().any(|s| s == slot) {
             off.push(slot.to_string());
@@ -1970,7 +2471,7 @@ impl SceneScriptEngine {
     ) -> anyhow::Result<HashMap<String, String>> {
         let out = self.step_frame_diff(&FrameInput {
             dt,
-            runtime,
+            runtime: f64::from(runtime),
             cursor_world,
             input: None,
             left_64,
@@ -2239,6 +2740,284 @@ mod tests {
         e.dispatch_cursor_event(CursorEventKind::Click, 1.0, 2.0)
             .unwrap();
         assert_eq!(step(&e)["c"], "click");
+    }
+
+    /// One frame at scene time `t`: changed slot values and queued host commands.
+    fn step_at(e: &SceneScriptEngine, t: f64) -> (HashMap<String, String>, Vec<ScriptCommand>) {
+        let out = e
+            .step_frame_diff(&FrameInput {
+                dt: 0.016,
+                runtime: t,
+                cursor_world: [0.0; 3],
+                input: None,
+                left_64: &Z64,
+                right_64: &Z64,
+            })
+            .expect("step");
+        (out.slots.into_iter().collect(), out.commands)
+    }
+
+    fn cmd(kind: &str, layer: &str, name: &str, arg: &str) -> ScriptCommand {
+        ScriptCommand {
+            kind: kind.into(),
+            layer: layer.into(),
+            name: name.into(),
+            arg: arg.into(),
+        }
+    }
+
+    fn plain_layer(e: &SceneScriptEngine, key: &str) {
+        e.register_layer(key, [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+    }
+
+    #[test]
+    fn timeline_animation_controls_queue_host_state() {
+        let e = engine();
+        plain_layer(&e, "L");
+        e.register_controls(&SceneControls {
+            animations: vec![AnimationControl {
+                layer: "L".into(),
+                property: "origin".into(),
+                name: "anim".into(),
+                fps: 10.0,
+                length: 20.0,
+                mode: 0,
+                playing: false,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        e.register_property_script(
+            "L/origin",
+            "L",
+            "export function update(v) {
+                 const a = thisLayer.getAnimation(), t = engine.runtime;
+                 if (t === 1 || t === 4) a.play();
+                 if (t === 2) a.pause();
+                 if (t === 3) a.setFrame(5);
+                 return [a.isPlaying(), a.getFrame().toFixed(2), a.frameCount, a.name,
+                         thisScene.getAnimation('anim') === a, thisLayer.getAnimation('x')].join(',');
+             }",
+            "0",
+        )
+        .unwrap();
+        let (v, c) = step_at(&e, 0.5);
+        assert_eq!(v["L/origin"], "false,0.00,20,anim,true,");
+        assert!(c.is_empty());
+        let (v, c) = step_at(&e, 1.0);
+        assert_eq!(v["L/origin"], "true,0.00,20,anim,true,");
+        assert_eq!(c, vec![cmd("anim", "L", "origin", "0 1 1 1")]);
+        let (v, c) = step_at(&e, 2.0);
+        assert_eq!(v["L/origin"], "false,10.00,20,anim,true,");
+        assert_eq!(c, vec![cmd("anim", "L", "origin", "10 2 0 1")]);
+        let (v, _) = step_at(&e, 3.0);
+        assert_eq!(v["L/origin"], "false,5.00,20,anim,true,");
+        step_at(&e, 4.0);
+        // Playing again from frame 5 at 10 fps: 2.5 s later the loop wrapped to frame 10.
+        let (v, c) = step_at(&e, 6.5);
+        assert_eq!(v["L/origin"], "true,10.00,20,anim,true,");
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn effect_visibility_queues_one_command_per_change() {
+        let e = engine();
+        plain_layer(&e, "L");
+        e.register_controls(&SceneControls {
+            effects: vec![EffectControls {
+                layer: "L".into(),
+                effects: vec![("blur".into(), true), ("tint".into(), false)],
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        e.register_property_script(
+            "L/alpha",
+            "L",
+            "export function update(v) {
+                 const b = thisLayer.getEffect('blur');
+                 b.visible = false; b.visible = false;
+                 return [thisLayer.getEffectCount(), b.visible, thisLayer.getEffect(1).name,
+                         thisLayer.getEffect(1).visible, thisLayer.getEffect('none').visible].join(',');
+             }",
+            "1",
+        )
+        .unwrap();
+        let (v, c) = step_at(&e, 1.0);
+        assert_eq!(v["L/alpha"], "2,false,tint,false,true");
+        assert_eq!(c, vec![cmd("effect", "L", "0", "0")]);
+        assert!(step_at(&e, 2.0).1.is_empty());
+    }
+
+    #[test]
+    fn texture_animation_follows_sprite_frames() {
+        let e = engine();
+        plain_layer(&e, "L");
+        e.register_property_script(
+            "L/alpha",
+            "L",
+            "export function update(v) {
+                 const a = thisLayer.getTextureAnimation(), t = engine.runtime;
+                 if (t === 1) a.pause();
+                 if (t === 2) a.setFrame(1);
+                 if (t === 3) a.play();
+                 return [a.frameCount, a.getFrame(), a.isPlaying()].join(',');
+             }",
+            "1",
+        )
+        .unwrap();
+        e.set_texture_frames(&[("L".into(), vec![0.5, 0.5, 1.0])])
+            .unwrap();
+        assert_eq!(step_at(&e, 0.6).0["L/alpha"], "3,1,true");
+        // Paused at sheet time 1.0: the third frame.
+        let (v, c) = step_at(&e, 1.0);
+        assert_eq!(v["L/alpha"], "3,2,false");
+        assert_eq!(c, vec![cmd("tex", "L", "", "1 1 0 1")]);
+        let (v, c) = step_at(&e, 2.0);
+        assert_eq!(v["L/alpha"], "3,1,false");
+        assert_eq!(c, vec![cmd("tex", "L", "", "0.501 2 0 1")]);
+        step_at(&e, 3.0);
+        // Playing from frame 1 again: 0.5 s later it is on frame 2.
+        assert_eq!(step_at(&e, 3.5).0["L/alpha"], "3,2,true");
+    }
+
+    #[test]
+    fn sound_layer_controls_queue_commands_and_mirror_player_state() {
+        let e = engine();
+        plain_layer(&e, "S");
+        e.register_controls(&SceneControls {
+            sounds: vec![SoundControl {
+                layer: "S".into(),
+                volume: 0.5,
+                playing: false,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        e.register_property_script(
+            "S/alpha",
+            "S",
+            "export function update(v) {
+                 const before = thisLayer.isPlaying() + ':' + thisLayer.volume;
+                 if (engine.runtime === 1) { thisLayer.play(); thisLayer.volume = 0.25; }
+                 return before + '>' + thisLayer.isPlaying();
+             }",
+            "1",
+        )
+        .unwrap();
+        let (v, c) = step_at(&e, 1.0);
+        assert_eq!(v["S/alpha"], "false:0.5>true");
+        assert_eq!(
+            c,
+            vec![
+                cmd("sound", "S", "play", ""),
+                cmd("sound", "S", "volume", "0.25")
+            ]
+        );
+        // The single sound ended in the player.
+        e.set_sound_states(&[("S".into(), false)]).unwrap();
+        assert_eq!(step_at(&e, 2.0).0["S/alpha"], "false:0.25>false");
+    }
+
+    #[test]
+    fn cursor_events_go_to_the_target_layers_only() {
+        let e = engine();
+        for key in ["A", "B"] {
+            plain_layer(&e, key);
+            e.register_property_script(
+                &format!("{key}/alpha"),
+                key,
+                "let seen = '';
+                 export function cursorEnter() { seen += 'E'; }
+                 export function cursorLeave() { seen += 'L'; }
+                 export function cursorClick() { seen += 'C'; }
+                 export function update(v) { return seen; }",
+                "1",
+            )
+            .unwrap();
+        }
+        assert!(e.has_any_cursor_handler());
+        assert!(e.has_cursor_handler(CursorEventKind::Enter));
+        e.dispatch_cursor_to(CursorEventKind::Enter, 0.0, 0.0, &["B".into()])
+            .unwrap();
+        e.dispatch_cursor_to(CursorEventKind::Click, 0.0, 0.0, &["B".into()])
+            .unwrap();
+        e.dispatch_cursor_to(CursorEventKind::Leave, 0.0, 0.0, &["B".into()])
+            .unwrap();
+        // No layer under the cursor: nobody is called.
+        e.dispatch_cursor_to(CursorEventKind::Click, 0.0, 0.0, &[])
+            .unwrap();
+        let v = step(&e);
+        assert_eq!(v["A/alpha"], "");
+        assert_eq!(v["B/alpha"], "ECL");
+    }
+
+    #[test]
+    fn local_storage_loads_saves_changes_and_enforces_the_limit() {
+        let e = engine();
+        e.load_storage("global", r#"{"n":3,"o":{"a":[1,2]}}"#)
+            .unwrap();
+        e.load_storage("screen", "not json").unwrap();
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) {
+                 const G = localStorage.LOCATION_GLOBAL, t = engine.runtime;
+                 let r = localStorage.get('n', G) + '|' + localStorage.get('o', G).a[1] + '|' + localStorage.get('n');
+                 if (t === 1) { localStorage.set('n', 4, G); localStorage.set('o', { a: [1, 2] }, G); }
+                 if (t === 2) {
+                     try { localStorage.set('big', 'x'.repeat(100001)); r += '|stored'; }
+                     catch (e) { r += '|refused:' + localStorage.get('big'); }
+                 }
+                 return r;
+             }",
+            "0",
+        )
+        .unwrap();
+        assert!(e.take_storage().unwrap().is_empty());
+        assert_eq!(step_at(&e, 1.0).0["s"], "3|2|undefined");
+        // Only the changed location, once; an unchanged value is not a change.
+        assert_eq!(
+            e.take_storage().unwrap(),
+            vec![(
+                "global".to_string(),
+                r#"{"n":4,"o":{"a":[1,2]}}"#.to_string()
+            )]
+        );
+        assert!(e.take_storage().unwrap().is_empty());
+        assert_eq!(step_at(&e, 2.0).0["s"], "4|2|undefined|refused:undefined");
+        assert!(e.take_storage().unwrap().is_empty());
+    }
+
+    #[test]
+    fn destroy_layer_queues_removal_and_drops_its_scripts() {
+        let e = engine();
+        for key in ["A", "B"] {
+            plain_layer(&e, key);
+        }
+        e.register_property_script(
+            "A/alpha",
+            "A",
+            "export function update(v) {
+                 if (engine.runtime === 1) thisScene.destroyLayer('B');
+                 return thisScene.enumerateLayers().map((l) => l.name).join(',');
+             }",
+            "1",
+        )
+        .unwrap();
+        e.register_property_script(
+            "B/alpha",
+            "B",
+            "export function update(v) { return 0.5; }",
+            "1",
+        )
+        .unwrap();
+        let (v, c) = step_at(&e, 1.0);
+        assert_eq!(v["A/alpha"], "A");
+        assert_eq!(c, vec![cmd("destroy", "B", "", "")]);
+        assert_eq!(e.remove_layer("B").unwrap(), vec!["B/alpha".to_string()]);
+        assert!(!step(&e).contains_key("B/alpha"));
     }
 
     #[test]
@@ -2540,7 +3319,7 @@ mod tests {
     fn frame<'a>(left: &'a [f32; 64], right: &'a [f32; 64], t: f32) -> FrameInput<'a> {
         FrameInput {
             dt: 0.016,
-            runtime: t,
+            runtime: f64::from(t),
             cursor_world: [0.0; 3],
             input: Some(InputState {
                 cursor_screen: [1.0, 2.0],

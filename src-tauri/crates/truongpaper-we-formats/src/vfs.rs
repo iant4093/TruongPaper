@@ -89,7 +89,7 @@ impl VfsAsset<'_> {
         match &mut self {
             Self::File(file, _) => {
                 file.seek(SeekFrom::Start(range.start as u64))?;
-                let mut bytes = Vec::new();
+                let mut bytes = Vec::with_capacity(range.len());
                 file.take(range.len() as u64).read_to_end(&mut bytes)?;
                 if bytes.len() != range.len() {
                     return Err(Error::new(ErrorKind::UnexpectedEof, "Asset was truncated"));

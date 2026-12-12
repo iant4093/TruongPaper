@@ -4,6 +4,7 @@
 //! terminator ([`WeBinaryExt::read_string_i32_size`]); `.tex` uses null-terminated C strings
 //! ([`WeBinaryExt::read_n_string`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Cursor, Error, ErrorKind, Read, Result as IoResult, Seek};
 
@@ -212,13 +213,14 @@ impl TexHeader {
 }
 
 #[derive(Debug, Clone)]
-pub struct TexMipmap {
+pub struct TexMipmap<'a> {
     pub width: i32,
     pub height: i32,
     pub is_lz4_compressed: bool,
     pub decompressed_bytes_count: i32,
-    /// Decompressed via `lz4_flex` when `is_lz4_compressed == true`.
-    pub raw_bytes: Vec<u8>,
+    /// Decompressed via `lz4_flex` when `is_lz4_compressed == true`; a stored payload is
+    /// borrowed from the input bytes.
+    pub raw_bytes: Cow<'a, [u8]>,
 }
 
 #[derive(Debug, Clone)]
@@ -234,18 +236,19 @@ pub struct TexFrameInfo {
 }
 
 #[derive(Debug, Clone)]
-pub struct ParsedTex {
+pub struct ParsedTex<'a> {
     pub header: TexHeader,
     /// FreeImageFormat: -1 = raw/DXT pixels, 0 = BMP, 2 = JPEG, 13 = PNG, 25 = GIF, 35 = MP4 video.
     pub free_image_format: i32,
     /// Effective TEXB container layout used for the mipmaps (1..=4, after the TEXB0004 downgrade).
     pub container_version: u32,
-    pub images: Vec<Vec<TexMipmap>>,
+    /// Per image, only the full-size mipmap: the smaller levels are skipped, not decoded.
+    pub images: Vec<Vec<TexMipmap<'a>>>,
     /// `(gif_width, gif_height, frames)`.
     pub sprite_frames: Option<(i32, i32, Vec<TexFrameInfo>)>,
 }
 
-impl ParsedTex {
+impl ParsedTex<'_> {
     pub fn uv_scale(&self) -> [f32; 2] {
         self.header.uv_scale()
     }
@@ -301,13 +304,21 @@ fn read_count(r: &mut Cursor<&[u8]>, what: &str) -> IoResult<usize> {
     Ok(n as usize)
 }
 
-pub fn parse_tex(bytes: &[u8]) -> IoResult<ParsedTex> {
+/// Parses a `.tex`. Mipmap payloads borrow from `bytes` unless LZ4-compressed. Only the first
+/// (full-size) mipmap of each image is kept, since nothing uploads the smaller levels.
+pub fn parse_tex(bytes: &[u8]) -> IoResult<ParsedTex<'_>> {
     parse_tex_with_budget(bytes, MAX_TEX_TOTAL_BYTES)
 }
 
-fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTex> {
-    let mut r = Cursor::new(bytes);
+/// Bytes [`parse_tex_header`] needs: two 9-byte magics and seven 4-byte fields.
+pub const TEX_HEADER_BYTES: usize = 46;
 
+/// Reads only the `.tex` header (for sizing), from at least the first [`TEX_HEADER_BYTES`].
+pub fn parse_tex_header(bytes: &[u8]) -> IoResult<TexHeader> {
+    read_tex_header(&mut Cursor::new(bytes))
+}
+
+fn read_tex_header(r: &mut Cursor<&[u8]>) -> IoResult<TexHeader> {
     let magic1 = r.read_n_string(16)?;
     if magic1 != "TEXV0005" {
         return Err(invalid(format!("Invalid TEX magic1: {magic1}")));
@@ -344,6 +355,12 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
             )));
         }
     }
+    Ok(header)
+}
+
+fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTex<'_>> {
+    let mut r = Cursor::new(bytes);
+    let header = read_tex_header(&mut r)?;
 
     let container_magic = r.read_n_string(16)?;
     let image_count = read_count(&mut r, "image")?;
@@ -363,9 +380,9 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
                 "TEX image declares {mipmap_count} mipmaps (limit {MAX_TEX_MIPMAPS})"
             )));
         }
-        let mut mipmaps = Vec::with_capacity(mipmap_count.min(64));
+        let mut mipmaps = Vec::with_capacity(1);
 
-        for _ in 0..mipmap_count {
+        for mip_index in 0..mipmap_count {
             if container_version == 4 {
                 let _param1 = r.read_i32_le()?; // == 1
                 let _param2 = r.read_i32_le()?; // == 2
@@ -395,10 +412,12 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
                     format!("Mipmap payload of {byte_count} bytes exceeds file size"),
                 ));
             }
-            // Borrow the payload from the input; only a stored (non-LZ4) payload is copied.
             let start = r.position() as usize;
             let payload: &[u8] = &bytes[start..start + byte_count];
             r.set_position((start + byte_count) as u64);
+            if mip_index > 0 {
+                continue;
+            }
             // Charge the decoded size before allocating it.
             let charge = if is_lz4 {
                 decompressed_len.max(0) as usize
@@ -428,10 +447,12 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
                         )));
                     }
                 }
-                lz4_flex::block::decompress(payload, decompressed_len as usize)
-                    .map_err(|e| invalid(e.to_string()))?
+                Cow::Owned(
+                    lz4_flex::block::decompress(payload, decompressed_len as usize)
+                        .map_err(|e| invalid(e.to_string()))?,
+                )
             } else {
-                payload.to_vec()
+                Cow::Borrowed(payload)
             };
 
             mipmaps.push(TexMipmap {
@@ -550,7 +571,7 @@ pub fn decode_tex_mipmap_to_rgba8(
         .filter(|p| p.saturating_mul(4) <= MAX_MIPMAP_BYTES)
         .ok_or_else(|| invalid("Mipmap dimensions too large"))?;
     let mut out = vec![0u8; pixels * 4];
-    let src = &mipmap.raw_bytes;
+    let src: &[u8] = &mipmap.raw_bytes;
     match format {
         TexFormat::RGBA8888 => {
             let expected = pixels * 4;
@@ -577,10 +598,12 @@ pub fn decode_tex_mipmap_to_rgba8(
                     "Truncated RG88 mipmap",
                 ));
             }
+            // Two channels, sampled like a GPU RG8 texture (b = 0, a = 1): flow maps read
+            // `.rg`. Image shaders that want luminance + alpha convert via TEX0FORMAT.
             for i in 0..pixels {
                 let r = src[i * 2];
                 let g = src[i * 2 + 1];
-                out[i * 4..i * 4 + 4].copy_from_slice(&[r, r, r, g]);
+                out[i * 4..i * 4 + 4].copy_from_slice(&[r, g, 0, 255]);
             }
         }
         TexFormat::DXT1 => {
@@ -903,13 +926,40 @@ mod tests {
     fn tex_total_payload_budget_is_enforced() {
         let mut b = tex_header(0, 0);
         b.extend(nstr("TEXB0001"));
-        b.extend(i32le(1));
-        b.extend(i32le(3));
+        b.extend(i32le(3)); // image count
         for _ in 0..3 {
+            b.extend(i32le(1)); // mipmap count
             b.extend(mip_v1(2, 1, &[0u8; 8]));
         }
         assert!(parse_tex_with_budget(&b, 24).is_ok());
         assert!(parse_tex_with_budget(&b, 23).is_err());
+    }
+
+    #[test]
+    fn tex_keeps_only_the_first_mipmap() {
+        let raw: Vec<u8> = (0..64u8).collect();
+        let comp = lz4_flex::block::compress(&raw);
+        let mut b = tex_header(0, 0);
+        b.extend(nstr("TEXB0002"));
+        b.extend(i32le(1));
+        b.extend(i32le(2));
+        b.extend(mip_v2(4, 4, true, raw.len() as i32, &comp));
+        // A smaller level that is never decoded (or charged), even if it would not decompress.
+        b.extend(mip_v2(2, 2, true, 16, &[0xFF; 3]));
+        let t = parse_tex_with_budget(&b, raw.len()).unwrap();
+        assert_eq!(t.images[0].len(), 1);
+        assert_eq!(t.images[0][0].raw_bytes, raw);
+    }
+
+    #[test]
+    fn tex_stored_payload_is_borrowed() {
+        let mut b = tex_header(0, 0);
+        b.extend(nstr("TEXB0001"));
+        b.extend(i32le(1));
+        b.extend(i32le(1));
+        b.extend(mip_v1(2, 1, &[9u8; 8]));
+        let t = parse_tex(&b).unwrap();
+        assert!(matches!(t.images[0][0].raw_bytes, Cow::Borrowed(_)));
     }
 
     #[test]
@@ -952,10 +1002,10 @@ mod tests {
             b.extend(i32le(FIF_UNKNOWN));
             b.extend(i32le(1));
             b.extend(mip_v2(300, 200, false, 0, data));
-            parse_tex(&b).unwrap()
+            parse_tex(&b).unwrap().is_mp4()
         };
-        assert!(build(tex_flags::IS_VIDEO_TEXTURE | 3, mp4).is_mp4());
-        assert!(!build(tex_flags::IS_VIDEO_TEXTURE, &[0u8; 16]).is_mp4());
+        assert!(build(tex_flags::IS_VIDEO_TEXTURE | 3, mp4));
+        assert!(!build(tex_flags::IS_VIDEO_TEXTURE, &[0u8; 16]));
     }
 
     #[test]
@@ -1089,13 +1139,13 @@ mod tests {
 
     // ---- pixel decoders --------------------------------------------------------------------
 
-    fn mip(w: i32, h: i32, data: Vec<u8>) -> TexMipmap {
+    fn mip(w: i32, h: i32, data: Vec<u8>) -> TexMipmap<'static> {
         TexMipmap {
             width: w,
             height: h,
             is_lz4_compressed: false,
             decompressed_bytes_count: 0,
-            raw_bytes: data,
+            raw_bytes: data.into(),
         }
     }
 
@@ -1115,7 +1165,7 @@ mod tests {
 
         let rg = decode_tex_mipmap_to_rgba8(TexFormat::RG88, FIF_UNKNOWN, &mip(1, 1, vec![5, 9]))
             .unwrap();
-        assert_eq!(rg, vec![5, 5, 5, 9]);
+        assert_eq!(rg, vec![5, 9, 0, 255]);
 
         assert!(
             decode_tex_mipmap_to_rgba8(TexFormat::R8, FIF_UNKNOWN, &mip(4, 4, vec![0; 3])).is_err()

@@ -13,6 +13,8 @@
 //! in the editor). Semantics implemented here:
 //! - `mode`: `"loop"` wraps, `"mirror"` ping-pongs, `"single"` plays once and holds the last key.
 //! - `startpaused`: the animation waits for a script `play()`, so it holds frame 0.
+//! - Scripts (`IAnimation`) play, pause, stop, seek and change the rate through
+//!   [`TimelineState`]; the script runtime mirrors the same formula for `getFrame()`.
 //! - Between keys the value follows a cubic Bezier through each key's `front` / `back` handle
 //!   (`y` offsets in value units); disabled handles are flat.
 use crate::json::Value;
@@ -32,6 +34,17 @@ pub enum TimelineMode {
     Single,
 }
 
+/// Playback state: the unfolded frame is `frame0 + (t - t0) * fps * rate` while playing, and
+/// `frame0` while paused. `mode` folds it onto `0..=length`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimelineState {
+    pub frame0: f64,
+    /// Scene seconds at which `frame0` was shown.
+    pub t0: f64,
+    pub playing: bool,
+    pub rate: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Timeline {
     channels: Vec<Vec<Key>>,
@@ -40,6 +53,9 @@ pub struct Timeline {
     pub length: f32,
     pub mode: TimelineMode,
     pub start_paused: bool,
+    /// `options.name` (the name set in the editor's animation options; may be empty).
+    pub name: String,
+    pub state: TimelineState,
 }
 
 fn handle_y(v: Option<&Value>) -> f32 {
@@ -97,46 +113,69 @@ impl Timeline {
             Some("mirror") => TimelineMode::Mirror,
             _ => TimelineMode::Loop,
         };
+        let start_paused = opts
+            .and_then(|o| o.get("startpaused"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Some(Self {
             channels,
             fps: num("fps").unwrap_or(30.0),
             length: num("length").unwrap_or(last_key.max(1.0)),
             mode,
-            start_paused: opts
-                .and_then(|o| o.get("startpaused"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            start_paused,
+            name: opts
+                .and_then(|o| o.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            state: TimelineState {
+                frame0: 0.0,
+                t0: 0.0,
+                playing: !start_paused,
+                rate: 1.0,
+            },
         })
     }
 
     /// Timeline frame shown `seconds` after the scene started.
-    pub fn frame_at(&self, seconds: f32) -> f32 {
-        if self.start_paused || !seconds.is_finite() {
+    pub fn frame_at(&self, seconds: f64) -> f32 {
+        let st = self.state;
+        let p = if st.playing && seconds.is_finite() {
+            st.frame0 + (seconds - st.t0) * f64::from(self.fps) * st.rate
+        } else {
+            st.frame0
+        };
+        if !p.is_finite() {
             return 0.0;
         }
-        let f = seconds.max(0.0) * self.fps;
-        let len = self.length.max(f32::EPSILON);
-        match self.mode {
-            TimelineMode::Single => f.min(len),
-            TimelineMode::Loop => f.rem_euclid(len),
+        let len = f64::from(self.length).max(1e-6);
+        let f = match self.mode {
+            TimelineMode::Single => p.clamp(0.0, len),
+            TimelineMode::Loop => p.rem_euclid(len),
             TimelineMode::Mirror => {
-                let p = f.rem_euclid(2.0 * len);
-                if p > len {
-                    2.0 * len - p
+                let q = p.rem_euclid(2.0 * len);
+                if q > len {
+                    2.0 * len - q
                 } else {
-                    p
+                    q
                 }
             }
-        }
+        };
+        f as f32
     }
 
     /// Channel values (`[x]`, `[x, y]` or `[x, y, z]`) `seconds` after the scene started.
-    pub fn sample(&self, seconds: f32) -> Vec<f32> {
+    pub fn sample(&self, seconds: f64) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.channels.len());
+        self.sample_into(seconds, &mut out);
+        out
+    }
+
+    /// Like [`Self::sample`], written into `out` (cleared first) to reuse its allocation.
+    pub fn sample_into(&self, seconds: f64, out: &mut Vec<f32>) {
         let frame = self.frame_at(seconds);
-        self.channels
-            .iter()
-            .map(|keys| sample_channel(keys, frame))
-            .collect()
+        out.clear();
+        out.extend(self.channels.iter().map(|keys| sample_channel(keys, frame)));
     }
 }
 
@@ -221,6 +260,51 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert!((v[0] - 0.5).abs() < 1e-3);
         assert!(v[1] > 5.0, "front handle lifts the curve: {}", v[1]);
+    }
+
+    #[test]
+    fn script_state_pauses_seeks_and_resumes() {
+        let mut t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 10 } ],
+            "options": { "fps": 10, "length": 10, "mode": "loop", "startpaused": true, "name": "Slide" } }"#,
+        );
+        assert_eq!(t.name, "Slide");
+        assert!(!t.state.playing);
+        assert_eq!(t.frame_at(5.0), 0.0);
+        // play() at 2 s from frame 0.
+        t.state = TimelineState {
+            frame0: 0.0,
+            t0: 2.0,
+            playing: true,
+            rate: 1.0,
+        };
+        assert!((t.frame_at(2.5) - 5.0).abs() < 1e-4);
+        // pause() at 2.3 s holds frame 3; setFrame(8) at double rate resumes from 8.
+        t.state = TimelineState {
+            frame0: 3.0,
+            t0: 2.3,
+            playing: false,
+            rate: 1.0,
+        };
+        assert!((t.frame_at(100.0) - 3.0).abs() < 1e-4);
+        t.state = TimelineState {
+            frame0: 8.0,
+            t0: 4.0,
+            playing: true,
+            rate: 2.0,
+        };
+        assert!((t.frame_at(4.05) - 9.0).abs() < 1e-4);
+        assert!((t.frame_at(4.15) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn days_of_uptime_keep_frame_precision() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 30, "value": 30 } ],
+            "options": { "fps": 30, "length": 30, "mode": "loop" } }"#,
+        );
+        let day = 3.0 * 86_400.0;
+        assert!((t.frame_at(day + 0.5) - 15.0).abs() < 1e-3);
     }
 
     #[test]

@@ -25,10 +25,10 @@ use std::collections::{HashMap, HashSet};
 
 use glam::{Mat4, Vec2, Vec3};
 use truongpaper_we_formats::{
-    parse_scene_json, parse_tex, parse_user_properties, parse_vec2_or, parse_vec3_or,
+    parse_scene_json, parse_tex_header, parse_user_properties, parse_vec2_or, parse_vec3_or,
     parse_vec_components, resolve_bound_bool, resolve_bound_value, resolve_json_binding,
     FlexibleVecString, SceneEffectRef, SceneFile, SceneObject, UserBoundValue, UserConditionSpec,
-    UserPropertyMap, WeVirtualFileSystem,
+    UserPropertyMap, WeVirtualFileSystem, TEX_HEADER_BYTES,
 };
 
 use crate::diagnostics::DiagnosticsLog;
@@ -37,11 +37,11 @@ use crate::particles::{ParticleFile, ParticleOverrides, ParticleSystemInstance};
 use crate::scene_assets::{material_texture_path, MaterialFile, ModelJsonFile};
 use crate::scene_camera::{active_camera, collect_camera_objects, CameraObjectRef};
 use crate::scene_math::{
-    build_pass_matrices, layer_model_matrix, layer_pivot_matrix, parallax_eye_offset,
+    alignment_offset, build_pass_matrices, layer_pivot_matrix, parallax_eye_offset,
     scene_orthographic_projection, LayerTransform, PassMatrices, DEFAULT_SCENE_SIZE,
 };
 use crate::text::{HAlign, TextStyle, VAlign, DEFAULT_POINT_SIZE};
-use crate::timeline::Timeline;
+use crate::timeline::{Timeline, TimelineMode, TimelineState};
 
 pub const DEFAULT_PERSPECTIVE_FOV_DEGREES: f32 = 50.0;
 pub const DEFAULT_PERSPECTIVE_NEARZ: f32 = 0.01;
@@ -160,8 +160,8 @@ impl Default for CameraRuntime {
 /// Per-frame camera motion (parallax smoothing and shake).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraState {
-    /// Seconds accumulated by [`CameraState::step`].
-    pub time: f32,
+    /// Seconds accumulated by [`CameraState::step`] (f64: shake stays smooth after days).
+    pub time: f64,
     /// Last pointer position, `[0,1]` on the monitor.
     pub pointer: Vec2,
     /// Unsmoothed parallax offset (fraction of the scene size).
@@ -196,7 +196,7 @@ impl CameraState {
     /// exponentially with time constant `cameraparallaxdelay` (`<= 0` jumps immediately).
     pub fn step(&mut self, dt: f32, pointer: Vec2, runtime: &CameraRuntime) {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        self.time += dt;
+        self.time += f64::from(dt);
         if pointer.is_finite() {
             self.pointer = pointer;
         }
@@ -236,10 +236,11 @@ impl CameraState {
 /// Deterministic camera shake approximation (scene units):
 /// `amplitude * mix((sin(t*s*1.0), cos(t*s*1.3)), (sin(t*s*3.7), cos(t*s*4.3)), roughness)`.
 /// `roughness` is clamped to `[0,1]` and blends in the higher-frequency term.
-pub fn camera_shake_offset(time: f32, amplitude: f32, roughness: f32, speed: f32) -> Vec2 {
-    let ts = time * speed;
-    let base = Vec2::new((ts * 1.0).sin(), (ts * 1.3).cos());
-    let high = Vec2::new((ts * 3.7).sin(), (ts * 4.3).cos());
+pub fn camera_shake_offset(time: f64, amplitude: f32, roughness: f32, speed: f32) -> Vec2 {
+    let ts = time * f64::from(speed);
+    let wave = |k: f64, f: fn(f64) -> f64| f(ts * k) as f32;
+    let base = Vec2::new(wave(1.0, f64::sin), wave(1.3, f64::cos));
+    let high = Vec2::new(wave(3.7, f64::sin), wave(4.3, f64::cos));
     let r = roughness.clamp(0.0, 1.0);
     (base * (1.0 - r) + high * r) * amplitude
 }
@@ -340,6 +341,64 @@ pub struct SceneLayer {
     /// Unique script key for a layer whose name an earlier layer of the same class (text or
     /// not) already uses; `name` stays the scene name so `getLayer(name)` finds the first.
     pub dup_key: Option<String>,
+    /// Effect visibility set by a script (`getEffect(..).visible`), per effect; `None` keeps the
+    /// scene's (user-bound) value.
+    pub effect_visible: Vec<Option<bool>>,
+    /// Sprite-sheet playback set by a script (`getTextureAnimation()`); `None` follows the
+    /// scene clock.
+    pub texture_anim: Option<TextureAnimState>,
+    /// "Enable click events": the layer takes cursor events (and blocks those below it).
+    pub solid: bool,
+    /// Removed by `thisScene.destroyLayer()`: never drawn again.
+    pub removed: bool,
+}
+
+/// Sprite-sheet clock set by a script: the sheet time is `s0 + (t - t0) * rate` while playing,
+/// `s0` while paused (`t` is scene seconds).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextureAnimState {
+    pub s0: f64,
+    pub t0: f64,
+    pub playing: bool,
+    pub rate: f64,
+}
+
+impl TextureAnimState {
+    /// Sheet time at scene time `t`.
+    pub fn time_at(&self, t: f64) -> f64 {
+        if self.playing {
+            self.s0 + (t - self.t0) * self.rate
+        } else {
+            self.s0
+        }
+    }
+}
+
+impl SceneLayer {
+    /// Whether effect `index` is on: the script's choice, else the scene's value.
+    pub fn effect_on(&self, index: usize, user_props: &UserPropertyMap) -> bool {
+        match self.effect_visible.get(index).copied().flatten() {
+            Some(on) => on,
+            None => self
+                .effects
+                .get(index)
+                .is_some_and(|e| resolve_bound_bool(&e.visible, user_props)),
+        }
+    }
+}
+
+/// A keyframe animation as SceneScript sees it (`getAnimation`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationInfo {
+    /// Script key of the layer ([`SceneLayer::key`]).
+    pub layer: String,
+    pub property: String,
+    pub name: String,
+    pub fps: f32,
+    pub length: f32,
+    /// 0 loop, 1 mirror, 2 single.
+    pub mode: u8,
+    pub playing: bool,
 }
 
 impl SceneLayer {
@@ -461,6 +520,11 @@ pub struct SceneGraph {
     effect_overrides: HashMap<(usize, usize, usize), HashMap<String, Value>>,
     /// Camera assets (perspective scenes); the bottom-most visible one sets the view.
     camera_objects: Vec<CameraObjectRef>,
+    /// A layer transform changed since world matrices were last computed ([`Self::update_world`]).
+    world_dirty: bool,
+    /// Reused per-frame buffers: sampled animation channels and node pivot matrices.
+    anim_scratch: Vec<f32>,
+    pivot_scratch: Vec<Option<Mat4>>,
 }
 
 impl std::fmt::Debug for SceneGraph {
@@ -805,6 +869,9 @@ impl SceneGraph {
             zoom_timeline: None,
             effect_overrides: HashMap::new(),
             camera_objects: raw.as_ref().map(collect_camera_objects).unwrap_or_default(),
+            world_dirty: false,
+            anim_scratch: Vec::new(),
+            pivot_scratch: Vec::new(),
         };
         let perspective = raw.is_some()
             && graph
@@ -825,6 +892,7 @@ impl SceneGraph {
             graph.collect_animations(raw);
         }
         graph.step_animations(0.0);
+        graph.update_world();
         Ok(graph)
     }
 
@@ -1015,9 +1083,13 @@ impl SceneGraph {
                         .map(|d| parse_vec2_or(d, Vec2::ZERO))
                         .unwrap_or(Vec2::ZERO),
                     color_blend_mode: obj.color_blend_mode.unwrap_or(0),
+                    effect_visible: vec![None; obj.effects.len()],
                     effects: obj.effects.clone(),
                     fallback_size,
                     dup_key: None,
+                    texture_anim: None,
+                    solid: obj.solid.unwrap_or(true),
+                    removed: false,
                 });
             }
             self.nodes.push(node);
@@ -1263,16 +1335,15 @@ impl SceneGraph {
             .filter(|p| !p.starts_with("_rt_"));
         let mut size = model_size;
         if let Some(tex_path) = &base_tex {
-            let bytes = vfs
-                .read_bytes(tex_path)
+            let asset = vfs
+                .open_asset(tex_path)
                 .map_err(|e| format!("cannot read texture {tex_path}: {e}"))?;
             if size.is_none() {
-                match parse_tex(&bytes) {
-                    Ok(tex) if tex.header.image_width > 0 && tex.header.image_height > 0 => {
-                        size = Some(Vec2::new(
-                            tex.header.image_width as f32,
-                            tex.header.image_height as f32,
-                        ));
+                // Only the header: the renderer reads the whole file once, when it decodes it.
+                let head = asset.size().min(TEX_HEADER_BYTES);
+                match asset.read(0..head).and_then(|b| parse_tex_header(&b)) {
+                    Ok(h) if h.image_width > 0 && h.image_height > 0 => {
+                        size = Some(Vec2::new(h.image_width as f32, h.image_height as f32));
                     }
                     Ok(_) => {}
                     Err(e) => tracing::warn!("cannot parse texture header {tex_path}: {e}"),
@@ -1349,72 +1420,193 @@ impl SceneGraph {
         !self.animations.is_empty() || self.zoom_timeline.is_some()
     }
 
-    /// Applies every keyframe animation at `seconds` after the scene started.
-    pub fn step_animations(&mut self, seconds: f32) {
+    /// Every keyframe animation on a layer property, for the script runtime.
+    pub fn animation_infos(&self) -> Vec<AnimationInfo> {
+        self.animations
+            .iter()
+            .map(|(li, prop, tl)| AnimationInfo {
+                layer: self.layers[*li].key(),
+                property: prop.as_str().to_string(),
+                name: tl.name.clone(),
+                fps: tl.fps,
+                length: tl.length,
+                mode: match tl.mode {
+                    TimelineMode::Loop => 0,
+                    TimelineMode::Mirror => 1,
+                    TimelineMode::Single => 2,
+                },
+                playing: tl.state.playing,
+            })
+            .collect()
+    }
+
+    /// Script playback control of the animation on `property` of layer `layer_key`. Returns
+    /// `false` when there is no such animation.
+    pub fn set_animation_state(
+        &mut self,
+        layer_key: &str,
+        property: &str,
+        state: TimelineState,
+    ) -> bool {
+        let Some(li) = self.find_layer(layer_key) else {
+            return false;
+        };
+        let Some(prop) = ScriptProperty::parse(property) else {
+            return false;
+        };
+        match self
+            .animations
+            .iter_mut()
+            .find(|(l, p, _)| *l == li && *p == prop)
+        {
+            Some((_, _, tl)) => {
+                tl.state = state;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Script effect visibility (`getEffect(..).visible`). Bumps [`Self::render_epoch`] when the
+    /// effect turns on or off, so the renderer rebuilds the layer's effect chain.
+    pub fn set_effect_visible(&mut self, layer_key: &str, effect: usize, visible: bool) -> bool {
+        let Some(li) = self.find_layer(layer_key) else {
+            return false;
+        };
+        let props = &self.user_props;
+        let layer = &mut self.layers[li];
+        if effect >= layer.effect_visible.len() {
+            return false;
+        }
+        let was = layer.effect_on(effect, props);
+        layer.effect_visible[effect] = Some(visible);
+        if was != visible {
+            self.render_epoch += 1;
+        }
+        true
+    }
+
+    /// Script sprite-sheet playback of layer `layer_key` (`None`: back to the scene clock).
+    pub fn set_texture_animation(&mut self, layer_key: &str, state: Option<TextureAnimState>) {
+        if let Some(li) = self.find_layer(layer_key) {
+            self.layers[li].texture_anim = state;
+        }
+    }
+
+    /// `thisScene.destroyLayer()`: the layer (and what hangs below it) is never drawn again.
+    pub fn remove_layer(&mut self, layer_key: &str) -> bool {
+        match self.find_layer(layer_key) {
+            Some(li) if !self.layers[li].removed => {
+                self.layers[li].removed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the cursor (`[0,1]`, top-left origin) is over layer `li`'s quad as drawn, with
+    /// its transform, parents, parallax and the camera. Layers without a size never hit.
+    pub fn layer_hit(&self, li: usize, camera: &CameraState, cursor_norm: Vec2) -> bool {
+        let Some(layer) = self.layers.get(li) else {
+            return false;
+        };
+        let half = layer.transform.size * 0.5;
+        if !half.is_finite() || half.min_element() <= 0.0 || !cursor_norm.is_finite() {
+            return false;
+        }
+        // No determinant threshold: orthographic depth ranges make it tiny but valid.
+        let mvp = self.layer_pass_matrices(li, camera).model_view_projection;
+        if mvp.determinant() == 0.0 {
+            return false;
+        }
+        let inv = mvp.inverse();
+        let ndc = Vec2::new(cursor_norm.x * 2.0 - 1.0, 1.0 - cursor_norm.y * 2.0);
+        // The cursor ray in layer space, cut with the quad's plane (z = 0).
+        let a = inv.project_point3(ndc.extend(0.0));
+        let b = inv.project_point3(ndc.extend(1.0));
+        let d = b - a;
+        if d.z.abs() < 1e-6 || !a.is_finite() || !b.is_finite() {
+            return false;
+        }
+        let p = a + d * (-a.z / d.z);
+        p.x.abs() <= half.x && p.y.abs() <= half.y
+    }
+
+    /// Applies every keyframe animation at `seconds` after the scene started. World matrices
+    /// are refreshed by the next [`Self::update_world`].
+    pub fn step_animations(&mut self, seconds: f64) {
+        let mut comps = std::mem::take(&mut self.anim_scratch);
         if let Some(tl) = &self.zoom_timeline {
-            if let Some(z) = tl.sample(seconds).first().copied().filter(|z| *z > 0.0) {
+            tl.sample_into(seconds, &mut comps);
+            if let Some(z) = comps.first().copied().filter(|z| *z > 0.0) {
                 self.camera.zoom = z;
             }
         }
-        if self.animations.is_empty() {
-            return;
-        }
-        let mut transform_changed = false;
         let anims = std::mem::take(&mut self.animations);
         for (li, prop, tl) in &anims {
-            let comps = tl.sample(seconds);
-            let value = comps
-                .iter()
-                .map(|c| c.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let (ok, moved) = self.apply_property_value(*li, *prop, &value);
-            transform_changed |= ok && moved;
+            tl.sample_into(seconds, &mut comps);
+            let (ok, moved) = self.apply_property_components(*li, *prop, &comps);
+            self.world_dirty |= ok && moved;
         }
         self.animations = anims;
-        if transform_changed {
+        self.anim_scratch = comps;
+    }
+
+    /// Recomputes world matrices if a layer transform changed since the last call. Script and
+    /// animation writes only mark them stale, so a frame with many writes computes each once.
+    pub fn update_world(&mut self) {
+        if self.world_dirty {
             self.recompute_world();
         }
     }
 
     /// Copies layer transforms into the nodes and recomputes every world matrix.
     fn recompute_world(&mut self) {
-        for node_index in 0..self.nodes.len() {
-            if let Some(li) = self.nodes[node_index].layer {
-                self.nodes[node_index].transform = self.layers[li].transform.clone();
+        self.world_dirty = false;
+        for node in &mut self.nodes {
+            if let Some(li) = node.layer {
+                let (src, dst) = (&self.layers[li].transform, &mut node.transform);
+                dst.origin = src.origin;
+                dst.scale = src.scale;
+                dst.angles = src.angles;
+                dst.size = src.size;
+                dst.alignment.clone_from(&src.alignment);
             }
         }
-        let locals: Vec<Mat4> = self
-            .nodes
-            .iter()
-            .map(|n| layer_model_matrix(&n.transform))
-            .collect();
-        let pivots: Vec<Mat4> = self
-            .nodes
-            .iter()
-            .map(|n| layer_pivot_matrix(&n.transform))
-            .collect();
-        for i in 0..self.nodes.len() {
-            let mut chain = vec![i];
-            let mut cur = self.nodes[i].parent;
-            while let Some(p) = cur {
-                if chain.len() > self.nodes.len() {
+        let n = self.nodes.len();
+        // `pivots[i]`: the space node i's children live in (ancestor pivots, attachments and
+        // its own pivot, no alignment anchor). Each node is computed once, parents first.
+        let mut pivots = std::mem::take(&mut self.pivot_scratch);
+        pivots.clear();
+        pivots.resize(n, None);
+        let mut chain = Vec::new();
+        for i in 0..n {
+            // Walk up to the first ancestor already computed; the length bound stops cycles.
+            chain.clear();
+            let mut cur = Some(i);
+            while let Some(c) = cur {
+                if pivots[c].is_some() || chain.len() > n {
                     break;
                 }
-                chain.push(p);
-                cur = self.nodes[p].parent;
+                chain.push(c);
+                cur = self.nodes[c].parent;
             }
-            // Ancestors contribute their pivot (no alignment anchor); the node itself is anchored.
-            let world = chain.iter().rev().fold(Mat4::IDENTITY, |acc, &n| {
-                let own = if n == i { locals[n] } else { pivots[n] };
-                if self.nodes[n].attachment == Vec3::ZERO {
-                    acc * own
-                } else {
-                    acc * Mat4::from_translation(self.nodes[n].attachment) * own
+            let mut acc = cur.and_then(|c| pivots[c]).unwrap_or(Mat4::IDENTITY);
+            for &c in chain.iter().rev() {
+                let attachment = self.nodes[c].attachment;
+                if attachment != Vec3::ZERO {
+                    acc *= Mat4::from_translation(attachment);
                 }
-            });
-            self.nodes[i].world = world;
+                acc *= layer_pivot_matrix(&self.nodes[c].transform);
+                pivots[c].get_or_insert(acc);
+            }
         }
+        for (node, pivot) in self.nodes.iter_mut().zip(&pivots) {
+            let anchor = alignment_offset(&node.transform.alignment, node.transform.size);
+            node.world =
+                pivot.unwrap_or(Mat4::IDENTITY) * Mat4::from_translation(anchor.extend(0.0));
+        }
+        self.pivot_scratch = pivots;
         for node in &self.nodes {
             if let Some(li) = node.layer {
                 self.layers[li].world_matrix = node.world;
@@ -1435,7 +1627,7 @@ impl SceneGraph {
         let Some(layer) = self.layers.get(li) else {
             return false;
         };
-        if !layer.visible {
+        if !layer.visible || layer.removed {
             return false;
         }
         let mut cur = layer.parent_object;
@@ -1449,7 +1641,7 @@ impl SceneGraph {
                 break;
             };
             let visible = match node.layer {
-                Some(pl) => self.layers[pl].visible,
+                Some(pl) => self.layers[pl].visible && !self.layers[pl].removed,
                 None => self
                     .scene
                     .objects
@@ -1722,9 +1914,7 @@ impl SceneGraph {
             return false;
         };
         let (ok, transform_changed) = self.apply_property_value(li, prop, value);
-        if transform_changed {
-            self.recompute_world();
-        }
+        self.world_dirty |= transform_changed;
         ok
     }
 
@@ -1802,57 +1992,20 @@ impl SceneGraph {
                 _ => (false, false),
             };
         }
-        let mut transform_changed = false;
         match prop {
-            ScriptProperty::Origin | ScriptProperty::Scale | ScriptProperty::Angles => {
-                let mut comps = parse_script_components(value);
-                if comps.is_empty() {
-                    return (false, false);
-                }
-                // A script returning a bare number for `scale` scales uniformly.
-                if prop == ScriptProperty::Scale && comps.len() == 1 {
-                    comps = vec![comps[0]; 3];
-                }
-                let slot = match prop {
-                    ScriptProperty::Origin => &mut layer.transform.origin,
-                    ScriptProperty::Scale => &mut layer.transform.scale,
-                    _ => &mut layer.transform.angles,
-                };
-                *slot = apply_components3(*slot, &comps);
-                transform_changed = true;
-            }
-            ScriptProperty::Size => {
+            ScriptProperty::Origin
+            | ScriptProperty::Scale
+            | ScriptProperty::Angles
+            | ScriptProperty::Size
+            | ScriptProperty::Color => {
                 let comps = parse_script_components(value);
-                if comps.is_empty() {
-                    return (false, false);
-                }
-                layer.transform.size = apply_components2(layer.transform.size, &comps);
-                transform_changed = true;
+                self.apply_property_components(li, prop, &comps)
             }
-            ScriptProperty::Color => {
-                let comps = parse_script_components(value);
-                if comps.is_empty() {
-                    return (false, false);
-                }
-                layer.color = apply_components3(layer.color, &comps);
-                if let SceneLayerKind::Solid { color } = &mut layer.kind {
-                    *color = layer.color;
-                }
-            }
-            ScriptProperty::Alpha | ScriptProperty::Brightness => {
-                let Ok(n) = raw.parse::<f32>() else {
-                    return (false, false);
-                };
-                if !n.is_finite() {
-                    return (false, false);
-                }
-                if prop == ScriptProperty::Alpha {
-                    layer.alpha = n;
-                } else {
-                    layer.brightness = n;
-                }
-            }
-            ScriptProperty::Text => return (false, false),
+            ScriptProperty::Alpha | ScriptProperty::Brightness => match raw.parse::<f32>() {
+                Ok(n) => self.apply_property_components(li, prop, &[n]),
+                Err(_) => (false, false),
+            },
+            ScriptProperty::Text => (false, false),
             ScriptProperty::Visible => {
                 layer.visible = match raw {
                     "true" => true,
@@ -1862,7 +2015,65 @@ impl SceneGraph {
                         Err(_) => return (false, false),
                     },
                 };
+                (true, false)
             }
+        }
+    }
+
+    /// Numeric form of [`Self::apply_property_value`] (keyframe animations use it directly).
+    /// Text is not numeric and is rejected.
+    fn apply_property_components(
+        &mut self,
+        li: usize,
+        prop: ScriptProperty,
+        comps: &[f32],
+    ) -> (bool, bool) {
+        let Some(layer) = self.layers.get_mut(li) else {
+            return (false, false);
+        };
+        let Some(&first) = comps.first() else {
+            return (false, false);
+        };
+        let mut transform_changed = false;
+        match prop {
+            ScriptProperty::Origin | ScriptProperty::Scale | ScriptProperty::Angles => {
+                // A script returning a bare number for `scale` scales uniformly.
+                let uniform = [first; 3];
+                let comps = if prop == ScriptProperty::Scale && comps.len() == 1 {
+                    &uniform[..]
+                } else {
+                    comps
+                };
+                let slot = match prop {
+                    ScriptProperty::Origin => &mut layer.transform.origin,
+                    ScriptProperty::Scale => &mut layer.transform.scale,
+                    _ => &mut layer.transform.angles,
+                };
+                *slot = apply_components3(*slot, comps);
+                transform_changed = true;
+            }
+            ScriptProperty::Size => {
+                layer.transform.size = apply_components2(layer.transform.size, comps);
+                transform_changed = true;
+            }
+            ScriptProperty::Color => {
+                layer.color = apply_components3(layer.color, comps);
+                if let SceneLayerKind::Solid { color } = &mut layer.kind {
+                    *color = layer.color;
+                }
+            }
+            ScriptProperty::Alpha | ScriptProperty::Brightness => {
+                if !first.is_finite() {
+                    return (false, false);
+                }
+                if prop == ScriptProperty::Alpha {
+                    layer.alpha = first;
+                } else {
+                    layer.brightness = first;
+                }
+            }
+            ScriptProperty::Text => return (false, false),
+            ScriptProperty::Visible => layer.visible = first != 0.0,
         }
         (true, transform_changed)
     }
@@ -1894,7 +2105,7 @@ impl SceneGraph {
         if let SceneLayerKind::Solid { color: c } = &mut layer.kind {
             *c = color;
         }
-        self.recompute_world();
+        self.world_dirty = true;
         true
     }
 

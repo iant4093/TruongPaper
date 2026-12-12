@@ -145,10 +145,23 @@ pub const DEFAULT_LIGHT_DIR: Vec3 = Vec3::new(-0.35, -0.6, -0.72);
 pub struct GpuModel {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
-    index_count: u32,
+    /// One draw per mesh material.
+    parts: Vec<GpuModelPart>,
+}
+
+struct GpuModelPart {
+    indices: std::ops::Range<u32>,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    material: ModelMaterial,
+}
+
+/// A mesh's material and textures, drawn over `indices` of the model's index list.
+pub struct ModelPart<'a> {
+    pub indices: std::ops::Range<u32>,
     pub material: ModelMaterial,
+    pub diffuse: &'a wgpu::TextureView,
+    pub mask: &'a wgpu::TextureView,
 }
 
 struct DepthTarget {
@@ -416,6 +429,22 @@ impl ModelResources {
         diffuse: &wgpu::TextureView,
         mask: &wgpu::TextureView,
     ) -> GpuModel {
+        let part = ModelPart {
+            indices: 0..mesh.indices.len() as u32,
+            material,
+            diffuse,
+            mask,
+        };
+        self.create_model_parts(device, mesh, vec![part])
+    }
+
+    /// Uploads `mesh` once and builds one bind group per part (mesh material).
+    pub fn create_model_parts(
+        &mut self,
+        device: &wgpu::Device,
+        mesh: &StaticMdl,
+        parts: Vec<ModelPart<'_>>,
+    ) -> GpuModel {
         let vertices: Vec<ModelVertex> = mesh
             .vertices
             .iter()
@@ -435,42 +464,51 @@ impl ModelResources {
             contents: bytemuck::cast_slice(&mesh.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("model3d_uniform"),
-            size: std::mem::size_of::<ModelUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("model3d_bind_group"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(diffuse),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(mask),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-        self.ensure_pipeline(device, Self::key(&material));
+        let total = mesh.indices.len() as u32;
+        let parts = parts
+            .into_iter()
+            .map(|part| {
+                let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("model3d_uniform"),
+                    size: std::mem::size_of::<ModelUniforms>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("model3d_bind_group"),
+                    layout: &self.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(part.diffuse),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(part.mask),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                });
+                self.ensure_pipeline(device, Self::key(&part.material));
+                GpuModelPart {
+                    indices: part.indices.start.min(total)..part.indices.end.min(total),
+                    uniform,
+                    bind_group,
+                    material: part.material,
+                }
+            })
+            .collect();
         GpuModel {
             vertex_buffer,
             index_buffer,
-            index_count: mesh.indices.len() as u32,
-            uniform,
-            bind_group,
-            material,
+            parts,
         }
     }
 
@@ -492,25 +530,24 @@ impl ModelResources {
         model: &GpuModel,
         frame: &ModelFrame,
     ) {
-        let m = &model.material;
-        let tint = frame.tint
-            * Vec4::new(m.color.x, m.color.y, m.color.z, m.alpha)
-            * Vec4::new(m.brightness, m.brightness, m.brightness, 1.0);
-        let uniforms = ModelUniforms {
-            mvp: frame.mvp.to_cols_array_2d(),
-            model: frame.model.to_cols_array_2d(),
-            tint: tint.to_array(),
-            emissive: [m.emissive.x, m.emissive.y, m.emissive.z, f32::from(m.lit)],
-            ambient: frame.ambient.extend(0.0).to_array(),
-            light_dir: frame.light_dir.extend(0.0).to_array(),
-            light_color: frame.light_color.extend(0.0).to_array(),
-        };
-        queue.write_buffer(&model.uniform, 0, bytemuck::bytes_of(&uniforms));
-        let Some(pipeline) = self.pipelines.get(&Self::key(m)) else {
-            return;
-        };
+        for part in &model.parts {
+            let m = &part.material;
+            let tint = frame.tint
+                * Vec4::new(m.color.x, m.color.y, m.color.z, m.alpha)
+                * Vec4::new(m.brightness, m.brightness, m.brightness, 1.0);
+            let uniforms = ModelUniforms {
+                mvp: frame.mvp.to_cols_array_2d(),
+                model: frame.model.to_cols_array_2d(),
+                tint: tint.to_array(),
+                emissive: [m.emissive.x, m.emissive.y, m.emissive.z, f32::from(m.lit)],
+                ambient: frame.ambient.extend(0.0).to_array(),
+                light_dir: frame.light_dir.extend(0.0).to_array(),
+                light_color: frame.light_color.extend(0.0).to_array(),
+            };
+            queue.write_buffer(&part.uniform, 0, bytemuck::bytes_of(&uniforms));
+        }
         // A model without indices has an empty index buffer, and slicing it panics.
-        if model.index_count == 0 {
+        if model.parts.iter().all(|p| p.indices.is_empty()) {
             return;
         }
         let depth_load = if self.clear_pending.replace(false) {
@@ -539,11 +576,16 @@ impl ModelResources {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &model.bind_group, &[]);
         pass.set_vertex_buffer(0, model.vertex_buffer.slice(..));
         pass.set_index_buffer(model.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..model.index_count, 0, 0..1);
+        for part in model.parts.iter().filter(|p| !p.indices.is_empty()) {
+            let Some(pipeline) = self.pipelines.get(&Self::key(&part.material)) else {
+                continue;
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &part.bind_group, &[]);
+            pass.draw_indexed(part.indices.clone(), 0, 0..1);
+        }
     }
 }
 

@@ -16,13 +16,17 @@
 //! thread that created it (the monitor's render thread).
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use truongpaper_audio::{effective_volume, SoundLayerPlan, SoundPlaybackMode};
+use truongpaper_renderer::timeline::TimelineState;
 use truongpaper_renderer::{
     CameraState, DiagnosticsLog, SceneGraph, SceneLayer, SceneLayerKind, ScriptProperty,
+    TextureAnimState,
 };
 use truongpaper_scenescript::{
-    CursorEventKind, FrameInput, InputState, LayerState, SceneLayers, SceneScriptEngine,
-    LOAD_BUDGET,
+    AnimationControl, CursorEventKind, EffectControls, FrameInput, InputState, LayerState,
+    SceneControls, SceneLayers, SceneScriptEngine, ScriptCommand, SoundControl, LOAD_BUDGET,
 };
 use truongpaper_we_formats::scene_schema::{resolve_bound_bool, resolve_bound_value};
 use truongpaper_we_formats::WeVirtualFileSystem;
@@ -91,6 +95,121 @@ fn initial_value_expr(prop: Option<ScriptProperty>, raw: &str) -> String {
             }
         }
     }
+}
+
+/// A sound-layer action from a script (`play()`, `stop()`, `pause()`, `volume = v`), keyed by
+/// the layer key, which is also the `SoundLayerPlan::object_name` of [`SceneRuntime::sound_plans`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SoundCommand {
+    Play(String),
+    Stop(String),
+    Pause(String),
+    Volume(String, f32),
+}
+
+/// Script choices about one sound layer, kept so a restart of the scene's sounds (pause,
+/// unmute) honours them.
+#[derive(Debug, Clone, Copy, Default)]
+struct SoundCtl {
+    playing: Option<bool>,
+    volume: Option<f32>,
+}
+
+/// Most sound commands kept between two [`SceneRuntime::take_sound_commands`] calls (a display
+/// that plays no sound never takes them).
+const MAX_SOUND_COMMANDS: usize = 64;
+/// Minimum gap between two `localStorage` writes of one scene.
+const STORAGE_WRITE_GAP: Duration = Duration::from_secs(2);
+/// Saved `localStorage` files larger than this are ignored (scripts are limited to 100 KB).
+const STORAGE_MAX_FILE: u64 = 512 * 1024;
+
+static STORAGE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Folder under which scene `localStorage` is saved (set once at startup).
+pub fn set_script_storage_root(root: PathBuf) {
+    let _ = STORAGE_ROOT.set(root);
+}
+
+/// Files that keep a scene's `localStorage` across restarts, like Wallpaper Engine: one for
+/// `LOCATION_GLOBAL` per wallpaper and one for `LOCATION_SCREEN` per wallpaper and display.
+#[derive(Debug, Clone)]
+pub struct ScriptStorage {
+    global: PathBuf,
+    screen: PathBuf,
+}
+
+/// File-name-safe form of an id: plain ids stay readable, anything else gets a stable hash.
+fn storage_file_key(id: &str) -> String {
+    let plain: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if !plain.is_empty() && plain == id {
+        return plain;
+    }
+    // FNV-1a: stable across builds (unlike the std hasher).
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{plain}-{hash:016x}")
+}
+
+impl ScriptStorage {
+    pub fn new(root: &Path, wallpaper_id: &str, screen_id: &str) -> Self {
+        let dir = root.join(storage_file_key(wallpaper_id));
+        Self {
+            global: dir.join("global.json"),
+            screen: dir.join(format!("screen-{}.json", storage_file_key(screen_id))),
+        }
+    }
+
+    /// Storage under the root set by [`set_script_storage_root`]; `None` before it is set.
+    pub fn for_wallpaper(wallpaper_id: &str, screen_id: &str) -> Option<Self> {
+        STORAGE_ROOT
+            .get()
+            .map(|root| Self::new(root, wallpaper_id, screen_id))
+    }
+
+    fn path(&self, location: &str) -> &Path {
+        if location == "global" {
+            &self.global
+        } else {
+            &self.screen
+        }
+    }
+
+    fn read(&self, location: &str) -> Option<String> {
+        let path = self.path(location);
+        let len = std::fs::metadata(path).ok()?.len();
+        if len > STORAGE_MAX_FILE {
+            tracing::warn!("ignoring oversized scene storage {}", path.display());
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn write(&self, location: &str, json: &str) {
+        let path = self.path(location);
+        let res = (|| {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, json)?;
+            std::fs::rename(&tmp, path)
+        })();
+        if let Err(err) = res {
+            tracing::warn!("scene storage {}: {err}", path.display());
+        }
+    }
+}
+
+/// Parses `"a b c d"` (four finite numbers) from a script command.
+fn parse_state4(arg: &str) -> Option<[f64; 4]> {
+    let mut it = arg.split_whitespace().map(|v| v.parse::<f64>().ok());
+    let v = [it.next()??, it.next()??, it.next()??, it.next()??];
+    v.iter().all(|x| x.is_finite()).then_some(v)
 }
 
 /// Small deterministic RNG (SplitMix64) for `playbackmode: "random"` sound selection. The root
@@ -176,6 +295,18 @@ pub struct SceneRuntime {
     /// Notes merged in by the host (e.g. [`truongpaper_renderer::SceneRenderer::diagnostics`]).
     extra_diagnostics: DiagnosticsLog,
     script_stats: ScriptStats,
+    /// Script choices per sound layer key, and actions not yet taken by the sound player.
+    sound_ctl: HashMap<String, SoundCtl>,
+    sound_cmds: Vec<SoundCommand>,
+    /// `isPlaying()` state last handed to scripts, per sound layer key.
+    sound_states: HashMap<String, bool>,
+    /// Layer under the cursor (`cursorEnter`/`cursorLeave`), the layer a press started on (it
+    /// keeps the events until release) and the layer a click lands on.
+    hovered: Option<String>,
+    pressed: Option<String>,
+    click_target: Option<String>,
+    storage: Option<ScriptStorage>,
+    storage_saved: Instant,
 }
 
 /// Wall-clock cost of the per-frame script step. Printed on drop when the
@@ -189,6 +320,7 @@ struct ScriptStats {
 
 impl Drop for SceneRuntime {
     fn drop(&mut self) {
+        self.save_storage(true);
         let st = self.script_stats;
         if st.frames > 0 && std::env::var_os("TRUONGPAPER_SCRIPT_STATS").is_some() {
             eprintln!(
@@ -224,6 +356,17 @@ impl SceneRuntime {
         scene_path: &str,
         user_props_json: Option<&str>,
         monitor_size: [f32; 2],
+    ) -> anyhow::Result<Self> {
+        Self::load_with_storage(vfs, scene_path, user_props_json, monitor_size, None)
+    }
+
+    /// [`Self::load`] with `localStorage` kept in `storage` (read before any script starts).
+    pub fn load_with_storage(
+        vfs: &WeVirtualFileSystem,
+        scene_path: &str,
+        user_props_json: Option<&str>,
+        monitor_size: [f32; 2],
+        storage: Option<ScriptStorage>,
     ) -> anyhow::Result<Self> {
         let graph = SceneGraph::load(vfs, scene_path, user_props_json, monitor_size.into())?;
         for w in &graph.warnings {
@@ -264,6 +407,14 @@ impl SceneRuntime {
             time_of_day: None,
             extra_diagnostics: DiagnosticsLog::default(),
             script_stats: ScriptStats::default(),
+            sound_ctl: HashMap::new(),
+            sound_cmds: Vec::new(),
+            sound_states: HashMap::new(),
+            hovered: None,
+            pressed: None,
+            click_target: None,
+            storage,
+            storage_saved: Instant::now(),
         };
 
         rt.layer_idx = rt
@@ -273,6 +424,18 @@ impl SceneRuntime {
             .collect();
         // Layers (full state), groups and hierarchy go to the script context in one call.
         rt.register_scene_layers()?;
+        if let Err(err) = rt.engine.register_controls(&rt.scene_controls(vfs)) {
+            tracing::warn!("scene {scene_path}: script controls not registered: {err}");
+        }
+        if let Some(storage) = &rt.storage {
+            for location in ["global", "screen"] {
+                if let Some(json) = storage.read(location) {
+                    if let Err(err) = rt.engine.load_storage(location, &json) {
+                        tracing::warn!("scene {scene_path}: localStorage not loaded: {err}");
+                    }
+                }
+            }
+        }
         rt.engine.begin_load(LOAD_BUDGET);
 
         let initial_props = user_props_json.map(plain_properties_json);
@@ -365,23 +528,24 @@ impl SceneRuntime {
         }
         rt.engine.end_load();
         rt.settle_scripts();
+        rt.run_commands();
         Ok(rt)
     }
 
     /// Runs one zero-length script frame so `update` outputs (text, origin, visibility) are in
     /// the graph before anything is drawn: a text layer must never show its editor placeholder.
     fn settle_scripts(&mut self) {
-        if self.registered_slots.is_empty() {
-            return;
+        if !self.registered_slots.is_empty() {
+            let cursor = [0.5, 0.5];
+            let world = cursor_world_position(cursor, self.scene_size());
+            if let Err(err) = self.step_scripts(0.0, cursor, world, false, &[0.0; 64], &[0.0; 64]) {
+                tracing::warn!(
+                    "scene {}: SceneScript settle failed: {err}",
+                    self.graph.scene_path
+                );
+            }
         }
-        let cursor = [0.5, 0.5];
-        let world = cursor_world_position(cursor, self.scene_size());
-        if let Err(err) = self.step_scripts(0.0, cursor, world, false, &[0.0; 64], &[0.0; 64]) {
-            tracing::warn!(
-                "scene {}: SceneScript settle failed: {err}",
-                self.graph.scene_path
-            );
-        }
+        self.graph.update_world();
     }
 
     pub fn graph(&self) -> &SceneGraph {
@@ -479,7 +643,7 @@ impl SceneRuntime {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.elapsed += f64::from(dt);
         let world = cursor_world_position(cursor_norm, self.scene_size());
-        self.graph.step_animations(self.elapsed as f32);
+        self.graph.step_animations(self.elapsed);
         if !self.registered_slots.is_empty() {
             let started = std::time::Instant::now();
             if let Err(err) =
@@ -494,7 +658,10 @@ impl SceneRuntime {
             self.script_stats.frames += 1;
             self.script_stats.total += took;
             self.script_stats.max = self.script_stats.max.max(took);
+            self.save_storage(false);
         }
+        // Animation and script writes only mark world matrices stale; compute them once here.
+        self.graph.update_world();
         // Parallax uses the pointer in scene orientation (y up), like cursorWorldPosition.
         let [x, y] = finite_cursor(cursor_norm);
         self.camera
@@ -516,7 +683,7 @@ impl SceneRuntime {
         let screen = cursor_screen_position(cursor_norm, self.graph.monitor_size.to_array());
         let stepped = self.engine.step_frame_diff(&FrameInput {
             dt,
-            runtime: self.elapsed as f32,
+            runtime: self.elapsed,
             cursor_world: world,
             input: Some(InputState {
                 cursor_screen: screen,
@@ -529,6 +696,8 @@ impl SceneRuntime {
         self.drop_disabled_slots();
         let out = stepped?;
         self.apply_pulled(out.layers);
+        // Before the slot results, which keep winning over animations.
+        self.apply_commands(out.commands);
         let mut changed: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(out.slots.len());
         for (slot, value) in out.slots {
@@ -582,7 +751,11 @@ impl SceneRuntime {
         }
     }
 
-    /// Forwards a desktop cursor event (`cursorMove/Down/Up/Click`) to every script.
+    /// Forwards a desktop cursor event (`cursorMove/Down/Up/Click`) to the scripts of the
+    /// layer under the cursor, as Wallpaper Engine does: the top-most visible image, text or
+    /// model layer with click events on, hit-tested against its quad as drawn. Moving onto or
+    /// off a layer fires `cursorEnter`/`cursorLeave`; a layer pressed keeps getting the events
+    /// until the button is released, and `cursorClick` needs press and release on one layer.
     pub fn dispatch_cursor(
         &mut self,
         kind: CursorEventKind,
@@ -592,15 +765,331 @@ impl SceneRuntime {
             return Ok(());
         }
         let world = cursor_world_position(cursor_norm, self.scene_size());
-        if !self.engine.has_cursor_handler(kind) {
+        if !self.engine.has_any_cursor_handler() {
             // No script listens: only the cursor input changes, no layer traffic.
-            return self.engine.dispatch_cursor_event(kind, world[0], world[1]);
+            return self
+                .engine
+                .dispatch_cursor_to(kind, world[0], world[1], &[]);
         }
-        self.push_layers()?;
-        self.engine
-            .dispatch_cursor_event(kind, world[0], world[1])?;
-        self.pull_layers()?;
+        let hit = self.layer_under_cursor(cursor_norm);
+        let mut events: Vec<(CursorEventKind, Vec<String>)> = Vec::new();
+        match kind {
+            CursorEventKind::Move => {
+                if let Some(p) = &self.pressed {
+                    events.push((kind, vec![p.clone()]));
+                } else {
+                    if hit != self.hovered {
+                        if let Some(h) = self.hovered.take() {
+                            events.push((CursorEventKind::Leave, vec![h]));
+                        }
+                        if let Some(h) = &hit {
+                            events.push((CursorEventKind::Enter, vec![h.clone()]));
+                        }
+                        self.hovered = hit.clone();
+                    }
+                    events.push((kind, hit.into_iter().collect()));
+                }
+            }
+            CursorEventKind::Down => {
+                self.pressed = hit.clone();
+                self.click_target = None;
+                events.push((kind, hit.into_iter().collect()));
+            }
+            CursorEventKind::Up => {
+                let pressed = self.pressed.take();
+                let mut targets: Vec<String> = hit.iter().cloned().collect();
+                if let Some(p) = &pressed {
+                    if !targets.contains(p) {
+                        targets.push(p.clone());
+                    }
+                }
+                self.click_target = pressed.filter(|p| hit.as_ref() == Some(p));
+                events.push((kind, targets));
+            }
+            CursorEventKind::Click => {
+                events.push((kind, self.click_target.take().into_iter().collect()));
+            }
+            CursorEventKind::Enter | CursorEventKind::Leave => {}
+        }
+        let calls = events
+            .iter()
+            .any(|(k, t)| !t.is_empty() && self.engine.has_cursor_handler(*k));
+        if calls {
+            self.push_layers()?;
+        }
+        for (k, targets) in &events {
+            self.engine
+                .dispatch_cursor_to(*k, world[0], world[1], targets)?;
+        }
+        if calls {
+            self.pull_layers()?;
+            self.run_commands();
+        }
         Ok(())
+    }
+
+    /// Key of the top-most layer that takes cursor events at `cursor_norm`.
+    fn layer_under_cursor(&self, cursor_norm: [f32; 2]) -> Option<String> {
+        let [x, y] = finite_cursor(cursor_norm);
+        (0..self.graph.layers.len()).rev().find_map(|li| {
+            let l = &self.graph.layers[li];
+            // Image (also solid-colour), text and model layers; composition layers cover
+            // the whole scene and would swallow every click.
+            let kind_ok = matches!(
+                l.kind,
+                SceneLayerKind::Image { .. }
+                    | SceneLayerKind::Solid { .. }
+                    | SceneLayerKind::Text { .. }
+                    | SceneLayerKind::Model { .. }
+            );
+            (kind_ok
+                && l.solid
+                && self.graph.effective_visible(li)
+                && self.graph.layer_hit(li, &self.camera, [x, y].into()))
+            .then(|| l.key())
+        })
+    }
+
+    /// Animations, effects and sound layers scripts can control.
+    fn scene_controls(&self, vfs: &WeVirtualFileSystem) -> SceneControls {
+        let animations = self
+            .graph
+            .animation_infos()
+            .into_iter()
+            .map(|a| AnimationControl {
+                layer: a.layer,
+                property: a.property,
+                name: a.name,
+                fps: a.fps,
+                length: a.length,
+                mode: a.mode,
+                playing: a.playing,
+            })
+            .collect();
+        let props = &self.graph.user_props;
+        // Unnamed effect instances (the usual case) go by their effect's own name, as in the
+        // editor; read once per effect file.
+        let mut file_names: HashMap<String, String> = HashMap::new();
+        let mut effect_name = |file: &str, name: &str| -> String {
+            if !name.is_empty() {
+                return name.to_string();
+            }
+            file_names
+                .entry(file.to_string())
+                .or_insert_with(|| {
+                    vfs.read_string(file)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .and_then(|v| v.get("name")?.as_str().map(str::to_string))
+                        .unwrap_or_default()
+                })
+                .clone()
+        };
+        let mut effects = Vec::new();
+        let mut sounds = Vec::new();
+        for (_, key) in &self.script_layers {
+            let Some(l) = self.graph.find_layer(key).map(|li| &self.graph.layers[li]) else {
+                continue;
+            };
+            if !l.effects.is_empty() {
+                effects.push(EffectControls {
+                    layer: key.clone(),
+                    effects: (0..l.effects.len())
+                        .map(|i| {
+                            let e = &l.effects[i];
+                            (effect_name(&e.file, &e.name), l.effect_on(i, props))
+                        })
+                        .collect(),
+                });
+            }
+            if let SceneLayerKind::Sound { volume, .. } = &l.kind {
+                let obj = &self.graph.scene.objects[l.object_index];
+                sounds.push(SoundControl {
+                    layer: key.clone(),
+                    volume: *volume,
+                    playing: !obj.startsilent.unwrap_or(false),
+                });
+            }
+        }
+        SceneControls {
+            animations,
+            effects,
+            sounds,
+        }
+    }
+
+    /// Applies the host actions scripts queued outside a frame step (load, cursor events,
+    /// property changes).
+    fn run_commands(&mut self) {
+        match self.engine.take_commands() {
+            Ok(cmds) => self.apply_commands(cmds),
+            Err(err) => tracing::warn!("scene {}: script commands: {err}", self.graph.scene_path),
+        }
+    }
+
+    fn apply_commands(&mut self, cmds: Vec<ScriptCommand>) {
+        let mut animated = false;
+        for c in cmds {
+            match c.kind.as_str() {
+                "anim" => {
+                    if let Some([frame0, t0, playing, rate]) = parse_state4(&c.arg) {
+                        animated |= self.graph.set_animation_state(
+                            &c.layer,
+                            &c.name,
+                            TimelineState {
+                                frame0,
+                                t0,
+                                playing: playing != 0.0,
+                                rate,
+                            },
+                        );
+                    }
+                }
+                "tex" => {
+                    let state =
+                        parse_state4(&c.arg).map(|[s0, t0, playing, rate]| TextureAnimState {
+                            s0,
+                            t0,
+                            playing: playing != 0.0,
+                            rate,
+                        });
+                    self.graph.set_texture_animation(&c.layer, state);
+                }
+                "effect" => {
+                    if let Ok(i) = c.name.parse::<usize>() {
+                        self.graph.set_effect_visible(&c.layer, i, c.arg == "1");
+                    }
+                }
+                "sound" => self.sound_command(c.layer, &c.name, &c.arg),
+                "destroy" => self.destroy_layer(&c.layer),
+                _ => {}
+            }
+        }
+        if animated {
+            self.graph.step_animations(self.elapsed);
+            self.reapply_all = true;
+        }
+    }
+
+    fn sound_command(&mut self, layer: String, action: &str, arg: &str) {
+        let ctl = self.sound_ctl.entry(layer.clone()).or_default();
+        let cmd = match action {
+            "play" => {
+                ctl.playing = Some(true);
+                SoundCommand::Play(layer)
+            }
+            "stop" => {
+                ctl.playing = Some(false);
+                SoundCommand::Stop(layer)
+            }
+            "pause" => {
+                ctl.playing = Some(false);
+                SoundCommand::Pause(layer)
+            }
+            "volume" => match arg.parse::<f32>() {
+                Ok(v) if v.is_finite() => {
+                    ctl.volume = Some(v.clamp(0.0, 1.0));
+                    SoundCommand::Volume(layer, v.clamp(0.0, 1.0))
+                }
+                _ => return,
+            },
+            _ => return,
+        };
+        if self.sound_cmds.len() >= MAX_SOUND_COMMANDS {
+            self.sound_cmds.remove(0);
+        }
+        self.sound_cmds.push(cmd);
+    }
+
+    /// Finishes `thisScene.destroyLayer()`: hidden for good, its scripts and sound stopped.
+    fn destroy_layer(&mut self, key: &str) {
+        let Some(li) = self.graph.find_layer(key) else {
+            return;
+        };
+        if !self.graph.remove_layer(key) {
+            return;
+        }
+        match self.engine.remove_layer(key) {
+            Ok(slots) => {
+                self.registered_slots.retain(|s| !slots.contains(s));
+                for s in &slots {
+                    self.slot_values.remove(s);
+                }
+            }
+            Err(err) => tracing::warn!("scene {}: destroyLayer: {err}", self.graph.scene_path),
+        }
+        if matches!(self.graph.layers[li].kind, SceneLayerKind::Sound { .. }) {
+            self.sound_command(key.to_string(), "stop", "");
+        }
+        for k in [&mut self.hovered, &mut self.pressed, &mut self.click_target] {
+            if k.as_deref() == Some(key) {
+                *k = None;
+            }
+        }
+    }
+
+    /// Sound actions scripts asked for since the last call (for `SceneSoundPlayer`).
+    pub fn take_sound_commands(&mut self) -> Vec<SoundCommand> {
+        std::mem::take(&mut self.sound_cmds)
+    }
+
+    /// Hands the sound player's real state (`playing(layer key)`) to scripts' `isPlaying()`;
+    /// only changes cross into the script runtime.
+    pub fn update_sound_states(&mut self, playing: impl Fn(&str) -> bool) {
+        if self.registered_slots.is_empty() {
+            return;
+        }
+        let mut changed = Vec::new();
+        for l in &self.graph.layers {
+            if !matches!(l.kind, SceneLayerKind::Sound { .. }) {
+                continue;
+            }
+            let key = l.key();
+            let now = playing(&key);
+            if self.sound_states.get(&key) != Some(&now) {
+                self.sound_states.insert(key.clone(), now);
+                changed.push((key, now));
+            }
+        }
+        if let Err(err) = self.engine.set_sound_states(&changed) {
+            tracing::debug!("scene {}: sound states: {err}", self.graph.scene_path);
+        }
+    }
+
+    /// Sprite-sheet frame durations per layer index (from the renderer), for scripts'
+    /// `getTextureAnimation()`.
+    pub fn set_texture_frames(&mut self, frames: Vec<(usize, Vec<f32>)>) {
+        if self.registered_slots.is_empty() {
+            return;
+        }
+        let keyed: Vec<(String, Vec<f32>)> = frames
+            .into_iter()
+            .filter_map(|(li, d)| self.graph.layers.get(li).map(|l| (l.key(), d)))
+            .collect();
+        if let Err(err) = self.engine.set_texture_frames(&keyed) {
+            tracing::warn!("scene {}: texture animations: {err}", self.graph.scene_path);
+        }
+        self.run_commands();
+    }
+
+    /// Writes changed `localStorage` locations, at most every [`STORAGE_WRITE_GAP`] unless
+    /// `now` (scene unload).
+    fn save_storage(&mut self, now: bool) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        if !now && self.storage_saved.elapsed() < STORAGE_WRITE_GAP {
+            return;
+        }
+        self.storage_saved = Instant::now();
+        match self.engine.take_storage() {
+            Ok(changed) => {
+                for (location, json) in changed {
+                    storage.write(&location, &json);
+                }
+            }
+            Err(err) => tracing::warn!("scene {}: localStorage: {err}", self.graph.scene_path),
+        }
     }
 
     /// Applies changed user properties (JSON object of `key: value`) to the scene graph (bound
@@ -622,6 +1111,7 @@ impl SceneRuntime {
         self.engine.apply_user_properties(&changed_json)?;
         self.pull_layers()?;
         self.settle_scripts();
+        self.run_commands();
         Ok(())
     }
 
@@ -634,41 +1124,81 @@ impl SceneRuntime {
         master_volume: f32,
         rng: &mut SoundRng,
     ) -> Vec<SoundLayerPlan> {
-        let user_props = &self.graph.user_props;
         let mut plans = Vec::new();
-        for obj in &self.graph.scene.objects {
-            let Some(paths) = obj.sound.as_ref().filter(|p| !p.is_empty()) else {
-                continue;
-            };
-            if !resolve_bound_bool(&obj.visible, user_props) {
+        for li in 0..self.graph.layers.len() {
+            let l = &self.graph.layers[li];
+            if !matches!(l.kind, SceneLayerKind::Sound { .. }) || l.removed {
                 continue;
             }
-            let mode = SoundPlaybackMode::parse(obj.playbackmode.as_deref());
-            let rel = match mode {
-                SoundPlaybackMode::Random => &paths[rng.index(paths.len())],
-                SoundPlaybackMode::Loop | SoundPlaybackMode::Single => &paths[0],
-            };
-            let bytes = match vfs.read_bytes(rel) {
-                Ok(b) => b,
-                Err(err) => {
-                    tracing::warn!("Sound layer '{}': cannot read {rel}: {err}", obj.name);
-                    continue;
-                }
-            };
-            let layer_volume = obj
+            let obj = &self.graph.scene.objects[l.object_index];
+            if !resolve_bound_bool(&obj.visible, &self.graph.user_props) {
+                continue;
+            }
+            // "Start silent" layers wait for a script's play(); a script's stop() holds.
+            let wanted = self.sound_ctl.get(&l.key()).and_then(|c| c.playing);
+            if wanted == Some(false) || (obj.startsilent == Some(true) && wanted != Some(true)) {
+                continue;
+            }
+            plans.extend(self.sound_plan_at(li, vfs, master_volume, rng));
+        }
+        plans
+    }
+
+    /// Plan for the sound layer `key`, for a script's `play()` (whatever its start state).
+    pub fn sound_plan(
+        &self,
+        vfs: &WeVirtualFileSystem,
+        key: &str,
+        master_volume: f32,
+        rng: &mut SoundRng,
+    ) -> Option<SoundLayerPlan> {
+        let li = self.graph.find_layer(key)?;
+        let l = &self.graph.layers[li];
+        if !matches!(l.kind, SceneLayerKind::Sound { .. }) || l.removed {
+            return None;
+        }
+        self.sound_plan_at(li, vfs, master_volume, rng)
+    }
+
+    fn sound_plan_at(
+        &self,
+        li: usize,
+        vfs: &WeVirtualFileSystem,
+        master_volume: f32,
+        rng: &mut SoundRng,
+    ) -> Option<SoundLayerPlan> {
+        let user_props = &self.graph.user_props;
+        let l = &self.graph.layers[li];
+        let obj = &self.graph.scene.objects[l.object_index];
+        let paths = obj.sound.as_ref().filter(|p| !p.is_empty())?;
+        let mode = SoundPlaybackMode::parse(obj.playbackmode.as_deref());
+        let rel = match mode {
+            SoundPlaybackMode::Random => &paths[rng.index(paths.len())],
+            SoundPlaybackMode::Loop | SoundPlaybackMode::Single => &paths[0],
+        };
+        let bytes = match vfs.read_bytes(rel) {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!("Sound layer '{}': cannot read {rel}: {err}", obj.name);
+                return None;
+            }
+        };
+        let key = l.key();
+        let layer_volume = match self.sound_ctl.get(&key).and_then(|c| c.volume) {
+            Some(v) => v,
+            None => obj
                 .volume
                 .as_ref()
                 .map(|v| resolve_bound_value(v, user_props))
-                .unwrap_or(1.0);
-            plans.push(SoundLayerPlan {
-                object_name: obj.name.clone(),
-                path: rel.clone(),
-                bytes,
-                mode,
-                volume: effective_volume(layer_volume, master_volume),
-            });
-        }
-        plans
+                .unwrap_or(1.0),
+        };
+        Some(SoundLayerPlan {
+            object_name: key,
+            path: rel.clone(),
+            bytes,
+            mode,
+            volume: effective_volume(layer_volume, master_volume),
+        })
     }
 
     fn scene_size(&self) -> [f32; 2] {
@@ -819,7 +1349,9 @@ impl SceneRuntime {
     /// `thisLayer` write-back: applies layers whose script-side state changed since the last sync.
     fn pull_layers(&mut self) -> anyhow::Result<usize> {
         let changed = self.engine.changed_layers()?;
-        Ok(self.apply_pulled(changed))
+        let applied = self.apply_pulled(changed);
+        self.graph.update_world();
+        Ok(applied)
     }
 
     /// Applies script-side layer changes to the graph; layers equal to the synced copy are
@@ -1319,20 +1851,51 @@ mod tests {
             br#"{ "solidlayer": true, "width": 10, "height": 10 }"#,
         );
         t.write(
-            "scene.json",
-            br#"{ "general": { "orthogonalprojection": { "width": 1000, "height": 500 } }, "objects": [
-                { "name": "C", "image": "models/solid.json",
-                  "origin": { "script": "export function cursorClick(e) { thisLayer.origin = new Vec3(e.x, e.y, 0); }\nexport function update(v) { return v; }", "value": "0 0 0" } },
-                { "name": "F", "image": "models/solid.json",
-                  "origin": { "script": "export function update(v) { return new Vec3(input.cursorWorldPosition.x, input.cursorWorldPosition.y, input.cursorLeftDown ? 1 : 0); }", "value": "0 0 0" } } ] }"#,
+            "models/big.json",
+            br#"{ "solidlayer": true, "width": 400, "height": 400 }"#,
         );
+        // Origin z counts the events: +10 enter, +100 leave, +1 click.
+        let counter = "export function cursorEnter() { thisLayer.origin = thisLayer.origin.add(new Vec3(0, 0, 10)); }\nexport function cursorLeave() { thisLayer.origin = thisLayer.origin.add(new Vec3(0, 0, 100)); }\nexport function cursorClick() { thisLayer.origin = thisLayer.origin.add(new Vec3(0, 0, 1)); }\nexport function update(v) { return v; }";
+        let scene = format!(
+            r#"{{ "general": {{ "orthogonalprojection": {{ "width": 1000, "height": 500 }} }}, "objects": [
+                {{ "name": "C", "image": "models/big.json",
+                  "origin": {{ "script": {c}, "value": "100 400 0" }} }},
+                {{ "name": "T", "image": "models/solid.json",
+                  "origin": {{ "script": {c}, "value": "900 100 0" }} }},
+                {{ "name": "N", "image": "models/solid.json", "solid": false,
+                  "origin": {{ "script": {c}, "value": "900 100 0" }} }},
+                {{ "name": "F", "image": "models/solid.json",
+                  "origin": {{ "script": "export function update(v) {{ return new Vec3(input.cursorWorldPosition.x, input.cursorWorldPosition.y, input.cursorLeftDown ? 1 : 0); }}", "value": "0 0 0" }} }} ] }}"#,
+            c = serde_json::to_string(counter).unwrap()
+        );
+        t.write("scene.json", scene.as_bytes());
         let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, [2000.0, 1000.0]).unwrap();
-        rt.dispatch_cursor(CursorEventKind::Click, [0.1, 0.2])
+        let z = |rt: &SceneRuntime, name: &str| layer(rt, name).transform.origin.z;
+        let click = |rt: &mut SceneRuntime, pos: [f32; 2]| {
+            for kind in [
+                CursorEventKind::Move,
+                CursorEventKind::Down,
+                CursorEventKind::Up,
+                CursorEventKind::Click,
+            ] {
+                rt.dispatch_cursor(kind, pos).unwrap();
+            }
+        };
+        // (0.1, 0.2) is world (100, 400): on C only.
+        click(&mut rt, [0.1, 0.2]);
+        assert_eq!((z(&rt, "C"), z(&rt, "T")), (11.0, 0.0));
+        // (0.9, 0.8) is world (900, 100): T, not C below it; N there does not take clicks.
+        click(&mut rt, [0.9, 0.8]);
+        assert_eq!((z(&rt, "C"), z(&rt, "T"), z(&rt, "N")), (111.0, 11.0, 0.0));
+        // Pressed on C, released on T: no click.
+        rt.dispatch_cursor(CursorEventKind::Down, [0.1, 0.2])
             .unwrap();
-        assert_eq!(
-            layer(&rt, "C").transform.origin.to_array(),
-            [100.0, 400.0, 0.0]
-        );
+        rt.dispatch_cursor(CursorEventKind::Move, [0.9, 0.8])
+            .unwrap();
+        rt.dispatch_cursor(CursorEventKind::Up, [0.9, 0.8]).unwrap();
+        rt.dispatch_cursor(CursorEventKind::Click, [0.9, 0.8])
+            .unwrap();
+        assert_eq!((z(&rt, "C"), z(&rt, "T")), (111.0, 11.0));
 
         rt.step(0.016, [0.5, 0.0], true, &Z64, &Z64);
         assert_eq!(
@@ -1438,6 +2001,91 @@ mod tests {
         assert_eq!(names, ["Ambience", "Rain", "Hidden"]);
         assert_eq!(plans[0].volume, 1.0);
         assert_eq!(t.path().join("sounds").read_dir().unwrap().count(), 3);
+    }
+
+    #[test]
+    fn script_controls_reach_animations_effects_layers_sounds_and_storage() {
+        let t = TempDir::new("controls");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 10, "height": 10 }"#,
+        );
+        t.write("sounds/a.wav", &wav_bytes(16));
+        t.write("effects/s/effect.json", br#"{ "name": "Shake" }"#);
+        t.write(
+            "scene.json",
+            br#"{ "general": { "orthogonalprojection": { "width": 100, "height": 100 } }, "objects": [
+                { "name": "A", "image": "models/solid.json",
+                  "effects": [ { "file": "effects/none/effect.json", "name": "blur", "visible": true },
+                               { "file": "effects/s/effect.json", "name": "" } ],
+                  "alpha": { "value": 1.0, "animation": {
+                      "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 1 } ],
+                      "options": { "fps": 10, "length": 10, "mode": "single", "name": "fade", "startpaused": true } } },
+                  "origin": { "value": "50 50 0", "script": "let done = false;\nexport function update(v) {\n if (engine.runtime > 0.5 && !done) { done = true; thisLayer.getAnimation('fade').play(); thisLayer.getEffect('blur').visible = false; thisLayer.getEffect('Shake').visible = false; thisScene.getLayer('S').play(); thisScene.destroyLayer('D'); localStorage.set('runs', (localStorage.get('runs') || 0) + 1); }\n return v;\n}" } },
+                { "name": "D", "image": "models/solid.json" },
+                { "name": "S", "sound": ["sounds/a.wav"], "startsilent": true } ] }"#,
+        );
+        let vfs = t.vfs();
+        let storage = ScriptStorage::new(&t.path().join("storage"), "wall/1", "m");
+        let saved = t
+            .path()
+            .join("storage")
+            .join(format!("{}/screen-m.json", storage_file_key("wall/1")));
+        let mut rt = SceneRuntime::load_with_storage(
+            &vfs,
+            "scene.json",
+            None,
+            [100.0, 100.0],
+            Some(storage.clone()),
+        )
+        .unwrap();
+        let alpha = |rt: &SceneRuntime| layer(rt, "A").alpha;
+        let plans = |rt: &SceneRuntime| -> Vec<String> {
+            rt.sound_plans(&vfs, 1.0, &mut SoundRng::new(1))
+                .into_iter()
+                .map(|p| p.object_name)
+                .collect()
+        };
+        assert_eq!(alpha(&rt), 0.0, "start paused holds frame 0");
+        assert!(plans(&rt).is_empty(), "start silent");
+        let epoch = rt.graph().render_epoch();
+
+        rt.step(0.6, [0.5, 0.5], false, &Z64, &Z64);
+        rt.step(0.5, [0.5, 0.5], false, &Z64, &Z64);
+        let a = alpha(&rt);
+        assert!(a > 0.0 && a < 1.0, "playing: {a}");
+        rt.step(2.0, [0.5, 0.5], false, &Z64, &Z64);
+        assert_eq!(alpha(&rt), 1.0, "single mode holds the last key");
+
+        let a_idx = rt.graph().find_layer("A").unwrap();
+        assert!(!rt.graph().layers[a_idx].effect_on(0, &rt.graph().user_props));
+        assert!(!rt.graph().layers[a_idx].effect_on(1, &rt.graph().user_props));
+        assert_ne!(
+            rt.graph().render_epoch(),
+            epoch,
+            "effect change rebuilds the plans"
+        );
+        let d_idx = rt.graph().find_layer("D").unwrap();
+        assert!(!rt.graph().effective_visible(d_idx));
+        assert_eq!(
+            rt.take_sound_commands(),
+            vec![SoundCommand::Play("S".into())]
+        );
+        assert_eq!(plans(&rt), ["S"]);
+
+        drop(rt);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), r#"{"runs":1}"#);
+        let mut rt = SceneRuntime::load_with_storage(
+            &vfs,
+            "scene.json",
+            None,
+            [100.0, 100.0],
+            Some(storage),
+        )
+        .unwrap();
+        rt.step(0.6, [0.5, 0.5], false, &Z64, &Z64);
+        drop(rt);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), r#"{"runs":2}"#);
     }
 
     #[test]

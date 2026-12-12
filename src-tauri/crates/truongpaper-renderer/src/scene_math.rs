@@ -29,16 +29,26 @@ pub fn scene_orthographic_projection(width: f32, height: f32) -> Mat4 {
 pub fn alignment_offset(alignment: &str, size: Vec2) -> Vec2 {
     let hw = size.x * 0.5;
     let hh = size.y * 0.5;
-    match alignment.trim().to_ascii_lowercase().as_str() {
-        "top-left" | "topleft" => Vec2::new(hw, -hh),
-        "top" => Vec2::new(0.0, -hh),
-        "top-right" | "topright" => Vec2::new(-hw, -hh),
-        "left" => Vec2::new(hw, 0.0),
-        "right" => Vec2::new(-hw, 0.0),
-        "bottom-left" | "bottomleft" => Vec2::new(hw, hh),
-        "bottom" => Vec2::new(0.0, hh),
-        "bottom-right" | "bottomright" => Vec2::new(-hw, hh),
-        _ => Vec2::ZERO,
+    let a = alignment.trim();
+    let is = |names: &[&str]| names.iter().any(|n| a.eq_ignore_ascii_case(n));
+    if is(&["top-left", "topleft"]) {
+        Vec2::new(hw, -hh)
+    } else if is(&["top"]) {
+        Vec2::new(0.0, -hh)
+    } else if is(&["top-right", "topright"]) {
+        Vec2::new(-hw, -hh)
+    } else if is(&["left"]) {
+        Vec2::new(hw, 0.0)
+    } else if is(&["right"]) {
+        Vec2::new(-hw, 0.0)
+    } else if is(&["bottom-left", "bottomleft"]) {
+        Vec2::new(hw, hh)
+    } else if is(&["bottom"]) {
+        Vec2::new(0.0, hh)
+    } else if is(&["bottom-right", "bottomright"]) {
+        Vec2::new(-hw, hh)
+    } else {
+        Vec2::ZERO
     }
 }
 

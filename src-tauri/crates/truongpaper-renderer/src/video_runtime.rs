@@ -209,7 +209,7 @@ pub fn extract_embedded_tex_mp4(
         .images
         .first()
         .and_then(|mips| mips.first())
-        .map(|mip| mip.raw_bytes.as_slice())
+        .map(|mip| &*mip.raw_bytes)
     else {
         return Ok(None);
     };

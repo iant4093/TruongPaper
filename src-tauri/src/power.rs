@@ -39,6 +39,10 @@ fn record(kind: &str, reason: &str) {
         if kind == "resume" && was_suspended && !rendering_suspended() {
             WAKE_GENERATION.fetch_add(1, Ordering::Relaxed);
         }
+        // The webview bridge sleeps until something changes; let it pause or resume now.
+        if was_suspended != rendering_suspended() {
+            crate::wallpaper_webview::wake_bridge();
+        }
     }
 }
 

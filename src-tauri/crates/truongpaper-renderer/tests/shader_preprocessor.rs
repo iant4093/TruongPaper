@@ -676,6 +676,21 @@ fn wider_vectors_assigned_to_narrower_ones_are_truncated() {
 }
 
 #[test]
+fn indexed_spectrum_reads_the_uniform_without_a_per_pixel_copy() {
+    let tmp = TempDir::new("scalar-array-index");
+    let vert = "attribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\nvoid main() {\n gl_Position = vec4(a_Position, 1.0);\n v_TexCoord = a_TexCoord;\n}\n";
+    let frag = "uniform float g_AudioSpectrum64Left[64];\nvarying vec2 v_TexCoord;\nvoid main() {\n int i = int(v_TexCoord.x * 63.0);\n gl_FragColor = vec4(g_AudioSpectrum64Left[i] + g_AudioSpectrum64Left [min(i + 1, 63)]);\n}\n";
+    let t = translate_pair(&tmp, vert, frag).unwrap_or_else(|e| panic!("{e}"));
+    let glsl = &t.fragment_glsl450;
+    assert!(glsl.contains("g_AudioSpectrum64Left_WeArr[i].x"), "{glsl}");
+    assert!(
+        glsl.contains("g_AudioSpectrum64Left_WeArr[min(i + 1, 63)].x"),
+        "{glsl}"
+    );
+    assert!(!glsl.contains("we_i"), "{glsl}");
+}
+
+#[test]
 fn scalar_uniform_arrays_use_a_16_byte_stride_and_stay_indexable() {
     let tmp = TempDir::new("scalar-array");
     let vert = "uniform float g_AudioSpectrum16Left[16];\nattribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\nfloat total(float b[16]) { return b[0] + b[15]; }\nvoid main()\n{\n gl_Position = vec4(a_Position, 1.0);\n v_TexCoord = a_TexCoord * total(g_AudioSpectrum16Left) + g_AudioSpectrum16Left[3];\n}\n";

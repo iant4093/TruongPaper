@@ -542,30 +542,31 @@ pub fn mirror_frame_index(k: usize, length: usize) -> usize {
 /// `(frame_a, frame_b, blend)` for time `t` seconds. `None` when `fps` or `length` is unusable.
 pub fn animation_frame_pair(
     mode: PuppetAnimationMode,
-    t: f32,
+    t: f64,
     fps: f32,
     length: u32,
 ) -> Option<(usize, usize, f32)> {
     if fps.is_nan() || fps <= 0.0 || length == 0 || !t.is_finite() {
         return None;
     }
+    let fps = f64::from(fps);
     let len = length as usize;
     if mode == PuppetAnimationMode::Single {
         let last = len - 1;
-        let frame = (t * fps).clamp(0.0, last as f32);
+        let frame = (t * fps).clamp(0.0, last as f64);
         let a = frame as usize;
-        return Some((a, (a + 1).min(last), frame.fract()));
+        return Some((a, (a + 1).min(last), frame.fract() as f32));
     }
     let frame_time = 1.0 / fps;
     let (frames, max_time) = match mode {
-        PuppetAnimationMode::Mirror => (2 * len, 2.0 * length as f32 / fps),
-        _ => (len, length as f32 / fps),
+        PuppetAnimationMode::Mirror => (2 * len, 2.0 * f64::from(length) / fps),
+        _ => (len, f64::from(length) / fps),
     };
     let tt = t.rem_euclid(max_time);
     let r = tt / frame_time;
     let a = (r.floor() as usize) % frames;
     let b = (a + 1) % frames;
-    let f = (r - r.floor()).clamp(0.0, 1.0);
+    let f = (r - r.floor()).clamp(0.0, 1.0) as f32;
     Some(match mode {
         PuppetAnimationMode::Mirror => (mirror_frame_index(a, len), mirror_frame_index(b, len), f),
         _ => (a, b, f),
@@ -575,7 +576,8 @@ pub fn animation_frame_pair(
 /// Plays one animation layer at blend 1.0.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PuppetAnimator {
-    pub time: f32,
+    /// Seconds played (f64: no stutter after days of uptime).
+    pub time: f64,
     pub rate: f32,
     /// `None` = rest pose.
     pub animation_id: Option<i32>,
@@ -603,7 +605,7 @@ impl PuppetAnimator {
     /// Without a (known) animation every matrix is the identity (rest pose).
     pub fn bone_matrices(&mut self, skeleton: &PuppetSkeleton, dt: f32) -> Vec<Mat4> {
         if dt.is_finite() && self.rate.is_finite() {
-            self.time += dt * self.rate;
+            self.time += f64::from(dt) * f64::from(self.rate);
         }
         let n = skeleton.bones.len();
         let Some(anim) = self.animation_id.and_then(|id| skeleton.animation(id)) else {
@@ -695,7 +697,8 @@ pub fn layered_bone_matrices(
                 return None;
             }
             let clip = skeleton.animation(layer.animation)?;
-            let pair = animation_frame_pair(clip.mode, time * layer.rate, clip.fps, clip.length)?;
+            let t = f64::from(time) * f64::from(layer.rate);
+            let pair = animation_frame_pair(clip.mode, t, clip.fps, clip.length)?;
             Some((layer, clip, pair))
         })
         .collect();

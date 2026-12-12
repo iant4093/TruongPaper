@@ -576,6 +576,7 @@ fn property_scripts_and_script_output() {
 
     assert!(g.apply_script_output("Spark/origin", "1 2 3"));
     assert_eq!(g.layers[0].transform.origin, Vec3::new(1.0, 2.0, 3.0));
+    g.update_world();
     assert!(g.layers[0]
         .world_matrix
         .transform_point3(Vec3::ZERO)
@@ -681,6 +682,7 @@ fn keyframe_animations_drive_zoom_and_layer_properties() {
         (o.x - 50.0).abs() < 1e-3 && (o.y - 50.0).abs() < 1e-3,
         "{o:?}"
     );
+    g.update_world();
     assert!((g.layers[mover].world_matrix.w_axis.x - 50.0).abs() < 1e-3);
 }
 
@@ -803,6 +805,7 @@ fn model_objects_and_scripted_groups_become_layers() {
     // A bare number returned for `scale` scales uniformly and reaches the child model.
     assert!(g.apply_script_output("Pivot/scale", "2"));
     assert_eq!(g.layers[0].transform.scale, Vec3::splat(2.0));
+    g.update_world();
     let p = g.layers[1].world_matrix.transform_point3(Vec3::ZERO);
     assert!(p.abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-5), "{p:?}");
 }

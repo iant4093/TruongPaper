@@ -377,7 +377,7 @@ impl EffectChainPlan {
         let mut current = RenderTargetId::FboA;
 
         for (effect_index, effect_ref) in layer.effects.iter().enumerate() {
-            if !resolve_bound_bool(&effect_ref.visible, user_props) {
+            if !layer.effect_on(effect_index, user_props) {
                 continue;
             }
             let effect = match vfs

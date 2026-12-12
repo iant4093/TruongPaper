@@ -8,14 +8,14 @@ pub mod scene_schema;
 pub mod vfs;
 
 pub use binary::{
-    decode_tex_mipmap_to_rgba8, npot_uv_scale, parse_pkg_index, parse_tex, tex_flags, ParsedTex,
-    PkgArchive, PkgEntry, TexFormat, TexFrameInfo, TexHeader, TexMipmap, WeBinaryExt, FIF_MP4,
-    FIF_UNKNOWN,
+    decode_tex_mipmap_to_rgba8, npot_uv_scale, parse_pkg_index, parse_tex, parse_tex_header,
+    tex_flags, ParsedTex, PkgArchive, PkgEntry, TexFormat, TexFrameInfo, TexHeader, TexMipmap,
+    WeBinaryExt, FIF_MP4, FIF_UNKNOWN, TEX_HEADER_BYTES,
 };
 pub use mdl::{
     parse_mdl, MdlPuppetVertex, MdlSection, ParsedMdlMesh, MDL_TRIANGLE_BYTES, MDL_VERTEX_STRIDE,
 };
-pub use mdl_static::{parse_static_mdl, StaticMdl, StaticMdlVertex};
+pub use mdl_static::{parse_static_mdl, StaticMdl, StaticMdlVertex, StaticSubmesh};
 pub use scene_schema::{
     condition_matches, parse_scene_json, parse_user_properties, parse_vec2_or, parse_vec3_or,
     parse_vec4_or, parse_vec_components, resolve_bound_bool, resolve_bound_value,

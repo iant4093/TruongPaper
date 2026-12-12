@@ -47,6 +47,7 @@ fn cube() -> StaticMdl {
             })
             .collect(),
         indices,
+        submeshes: Vec::new(),
     }
 }
 

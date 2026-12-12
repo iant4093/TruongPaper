@@ -174,6 +174,8 @@ globalThis.engine = {
     },
     isDesktopDevice() { return true; },
     isWallpaper() { return true; },
+    // Marks a file (a font, an image) as used so the editor packs it; the path is the handle.
+    registerAsset(path) { return String(path); },
 };
 
 globalThis.input = {
@@ -546,7 +548,7 @@ globalThis.__sounds = {};
     };
     const inertEffect = () => ({
         name: '', visible: true, getMaterial() { return null; }, getMaterialCount() { return 1; },
-        setMaterialProperty() {}, executeMaterialFunction() {}, getAnimation() { return null; },
+        setMaterialProperty() {}, executeMaterialFunction() {}, getAnimation() { return globalThis.__animStub(); },
     });
     const effectCtl = (layer, i, name, visible) => {
         let on = !!visible;
@@ -1418,7 +1420,9 @@ fn we_module_source(name: &str) -> Option<&'static str> {
         }
         "WEVector" => {
             "export const Vec2 = globalThis.Vec2, Vec3 = globalThis.Vec3, Vec4 = globalThis.Vec4;\n\
-             export default { Vec2, Vec3, Vec4 };"
+             export function angleVector2(deg) { const r = deg * Math.PI / 180; return new Vec2(Math.cos(r), Math.sin(r)); }\n\
+             export function vectorAngle2(v) { return Math.atan2(v.y, v.x) * 180 / Math.PI; }\n\
+             export default { Vec2, Vec3, Vec4, angleVector2, vectorAngle2 };"
         }
         "WEColor" => {
             "const C = globalThis.__WEColor; export default C;\n\
@@ -3213,6 +3217,21 @@ mod tests {
         assert_eq!(out, "0");
         let r = step(&e);
         assert_eq!(r["m"], "10|1|true|1|#ff0000");
+    }
+
+    #[test]
+    fn register_asset_and_angle_vectors_work() {
+        let e = engine();
+        let out = run(
+            &e,
+            "a",
+            "L",
+            "import * as WEVector from 'WEVector';\n\
+             let font = engine['registerAs' + 'set']('fonts/a.ttf');\n\
+             export function update(v) { const d = new Vec3(WEVector.angleVector2(90)); \
+             return `${font}|${Math.round(d.y)}|${Math.round(WEVector.vectorAngle2(new Vec2(0, 1)))}`; }",
+        );
+        assert_eq!(out, "fonts/a.ttf|1|90");
     }
 
     #[test]

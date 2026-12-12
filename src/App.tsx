@@ -184,6 +184,16 @@ export const App: React.FC = () => {
   const activeId = monitors.find(([id]) => id === selectedMonitorId)?.[0] ?? monitors[0]?.[0] ?? '';
   const navigate = (tab: StudioTab) => { setActiveTab(tab); };
   const openSettings = useCallback(() => setActiveTab('settings'), []);
+  // Command+comma on a Mac, Ctrl+comma on Windows: opens Settings, like other desktop apps.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== ',' || e.repeat || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey)) return;
+      e.preventDefault();
+      openSettings();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [openSettings]);
 
   const view = (() => {
     switch (activeTab) {

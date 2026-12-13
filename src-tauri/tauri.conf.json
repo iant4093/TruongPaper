@@ -66,6 +66,15 @@
     "macOS": {
       "signingIdentity": "-",
       "entitlements": "./Entitlements.plist"
+    },
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "installer/header.bmp",
+        "sidebarImage": "installer/sidebar.bmp",
+        "uninstallerHeaderImage": "installer/header.bmp",
+        "installerHooks": "installer/installer.nsh"
+      }
     }
   },
   "plugins": {

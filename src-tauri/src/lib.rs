@@ -1,6 +1,7 @@
 // src-tauri/src/lib.rs
 pub mod accent;
 pub mod audio_bridge;
+mod auto_update;
 pub mod commands;
 pub mod controls;
 pub mod data_dir;
@@ -26,6 +27,7 @@ pub mod wallpaper_webview;
 pub use state::AppState;
 
 use commands::photo::PhotoServiceState;
+use std::sync::Arc;
 use tauri::Manager;
 
 /// SQLite file inside `app_data_dir`.
@@ -81,6 +83,16 @@ fn data_dir(
     Ok(data_dir::choose_and_migrate(&roaming, &local, DB_FILE_NAME))
 }
 
+/// What an automatic update must not cut short: a Steam Workshop download or sign-in, or a
+/// wallpaper being copied into the library.
+async fn paper_busy_reason(app: tauri::AppHandle) -> Option<String> {
+    let state = app.try_state::<AppState>()?;
+    if state.steam.running_count() > 0 {
+        return Some("A Steam Workshop download is running".into());
+    }
+    commands::library::imports_running().then(|| "A wallpaper is being imported".into())
+}
+
 /// Argument the login item starts TruongPaper with: wallpapers start, Studio stays hidden.
 const AUTOSTART_ARG: &str = "--autostart";
 
@@ -88,8 +100,14 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let clock = StartupClock(std::time::Instant::now());
     // Studio is only built when it is opened, so a login start never loads it. After an in-app
     // update it opens even if the old copy was started at login.
-    if post_update::take(app.handle()) || !std::env::args().any(|a| a == AUTOSTART_ARG) {
-        tray::show_studio(app.handle());
+    match post_update::take(app.handle()) {
+        Some(post_update::Relaunch::Open) => tray::show_studio(app.handle()),
+        // An automatic update came back as it was: Studio open without taking focus, or not
+        // open at all.
+        Some(post_update::Relaunch::Background) => tray::show_studio_in_background(app.handle()),
+        Some(post_update::Relaunch::Hidden) => {}
+        None if !std::env::args().any(|a| a == AUTOSTART_ARG) => tray::show_studio(app.handle()),
+        None => {}
     }
     register_bundled_core_assets(app);
     let (app_data_dir, moved_from) = data_dir(app)?;
@@ -207,6 +225,22 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "windows")]
     commands::lock_screen::start_sync(app.handle());
     scheduler::spawn(app.handle().clone());
+    let auto_updater = auto_update::AutoUpdater::load(
+        &app.path()
+            .app_local_data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("TruongPaper")),
+    );
+    app.manage(Arc::clone(&auto_updater));
+    auto_update::start(
+        app.handle(),
+        auto_updater,
+        auto_update::busy_check(paper_busy_reason),
+        auto_update::installer(|app| async move {
+            commands::updater::install_update(app, true)
+                .await
+                .map_err(|e| e.message)
+        }),
+    );
     tauri::async_runtime::spawn_blocking(move || {
         match commands::photo::drop_cached_photos_without_camera_settings(&photo_db, &photo_dir) {
             Ok(0) => {}
@@ -382,6 +416,9 @@ pub fn run() {
             commands::updater::check_update_feed,
             commands::updater::install_native_update,
             commands::updater::restart_app_after_update,
+            auto_update::get_auto_update,
+            auto_update::set_auto_update,
+            auto_update::set_auto_update_busy,
             commands::runtime::runtime_get_memory_usage,
             commands::backup::backup_export,
             commands::backup::backup_import,

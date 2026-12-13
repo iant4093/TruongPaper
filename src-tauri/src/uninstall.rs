@@ -8,7 +8,9 @@
 //! single-instance hand-off happens.
 //!
 //! - Always: undo everything the app registered with the system (login items, helpers it
-//!   started, handlers, drivers), so nothing keeps running or points at a removed app.
+//!   started, handlers, drivers), so nothing keeps running or points at a removed app, and clear
+//!   logs and temporary caches, which rebuild by themselves ([`clear_rebuildable`]). Data that
+//!   takes long to rebuild (thumbnails, face and search data, downloaded models) stays.
 //! - With `--delete-data`: also remove what the app keeps outside its identifier-named folders
 //!   (the uninstaller and the launcher remove those), and sign-ins it saved elsewhere.
 //! - Never: the user's own files (photos, clips, exports, synced folders), even with
@@ -197,16 +199,54 @@ pub fn remove_saved_secret(service: &str, account: &str) {
     let _ = (service, account);
 }
 
+/// Clears what an app rebuilds by itself, for every uninstall: the WebView's HTTP, code and GPU
+/// caches (not its storage, which can hold settings) and, on Mac, `~/Library/Caches/<id>` and
+/// `~/Library/Logs/<id>`. Pass the app's `identifier`.
+pub fn clear_rebuildable(identifier: &str) {
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let webview = std::path::PathBuf::from(local)
+            .join(identifier)
+            .join("EBWebView");
+        for dir in ["GrShaderCache", "ShaderCache", "GraphiteDawnCache"] {
+            remove_dir_keeping(&webview.join(dir), &[]);
+        }
+        for dir in [
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+        ] {
+            remove_dir_keeping(&webview.join("Default").join(dir), &[]);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let library = std::path::PathBuf::from(home).join("Library");
+        remove_dir_keeping(&library.join("Caches").join(identifier), &[]);
+        remove_dir_keeping(&library.join("Logs").join(identifier), &[]);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = identifier;
+}
+
 // ---------------------------------------------------------------------------------------------
 // TruongPaper
 
 /// The uninstall clean-up for TruongPaper.
 pub fn run(cleanup: Cleanup) {
+    clear_rebuildable("com.iantruong.truongpaper");
     // Start at login (tauri-plugin-autostart, named after productName).
     #[cfg(target_os = "windows")]
     remove_run_value("TruongPaper");
     #[cfg(target_os = "macos")]
     remove_launch_agent("TruongPaper");
+
+    // Rendered wallpaper previews, rebuilt when the library is next shown.
+    for root in data_roots() {
+        remove_dir_keeping(&root.join("cache"), &[]);
+    }
 
     if cleanup.delete_data {
         // The Steam sign-in: DepotDownloader keeps its remembered login outside TruongPaper's
@@ -219,13 +259,14 @@ pub fn run(cleanup: Cleanup) {
     }
 }
 
-/// The signed-in Steam account, from `<app data>/steam-downloader/account-name.txt`.
-fn steam_account() -> Option<String> {
+/// TruongPaper's data folder: Local AppData on Windows (Roaming in older builds),
+/// Application Support on Mac.
+fn data_roots() -> Vec<std::path::PathBuf> {
     const IDENTIFIER: &str = "com.iantruong.truongpaper";
     #[cfg(target_os = "windows")]
     let roots = ["LOCALAPPDATA", "APPDATA"]
-        .iter()
-        .filter_map(|v| std::env::var_os(v))
+        .into_iter()
+        .filter_map(std::env::var_os)
         .map(std::path::PathBuf::from)
         .collect::<Vec<_>>();
     #[cfg(not(target_os = "windows"))]
@@ -233,13 +274,17 @@ fn steam_account() -> Option<String> {
         .map(|h| std::path::PathBuf::from(h).join("Library/Application Support"))
         .into_iter()
         .collect::<Vec<_>>();
-    roots.into_iter().find_map(|root| {
-        let name = std::fs::read_to_string(
-            root.join(IDENTIFIER)
-                .join("steam-downloader")
-                .join("account-name.txt"),
-        )
-        .ok()?;
+    roots
+        .into_iter()
+        .map(|root| root.join(IDENTIFIER))
+        .collect()
+}
+
+/// The signed-in Steam account, from `<app data>/steam-downloader/account-name.txt`.
+fn steam_account() -> Option<String> {
+    data_roots().into_iter().find_map(|dir| {
+        let name =
+            std::fs::read_to_string(dir.join("steam-downloader").join("account-name.txt")).ok()?;
         let name = name.trim();
         (!name.is_empty()).then(|| name.to_string())
     })

@@ -157,8 +157,38 @@ pub struct LaidOutLine {
     pub width: f32,
 }
 
+/// Layout budgets: at most this many chars (bytes at a char boundary)
+/// and lines of input are materialised by `measure_text`/`layout_text`.
+/// A hostile layer text (hundreds of MiB of newlines) previously built
+/// an unbounded `Vec` of line slices (and then one owned `String` per
+/// laid-out line) before any budget applied — fail-soft truncation at
+/// the cap keeps the first lines, which are all a layer box can show.
+const MAX_LAYOUT_CHARS: usize = 1_000_000;
+const MAX_LAYOUT_LINES: usize = 100_000;
+
 fn lines_of(text: &str) -> Vec<&str> {
+    // Truncate the input BEFORE materialising any line vec: byte-cap at
+    // a char boundary, then take at most `MAX_LAYOUT_LINES` lines (the
+    // split iterator is lazy, so the cap stops the walk too).
+    let text = if text.len() > MAX_LAYOUT_CHARS {
+        let mut end = MAX_LAYOUT_CHARS;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    // Count newlines first (no Vec materialised yet) and bound the
+    // collection by that count as well as the line cap.
+    let take_lines = text
+        .bytes()
+        .filter(|b| *b == b'\n')
+        .count()
+        .saturating_add(1)
+        .min(MAX_LAYOUT_LINES);
     text.split('\n')
+        .take(take_lines)
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect()
 }
@@ -443,12 +473,15 @@ pub struct FontMetrics<'a> {
     /// Weighted cost of one cmap scan of this face (`cmap_scan_cost`).
     scan_cost: u64,
     /// Per-face contents hashes computed by this instance (keyed by
-    /// buffer pointer + length, valid while the borrowed fonts live):
+    /// buffer pointer + length, with the bounded directory sample the
+    /// hash was computed under, valid while the borrowed fonts live):
     /// the `gvar` precheck's contents hashing runs once per font
     /// identity instead of per glyph, and that one-time cost is
     /// charged to this instance's `scan_work` rather than going
-    /// uncounted.
-    gvar_contents_hashes: std::cell::RefCell<HashMap<(usize, usize), u64>>,
+    /// uncounted. A hit is trusted only after the ≤4 KiB strided
+    /// directory sample verifies equal (O(1) sample-hash compare);
+    /// a changed sample recomputes the full hash on that miss only.
+    gvar_contents_hashes: std::cell::RefCell<HashMap<(usize, usize), (u64, u64)>>,
     /// Delta-set identities whose regions×axes evaluation work this
     /// instance has already charged (keyed by buffer pointer + length +
     /// gvar table offset + glyph-variation range start): `h_advance`
@@ -545,9 +578,16 @@ impl<'a> FontMetrics<'a> {
             return glyph_gvar_work_over_budget(font, glyph_id);
         }
         let id = (data.as_ptr() as usize, data.len());
+        // Bounded sample first: the per-instance entry is trusted only
+        // while its ≤4 KiB strided directory sample still verifies
+        // equal (sample-hash compare is O(1)); a miss — first sight of
+        // this identity, or a changed directory at a reused address —
+        // pays the full contents hash once and is charged for it.
+        let sample = font_dir_sample_hash(data);
         let contents_hash = {
             let seen = self.gvar_contents_hashes.borrow();
-            seen.get(&id).copied()
+            seen.get(&id)
+                .and_then(|(s, h)| (*s == sample).then_some(*h))
         };
         let contents_hash = match contents_hash {
             Some(h) => h,
@@ -558,7 +598,9 @@ impl<'a> FontMetrics<'a> {
                 // contents hash plus the directory-record scan the
                 // memoised dir hash computes on its miss).
                 self.charge_scan((data.len() as u64).saturating_add(font_dir_records_bytes(data)));
-                self.gvar_contents_hashes.borrow_mut().insert(id, h);
+                self.gvar_contents_hashes
+                    .borrow_mut()
+                    .insert(id, (sample, h));
                 h
             }
         };
@@ -1078,36 +1120,77 @@ fn font_key_tables_hash(data: &[u8]) -> u64 {
 /// than ~127 tables), so a different same-length font at a reused
 /// address with a longer directory inherited the stale memo.
 /// Bounded directory sample for the dir-hash memo key: buffer length,
-/// each face's base + table count + first and last directory records
-/// (16 bytes each). Verifying this sample is O(faces), so a memo hit
-/// never rehashes every record (the old full fingerprint ran before
-/// the lookup, up to ~1 MiB of records ×4 calls per contents-hash key
-/// computation). A stored entry is trusted only while its sample is
-/// unchanged; the full fingerprint + dir hash computed on a miss are
-/// stored under the sample key.
+/// each face's base + table count + total directory length, and a
+/// strided sample of the directory-record bytes — head block, tail
+/// block, the exact middle record, and evenly strided 16-byte records
+/// across the middle — with the total sampled record bytes capped at
+/// 4 KiB across all faces. Verifying this sample never rehashes every
+/// record (the previous sample hashed EVERY record on every call —
+/// up to ~1 MiB ×4 calls per contents-hash key computation, uncharged —
+/// defeating the memo it keyed). A stored entry is trusted only while
+/// its sample is unchanged; the full fingerprint + dir hash computed
+/// on a miss are stored under the sample key.
 fn font_dir_sample_hash(data: &[u8]) -> u64 {
+    const SAMPLE_BUDGET: usize = 4096;
+    const HEAD_SAMPLE_BYTES: usize = 1024;
+    const TAIL_SAMPLE_BYTES: usize = 1024;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut h, &(data.len() as u64).to_le_bytes());
+    let mut budget = SAMPLE_BUDGET;
     for &base in &font_face_bases(data) {
         fnv1a_update(&mut h, &(base as u64).to_le_bytes());
         match sfnt_be_u16(data, base + 4) {
             Some(num_tables) => {
                 fnv1a_update(&mut h, &u64::from(num_tables).to_le_bytes());
-                // Hash EVERY directory record (tag/offset/length), not
-                // just first/last: a middle record changing (a table
-                // moving) previously collided with the sample and the
-                // memoised full hash served stale ranges for the new
-                // buffer at the reused address. Records are 16 bytes
-                // in-memory; hashing them all is bounded integer work,
-                // unlike hashing whole table bodies.
+                // Total directory length (records × 16), hashed
+                // unclamped so a length change at a reused address
+                // misses even when the sampled windows coincide.
+                let total_dir_len = num_tables as usize * 16;
+                fnv1a_update(&mut h, &(total_dir_len as u64).to_le_bytes());
                 let first = base + 12;
-                for rec_idx in 0..num_tables as usize {
-                    let at = first + rec_idx * 16;
-                    match data.get(at..at + 16) {
-                        Some(rec) => fnv1a_update(&mut h, rec),
-                        None => {
-                            fnv1a_update(&mut h, &[0xff]);
-                            fnv1a_update(&mut h, &(at as u64).to_le_bytes());
+                let dir_len = total_dir_len.min(data.len().saturating_sub(first));
+                if dir_len == 0 || budget == 0 {
+                    if total_dir_len > 0 && dir_len < total_dir_len {
+                        fnv1a_update(&mut h, &[0xff]);
+                        fnv1a_update(&mut h, &(dir_len as u64).to_le_bytes());
+                    }
+                    continue;
+                }
+                let hash_span = |h: &mut u64, at: usize, len: usize, budget: &mut usize| {
+                    let take = len.min(*budget);
+                    if take == 0 {
+                        return;
+                    }
+                    fnv1a_update(h, &(at as u64).to_le_bytes());
+                    fnv1a_update(h, &data[at..at + take]);
+                    *budget -= take;
+                };
+                // Head block.
+                let head_len = HEAD_SAMPLE_BYTES.min(budget).min(dir_len);
+                hash_span(&mut h, first, head_len, &mut budget);
+                // Tail block (disjoint from the head when possible).
+                let tail_len = TAIL_SAMPLE_BYTES
+                    .min(budget)
+                    .min(dir_len.saturating_sub(head_len));
+                if tail_len > 0 {
+                    hash_span(&mut h, first + dir_len - tail_len, tail_len, &mut budget);
+                }
+                // Middle: the exact middle record plus strided records
+                // between the head and tail blocks. Record indices are
+                // bounded by the in-buffer directory (`dir_len / 16`).
+                let head_records = head_len / 16;
+                let tail_start_record = (dir_len - tail_len) / 16;
+                if tail_start_record > head_records && budget >= 16 {
+                    let middle = head_records + (tail_start_record - head_records) / 2;
+                    hash_span(&mut h, first + middle * 16, 16, &mut budget);
+                    let max_blocks = budget / 16;
+                    if max_blocks > 0 {
+                        let span = tail_start_record - head_records;
+                        let step = (span / max_blocks).max(1);
+                        let mut rec = head_records;
+                        while rec < tail_start_record && budget >= 16 {
+                            hash_span(&mut h, first + rec * 16, 16, &mut budget);
+                            rec += step;
                         }
                     }
                 }

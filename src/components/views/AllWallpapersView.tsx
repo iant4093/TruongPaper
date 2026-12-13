@@ -930,10 +930,20 @@ export const AllWallpapersView: React.FC<{
           if (retryOwnerGen === flightGen) sharedDownloadRetryOwnerGen.delete(workshopId);
         }
         if (genNow === flightGen) recoverDownloadFocus(hadFocusAtInitiation, workshopId);
-        // The retry settle must not end a flight a still-pending cancel
-        // owns: away moves after this settle would stop being recorded,
-        // and the cancel settle would then steal focus back. The cancel's
-        // own settle ends the flight.
+        // Mutual-deferral guard: when THIS settle owns the flight, clear
+        // the cancelling mark synchronously BEFORE the end-flight check
+        // below. The cancel settle (found-running) defers its flight-end
+        // to this retry while the retrying mark stands, and its cancelling
+        // mark is normally cleared by the downloadsById effect — but a
+        // retry that rejects before that effect fires (no state change, or
+        // the view unmounted) would then defer to a cancel that already
+        // settled, stranding the shared in-flight record (and the
+        // "Cancelling…" mark) forever. Owning the flight (generation
+        // unchanged, or the dismiss-handled generation) means no newer
+        // flight owns that mark, so this settle ends the shared record
+        // itself; a superseded settle (ownsFlight false) leaves both the
+        // mark and the flight to the newer cancel, as before.
+        if (ownsFlight) clearDownloadCancelling(workshopId);
         if (!isDownloadCancelling(workshopId) && ownsFlight) endDownloadFlight(workshopId);
       });
   }, [downloadWorkshopItem, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight, hadFocusInDownloadCardAtActivation]);

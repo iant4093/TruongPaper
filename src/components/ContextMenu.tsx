@@ -6,7 +6,7 @@ import { ClipboardPaste, Copy, Pause, Play, Scissors, Settings, SkipForward, Tex
 import { useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
-import { endPlaybackNext, isPlaybackNextPending, tryBeginPlaybackNext } from './SourceDetails';
+import { endPlaybackNext, isPlaybackNextPending, tryBeginPlaybackNext, usePlaybackNextPending } from './SourceDetails';
 
 export interface ContextMenuItem {
   label: string;
@@ -24,6 +24,19 @@ export function editableTarget(target: EventTarget | null): Editable | null {
   if (target instanceof HTMLTextAreaElement) return target;
   if (target instanceof HTMLInputElement && TEXT_INPUT_TYPES.has(target.type)) return target;
   return null;
+}
+
+/** Live recheck that a captured field is STILL a text-editable target:
+ *  a `type` flip behind the open menu (text → checkbox/radio/range/color/
+ *  file/hidden/button/…) must fail every command path — paste would
+ *  otherwise corrupt the flipped control through the native-setter +
+ *  synthetic-input fallback in insertText, and Select-all would pose as
+ *  enabled on a control with no text selection. */
+function fieldStillEditable(field: Editable): boolean {
+  try {
+    if (field instanceof HTMLTextAreaElement) return true;
+    return field instanceof HTMLInputElement && TEXT_INPUT_TYPES.has(field.type);
+  } catch { return false; }
 }
 
 /** Inert fields are treated exactly like disabled ones: an inert subtree
@@ -54,6 +67,9 @@ function hasSelection(field: Editable): boolean {
 const NO_SELECTION_INPUT_TYPES = new Set(['number', 'date', 'month', 'week', 'time', 'datetime-local']);
 function fieldSupportsSelection(field: Editable): boolean {
   if (field instanceof HTMLTextAreaElement) return true;
+  // Type-allowlist first: a flipped non-text control (checkbox, range, …)
+  // is not in NO_SELECTION_INPUT_TYPES but has no text selection either.
+  if (!fieldStillEditable(field)) return false;
   try { return !NO_SELECTION_INPUT_TYPES.has(field.type); } catch { return false; }
 }
 
@@ -110,25 +126,44 @@ function insertText(field: Editable, text: string) {
   // setRangeText/native-setter fallbacks below (focus() no-ops there, but
   // the direct value writes would still land).
   if (fieldIsInert(field)) return;
+  // Type-flip backstop: a field flipped to a non-text control behind the
+  // menu must never be written through any path below (native setter +
+  // synthetic input would corrupt it).
+  if (!fieldStillEditable(field)) return;
   // Native paste respects maxLength; the fallbacks below do not, so
   // truncate like native paste: the inserted text may fill only what the
   // selection replacement leaves of the limit (a whole-value native-setter
-  // write replaces everything, so it may fill the whole limit).
-  const truncateToMaxLength = (toInsert: string, replacedLength: number | null): string => {
+  // write replaces everything, so it may fill the whole limit). The
+  // truncation is code-point-aware (`[...text]`) so a cap landing inside
+  // a surrogate pair drops the pair whole instead of inserting a lone
+  // surrogate half.
+  const truncateToMaxLength = (toInsert: string, replacedCodePoints: number | null): string => {
     try {
       const maxLength = field.maxLength;
       if (typeof maxLength !== 'number' || maxLength < 0) return toInsert;
-      const currentLength = field.value?.length ?? 0;
-      const allowed = replacedLength === null
+      const currentLength = [...(field.value ?? '')].length;
+      const allowed = replacedCodePoints === null
         ? maxLength
-        : maxLength - Math.max(0, currentLength - replacedLength);
-      return toInsert.slice(0, Math.max(0, allowed));
+        : maxLength - Math.max(0, currentLength - replacedCodePoints);
+      return [...toInsert].slice(0, Math.max(0, allowed)).join('');
     } catch { return toInsert; }
   };
+  const selectedCodePoints = (): number | null => {
+    try {
+      const start = field.selectionStart;
+      const end = field.selectionEnd;
+      if (start === null || end === null) return null;
+      return [...field.value.slice(start, end)].length;
+    } catch { return null; }
+  };
+  // The execCommand path truncates too (raw clipboard text used to bypass
+  // maxLength entirely on the primary path).
+  const execText = truncateToMaxLength(text, selectedCodePoints());
   field.focus();
   let inserted = false;
-  try { inserted = document.execCommand('insertText', false, text); } catch { inserted = false; }
+  try { inserted = document.execCommand('insertText', false, execText); } catch { inserted = false; }
   if (inserted) return;
+  if (!fieldStillEditable(field)) return;
   // Number/email (and similar) inputs have no usable selection/setRangeText API:
   // reading selectionStart or calling setRangeText throws InvalidStateError
   // (or yields null) there, which used to surface as a spurious "Could not
@@ -138,7 +173,7 @@ function insertText(field: Editable, text: string) {
     const start = field.selectionStart;
     const end = field.selectionEnd;
     if (start === null || end === null) throw new Error('selection API unavailable');
-    field.setRangeText(truncateToMaxLength(text, end - start), start, end, 'end');
+    field.setRangeText(truncateToMaxLength(text, selectedCodePoints() ?? (end - start)), start, end, 'end');
   } catch {
     // Write through the NATIVE value setter, bypassing React's tracked
     // instance setter: `field.value = text` updates React's value tracker to
@@ -215,8 +250,10 @@ export function contextMenuItems(
       // to check only Cut, so Copy proceeded from a disabled field).
       // Inert is disabled-equivalent here too. A type flip to password
       // behind the menu blocks Cut/Copy too (both are disabled for
-      // password fields at build/refresh time).
-      if (field.disabled || fieldIsInert(field) || field.type === 'password' || (command === 'cut' && field.readOnly)) return;
+      // password fields at build/refresh time), and a flip to ANY
+      // non-text type (checkbox/range/…) blocks every field command via
+      // the editableTarget allowlist recheck.
+      if (!fieldStillEditable(field) || field.disabled || fieldIsInert(field) || field.type === 'password' || (command === 'cut' && field.readOnly)) return;
       field.focus();
       // Intent snapshot at start (same pattern as Paste below): after the
       // clipboard await, a detached field, a focus the user has since
@@ -239,7 +276,7 @@ export function contextMenuItems(
       } catch { selAtStart = null; }
       const intentLost = (): boolean => {
         if (!field.isConnected) return true;
-        if (field.disabled || fieldIsInert(field) || field.type === 'password' || (command === 'cut' && field.readOnly)) return true;
+        if (!fieldStillEditable(field) || field.disabled || fieldIsInert(field) || field.type === 'password' || (command === 'cut' && field.readOnly)) return true;
         if (valueAtStart !== null) {
           try { if (field.value !== valueAtStart) return true; } catch { /* unreadable: skip */ }
         }
@@ -277,7 +314,7 @@ export function contextMenuItems(
       {
         label: 'Paste', icon: <ClipboardPaste size={14} />, disabled: readOnly,
         run: async () => {
-          if (!field.isConnected || field.readOnly || field.disabled || fieldIsInert(field)) return;
+          if (!field.isConnected || field.readOnly || field.disabled || fieldIsInert(field) || !fieldStillEditable(field)) return;
           // Intent snapshot at start: paste only lands if the user has not
           // moved on during the clipboard await — a field that unmounted
           // (detached), stopped being editable, changed value/selection,
@@ -297,7 +334,7 @@ export function contextMenuItems(
             }
           } catch { selAtStart = null; }
           const intentLost = (): boolean => {
-            if (!field.isConnected || field.readOnly || field.disabled || fieldIsInert(field)) return true;
+            if (!field.isConnected || field.readOnly || field.disabled || fieldIsInert(field) || !fieldStillEditable(field)) return true;
             if (valueAtStart !== null) {
               try { if (field.value !== valueAtStart) return true; } catch { /* skip */ }
             }
@@ -329,7 +366,7 @@ export function contextMenuItems(
           }
         },
       },
-      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled || inert || !fieldSupportsSelection(field), run: () => { if (!field.isConnected || field.disabled || fieldIsInert(field) || !fieldSupportsSelection(field)) return; field.focus(); field.select(); } },
+      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled || inert || !fieldSupportsSelection(field), run: () => { if (!field.isConnected || field.disabled || fieldIsInert(field) || !fieldStillEditable(field) || !fieldSupportsSelection(field)) return; field.focus(); field.select(); } },
     );
   } else if (selected) {
     // Build-time selection snapshot (string + range): revalidated at
@@ -379,7 +416,13 @@ export function contextMenuItems(
 }
 
 export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSettings }) => {
-  const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[]; instance: number; keyboardInvoked?: boolean } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[]; instance: number; keyboardInvoked?: boolean; wallpaperMonitorId?: string | null } | null>(null);
+  // Live wallpaper state for the open menu's Next/Pause items: the items
+  // are built once at open (canNext/paused frozen then), so subscribe to
+  // the monitors slice + the shared Next-pending registry (PlaybackBar
+  // parity) and refresh those items while the menu stays open.
+  const liveMonitors = useAppStore((s) => s.monitors);
+  const liveNextPending = usePlaybackNextPending(menu?.wallpaperMonitorId ?? null);
   // Open-instance counter: the escape-layer effect keys on this identity,
   // NOT the menu object — an in-menu right-click reposition replaces the
   // object and would otherwise pop/re-push the layer, stealing top from a
@@ -488,6 +531,10 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     let inertDrift = false;
     try { disabledDrift = !!field.isConnected && !!field.disabled; } catch { disabledDrift = false; }
     try { inertDrift = !!field.isConnected && fieldIsInert(field); } catch { inertDrift = false; }
+    // Type-flip drift: flipped to a non-text control behind the menu —
+    // every field command must re-disable (and activation must abort).
+    let typeDrift = false;
+    try { typeDrift = !!field.isConnected && !fieldStillEditable(field); } catch { typeDrift = false; }
     const inertNow = inertDrift;
     const current = menuRef.current;
     if (current && field.isConnected) {
@@ -495,10 +542,10 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       let changed = false;
       const nextItems = current.items.map((it) => {
         let disabled: boolean;
-        if (it.label === 'Cut') disabled = drifted || field.disabled || inertNow || !hasSel || field.type === 'password' || field.readOnly;
-        else if (it.label === 'Copy') disabled = drifted || field.disabled || inertNow || !hasSel || field.type === 'password';
-        else if (it.label === 'Paste') disabled = field.readOnly || field.disabled || inertNow;
-        else if (it.label === 'Select all') disabled = field.disabled || inertNow || !fieldSupportsSelection(field);
+        if (it.label === 'Cut') disabled = drifted || typeDrift || field.disabled || inertNow || !hasSel || field.type === 'password' || field.readOnly;
+        else if (it.label === 'Copy') disabled = drifted || typeDrift || field.disabled || inertNow || !hasSel || field.type === 'password';
+        else if (it.label === 'Paste') disabled = typeDrift || field.readOnly || field.disabled || inertNow;
+        else if (it.label === 'Select all') disabled = typeDrift || field.disabled || inertNow || !fieldSupportsSelection(field);
         else return it;
         if (it.disabled === disabled) return it;
         changed = true;
@@ -519,8 +566,55 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const h = highlightRef.current;
       if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
     }
-    return drifted || disabledDrift || inertDrift;
+    return drifted || disabledDrift || inertDrift || typeDrift;
   }, []);
+
+  // Live refresh of the wallpaper items (Next disabled / Pause-Resume
+  // label) while the menu is open: canNext/paused were frozen at build,
+  // so a Next claim begun meanwhile (another surface) or a pause flip
+  // must disable/rename the items instead of letting a stale-enabled
+  // Next silently no-op at its claim.
+  useEffect(() => {
+    if (menuClosingRef.current) return;
+    const current = menuRef.current;
+    if (!current) return;
+    const monitorId = current.wallpaperMonitorId ?? null;
+    if (!monitorId) return;
+    if (!Array.isArray(liveMonitors)) return;
+    let pausedLive = false;
+    let canNextLive = false;
+    try {
+      pausedLive = liveMonitors.length > 0 && liveMonitors.every((m) => { try { return !!m?.userPaused; } catch { return false; } });
+      const mon = liveMonitors.find((m) => { try { return !!m && m.monitorId === monitorId; } catch { return false; } });
+      let kind: unknown;
+      try { kind = mon?.activeSource?.kind; } catch { kind = undefined; }
+      canNextLive = !!mon && (kind === 'photo_api' || kind === 'playlist') && !isPlaybackNextPending(monitorId);
+    } catch { return; }
+    let changed = false;
+    let hasWallpaperItem = false;
+    const nextItems = current.items.map((it) => {
+      if (it.label === 'Next wallpaper') {
+        hasWallpaperItem = true;
+        if (it.disabled === !canNextLive) return it;
+        changed = true;
+        return { ...it, disabled: !canNextLive };
+      }
+      if (it.label === 'Pause all' || it.label === 'Resume all') {
+        hasWallpaperItem = true;
+        const label = pausedLive ? 'Resume all' : 'Pause all';
+        if (it.label === label) return it;
+        changed = true;
+        return { ...it, label, icon: pausedLive ? <Play size={14} /> : <Pause size={14} /> };
+      }
+      return it;
+    });
+    if (!hasWallpaperItem || !changed) return;
+    setMenu({ ...current, items: nextItems });
+    const h = highlightRef.current;
+    if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
+    // liveNextPending is the subscription trigger (the registry snapshot
+    // changed); canNextLive already folds in isPlaybackNextPending.
+  }, [liveMonitors, liveNextPending, menu?.instance]);
 
   // Held-key repeat swallower, armed when an Enter/Space press ACTIVATES a
   // menu item: that first press closes+unmounts the menu and restores
@@ -603,6 +697,20 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   // and aborts BEFORE any close/restore, so the menu stays open with the
   // item disabled — never a silent vanish or a stale clipboard write.
   const activateMenuItem = useCallback((item: ContextMenuItem, activationKey?: string) => {
+    // Live Next recheck before anything closes: a claim begun meanwhile
+    // (another surface advanced first) must toast instead of silently
+    // closing+returning at the claim. The refresh effect above normally
+    // disables the item first (menu stays open); this covers the race
+    // where activation lands before that refresh.
+    if (item.label === 'Next wallpaper') {
+      try {
+        const mid = menuRef.current?.wallpaperMonitorId ?? null;
+        if (mid && isPlaybackNextPending(mid)) {
+          toast.error(new Error('A wallpaper advance is already in progress for this display.'), 'Next wallpaper');
+          return;
+        }
+      } catch { /* fall through to the disabled/field checks */ }
+    }
     if (item.disabled) return;
     // Verify-first for ALL field commands (Cut/Copy/Paste/Select all): the
     // field may have become disabled/readOnly/detached (or, for Select all,
@@ -621,7 +729,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const field = fieldSnap.field;
       let stateBlocked = false;
       try {
-        stateBlocked = !field.isConnected || field.disabled || fieldIsInert(field)
+        stateBlocked = !field.isConnected || field.disabled || fieldIsInert(field) || !fieldStillEditable(field)
           || ((item.label === 'Paste' || item.label === 'Cut') && field.readOnly)
           // A password flip behind the menu blocks Cut/Copy at verify time
           // too (refreshMenuForFieldDrift re-disables them, but the item
@@ -720,9 +828,14 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           if (!monitor) return;
           // Shared per-monitor Next claim (SourceDetails registry): a Next
           // already in flight from the drawer/PlaybackBar must not be
-          // double-advanced by this menu.
+          // double-advanced by this menu. A claim begun meanwhile toasts
+          // instead of silently returning (the menu may already have
+          // closed by activation time).
           const claim = tryBeginPlaybackNext(monitor.monitorId);
-          if (claim === null) return;
+          if (claim === null) {
+            toast.error(new Error('A wallpaper advance is already in progress for this display.'), 'Next wallpaper');
+            return;
+          }
           // 8s failsafe release (other claim holders' parity): a hung
           // playbackNext invoke must not wedge the shared claim forever
           // (every surface's Next disabled for the session). Cleared on
@@ -735,7 +848,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           }, 8000);
           let nextResult: Promise<void>;
           try {
-            nextResult = s.playbackNext(monitor.monitorId);
+            nextResult = useAppStore.getState().playbackNext(monitor.monitorId);
           } catch (err) {
             window.clearTimeout(failsafeTimer);
             endPlaybackNext(monitor.monitorId, claim);
@@ -750,7 +863,15 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
             });
         },
         paused,
-        togglePause: () => { s.setPlaybackPaused(!paused).catch((err) => toast.error(err, 'Could not change playback')); },
+        togglePause: () => {
+          // Live paused read: the build-time `paused` is frozen, so a
+          // flip while the menu was open would re-set the same value.
+          try {
+            const live = useAppStore.getState();
+            const pausedLive = live.monitors.length > 0 && live.monitors.every((m) => m.userPaused);
+            Promise.resolve(live.setPlaybackPaused(!pausedLive)).catch((err) => toast.error(err, 'Could not change playback'));
+          } catch (err) { toast.error(err, 'Could not change playback'); }
+        },
         openSettings: onOpenSettings,
       });
       const buildField = editableTarget(event.target);
@@ -777,7 +898,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       menuClosingRef.current = false;
       menuInstanceSeqRef.current += 1;
       const anchor = anchoredCoords(openerRef.current ?? (targetEl instanceof HTMLElement ? targetEl : null));
-      setMenu({ x: anchor.x, y: anchor.y, items, instance: menuInstanceSeqRef.current, keyboardInvoked: anchor.keyboardInvoked });
+      setMenu({ x: anchor.x, y: anchor.y, items, instance: menuInstanceSeqRef.current, keyboardInvoked: anchor.keyboardInvoked, wallpaperMonitorId: monitor?.monitorId ?? null });
     };
     document.addEventListener('contextmenu', onContextMenu);
     return () => document.removeEventListener('contextmenu', onContextMenu);

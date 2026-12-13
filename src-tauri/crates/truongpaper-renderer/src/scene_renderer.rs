@@ -656,7 +656,11 @@ fn model_texture_paths(vfs: &WeVirtualFileSystem, mdl_path: &str) -> Vec<String>
         .iter()
         .filter_map(|&slot| pass.textures.get(slot).and_then(|t| t.as_deref()))
         .map(|name| name.trim())
-        .filter(|name| !name.is_empty() && parse_layer_composite(name).is_none())
+        .filter(|name| {
+            !name.is_empty()
+                && parse_layer_composite(name).is_none()
+                && *name != RT_FULL_FRAME_BUFFER
+        })
         .map(material_texture_path)
         .collect()
 }
@@ -1158,7 +1162,7 @@ fn blend_src_bounds(blend: BlendMode) -> (f32, f32) {
     }
 }
 
-fn blend_bounded_wgsl(base: &str, blend: BlendMode) -> String {
+pub fn blend_bounded_wgsl(base: &str, blend: BlendMode) -> String {
     let (min, max) = blend_src_bounds(blend);
     let (out_min, out_max) = match blend {
         BlendMode::Additive | BlendMode::Normal | BlendMode::Translucent => {
@@ -3991,7 +3995,7 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
     }))
 }
 
-fn simple_layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+pub fn simple_layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
     let vis = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
     [
         wgpu::BindGroupLayoutEntry {
@@ -4847,6 +4851,7 @@ impl SceneRenderer {
                 .get(id)
                 .map(|t| &t.view)
                 .unwrap_or(fallback),
+            Some(ModelTextureSource::FullFrame) => &self.full_frame.view,
             Some(ModelTextureSource::Asset(path)) => {
                 self.textures.get(path).map(|t| &t.view).unwrap_or(fallback)
             }
@@ -6223,6 +6228,7 @@ impl SceneRenderer {
         };
         let mut slot_paths = [None, None];
         let mut slot_outputs: [Option<i32>; 2] = [None, None];
+        let mut slot_full_frame = [false, false];
         for (i, slot) in [0usize, 2].into_iter().enumerate() {
             if let Some(name) = pass
                 .textures
@@ -6230,6 +6236,15 @@ impl SceneRenderer {
                 .and_then(|t| t.as_deref())
                 .filter(|s| !s.trim().is_empty())
             {
+                // `_rt_FullFrameBuffer` (and the other full-frame RT
+                // names `rt_slot_kind` classifies) is a render-target
+                // binding like `_rt_imageLayerComposite_<id>`, not a
+                // `materials/_rt_*.tex` asset: classify it before the
+                // material path fallback.
+                if name.trim() == RT_FULL_FRAME_BUFFER {
+                    slot_full_frame[i] = true;
+                    continue;
+                }
                 if let Some(id) = parse_layer_composite(name.trim()) {
                     slot_outputs[i] = Some(id);
                     continue;
@@ -6245,26 +6260,34 @@ impl SceneRenderer {
                 }
             }
         }
-        let diffuse = slot_outputs[0]
-            .and_then(|id| self.layer_outputs.get(&id))
-            .map(|t| &t.view)
-            .or_else(|| {
-                slot_paths[0]
-                    .as_ref()
-                    .and_then(|p| self.textures.get(p))
-                    .map(|t| &t.view)
-            })
-            .unwrap_or(&self.white.view);
-        let mask = slot_outputs[1]
-            .and_then(|id| self.layer_outputs.get(&id))
-            .map(|t| &t.view)
-            .or_else(|| {
-                slot_paths[1]
-                    .as_ref()
-                    .and_then(|p| self.textures.get(p))
-                    .map(|t| &t.view)
-            })
-            .unwrap_or(&self.transparent.view);
+        let diffuse = if slot_full_frame[0] {
+            &self.full_frame.view
+        } else {
+            slot_outputs[0]
+                .and_then(|id| self.layer_outputs.get(&id))
+                .map(|t| &t.view)
+                .or_else(|| {
+                    slot_paths[0]
+                        .as_ref()
+                        .and_then(|p| self.textures.get(p))
+                        .map(|t| &t.view)
+                })
+                .unwrap_or(&self.white.view)
+        };
+        let mask = if slot_full_frame[1] {
+            &self.full_frame.view
+        } else {
+            slot_outputs[1]
+                .and_then(|id| self.layer_outputs.get(&id))
+                .map(|t| &t.view)
+                .or_else(|| {
+                    slot_paths[1]
+                        .as_ref()
+                        .and_then(|p| self.textures.get(p))
+                        .map(|t| &t.view)
+                })
+                .unwrap_or(&self.transparent.view)
+        };
         let (w, h) = (self.scene.width, self.scene.height);
         if self.model3d.is_none() {
             // The Depth32Float target at scene size is render-target memory too:
@@ -6323,12 +6346,20 @@ impl SceneRenderer {
         // Record the slot sources the bind group was built from so a
         // live-resize output replacement can rebind against fresh views.
         model.set_texture_sources([
-            slot_outputs[0]
-                .map(ModelTextureSource::LayerOutput)
-                .or_else(|| slot_paths[0].clone().map(ModelTextureSource::Asset)),
-            slot_outputs[1]
-                .map(ModelTextureSource::LayerOutput)
-                .or_else(|| slot_paths[1].clone().map(ModelTextureSource::Asset)),
+            if slot_full_frame[0] {
+                Some(ModelTextureSource::FullFrame)
+            } else {
+                slot_outputs[0]
+                    .map(ModelTextureSource::LayerOutput)
+                    .or_else(|| slot_paths[0].clone().map(ModelTextureSource::Asset))
+            },
+            if slot_full_frame[1] {
+                Some(ModelTextureSource::FullFrame)
+            } else {
+                slot_outputs[1]
+                    .map(ModelTextureSource::LayerOutput)
+                    .or_else(|| slot_paths[1].clone().map(ModelTextureSource::Asset))
+            },
         ]);
         Some(model)
     }
@@ -7811,8 +7842,13 @@ impl SceneRenderer {
         }
         // Total text bytes once per frame: each text layer's charge is
         // the total minus its own (the per-layer rescan was O(n²) in
-        // text layers).
-        let total_text_bytes: u64 = self
+        // text layers). The snapshot is adjusted incrementally as
+        // `update_text` mutates each layer below (delta = new own bytes
+        // − old own bytes): a stale pre-loop total let layers updated
+        // later in the frame compute their charge against the bytes
+        // earlier layers occupied BEFORE this frame's growth, so the
+        // aggregate budget overshot within a single frame.
+        let mut total_text_bytes: u64 = self
             .layers
             .iter()
             .filter_map(|l| l.as_ref())
@@ -7851,6 +7887,16 @@ impl SceneRenderer {
                         other_text_bytes,
                     );
                 }
+                // Fold this layer's post-update charge into the running
+                // total so later layers in the same frame charge
+                // against current bytes, not the pre-loop snapshot.
+                let updated_own_text_bytes = match &self.layers[li] {
+                    Some(GpuLayer::Text(t)) => text_layer_bytes(t),
+                    _ => 0,
+                };
+                total_text_bytes = total_text_bytes
+                    .saturating_sub(own_text_bytes)
+                    .saturating_add(updated_own_text_bytes);
             }
             match self.layers[li].as_mut() {
                 Some(GpuLayer::Effects(fx)) => {

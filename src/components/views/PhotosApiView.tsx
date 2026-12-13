@@ -28,7 +28,7 @@ import { ColorPicker, normalizeHex } from '../ColorPicker';
 import { isWindowsPlatform } from '../WindowControls';
 import { PhotoTransitionControls, albumsFeaturedOnlyAtSend, isAlbumsFeaturedWritePending, persistedAlbumsFeaturedOnly, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly, useAlbumsFeaturedWritePending } from '../SourceDetails';
 import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
-import { isSpanEligibleMonitor } from './MonitorsView';
+import { isSpanEligibleMonitor, spanSourceMonitor } from './MonitorsView';
 
 const MIN_CACHE = 100 * MB;
 const MAX_CACHE = 10 * GB;
@@ -44,6 +44,14 @@ const DOWNLOADS_PER_DAY = [
   [48, '48 a day'],
   [0, 'Unlimited'],
 ] as const;
+
+/** Local-day stamp for the daily-download budget: the backend resets
+ *  `downloadsToday` at local midnight, so a refill straddling midnight
+ *  must compare against the post-reset count, not the pre-reset one. */
+const localDayStamp = (): string => {
+  const now = new Date();
+  return `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+};
 
 const photoDims = (p: PhotoItem) =>
   p.width && p.height ? `${p.width} × ${p.height}` : 'High-quality JPEG';
@@ -644,7 +652,11 @@ export const PhotosApiView: React.FC = () => {
         || item.wallpaperId.startsWith('local:')
         || m.activeSource.kind === 'workshop';
     };
-    const spanSource = monitors.find((m) => m.isPrimary) ?? monitors[0] ?? activeMonitor;
+    // Span source from routed evidence, not bare primary: the backend's
+    // span source is the geometry-origin monitor, which need not be the
+    // primary — and while it is span-eligible it reports its drawn source
+    // on every spanned display, so the routed group identifies it.
+    const spanSource = spanSourceMonitor(monitors, wallpapers, photoStatus) ?? activeMonitor;
     const inSpanMode = settings?.multiMonitorMode === 'span';
     const activeIsSpanSource = activeMonitor.monitorId === spanSource.monitorId;
     // Span-eligibility gate (useHere / MonitorsView landed checks): only an
@@ -973,27 +985,27 @@ export const PhotosApiView: React.FC = () => {
       // display showing something else.
       const landedState = useAppStore.getState();
       const landed = landedState.monitors.find((m) => m.monitorId === monitorId);
-      // Span mode (MonitorsView's primary-based landed check, mirrored):
+      // Span mode (MonitorsView's span-source landed check, mirrored):
       // a spanned secondary draws the span source, and the backend
       // leaves the secondary's own source pinned at its previous entry
       // — verifying against its own source reads false even though the
-      // apply landed on the primary. Verify against the span source's
+      // apply landed on the span source. Verify against the span source's
       // landed source instead, unless this display is pinned to its own
       // per-display runtime (video/web/application item), in which case
       // its own source is what the apply lands on.
       const spanSourceLanded = landedState.settings?.multiMonitorMode === 'span'
-        ? landedState.monitors.find((m) => m.isPrimary) ?? landedState.monitors[0]
+        ? spanSourceMonitor(landedState.monitors, landedState.wallpapers, landedState.photoStatus)
         : undefined;
       const landedItem = landed
         ? currentWallpaperForMonitor(landed, landedState.wallpapers, landedState.photoStatus).wallpaper
         : undefined;
       const pinnedNative = !!landedItem && (landedItem.type === 'video' || landedItem.type === 'web' || landedItem.type === 'application');
       // Span-eligibility gate (MonitorsView's landed check): only a span-
-      // eligible primary's source is what a spanned secondary draws. When
-      // the primary is not span-eligible (e.g. pinned to a video/web/
-      // application runtime), the apply landed on this display's own
-      // entry, so verify this display's own source instead of the
-      // primary's unrelated kind.
+      // eligible span source's source is what a spanned secondary draws.
+      // When the span source is not span-eligible (e.g. pinned to a
+      // video/web/application runtime), the apply landed on this display's
+      // own entry, so verify this display's own source instead of the
+      // span source's unrelated kind.
       const landedKind = spanSourceLanded && spanSourceLanded.monitorId !== monitorId && !pinnedNative
         && isSpanEligibleMonitor(spanSourceLanded, landedState.monitors, landedState.wallpapers, landedState.photoStatus)
         ? spanSourceLanded.activeSource.kind
@@ -1209,7 +1221,7 @@ export const PhotosApiView: React.FC = () => {
 
       {/* Current wallpaper comes first: it is what this page is for. */}
       <SectionTitle>Current wallpaper</SectionTitle>
-      {!onPhotos && activeMonitorId && (
+      {!onPhotos && activeMonitorId && photoStatus !== null && (
         <div className="card photo-use-here">
           <MonitorIcon size={16} aria-hidden="true" />
           <span>{activeMonitor?.name} is not showing photos.</span>
@@ -1730,6 +1742,7 @@ export const PhotosApiView: React.FC = () => {
           <button type="button" className="button button-primary" data-settle-key="get-new-photos" disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'get-new-photos'; void runPhotoAction(async () => {
             const beforeStatus = useAppStore.getState().photoStatus;
             const before = beforeStatus?.downloadsToday ?? 0;
+            const beforeDay = localDayStamp();
             await triggerPhotoRefill();
             // triggerPhotoRefill does not refresh status itself (unlike the
             // other photo actions): the updated downloadsToday lands via a
@@ -1792,14 +1805,20 @@ export const PhotosApiView: React.FC = () => {
               toast.info('Couldn’t confirm new photos yet — try again in a moment.');
               return;
             }
-            if ((after?.downloadsToday ?? 0) > before) return;
+            // Day rollover during the flight resets the backend counter to
+            // 0 at local midnight: comparing against the pre-reset count
+            // would false-report "No new photos" for downloads that landed
+            // today. When the day rolled, any post-reset downloads (> 0)
+            // prove the refill landed new photos.
+            const afterToday = after?.downloadsToday ?? 0;
+            if (localDayStamp() !== beforeDay ? afterToday > 0 : afterToday > before) return;
             toast.info(after?.downloadsPerDay && (after.downloadsToday ?? 0) >= after.downloadsPerDay
               ? 'Today’s new photos are downloaded. More tomorrow, or raise “New photos”.'
               : 'No new photos right now.');
           })}}>
             <RefreshCw size={14} /> {photoStatus?.isRefilling ? 'Downloading…' : 'Get new photos'}
           </button>
-          <button type="button" className="button" data-settle-key="clear-cache" disabled={storageLoading || photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'clear-cache'; void clearCache(); }}>
+          <button type="button" className="button" data-settle-key="clear-cache" disabled={storageLoading || photoStatus?.isRefilling || photoActionPending || cached === 0} onClick={() => { settleFocusKeyRef.current = 'clear-cache'; void clearCache(); }}>
             <Trash2 size={14} /> Clear cache
           </button>
           <button type="button" className="button" data-settle-key="clear-history" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'clear-history'; void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.'); }}>

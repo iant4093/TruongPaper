@@ -297,11 +297,17 @@ static COMPLETED_DELETE_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// Current completed-delete generation for `dir` (0 if no delete ever
 /// completed for it in this process).
 pub(crate) fn wallpaper_completed_delete_generation(dir: &str) -> u64 {
+    // Max over every canonical-equivalent registration (mirroring the
+    // bump's max-fold with the persisted generation): several spellings
+    // of one folder can be registered, and `.find` returned whichever
+    // enumeration reached first — possibly a stale lower generation
+    // whose "unchanged" verdict let a commit resurrect the folder.
     DELETE_GENERATIONS
         .lock()
         .iter()
-        .find(|(registered, _)| same_install_dir(registered, dir))
+        .filter(|(registered, _)| same_install_dir(registered, dir))
         .map(|(_, generation)| *generation)
+        .max()
         .unwrap_or(0)
 }
 
@@ -4081,7 +4087,16 @@ pub async fn wallpaper_apply_preset(
 }
 
 /// Effective properties (project defaults plus saved values) that differ between `old_user`
-/// and `new_user`.
+/// and `new_user`, iterated over the *union* of both effective maps: a
+/// property the preset drops (present in `before`, absent from `after`
+/// because it has no project default and the preset does not store it)
+/// must still forward a reset, or the live wallpaper keeps the old
+/// override the inspector no longer shows. Absent-from-`after` keys
+/// forward `null` (the reset signal: consumers fall back to the schema
+/// default for a null/missing value). When `project` is unreadable
+/// (the caller's empty default), the effective maps are just the stored
+/// maps, so the union diff forwards resets for every previously-present
+/// stored key the preset dropped.
 fn preset_property_changes(
     project: &serde_json::Value,
     old_user: &serde_json::Map<String, serde_json::Value>,
@@ -4090,10 +4105,21 @@ fn preset_property_changes(
     use crate::commands::monitor::effective_user_properties;
     let before = effective_user_properties(project, old_user);
     let after = effective_user_properties(project, new_user);
-    after
-        .into_iter()
-        .filter(|(key, value)| before.get(key) != Some(value))
-        .collect()
+    let mut changed = serde_json::Map::new();
+    for (key, value) in &before {
+        if after.get(key) != Some(value) {
+            changed.insert(
+                key.clone(),
+                after.get(key).cloned().unwrap_or(serde_json::Value::Null),
+            );
+        }
+    }
+    for (key, value) in &after {
+        if !before.contains_key(key) {
+            changed.insert(key.clone(), value.clone());
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -4117,6 +4143,32 @@ mod tests {
         assert_eq!(
             serde_json::Value::Object(changed),
             json!({"clouds": true, "tint": "1 1 1", "speed": 2})
+        );
+        // A stored override with no project default that the preset
+        // drops still forwards a reset (null), instead of vanishing
+        // from the after-map-only diff.
+        let old = json!({"orphan": 5, "speed": 1});
+        let new = json!({"speed": 2});
+        let changed =
+            preset_property_changes(&project, old.as_object().unwrap(), new.as_object().unwrap());
+        assert_eq!(
+            serde_json::Value::Object(changed),
+            json!({"orphan": null, "speed": 2})
+        );
+        // Unreadable project.json (caller's empty default): the diff is
+        // against the stored props keys, forwarding resets for every
+        // previously-present key the preset dropped.
+        let unreadable = serde_json::Value::Null;
+        let old = json!({"a": 1, "b": 2});
+        let new = json!({"b": 3, "c": 4});
+        let changed = preset_property_changes(
+            &unreadable,
+            old.as_object().unwrap(),
+            new.as_object().unwrap(),
+        );
+        assert_eq!(
+            serde_json::Value::Object(changed),
+            json!({"a": null, "b": 3, "c": 4})
         );
     }
 

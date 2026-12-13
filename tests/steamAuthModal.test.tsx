@@ -796,6 +796,76 @@ describe('<SteamAuthModal />', () => {
     expect(screen.queryByText('Check your email')).toBeNull();
   });
 
+  it('round-39 #17: boundary-key UNIQUE role — a latched ModalErrorBoundary error survives fixing the thrower, but close+reopen via App authModalOpen rotates the key and resets it (lazy chunk pre-resolved, so the nonce alone cannot explain the reset)', async () => {
+    // Pre-resolve the lazy chunk: the SteamAuthModal module is already
+    // loaded, so every later open's fresh lazy component (nonce bump)
+    // resolves instantly from the module registry. That isolates the
+    // BOUNDARY KEY's role: a fresh lazy identity alone cannot clear a
+    // latched boundary (its render() returns the fallback without ever
+    // rendering children) — only the key rotation on close/open can.
+    await expect(import('../src/components/SteamAuthModal')).resolves.toBeTruthy();
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_get_status') return { filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [], currentPhotoByMonitor: {}, cachedBytes: 0, maxCacheBytes: 1, historyCount: 0, blacklistCount: 0, isRefilling: false, rateLimitRemaining: 100 };
+      if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } }];
+      if (cmd === 'library_list_wallpapers' || cmd === 'playlist_list' || cmd === 'photo_list_albums') return [];
+      if (cmd === 'settings_get') return {};
+      if (cmd === 'steam_account') return null;
+      if (cmd === 'wallpaper_list_presets') return {};
+      return defaultInvoke(cmd);
+    });
+    // Silence React's error logging for the intentional throw (and keep
+    // the spy scoped to this test via the finally restore below).
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    // Stub the boundary onError CLEANUP (closeSteamAuthModal) to a no-op
+    // for this leg: otherwise reportModalError auto-closes the modal,
+    // rotating the key immediately and masking the latch. With cleanup
+    // suppressed, authModalOpen stays true and the steam:open boundary
+    // stays LATCHED on its fallback — the state the key rotation resets.
+    const realClose = useAppStore.getState().closeSteamAuthModal;
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true, closeSteamAuthModal: () => {} });
+        render(<App />);
+      });
+      expect(await screen.findByRole('dialog', { name: 'Sign in to Steam' })).toBeTruthy();
+      // Move to the password tab (the throwing read lives in that branch).
+      fireEvent.click(screen.getByText('Username and code'));
+      expect(screen.getByPlaceholderText('Steam Username')).toBeTruthy();
+      // INJECT the modal render error: a need2Fa whose `prompt` getter
+      // throws when the password branch reads it. The boundary catches,
+      // latches its fallback, and (cleanup suppressed) authModalOpen
+      // stays true under the same steam:open key.
+      await act(async () => {
+        useAppStore.setState({
+          need2Fa: {
+            kind: 'email',
+            get prompt(): string { throw new Error('boundary-key injected modal failure'); },
+          } as never,
+        });
+      });
+      expect(await screen.findByText(/That dialog could not be loaded: boundary-key injected modal failure/)).toBeTruthy();
+      expect(screen.queryByRole('dialog', { name: 'Sign in to Steam' })).toBeNull();
+      expect(useAppStore.getState().authModalOpen).toBe(true); // latch held open by the suppressed cleanup
+      // FIX the thrower: the fallback must STILL be latched — a boundary
+      // in its error state never re-renders children, so neither the
+      // fixed store nor the (pre-resolved) lazy can clear it under the
+      // same key.
+      await act(async () => { useAppStore.setState({ need2Fa: null }); });
+      expect(screen.getByText(/That dialog could not be loaded: boundary-key injected modal failure/)).toBeTruthy();
+      expect(screen.queryByRole('dialog', { name: 'Sign in to Steam' })).toBeNull();
+      // CLOSE + REOPEN via authModalOpen (the real App wiring): the key
+      // rotates steam:open → steam:closed → steam:open, REMOUNTING the
+      // boundary with a fresh (null) error. The modal renders clean.
+      await act(async () => { useAppStore.setState({ authModalOpen: false }); });
+      await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+      expect(await screen.findByRole('dialog', { name: 'Sign in to Steam' })).toBeTruthy();
+      expect(screen.queryByText(/That dialog could not be loaded/)).toBeNull();
+    } finally {
+      consoleSpy.mockRestore();
+      useAppStore.setState({ closeSteamAuthModal: realClose });
+    }
+  });
+
   it('Close stops a running QR sign-in', async () => {
     await act(async () => {
       useAppStore.setState({ authModalOpen: true });

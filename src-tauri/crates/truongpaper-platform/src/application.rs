@@ -661,11 +661,14 @@ mod imp {
         if String::from_utf16_lossy(&class[..len]) == "ConsoleWindowClass" {
             return false;
         }
-        // `attached_by_us` is caller-verified (round-38): the tracked
+        // `attached_by_us` is caller-verified (round-38/39): the tracked
         // attached HWND for this spawn AND still a `WS_CHILD` under a
-        // Progman/WorkerW parent (see `Shared::stored_is_attached_by_us`).
-        // Merely looking attached is not enough for the waivers — a
-        // window we never attached gets none.
+        // Progman/WorkerW parent (see `Shared::stored_is_attached_by_us`),
+        // or — callers passing the tracked waiver in the round-39
+        // hidden+stripped rollback state — the tracked HWND rechecked
+        // directly by stored-HWND existence/ownership. Merely looking
+        // attached is not enough for the waivers — a window we never
+        // attached gets none.
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let tool_window = ex_style & WS_EX_TOOLWINDOW.0 != 0;
         let mut r = RECT::default();
@@ -1130,6 +1133,18 @@ mod imp {
                     // fallback return below.
                     // SAFETY: read-only queries on a live window.
                     let attached_by_us = unsafe { self.stored_is_attached_by_us(hwnd) };
+                    // Tracked attached (round-39): this spawn attached
+                    // this HWND successfully before, even if it no
+                    // longer looks attached — the hidden+stripped
+                    // rollback state of a failed attach (hidden by our
+                    // `SW_HIDE`, tool-window bit set by our strip, top-
+                    // level again after rollback), which neither
+                    // `EnumWindows` discovery (visible, non-tool only)
+                    // nor the looks-attached waivers can re-find. The
+                    // direct stored-HWND recheck above (`IsWindow` +
+                    // job ownership) plus this tracked slot is what
+                    // re-finds it, with visibility waived below.
+                    let tracked_attached = self.is_tracked_attached(hwnd);
                     if unsafe { IsWindowVisible(hwnd) }.as_bool() {
                         // Visible shortcut, revalidated (round-34):
                         // only a *plausible* stored window is reused
@@ -1140,10 +1155,15 @@ mod imp {
                         // better candidate instead of being adopted
                         // permanently by pid+visibility alone.
                         // SAFETY: read-only queries on a live window.
+                        // The tracked waiver (round-39) covers a tracked
+                        // window left visible+tool-stripped by a failed
+                        // attach's rollback: `EnumWindows` would exclude
+                        // it as a tool window, but the tracked slot +
+                        // the direct rechecks above re-find it here.
                         if unsafe {
                             stored_window_plausible(
                                 hwnd,
-                                attached_by_us,
+                                attached_by_us || tracked_attached,
                                 screen_width,
                                 screen_height,
                             )
@@ -1178,6 +1198,24 @@ mod imp {
                             return (Some(found), false);
                         }
                         if attached_by_us {
+                            return (Some(hwnd), false);
+                        }
+                        // Tracked hidden+stripped rollback state
+                        // (round-39): the tracked slot + the direct
+                        // `IsWindow`/ownership rechecks above, with
+                        // plausibility rechecked via the stored-window
+                        // path (tool/upper waived for the tracked HWND,
+                        // visibility waived by this branch) — accepted
+                        // via the stored HWND directly, since fresh
+                        // discovery requires a visible non-tool window
+                        // and would clear the slot, forgetting a window
+                        // we already attached successfully once.
+                        // SAFETY: read-only queries on a live window.
+                        if tracked_attached
+                            && unsafe {
+                                stored_window_plausible(hwnd, true, screen_width, screen_height)
+                            }
+                        {
                             return (Some(hwnd), false);
                         }
                     }
@@ -1322,10 +1360,18 @@ mod imp {
                 // apply only to a verified attached window. Failures
                 // keep the stored HWND and retry next pass.
                 let attached_by_us = self.stored_is_attached_by_us(hwnd);
-                let still_eligible = IsWindowVisible(hwnd).as_bool()
+                // Tracked waiver (round-39): a tracked window in the
+                // hidden+stripped rollback state of a failed attach is
+                // re-eligible via the stored HWND (ownership re-verified
+                // above) even though it is currently hidden — requiring
+                // visibility here would reject the very window
+                // `current_window` re-found through the tracked path,
+                // leaving it hidden forever with no retry able to act.
+                let tracked_attached = self.is_tracked_attached(hwnd);
+                let still_eligible = (IsWindowVisible(hwnd).as_bool() || tracked_attached)
                     && stored_window_plausible(
                         hwnd,
-                        attached_by_us,
+                        attached_by_us || tracked_attached,
                         i64::from(rect.width),
                         i64::from(rect.height),
                     );
@@ -1334,10 +1380,34 @@ mod imp {
                     self.apply_deferred_suspended_locked();
                     return false;
                 }
+                // Capture the pre-attach visibility/styles BEFORE hiding
+                // and stripping (round-39): `attach_hwnd_to_desktop`'s
+                // rollback snapshots styles only after our strip, so on
+                // failure it restores the post-strip styles (tool-window
+                // bit set). Restoring those plus our `SW_HIDE` left the
+                // window hidden+tool — and discovery requires a visible
+                // non-tool window, so a failed first attach made the
+                // window unfindable forever. The failure leg below
+                // restores THIS pre-attach state instead.
+                let was_visible = IsWindowVisible(hwnd).as_bool();
+                let pre_attach_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let pre_attach_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 // Hidden while the styles change so the taskbar drops its button.
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 strip_window_chrome(hwnd);
                 let ok = crate::win_desktop::attach_hwnd_to_desktop(hwnd, &desktop, rect.to_rect());
+                if !ok {
+                    // Failure rollback (round-39): undo our strip —
+                    // restore the pre-attach styles (removing the
+                    // tool-window bit if THIS attach added it, and the
+                    // chrome bits we stripped) so the window is
+                    // discoverable again as the visible non-tool
+                    // top-level window it was before the attempt. The
+                    // desktop rollback above already restored the
+                    // parent/rect.
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, pre_attach_style);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, pre_attach_ex_style);
+                }
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -1347,15 +1417,16 @@ mod imp {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
-                // Show only on success (round-38): a failed attach's
-                // rollback in `attach_hwnd_to_desktop` restores the
-                // original parent/styles/rect, but we hid the window
-                // above before stripping — an unconditional SW_SHOWNA
-                // would leave that restored top-level window floating
-                // visibly on the desktop. On failure re-hide/restore
-                // the hidden state instead (the pending reattach
-                // retries the whole pass).
-                if ok {
+                // Show on success, and on failure restore the ORIGINAL
+                // visibility (round-39): the round-38 unconditional
+                // re-hide on failure combined with the post-strip
+                // rollback styles to strand the window hidden+tool.
+                // A window that was visible pre-attach is re-shown
+                // (now with its pre-attach styles restored above, so
+                // discovery can find it again); only a window that was
+                // already hidden (the tracked rollback state) stays
+                // hidden, for the pending reattach via the tracked path.
+                if ok || was_visible {
                     let _ = ShowWindow(hwnd, SW_SHOWNA);
                 } else {
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1372,6 +1443,16 @@ mod imp {
             if attached {
                 if looks_attached {
                     self.mark_attached(hwnd);
+                } else {
+                    // Successful attach that no longer looks attached
+                    // (round-39): `reattach_pending` was just cleared
+                    // from `!attached`, and neither marking nor a
+                    // re-pend happened — yet `true` was returned, so no
+                    // recovery would ever re-run. Re-pend here (the
+                    // return stays `true`: the attach itself succeeded,
+                    // but the pending flag drives the recovery pass
+                    // that re-verifies/repairs placement).
+                    self.reattach_pending.store(true, Ordering::Release);
                 }
                 tracing::info!(
                     "application wallpaper window {:?} attached at {rect:?}",

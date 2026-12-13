@@ -636,23 +636,41 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     finally { setPlaylistsBusy({ importingPlaylists: false }); setBusyAction(null); }
   };
   const downloadMissing = async () => {
-    if (!summary || downloadingMissing || busy || disabled) return;
+    // Synchronous re-entry recheck against the live registry (like
+    // doExport/doImport's guards): the rendered busy flags can lag a
+    // first click that has already claimed the batch, and a second
+    // activation in that window must not start a duplicate batch.
+    const liveBusy = getSettingsBusyState();
+    if (!summary || downloadingMissing || busy || disabled || liveBusy.downloadingMissing || liveBusy.backupAction !== null) return;
     // Each download resolves only when it is finished, so say so up front.
     setDownloadingMissing(true);
-    toast.info(`Downloading ${plural(missingWorkshopIds.length, 'wallpaper')}. Progress shows in Library.`);
+    const ids = missingWorkshopIds;
+    toast.info(`Downloading ${plural(ids.length, 'wallpaper')}. Progress shows in Library.`);
     let done = 0;
     let failure: unknown = null;
     const downloaded = new Set<string>();
     try {
-      // Start them all together: each resolves only when its download finishes, and
-      // progress for every one shows in Library meanwhile.
-      await Promise.all(missingWorkshopIds.map(async (id) => {
-        // Clear any stale Cancelling mark on download start (a cancel that
-        // settled while no Library/Workshop surface was mounted).
-        clearDownloadCancelling(id);
-        try { await downloadWorkshopItem(id); done += 1; downloaded.add(id); }
-        catch (err) { if (!isCancelMessage(err)) failure = err; }
-      }));
+      // Concurrency cap: a restored backup can list up to ~10k missing
+      // wallpapers, and starting them all at once (an unbounded
+      // Promise.all) would flood the backend with simultaneous downloads.
+      // A small fixed worker pool pulls the next id as each download
+      // finishes — tallies, per-id cancelling-mark clearing and cancel
+      // (silent) semantics are unchanged, and progress for every started
+      // download shows in Library meanwhile.
+      const CONCURRENCY = 6;
+      let cursor = 0;
+      const workers = Array.from({ length: Math.min(CONCURRENCY, ids.length) }, async () => {
+        while (cursor < ids.length) {
+          const id = ids[cursor];
+          cursor += 1;
+          // Clear any stale Cancelling mark on download start (a cancel that
+          // settled while no Library/Workshop surface was mounted).
+          clearDownloadCancelling(id);
+          try { await downloadWorkshopItem(id); done += 1; downloaded.add(id); }
+          catch (err) { if (!isCancelMessage(err)) failure = err; }
+        }
+      });
+      await Promise.all(workers);
     } finally {
       setDownloadingMissing(false);
       if (downloaded.size > 0) {
@@ -704,6 +722,8 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
 
 export const SettingsView: React.FC = () => {
   const settings = useAppStore((s) => s.settings);
+  const loadFailed = useAppStore((s) => s.loadFailed);
+  const refreshAll = useAppStore((s) => s.refreshAll);
   const store = useAppStore((s) => s.updateSettings);
   // The save counter lives in the module registry with the other busy flags:
   // a tab switch mid-save keeps every control gated on return (and the
@@ -875,7 +895,15 @@ export const SettingsView: React.FC = () => {
     return (
       <div className="settings-view">
         <ViewHeader title="Settings" />
-        <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Loading settings…</div>
+        {loadFailed ? (
+          <div role="status" style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+            Could not load your settings.
+            <button type="button" className="button" style={{ marginLeft: 10 }}
+              onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+          </div>
+        ) : (
+          <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Loading settings…</div>
+        )}
       </div>
     );
   }

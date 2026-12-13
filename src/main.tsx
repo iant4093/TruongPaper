@@ -1,12 +1,12 @@
 // src/main.tsx
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import App, { ErrorBoundary } from './App';
+import App, { ErrorBoundary, safeErrorText } from './App';
 import './styles/theme.css';
 
 /** Last-resort boot UI (plain DOM) when even mounting React fails — never a white screen. */
 function showBootError(error: unknown): void {
-  const message = (error instanceof Error ? error.message : String(error)) || 'Unknown error';
+  const message = safeErrorText(error) || 'Unknown error';
   const root = document.getElementById('root') ?? document.body;
   root.replaceChildren();
   const box = document.createElement('div');

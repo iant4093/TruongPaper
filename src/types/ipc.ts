@@ -389,7 +389,12 @@ export const IPC_COMMANDS = [
 
 export type IpcCommand = (typeof IPC_COMMANDS)[number];
 
-/** Rust → frontend event channels. */
+/**
+ * Rust → frontend event channels, with one direction exception:
+ * `ui://selected-monitor` is FRONTEND-emitted — windows broadcast their
+ * selection to each other and the backend listener in `controls.rs`
+ * applies/persists it (it is not a Rust-originated event).
+ */
 export const IPC_EVENTS = [
   'wallpaper://changed',
   'photo-queue://updated',
@@ -464,4 +469,30 @@ export interface WallpaperDiagnosticsPayload {
 export interface SystemPowerPayload {
   kind: 'pause' | 'resume';
   reason: 'sleep' | 'display' | 'lock' | 'console_disconnect' | 'remote_disconnect';
+}
+
+/** Payload of `steam-download://progress` (`SteamDownloadProgress` in Rust `models.rs`). */
+export interface SteamDownloadProgress {
+  workshopId: string;
+  title: string;
+  progressPercent: number;
+  state: 'downloading' | 'completed' | 'error' | 'cancelled';
+  error?: string;
+}
+
+/** Payload of `steam-auth://qr-matrix` (`QrMatrixPayload` in Rust `models.rs`). */
+export interface QrMatrixPayload {
+  matrix: boolean[][];
+}
+
+/** Payload of `steam-auth://need-2fa` (`Need2FaPayload` in Rust `models.rs`). */
+export interface Need2FaPayload {
+  kind: 'totp' | 'email';
+  prompt: string;
+}
+
+/** Payload of `policy://state-changed` (`PolicyStatePayload` in Rust `models.rs`). */
+export interface PolicyStatePayload {
+  monitorId: string;
+  state: PolicyState;
 }

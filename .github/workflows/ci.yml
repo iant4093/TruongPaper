@@ -161,17 +161,33 @@ jobs:
         run: |
           mkdir -p release-assets
           b=src-tauri/target/release/bundle
+          # Signed (non-PR) builds above REQUIRE the updater signatures:
+          # silently collecting an unsigned artifact would surface only
+          # later as a release-manifest failure (or worse, a publishable-
+          # looking unsigned release). PR builds are unsigned by design
+          # (createUpdaterArtifacts=false), so the .sig absence is only
+          # an error on signed runs — fail THIS step instead.
+          signed=0
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then signed=1; fi
           if [ "$RUNNER_OS" = "macOS" ]; then
             cp "$b"/dmg/*.dmg release-assets/TruongPaper-macOS.dmg
             if [ -f "$b/macos/TruongPaper.app.tar.gz.sig" ]; then
               cp "$b/macos/TruongPaper.app.tar.gz" release-assets/TruongPaper-macOS.app.tar.gz
               cp "$b/macos/TruongPaper.app.tar.gz.sig" release-assets/TruongPaper-macOS.app.tar.gz.sig
+            elif [ "$signed" = "1" ]; then
+              echo "::error::Signed macOS build produced no updater signature ($b/macos/TruongPaper.app.tar.gz.sig missing); refusing to collect an unsigned updater artifact."
+              exit 1
             fi
           else
             installers=("$b"/nsis/*-setup.exe)
             setup="${installers[0]}"
             cp "$setup" release-assets/TruongPaper-Windows-Setup.exe
-            if [ -f "$setup.sig" ]; then cp "$setup.sig" release-assets/TruongPaper-Windows-Setup.exe.sig; fi
+            if [ -f "$setup.sig" ]; then
+              cp "$setup.sig" release-assets/TruongPaper-Windows-Setup.exe.sig
+            elif [ "$signed" = "1" ]; then
+              echo "::error::Signed Windows build produced no updater signature ($setup.sig missing); refusing to collect an unsigned updater artifact."
+              exit 1
+            fi
           fi
           ls -la release-assets
 

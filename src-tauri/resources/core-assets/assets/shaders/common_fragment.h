@@ -20,27 +20,33 @@
 #define TEX0FORMAT FORMAT_RGBA8888
 #endif
 
-// An R8 sample carries one grayscale channel: expand it to an opaque
-// grey (the height/mask data R8 textures hold), discarding the absent
-// channels the reduced upload leaves undefined.
-vec4 ConvertSampleR8(vec4 sample) {
-    return vec4(sample.r, sample.r, sample.r, 1.0);
+// An R8 sample carries one grayscale channel. Per WE the conversion
+// returns the channel VALUE as a float (the R8 upload replicates the
+// byte into every channel, so `sample.r` is the value); callers that
+// need a vec4 place it via `ConvertTexture0Format` below.
+float ConvertSampleR8(vec4 sample) {
+    return sample.r;
 }
 
 // Reconstructs the z component of a tangent-space normal packed in the
-// rg channels of an RG88 texture (xy stored remapped to 0..1), leaving
+// two channels of an RG88 texture (xy stored remapped to 0..1), leaving
 // the stored channels' meaning untouched for non-normal data paths that
-// only branch here on the RG88 id.
+// only branch here on the RG88 id. The RG88 upload layout is
+// (r, r, r, g): the second stored channel travels in `.a`, NOT `.g`
+// (which duplicates `.r`) — reading `.g` as ny reconstructed every
+// normal with ny == nx.
 vec4 ConvertSampleRG88(vec4 sample) {
-    vec2 xy = sample.rg * 2.0 - 1.0;
+    vec2 xy = vec2(sample.r, sample.a) * 2.0 - 1.0;
     float z = sqrt(clamp(1.0 - dot(xy, xy), 0.0, 1.0));
-    return vec4(sample.rg, z * 0.5 + 0.5, sample.a);
+    return vec4(sample.r, sample.a, z * 0.5 + 0.5, sample.a);
 }
 
 // Converts a `g_Texture0` sample for the texture's declared format.
 vec4 ConvertTexture0Format(vec4 sample) {
 #if TEX0FORMAT == FORMAT_R8
-    return ConvertSampleR8(sample);
+    // White with the R8 value in alpha (the height/mask data R8
+    // textures hold is consumed through the alpha channel).
+    return vec4(1.0, 1.0, 1.0, ConvertSampleR8(sample));
 #elif TEX0FORMAT == FORMAT_RG88
     return ConvertSampleRG88(sample);
 #else
@@ -58,13 +64,15 @@ vec3 DecompressNormal(vec3 compressed) {
 }
 
 vec3 DecompressNormal(vec4 compressed) {
-    return DecompressNormal(compressed.rgb);
+    // RG88-packed form: ny travels in `.a` (the (r,r,r,g) upload
+    // layout), not `.g` — see `ConvertSampleRG88`.
+    return DecompressNormal(vec3(compressed.r, compressed.a, compressed.b));
 }
 
 // `DecompressNormal` keeping the source alpha as a mask (the packed
 // normal textures carry their coverage in alpha).
 vec4 DecompressNormalWithMask(vec4 compressed) {
-    return vec4(DecompressNormal(compressed.rgb), compressed.a);
+    return vec4(DecompressNormal(compressed), compressed.a);
 }
 
 vec4 DecompressNormalWithMask(vec3 compressed, float mask) {

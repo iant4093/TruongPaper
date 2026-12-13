@@ -179,6 +179,12 @@ export const DetailsDrawer: React.FC<{
       return;
     }
     if (!applyHadFocusRef.current) return;
+    // Focus never left the Apply button (still the active element):
+    // preserve the record instead of consuming it (WallpaperCard star
+    // mirror) — no onFocus will re-arm it while the button simply stays
+    // focused, and clearing it here ate the recovery a later
+    // disable-drop/external flip needs.
+    if (applyBtnRef.current && document.activeElement === applyBtnRef.current) return;
     applyHadFocusRef.current = false;
     const ctx = applyContextRef.current;
     if (ctx && (ctx.key !== selectionKey || ctx.monitorId !== monitor.id)) { applyAwayRef.current = false; return; }
@@ -350,6 +356,10 @@ export const DetailsDrawer: React.FC<{
       return;
     }
     if (!favHadFocusRef.current) return;
+    // Focus never left the Favorite button: preserve the record instead
+    // of consuming it (WallpaperCard star mirror — see the Apply settle
+    // above), or a later disable-drop settle loses its recovery rights.
+    if (favoriteBtnRef.current && document.activeElement === favoriteBtnRef.current) return;
     favHadFocusRef.current = false;
     const activeEl = document.activeElement;
     if (activeEl !== document.body && activeEl !== favoriteBtnRef.current) { favAwayRef.current = false; return; }

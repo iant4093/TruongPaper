@@ -233,9 +233,25 @@ describe('toasts and confirmations', () => {
     const realRect = HTMLElement.prototype.getBoundingClientRect;
     const realElementFromPoint = document.elementFromPoint;
     const hadOwnElementFromPoint = Object.hasOwn(document, 'elementFromPoint');
+    // Round-39 #12: ENTRY-TRANSFORM start box — a toast/banner fresh from
+    // mount sits at its 140ms entrance-transform offset, NOT its settled
+    // box, so the stationary point (50,25) is OUTSIDE its bounds at
+    // mount-time sampling. The settled box appears only after a 140ms
+    // (fake-)timer per element, scheduled on FIRST sight — the same
+    // cadence as production's entrance-settle re-sample timer. Deleting
+    // either settle timer (production's re-sample or this stub's box
+    // settle) makes the mount-resample legs below fail: the mount sample
+    // alone can no longer mark the surfaces hovered.
+    const settledSurfaces = new WeakSet<HTMLElement>();
+    const surfaceRect = (settled: boolean) => (settled
+      ? { x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 50, width: 100, height: 50, toJSON: () => ({}) }
+      : { x: 0, y: 500, left: 0, top: 500, right: 100, bottom: 550, width: 100, height: 50, toJSON: () => ({}) });
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
       if (this.classList?.contains('toast') || this.classList?.contains('status-banner')) {
-        return { x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 50, width: 100, height: 50, toJSON: () => ({}) } as DOMRect;
+        if (!settledSurfaces.has(this)) {
+          setTimeout(() => { settledSurfaces.add(this); }, 140);
+        }
+        return surfaceRect(settledSurfaces.has(this)) as DOMRect;
       }
       return realRect.call(this);
     };
@@ -414,7 +430,20 @@ describe('toasts and confirmations', () => {
   });
 
   it('round-38 slice93 #5: Undo FOCUSED failure refocus — focus Undo before click; failure (disable drops focus) rAF-refocuses the re-enabled Undo for keyboard retry', async () => {
-    const undo = vi.fn(async () => { throw new Error('focused undo exploded'); });
+    // Round-39 #11 NON-VACUOUS focus-drop simulation: a real browser
+    // drops focus to <body> when the focused Undo is disabled mid-flight
+    // (jsdom does NOT — it keeps activeElement on the disabled button, so
+    // the old leg passed with the recapture deleted: activeElement was
+    // already the button). The undo fn therefore drops focus explicitly
+    // WHILE DISABLED — blur() on the active element, which is exactly
+    // the state the rAF guard checks (`activeElement === document.body`)
+    // — and RECORDS that the drop landed, asserted after settle below.
+    let observedFocusDroppedToBody = false;
+    const undo = vi.fn(async () => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      observedFocusDroppedToBody = document.activeElement === document.body;
+      throw new Error('focused undo exploded');
+    });
     render(<FeedbackHost />);
     act(() => { toast.info('Deleted focused93', undo); });
     const undoButton = screen.getByRole('button', { name: 'Undo' }) as HTMLButtonElement;
@@ -425,6 +454,10 @@ describe('toasts and confirmations', () => {
     await act(async () => { fireEvent.click(undoButton); });
     await act(async () => {});
     expect(undo).toHaveBeenCalledTimes(1);
+    // The simulated browser focus-drop really happened mid-flight (focus
+    // was on <body> while Undo sat disabled): without this, the refocus
+    // assert below would pass vacuously in jsdom as described above.
+    expect(observedFocusDroppedToBody).toBe(true);
     // Failure kept the toast and re-enabled Undo…
     expect(screen.getByText('Deleted focused93')).toBeTruthy();
     const retryButton = screen.getByRole('button', { name: 'Undo' }) as HTMLButtonElement;
@@ -461,6 +494,45 @@ describe('toasts and confirmations', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(3998); }); // +7999
     expect(screen.getByText(/Undo failed/)).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // +8001
+    expect(screen.queryByText(/Undo failed/)).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
+  });
+
+  it('round-39 #13: post-failure timer ORIGIN — undo held pending PAST mount+duration, then rejected: re-arm runs from the FAILURE time, not mount', async () => {
+    vi.useFakeTimers();
+    let rejectUndo!: (err: Error) => void;
+    const undoGate = new Promise<void>((_resolve, reject) => { rejectUndo = reject; });
+    const undo = vi.fn(() => undoGate);
+    render(<FeedbackHost />);
+    act(() => { toast.info('Deleted heldorigin39', undo); });
+    const toastId = useFeedback.getState().toasts[0].id;
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Undo' })); });
+    expect(undo).toHaveBeenCalledTimes(1);
+    // Hold the flight far past mount + TOAST_MS (4000): the toast survives
+    // only because the timer is PAUSED while undoing. A timer re-armed
+    // from MOUNT on failure would be long expired — it must instead run
+    // a FULL TOAST_MS from the rejection below.
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    expect(screen.getByText('Deleted heldorigin39')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Undoing…' })).toBeTruthy();
+    // Failure lands at t=10000 (mount-relative): kept + error toast shown.
+    await act(async () => { rejectUndo(new Error('held undo exploded')); });
+    await act(async () => {});
+    expect(screen.getByText('Deleted heldorigin39')).toBeTruthy();
+    expect(useFeedback.getState().toasts.some((t) =>
+      t.tone === 'error' && t.message.includes('Undo failed') && t.message.includes('held undo exploded'))).toBe(true);
+    // +3999 from FAILURE: still present (a mount-origin timer — or a
+    // remaining-time re-arm — would have dismissed it immediately).
+    await act(async () => { await vi.advanceTimersByTimeAsync(3999); });
+    expect(screen.getByText('Deleted heldorigin39')).toBeTruthy();
+    expect(useFeedback.getState().toasts.map((t) => t.id)).toContain(toastId);
+    // +4001 from failure: auto-dismissed; the error toast (8000 from the
+    // same failure) still stands, then expires on its own boundary.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); });
+    expect(screen.queryByText('Deleted heldorigin39')).toBeNull();
+    expect(useFeedback.getState().toasts.map((t) => t.id)).not.toContain(toastId);
+    expect(screen.getByText(/Undo failed/)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(3999); }); // failure+8000
     expect(screen.queryByText(/Undo failed/)).toBeNull();
     expect(useFeedback.getState().toasts).toEqual([]);
   });
@@ -529,6 +601,69 @@ describe('toasts and confirmations', () => {
     expect(await result).toBe(false);
     expect(settled).toBe(false);
     expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('round-39 #14: backdrop PRESS-ORIGIN legs for BOTH dialogs (pointerdown + mousedown) — panel-start press released on the backdrop does NOT cancel/dismiss; backdrop-start press DOES', async () => {
+    render(<FeedbackHost />);
+    const pressDown = (kind: 'pointer' | 'mouse', el: HTMLElement) => {
+      if (kind === 'pointer') fireEvent.pointerDown(el);
+      else fireEvent.mouseDown(el);
+    };
+    // ---- CONFIRM dialog (confirmAction), per press-event type ----
+    for (const kind of ['pointer', 'mouse'] as const) {
+      let result!: Promise<boolean>;
+      act(() => { result = confirmAction(`Press origin ${kind}39?`, `Yes ${kind}39`, 'Panel body39'); });
+      let settled: boolean | null = null;
+      void result.then((v) => { settled = v; });
+      const dialog = screen.getByRole('alertdialog', { name: `Press origin ${kind}39?` });
+      const backdrop = dialog.closest('.modal-backdrop') as HTMLElement;
+      expect(backdrop).toBeTruthy();
+      // STRADDLE: press starts IN the panel (target = panel body), the
+      // click is released on the backdrop — the recorded press origin
+      // must suppress the backdrop cancel (a click-only handler would
+      // cancel here): still open, still unsettled.
+      await act(async () => { pressDown(kind, within(dialog).getByText('Panel body39')); fireEvent.click(backdrop); });
+      await act(async () => {});
+      expect(settled).toBeNull();
+      expect(screen.getByRole('alertdialog', { name: `Press origin ${kind}39?` })).toBeTruthy();
+      // BACKDROP-START press: down on the backdrop itself + click cancels.
+      await act(async () => { pressDown(kind, backdrop); fireEvent.click(backdrop); });
+      expect(await result).toBe(false);
+      expect(settled).toBe(false);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+    }
+    // ---- TRUST dialog (UntrustedApplicationPrompt), per press-event type ----
+    const trustId = 'workshop:trust-press-origin-39';
+    const seedTrust = async () => {
+      await act(async () => {
+        useAppStore.setState({
+          wallpapers: [{ wallpaperId: trustId, title: 'Press Origin App39', type: 'application', userProperties: {}, adjustments: {} } as never],
+          pendingUntrustedApplication: {
+            wallpaperId: trustId, monitorId: 'DISPLAY-1',
+            source: { kind: 'workshop', wallpaperId: trustId },
+            fingerprint: 'fp-press-origin-39', expectedFingerprint: 'fp-press-origin-39',
+          } as never,
+        });
+      });
+      return screen.findByRole('alertdialog', { name: /Run “Press Origin App39”\?/ });
+    };
+    for (const kind of ['pointer', 'mouse'] as const) {
+      const dialog = await seedTrust();
+      const backdrop = dialog.closest('.modal-backdrop') as HTMLElement;
+      expect(backdrop).toBeTruthy();
+      const panelText = dialog.querySelector('#trust-message') as HTMLElement;
+      expect(panelText).toBeTruthy();
+      // STRADDLE: panel-start press, backdrop release — no dismiss: the
+      // prompt (and its store slot) survive.
+      await act(async () => { pressDown(kind, panelText); fireEvent.click(backdrop); });
+      await act(async () => {});
+      expect(screen.getByRole('alertdialog', { name: /Run “Press Origin App39”\?/ })).toBeTruthy();
+      expect(useAppStore.getState().pendingUntrustedApplication).not.toBeNull();
+      // BACKDROP-START press: dismisses (slot cleared, dialog gone).
+      await act(async () => { pressDown(kind, backdrop); fireEvent.click(backdrop); });
+      await vi.waitFor(() => expect(screen.queryByRole('alertdialog', { name: /Run “Press Origin App39”\?/ })).toBeNull());
+      expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    }
   });
 
   it('round-29 #3: concurrent confirms queue — ask2 waits pending behind ask1, promotes on answer1 (not settled), answer2 resolves it', async () => {

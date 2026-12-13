@@ -189,7 +189,7 @@ fn fresh_or_cached_monitors(
 /// maximized window still covered the monitor with maximized pausing on.
 /// The effective decision is re-derived from both booleans under the live
 /// prefs ([`effective_decision_from_raw`]) — at store time and at replay.
-#[allow(dead_code)] // Windows evaluate + tests use it; other targets store no raw decisions.
+#[allow(dead_code)] // Windows/macOS evaluate + tests use it; other targets store no raw decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct RawOcclusion {
     fullscreen_covering: bool,
@@ -200,7 +200,7 @@ struct RawOcclusion {
 /// fullscreen/maximized classification as
 /// `truongpaper_platform::decide_occlusion_snapshot`, but recording both
 /// covering kinds instead of returning the first match under one prefs set.
-#[allow(dead_code)] // Windows evaluate + tests use it; other targets store no raw decisions.
+#[allow(dead_code)] // Windows/macOS evaluate + tests use it; other targets store no raw decisions.
 fn raw_occlusion_from_snapshot(
     monitor_rect: truongpaper_platform::ScreenRect,
     work_area_rect: truongpaper_platform::ScreenRect,
@@ -252,7 +252,7 @@ fn raw_occlusion_from_snapshot(
 /// replays as the pause once the user enables it during the outage —
 /// storing the prefs-filtered decision instead of both raw booleans lost
 /// exactly that enable (and any maximized evidence under a fullscreen one).
-#[allow(dead_code)] // Windows evaluate + tests use it; other targets store no raw decisions.
+#[allow(dead_code)] // Windows/macOS evaluate + tests use it; other targets store no raw decisions.
 fn effective_decision_from_raw(raw: RawOcclusion, prefs: OcclusionPrefs) -> MonitorPlaybackPolicy {
     if raw.fullscreen_covering && prefs.pause_on_fullscreen {
         MonitorPlaybackPolicy::PausedFullscreen
@@ -273,39 +273,69 @@ fn prefs_from(settings: &AppSettings) -> (OcclusionPrefs, BatteryPolicy) {
     )
 }
 
+/// Derives [`RawOcclusion`] from macOS window bounds: the same
+/// fullscreen/maximized coverage classification as
+/// `truongpaper_platform::decide_occlusion_by_coverage` (a window is
+/// fullscreen-class at >= `MACOS_FULLSCREEN_COVERAGE` of the monitor,
+/// else maximized-class at >= `MACOS_MAXIMIZED_COVERAGE`), but recording
+/// both covering kinds prefs-independently instead of returning the
+/// first match under one prefs set.
+#[cfg(target_os = "macos")]
+fn raw_occlusion_by_coverage(
+    monitor: truongpaper_platform::ScreenRect,
+    windows: &[truongpaper_platform::ScreenRect],
+) -> RawOcclusion {
+    let monitor_area = monitor.area().max(1.0);
+    let mut raw = RawOcclusion::default();
+    for w in windows {
+        let inter_area = monitor.intersection_area(w);
+        if inter_area <= 0.0 {
+            continue;
+        }
+        if inter_area >= monitor_area * truongpaper_platform::policy::MACOS_FULLSCREEN_COVERAGE {
+            raw.fullscreen_covering = true;
+        } else if inter_area
+            >= monitor_area * truongpaper_platform::policy::MACOS_MAXIMIZED_COVERAGE
+        {
+            raw.maximized_covering = true;
+        }
+    }
+    raw
+}
+
 /// macOS per-monitor decisions for one tick (pure apart from `last`):
-/// a known window list derives + records each decision; an UNKNOWN
-/// list (`None`, round-38 — the CGWindowList query failed) holds each
-/// monitor's previous decision instead of flapping to `Playing` (a
-/// monitor with no previous decision keeps the `Playing` default).
-/// Held decisions are not re-recorded, so the stored value remains
-/// the last REAL (known-list) decision.
+/// a known window list (`Some`, however many windows the platform query
+/// skipped while building it — that completeness is the platform side's
+/// concern) derives the RAW evidence, records it, and reports the
+/// effective decision under the current prefs; an UNKNOWN list (`None`,
+/// round-38 — the CGWindowList query failed) re-derives each monitor's
+/// decision from its last recorded raw evidence under the *current*
+/// prefs instead of flapping to `Playing` (a monitor with no recorded
+/// evidence keeps the `Playing` default). Replayed decisions are not
+/// re-recorded, so the stored value remains the last REAL (known-list)
+/// evidence — toggling a pause kind during the outage re-derives in both
+/// directions, exactly like the Windows hold.
 #[cfg(target_os = "macos")]
 fn macos_occlusion_decisions(
     monitors: &[(String, truongpaper_platform::ScreenRect)],
     windows: Option<&[truongpaper_platform::ScreenRect]>,
     prefs: OcclusionPrefs,
-    last: &mut std::collections::HashMap<String, MonitorPlaybackPolicy>,
+    last: &mut std::collections::HashMap<String, RawOcclusion>,
 ) -> Vec<(String, MonitorPlaybackPolicy)> {
     match windows {
         Some(windows) => monitors
             .iter()
             .map(|(id, rect)| {
-                let decision =
-                    truongpaper_platform::decide_occlusion_by_coverage(*rect, windows, prefs);
-                last.insert(id.clone(), decision);
-                (id.clone(), decision)
+                let raw = raw_occlusion_by_coverage(*rect, windows);
+                last.insert(id.clone(), raw);
+                (id.clone(), effective_decision_from_raw(raw, prefs))
             })
             .collect(),
         None => monitors
             .iter()
             .map(|(id, _)| {
-                (
-                    id.clone(),
-                    last.get(id)
-                        .copied()
-                        .unwrap_or(MonitorPlaybackPolicy::Playing),
-                )
+                let raw = last.get(id).copied().unwrap_or_default();
+                (id.clone(), effective_decision_from_raw(raw, prefs))
             })
             .collect(),
     }
@@ -315,9 +345,11 @@ fn macos_occlusion_decisions(
 struct OcclusionProbe {
     monitors: Vec<(String, truongpaper_platform::ScreenRect)>,
     pending_enumeration: Option<(Vec<String>, u64)>,
-    /// Last known-list decision per monitor, held across an unknown
-    /// window-list tick (round-38, see `macos_occlusion_decisions`).
-    last_decisions: std::collections::HashMap<String, MonitorPlaybackPolicy>,
+    /// Last known-list *raw* occlusion evidence per monitor, held across
+    /// an unknown window-list tick (round-38, see
+    /// `macos_occlusion_decisions`): prefs-independent booleans, never a
+    /// prefs-filtered decision label.
+    last_real_decisions: std::collections::HashMap<String, RawOcclusion>,
 }
 
 #[cfg(target_os = "macos")]
@@ -326,7 +358,7 @@ impl OcclusionProbe {
         Self {
             monitors: Vec::new(),
             pending_enumeration: None,
-            last_decisions: std::collections::HashMap::new(),
+            last_real_decisions: std::collections::HashMap::new(),
         }
     }
 
@@ -344,27 +376,30 @@ impl OcclusionProbe {
         if enumeration_acceptable(&prior, &ids, &mut self.pending_enumeration, stamp) {
             self.monitors = next;
         }
-        // Forget held decisions for monitors no longer enumerated (a
+        // Forget held evidence for monitors no longer enumerated (a
         // replugged display starts from a fresh known-list decision).
         let current_ids: std::collections::HashSet<&str> =
             self.monitors.iter().map(|(id, _)| id.as_str()).collect();
-        self.last_decisions
+        self.last_real_decisions
             .retain(|id, _| current_ids.contains(id.as_str()));
     }
 
     fn evaluate(&mut self, prefs: OcclusionPrefs) -> Vec<(String, MonitorPlaybackPolicy)> {
-        // `None` = unknown window list (round-38): hold the previous
-        // decision per monitor (no `Playing` flap). With both pause
-        // kinds off there is nothing to query — a known empty list.
-        let windows_owned;
-        let windows: Option<&[truongpaper_platform::ScreenRect]> =
-            if prefs.pause_on_fullscreen || prefs.pause_on_maximized {
-                windows_owned = truongpaper_platform::cursor::query_normal_window_bounds_macos();
-                windows_owned.as_deref()
-            } else {
-                Some(&[])
-            };
-        macos_occlusion_decisions(&self.monitors, windows, prefs, &mut self.last_decisions)
+        // Always query, even with both pause kinds off: the raw evidence
+        // recorded for an outage replay must classify a covering window
+        // present *now* (effective `Playing` while prefs are off), or
+        // enabling pausing during a later outage would replay `Playing`
+        // forever. Fabricating `Some(&[])` prefs-off stored exactly that
+        // bogus evidence. `None` = unknown window list (round-38): hold
+        // the previous evidence (no `Playing` flap).
+        let windows_owned = truongpaper_platform::cursor::query_normal_window_bounds_macos();
+        let windows = windows_owned.as_deref();
+        macos_occlusion_decisions(
+            &self.monitors,
+            windows,
+            prefs,
+            &mut self.last_real_decisions,
+        )
     }
 }
 
@@ -954,23 +989,65 @@ mod tests {
             pause_on_fullscreen: true,
             pause_on_maximized: true,
         };
+        let both_off = OcclusionPrefs {
+            pause_on_fullscreen: false,
+            pause_on_maximized: false,
+        };
+        let maximized_only = OcclusionPrefs {
+            pause_on_fullscreen: false,
+            pause_on_maximized: true,
+        };
         let monitor = truongpaper_platform::ScreenRect::new(0.0, 0.0, 1000.0, 1000.0);
         let monitors = vec![("A".to_string(), monitor)];
-        let covering = vec![monitor];
+        // A fullscreen-covering window plus a maximized-covering one
+        // (95% of the monitor): both raw kinds of evidence.
+        let covering = vec![
+            monitor,
+            truongpaper_platform::ScreenRect::new(0.0, 0.0, 1000.0, 950.0),
+        ];
         let mut last = std::collections::HashMap::new();
-        // Known list with a covering window: pause + record.
+        // Known list with covering windows: pause + record the RAW
+        // evidence (both kinds), never the prefs-filtered label.
         let known = macos_occlusion_decisions(&monitors, Some(&covering), prefs, &mut last);
         assert_eq!(
             known,
             vec![("A".to_string(), MonitorPlaybackPolicy::PausedFullscreen)]
         );
-        // Unknown list: hold the previous decision, no Playing flap,
-        // and the stored value stays the last real decision.
-        let held = macos_occlusion_decisions(&monitors, None, prefs, &mut last);
-        assert_eq!(held, known);
         assert_eq!(
             last.get("A"),
-            Some(&MonitorPlaybackPolicy::PausedFullscreen)
+            Some(&RawOcclusion {
+                fullscreen_covering: true,
+                maximized_covering: true,
+            })
+        );
+        // Unknown list: hold the previous evidence, no Playing flap,
+        // re-derived under the current prefs each tick...
+        let held = macos_occlusion_decisions(&monitors, None, prefs, &mut last);
+        assert_eq!(held, known);
+        // ...so disabling fullscreen pausing during the outage drops to
+        // the maximized evidence underneath it, and disabling both
+        // unpauses — neither is stored over the raw evidence.
+        assert_eq!(
+            macos_occlusion_decisions(&monitors, None, maximized_only, &mut last),
+            vec![("A".to_string(), MonitorPlaybackPolicy::PausedMaximized)]
+        );
+        assert_eq!(
+            macos_occlusion_decisions(&monitors, None, both_off, &mut last),
+            vec![("A".to_string(), MonitorPlaybackPolicy::Playing)]
+        );
+        assert_eq!(
+            macos_occlusion_decisions(&monitors, None, prefs, &mut last),
+            known,
+            "re-enabling during the same outage pauses again from the raw evidence"
+        );
+        // Known list while prefs are off: effective Playing, but the raw
+        // evidence is still recorded, so a later enable during an outage
+        // replays the pause (no fabricated empty evidence).
+        let off = macos_occlusion_decisions(&monitors, Some(&covering), both_off, &mut last);
+        assert_eq!(off, vec![("A".to_string(), MonitorPlaybackPolicy::Playing)]);
+        assert_eq!(
+            macos_occlusion_decisions(&monitors, None, prefs, &mut last),
+            known
         );
         // Known empty list: a real Playing, recorded over the hold.
         let playing = macos_occlusion_decisions(&monitors, Some(&[]), prefs, &mut last);
@@ -978,7 +1055,8 @@ mod tests {
             playing,
             vec![("A".to_string(), MonitorPlaybackPolicy::Playing)]
         );
-        // Unknown with no previous decision: Playing default.
+        assert_eq!(last.get("A"), Some(&RawOcclusion::default()));
+        // Unknown with no previous evidence: Playing default.
         let mut fresh = std::collections::HashMap::new();
         let defaulted = macos_occlusion_decisions(&monitors, None, prefs, &mut fresh);
         assert_eq!(defaulted, playing);

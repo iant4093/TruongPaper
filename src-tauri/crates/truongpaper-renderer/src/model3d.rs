@@ -278,27 +278,14 @@ fn capture_is_mirrored(capture: &Mat4) -> bool {
 }
 
 fn floats(v: &Value) -> Option<Vec<f32>> {
-    // A non-finite component (an `"inf"` string token, or a huge JSON number that
-    // overflows f32) rejects the whole value so the caller falls back to its default
-    // instead of uploading inf/NaN material constants.
-    let finite = |v: Vec<f32>| {
-        if v.iter().all(|x| x.is_finite()) {
-            Some(v)
-        } else {
-            None
-        }
-    };
-    match v {
-        Value::Number(n) | Value::BigNumber(n, _) => finite(vec![*n as f32]),
-        Value::String(s) => finite(
-            s.split_whitespace()
-                .map(|t| t.parse().ok())
-                .collect::<Option<Vec<f32>>>()?,
-        ),
-        // `{ "user": ..., "value": ... }` / `{ "script": ..., "value": ... }`: use the default.
-        Value::Object(_) => floats(v.get("value")?),
-        _ => None,
-    }
+    // Delegate to the canonical parser (`scene_renderer::json_value_floats`):
+    // a non-finite component (an `"inf"` string token, or a huge JSON number
+    // that overflows f32) rejects the whole value so the caller falls back
+    // to its default instead of uploading inf/NaN material constants. The
+    // canonical semantics also accept numeric arrays, booleans (1.0/0.0)
+    // and comma-separated string components — the previous local copy
+    // rejected all three spellings the layer path accepts.
+    crate::scene_renderer::json_value_floats(v)
 }
 
 impl ModelMaterial {
@@ -438,6 +425,8 @@ pub const DEFAULT_LIGHT_DIR: Vec3 = Vec3::new(-0.35, -0.6, -0.72);
 pub enum ModelTextureSource {
     /// Another layer's finished composite output (`_rt_imageLayerComposite_<id>`).
     LayerOutput(i32),
+    /// The scene-wide full-frame copy (`_rt_FullFrameBuffer`).
+    FullFrame,
     /// A `.tex` asset path.
     Asset(String),
 }
@@ -549,7 +538,7 @@ pub struct ModelResources {
     >,
 }
 
-const SHADER: &str = r#"
+pub const SHADER: &str = r#"
 struct U {
     mvp: mat4x4<f32>,
     model: mat4x4<f32>,

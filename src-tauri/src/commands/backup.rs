@@ -1852,6 +1852,10 @@ pub fn apply_backup(
     // Over-cap drops are tallied and warned once, after the loop.
     let mut preset_per_wallpaper_dropped = 0usize;
     let mut preset_total_cap_reached = false;
+    // Direct-path presets skipped for an invalid name/id (the pending
+    // path tallies the same drops separately above): warned once below
+    // instead of vanishing silently.
+    let mut dropped_invalid_direct_presets = 0usize;
     let mut dropped_invalid_preset_properties = 0usize;
     let mut dropped_excess_preset_properties = 0usize;
     let mut oversized_preset_blobs = 0usize;
@@ -1928,6 +1932,7 @@ pub fn apply_backup(
                 || preset_id.is_empty()
                 || preset_id.chars().count() > 512
             {
+                dropped_invalid_direct_presets += 1;
                 continue;
             }
             if presets_total >= MAX_IMPORT_PRESETS_TOTAL {
@@ -2006,6 +2011,12 @@ pub fn apply_backup(
         tracing::warn!(
             "backup import: dropped {preset_per_wallpaper_dropped} presets over the \
              {MAX_IMPORT_PRESETS_PER_WALLPAPER}-per-wallpaper cap"
+        );
+    }
+    if dropped_invalid_direct_presets > 0 {
+        tracing::warn!(
+            "backup import: skipped {dropped_invalid_direct_presets} presets with invalid \
+             names/ids"
         );
     }
     if dropped_invalid_preset_properties > 0 {
@@ -2914,13 +2925,20 @@ fn check_playlist_export(path: &str, contents: &str) -> Result<(), String> {
 fn importable_settings_fields(
     current: &AppSettings,
     settings: &Map<String, Value>,
-) -> Map<String, Value> {
+) -> (Map<String, Value>, BTreeSet<String>) {
     let known_keys: BTreeSet<String> = serde_json::to_value(current)
         .ok()
         .and_then(|v| v.as_object().map(|o| o.keys().cloned().collect()))
         .unwrap_or_default();
     let mut fallback = current.clone();
     let mut kept = Map::new();
+    // Known keys dropped here for being mistyped (unknown keys are
+    // ignored silently and never tallied): the caller folds these into
+    // the summary's skipped-hotkey/autostart flags, which previously
+    // reflected only the post-filter drop-set retries — a mistyped
+    // `nextHotkey`/`launchAtLogin` reported as not skipped while its
+    // current value silently stayed in place.
+    let mut dropped_known: BTreeSet<String> = BTreeSet::new();
     for (key, value) in settings {
         if !known_keys.contains(key) {
             continue;
@@ -2933,11 +2951,12 @@ fn importable_settings_fields(
                 kept.insert(key.clone(), value.clone());
             }
             Err(err) => {
-                tracing::warn!("backup import: dropping mistyped settings field {key}: {err}")
+                tracing::warn!("backup import: dropping mistyped settings field {key}: {err}");
+                dropped_known.insert(key.clone());
             }
         }
     }
-    kept
+    (kept, dropped_known)
 }
 
 #[tauri::command]
@@ -3016,8 +3035,16 @@ pub async fn backup_import(
             // cannot make every `settings_update` attempt below reject the
             // whole section.
             let current_settings = (*state.settings.lock()).clone();
-            let effective: Map<String, Value> =
+            let (effective, prefilter_dropped): (Map<String, Value>, BTreeSet<String>) =
                 importable_settings_fields(&current_settings, settings);
+            // Flags reflect pre-filter (mistyped-field) drops too, not
+            // only the post-filter drop-set retries below: seed them
+            // here (they also stand when nothing applies at all), and
+            // OR the successful retry's drops in on top.
+            summary.hotkeys_skipped = prefilter_dropped
+                .iter()
+                .any(|key| key == "nextHotkey" || key == "pauseHotkey");
+            summary.autostart_skipped = prefilter_dropped.contains("launchAtLogin");
             if effective.is_empty() {
                 tracing::warn!(
                     "backup import: settings section has no known keys; nothing applied"
@@ -3076,11 +3103,11 @@ pub async fn backup_import(
                             // dropped hotkey field counts as skipped hotkeys;
                             // a retry that dropped only launchAtLogin must
                             // surface as skipped autostart, not shortcuts.
-                            summary.hotkeys_skipped = dropped.iter().any(|key| {
+                            summary.hotkeys_skipped |= dropped.iter().any(|key| {
                                 (*key == "nextHotkey" || *key == "pauseHotkey")
                                     && effective.contains_key(*key)
                             });
-                            summary.autostart_skipped = dropped.contains(&"launchAtLogin")
+                            summary.autostart_skipped |= dropped.contains(&"launchAtLogin")
                                 && effective.contains_key("launchAtLogin");
                             if summary.hotkeys_skipped {
                                 tracing::warn!(
@@ -3871,7 +3898,7 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        let kept = importable_settings_fields(&AppSettings::default(), &settings);
+        let (kept, dropped) = importable_settings_fields(&AppSettings::default(), &settings);
         let mut keys: Vec<&str> = kept.keys().map(String::as_str).collect();
         keys.sort();
         assert_eq!(
@@ -3882,6 +3909,12 @@ mod tests {
                 "rotationIntervalSeconds"
             ],
             "mistyped/unknown fields drop alone; well-typed fields survive"
+        );
+        // Mistyped known keys are tallied for the summary flags; the
+        // unknown key is not.
+        assert_eq!(
+            dropped.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["nextHotkey", "pauseOnMaximized"]
         );
     }
 

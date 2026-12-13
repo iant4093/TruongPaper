@@ -2455,6 +2455,60 @@ pub fn upsert_saved_album(conn: &Connection, album: &SavedAlbumUpsert) -> CoreRe
     Ok(())
 }
 
+/// Per-entry guard for [`upsert_saved_albums_bulk`]: either an owned
+/// transaction (autocommit) or a named SAVEPOINT (already inside a
+/// caller's transaction, e.g. `apply_backup_atomic`'s outer transaction).
+/// A nested `unchecked_transaction` (`BEGIN`) inside that outer
+/// transaction always fails ("cannot start a transaction within a
+/// transaction"), which silently skipped *every* bulk entry on the
+/// backup-atomic path; the savepoint joins the outer transaction instead,
+/// so entries roll back individually (to the savepoint) without aborting
+/// the caller's transaction.
+enum BulkEntryGuard<'conn> {
+    Transaction(rusqlite::Transaction<'conn>),
+    Savepoint(&'conn Connection, String),
+}
+
+impl<'conn> BulkEntryGuard<'conn> {
+    fn conn(&self) -> &Connection {
+        match self {
+            Self::Transaction(tx) => tx,
+            Self::Savepoint(conn, _) => conn,
+        }
+    }
+
+    fn commit(self) -> Result<(), rusqlite::Error> {
+        match self {
+            Self::Transaction(tx) => tx.commit(),
+            Self::Savepoint(conn, name) => {
+                match conn.execute_batch(&format!("RELEASE {name}")) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        // Roll the entry back so a failed release cannot
+                        // leave its writes half-merged into the outer
+                        // transaction while the entry goes uncounted.
+                        let _ = conn.execute_batch(&format!("ROLLBACK TO {name}"));
+                        let _ = conn.execute_batch(&format!("RELEASE {name}"));
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    fn rollback(self) {
+        match self {
+            // Dropping a Transaction rolls it back; there is nothing to
+            // propagate (the entry is skipped either way).
+            Self::Transaction(tx) => drop(tx),
+            Self::Savepoint(conn, name) => {
+                let _ = conn.execute_batch(&format!("ROLLBACK TO {name}"));
+                let _ = conn.execute_batch(&format!("RELEASE {name}"));
+            }
+        }
+    }
+}
+
 /// Bulk form of [`upsert_saved_album`] plus the enabled flag, for restoring
 /// many saved albums under one DB lock, one transaction per entry
 /// (backup import).
@@ -2517,7 +2571,12 @@ pub fn upsert_saved_albums_bulk(
             image_count = COALESCE(excluded.image_count, saved_albums.image_count),
             is_enabled = excluded.is_enabled";
     let mut stored_count = 0usize;
-    for (album, enabled) in albums {
+    // Inside a caller's transaction (backup atomic import) each entry
+    // joins it via SAVEPOINT instead of a nested BEGIN (see
+    // `BulkEntryGuard`); in autocommit each entry keeps its own
+    // transaction exactly as before.
+    let joined = !conn.is_autocommit();
+    for (entry_idx, (album, enabled)) in albums.iter().enumerate() {
         if parse_album_slug(&album.album_slug).as_deref() != Some(album.album_slug.as_str()) {
             continue;
         }
@@ -2535,11 +2594,22 @@ pub fn upsert_saved_albums_bulk(
         // each merge step before an INSERT that might fail. The
         // in-memory snapshot maps below are only mutated AFTER this
         // entry commits, so a rolled-back entry leaves them describing
-        // the pre-entry state exactly as the DB does.
-        let tx = match conn.unchecked_transaction() {
-            Ok(tx) => tx,
-            Err(_) => continue,
+        // the pre-entry state exactly as the DB does. Joined callers get
+        // a per-entry SAVEPOINT (see `BulkEntryGuard`) so one bad entry
+        // rolls back alone without aborting the caller's transaction.
+        let guard = if joined {
+            let name = format!("tp_bulk_album_{entry_idx}");
+            match conn.execute_batch(&format!("SAVEPOINT {name}")) {
+                Ok(()) => BulkEntryGuard::Savepoint(conn, name),
+                Err(_) => continue,
+            }
+        } else {
+            match conn.unchecked_transaction() {
+                Ok(tx) => BulkEntryGuard::Transaction(tx),
+                Err(_) => continue,
+            }
         };
+        let tx = guard.conn();
         let mut entry_failed = false;
         let mut renames: Vec<String> = Vec::new();
         let mut deletions: Vec<String> = Vec::new();
@@ -2573,6 +2643,7 @@ pub fn upsert_saved_albums_bulk(
             }
         }
         if entry_failed {
+            guard.rollback();
             continue;
         }
         let insert_result = tx.prepare(BULK_INSERT_SQL).and_then(|mut stmt| {
@@ -2590,9 +2661,10 @@ pub fn upsert_saved_albums_bulk(
             ])
         });
         if insert_result.is_err() {
+            guard.rollback();
             continue;
         }
-        if tx.commit().is_err() {
+        if guard.commit().is_err() {
             continue;
         }
         for legacy_slug in &deletions {
@@ -4309,6 +4381,45 @@ mod tests {
         assert_eq!(other.added_at, 7, "canonical row added_at preserved");
         assert!(other.is_enabled);
         assert_eq!(list_enabled_album_slugs(&conn).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn saved_album_bulk_upsert_joins_an_outer_transaction_via_savepoint() {
+        // Inside a caller's transaction (the backup atomic import) the
+        // per-entry BEGIN used to fail for every entry, silently
+        // skipping the whole batch; entries must join via SAVEPOINT.
+        let conn = db();
+        let album = |slug: &str| SavedAlbumUpsert {
+            album_slug: slug.to_string(),
+            title: slug.to_string(),
+            description: None,
+            category: None,
+            album_url: format!("https://iantruongphotography.com/album/{slug}"),
+            cover_thumbnail_url: None,
+            cover_blurhash: None,
+            image_count: None,
+            added_at: 1,
+        };
+        let tx = conn.unchecked_transaction().unwrap();
+        let stored = upsert_saved_albums_bulk(
+            &tx,
+            &[
+                (album("joined-album-1"), true),
+                (album("joined-album-2"), false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(stored, 2);
+        tx.commit().unwrap();
+        assert_eq!(list_saved_albums(&conn).unwrap().len(), 2);
+        // Rolling the outer transaction back undoes the joined entries.
+        let tx = conn.unchecked_transaction().unwrap();
+        assert_eq!(
+            upsert_saved_albums_bulk(&tx, &[(album("joined-album-3"), true)]).unwrap(),
+            1
+        );
+        tx.rollback().unwrap();
+        assert_eq!(list_saved_albums(&conn).unwrap().len(), 2);
     }
 
     #[test]

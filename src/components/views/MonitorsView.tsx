@@ -111,6 +111,64 @@ export function isSpanEligibleMonitor(
   return routedSpanPhoto(source, monitors, wallpapers, photoStatus) !== null;
 }
 
+/**
+ * The monitor whose source feeds every display in span mode, derived from
+ * ROUTED evidence — not from `isPrimary` alone. The backend's span source
+ * is the geometry-origin monitor (the one at logical (0,0), else the first
+ * geometry), which need not be the primary, and `MonitorInfo` carries no
+ * x/y for the frontend to recompute that origin. But while the span source
+ * is span-eligible, `monitors_list` reports the DRAWN entry's
+ * `(activeSource, activeWallpaperId)` on every spanned display (the
+ * backend masks secondaries to the routed entry), and when it is
+ * ineligible each display reports its own source again. So a source key
+ * shared by two or more displays is routed evidence: its group members are
+ * the span source plus the secondaries drawing it. The primary counts as
+ * the span source only when it is actually in that routed group (its own
+ * source is the one the others report); otherwise the first eligible
+ * group member (list order) is the source. Pinned-native members
+ * (video/web/application resolved item, when wallpapers are supplied) are
+ * excluded — they draw their own runtime, never the span. With no routed
+ * evidence (single display, or an ineligible span source whose displays
+ * each report their own source), fall back to the primary, else the first
+ * monitor — callers still gate on span eligibility, so an ineligible
+ * fallback correctly reads as "each display draws its own".
+ */
+export function spanSourceMonitor(
+  monitors: MonitorInfo[],
+  wallpapers?: WallpaperItem[],
+  photoStatus?: PhotoStatus | null,
+): MonitorInfo | undefined {
+  if (monitors.length === 0) return undefined;
+  const primary = monitors.find((m) => m.isPrimary);
+  const bySource = new Map<string, MonitorInfo[]>();
+  for (const m of monitors) {
+    if (m.activeSource.kind === 'none') continue;
+    const key = sourceKey(m.activeSource);
+    const group = bySource.get(key);
+    if (group) group.push(m);
+    else bySource.set(key, [m]);
+  }
+  const candidates = monitors.filter((m) => {
+    if (m.activeSource.kind === 'none') return false;
+    const group = bySource.get(sourceKey(m.activeSource));
+    if (!group || group.length < 2) return false;
+    if (wallpapers) {
+      const item = currentWallpaperForMonitor(m, wallpapers, photoStatus ?? null).wallpaper;
+      if (item && (item.type === 'video' || item.type === 'web' || item.type === 'application')) return false;
+    }
+    return true;
+  });
+  if (candidates.length > 0) {
+    const eligible = wallpapers
+      ? candidates.filter((m) => isSpanEligibleMonitor(m, monitors, wallpapers, photoStatus ?? null))
+      : candidates;
+    const pool = eligible.length > 0 ? eligible : candidates;
+    if (primary && pool.includes(primary)) return primary;
+    return pool[0];
+  }
+  return primary ?? monitors[0];
+}
+
 const DIAGRAM_HEIGHT = 170;
 
 /** Per-display volume: updates the store on every tick, debounces the backend write. */
@@ -140,15 +198,17 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
     // A display is spanned when it draws via the span source: the span
     // source itself, plus every non-pinned display (pinned video/web/
     // application displays run their own runtime) while the span source is
-    // span-eligible. Adjusting the primary must move all spanned
+    // span-eligible. Adjusting the span source must move all spanned
     // secondaries, and adjusting one spanned secondary must move the
-    // primary AND every other spanned secondary — not only the primary.
+    // span source AND every other spanned secondary — not only the origin.
     // Pinning/eligibility are judged per display so a pinned display's own
     // volume (and a non-eligible span) never rewrites unrelated displays.
     const stateAtChange = useAppStore.getState();
     const partnerIds = new Set<string>();
     if (stateAtChange.settings?.multiMonitorMode === 'span') {
-      const spanSource = stateAtChange.monitors.find((m) => m.isPrimary) ?? stateAtChange.monitors[0];
+      // Routed span source, not bare primary: the geometry-origin monitor
+      // need not be the primary (see spanSourceMonitor).
+      const spanSource = spanSourceMonitor(stateAtChange.monitors, stateAtChange.wallpapers, stateAtChange.photoStatus);
       const target = stateAtChange.monitors.find((m) => m.monitorId === monitorId) ?? monitor;
       const isSpanned = (m: MonitorInfo): boolean => {
         if (spanSource && m.monitorId === spanSource.monitorId) return true;
@@ -523,23 +583,24 @@ export const MonitorsView: React.FC = () => {
   const { wallpaper, photo } = currentWallpaperForMonitor(active ?? undefined, wallpapers, photoStatus);
   // Lock-screen enablement must derive from the picture the backend will
   // actually capture for the selected display (its `capture_route`): in span
-  // mode that is the span source (anchored on the primary) only when the
-  // selected display is not pinned to its own per-display runtime AND the
-  // span source's runtime is span-eligible (photo/scene). Otherwise each
-  // display runs/pins its own runtime, and the selected display's own item
-  // is what the still would come from — deriving from the primary
-  // unconditionally would enable/disable against the wrong picture.
-  const spanSourceMonitor = monitors.find((m) => m.isPrimary) ?? monitors[0] ?? active;
+  // mode that is the span source (routed-group derived, not bare primary)
+  // only when the selected display is not pinned to its own per-display
+  // runtime AND the span source's runtime is span-eligible (photo/scene).
+  // Otherwise each display runs/pins its own runtime, and the selected
+  // display's own item is what the still would come from — deriving from
+  // the primary unconditionally would enable/disable against the wrong
+  // picture when the primary is not the span source.
+  const routedSpanSource = spanSourceMonitor(monitors, wallpapers, photoStatus) ?? active;
   const isPinnedNative = (m: MonitorInfo | null) => {
     const item = currentWallpaperForMonitor(m ?? undefined, wallpapers, photoStatus).wallpaper;
     return !!item && (item.type === 'video' || item.type === 'web' || item.type === 'application');
   };
   const isSpanEligibleSource = (m: MonitorInfo | null) =>
     isSpanEligibleMonitor(m, monitors, wallpapers, photoStatus);
-  const lockSourceMonitor = settings?.multiMonitorMode === 'span' && active && spanSourceMonitor
-    && spanSourceMonitor.monitorId !== active.monitorId
-    && !isPinnedNative(active) && isSpanEligibleSource(spanSourceMonitor)
-    ? spanSourceMonitor : active;
+  const lockSourceMonitor = settings?.multiMonitorMode === 'span' && active && routedSpanSource
+    && routedSpanSource.monitorId !== active.monitorId
+    && !isPinnedNative(active) && isSpanEligibleSource(routedSpanSource)
+    ? routedSpanSource : active;
   const { wallpaper: displayWallpaper, photo: primaryDisplayPhoto } = currentWallpaperForMonitor(lockSourceMonitor ?? undefined, wallpapers, photoStatus);
   // When the lock picture is the spanned source's, a routed playlist photo
   // may be keyed by the secondary apply target rather than the span source:
@@ -551,7 +612,7 @@ export const MonitorsView: React.FC = () => {
   // item at all — the playlist/photo_api draw case).
   const lockSourceItemIsPhoto = !displayWallpaper || displayWallpaper.type === 'photo';
   const displayPhoto = primaryDisplayPhoto
-    ?? (settings?.multiMonitorMode === 'span' && lockSourceMonitor && lockSourceMonitor.monitorId === spanSourceMonitor?.monitorId && lockSourceItemIsPhoto
+    ?? (settings?.multiMonitorMode === 'span' && lockSourceMonitor && lockSourceMonitor.monitorId === routedSpanSource?.monitorId && lockSourceItemIsPhoto
       ? routedSpanPhoto(lockSourceMonitor, monitors, wallpapers, photoStatus) ?? undefined
       : undefined);
   // A volume/other message belongs to the display it was produced for.
@@ -611,18 +672,22 @@ export const MonitorsView: React.FC = () => {
       // Clone source via the routed span source when the origin is a spanned
       // secondary (mirror the lock-screen routing above): its own activeSource
       // may be a stale/pinned entry while the picture on screen is the span
-      // (primary) source. Only when the origin is not pinned to its own
-      // native runtime and the primary is span-eligible.
+      // source's. Only when the origin is not pinned to its own native
+      // runtime and the span source is span-eligible. The span source is
+      // routed-group derived (spanSourceMonitor), NOT bare `isPrimary`:
+      // the backend's span source is the geometry-origin monitor, which
+      // need not be the primary, and its drawn source is what secondaries
+      // report while it is eligible.
       const readActiveSource = (): WallpaperSource | undefined => {
         const state = useAppStore.getState();
         const origin = state.monitors.find((m) => m.monitorId === activeId);
         if (!origin) return undefined;
         if (state.settings?.multiMonitorMode === 'span') {
-          const primary = state.monitors.find((m) => m.isPrimary) ?? state.monitors[0];
-          if (primary && primary.monitorId !== activeId) {
+          const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus);
+          if (spanSource && spanSource.monitorId !== activeId) {
             const originItem = currentWallpaperForMonitor(origin, state.wallpapers, state.photoStatus).wallpaper;
             const pinnedNative = !!originItem && (originItem.type === 'video' || originItem.type === 'web' || originItem.type === 'application');
-            if (!pinnedNative && isSpanEligibleMonitor(primary, state.monitors, state.wallpapers, state.photoStatus)) return primary.activeSource;
+            if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) return spanSource.activeSource;
           }
         }
         return origin.activeSource;
@@ -674,25 +739,25 @@ export const MonitorsView: React.FC = () => {
         return labelByMonitor.get(monitorId) ?? monitorId;
       };
       // Landed verification: a secondary in span mode renders the routed
-      // span (primary) source, so compare that entry — not the secondary's
-      // own activeSource, which the backend leaves as its pinned/own state.
+      // span source, so compare that entry — not the secondary's own
+      // activeSource, which the backend leaves as its pinned/own state.
       // The routed comparison must come FIRST: a stale own source that
       // coincidentally equals the expected source must not short-circuit
-      // past it (the secondary is showing the primary's source, not its own).
+      // past it (the secondary is showing the span source's, not its own).
       const matchesExpected = (monitorId: string, expected: WallpaperSource): boolean => {
         const state = useAppStore.getState();
         const landed = state.monitors.find((m) => m.monitorId === monitorId);
         if (!landed) return false;
         if (state.settings?.multiMonitorMode === 'span') {
-          const primary = state.monitors.find((m) => m.isPrimary) ?? state.monitors[0];
-          if (primary && primary.monitorId !== monitorId) {
+          const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus);
+          if (spanSource && spanSource.monitorId !== monitorId) {
             const landedItem = currentWallpaperForMonitor(landed, state.wallpapers, state.photoStatus).wallpaper;
             const pinnedNative = !!landedItem && (landedItem.type === 'video' || landedItem.type === 'web' || landedItem.type === 'application');
             // Eligibility from routed state: a playlist photo that reached
-            // the primary via routing is keyed by the secondary target in
-            // photoStatus, not by the primary.
-            const spanEligible = isSpanEligibleMonitor(primary, state.monitors, state.wallpapers, state.photoStatus);
-            if (!pinnedNative && spanEligible) return sourceKey(primary.activeSource) === sourceKey(expected);
+            // the span source via routing is keyed by the secondary target
+            // in photoStatus, not by the span source.
+            const spanEligible = isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus);
+            if (!pinnedNative && spanEligible) return sourceKey(spanSource.activeSource) === sourceKey(expected);
           }
         }
         return sourceKey(landed.activeSource) === sourceKey(expected);

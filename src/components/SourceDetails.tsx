@@ -266,6 +266,72 @@ export const usePlaybackNextPending = (monitorId: string | null | undefined): bo
   return monitorId ? pending.has(monitorId) : false;
 };
 
+/** Shape-guarded trimmed playlist id for STORE entries (PlaylistsView
+ *  parity): a null/partial/throwing-getter entry yields null instead of
+ *  a TypeError from `rustTrim(entry.playlistId)`. */
+const safeTrimmedPlaylistId = (entry: unknown): string | null => {
+  try {
+    if (typeof entry === 'string') return rustTrim(entry);
+    if (!entry || typeof entry !== 'object') return null;
+    const id = (entry as { playlistId?: unknown }).playlistId;
+    return typeof id === 'string' ? rustTrim(id) : null;
+  } catch { return null; }
+};
+
+/** Fail-CLOSED playlist existence (PlaylistsView parity): an unreadable
+ *  list (non-array, a throwing read, a throwing iteration) or an
+ *  unreadable/blank target id reads as EXISTS — it cannot prove the
+ *  playlist absent, so undo refuses to overwrite a possibly-recreated
+ *  playlist, the post-row check declines the deleted-but-offer-Undo
+ *  path, and the unmount park keeps its draft. Only a fully readable
+ *  list with no trimmed-id match proves absence. */
+const playlistStillExistsInStore = (target: unknown): boolean => {
+  try {
+    const targetId = safeTrimmedPlaylistId(target);
+    if (!targetId) return true;
+    const rawPlaylists = useAppStore.getState().playlists;
+    if (!Array.isArray(rawPlaylists)) return true;
+    return rawPlaylists.some((existing) => safeTrimmedPlaylistId(existing) === targetId);
+  } catch { return true; }
+};
+
+/** Live playlists load gate (PlaylistsView `playlistsLoadGateOk` parity):
+ *  save/remove act on the store list as an edit base / delete target, so
+ *  a stale/unloaded/failed list must refuse instead of overwriting or
+ *  deleting from a snapshot the backend may have moved past. */
+const playlistsLoadGateOk = (): boolean => {
+  try {
+    const live = useAppStore.getState() as unknown as { loaded?: unknown; playlistsLoaded?: unknown; loadFailed?: unknown };
+    return !!live.loaded && !!live.playlistsLoaded && !live.loadFailed;
+  } catch { return false; }
+};
+
+/** One refreshLive attempt that reports whether its snapshot actually
+ *  LANDED for the TARGET monitor (PlaybackBar `refreshLiveLanded`
+ *  mirror): refreshLive resolves even when its snapshot was dropped as
+ *  superseded, in which case the store is untouched. A rejection or an
+ *  unreadable store reads inconclusive (false); a target monitor GONE
+ *  after a readable landing is conclusive (a disconnect). */
+const refreshLiveLandedForNext = async (monitorId: string): Promise<boolean> => {
+  let beforeTuple: string | null = null;
+  try {
+    const before = useAppStore.getState();
+    if (!Array.isArray(before.monitors)) return false;
+    const beforeMonitor = before.monitors.find((m) => { try { return !!m && m.monitorId === monitorId; } catch { return false; } });
+    try { beforeTuple = beforeMonitor ? JSON.stringify(beforeMonitor) : null; } catch { beforeTuple = null; }
+  } catch { return false; }
+  try { await useAppStore.getState().refreshLive(); } catch { return false; }
+  try {
+    const after = useAppStore.getState();
+    if (!Array.isArray(after.monitors)) return false;
+    const afterMonitor = after.monitors.find((m) => { try { return !!m && m.monitorId === monitorId; } catch { return false; } });
+    if (!afterMonitor) return true; // disconnect: conclusive gone
+    let afterTuple: string;
+    try { afterTuple = JSON.stringify(afterMonitor); } catch { return false; }
+    return afterTuple !== beforeTuple;
+  } catch { return false; }
+};
+
 /** The Photography transition (playlists can pick their own). */
 export const PhotoTransitionControls: React.FC = () => {
   const settings = useAppStore((s) => s.settings);
@@ -880,6 +946,15 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // park) is never resurrected.
   useEffect(() => () => {
     const current = draftRef.current;
+    // Existence/tombstone check at park time: a playlist deleted while
+    // this panel was mounted (or by this panel's own delete completing
+    // into this unmount) must NOT park its draft — a later recreate
+    // under the same id would reseed the deleted playlist's edits as a
+    // resurrection. Fail-closed exists (unreadable list) still parks.
+    if (current && current.playlistId === playlistRef.current.playlistId && !playlistStillExistsInStore(current)) {
+      parkedPlaylistDrafts.delete(current.playlistId);
+      return;
+    }
     if (current && current.playlistId === playlistRef.current.playlistId) {
       const stash = editorStashRef.current;
       // Never downgrade a repaired (save-landing) park written during this
@@ -1045,6 +1120,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // blocks this save (and this save registers while it runs, so the view's
     // writes wait it out); never save while this panel is deleting.
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+    // Load gate, live at action time: the edit base is judged against the
+    // store copy below, so an unloaded/stale/failed list must refuse
+    // instead of overwriting from a snapshot that never landed.
+    if (!playlistsLoadGateOk()) return;
     // Recheck the edit-base token against the live store copy: changed (or
     // deleted) elsewhere since this draft was seeded — warn and don't
     // overwrite (the Playlists view's save reconciliation, mirrored here).
@@ -1166,6 +1245,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // delete in flight there blocks this delete (and this delete registers in
     // the same registry while it runs, so the view's writes wait it out).
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+    // Load gate at action time (rechecked post-confirm below): deleting
+    // from a stale/unloaded list could remove a playlist the backend
+    // has already changed/replaced.
+    if (!playlistsLoadGateOk()) return;
     // Capture identity + selection at remove() ENTRY, before the confirm
     // await: capturing after the await read whatever selection the user
     // had switched to (and back) while the confirm was up, and the
@@ -1212,6 +1295,9 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     };
     if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist'))) return;
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+    // Post-confirm load-gate recheck: a refresh failing while the confirm
+    // was up must stop the stale delete from proceeding.
+    if (!playlistsLoadGateOk()) return;
     let deletedOk = false;
     deletingRef.current = true;
     setDeleting(true);
@@ -1223,7 +1309,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       if (isAnyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
       setPlaylistsBusy({ deletingPlaylist: true });
       try {
-        if (useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(playlist.playlistId))) {
+        // Fail-closed existence (safeTrimmedPlaylistId): a null/partial/
+        // throwing entry or an unreadable list reads as EXISTS, so undo
+        // refuses to overwrite a possibly-recreated playlist instead of
+        // throwing a TypeError out of rustTrim and losing the Undo.
+        if (playlistStillExistsInStore(playlist)) {
           throw new Error(`“${playlist.name}” already exists again, so undo did not overwrite it.`);
         }
         await savePlaylist(playlist);
@@ -1245,8 +1335,16 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // gone and the store already repaired local state before rethrowing):
       // the playlist WAS deleted, so close and offer Undo like the success
       // path instead of a plain "Could not delete" error.
-      const message = err instanceof Error ? err.message : String(err);
-      const rowGone = !useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(playlist.playlistId));
+      // Guarded extraction + fail-closed existence: a throwing message
+      // getter / toString, or an unreadable list, must not escape this
+      // catch (losing the Undo offer) — unreadable reads as still-exists,
+      // so rowGone stays false and the plain error path runs instead.
+      let message = '';
+      try {
+        const rawMessage: unknown = err instanceof Error ? err.message : String(err);
+        message = typeof rawMessage === 'string' ? rawMessage : '';
+      } catch { message = ''; }
+      const rowGone = !playlistStillExistsInStore(playlist);
       if (message.startsWith('Playlist deleted, but') && rowGone) {
         deletedOk = true;
         parkedPlaylistDrafts.delete(deletingFor);
@@ -1339,16 +1437,61 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
             const capturedMonitorId = monitorId;
             claimInfo.timer = setTimeout(() => releaseNextClaim(claim, capturedMonitorId), 8000);
             playbackNext(monitorId)
-              .catch((e) => {
+              .catch(async (e) => {
                 // Stale-reject guard (PlaybackBar parity): this claim was
                 // released/superseded (failsafe, item change, unmount) —
                 // never toast over it. Checked against THIS monitor's
                 // held claim, not whichever claim is latest.
-                const held = nextClaimsRef.current.get(capturedMonitorId);
-                if (!held || held.token !== claim || held.attempt !== attempt) return;
+                const heldAtStart = nextClaimsRef.current.get(capturedMonitorId);
+                if (!heldAtStart || heldAtStart.token !== claim || heldAtStart.attempt !== attempt) return;
+                // Conclusive-refresh loop before any error/release
+                // decision (PlaybackBar `runNext` mirror): a rejected
+                // advance may have LANDED with only its follow-up report
+                // failing — toasting + releasing immediately would both
+                // false-error and re-enable Next for a second advance
+                // (double-advance). Re-read live state until a snapshot
+                // lands: landed+missing monitor = disconnect (suppress,
+                // release); landed with a moved item identity = the
+                // advance worked (warn only, release — the item-change
+                // subscription may already have released it); landed
+                // with the same identity = a real failure (fall through
+                // to the toast + release). Attempts exhausted without
+                // landing also fall through to the error.
+                for (let refreshAttempt = 0; refreshAttempt < 3; refreshAttempt += 1) {
+                  const landed = await refreshLiveLandedForNext(capturedMonitorId);
+                  const held = nextClaimsRef.current.get(capturedMonitorId);
+                  if (!held || held.token !== claim || held.attempt !== attempt) return;
+                  let freshItem: string | null = claimInfo.itemId;
+                  let freshMonitorMissing = false;
+                  try {
+                    const fresh = useAppStore.getState();
+                    const freshMonitor = Array.isArray(fresh.monitors)
+                      ? fresh.monitors.find((x) => { try { return !!x && x.monitorId === capturedMonitorId; } catch { return false; } })
+                      : undefined;
+                    if (!freshMonitor) {
+                      freshMonitorMissing = true;
+                    } else {
+                      freshItem = freshMonitor.activeWallpaperId
+                        ?? currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo?.id ?? null;
+                    }
+                  } catch { freshMonitorMissing = false; }
+                  if (freshMonitorMissing) {
+                    if (landed) { releaseNextClaim(claim, capturedMonitorId); return; }
+                    continue;
+                  }
+                  if (freshItem !== claimInfo.itemId) {
+                    console.warn('Advanced but the next-item report failed', e);
+                    releaseNextClaim(claim, capturedMonitorId);
+                    return;
+                  }
+                  if (landed) break;
+                }
+                const heldNow = nextClaimsRef.current.get(capturedMonitorId);
+                if (!heldNow || heldNow.token !== claim || heldNow.attempt !== attempt) return;
                 toast.error(e, 'Could not go to the next one');
-                // A rejected advance will not change the item: release now
-                // instead of holding the claim until the failsafe.
+                // A conclusively-failed advance will not change the item:
+                // release now instead of holding the claim until the
+                // failsafe.
                 releaseNextClaim(claim, capturedMonitorId);
               });
           }}>

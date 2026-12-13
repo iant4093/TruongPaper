@@ -505,6 +505,10 @@ function parseTomlMinimal(text, label) {
  *  limitation error rather than a bare JSON syntax error.
  *  @param {string} text @param {string} label @returns {unknown} */
 function parseJson5Minimal(text, label) {
+  // A leading BOM (U+FEFF, from a UTF-8 editor) is not JSON/JSON5
+  // syntax: strip it up front so the strict parse and every subset
+  // transform below see the same text.
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
   try { return JSON.parse(text); } catch { /* fall through to the subset transforms */ }
   let withoutComments = '';
   let quote = '';
@@ -902,7 +906,11 @@ function tauriCliCargoTarget() {
  *  loader's first-wins `build.target`. Host/native builds (neither set)
  *  produce no `<triple>/` output segment. */
 const cargoConfigTarget = (() => {
-  const fromEnv = process.env.CARGO_BUILD_TARGET?.trim();
+  // The Tauri CLI's cargo loader takes the FIRST whitespace-separated
+  // token of CARGO_BUILD_TARGET (trailing junk/flags after the triple
+  // are not part of it); mirror that instead of treating the whole
+  // value as one (invalid) triple.
+  const fromEnv = process.env.CARGO_BUILD_TARGET?.trim().split(/\s+/, 1)[0];
   return fromEnv ? fromEnv : tauriCliCargoTarget();
 })();
 
@@ -1190,6 +1198,13 @@ const env = { ...process.env };
 // cargo subprocess; scrub any stale inherited value so the CLI computes the
 // triple from the requested target instead of a previous run's export.
 delete env.TAURI_ENV_TARGET_TRIPLE;
+// TAURI_CONFIG is likewise a CLI INPUT (an inherited export would merge
+// an extra config into the Tauri build that this script's effectiveConf
+// — files + CLI --config values only — never accounted for, so the
+// manifest would diverge from the artifacts actually built). Scrub it
+// unconditionally: with no --config it must not leak in, and with one
+// the CLI's own --config handling overwrites the env value anyway.
+delete env.TAURI_CONFIG;
 if (!env.TAURI_SIGNING_PRIVATE_KEY) {
   const keyFile = join(homedir(), '.tauri', 'truongpaper.key');
   if (!existsSync(keyFile)) {

@@ -800,7 +800,21 @@ fn create_still_placeholder(
     folder: &Path,
     file_name: &str,
 ) -> std::io::Result<(PathBuf, fs::File)> {
-    fs::create_dir_all(folder)?;
+    // A regular file (or other non-directory) already sitting at `folder`
+    // makes `create_dir_all` fail `AlreadyExists` — which the caller's
+    // filename-allocation retry reads as a placeholder collision and
+    // retries pointlessly (same folder) into a generic allocation error.
+    // A path that exists and is not a directory is a real folder error:
+    // surface it immediately under a non-collision kind.
+    if let Err(err) = fs::create_dir_all(folder) {
+        if err.kind() == std::io::ErrorKind::AlreadyExists && !folder.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "still output folder is not a directory",
+            ));
+        }
+        return Err(err);
+    }
     let canon_folder = folder.canonicalize()?;
     if !canon_folder.is_dir() {
         return Err(std::io::Error::new(
@@ -1038,5 +1052,21 @@ mod tests {
         ] {
             assert!(!is_generated_still(Path::new(bad)), "{bad}");
         }
+    }
+
+    #[test]
+    fn placeholder_under_a_regular_file_folder_is_a_real_error_not_a_collision() {
+        // A regular file at the output-folder path: `create_dir_all`
+        // fails `AlreadyExists`, which must surface as the real folder
+        // error immediately — not as a filename collision the caller
+        // retries into a generic allocation failure.
+        let n = STILL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder =
+            std::env::temp_dir().join(format!("truongpaper-lock-still-{}-{n}", std::process::id()));
+        let _ = fs::remove_file(&folder);
+        fs::write(&folder, b"not a directory").unwrap();
+        let err = create_still_placeholder(&folder, "wallpaper-1-2-3.jpg").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        let _ = fs::remove_file(&folder);
     }
 }

@@ -263,11 +263,14 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       // button, anywhere not lost to <body>), the pending jump has expired —
       // expire it instead of stealing focus back.
       const active = document.activeElement;
-      if (active !== document.body && !focusIsSelectTile()) { clearPendingFocus(); return; }
+      // Expiry abandons the jump entirely (the away-input path above does
+      // the same): also drop the roving focus key, or it stays parked at
+      // the never-focused target and a later rewindow can resurrect it.
+      if (active !== document.body && !focusIsSelectTile()) { clearPendingFocus(); setFocusKey(null); return; }
       // Focus lost to <body> is reclaimable only if it was lost FROM this
       // grid: a pending jump whose focus was already abandoned (blur to
       // <body> cleared hadFocus) must expire, not steal focus back.
-      if (active === document.body && !hadFocusInGridRef.current) { clearPendingFocus(); return; }
+      if (active === document.body && !hadFocusInGridRef.current) { clearPendingFocus(); setFocusKey(null); return; }
       clearPendingFocus(); target.focus(); return;
     }
     // The wanted tile was filtered out of the list: forget it instead of pending forever.

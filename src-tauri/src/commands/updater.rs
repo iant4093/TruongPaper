@@ -135,17 +135,26 @@ async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost, caller: &str) 
 
 #[tauri::command]
 pub async fn update_feed_status(app: tauri::AppHandle) -> String {
-    let url = app
+    // Probe every configured endpoint in order, first success wins
+    // (mirroring the updater plugin's own iteration): probing only
+    // `endpoints[0]` reported a dead/misconfigured first feed as broken
+    // even when a fallback endpoint would have answered.
+    let endpoints: Vec<String> = app
         .config()
         .plugins
         .0
         .get("updater")
         .and_then(|u| u.get("endpoints"))
-        .and_then(|e| e.get(0))
-        .and_then(|e| e.as_str())
-        .unwrap_or_default()
-        .to_owned();
-    if url.is_empty() {
+        .and_then(|e| e.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if endpoints.is_empty() {
         return "no update feed is configured".into();
     }
     let client = match reqwest::Client::builder()
@@ -156,13 +165,43 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
         Ok(c) => c,
         Err(e) => return e.to_string(),
     };
-    match client.get(&url).send().await {
-        Ok(res) if res.status().is_success() => "ok".into(),
-        Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => "feed_not_found".into(),
-        Ok(res) => format!("GitHub answered HTTP {}", res.status()),
-        Err(e) if e.is_timeout() => "GitHub didn’t answer within 15 seconds".into(),
-        Err(e) if e.is_connect() => "couldn’t connect to GitHub (offline, VPN or firewall?)".into(),
-        Err(e) => e.to_string(),
+    let mut not_found = false;
+    let mut first_failure: Option<String> = None;
+    for url in &endpoints {
+        match client.get(url).send().await {
+            Ok(res) if res.status().is_success() => return "ok".into(),
+            Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => {
+                not_found = true;
+            }
+            Ok(res) => {
+                if first_failure.is_none() {
+                    first_failure = Some(format!("GitHub answered HTTP {}", res.status()));
+                }
+            }
+            Err(e) if e.is_timeout() => {
+                if first_failure.is_none() {
+                    first_failure = Some("GitHub didn’t answer within 15 seconds".into());
+                }
+            }
+            Err(e) if e.is_connect() => {
+                if first_failure.is_none() {
+                    first_failure =
+                        Some("couldn’t connect to GitHub (offline, VPN or firewall?)".into());
+                }
+            }
+            Err(e) => {
+                if first_failure.is_none() {
+                    first_failure = Some(e.to_string());
+                }
+            }
+        }
+    }
+    if not_found {
+        "feed_not_found".into()
+    } else if let Some(failure) = first_failure {
+        failure
+    } else {
+        "no update feed is configured".into()
     }
 }
 
@@ -282,26 +321,68 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                     .create_new(true)
                     .open(&status_path)
                     .is_ok();
+                // Diagnostic log for the helper's later (post-exit) fallback:
+                // appended by the detached helper when `open` fails or the
+                // parent outlives the wait, so a vanished relaunch leaves a
+                // record instead of nothing (the parent cannot log helper
+                // outcomes after it exits). Empty when no app-data dir is
+                // available — the script then logs beside the status file.
+                let relaunch_log = app
+                    .path()
+                    .app_data_dir()
+                    .ok()
+                    .map(|dir| dir.join("truongpaper-relaunch.log"));
+                if let Some(log) = &relaunch_log {
+                    if let Some(parent) = log.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let relaunch_log_arg = relaunch_log
+                    .as_ref()
+                    .map(|p| p.as_os_str().to_owned())
+                    .unwrap_or_default();
                 let mut helper_ready = false;
                 if status_created {
-                    let script = "pid=\"$1\"; app=\"$2\"; status=\"$3\"; exe=\"$4\"; shift 4; \
+                    // The wait for this PID exiting is hard-capped in two
+                    // bounded passes (30 s + 30 s): the old single 30 s cap
+                    // proceeded to `open` while a wedged parent still lived,
+                    // and `open` then merely *activated* it (rc 0), skipping
+                    // the direct-exec fallback entirely — the parent's exit
+                    // left nothing running. After the hard cap, a still-alive
+                    // parent (checked again after a short grace following
+                    // the `open`) also takes the fallback.
+                    let script = "pid=\"$1\"; app=\"$2\"; status=\"$3\"; exe=\"$4\"; log=\"$5\"; shift 5; \
+                                  if [ -z \"$log\" ]; then log=\"${status}.log\"; fi; \
                                   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
                                   printf 'ready\\n' > \"$status\" || exit 1; \
                                   i=0; \
                                   while [ \"$i\" -lt 600 ] && kill -0 \"$pid\" 2>/dev/null; do \
                                     sleep 0.05; i=$((i + 1)); \
                                   done; \
+                                  if kill -0 \"$pid\" 2>/dev/null; then \
+                                    i=0; \
+                                    while [ \"$i\" -lt 600 ] && kill -0 \"$pid\" 2>/dev/null; do \
+                                      sleep 0.05; i=$((i + 1)); \
+                                    done; \
+                                  fi; \
                                   if [ \"$#\" -gt 0 ]; then \
                                     /usr/bin/open \"$app\" --args \"$@\"; \
                                   else \
                                     /usr/bin/open \"$app\"; \
                                   fi; \
                                   rc=$?; printf '%s\\n' \"$rc\" > \"$status\" || true; \
-                                  if [ \"$rc\" -ne 0 ]; then \
+                                  fallback=0; \
+                                  if [ \"$rc\" -ne 0 ]; then fallback=1; fi; \
+                                  if kill -0 \"$pid\" 2>/dev/null; then \
+                                    sleep 2; \
+                                    if kill -0 \"$pid\" 2>/dev/null; then fallback=1; fi; \
+                                  fi; \
+                                  if [ \"$fallback\" -eq 1 ]; then \
+                                    printf '%s relaunch fallback: open rc=%s exe=%s\\n' \"$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo unknown-time)\" \"$rc\" \"$exe\" >> \"$log\" 2>/dev/null || true; \
                                     if [ \"$#\" -gt 0 ]; then \
-                                      nohup \"$exe\" \"$@\" >/dev/null 2>&1 & \
+                                      nohup \"$exe\" \"$@\" >> \"$log\" 2>&1 & \
                                     else \
-                                      nohup \"$exe\" >/dev/null 2>&1 & \
+                                      nohup \"$exe\" >> \"$log\" 2>&1 & \
                                     fi; \
                                   fi; \
                                   rm -f \"$status\"; exit \"$rc\"";
@@ -313,6 +394,7 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                         .arg(&bundle_root)
                         .arg(&status_path)
                         .arg(&exe)
+                        .arg(&relaunch_log_arg)
                         .args(&args)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())

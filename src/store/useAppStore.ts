@@ -24,17 +24,22 @@ import type {
   WallpaperSource,
   WorkshopPreview,
   WorkshopDownloadSource,
+  SteamDownloadProgress as IpcSteamDownloadProgress,
+  QrMatrixPayload,
+  Need2FaPayload,
+  PolicyStatePayload,
 } from '../types/ipc';
 import { CancelledError, toast } from './feedback';
 import { rustTrim } from '../lib/format';
 import { adjustmentWriteKey, monitorVolumeWriteKey, propertyWriteKey, wallpaperWrites } from '../lib/writeQueue';
 
-export interface SteamDownloadProgress {
-  workshopId: string;
-  title: string;
-  progressPercent: number;
-  state: 'downloading' | 'completed' | 'error';
-  error?: string;
+/**
+ * The wire progress payload is the ipc.ts type (single source of truth,
+ * including the `cancelled` state the Rust side emits); the store only
+ * adds its UI-only preview image, kept from the preview dialog that
+ * started the download.
+ */
+export interface SteamDownloadProgress extends IpcSteamDownloadProgress {
   /** Workshop preview image, kept from the preview dialog that started the download (UI only). */
   previewUrl?: string | null;
 }
@@ -429,7 +434,75 @@ const KNOWN_APP_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   'photoShowAlbum', 'photoShowExif', 'photoCaptionByMonitor', 'photoSchemeColor',
 ]);
 
+/**
+ * Sentinel for a patch field that JSON serialization OMITS entirely
+ * (`undefined`/function/symbol value, or a `toJSON` returning `undefined`):
+ * the backend never receives the key, so it keeps the old stored value.
+ * Callers must OMIT the field from the canonical patch (never assign this
+ * sentinel, and never assign `undefined` in its place).
+ */
+const SETTINGS_WIRE_OMITTED: unique symbol = Symbol('settingsPatchWireOmitted');
+
+/**
+ * The WIRE form of one patch field: Tauri serializes the patch as JSON
+ * before the backend sees it, so a boxed primitive (`new String(...)`,
+ * `new Number(...)`, `new Boolean(...)`) or a value carrying `toJSON`
+ * reaches the backend as its JSON form, not as the object read here.
+ * Round-tripping `{ [key]: value }` through JSON passes the proper field
+ * key to any `toJSON` (exactly as serializing the whole patch would for
+ * this field) and unwraps boxed primitives, so the switch below decides
+ * canonicalization by the wire values for EVERY field, not only the
+ * caption map. A field JSON drops returns `SETTINGS_WIRE_OMITTED`; a value
+ * JSON cannot serialize at all (circular/BigInt/a throwing `toJSON`) falls
+ * back to the pre-round-trip value, preserving the previous behavior.
+ */
+function wireSettingsPatchValue(key: string, value: unknown): unknown {
+  try {
+    const text = JSON.stringify({ [key]: value });
+    if (text === undefined) return value;
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    return Object.hasOwn(parsed, key) ? parsed[key] : SETTINGS_WIRE_OMITTED;
+  } catch { return value; }
+}
+
+/**
+ * The single snapshot of a caller's patch for one `updateSettings` run:
+ * the top-level fields are read ONCE into a plain object (the caller's
+ * getters are guarded by the caller's try — a throwing getter still
+ * rejects the write through the normal rollback path), then the whole
+ * patch is JSON round-tripped first — as `{ settings: patch }`, exactly
+ * the shape Tauri serializes — so boxed/`toJSON` field values (and a
+ * patch-level `toJSON`) become their wire forms and JSON-dropped fields
+ * (undefined/function/symbol, `toJSON` → undefined) are omitted before
+ * any canonicalization. Downstream code reads ONLY this snapshot, never
+ * the caller's object again, so a per-read-varying getter can never pair
+ * one read's value with another read's decision. A patch JSON cannot
+ * serialize at all (circular/BigInt/throwing `toJSON`) falls back to the
+ * plain snapshot, preserving the previous field-read behavior there.
+ */
+function snapshotSettingsPatch(partial: Partial<AppSettings>): Partial<AppSettings> {
+  const raw = { ...partial } as Record<string, unknown>;
+  try {
+    const text = JSON.stringify({ settings: raw });
+    if (text === undefined) return raw as Partial<AppSettings>;
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const wire = parsed.settings;
+    return wire && typeof wire === 'object' && !Array.isArray(wire)
+      ? wire as Partial<AppSettings>
+      : raw as Partial<AppSettings>;
+  } catch { return raw as Partial<AppSettings>; }
+}
+
+/**
+ * The value the backend `sanitize_settings` stores for one field, decided
+ * by its WIRE form (see `wireSettingsPatchValue`): returns
+ * `SETTINGS_WIRE_OMITTED` when the field never reaches the backend, which
+ * callers turn into "omit the key from the canonical patch".
+ */
 function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
+  const wireValue = wireSettingsPatchValue(key, value);
+  if (wireValue === SETTINGS_WIRE_OMITTED) return SETTINGS_WIRE_OMITTED;
+  value = wireValue;
   switch (key) {
     case 'photoSchemeColor': {
       if (typeof value !== 'string') return value;
@@ -933,6 +1006,18 @@ export const useAppStore = create<AppState>((set, get) => {
    *  a mismatch means a cache mirror landed after the payload arrived, so the fallback
    *  publish merges the latest confirmed cache limit into the payload. */
   let queuedSettingsCacheSeq = 0;
+  /** The `settingsChangedSeq` (event-arrival domain) at which the LATEST
+   *  cache-limit landing COMMITTED backend-side: for a mirror, the changed
+   *  seq captured when its `photo_set_cache_limit` invoke started; for a
+   *  converge, when its re-read started. A deferred `settings://changed`
+   *  landing may merge the mirrored limit into its payload ONLY when this
+   *  is at/newer than the payload's arrival seq — a mirror whose commit
+   *  began BEFORE the payload arrived is OLDER than the payload (the
+   *  payload already reflects at least that commit), even when the mirror
+   *  happened to LAND locally after the deferred arrival (the deferred
+   *  event has not bumped `settingsLandedSeq` yet, so the mirror's own
+   *  landed-seq guard cannot see it). */
+  let cacheMirrorCommitChangedSeq = 0;
   /** Bumped when the Steam account value lands locally (login success / logout), so a
    *  `loadAll` snapshot read before that landing cannot overwrite it with the old value. */
   let steamAccountLandedSeq = 0;
@@ -1069,7 +1154,13 @@ export const useAppStore = create<AppState>((set, get) => {
         // Backend merge ignores non-AppSettings keys: never let a stray key
         // poison the synthesized/confirmed settings with it.
         if (!KNOWN_APP_SETTINGS_KEYS.has(key)) continue;
-        (merged as unknown as Record<string, unknown>)[key] = canonicalizeSettingsPatchValue(key, intended);
+        const canonical = canonicalizeSettingsPatchValue(key, intended);
+        // A field JSON omits on the wire (incl. a caption map whose
+        // `toJSON` returns undefined) never reaches the backend: omit the
+        // key from the merged patch instead of assigning the sentinel (or
+        // an undefined that would read as a landed change).
+        if (canonical === SETTINGS_WIRE_OMITTED) continue;
+        (merged as unknown as Record<string, unknown>)[key] = canonical;
       }
     }
     return merged ?? base;
@@ -1098,10 +1189,13 @@ export const useAppStore = create<AppState>((set, get) => {
    *  limit), while the cache-field patch alone keeps a double-failure
    *  rollback from republishing the pre-commit limit. The mirrored value is
    *  the backend-clamped one (`canonicalizeSettingsPatchValue`: 100 MB–10 GB),
-   *  never the caller's raw `maxBytes`. */
-  const landPhotoCacheLimitMirror = (maxBytes: number): void => {
+   *  never the caller's raw `maxBytes`. `commitChangedSeq` is the
+   *  `settingsChangedSeq` captured when this mirror's backend commit
+   *  STARTED (its invoke), recorded for the deferred-event merge gate. */
+  const landPhotoCacheLimitMirror = (maxBytes: number, commitChangedSeq: number = settingsChangedSeq): void => {
     const clamped = canonicalizeSettingsPatchValue('maxPhotoCacheBytes', maxBytes);
     if (typeof clamped !== 'number' || !Number.isFinite(clamped)) return;
+    cacheMirrorCommitChangedSeq = commitChangedSeq;
     cacheMirrorSeq += 1;
     const mirrorSeq = cacheMirrorSeq;
     settingsCacheLandedSeq += 1;
@@ -1192,6 +1286,7 @@ export const useAppStore = create<AppState>((set, get) => {
     const writeSeqAtReadStart = settingsSeq;
     const cacheLandedAtReadStart = settingsCacheLandedSeq;
     const landedAtReadStart = settingsLandedSeq;
+    const changedSeqAtReadStart = settingsChangedSeq;
     try {
       const settings = await invoke<AppSettings>('settings_get');
       if (settingsInFlight > 0 || settingsWriteRuns > 0 || settingsSeq !== writeSeqAtReadStart) {
@@ -1211,6 +1306,9 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       settingsCacheLandedSeq += 1;
       settingsLandedSeq += 1;
+      // This landing's commit seq for the deferred-event merge gate: the
+      // changed seq when this (backend-fresh) read started.
+      cacheMirrorCommitChangedSeq = changedSeqAtReadStart;
       noteConfirmedSettings(writeSeqAtReadStart, settings);
       set({ settings });
     } catch {
@@ -3134,9 +3232,17 @@ export const useAppStore = create<AppState>((set, get) => {
             settingsLandedSeq += 1;
             publishedSettingsSeq = Math.max(publishedSettingsSeq, arrivalSeq);
             // A cache mirror landed after this payload arrived (deferred landing):
-            // the payload's cache field predates that backend commit, so merge the
-            // latest confirmed limit instead of republishing the old one.
+            // merge the latest confirmed limit ONLY when that mirror COMMITTED
+            // newer than this payload arrived (`cacheMirrorCommitChangedSeq`
+            // at/newer than `arrivalSeq`, in the event-arrival domain). A
+            // mirror whose commit began before this payload arrived is OLDER
+            // than the payload even though it landed locally during the
+            // deferral — this deferred event had not bumped
+            // `settingsLandedSeq` yet, so the mirror's landed-seq guard
+            // could not see it — and merging it would republish the stale
+            // limit over the payload's fresher one.
             const landedPayload = settingsCacheLandedSeq !== cacheLandedSeqAtArrival
+              && cacheMirrorCommitChangedSeq >= arrivalSeq
               ? withLatestCacheLimit(payload) : payload;
             noteConfirmedSettings(seqAtArrival, landedPayload);
             set({ settings: landedPayload });
@@ -3239,7 +3345,7 @@ export const useAppStore = create<AppState>((set, get) => {
           }
         }),
 
-        listen<{ matrix: boolean[][] }>('steam-auth://qr-matrix', (event) => {
+        listen<QrMatrixPayload>('steam-auth://qr-matrix', (event) => {
           // Only the running sign-in may show a QR code, and it never reopens a closed
           // window. Events carry no run id, so the attempt token is the gate: it is set
           // at login start, bumped/cleared on close/cancel/complete, and a re-seeded
@@ -3248,11 +3354,11 @@ export const useAppStore = create<AppState>((set, get) => {
           if (authEventAllowed()) set({ qrMatrix: event.payload.matrix });
         }),
 
-        listen<Steam2FaPrompt>('steam-auth://need-2fa', (event) => {
+        listen<Need2FaPayload>('steam-auth://need-2fa', (event) => {
           if (authEventAllowed()) set({ need2Fa: event.payload });
         }),
 
-        listen<{ monitorId: string; state: string }>('policy://state-changed', (event) => {
+        listen<PolicyStatePayload>('policy://state-changed', (event) => {
           policyEventSeq += 1;
           policyEventSeqByMonitor.set(event.payload.monitorId, policyEventSeq);
           set((state) => ({
@@ -3489,6 +3595,10 @@ export const useAppStore = create<AppState>((set, get) => {
         // patch `maxPhotoCacheBytes` over it.
         const settingsSeqAtInvokeStart = settingsSeq;
         const settingsLandedAtInvokeStart = settingsLandedSeq;
+        // Event-arrival seq at this commit's start: the deferred-event
+        // merge gate compares the mirror's commit against a payload's
+        // arrival in exactly this domain.
+        const changedSeqAtInvokeStart = settingsChangedSeq;
         try {
           await invoke('photo_set_cache_limit', { maxBytes });
         } catch (error) {
@@ -3517,7 +3627,7 @@ export const useAppStore = create<AppState>((set, get) => {
           if (settingsInFlight === 0
             && settingsSeq === settingsSeqAtInvokeStart
             && settingsLandedSeq === settingsLandedAtInvokeStart) {
-            landPhotoCacheLimitMirror(maxBytes);
+            landPhotoCacheLimitMirror(maxBytes, changedSeqAtInvokeStart);
           } else {
             // A settings write landed/started during the eviction flight,
             // OR one started BEFORE this invoke is still in flight at
@@ -4689,6 +4799,15 @@ export const useAppStore = create<AppState>((set, get) => {
       // then can a catch below be a verification-read failure on a LANDED
       // write (see the superseded intended-check in the catch).
       let updateLanded = false;
+      // The ONE snapshot of the caller's patch for this run (see
+      // `snapshotSettingsPatch`): read once at entry — inside the try, so a
+      // throwing getter still drains the counters below — wire-round-tripped,
+      // and used for EVERY downstream read (optimistic apply, invoke,
+      // landed-patch tracking, rollback intended-check, synthesis) instead
+      // of re-reading the caller's object five times. Stays `{}` when the
+      // snapshot read itself threw, which is exactly the vacuous patch the
+      // rollback path then reasons about before rethrowing that error.
+      let partialSnapshot: Partial<AppSettings> = {};
       try {
         // Counters increment INSIDE the try (with the optimistic spread/set):
         // a throw there (a throwing getter on `partial`/`before`, a throwing
@@ -4698,20 +4817,21 @@ export const useAppStore = create<AppState>((set, get) => {
         // wedges every later write gate and cache converge).
         settingsInFlight++;
         settingsWriteRuns++;
+        partialSnapshot = snapshotSettingsPatch(partial);
         // Show the change at once; the backend value replaces it when the write returns.
-        if (before) set({ settings: { ...before, ...partial } });
+        if (before) set({ settings: { ...before, ...partialSnapshot } });
         // Serialized globally: this invoke waits for the previous write's
         // `settings_update` invoke to settle (the optimistic value above is
         // already shown). The chain tail never rejects, so a failed predecessor
         // does not block this write.
-        const chainedUpdate = settingsUpdateChain.then(() => invoke('settings_update', { settings: partial }));
+        const chainedUpdate = settingsUpdateChain.then(() => invoke('settings_update', { settings: partialSnapshot }));
         settingsUpdateChain = chainedUpdate.then(() => undefined, () => undefined);
         await chainedUpdate;
         updateLanded = true;
         // Track the landed-but-unverified patch: if both verification
         // reads fail, the synthesis below builds on it (and a later
         // chained write's synthesis can merge it — see there).
-        landedUnverifiedSettingsPatches.push({ seq, patch: { ...partial } });
+        landedUnverifiedSettingsPatches.push({ seq, patch: { ...partialSnapshot } });
         const cacheLandedBeforeSuccessRead = settingsCacheLandedSeq;
         const landedBeforeSuccessRead = settingsLandedSeq;
         const settings = await invoke<AppSettings>('settings_get');
@@ -4798,7 +4918,7 @@ export const useAppStore = create<AppState>((set, get) => {
             // as-is. (Canonicalizing the re-read too would collapse
             // distinct invalid values onto the same default and falsely
             // resolve a write that never landed.)
-            const rollbackValuesMatch = Object.entries(partial).every(([key, intended]) => {
+            const rollbackValuesMatch = Object.entries(partialSnapshot).every(([key, intended]) => {
               if (intended === undefined) return true;
               // Backend merge ignores non-AppSettings keys, so the re-read
               // can never carry one: comparing it would false-fail a landed
@@ -4806,6 +4926,12 @@ export const useAppStore = create<AppState>((set, get) => {
               if (!KNOWN_APP_SETTINGS_KEYS.has(key)) return true;
               const actual = (settings as unknown as Record<string, unknown>)[key];
               const canonical = canonicalizeSettingsPatchValue(key, intended);
+              // A field the wire omits (incl. a caption map whose `toJSON`
+              // returns undefined) never reached the backend — the backend
+              // kept its old value — so there is no intended value to match:
+              // vacuous-true like an explicit undefined, never a compare
+              // against the omission sentinel.
+              if (canonical === SETTINGS_WIRE_OMITTED) return true;
               // f32-typed fields: the backend wire value is the shortest repr
               // of the stored f32, the canonical intended is that f32 widened
               // to a double — compare `fround` on both sides so `1.2` matches
@@ -4891,18 +5017,23 @@ export const useAppStore = create<AppState>((set, get) => {
                 // and the confirmed rollback target. The tracked
                 // landed-but-unverified patches are the base here.
                 const intendedSettings: AppSettings = { ...withEarlierLandedSettingsPatches(intendedBase, seq) };
-                for (const [key, intended] of Object.entries(partial)) {
+                for (const [key, intended] of Object.entries(partialSnapshot)) {
                   if (intended === undefined) continue;
                   // Known AppSettings keys only: the backend merge ignores
                   // stray keys, so synthesizing one into the confirmed
                   // settings would poison the rollback target with it.
                   if (!KNOWN_APP_SETTINGS_KEYS.has(key)) continue;
-                  (intendedSettings as unknown as Record<string, unknown>)[key] = canonicalizeSettingsPatchValue(key, intended);
+                  const canonical = canonicalizeSettingsPatchValue(key, intended);
+                  // Wire-omitted fields (incl. a caption `toJSON` →
+                  // undefined) keep the base value: omit the key from the
+                  // canonical patch instead of assigning the sentinel.
+                  if (canonical === SETTINGS_WIRE_OMITTED) continue;
+                  (intendedSettings as unknown as Record<string, unknown>)[key] = canonical;
                 }
                 // A cache-limit landing during this write predates the base
                 // snapshot: merge the latest confirmed limit when this
                 // write did not itself patch that field.
-                const guardedIntended = (partial as Record<string, unknown>).maxPhotoCacheBytes === undefined
+                const guardedIntended = (partialSnapshot as Record<string, unknown>).maxPhotoCacheBytes === undefined
                   && settingsCacheLandedSeq !== cacheLandedAtWriteStart
                   ? withLatestCacheLimit(intendedSettings) : intendedSettings;
                 noteConfirmedSettings(seq, guardedIntended);

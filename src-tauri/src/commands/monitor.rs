@@ -89,15 +89,254 @@ pub fn assign_monitor_ids(names: &[Option<String>]) -> Vec<String> {
         .collect()
 }
 
+/// Geometry of one OS display (physical pixels plus scale, as Tauri
+/// reports them), for stable-id derivation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DisplayGeom {
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    scale_factor: f64,
+}
+
+impl DisplayGeom {
+    fn logical_rect(&self) -> (f64, f64, f64, f64) {
+        let s = if self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        (
+            self.x as f64 / s,
+            self.y as f64 / s,
+            self.width as f64 / s,
+            self.height as f64 / s,
+        )
+    }
+}
+
+/// Fallback macOS id bases when per-display UUIDs cannot be matched:
+/// name + physical resolution + position per display, so two identical
+/// models are told apart by where they sit rather than by enumeration
+/// order (which renamed the survivor when its twin was unplugged).
+/// Limitation: rearranging displays (position change) renames them —
+/// the UUID path above is the stable identity; this only covers
+/// configurations where UUID matching is unavailable/ambiguous
+/// (mirrored displays, a display-list mismatch).
+#[cfg(any(target_os = "macos", test))]
+fn macos_fallback_id_bases(
+    os_names: &[Option<String>],
+    geom: &[DisplayGeom],
+) -> Vec<Option<String>> {
+    os_names
+        .iter()
+        .zip(geom.iter())
+        .map(|(name, g)| {
+            let name = name.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            Some(format!("{}#{}x{}@{},{}", name, g.width, g.height, g.x, g.y))
+        })
+        .collect()
+}
+
+/// The unique perfect matching between Tauri logical rects
+/// `(x, y, w, h)` and CoreGraphics bounds rects, or `None` when there
+/// is not exactly one (count mismatch, mirrored/ambiguous placements).
+/// Either Y convention is accepted per edge (Quartz bounds are
+/// top-left-origin; Tauri/NSScreen logical rects may be
+/// bottom-left-origin, hence the `main_height - cy - ch` flip) — the
+/// uniqueness requirement keeps a wrong-convention guess from ever
+/// silently renaming a display.
+#[cfg(any(target_os = "macos", test))]
+fn match_displays_to_cg(
+    logical: &[(f64, f64, f64, f64)],
+    cg_bounds: &[(f64, f64, f64, f64)],
+    main_height: f64,
+) -> Option<Vec<usize>> {
+    if logical.is_empty() || logical.len() != cg_bounds.len() {
+        return None;
+    }
+    let edges: Vec<Vec<usize>> = logical
+        .iter()
+        .map(|&(x, y, w, h)| {
+            cg_bounds
+                .iter()
+                .enumerate()
+                .filter(|(_, &(cx, cy, cw, ch))| {
+                    (w - cw).abs() <= 1.0
+                        && (h - ch).abs() <= 1.0
+                        && (x - cx).abs() <= 1.0
+                        && ((y - cy).abs() <= 1.0 || (y - (main_height - cy - ch)).abs() <= 1.0)
+                })
+                .map(|(j, _)| j)
+                .collect()
+        })
+        .collect();
+    fn backtrack(
+        idx: usize,
+        edges: &[Vec<usize>],
+        used: &mut [bool],
+        cur: &mut Vec<usize>,
+        solutions: &mut Vec<Vec<usize>>,
+    ) {
+        if solutions.len() >= 2 {
+            return;
+        }
+        if idx == edges.len() {
+            solutions.push(cur.clone());
+            return;
+        }
+        for &j in &edges[idx] {
+            if !used[j] {
+                used[j] = true;
+                cur.push(j);
+                backtrack(idx + 1, edges, used, cur, solutions);
+                cur.pop();
+                used[j] = false;
+                if solutions.len() >= 2 {
+                    return;
+                }
+            }
+        }
+    }
+    let mut solutions = Vec::new();
+    backtrack(
+        0,
+        &edges,
+        &mut vec![false; cg_bounds.len()],
+        &mut Vec::new(),
+        &mut solutions,
+    );
+    (solutions.len() == 1).then(|| solutions.pop().expect("one solution checked"))
+}
+
+/// Stable per-display UUID bases on macOS: `CGDisplayCreateUUIDFromDisplayID`
+/// for the `CGDirectDisplayID` whose bounds uniquely match each Tauri
+/// monitor (see [`match_displays_to_cg`]). CoreGraphics display calls
+/// are thread-safe, so — unlike an NSScreen walk — this works from any
+/// thread `live_monitors` runs on and yields the same id everywhere.
+/// `None` (the caller falls back to [`macos_fallback_id_bases`]) when
+/// the display list does not biject with the monitors, the matching is
+/// not unique, or any UUID cannot be read.
+#[cfg(target_os = "macos")]
+fn macos_display_uuid_bases(geom: &[DisplayGeom]) -> Option<Vec<String>> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgRect {
+        origin: CgPoint,
+        size: CgSize,
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> u32;
+        fn CGDisplayBounds(display: u32) -> CgRect;
+        fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> *const c_void;
+        fn CGMainDisplayID() -> u32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFUUIDCreateString(alloc: *const c_void, uuid: *const c_void) -> *const c_void;
+        fn CFStringGetCString(
+            string: *const c_void,
+            buffer: *mut std::ffi::c_char,
+            max_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFRelease(cf: *const c_void);
+    }
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    // SAFETY: plain CoreGraphics/CoreFoundation calls on display ids
+    // from CGGetActiveDisplayList; every created CF object is released,
+    // and null returns fail the whole lookup (fallback) rather than
+    // guessing an identity.
+    unsafe {
+        let mut count: u32 = 0;
+        if CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) != 0
+            || count == 0
+            || count as usize != geom.len()
+        {
+            return None;
+        }
+        let mut ids = vec![0u32; count as usize];
+        let mut filled: u32 = 0;
+        if CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut filled) != 0 || filled != count {
+            return None;
+        }
+        let bounds: Vec<(f64, f64, f64, f64)> = ids
+            .iter()
+            .map(|&id| {
+                let r = CGDisplayBounds(id);
+                (r.origin.x, r.origin.y, r.size.width, r.size.height)
+            })
+            .collect();
+        let main_height = CGDisplayBounds(CGMainDisplayID()).size.height;
+        let logical: Vec<(f64, f64, f64, f64)> = geom.iter().map(|g| g.logical_rect()).collect();
+        let mapping = match_displays_to_cg(&logical, &bounds, main_height)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for &cg_idx in &mapping {
+            let uuid = CGDisplayCreateUUIDFromDisplayID(ids[cg_idx]);
+            if uuid.is_null() {
+                return None;
+            }
+            let string = CFUUIDCreateString(std::ptr::null(), uuid);
+            CFRelease(uuid);
+            if string.is_null() {
+                return None;
+            }
+            let mut buf = [0 as std::ffi::c_char; 64];
+            let ok = CFStringGetCString(
+                string,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                CF_STRING_ENCODING_UTF8,
+            );
+            CFRelease(string);
+            if !ok {
+                return None;
+            }
+            let text = std::ffi::CStr::from_ptr(buf.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            if text.is_empty() {
+                return None;
+            }
+            out.push(text);
+        }
+        Some(out)
+    }
+}
+
 /// `(id bases, user-facing names)` for the OS display names Tauri reports.
 ///
 /// Windows reports GDI names (`\\.\DISPLAY5`) that grow as monitors reconnect, so ids come from
 /// the connected monitor ([`truongpaper_platform::display_identity`]) and names from its EDID
 /// ("DELL U2720Q", else "Display <n>"). Elsewhere the OS name is stable and readable.
-fn monitor_ids_and_names(os_names: &[Option<String>]) -> (Vec<Option<String>>, Vec<String>) {
+fn monitor_ids_and_names(
+    os_names: &[Option<String>],
+    geom: &[DisplayGeom],
+) -> (Vec<Option<String>>, Vec<String>) {
+    #[allow(unused_imports)]
     use truongpaper_platform::display_identity::{display_identities, display_names};
-    let identities = display_identities();
-    if cfg!(target_os = "windows") {
+    #[cfg(target_os = "windows")]
+    {
+        let identities = display_identities();
         // Clone targets share one GDI name but carry different stable ids and
         // friendly names. Id and friendly name must come from the *same*
         // chosen entry — the smallest stable id among the matches, the
@@ -127,9 +366,32 @@ fn monitor_ids_and_names(os_names: &[Option<String>]) -> (Vec<Option<String>>, V
             .map(|d| d.and_then(|d| d.friendly_name.clone()))
             .collect();
         (ids, display_names(&friendly))
-    } else {
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS display names are model names, not per-panel identities:
+        // two identical panels share one name and were told apart only
+        // by enumeration order, so unplugging one renamed the survivor
+        // (and reordering swapped both). The per-display CoreGraphics
+        // UUID is the stable, panel-owned identity; geometry values in
+        // `geom` only *match* a Tauri monitor to its UUID here. When
+        // the UUID match is unavailable/ambiguous, the name+resolution+
+        // position fallback at least keeps twins distinct.
+        if let Some(uuids) = macos_display_uuid_bases(geom) {
+            let ids: Vec<Option<String>> = uuids.into_iter().map(Some).collect();
+            (ids, display_names(os_names))
+        } else {
+            (
+                macos_fallback_id_bases(os_names, geom),
+                display_names(os_names),
+            )
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
         // Same trimmed/deduplicated naming as Windows: two identical panels must not share
         // one user-facing (and screen-reader) name.
+        let _ = geom;
         (os_names.to_vec(), display_names(os_names))
     }
 }
@@ -138,7 +400,17 @@ pub fn live_monitors(app: &AppHandle) -> Vec<LiveMonitor> {
     let monitors = app.available_monitors().unwrap_or_default();
     let primary = app.primary_monitor().ok().flatten();
     let os_names: Vec<Option<String>> = monitors.iter().map(|m| m.name().cloned()).collect();
-    let (id_bases, names) = monitor_ids_and_names(&os_names);
+    let geom: Vec<DisplayGeom> = monitors
+        .iter()
+        .map(|m| DisplayGeom {
+            width: m.size().width,
+            height: m.size().height,
+            x: m.position().x,
+            y: m.position().y,
+            scale_factor: m.scale_factor(),
+        })
+        .collect();
+    let (id_bases, names) = monitor_ids_and_names(&os_names, &geom);
     let ids = assign_monitor_ids(&id_bases);
     let mut out: Vec<LiveMonitor> = monitors
         .iter()
@@ -1496,17 +1768,30 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".xbap")
         || lower.ends_with(".vsto")
         || lower.ends_with(".appinstaller")
+        // Loose XAML markup and its compiled form (`.xaml` text a WPF
+        // host loads by path — converters/event handlers in markup can
+        // reach code — and `.baml` compiled XAML): bound like the
+        // ClickOnce/XBAP deployment forms above.
+        || lower.ends_with(".xaml")
+        || lower.ends_with(".baml")
         || lower.ends_with(".deps.json")
         || lower.ends_with(".runtimeconfig.json")
         || lower.ends_with(".runtimeconfig.dev.json")
         || lower.ends_with(".asar")
         || lower.ends_with(".jar")
+        // Java Web Start launch files (`.jnlp`): a JNLP document names
+        // the codebase/JARs a Java host downloads and runs by path,
+        // like the `.jar` archive beside it.
+        || lower.ends_with(".jnlp")
         || lower.ends_with(".wasm")
         || lower.ends_with(".pyc")
         || lower.ends_with(".py")
         || lower.ends_with(".pyw")
         || lower.ends_with(".tcl")
         || lower.ends_with(".lua")
+        // Luau scripts (`.luau`, the Roblox Lua dialect a Luau host
+        // loads by path, alongside plain `.lua` above).
+        || lower.ends_with(".luau")
         || lower.ends_with(".rb")
         || lower.ends_with(".pl")
         || lower.ends_with(".php")
@@ -1528,6 +1813,21 @@ fn is_executable_companion_name(name: &str) -> bool {
         // AutoHotkey / AutoIt scripts an interpreter host loads by path.
         || lower.ends_with(".ahk")
         || lower.ends_with(".au3")
+        // AWK programs (`.awk`) a host runs by path with awk/gawk.
+        || lower.ends_with(".awk")
+        // JVM scripting languages a host runs by path: Kotlin scripts
+        // (`.kts`), Groovy (`.groovy`, also the Grape/`@Grab` loader
+        // form), Clojure (`.clj`), Scala scripts (`.sc`) and BeanShell
+        // (`.bsh`).
+        || lower.ends_with(".kts")
+        || lower.ends_with(".groovy")
+        || lower.ends_with(".clj")
+        || lower.ends_with(".sc")
+        || lower.ends_with(".bsh")
+        // Squirrel (`.nut`, embedded scripting hosts) and
+        // AngelScript/ActionScript (`.as`) a host loads by path.
+        || lower.ends_with(".nut")
+        || lower.ends_with(".as")
         || lower.ends_with(".pck")
         || lower.ends_with(".pak")
         || lower.ends_with(".win")
@@ -1643,9 +1943,17 @@ fn is_executable_companion_name(name: &str) -> bool {
         // Shader sources a shader host compiles/loads by path:
         // Godot shaders (`.gdshader`) and HLSL/GLSL sources
         // (`.hlsl`/`.glsl`) — text, so magic probing cannot see them.
+        // The same text-compiled family: WebGPU shading language
+        // (`.wgsl`), OpenCL C (`.cl`), NVIDIA PTX assembly (`.ptx`)
+        // and DirectX effect files (`.fx`, which can embed/import
+        // further shader code by path).
         || lower.ends_with(".gdshader")
         || lower.ends_with(".hlsl")
         || lower.ends_with(".glsl")
+        || lower.ends_with(".wgsl")
+        || lower.ends_with(".cl")
+        || lower.ends_with(".ptx")
+        || lower.ends_with(".fx")
         // Godot scene/resource files: text scenes/resources (`.tscn`/
         // `.tres`, `[gd_scene`/`[gd_resource` magics) and their binary
         // forms (`.scn`/`.res`, `RSCC`/`RSRC` magics) — the engine loads
@@ -1725,8 +2033,12 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
         return true;
     }
     // WebAssembly modules (`\0asm`) and Lua chunks (`\x1bLua`) are loadable
-    // by path regardless of name, like the native images above.
-    if bytes.starts_with(&[0x00, b'a', b's', b'm']) || bytes.starts_with(&[0x1b, b'L', b'u', b'a'])
+    // by path regardless of name, like the native images above. LuaJIT
+    // bytecode (`\x1bLJ`, ESC 'L' 'J') is the same loadable-by-path family
+    // under a renamed file.
+    if bytes.starts_with(&[0x00, b'a', b's', b'm'])
+        || bytes.starts_with(&[0x1b, b'L', b'u', b'a'])
+        || bytes.starts_with(&[0x1b, b'L', b'J'])
     {
         return true;
     }
@@ -5258,9 +5570,9 @@ mod tests {
         // Non-native containers and interpreter scripts bind by name (magic
         // probing cannot see text/archive payloads).
         for ext in [
-            "asar", "jar", "wasm", "pyc", "py", "lua", "tcl", "ahk", "au3", "rb", "pl", "php",
-            "phar", "jl", "r", "sh", "bash", "zsh", "ksh", "csh", "tcsh", "fish", "pck", "pak",
-            "win", "pm", "luac",
+            "asar", "jar", "jnlp", "wasm", "pyc", "py", "lua", "luau", "tcl", "ahk", "au3", "awk",
+            "kts", "groovy", "clj", "sc", "bsh", "nut", "as", "rb", "pl", "php", "phar", "jl", "r",
+            "sh", "bash", "zsh", "ksh", "csh", "tcsh", "fish", "pck", "pak", "win", "pm", "luac",
         ] {
             assert!(
                 is_executable_companion_name(&format!("helper.{ext}")),
@@ -5343,6 +5655,8 @@ mod tests {
             "application",
             "appref-ms",
             "xbap",
+            "xaml",
+            "baml",
             "vsto",
             "appinstaller",
             "mst",
@@ -5350,6 +5664,10 @@ mod tests {
             "gdshader",
             "hlsl",
             "glsl",
+            "wgsl",
+            "cl",
+            "ptx",
+            "fx",
             "csx",
             "fsx",
             "uasset",
@@ -5387,6 +5705,11 @@ mod tests {
 
     #[test]
     fn loadable_magic_covers_zip_and_rpyc_headers() {
+        // LuaJIT bytecode (ESC 'L' 'J') binds regardless of name, like
+        // plain Lua chunks (ESC 'L' 'u' 'a').
+        assert!(bytes_have_loadable_magic(&[0x1b, b'L', b'J', 0x02, 0x08]));
+        assert!(bytes_have_loadable_magic(b"\x1bLua\x54rest"));
+        assert!(!bytes_have_loadable_magic(&[0x1b, b'L']));
         assert!(bytes_have_loadable_magic(b"PK\x03\x04rest"));
         assert!(bytes_have_loadable_magic(b"PK\x05\x06rest"));
         assert!(bytes_have_loadable_magic(b"PK\x07\x08rest"));
@@ -5821,6 +6144,59 @@ mod tests {
                 "\\\\.\\DISPLAY1".into(),
             ]
         );
+    }
+
+    #[test]
+    fn macos_fallback_bases_distinguish_identical_models_by_position() {
+        let geom = [
+            DisplayGeom {
+                width: 2560,
+                height: 1440,
+                x: 0,
+                y: 0,
+                scale_factor: 2.0,
+            },
+            DisplayGeom {
+                width: 2560,
+                height: 1440,
+                x: 2560,
+                y: 0,
+                scale_factor: 2.0,
+            },
+        ];
+        let names = vec![
+            Some("Studio Display".to_string()),
+            Some("Studio Display".into()),
+        ];
+        let bases = macos_fallback_id_bases(&names, &geom);
+        assert_ne!(bases[0], bases[1], "identical models keep distinct bases");
+        // Order-independent: each panel's base follows its geometry, so
+        // unplugging the twin cannot rename the survivor.
+        let swapped = macos_fallback_id_bases(&names, &[geom[1], geom[0]]);
+        assert_eq!(swapped[0], bases[1]);
+        assert_eq!(swapped[1], bases[0]);
+    }
+
+    #[test]
+    fn display_matching_requires_a_unique_perfect_match() {
+        // Two identical-size displays side by side: unique under either
+        // Y convention (top-left here).
+        let logical = [(0.0, 0.0, 1280.0, 800.0), (1280.0, 0.0, 1280.0, 800.0)];
+        let cg = [(1280.0, 0.0, 1280.0, 800.0), (0.0, 0.0, 1280.0, 800.0)];
+        assert_eq!(match_displays_to_cg(&logical, &cg, 800.0), Some(vec![1, 0]));
+        // Bottom-left-origin logical rects (flipped Y) also match.
+        let flipped = [(0.0, 0.0, 1280.0, 800.0), (1280.0, 800.0, 1280.0, 800.0)];
+        let cg2 = [(0.0, 800.0, 1280.0, 800.0), (1280.0, 0.0, 1280.0, 800.0)];
+        assert_eq!(
+            match_displays_to_cg(&flipped, &cg2, 1600.0),
+            Some(vec![0, 1])
+        );
+        // Mirrored displays share bounds: ambiguous, never guessed.
+        let mirrored = [(0.0, 0.0, 1280.0, 800.0), (0.0, 0.0, 1280.0, 800.0)];
+        assert_eq!(match_displays_to_cg(&mirrored, &mirrored, 800.0), None);
+        // Count mismatch never matches.
+        assert_eq!(match_displays_to_cg(&logical, &cg[..1], 800.0), None);
+        assert_eq!(match_displays_to_cg(&[], &[], 800.0), None);
     }
 
     #[test]

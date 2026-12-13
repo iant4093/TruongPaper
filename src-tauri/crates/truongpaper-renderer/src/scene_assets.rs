@@ -269,9 +269,14 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
             };
             // Last-wins eviction regardless of parse success: a later
             // duplicate key (even unparseable) evicts the earlier entry.
-            out.remove(k);
+            // Keys are trimmed at parse (`" MASK "` is the same combo as
+            // `"MASK"`; an empty-after-trim key names no combo).
+            let key = k.trim().to_string();
+            out.remove(&key);
             if let Some(n) = n {
-                out.insert(k.clone(), n);
+                if !key.is_empty() {
+                    out.insert(key, n);
+                }
             }
         }
         out
@@ -315,10 +320,13 @@ fn parse_constants(v: &Value) -> HashMap<String, Value> {
         for (k, val) in entries.iter().take(MAX_CONSTANT_VALUES) {
             let mut budget = MAX_CONSTANT_VALUE_NODES;
             // Last-wins eviction regardless of budget: a later duplicate
-            // that is over-budget evicts the earlier entry.
-            out.remove(k);
-            if value_node_count(val, &mut budget) {
-                out.insert(k.clone(), val.clone());
+            // that is over-budget evicts the earlier entry. Keys are
+            // trimmed at parse (`" g_Speed "` is `g_Speed`; an
+            // empty-after-trim key names no uniform).
+            let key = k.trim().to_string();
+            out.remove(&key);
+            if value_node_count(val, &mut budget) && !key.is_empty() {
+                out.insert(key, val.clone());
             }
         }
     }
@@ -1139,6 +1147,16 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:?}");
         assert_eq!(out[0].op, "ge");
         assert_eq!(out[1].op, "le");
+        // Sole-`value` conditions map whose unwrap yields an array
+        // (`{"value":[1,2]}`): the raw map is preserved — a combo
+        // literally named `value` with an in-list — instead of
+        // collapsing to a bare array of scalars (nowhere to land).
+        let v = Value::parse(r#"{"conditions":{"value":[1,2]}}"#).unwrap();
+        let out = parse_conditions(&v);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].name, "value");
+        assert_eq!(out[0].op, "in");
+        assert_eq!(out[0].values, vec![1.0, 2.0]);
     }
 
     #[test]

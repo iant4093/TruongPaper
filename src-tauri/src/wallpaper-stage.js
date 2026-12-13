@@ -1,4 +1,21 @@
 (() => {
+  // Top-frame gate (round-39): conceal ONLY the top frame. This init
+  // script also runs in subframes, but the host reveals only the top
+  // document — a subframe concealed at opacity 0 would never be
+  // revealed and stay invisible forever. `window.parent !== window`
+  // means subframe (same-origin subframe's parent is the embedding
+  // window; a cross-origin parent access that throws is treated the
+  // same fail-safe way: skip conceal rather than risk an unrevealed
+  // forever-hidden frame). A missing `parent` (exotic fake with no
+  // parent info) cannot prove a subframe, so it is treated as top —
+  // real browsers always expose `parent` (self-referential at top).
+  let isSubframe = false;
+  try {
+    const parentWin = window.parent;
+    isSubframe = parentWin != null && parentWin !== window;
+  } catch {
+    isSubframe = true;
+  }
   const cover = document.createElement('style');
   cover.textContent = ':root { opacity: 0 !important; }';
   // While the cover (`:root{opacity:0!important}`) is in the document,
@@ -10,12 +27,13 @@
   // (the style sheet disabled, synchronously, so no paint intervenes);
   // see `__truongpaper_reveal`.
   const conceal = () => {
+    if (isSubframe) return;
     const rootEl = document.documentElement;
     if (!rootEl) return;
     rootEl.append(cover);
   };
   conceal();
-  if (!document.documentElement) {
+  if (!isSubframe && !document.documentElement) {
     const observer = new MutationObserver(() => {
       if (!document.documentElement) return;
       conceal();
@@ -152,6 +170,35 @@
           ? priorCoverDisabled : false;
       } catch {}
     };
+    // Cover re-append state (round-39): `cover.remove()` runs BEFORE the
+    // `truongpaper:revealed` dispatch inside the guarded region, so a
+    // throwing dispatch (or Event construction) left the cover detached
+    // even though the catch restored its display/disabled — the page was
+    // uncovered at full opacity with nothing for the retry to restore
+    // concealment around. Capture the cover's parent/next sibling just
+    // before removal (guarded: a throwing accessor or a style-less fake
+    // falls back to appending to the reveal root) and re-append in the
+    // catch when — and only when — the removal actually landed, so a
+    // remove-throw (cover still in place) never double-appends.
+    let coverParent = null;
+    let coverNextSibling = null;
+    let coverRemoved = false;
+    const reappendCover = () => {
+      if (!coverRemoved) return;
+      try {
+        if (coverParent && typeof coverParent.insertBefore === 'function') {
+          coverParent.insertBefore(cover, coverNextSibling ?? null);
+        } else if (coverParent && typeof coverParent.append === 'function') {
+          coverParent.append(cover);
+        } else if (root && typeof root.insertBefore === 'function') {
+          root.insertBefore(cover, coverNextSibling ?? null);
+        } else if (root && typeof root.append === 'function') {
+          root.append(cover);
+        }
+      } catch {
+        try { if (root && typeof root.append === 'function') root.append(cover); } catch {}
+      }
+    };
     try {
       if (!reducedMotion) {
         // `disabled` first (the load-bearing sheet deactivation), then
@@ -172,7 +219,10 @@
         // below restores concealment around it).
         restoreCoverDisabled();
       }
+      try { coverParent = cover ? (cover.parentNode ?? null) : null; } catch { coverParent = null; }
+      try { coverNextSibling = cover ? (cover.nextSibling ?? null) : null; } catch { coverNextSibling = null; }
       cover.remove();
+      coverRemoved = true;
       // Dispatch INSIDE the guarded region (round-33, item 11): the
       // `Event` construction / `dispatchEvent` used to run after the
       // latch was recorded and outside any guard, so a throw there
@@ -186,6 +236,10 @@
         try { coverStyle.display = coverDisplayCaptured ? priorCoverDisplay : ''; } catch {}
       }
       restoreCoverDisabled();
+      // Re-append the cover when the dispatch (or anything after a
+      // landed removal) threw, restoring the concealed-for-retry state
+      // (round-39): display/disabled alone do nothing on a detached node.
+      reappendCover();
       revealInProgress = false;
       throw err;
     }

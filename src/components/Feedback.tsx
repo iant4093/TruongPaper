@@ -650,6 +650,31 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
   );
 };
 
+/** Token identity for confirm requests, keyed by id + resolve/raw-occupant
+ *  identity: a successor reusing the same numeric id with a different
+ *  resolve token must REMOUNT the dialog content (refocusing Cancel,
+ *  recapturing its opener, resetting its backdrop-press record) instead
+ *  of reconciling into the stale instance whose focus/backdrop state
+ *  still belongs to the previous ask. The raw occupant's resolve is the
+ *  token (the snapshot fabricates a fresh no-op when it is missing, so
+ *  fall back to the raw object identity then). */
+const confirmTokenIds = new WeakMap<object, number>();
+let nextConfirmTokenId = 1;
+const confirmTokenIdFor = (raw: unknown): number => {
+  let tokenObj: unknown;
+  try { tokenObj = (raw as { resolve?: unknown } | null)?.resolve; } catch { tokenObj = undefined; }
+  if (typeof tokenObj !== 'function') tokenObj = raw;
+  if (!tokenObj || (typeof tokenObj !== 'object' && typeof tokenObj !== 'function')) return 0;
+  try {
+    const existing = confirmTokenIds.get(tokenObj as object);
+    if (existing !== undefined) return existing;
+    const assigned = nextConfirmTokenId;
+    nextConfirmTokenId += 1;
+    confirmTokenIds.set(tokenObj as object, assigned);
+    return assigned;
+  } catch { return 0; }
+};
+
 /** Keyed by request identity, so a replaced confirm dialog remounts and refocuses Cancel. */
 const ConfirmDialog: React.FC = () => {
   const request = useFeedback(selectFeedback((s) => s.confirm, null));
@@ -710,7 +735,7 @@ const ConfirmDialog: React.FC = () => {
     if (cleared) evictedRef.current = request;
   }, [request, snapshot, snapshotId]);
   if (!snapshot) return null;
-  return <ConfirmDialogContent key={snapshot.id} request={snapshot} />;
+  return <ConfirmDialogContent key={`${snapshot.id}:${confirmTokenIdFor(request)}`} request={snapshot} />;
 };
 
 /**
@@ -1299,6 +1324,16 @@ export const StatusBanner: React.FC = () => {
     });
   }, [toastsRaw]);
   const latest = toasts[toasts.length - 1];
+  // A non-array `toasts` slot (foreign seeded state) is UNREADABLE, not a
+  // readable empty list: safeToasts derives [] from it either way, so
+  // without this the selection/empty-slot effects below treated it as
+  // genuinely empty and cleared shownId/shownIds/focus records that the
+  // prune effect (correctly) refuses to touch for an unreadable list.
+  const toastsUnreadable = ((): boolean => {
+    try {
+      return toastsReadFailedRef.current || toastsRaw === EMPTY_TOASTS || !Array.isArray(toastsRaw);
+    } catch { return true; }
+  })();
   // Whether focus was inside the banner when it last had focus, shared across
   // a supersession remount: the keyed inner div unmounts the focused
   // Undo/Close (focus drops to <body>), so the successor banner must refocus
@@ -1423,7 +1458,18 @@ export const StatusBanner: React.FC = () => {
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const pointerInsideBannerRef = useRef(false);
   useEffect(() => {
-    const track = (event: MouseEvent) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; };
+    const track = (event: MouseEvent) => {
+      lastPointerRef.current = { x: event.clientX, y: event.clientY };
+      // Re-sample on move (see the pointermove effect below for the
+      // PointerEvent twin): a layout-shifted banner must not keep a
+      // stale hover record alive through every grace re-arm.
+      const el = bannerElRef.current;
+      if (el) {
+        const hover = pointerInsideElement(el, lastPointerRef.current, pointerInsideBannerRef.current);
+        pointerInsideBannerRef.current = hover;
+        hoverPausedRef.current = hover;
+      }
+    };
     window.addEventListener('mousemove', track, { passive: true });
     return () => window.removeEventListener('mousemove', track);
   }, []);
@@ -1448,7 +1494,7 @@ export const StatusBanner: React.FC = () => {
     // already-shown plain latest fell into the undo-only fallback below —
     // setShownId(null) — so the banner never reselected it and no timer
     // ever re-armed.
-    if (toastsReadFailedRef.current || toastsRaw === EMPTY_TOASTS) {
+    if (toastsUnreadable) {
       bannerUnreadableRef.current = true;
       return;
     }
@@ -1504,7 +1550,7 @@ export const StatusBanner: React.FC = () => {
     // resurrect dismissed predecessors and strand successor refocus when
     // the getter recovers. Skip the clear until the list reads empty for
     // real.
-    if (toastsReadFailedRef.current || toastsRaw === EMPTY_TOASTS) return;
+    if (toastsUnreadable) return;
     if (toasts.length === 0) {
       bannerFocusHeldRef.current = false;
       bannerFocusHeldForRef.current = null;
@@ -1535,6 +1581,19 @@ export const StatusBanner: React.FC = () => {
     pointerInsideBannerRef.current = hover;
     hoverPausedRef.current = hover;
   }, []);
+  // Pointer moves re-sample hover against the live point (ToastItem
+  // parity): the mousemove tracker above only records position, so a
+  // banner that layout-shifted out from under a stale hover record kept
+  // grace-rearming forever on every timer fire even as the pointer moved
+  // on — the enter/leave pair alone never re-judges a shifted element.
+  useEffect(() => {
+    const onPointerMove = (event: PointerEvent) => {
+      lastPointerRef.current = { x: event.clientX, y: event.clientY };
+      resampleBannerHover();
+    };
+    document.addEventListener('pointermove', onPointerMove, { passive: true });
+    return () => document.removeEventListener('pointermove', onPointerMove);
+  }, [resampleBannerHover]);
   useEffect(() => {
     const el = bannerElRef.current;
     let hover = pointerInsideBannerRef.current;
@@ -1592,7 +1651,7 @@ export const StatusBanner: React.FC = () => {
       {shown && (
         <div key={shown.id} ref={bannerElRef} className={`status-banner status-${shown.tone}`} role={shown.tone === 'error' ? 'alert' : 'status'}
           title={shown.message}
-          onMouseMove={(event) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; }}
+          onMouseMove={(event) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; resampleBannerHover(); }}
           onAnimationEnd={(event) => {
             // Entrance (status-in) settled: re-sample hover for a
             // stationary cursor the mount-time sample missed (140ms

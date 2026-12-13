@@ -43,15 +43,37 @@ const MAX_REJECTED: usize = 512;
 /// it from the caller's DB-derived remaining budget, and the next
 /// successful persistence flushes the backlog best-effort — so a transient
 /// DB failure can never silently refund spent download budget.
-static UNPERSISTED_DOWNLOADS: Mutex<(String, u32)> = parking_lot::const_mutex((String::new(), 0));
+static UNPERSISTED_DOWNLOADS: Mutex<std::collections::BTreeMap<String, (String, u32)>> =
+    parking_lot::const_mutex(std::collections::BTreeMap::new());
 
-fn unpersisted_downloads_for(day: &str) -> u32 {
-    let (pending_day, count) = &*UNPERSISTED_DOWNLOADS.lock();
-    if pending_day == day {
-        *count
-    } else {
-        0
+/// Ledger key for one database handle: its file path when it has one
+/// (the production case), else the `Arc` allocation identity (in-memory
+/// test databases). Keying by database keeps parallel refills/tests on
+/// different databases from charging each other's unpersisted backlog —
+/// the old single global tuple raced every parallel test into one
+/// shared ledger. The path form is also stable across `Arc` clones and
+/// reopened handles to the same file.
+fn unpersisted_key(db: &Arc<Mutex<Connection>>) -> String {
+    match db.lock().path() {
+        Some(path) => format!("file:{path}"),
+        None => format!("arc:{:p}", Arc::as_ptr(db)),
     }
+}
+
+fn unpersisted_downloads_for(key: &str, day: &str) -> u32 {
+    let map = UNPERSISTED_DOWNLOADS.lock();
+    match map.get(key) {
+        Some((pending_day, count)) if pending_day == day => *count,
+        _ => 0,
+    }
+}
+
+/// Test seam: drop every key's backlog (parallel tests share this
+/// process-global ledger; keyed isolation is the production fix, and
+/// tests that seed a backlog directly reset it before/after use).
+#[cfg(test)]
+fn reset_unpersisted_downloads_for_tests() {
+    UNPERSISTED_DOWNLOADS.lock().clear();
 }
 
 /// Minimum cached-photo floor the caller's budget carries: the app-level
@@ -68,12 +90,21 @@ const MIN_CACHED_PHOTOS: usize = 3;
 /// backlog only flushes on a successful fetch, which the zeroed budget
 /// gate then blocked until midnight. A successful floor download still
 /// flushes the backlog via `charge_photo_download`.
+#[allow(dead_code)] // legacy unkeyed entry point, retained for tests
 fn effective_max_downloads_with_floor(max_downloads: usize, cached_photos: usize) -> usize {
+    effective_max_downloads_with_floor_for("", max_downloads, cached_photos)
+}
+
+fn effective_max_downloads_with_floor_for(
+    key: &str,
+    max_downloads: usize,
+    cached_photos: usize,
+) -> usize {
     let floor_portion = MIN_CACHED_PHOTOS
         .saturating_sub(cached_photos)
         .min(max_downloads);
     max_downloads
-        .saturating_sub(unpersisted_downloads_for(&local_day()) as usize)
+        .saturating_sub(unpersisted_downloads_for(key, &local_day()) as usize)
         .max(floor_portion)
 }
 
@@ -84,13 +115,20 @@ fn cached_photos_for_floor(db: &Arc<Mutex<Connection>>, filter: &PhotoFilter) ->
     count_cached_for_filter(&db.lock(), filter).unwrap_or(0)
 }
 
-fn note_unpersisted_download(day: &str) {
-    let (pending_day, count) = &mut *UNPERSISTED_DOWNLOADS.lock();
-    if pending_day != day {
-        *pending_day = day.to_string();
-        *count = 0;
+fn note_unpersisted_download(key: &str, day: &str) {
+    let mut map = UNPERSISTED_DOWNLOADS.lock();
+    // Prune other keys' stale-day backlogs so the keyed map stays
+    // bounded by today's live databases (a previous day's counts can
+    // never be charged again: every reader checks the day first).
+    map.retain(|k, (pending_day, _)| k == key || pending_day == day);
+    let entry = map
+        .entry(key.to_string())
+        .or_insert_with(|| (day.to_string(), 0));
+    if entry.0 != day {
+        entry.0 = day.to_string();
+        entry.1 = 0;
     }
-    *count = count.saturating_add(1);
+    entry.1 = entry.1.saturating_add(1);
 }
 
 /// Charges one successful network fetch against the daily budget: persists
@@ -99,6 +137,7 @@ fn note_unpersisted_download(day: &str) {
 /// A later success flushes any unpersisted backlog best-effort.
 fn charge_photo_download(db: &Arc<Mutex<Connection>>) {
     let day = local_day();
+    let key = unpersisted_key(db);
     let mut last_err: Option<truongpaper_core::CoreError> = None;
     let mut persisted = false;
     for _ in 0..2 {
@@ -112,19 +151,20 @@ fn charge_photo_download(db: &Arc<Mutex<Connection>>) {
     }
     if !persisted {
         tracing::warn!("could not count the photo download ({last_err:?}); charging it in-memory");
-        note_unpersisted_download(&day);
+        note_unpersisted_download(&key, &day);
         return;
     }
     // Flush charges an earlier failure left unpersisted (best-effort: any
     // remainder goes back to the in-memory ledger).
     let pending = {
-        let (pending_day, count) = &mut *UNPERSISTED_DOWNLOADS.lock();
-        if pending_day == &day {
-            let n = *count;
-            *count = 0;
-            n
-        } else {
-            0
+        let mut map = UNPERSISTED_DOWNLOADS.lock();
+        match map.get_mut(&key) {
+            Some((pending_day, count)) if *pending_day == day => {
+                let n = *count;
+                *count = 0;
+                n
+            }
+            _ => 0,
         }
     };
     let mut flushed = 0u32;
@@ -138,7 +178,7 @@ fn charge_photo_download(db: &Arc<Mutex<Connection>>) {
         }
     }
     for _ in flushed..pending {
-        note_unpersisted_download(&day);
+        note_unpersisted_download(&key, &day);
     }
 }
 
@@ -706,8 +746,11 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     // whose persistence failed earlier today. (The random-path fallback
     // below receives the caller's original budget and applies the same
     // reduction itself, so it is not subtracted twice.)
-    let budget =
-        effective_max_downloads_with_floor(max_downloads, cached_photos_for_floor(db, filter));
+    let budget = effective_max_downloads_with_floor_for(
+        &unpersisted_key(db),
+        max_downloads,
+        cached_photos_for_floor(db, filter),
+    );
     let deck_key = filter.deck_key();
     let (deck_count, needs_refresh) = {
         let conn = db.lock();
@@ -802,6 +845,17 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)?;
                 }
                 return Err(PhotoApiError::Rejected(message));
+            }
+            DeckFetch::Failed(partial_entries, error) => {
+                // Partial-sync the pages fetched before the generic
+                // failure (merge without deleting the un-fetched tail
+                // or stamping freshness, like the Rejected arm above),
+                // then propagate the ORIGINAL error unchanged.
+                if !partial_entries.is_empty() {
+                    let mut conn = db.lock();
+                    sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)?;
+                }
+                return Err(error);
             }
             DeckFetch::Entries(entries) => {
                 let mut conn = db.lock();
@@ -1338,6 +1392,13 @@ enum DeckFetch {
     /// aborting the refill with the error, so fetched pages are never
     /// discarded wholesale.
     Rejected(Vec<DeckPhotoEntry>, String),
+    /// Any other fetch failure mid-pagination (unexpected HTTP status,
+    /// invalid parameters, malformed JSON, ...), carrying the pages
+    /// accumulated before the failure plus the ORIGINAL error: the
+    /// caller partial-syncs the accumulated entries exactly like the
+    /// `Rejected` arm, then propagates the original error unchanged.
+    /// (Returning the error directly discarded every fetched page.)
+    Failed(Vec<DeckPhotoEntry>, PhotoApiError),
 }
 
 async fn fetch_deck_entries<T: PhotoTransport>(
@@ -1451,7 +1512,7 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                     limiter.note_network_error();
                     return Ok(DeckFetch::Offline(entries));
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Ok(DeckFetch::Failed(entries, e)),
             }
         }
         // The page cap was exhausted with a cursor still pending: the list is truncated, and
@@ -1933,8 +1994,11 @@ async fn refill_queue_limited<T: PhotoTransport>(
     }
     // In-memory charges whose persistence failed earlier today are
     // authoritative: spend the caller's DB-derived budget only after them.
-    let max_downloads =
-        effective_max_downloads_with_floor(max_downloads, cached_photos_for_floor(db, filter));
+    let max_downloads = effective_max_downloads_with_floor_for(
+        &unpersisted_key(db),
+        max_downloads,
+        cached_photos_for_floor(db, filter),
+    );
     let slugs: Vec<String> = filter
         .album_slugs
         .iter()
@@ -3008,26 +3072,37 @@ mod tests {
         // portion or >= 3 unpersisted charges on a capped day would
         // zero the budget and deadlock the backlog flush (which only
         // runs on a successful fetch the zeroed gate blocks).
-        let saved = UNPERSISTED_DOWNLOADS.lock().clone();
-        let set_backlog = |n: u32| {
-            let (day, count) = &mut *UNPERSISTED_DOWNLOADS.lock();
-            *day = local_day();
-            *count = n;
+        reset_unpersisted_downloads_for_tests();
+        let set_backlog = |key: &str, n: u32| {
+            UNPERSISTED_DOWNLOADS
+                .lock()
+                .insert(key.to_string(), (local_day(), n));
         };
-        set_backlog(5);
+        set_backlog("test-db-a", 5);
+        let eff = |max: usize, cached: usize| {
+            effective_max_downloads_with_floor_for("test-db-a", max, cached)
+        };
         // Capped day, nothing cached: budget is exactly the floor (3).
-        assert_eq!(effective_max_downloads_with_floor(3, 0), 3);
+        assert_eq!(eff(3, 0), 3);
         // Larger budget: ordinary subtraction wins above the floor.
-        assert_eq!(effective_max_downloads_with_floor(10, 0), 5);
+        assert_eq!(eff(10, 0), 5);
         // Floor portion is capped by the caller's budget.
-        assert_eq!(effective_max_downloads_with_floor(2, 1), 2);
-        assert_eq!(effective_max_downloads_with_floor(0, 0), 0);
+        assert_eq!(eff(2, 1), 2);
+        assert_eq!(eff(0, 0), 0);
         // With >= 3 cached there is no floor to preserve.
-        assert_eq!(effective_max_downloads_with_floor(10, 3), 5);
-        set_backlog(20);
-        assert_eq!(effective_max_downloads_with_floor(10, 5), 0);
-        assert_eq!(effective_max_downloads_with_floor(3, 0), 3);
-        *UNPERSISTED_DOWNLOADS.lock() = saved;
+        assert_eq!(eff(10, 3), 5);
+        set_backlog("test-db-a", 20);
+        assert_eq!(eff(10, 5), 0);
+        assert_eq!(eff(3, 0), 3);
+        // Keyed isolation: another database's backlog is untouched by
+        // this key's charges (parallel refills/tests cannot pollute
+        // each other through the shared ledger anymore).
+        assert_eq!(
+            effective_max_downloads_with_floor_for("test-db-b", 10, 0),
+            10
+        );
+        assert_eq!(effective_max_downloads_with_floor(10, 0), 10);
+        reset_unpersisted_downloads_for_tests();
     }
 
     #[test]
@@ -3555,6 +3630,75 @@ mod tests {
                 photo_deck_refreshed_at(&conn, &key).unwrap(),
                 Some(100),
                 "early-end partial sync must not stamp the deck fresh"
+            );
+        }
+
+        // Generic fetch failure: page 2 answers HTTP 418 (an
+        // UnexpectedStatus, not a throttle/network status). The pages
+        // fetched before it partial-sync exactly like the arms above,
+        // and the ORIGINAL error propagates unchanged.
+        {
+            let dir = TempDir::new();
+            let db = new_db();
+            let f = filter(&["nature"]);
+            let key = f.deck_key();
+            seed_tail(&db, &key);
+            let img2 = img.clone();
+            let transport = FnTransport(move |url: &str, q: &[(&str, &str)]| {
+                if url == crate::API_PHOTOS_URL {
+                    if q.iter().any(|(k, _)| *k == "cursor") {
+                        Ok(HttpResponse {
+                            status: 418,
+                            body: b"{}".to_vec(),
+                            retry_after: None,
+                        })
+                    } else {
+                        let items = vec![
+                            meta_json("d0", "nature", 64, 48, 100),
+                            meta_json("d1", "nature", 64, 48, 100),
+                        ];
+                        Ok(HttpResponse::json(
+                            200,
+                            &format!(
+                                r#"{{"items":[{}],"fallbackUsed":false,"nextCursor":"1"}}"#,
+                                items.join(",")
+                            ),
+                        ))
+                    }
+                } else {
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: img2.clone(),
+                        retry_after: None,
+                    })
+                }
+            });
+            let out = refill_queue_with_deck(
+                &transport,
+                &SlidingRateLimiter::new(),
+                &db,
+                &dir.0,
+                &f,
+                1 << 30,
+                &[],
+                usize::MAX,
+                false,
+            )
+            .await;
+            assert!(
+                matches!(out.unwrap_err(), PhotoApiError::UnexpectedStatus(418)),
+                "the original generic error propagates unchanged"
+            );
+            let conn = db.lock();
+            assert_eq!(
+                photo_deck_count(&conn, &key).unwrap(),
+                3,
+                "pages before the generic failure are partial-synced, tail kept"
+            );
+            assert_eq!(
+                photo_deck_refreshed_at(&conn, &key).unwrap(),
+                Some(100),
+                "generic-failure partial sync must not stamp the deck fresh"
             );
         }
     }

@@ -980,9 +980,38 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
             }
         }
     };
-    // Retry still-registered zombies before every early return below
+    // Parse the wanted set first (deferring its error until after the
+    // zombie retry below): which still-registered orphans the retry may
+    // unregister depends on the wanted set. A wanted orphan must NOT be
+    // unregistered by the retry — the orphan handling below *adopts* a
+    // wanted still-registered orphan on the evidence it never left the
+    // OS, and unregistering it first strands `REGISTERED` on a shortcut
+    // the OS no longer has. The same protection covers a
+    // previous-tracked orphan (still in `REGISTERED`): it is either
+    // adopted below or released by the release loop, never unregistered
+    // out from under adoption. Protected orphans stay tracked until
+    // publish/adoption (or the release loop) resolves them, so an
+    // invalid wanted set keeps previous-tracked zombies pending instead
+    // of unregistering them blind.
+    let wanted_result = (|| -> Result<Registered, String> {
+        let wanted = Registered {
+            next: parse_accelerator(next)?,
+            pause: parse_accelerator(pause)?,
+        };
+        if wanted.next.is_some() && wanted.next == wanted.pause {
+            return Err("Next and Pause cannot use the same shortcut".into());
+        }
+        Ok(wanted)
+    })();
+    let previous = REGISTERED.lock().clone();
+    let wanted_shortcuts: Vec<Shortcut> = match &wanted_result {
+        Ok(wanted) => [wanted.next, wanted.pause].into_iter().flatten().collect(),
+        Err(_) => Vec::new(),
+    };
+    // Retry still-registered zombies before the early return below
     // (invalid/duplicate wanted), so a same-value or rejected apply still gets
-    // the retry instead of skipping it. The settings command only calls this
+    // the retry instead of skipping it — except the protected orphans
+    // above. The settings command only calls this
     // when a hotkey changed, so this is also the retry a same-value re-save
     // would get if it reached here at all. Not-registered orphans are left in
     // place here: their retry (register-if-wanted, else forget) needs the
@@ -994,7 +1023,12 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
         for orphan in pending {
             match orphan.kind {
                 OrphanKind::StillRegistered => {
-                    if !unregister(orphan.shortcut) {
+                    let protected = wanted_shortcuts.contains(&orphan.shortcut)
+                        || Some(orphan.shortcut) == previous.next
+                        || Some(orphan.shortcut) == previous.pause;
+                    if protected {
+                        kept.push(orphan);
+                    } else if !unregister(orphan.shortcut) {
                         kept.push(orphan);
                     }
                 }
@@ -1003,13 +1037,17 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
         }
         *orphans = kept;
     }
-    let wanted = Registered {
-        next: parse_accelerator(next)?,
-        pause: parse_accelerator(pause)?,
-    };
-    if wanted.next.is_some() && wanted.next == wanted.pause {
-        return Err("Next and Pause cannot use the same shortcut".into());
-    }
+    let wanted = wanted_result?;
+    // Publish the wanted mapping BEFORE the orphan retry's OS
+    // registrations below (and before the release loop): a press
+    // delivered during the swap is then either ignored (still physically
+    // on the old shortcut) or routed to the new action, never misrouted
+    // through the stale mapping — registering a wanted orphan while
+    // `REGISTERED` still held the previous mapping routed its presses by
+    // the previous slot (e.g. Pause for a shortcut wanted as Next). The
+    // assignment itself holds `REGISTERED` only momentarily, never
+    // across a plugin call (see the lock invariant on `REGISTERED`).
+    *REGISTERED.lock() = wanted.clone();
     // Retry orphans against the wanted set: a not-registered one that is wanted
     // again is registered now (and recorded in `already_registered` so the
     // commit loop below does not register it twice — the failed-restore slot
@@ -1079,11 +1117,8 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
         }
         *orphans = kept;
     }
-    let previous = REGISTERED.lock().clone();
-    // Publish the wanted mapping first: a press delivered during the swap is then either
-    // ignored (still physically on the old shortcut) or routed to the new action, never
-    // misrouted through the stale mapping.
-    *REGISTERED.lock() = wanted.clone();
+    // (`previous` was snapshotted and the wanted mapping published above,
+    // before this orphan retry's OS registrations.)
     // An empty target is a force-unregister (updater shutdown, or the user disabling
     // both hotkeys): it must clear tracking even when a previous shortcut refuses to
     // unregister, instead of aborting back to the very hotkeys being removed. Failures
@@ -1100,6 +1135,13 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
         }
         if unregister(shortcut) {
             released.push(shortcut);
+            // A previous-tracked orphan the swap-start retry deliberately
+            // skipped (see above) is resolved by this release: it is
+            // unregistered now, so its still-registered orphan entry is
+            // spent instead of lingering for the next swap.
+            ORPHANED
+                .lock()
+                .retain(|o| !(o.shortcut == shortcut && o.kind == OrphanKind::StillRegistered));
         } else if target_empty {
             tracing::warn!(
                 "hotkey {shortcut:?} could not be unregistered on the force-clear path; \

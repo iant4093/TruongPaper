@@ -511,6 +511,16 @@ describe('Main studio window', () => {
         const seededMonitors = await invoke<Array<{ monitorId: string; userPaused: boolean }>>('monitors_list');
         expect(seededMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(false);
       });
+      // Round-39 #9: seed DISPLAY-1 UNPAUSED backend-side too, verified
+      // landed BEFORE the Pause click — the backend-paused pin after the
+      // click is only meaningful against a verified-unpaused DISPLAY-1
+      // baseline (a leaked paused flag from an earlier test would make
+      // the pin pass without the click doing anything).
+      await act(async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-1'); });
+      await vi.waitFor(async () => {
+        const seededMonitors = await invoke<Array<{ monitorId: string; userPaused: boolean }>>('monitors_list');
+        expect(seededMonitors.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused).toBe(false);
+      });
       // Drive Studio's own Pause button while BOTH windows are mounted: it
       // must reach the backend (playback_set_paused) — proven by the
       // backend monitor list flipping to paused (only that invoke changes
@@ -695,9 +705,15 @@ describe('Main studio window', () => {
     await act(async () => {
       await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'photo_api' });
     });
+    // Round-39 #8: the LOCAL landed photo is waited for INSIDE the same
+    // waitFor (like the rotate twin above) — the backend kind can flip
+    // before the local photoStatus landing, and the capture below would
+    // race it (truthy-assert outside the wait flakily fails or, worse,
+    // captures a stale pre-seed photo id).
     await vi.waitFor(async () => {
       const backendMonitors = await invoke<Array<{ monitorId: string; activeSource: { kind: string } }>>('monitors_list');
       expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource.kind).toBe('photo_api');
+      expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']).toBeTruthy();
     });
     const seededDisplay2 = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2'];
     expect(seededDisplay2).toBeTruthy();
@@ -901,7 +917,11 @@ describe('Tray popover', () => {
       expect(trayUi.queryByText('Lo-fi Train Window')).toBeNull();
       expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy();
     } finally {
-      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+      // Round-39 #10: restore via the independent-ops helper — a throwing
+      // restore must never mask the original failure.
+      await restoreEachInOwnTry([
+        async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); },
+      ]);
     }
   });
 
@@ -950,6 +970,13 @@ describe('Tray popover', () => {
       // backend is on photos (proven by a direct monitors_list read).
       // Only the catch's refreshLive re-read can then see photo_api:
       // deleting it surfaces the error and fails this leg.
+      // Round-39 #7: the stub RECORDS its observations and the asserts run
+      // AFTER the click settles — an expect INSIDE the stub throws into
+      // the apply path, where the tray's catch would swallow it as the
+      // apply failure itself and mask a broken precondition (backend not
+      // landed / local not stale) behind a passing-looking leg.
+      let observedBackendKindAtThrow: string | null = null;
+      let observedLocalSourceAtThrow: unknown = null;
       await act(async () => {
         useAppStore.setState({
           applyMonitorSource: async (monitorId, source) => {
@@ -959,28 +986,40 @@ describe('Tray popover', () => {
             // landed on photos.
             await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
             const backendMonitors = await invoke<Array<{ monitorId: string; activeSource: { kind: string } }>>('monitors_list');
-            expect(backendMonitors.find((m) => m.monitorId === monitorId)?.activeSource.kind).toBe('photo_api');
+            observedBackendKindAtThrow = backendMonitors.find((m) => m.monitorId === monitorId)?.activeSource.kind ?? null;
             useAppStore.setState((s) => ({
               monitors: s.monitors.map((m) => (m.monitorId === monitorId
                 ? { ...m, activeSource: { kind: 'workshop', wallpaperId: lofiId } as never }
                 : m)),
             }));
             // At throw time: local stale (workshop), backend landed (photo_api).
-            expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: lofiId });
+            observedLocalSourceAtThrow = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? null;
             throw new Error('apply landed but follow-up failed');
           },
         });
       });
       await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Use photos' })); });
       await vi.waitFor(() => expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy());
+      // The recorded preconditions, asserted only now that the swallowed-
+      // throw path has fully settled: backend HAD landed on photos while
+      // local state was stale-workshop at throw time — without both, the
+      // no-error assert below cannot prove the catch re-read (the real
+      // apply's own local landing would already look landed).
+      expect(observedBackendKindAtThrow).toBe('photo_api');
+      expect(observedLocalSourceAtThrow).toEqual({ kind: 'workshop', wallpaperId: lofiId });
       expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'photo_api' });
       expect(trayUi.queryByText(/apply landed but follow-up failed/)).toBeNull();
       expect(trayUi.queryByText('Lo-fi Train Window')).toBeNull();
     } finally {
       // Round-34: the stub restore is a store setState inside a mounted
       // tree's finally — wrap it in act() like every other setState here.
-      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
-      await act(async () => { await realApply('DISPLAY-1', before); });
+      // Round-39 #10: each restore runs in its OWN try via the helper —
+      // a throwing stub-restore must neither skip the re-apply nor mask
+      // the original failure (the helper wraps each op in act).
+      await restoreEachInOwnTry([
+        async () => { useAppStore.setState({ applyMonitorSource: realApply }); },
+        async () => { await realApply('DISPLAY-1', before); },
+      ]);
     }
   });
 });

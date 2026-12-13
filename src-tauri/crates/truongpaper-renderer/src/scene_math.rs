@@ -8,7 +8,7 @@
 //!   remaining anchors follow the same sign pattern).
 //! - Camera parallax: eye offset `(g_PointerPosition - 0.5) * amount * influence`.
 
-use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
+use glam::{DMat4, EulerRot, Mat4, Quat, Vec2, Vec3};
 
 /// Default `scene.general.orthogonalprojection` when absent.
 pub const DEFAULT_SCENE_SIZE: Vec2 = Vec2::new(1920.0, 1080.0);
@@ -193,6 +193,35 @@ pub fn build_pass_matrices(
     // that re-checked finiteness afterwards). Identity is the finite fallback.
     let finite_inverse = |m: &Mat4| {
         let inv = m.inverse();
+        // Fast path: a finite inverse with a nonzero entry. The f32
+        // inverse of an overflow-scale matrix (entries near f32::MAX)
+        // instead came back as an all-zero finite matrix — its f32
+        // determinant overflowed to infinity, so every cofactor/det
+        // quotient rounded to 0 — which the old finite check passed
+        // through as a bogus zero inverse. An all-zero inverse on a
+        // nonzero-determinant matrix falls through to the f64 path.
+        if inv.is_finite() && inv.to_cols_array().iter().any(|v| *v != 0.0) {
+            return inv;
+        }
+        // f64 det guard + scaled-inverse computation: recompute in f64,
+        // where the determinant of even an f32::MAX-entry matrix
+        // (~1e153) stays finite and the cofactors cannot overflow the
+        // quotient. A zero/non-finite f64 determinant is genuinely
+        // singular for our purposes and keeps the identity fallback.
+        let m64 = DMat4::from_cols_array(&m.to_cols_array().map(|v| v as f64));
+        let det64 = m64.determinant();
+        if !det64.is_finite() || det64 == 0.0 {
+            return Mat4::IDENTITY;
+        }
+        let inv64 = m64.inverse();
+        if !inv64.is_finite() {
+            return Mat4::IDENTITY;
+        }
+        let mut out = [0.0f32; 16];
+        for (i, v) in inv64.to_cols_array().iter().enumerate() {
+            out[i] = v.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+        }
+        let inv = Mat4::from_cols_array(&out);
         if inv.is_finite() {
             inv
         } else {

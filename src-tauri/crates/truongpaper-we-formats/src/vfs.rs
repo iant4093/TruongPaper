@@ -692,14 +692,39 @@ fn compat_fold_str(c: char) -> Option<String> {
 /// super/subscript digits, dot-like full stops, small presentation
 /// forms, Zs spaces, and one-char compatibility letters/digits) plus the
 /// multi-char expansions of [`compat_fold_str`] and the extra whitespace
-/// folds (VT/FF/NEL/U+2028/U+2029/U+FEFF → space).
+/// folds (VT/FF/NEL/U+2028/U+2029 → space; U+FEFF deletes like the other
+/// Default_Ignorable code points below, so an internal FEFF cannot keep a
+/// reserved name or DOS stem from folding to itself).
 /// Public so other crates (the renderer's reserved-name predicate) can
 /// share exactly this fold instead of drifting.
+/// Strip `i`/`I` + U+0307 (combining dot above) sequences until none
+/// remain. A single `str::replace` pass is NOT enough: on stacked dots
+/// (`i` + U+0307 × N) one pass removes only the first dot (the match
+/// consumes the `i` and one dot, leaving `i` + N-1 dots as residue), so
+/// `i\u{0307}\u{0307}` survived as a dotted-i spelling. Each pass
+/// removes at least one dot per run, and a run can be at most the input
+/// length, so looping to a fixed point within `chars + 1` passes is
+/// both terminating and complete.
+fn strip_combining_dot_above(s: &str) -> String {
+    if !s.contains('\u{0307}') {
+        return s.to_string();
+    }
+    let mut cur = s.to_string();
+    for _ in 0..=s.chars().count() {
+        let next = cur.replace("i\u{0307}", "i").replace("I\u{0307}", "i");
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
 pub fn fold_str(s: &str) -> String {
     // Decomposed dotted capital I (`i` + U+0307 combining dot above, the
     // canonical decomposition of `İ`) folds to plain `i` before the
     // per-char mapping, which cannot see the sequence.
-    let decomp = s.replace("i\u{0307}", "i").replace("I\u{0307}", "i");
+    let decomp = strip_combining_dot_above(s);
     let folded: String = decomp
         .chars()
         .flat_map(|c| match c {
@@ -807,7 +832,8 @@ pub fn fold_str(s: &str) -> String {
             // 17B4, 17B5) and the shorthand/musical format controls
             // (1BCA0–1BCA3, 1D173–1D17A) are Default_Ignorable too and
             // delete the same way.
-            '\u{00AD}'
+            '\u{FEFF}'
+            | '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'
             | '\u{115F}'
@@ -833,7 +859,10 @@ pub fn fold_str(s: &str) -> String {
             // space) fold to a plain space for the trailing/leading-junk
             // checks that follow — plus the other Unicode whitespace the
             // DOS/Windows layers trim: VT, FF, NEL, line/paragraph
-            // separators U+2028/U+2029 and the BOM U+FEFF.
+            // separators U+2028/U+2029. (U+FEFF is NOT here: it deletes
+            // with the Default_Ignorable arm above, not a space — a
+            // space would split `__vi<FEFF>deo…`/`C<FEFF>OM1` so the
+            // reserved/DOS folds below never see the joined name.)
             '\u{00A0}'
             | '\u{1680}'
             | '\u{2000}'..='\u{200A}'
@@ -848,8 +877,7 @@ pub fn fold_str(s: &str) -> String {
             | '\u{000C}'
             | '\u{0085}'
             | '\u{2028}'
-            | '\u{2029}'
-            | '\u{FEFF}' => ' '.to_lowercase().collect::<Vec<_>>(),
+            | '\u{2029}' => ' '.to_lowercase().collect::<Vec<_>>(),
             _ if compat_fold_str(c).is_some() => compat_fold_str(c)
                 .unwrap()
                 .to_lowercase()
@@ -862,7 +890,7 @@ pub fn fold_str(s: &str) -> String {
     // (Roman numeral Ⅰ, fullwidth Ｉ, dotless ı, …) followed by a combining
     // dot above is the decomposed dotted I just the same; the pre-fold
     // replace above only sees a literal source `i`/`I`.
-    folded.replace("i\u{0307}", "i").replace("I\u{0307}", "i")
+    strip_combining_dot_above(&folded)
 }
 
 /// Compatibility shim kept for existing callers (the renderer's
@@ -922,9 +950,15 @@ pub fn fold_dos_char(c: char) -> char {
         // (`to_uppercase` alone leaves `İ` unchanged), Kelvin sign → `K`.
         '\u{0130}' | '\u{0131}' => 'I',
         '\u{212A}' => 'K',
+        // U+FEFF: a Default_Ignorable that DELETES in `fold_str`
+        // above (never a space: an internal FEFF must not split a DOS
+        // stem). This per-char shim cannot delete a char, so it returns
+        // FEFF unchanged — the same treatment as every other
+        // Default_Ignorable here; the string fold is authoritative.
+        '\u{FEFF}' => '\u{FEFF}',
         // Unicode space separators (Zs incl. NBSP) fold to a plain space
         // so the trailing/leading-junk trims below see them — plus VT,
-        // FF, NEL, U+2028/U+2029 and U+FEFF, the other whitespace the
+        // FF, NEL and U+2028/U+2029, the other whitespace the
         // DOS layers trim.
         '\u{00A0}'
         | '\u{1680}'
@@ -940,8 +974,7 @@ pub fn fold_dos_char(c: char) -> char {
         | '\u{000C}'
         | '\u{0085}'
         | '\u{2028}'
-        | '\u{2029}'
-        | '\u{FEFF}' => ' ',
+        | '\u{2029}' => ' ',
         // Compatibility letters/digits that NFKC to one ASCII alnum
         // (`ᵥ`, `ₕ`, `ⓥ`, `①`, mathematical/squared/outlined forms,
         // letterlike singles, modifier capitals) fold the same way;
@@ -1480,7 +1513,7 @@ impl WeVirtualFileSystem {
             // `fold_dos_char` shim) so multi-char expansions apply here
             // too: `‥` is a `..` traversal segment, `…` trailing dots,
             // roman-numeral stems and circled tens fold whole.
-            let seg_decomp = seg.replace("i\u{0307}", "i").replace("I\u{0307}", "I");
+            let seg_decomp = strip_combining_dot_above(seg);
             let seg_folded: String = fold_str(&seg_decomp);
             // Dot-fold segments (`。`, `．`, `｡`, `․`, `.\u{200B}` —
             // segments that fold to a single `.`) are the same segment
@@ -1889,6 +1922,17 @@ mod tests {
             vfs.read_bytes("__vi\u{0307}deo_host__.html").unwrap(),
             builtin
         );
+        // Stacked dots and an internal FEFF fold to the same reserved
+        // name (FEFF deletes, stacked U+0307 strips to a fixed point).
+        assert_eq!(
+            vfs.read_bytes("__vi\u{0307}\u{0307}deo_host__.html")
+                .unwrap(),
+            builtin
+        );
+        assert_eq!(
+            vfs.read_bytes("__vi\u{FEFF}deo_host__.html").unwrap(),
+            builtin
+        );
         // Low-line skeletons (undertie / modifier low macron) fold to
         // `_` like FE4D, so these spellings shadow to the builtin too.
         assert_eq!(
@@ -1918,6 +1962,12 @@ mod tests {
         assert_eq!(fold_case("\u{2160}\u{0307}"), "i");
         assert_eq!(fold_case("\u{FF29}\u{0307}"), "i");
         assert_eq!(fold_case("\u{0131}\u{0307}"), "i");
+        // Stacked combining dots: a single replace pass left residue
+        // (`i` + dot consumed, remaining dots survived) — the strip
+        // loops to a fixed point at every site.
+        assert_eq!(fold_case("i\u{0307}\u{0307}\u{0307}"), "i");
+        assert_eq!(fold_case("I\u{0307}\u{0307}"), "i");
+        assert_eq!(fold_case("\u{2160}\u{0307}\u{0307}"), "i");
         // Reserved compare collapses ALL multi-dot leaders and literal
         // dot runs (`..`, `...`) to the single host dot.
         for p in [
@@ -2099,7 +2149,15 @@ mod tests {
         assert_eq!(fold_dos_char('\n'), ' ');
         assert_eq!(fold_dos_char('\r'), ' ');
         assert_eq!(fold_dos_char('\t'), ' ');
-        assert_eq!(fold_case("a\u{2028}b\u{000B}c\u{FEFF}d"), "a b c d");
+        // U+FEFF deletes (Default_Ignorable), it does not fold to a
+        // space: internal FEFF spellings join up instead of splitting.
+        assert_eq!(fold_case("a\u{2028}b\u{000B}c\u{FEFF}d"), "a b cd");
+        assert_eq!(
+            fold_str("__vi\u{FEFF}deo_host__.html"),
+            "__video_host__.html"
+        );
+        assert_eq!(fold_str("C\u{FEFF}OM1"), "com1");
+        assert_eq!(fold_dos_char('\u{FEFF}'), '\u{FEFF}');
         assert_eq!(fold_dos_char('\u{2028}'), ' ');
         assert_eq!(fold_dos_char('\u{1D400}'), 'a'); // 𝐀 via compat (DOS stem uppercases later)
                                                      // DOS stem forms: trailing space before the dot, console devices, and

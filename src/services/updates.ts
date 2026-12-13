@@ -54,12 +54,59 @@ function closeUpdate(u: Update): void {
 }
 const listeners = new Set<(u: AvailableUpdate | null) => void>();
 
+/** One guarded field read: a throwing getter, a revoked proxy, or a value
+ *  whose stringification throws degrades to the fallback instead of
+ *  escaping. Non-string primitives stringify (the shapes a test double or a
+ *  plugin version drift might hand back); nullish reads the fallback. */
+const stringField = (read: () => unknown, fallback: string | null): string | null => {
+  try {
+    const value = read();
+    if (typeof value === 'string') return value;
+    if (value === null || value === undefined) return fallback;
+    try { return String(value); } catch { return fallback; }
+  } catch { return fallback; }
+};
+
+/** Never throws: every field is read through `stringField`, so a poisoned
+ *  Update (throwing getters) summarizes to fallbacks instead of crashing
+ *  `availableUpdate()` — and poisoning `pending` with it is harmless. */
 const summarize = (u: Update): AvailableUpdate => ({
-  version: u.version,
-  currentVersion: u.currentVersion,
-  date: u.date ?? null,
-  notes: u.body ?? null,
+  version: stringField(() => u.version, '') ?? '',
+  currentVersion: stringField(() => u.currentVersion, '') ?? '',
+  date: stringField(() => u.date, null),
+  notes: stringField(() => u.body, null),
 });
+
+/** Guarded error text: `instanceof`/message/String reads are each isolated,
+ *  so a revoked proxy, a throwing `message` getter, a null-prototype throw,
+ *  or a throwing `toString` degrades to the fallback instead of masking the
+ *  original install error. */
+const safeErrorText = (error: unknown): string => {
+  try {
+    if (error instanceof Error) {
+      try {
+        const message: unknown = error.message;
+        if (typeof message === 'string' && message) return message;
+      } catch { /* fall through to String(error) */ }
+    }
+  } catch { return 'Unknown error'; }
+  try {
+    const text = String(error);
+    return text || 'Unknown error';
+  } catch { return 'Unknown error'; }
+};
+
+/** Sync-throw-safe invoke: a throwing `invoke` (not just a rejecting one)
+ *  degrades to `undefined` instead of escaping into the caller. */
+const safeInvoke = async (command: string): Promise<unknown> => {
+  try { return await invoke(command); } catch { return undefined; }
+};
+
+/** Sync-throw-safe dialog: whether `message()` throws synchronously or
+ *  rejects, the recovery path continues to its restart attempt. */
+const safeMessage = async (...args: Parameters<typeof message>): Promise<void> => {
+  try { await message(...args); } catch { /* the restart attempt still follows */ }
+};
 
 export const appVersion = () => getVersion();
 
@@ -91,7 +138,11 @@ async function checkWithDiagnosis(): Promise<Update | null> {
     try {
       return await check({ timeout: 20000 });
     } catch (e) {
-      const status = await invoke<string>('update_feed_status').catch(() => '');
+      // Guarded diagnosis: a sync-throwing `invoke` degrades to an empty
+      // status, and a non-string status stringifies under a guard — a
+      // throwing `toString` must never mask the original check error.
+      const rawStatus = await safeInvoke('update_feed_status');
+      const status = stringField(() => rawStatus, '') ?? '';
       if (status === 'feed_not_found') {
         throw new Error('No update feed is available yet. In-app updates start when a release is published.');
       }
@@ -118,6 +169,11 @@ export function checkForUpdate(): Promise<AvailableUpdate | null> {
       if (previous === resolved) pending = null;
       return availableUpdate();
     }
+    // Summarize BEFORE assigning `pending`: `pending` is only ever set once
+    // its summary succeeded, so even a hypothetically throwing summarize
+    // leaves the previous pending update (and its listeners' state) intact
+    // instead of poisoning every later `availableUpdate()`.
+    const info = resolved ? summarize(resolved) : null;
     pending = resolved;
     // Release the replaced Update instead of leaking its plugin resources. While an
     // install is running against it, defer the close until that install settles.
@@ -130,7 +186,6 @@ export function checkForUpdate(): Promise<AvailableUpdate | null> {
     // close is spent — keeping it would let the install's `finally`
     // close the now-pending update out from under the next install.
     if (pending) deferredClose.delete(pending);
-    const info = availableUpdate();
     notify(info);
     return info;
   })();
@@ -184,8 +239,28 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   // so the 20s check timeout would abort any real download — pass a minutes-scale
   // download timeout explicitly. The check keeps its own 20s.
   await update.download((event) => {
-    if (event.event === 'Started') total = event.data.contentLength ?? null;
-    else if (event.event === 'Progress') downloaded += event.data.chunkLength;
+    // Parse the event under a guard: a null/throwing `event`/`data` read
+    // (or a throwing `event` getter) skips the event instead of escaping
+    // into the plugin Channel and aborting the download. The chunk length
+    // is finite-or-0, so a NaN/Infinity/garbage chunk can never poison the
+    // accumulated total.
+    try {
+      if (!event || typeof event !== 'object') return;
+      const kind = event.event;
+      if (kind === 'Started') {
+        const data = event.data;
+        if (!data || typeof data !== 'object') return;
+        const contentLength: unknown = data.contentLength;
+        total = typeof contentLength === 'number' && Number.isFinite(contentLength) ? contentLength : null;
+      } else if (kind === 'Progress') {
+        const data = event.data;
+        if (!data || typeof data !== 'object') return;
+        const chunkLength: unknown = data.chunkLength;
+        downloaded += typeof chunkLength === 'number' && Number.isFinite(chunkLength) ? chunkLength : 0;
+      }
+    } catch {
+      return;
+    }
     // Guard like `notify()`: a throwing progress callback must never escape
     // into the plugin Channel (which would abort/reject every remaining chunk).
     try {
@@ -195,39 +270,54 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
     }
   }, { timeout: 30 * 60 * 1000 });
   // Detach the desktop wallpaper hosts before the installer replaces the executable.
-  await invoke('runtime_shutdown_for_update').catch(() => {});
+  await safeInvoke('runtime_shutdown_for_update');
   try {
     await update.install();
   } catch (error) {
-    const text = error instanceof Error ? error.message : String(error);
-    // macOS moved the old app away and could not put it back: there is nothing to relaunch,
-    // and the message says where the app was kept. The updater shutdown latch is already
-    // set, the scheduler stopped and the hosts torn down, so this process is wedged —
-    // it must EXIT (not linger with a retryable-looking install error): block retries,
-    // tell the user to quit and move the kept app back, then exit via the restart
-    // command (its relaunch attempt against the missing bundle exits the process;
-    // the user relaunches manually after restoring the bundle).
-    if (/restore the previous app/i.test(text)) {
+    // Recovery is fully guarded, in this order: the error text is computed
+    // guarded FIRST (a throwing message/toString/instanceof read degrades
+    // to a fallback instead of masking the install error), the
+    // restore-failure latch is set BEFORE any further throwing read, the
+    // dialog is attempted through a sync-throw-safe wrapper, and the
+    // restart invoke is attempted through another — so no sync throw in
+    // the first step can skip the restart, and the ORIGINAL install error
+    // is always what propagates.
+    const text = safeErrorText(error);
+    const restoreFailed = /restore the previous app/i.test(text);
+    if (restoreFailed) {
+      // macOS moved the old app away and could not put it back: there is nothing to relaunch,
+      // and the message says where the app was kept. The updater shutdown latch is already
+      // set, the scheduler stopped and the hosts torn down, so this process is wedged —
+      // it must EXIT (not linger with a retryable-looking install error): block retries,
+      // tell the user to quit and move the kept app back, then exit via the restart
+      // command (its relaunch attempt against the missing bundle exits the process;
+      // the user relaunches manually after restoring the bundle).
       installBlockedAfterRestoreFailure = true;
-      await message(`The update could not be installed: ${text}
+    }
+    try {
+      if (restoreFailed) {
+        await safeMessage(`The update could not be installed: ${text}
 
 TruongPaper will now quit. Move the kept app back to its original location (see above), then relaunch it — your wallpapers and settings are preserved in your library data folder.`, {
-        title: 'Update failed',
-        kind: 'error',
-      }).catch(() => {});
-      await invoke('restart_app_after_update').catch(() => {});
-      throw error;
-    }
-    // The wallpaper hosts are already shut down: say why, then restart so the desktop is not
-    // left without wallpapers (for example when the macOS admin prompt was cancelled).
-    // Relaunching exits this process, so the message has to come first.
-    await message(`The update could not be installed: ${text}
+          title: 'Update failed',
+          kind: 'error',
+        });
+      } else {
+        // The wallpaper hosts are already shut down: say why, then restart so the desktop is not
+        // left without wallpapers (for example when the macOS admin prompt was cancelled).
+        // Relaunching exits this process, so the message has to come first.
+        await safeMessage(`The update could not be installed: ${text}
 
 TruongPaper will restart so your wallpapers come back.`, {
-      title: 'Update failed',
-      kind: 'error',
-    }).catch(() => {});
-    await invoke('restart_app_after_update').catch(() => {});
+          title: 'Update failed',
+          kind: 'error',
+        });
+      }
+    } catch {
+      // `safeMessage` already swallows dialog failures; this belt keeps the
+      // restart attempt below unconditional even if that ever changes.
+    }
+    await safeInvoke('restart_app_after_update');
     throw error;
   }
   await invoke('restart_app_after_update');

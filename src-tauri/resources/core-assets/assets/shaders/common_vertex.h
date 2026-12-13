@@ -21,6 +21,25 @@ mat3 BuildTangentSpace(vec3 normal, vec3 tangent) {
     return mat3(t, b, n);
 }
 
+// Tangent-with-sign overload: `tangent.w` carries the handedness of
+// the authored frame (WE stores ±1 there): a negative w flips the
+// bitangent column so a mirrored tangent frame stays mirrored
+// (preserving the sign bitangent per WE).
+mat3 BuildTangentSpace(vec3 normal, vec4 tangent) {
+    mat3 basis = BuildTangentSpace(normal, tangent.xyz);
+    if (tangent.w < 0.0) {
+        basis[1] = -basis[1];
+    }
+    return basis;
+}
+
+// Model-space overload: the normal and tangent are first rotated by
+// the given basis (callers pass the model rotation), then built as
+// above with the tangent's sign bitangent preserved.
+mat3 BuildTangentSpace(mat3 model, vec3 normal, vec4 tangent) {
+    return BuildTangentSpace(model * normal, vec4(model * tangent.xyz, tangent.w));
+}
+
 // Full-basis overload: both authored axes are re-orthogonalised against
 // the normal and each other, keeping the authored bitangent's side
 // (a mirrored tangent frame flips the bitangent to match).

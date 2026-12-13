@@ -2887,8 +2887,41 @@ pub async fn steam_download_workshop_item(
             // new folder and the kept backup both go.
             cancel_watcher.abort();
             let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = std::fs::remove_dir_all(&rollback_dir);
+            // Bounded-retry removal of the refused copy (the checked
+            // rollback path's pattern): a single unchecked
+            // `remove_dir_all` left a momentarily locked folder in
+            // place, and the unconditional reapply below then put
+            // monitors back onto the refused copy — resurrecting the
+            // very folder the delete owns. The pending-delete tombstone
+            // (never cleared on this path) stays as the guard; when the
+            // copy still survives its retries, reapplies are withheld
+            // and the failure is logged loudly for the sweep/recovery.
+            let refused_removed = tokio::task::spawn_blocking(move || {
+                let mut removed = std::fs::symlink_metadata(&rollback_dir).is_err();
+                for attempt in 0..3 {
+                    if removed {
+                        break;
+                    }
+                    match std::fs::remove_dir_all(&rollback_dir) {
+                        Ok(()) => removed = true,
+                        Err(_) if std::fs::symlink_metadata(&rollback_dir).is_err() => {
+                            removed = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "removing the refused download folder {} failed \
+                                 (attempt {}): {err}",
+                                rollback_dir.display(),
+                                attempt + 1
+                            );
+                            if attempt < 2 {
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    50 * (attempt + 1),
+                                ));
+                            }
+                        }
+                    }
+                }
                 // Marker + siblings go only once the backup itself is
                 // gone: a failed removal retains the generation evidence
                 // for `recover_install_leftovers`.
@@ -2904,10 +2937,22 @@ pub async fn steam_download_workshop_item(
                         rollback_backup.display()
                     );
                 }
+                removed
             })
-            .await;
-            crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
-                .await;
+            .await
+            .unwrap_or(false);
+            if refused_removed {
+                crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                    .await;
+            } else {
+                tracing::error!(
+                    "download for {workshop_id} was refused (wallpaper being deleted) and \
+                     its folder at {} could not be removed; leaving the released monitors \
+                     on photos instead of reapplying onto the refused copy — the \
+                     pending-delete tombstone is retained for the sweep",
+                    out_dir.display()
+                );
+            }
             return Err(
                 "This wallpaper is being deleted; please try downloading it again in a moment"
                     .to_string(),
@@ -3477,6 +3522,25 @@ async fn save_signed_in_account(
             continue 'save;
         }
         state.steam.set_account_inner(Some(account))?;
+        // The account file is now authoritative: clear the legacy vault
+        // username so an account switch cannot leave the previous
+        // account's vault copy behind (it would resurrect as the
+        // signed-in name on a later launch once the file is cleared,
+        // and its token path would survive the switch). A clear failure
+        // is logged, not propagated — the file name above already wins
+        // every read; marking the legacy check done on success keeps a
+        // concurrent migration from writing the old name back.
+        match VAULT.put(SECRET_STEAM_USERNAME, None) {
+            Ok(()) => {
+                state.steam.legacy_checked.store(true, Ordering::SeqCst);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "signed in as '{account}' but clearing the legacy Steam username \
+                     from the vault failed: {err}"
+                );
+            }
+        }
         drop(write_guard);
         // A successful login is a live session again: clear any bootstrap-shutdown flag an
         // earlier sign-out abort left set (see `reset_shutdown`).

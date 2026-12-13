@@ -233,6 +233,253 @@ describe('PresetBar', () => {
     expect(appliedIds).toEqual(['p1', 'p1', 'p1']);
   });
 
+  it('round-39 #18a: same-preset rollback QUEUED-PICK operand isolated — queued Day pick fails target===failing; refocus keys ONLY off presetQueuedPickRef (trigger record cleared by an away focus+blur)', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+        { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    const appliedIds: string[] = [];
+    let dayCalls = 0;
+    let releaseNight!: () => void;
+    const nightGate = new Promise<void>((resolve) => { releaseNight = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        appliedIds.push(presetId);
+        if (presetId === 'p2') {
+          dayCalls += 1;
+          if (dayCalls === 2) throw new Error('day gone again');
+        }
+        if (presetId === 'p1') { await nightGate; throw new Error('night gone queued-leg'); }
+      }
+      return null;
+    });
+    const awayBtn = document.createElement('button');
+    awayBtn.textContent = 'away39a';
+    document.body.appendChild(awayBtn);
+    try {
+      render(<PresetBar wallpaperId="workshop:1" />);
+      const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+      const choose = async (name: RegExp) => {
+        fireEvent.click(combo());
+        await act(async () => { fireEvent.click(await screen.findByRole('option', { name })); });
+      };
+      // Day applies successfully: appliedId = p2 (the future rollback target).
+      await choose(/Day/);
+      await waitFor(() => expect(combo().textContent).toContain('Preset: Day'));
+      expect(appliedIds).toEqual(['p2']);
+      // Night starts and stays gated in flight…
+      await choose(/Night/);
+      await waitFor(() => expect(appliedIds).toEqual(['p2', 'p1']));
+      // …and Day is QUEUED behind it (applyPending > 0 at choice →
+      // presetQueuedPickRef set). Day's task has not invoked yet.
+      await choose(/Day/);
+      await waitFor(() => expect(combo().textContent).toContain('Preset: Day'));
+      expect(appliedIds).toEqual(['p2', 'p1']);
+      const triggerBefore = combo() as HTMLElement;
+      // OPERAND ISOLATION: move focus AWAY (clears presetTriggerFocusedRef
+      // via the outside-focusin handler) and blur to <body> (activeNow is
+      // no longer the trigger). The queued-pick record is the ONLY
+      // remaining triggerFocused operand at rollback time.
+      await act(async () => { awayBtn.focus(); });
+      expect(document.activeElement).toBe(awayBtn);
+      await act(async () => { awayBtn.blur(); });
+      expect(document.activeElement).toBe(document.body);
+      // Night's gated apply now FAILS — superseded by the queued Day
+      // pick, so it stays silent (no toast, no rollback, appliedId
+      // untouched). The queued Day apply then runs and FAILS with
+      // target (p2) === failing (p2): same-preset rollback.
+      releaseNight();
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+      expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message))
+        .toEqual(['Could not apply the preset: day gone again']);
+      expect(appliedIds).toEqual(['p2', 'p1', 'p2']);
+      await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+      const triggerAfter = combo() as HTMLElement;
+      expect(triggerAfter).not.toBe(triggerBefore);
+      // Refocused ONLY via the queued-pick operand (settle path wanted
+      // was cleared by the away focus; activeNow was <body>, not the
+      // trigger): deleting `|| presetQueuedPickRef` strands focus on
+      // <body> and fails here.
+      await waitFor(() => expect(document.activeElement).toBe(triggerAfter));
+    } finally {
+      awayBtn.remove();
+    }
+  });
+
+  it('round-39 #18b: same-preset rollback TRIGGER-FOCUSED operand isolated — record survives a blur-to-body during the disabled window, settle refocus blocked by away tracking', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+        { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    const appliedIds: string[] = [];
+    let nightCalls = 0;
+    let releaseFail!: () => void;
+    const failGate = new Promise<void>((resolve) => { releaseFail = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        appliedIds.push(presetId);
+        if (presetId === 'p1') {
+          nightCalls += 1;
+          if (nightCalls === 2) { await failGate; throw new Error('gone again isolated'); }
+        }
+      }
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    const choose = async (name: RegExp) => {
+      fireEvent.click(combo());
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name })); });
+    };
+    await choose(/Night/);
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
+    await choose(/Choose a preset/);
+    await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+    // Re-pick Night: choose() refocuses the trigger (the
+    // presetTriggerFocusedRef record sets) and the 2nd apply gates.
+    // This pick was NOT queued (applyPending was 0 at choice), so
+    // presetQueuedPickRef stays false — the trigger record is the only
+    // would-be operand besides activeNow.
+    await choose(/Night/);
+    await waitFor(() => expect(appliedIds).toEqual(['p1', 'p1']));
+    const triggerBefore = combo() as HTMLElement;
+    // Isolate: blur the trigger to <body> DURING the disabled window
+    // (the wrap's blur-capture early-returns while disabling, so the
+    // record survives) — activeNow is <body>, not the trigger, at
+    // rollback. A pointerdown away arms presetAwayRef, blocking the
+    // GENERIC settle refocus so only the rollback nonce effect (keyed
+    // off the trigger-focused record) can refocus.
+    await act(async () => { triggerBefore.blur(); });
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.pointerDown(document.body);
+    releaseFail();
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+    expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message))
+      .toEqual(['Could not apply the preset: gone again isolated']);
+    await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+    const triggerAfter = combo() as HTMLElement;
+    expect(triggerAfter).not.toBe(triggerBefore);
+    // Deleting `presetTriggerFocusedRef.current ||` from the rollback
+    // operand strands focus on <body> (settle path away-blocked,
+    // activeNow was body) and fails here.
+    await waitFor(() => expect(document.activeElement).toBe(triggerAfter));
+  });
+
+  it('round-39 #18c: same-preset rollback MOVED-AWAY negative — focus explicitly moved away during the flight: rollback remounts/clears but must NOT steal focus back', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+        { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    const appliedIds: string[] = [];
+    let nightCalls = 0;
+    let releaseFail!: () => void;
+    const failGate = new Promise<void>((resolve) => { releaseFail = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        appliedIds.push(presetId);
+        if (presetId === 'p1') {
+          nightCalls += 1;
+          if (nightCalls === 2) { await failGate; throw new Error('gone moved away'); }
+        }
+      }
+      return null;
+    });
+    const awayBtn = document.createElement('button');
+    awayBtn.textContent = 'away39c';
+    document.body.appendChild(awayBtn);
+    try {
+      render(<PresetBar wallpaperId="workshop:1" />);
+      const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+      const choose = async (name: RegExp) => {
+        fireEvent.click(combo());
+        await act(async () => { fireEvent.click(await screen.findByRole('option', { name })); });
+      };
+      await choose(/Night/);
+      await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
+      await choose(/Choose a preset/);
+      await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+      // Re-pick Night (gated failing 2nd apply): NOT queued (pending 0
+      // at choice), choose() refocuses the trigger — then focus is
+      // EXPLICITLY MOVED AWAY outside the bar (clears the trigger
+      // record) and blurred to <body>. No operand remains true.
+      await choose(/Night/);
+      await waitFor(() => expect(appliedIds).toEqual(['p1', 'p1']));
+      const triggerBefore = combo() as HTMLElement;
+      await act(async () => { awayBtn.focus(); });
+      expect(document.activeElement).toBe(awayBtn);
+      await act(async () => { awayBtn.blur(); });
+      expect(document.activeElement).toBe(document.body);
+      releaseFail();
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+      expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message))
+        .toEqual(['Could not apply the preset: gone moved away']);
+      // Same-preset rollback DID clear + remount…
+      await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+      const triggerAfter = combo() as HTMLElement;
+      expect(triggerAfter).not.toBe(triggerBefore);
+      await act(async () => {});
+      // …but must NOT steal focus: it stays on <body> where the user
+      // left it. An always-refocus rollback mutant lands on the new
+      // trigger and fails here.
+      expect(document.activeElement).toBe(document.body);
+      expect(document.activeElement).not.toBe(triggerAfter);
+    } finally {
+      awayBtn.remove();
+    }
+  });
+
+  it('round-39 #19: SUPERSEDED apply FAILS silently — no toast, no rollback over the newer selection; the newer pick then applies', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'pA', wallpaperId: 'workshop:1', name: 'Alpha', properties: {}, adjustments: {} } as never,
+        { presetId: 'pB', wallpaperId: 'workshop:1', name: 'Bravo', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+    const applied: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        applied.push(presetId);
+        if (presetId === 'pA') { await gateA; throw new Error('alpha gone superseded'); }
+      }
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    const choose = async (name: RegExp) => {
+      fireEvent.click(combo());
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name })); });
+    };
+    await choose(/Alpha/);
+    await waitFor(() => expect(applied).toEqual(['pA']));
+    // Bravo supersedes Alpha while Alpha's apply is still gated.
+    await choose(/Bravo/);
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Bravo'));
+    expect(applied).toEqual(['pA']); // Bravo queued, not yet invoked
+    // Alpha now FAILS — but it is superseded (seq moved): its catch must
+    // return silently. A missing seq guard would toast 'alpha gone' AND
+    // roll the selection back over Bravo.
+    releaseA();
+    await waitFor(() => expect(applied).toEqual(['pA', 'pB']));
+    await act(async () => {});
+    expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error')).toEqual([]);
+    // The newer selection stands (no rollback to Alpha/placeholder) and
+    // Bravo's apply landed as the current preset.
+    expect(combo().textContent).toContain('Preset: Bravo');
+    expect(combo().textContent).not.toContain('Alpha');
+  });
+
   it('A→B→C queue: B is selected-not-applied (seq-skipped), C fails → rollback to A (last actually applied)', async () => {
     useAppStore.setState({
       presetsByWallpaper: { 'workshop:1': [
@@ -350,6 +597,16 @@ describe('Playlist export', () => {
     expect(args.path).toBe('/tmp/playlists.json');
     const exported = JSON.parse(args.contents);
     expect(exported).toMatchObject({ format: 'truongpaper-playlists', playlists: [{ playlistId: 'pl1' }] });
+    // Round-39 #23: EXACT playlist contents pin — full rows (id/name/mode/
+    // interval + verbatim items), not just the id: a mode/interval/items
+    // mutation in the export file builder would pass the id-only match.
+    expect(exported.playlists).toEqual([
+      {
+        playlistId: 'pl1', name: 'Mix', mode: 'mixed', intervalSeconds: 60,
+        items: [{ kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: 'workshop:1' }],
+      },
+    ]);
+    expect(exported.version).toBe(1);
     expect(exported.presets).toEqual([referenced]);
     expect(exported.albumSlugs).toEqual(['cape-horn-11-7', 'bald-mountain-11-1']);
     // Round-31 #32: the success TOAST is asserted too — the invokes above
@@ -386,6 +643,63 @@ describe('Playlist export', () => {
     // The exporting flag never engaged (validation throws before it), so
     // the button is live for a corrected retry.
     expect((screen.getByRole('button', { name: /Save playlists to a file/ }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('round-39 #20: export invalid-slug NUMBERING counts entries (first invalid is #2, not #1/#3) and the label falls back to the raw slug when there is no displayName', async () => {
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: [playlist as never],
+      presetsByWallpaper: {},
+      savedAlbums: [
+        // Entry #1 is VALID — the refusal must name #2. A mutant numbering
+        // from 0, or naming the LAST invalid entry, fails these pins.
+        { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+        // Entry #2 (first invalid): NO displayName (empty string) → the
+        // label falls back to the rust-trimmed RAW slug.
+        { albumSlug: '  Bad Slug39!  ', displayName: '   ', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+        // Entry #3 (also invalid, never reached — the map throws at #2).
+        { albumSlug: 'Also Bad!', displayName: 'Third Bad39', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+      ],
+    });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+    const errorMessages = useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message);
+    expect(errorMessages).toHaveLength(1);
+    expect(errorMessages[0]).toContain('Album entry #2');
+    expect(errorMessages[0]).toContain('“Bad Slug39!”'); // slug fallback label (trimmed)
+    expect(errorMessages[0]).not.toContain('#3');
+    expect(errorMessages[0]).not.toContain('Third Bad39');
+    expect(errorMessages[0]).toContain('is invalid');
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
+  });
+
+  it('round-39 #20: export canonical-slug ACCEPTANCE twins — padded, UPPERCASE, and full-URL slug spellings all pass validity and export verbatim', async () => {
+    const paddedUpper = '  CAPE-HORN-11-7  ';
+    const urlSpelling = 'https://iantruongphotography.com/album/Bald-Mountain-11-1/';
+    const plain = 'seattle-street-night';
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: [playlist as never],
+      presetsByWallpaper: {},
+      savedAlbums: [
+        { albumSlug: paddedUpper, displayName: 'Padded Upper', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+        { albumSlug: urlSpelling, displayName: 'Url Spelling', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+        { albumSlug: plain, displayName: 'Plain', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+      ],
+    });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+    expect(call).toBeTruthy();
+    const exported = JSON.parse((call![1] as { contents: string }).contents);
+    // Canonical PARSE accepts all three spellings (padded/uppercase/URL);
+    // the exported slug list carries the RAW stored spellings verbatim.
+    expect(exported.albumSlugs).toEqual([paddedUpper, urlSpelling, plain]);
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'success' && t.message === 'Playlists saved to a file')).toBe(true));
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(false);
   });
 
   it('round-38 slice94 #4b: export preset matching TRIMS the workshop id — padded playlist item wallpaperId matches the exact presets key', async () => {

@@ -43,7 +43,7 @@ pub use particles::{
     ParticleRendererSpec, ParticleSpecError, ParticleSystemInstance, RopeParticleVertex,
     SingleParticle, SpriteParticleVertex,
 };
-pub use photo_overlay::{OverlayText, PhotoOverlay};
+pub use photo_overlay::{OverlayText, PhotoOverlay, OVERLAY_WGSL};
 pub use puppet::{
     parse_mdl_skeleton, parse_mdl_skeleton_or_rest, puppet_combos, PuppetAnimation,
     PuppetAnimationMode, PuppetAnimator, PuppetBone, PuppetDeformer, PuppetError, PuppetFrame,
@@ -63,9 +63,10 @@ pub use scene_math::{
     PassMatrices,
 };
 pub use scene_renderer::{
-    composition_capture_matrix, layer_local_projection, layer_quad_vertices, pack_uniform_block,
-    predecode_textures, texture_bind_group_layout_entries, FrameUniformInputs, LayerVertex,
-    PredecodedTextures, SceneRenderer, UniformValues,
+    blend_bounded_wgsl, composition_capture_matrix, layer_local_projection, layer_quad_vertices,
+    pack_uniform_block, predecode_textures, simple_layout_entries,
+    texture_bind_group_layout_entries, FrameUniformInputs, LayerVertex, PredecodedTextures,
+    SceneRenderer, UniformValues,
 };
 pub use shader_preprocessor::{
     apply_fragment_texcoord_compatibility, apply_linked_varying_compatibility, builtin_uniform,

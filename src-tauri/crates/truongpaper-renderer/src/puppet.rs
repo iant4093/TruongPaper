@@ -487,8 +487,15 @@ fn parse_mdla(
             // standard trailer that lands exactly on a plausible
             // empty/unknown-mode header is trusted as-is: resyncing
             // there skipped the middle clip to a later anchored one.
-            if standard.is_err() || !(exact_header(bytes, r.pos) || plausible_header(bytes, r.pos))
-            {
+            // Neighbour scoring routes through the resync memo (charged
+            // + cached): the direct `exact_header` form re-scored the
+            // ±1/±2 neighbours (and their peer penalties) unmemoized on
+            // every clip gate.
+            let exact_at_pos = {
+                let scored = resync_state.score(bytes, r.pos, true);
+                exact_header_with_score_memo(bytes, r.pos, scored, &mut resync_state)
+            };
+            if standard.is_err() || !(exact_at_pos || plausible_header(bytes, r.pos)) {
                 // Newer exports append extra per-clip blocks (e.g. float tracks); resync on the
                 // next valid clip header instead of trusting a fixed trailer size.
                 // Watermark-prune by scan start, then probe by start
@@ -689,9 +696,25 @@ fn header_mode_is_anchor(bytes: &[u8], pos: usize) -> bool {
             return None;
         }
         r.i32("unk").ok()?;
-        let name = r.cstr("name").ok()?;
-        if name.is_empty() {
-            r.cstr("name").ok()?;
+        // Bounded, copy-free name skip: the old `r.cstr` copied the
+        // whole name to a distant NUL per candidate (×10 neighbour
+        // scoring per exact-header check). The name's contents are
+        // irrelevant to the anchor verdict — only its terminator
+        // position (and emptiness, for the second read) matters — so
+        // the terminator is located by slice search with no copy,
+        // capped at the anchored generation horizon (~4108 bytes
+        // before an anchor; legit long names inside that horizon
+        // still anchor, names past it cannot be generated candidates).
+        let skip_name = |r: &mut Reader| -> Option<bool> {
+            let start = r.pos;
+            let limit = start.saturating_add(4097).min(bytes.len());
+            let rel = bytes.get(start..limit)?.iter().position(|&b| b == 0)?;
+            r.pos = start + rel + 1;
+            Some(rel == 0)
+        };
+        let name_empty = skip_name(&mut r)?;
+        if name_empty {
+            skip_name(&mut r)?;
         }
         // Bounded mode scan (anchors are ≤6 bytes; a mode that does
         // not terminate within 64 bytes can never anchor, and must not
@@ -1235,6 +1258,7 @@ fn exact_header_excluding(bytes: &[u8], pos: usize, exclude: usize) -> bool {
 /// parse): it scores at least the local threshold and no neighbouring
 /// shifted candidate outscores it. Used as the post-trailer gate — a merely
 /// plausible shifted parse must resync instead of being trusted.
+#[allow(dead_code)]
 fn exact_header(bytes: &[u8], pos: usize) -> bool {
     exact_header_with_score(bytes, pos, header_score(bytes, pos, true))
 }
@@ -1242,6 +1266,7 @@ fn exact_header(bytes: &[u8], pos: usize) -> bool {
 /// [`exact_header`] on a precomputed `header_score(bytes, pos, true)`:
 /// the streaming anchor scan scores each candidate once and reuses the
 /// score here instead of paying `exact_header`'s rescore per candidate.
+#[allow(dead_code)]
 fn exact_header_with_score(bytes: &[u8], pos: usize, scored: Option<i32>) -> bool {
     exact_header_with_score_inner(bytes, pos, scored, |nb| header_score(bytes, nb, true))
 }
@@ -1508,10 +1533,22 @@ const MAX_RESCAN_SCORE_WORK: u64 = 4_000_000;
 /// map. Searched anchor ranges are thus reused instead of re-scored
 /// per clip: a position scored by an earlier resync never rescans
 /// its cstrings again.
+/// Most scored positions the resync memo retains: past the cap the
+/// map is cleared (fail-soft — later candidates simply re-score)
+/// instead of growing without bound across a long parse (a crafted
+/// trailer-resync sequence scored millions of distinct positions,
+/// retaining 100 MiB+ of verdicts for the whole `parse_mdla`).
+const MAX_RESYNC_MEMO_ENTRIES: usize = 262_144;
+
 #[derive(Default)]
 struct ResyncMemo {
     scores: std::collections::HashMap<(usize, bool), Option<i32>>,
     work: u64,
+    /// Set when the periodic in-`score` budget check trips: new
+    /// candidates then fail fast (no verdict) instead of scoring on
+    /// past `MAX_RESCAN_SCORE_WORK` until the caller's next pre-scan
+    /// check. Cached verdicts remain readable.
+    over_budget: bool,
     certified_successors: Vec<(usize, usize)>,
 }
 
@@ -1520,9 +1557,22 @@ impl ResyncMemo {
         if let Some(s) = self.scores.get(&(pos, require_anchor)) {
             return *s;
         }
+        if self.over_budget {
+            return None;
+        }
         let s = header_score(bytes, pos, require_anchor);
+        if self.scores.len() >= MAX_RESYNC_MEMO_ENTRIES {
+            self.scores.clear();
+        }
         self.scores.insert((pos, require_anchor), s);
         self.work = self.work.saturating_add(1);
+        // Periodic budget check inside the scoring loop (every 4096
+        // new verdicts): a single long resync scan previously ran the
+        // whole 4 MiB window past the cap before the caller's pre-scan
+        // check ever re-read `work`.
+        if self.work % 4096 == 0 && self.work > MAX_RESCAN_SCORE_WORK {
+            self.over_budget = true;
+        }
         s
     }
 }

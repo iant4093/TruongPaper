@@ -70,6 +70,8 @@ impl AudioSpectrumFrame {
             && self.right_16.iter().all(|&v| v == 0.0)
             && self.left_32.iter().all(|&v| v == 0.0)
             && self.right_32.iter().all(|&v| v == 0.0)
+            && self.left_64.iter().all(|&v| v == 0.0)
+            && self.right_64.iter().all(|&v| v == 0.0)
     }
 }
 
@@ -852,6 +854,14 @@ mod tests {
         assert_eq!(frame.web_stereo_128.len(), 128);
         assert!(frame.web_stereo_128.iter().all(|&v| v == 0.0));
         assert!(frame.is_silent());
+        // The 64-band fields count too: a frame nonzero ONLY there (and
+        // nowhere else) is not silent.
+        let mut only64 = AudioSpectrumFrame::default();
+        only64.right_64[63] = 0.5;
+        assert!(!only64.is_silent());
+        let mut only64_left = AudioSpectrumFrame::default();
+        only64_left.left_64[0] = 0.5;
+        assert!(!only64_left.is_silent());
     }
 
     #[test]

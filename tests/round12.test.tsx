@@ -67,6 +67,30 @@ describe('download cancel', () => {
     expect(isCancelMessage('Download cancelled.')).toBe(true);
     expect(isCancelMessage('download cancelled by user')).toBe(true);
     expect(isCancelMessage('disk full')).toBe(false);
+    // Round-39 #22: `^`-ANCHOR negatives — the cancel phrase MID-string
+    // (or after leading whitespace) is NOT a cancel: only a message
+    // STARTING with it counts. An unanchored regex would pass every
+    // positive above yet misclassify these as cancellations.
+    expect(isCancelMessage('prefix Download cancelled.')).toBe(false);
+    expect(isCancelMessage(' Download cancelled.')).toBe(false);
+    expect(isCancelMessage(new Error('xx download cancelled by user'))).toBe(false);
+    expect(isCancelMessage('...download cancelled')).toBe(false);
+    // Message-variant positives on the same helper: case-insensitive,
+    // exact, and prefix-with-suffix forms.
+    expect(isCancelMessage('DOWNLOAD CANCELLED BY USER')).toBe(true);
+    expect(isCancelMessage('download cancelled')).toBe(true);
+    expect(isCancelMessage(new Error('Download cancelled: user aborted'))).toBe(true);
+    // Round-39 #22: the same variants through the ERROR-STATE helper
+    // (state 'error' + message): mid-string/leading-space negatives,
+    // case/suffix positives, and the no-message fallbacks.
+    expect(isCancelledDownload({ state: 'error', error: 'prefix Download cancelled.' })).toBe(false);
+    expect(isCancelledDownload({ state: 'error', error: ' Download cancelled.' })).toBe(false);
+    expect(isCancelledDownload({ state: 'error', error: 'DOWNLOAD CANCELLED' })).toBe(true);
+    expect(isCancelledDownload({ state: 'error', error: 'download cancelled by user' })).toBe(true);
+    expect(isCancelledDownload({ state: 'error', error: 'Download cancelled.' })).toBe(true);
+    expect(isCancelledDownload({ state: 'error', error: null })).toBe(false);
+    expect(isCancelledDownload({ state: 'error' })).toBe(false);
+    expect(isCancelledDownload({ state: 'cancelled', error: 'disk full' })).toBe(true);
   });
 
   it('keeps unread failures when a new download starts', () => {
@@ -364,7 +388,13 @@ describe('Escape layering', () => {
     const button = getByText('ok');
     expect(document.activeElement).toBe(button);
     button.blur();
+    expect(document.activeElement).toBe(document.body);
     rerender(<Modal onClose={() => {}} />);
+    // Round-39 #24: focus STAYS on <body> — the onClose identity change
+    // must not re-run the focus-in effect and yank focus back into the
+    // container (not merely "not the button": a container-refocus
+    // mutant landing on the dialog/button fails the body pin).
+    expect(document.activeElement).toBe(document.body);
     expect(document.activeElement).not.toBe(button);
   });
 });

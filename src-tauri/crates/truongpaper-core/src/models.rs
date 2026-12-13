@@ -23,8 +23,10 @@ pub fn clamp_max_cache_bytes(bytes: u64) -> u64 {
 /// Parses either `https://iantruongphotography.com/album/bald-mountain-11-1` or
 /// `bald-mountain-11-1` into a normalized (lower-case) album slug.
 ///
-/// Returns `None` when the input is empty or contains characters other than
-/// ASCII letters, digits and `-`.
+/// Returns `None` when the input is empty, contains characters other than
+/// ASCII letters, digits and `-`, has leading/trailing/consecutive
+/// hyphens, exceeds 256 characters, or carries extra path segments
+/// after the first `/album/` slug segment.
 pub fn parse_album_slug(input: &str) -> Option<String> {
     // Cut the query/fragment FIRST: a `/album/<other>` inside `?…`/`#…`
     // is not the path and must not override the real slug segment.
@@ -37,8 +39,17 @@ pub fn parse_album_slug(input: &str) -> Option<String> {
     if path.is_empty() {
         return None;
     }
-    let slug = if let Some(idx) = path.rfind("/album/") {
-        &path[idx + "/album/".len()..]
+    // The FIRST `/album/` segment names the slug: a later nested
+    // `/album/` segment (or any further path segment after the slug)
+    // overrides nothing — a slug followed by more path is not a slug
+    // URL at all and fails, instead of the last segment silently
+    // winning over the real one.
+    let slug = if let Some(idx) = path.find("/album/") {
+        let after = &path[idx + "/album/".len()..];
+        if after.contains('/') {
+            return None;
+        }
+        after
     } else if let Some(idx) = path.rfind('/') {
         &path[idx + 1..]
     } else {
@@ -51,11 +62,20 @@ pub fn parse_album_slug(input: &str) -> Option<String> {
     if slug.is_empty() || slug == "album" {
         return None;
     }
-    if slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        Some(slug)
-    } else {
-        None
+    // Bound and shape: at most 256 chars (the backup importer's slug cap,
+    // in characters — a valid slug is ASCII-only below, so chars == bytes),
+    // ASCII letters/digits/`-` only (mirroring the frontend parser), and
+    // no leading/trailing/consecutive hyphens (edge hyphens admit
+    // unbounded `-`-padded variants of one slug).
+    if slug.chars().count() > 256
+        || slug.starts_with('-')
+        || slug.ends_with('-')
+        || slug.contains("--")
+        || !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return None;
     }
+    Some(slug)
 }
 
 /// Photo orientation as stored in `photos_cache.orientation` / `photos_history.orientation`.
@@ -478,6 +498,23 @@ mod tests {
         assert_eq!(parse_album_slug(""), None);
         assert_eq!(parse_album_slug("bad slug!"), None);
         assert_eq!(parse_album_slug("x'; DROP TABLE photos_cache;--"), None);
+        // The first `/album/` segment wins; a nested second segment (or
+        // any extra trailing segment) is not a slug URL.
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album/real/album/other"),
+            None
+        );
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album/real/extra"),
+            None
+        );
+        // Edge/consecutive hyphens, underscores and overlong slugs fail.
+        assert_eq!(parse_album_slug("-leading"), None);
+        assert_eq!(parse_album_slug("trailing-"), None);
+        assert_eq!(parse_album_slug("double--hyphen"), None);
+        assert_eq!(parse_album_slug("under_score"), None);
+        assert_eq!(parse_album_slug(&"a".repeat(257)), None);
+        assert_eq!(parse_album_slug(&"a".repeat(256)), Some("a".repeat(256)));
     }
 
     #[test]

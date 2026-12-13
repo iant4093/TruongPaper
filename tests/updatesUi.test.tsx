@@ -151,6 +151,60 @@ describe('SettingsView updates (round-37 #14)', () => {
     expect(statusText()).toBe('Downloading update…');
   });
 
+  it('round-39 #16: stale check settling while a NEWER check is in flight must not clear the newer checking flag', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    // Check #1 gated (stale-to-be), check #2 gated (the newer in-flight
+    // check): hand out gates per call order.
+    let releaseFirst!: (found: unknown) => void;
+    const firstGate = new Promise<unknown>((resolve) => { releaseFirst = resolve; });
+    let releaseSecond!: (found: unknown) => void;
+    const secondGate = new Promise<unknown>((resolve) => { releaseSecond = resolve; });
+    let checkCalls = 0;
+    checkMock.mockImplementation(() => {
+      checkCalls += 1;
+      return checkCalls === 1 ? firstGate : secondGate;
+    });
+    installMock.mockResolvedValue(undefined);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ });
+    // Check #1 starts (seq 1, checking on), then an install starts in the
+    // same batch (seq bumps to 2, checking cleared by the install) and
+    // settles — the only window where a second check can start while
+    // check #1 is still in flight.
+    await act(async () => {
+      fireEvent.click(checkBtn());
+      fireEvent.click(installBtn());
+    });
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    expect(installMock).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect((checkBtn() as HTMLButtonElement).disabled).toBe(false));
+    expect(getSettingsBusyState().checking).toBe(false);
+    // NEWER check #2 starts (seq 3): checking flips back ON.
+    await act(async () => { fireEvent.click(checkBtn()); });
+    expect(checkMock).toHaveBeenCalledTimes(2);
+    expect(checkBtn().textContent).toContain('Checking…');
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(true);
+    expect(getSettingsBusyState().checking).toBe(true);
+    expect(statusText()).toBe('');
+    // STALE check #1 now resolves with a DISTINCT result: discarded
+    // wholesale — and its finally must NOT clear check #2's checking
+    // flag (an unguarded finally would flip checking false here, under
+    // the still-pending newer check).
+    await act(async () => { releaseFirst({ version: '8.8.8', currentVersion: '1.0.0', date: null, notes: null }); });
+    await act(async () => {});
+    expect(getSettingsBusyState().checking).toBe(true);
+    expect(checkBtn().textContent).toContain('Checking…');
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(true);
+    expect(statusText()).toBe('');
+    expect(statusText()).not.toContain('8.8.8');
+    // The newer check settles: ITS result publishes, checking clears.
+    await act(async () => { releaseSecond(null); });
+    await vi.waitFor(() => expect(statusText()).toBe('You are on the latest version'));
+    expect(getSettingsBusyState().checking).toBe(false);
+    expect(checkBtn().textContent).toContain('Check for Updates');
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('backup-busy disables Check + Install (import and export holds): clicks refused, no check/install calls, re-enabled on clear', async () => {
     availableMock.mockReturnValue(FAKE_UPDATE);
     checkMock.mockResolvedValue(null);

@@ -2605,6 +2605,9 @@ mod platform {
                 .chain(std::iter::once(0))
                 .collect();
             let mut devmode = DEVMODEW::default();
+            // `EnumDisplaySettingsW` requires `dmSize` set to the struct size
+            // before the call; a zeroed `dmSize` can fail the query outright.
+            devmode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
             // SAFETY: `wide` is a NUL-terminated GDI device name from `enumerate_monitors_win32`
             // and `devmode` is a valid output struct.
             let ok = unsafe {
@@ -2615,6 +2618,9 @@ mod platform {
                 )
             }
             .as_bool();
+            // A zero frequency is "unknown", never a real rate: fall back to
+            // `None` (the caller's default frame interval) instead of
+            // reporting an absurd 0 Hz.
             (ok && devmode.dmDisplayFrequency > 0).then_some(f64::from(devmode.dmDisplayFrequency))
         }
     }
@@ -3890,6 +3896,35 @@ enum Content {
     Scene(Box<SceneState>),
 }
 
+/// Whether the installed scene's layout size (`installed_scene_size`, the
+/// concrete size its load ran against) no longer matches the size the
+/// current span/config requires: the installed scene was laid out for the
+/// wrong canvas and must be reloaded, however the *synced* span record
+/// reads. Pure; unit tested.
+fn installed_scene_is_stale(installed: Option<[f32; 2]>, desired: [f32; 2]) -> bool {
+    installed != Some(desired)
+}
+
+/// Whether an in-flight (`awaiting_*`) or ready scene load already targets
+/// `desired` for `generation`, so a sync pass must preserve it instead of
+/// clearing the await / discarding the ready result and submitting a
+/// duplicate. A ready result at any other size or generation does not
+/// count (`finish_scene` would discard it); no ready result yet (still on
+/// the worker) counts on the await markers alone. Pure; unit tested.
+fn scene_load_preservable(
+    awaiting_generation: Option<u64>,
+    awaiting_size: Option<[f32; 2]>,
+    ready: Option<(u64, [f32; 2])>,
+    generation: u64,
+    desired: [f32; 2],
+) -> bool {
+    awaiting_generation == Some(generation)
+        && awaiting_size == Some(desired)
+        && ready.is_none_or(|(ready_generation, ready_size)| {
+            ready_generation == generation && ready_size == desired
+        })
+}
+
 struct MonitorRenderer {
     monitor_id: String,
     surface: wgpu::Surface<'static>,
@@ -3910,6 +3945,16 @@ struct MonitorRenderer {
     /// canvas), and a content kept at the pre-span cap would stay decoded
     /// blurry, so `sync_content` resubmits when it changes too.
     synced_photo_cap: Option<(u32, u32)>,
+    /// The concrete monitor size the *installed* scene (`content`) was laid
+    /// out at (its `SceneDone::monitor_size`): the span canvas while spanned,
+    /// else the display's own size. Tracked separately from
+    /// `synced_span_size`, which is recorded at *submit* time: a sync pass
+    /// that records the new span size and then keeps the old scene (see the
+    /// keep path in `sync_content`) must not strand that old-canvas scene —
+    /// with only the synced record, every later pass reads as a keep. The
+    /// keep/resubmit decision keys on this installed size instead. `None`
+    /// when no scene is installed.
+    installed_scene_size: Option<[f32; 2]>,
     content: Content,
     from: Option<LayerTexture>,
     to: Option<LayerTexture>,
@@ -3971,6 +4016,11 @@ struct Carry {
     /// not read as a keep at a size/cap the content was never submitted at.
     synced_span_size: Option<[f32; 2]>,
     synced_photo_cap: Option<(u32, u32)>,
+    /// The installed scene's layout size, carried with the content it
+    /// describes (see `MonitorRenderer::installed_scene_size`): dropping it
+    /// across a rebuild would read every kept scene as stale (a needless
+    /// reload), and inventing the synced size would re-strand a stale one.
+    installed_scene_size: Option<[f32; 2]>,
     content: Content,
     from: Option<LayerTexture>,
     to: Option<LayerTexture>,
@@ -4103,6 +4153,7 @@ impl MonitorRenderer {
             generation: None,
             synced_span_size: None,
             synced_photo_cap: None,
+            installed_scene_size: None,
             content: Content::None,
             from: None,
             to: None,
@@ -4135,6 +4186,7 @@ impl MonitorRenderer {
             generation,
             synced_span_size,
             synced_photo_cap,
+            installed_scene_size,
             content,
             from,
             to,
@@ -4156,6 +4208,7 @@ impl MonitorRenderer {
             generation,
             synced_span_size,
             synced_photo_cap,
+            installed_scene_size,
             content,
             from,
             to,
@@ -4178,6 +4231,7 @@ impl MonitorRenderer {
         self.generation = carry.generation;
         self.synced_span_size = carry.synced_span_size;
         self.synced_photo_cap = carry.synced_photo_cap;
+        self.installed_scene_size = carry.installed_scene_size;
         self.content = carry.content;
         self.from = carry.from;
         self.to = carry.to;
@@ -4415,6 +4469,7 @@ impl MonitorRenderer {
             self.diag_clear = Some(old.wallpaper_id.clone());
         }
         self.content = Content::None;
+        self.installed_scene_size = None;
         self.load_failed = true;
         self.dirty = true;
         self.pending_error = Some(WallpaperErrorPayload {
@@ -4456,8 +4511,48 @@ impl MonitorRenderer {
         // generation assignment after that gate.
         let span_size_changed = self.synced_span_size != span_size;
         let cap_changed = self.synced_photo_cap != Some(max_display);
+        // The size a scene load for this pass must run against (the span
+        // canvas, else this display's own size), and whether the installed
+        // scene is stale against it. The installed size — not the synced
+        // record above, which is written at submit time — is the authority:
+        // a pass that recorded a new span size and then kept the old scene
+        // left `synced_span_size` already matching while the running copy
+        // still sits on the old canvas, so the plain keep check below
+        // would strand it forever.
+        let desired_scene_size = match rt.map(|r| &r.active) {
+            Some(ActiveRuntime::Scene(_)) => Some(span_size.unwrap_or_else(|| {
+                scene_monitor_size(self.config.width, self.config.height, self.scale_factor)
+            })),
+            _ => None,
+        };
+        let installed_scene_stale = desired_scene_size.is_some_and(|desired| {
+            matches!(&self.content, Content::Scene(scene)
+                if rt.is_some_and(|r| matches!(&r.active, ActiveRuntime::Scene(desc) if same_scene(&scene.desc, desc))))
+                && installed_scene_is_stale(self.installed_scene_size, desired)
+        });
         if self.generation == Some(generation) && !span_size_changed && !cap_changed {
-            return;
+            if !installed_scene_stale {
+                return;
+            }
+            // Installed scene is on the wrong canvas: returning here would
+            // strand it, but a correct in-flight/ready resubmit must be
+            // preserved for `finish_scene` (same pass) to install — only
+            // fall through (to resubmit) when none exists.
+            let ready_info = self
+                .ready_scene
+                .as_ref()
+                .map(|done| (done.generation, done.monitor_size));
+            if desired_scene_size.is_some_and(|desired| {
+                scene_load_preservable(
+                    self.awaiting_photo,
+                    self.awaiting_scene_size,
+                    ready_info,
+                    generation,
+                    desired,
+                )
+            }) {
+                return;
+            }
         }
         if let Some(ActiveRuntime::Webview {
             label,
@@ -4506,11 +4601,51 @@ impl MonitorRenderer {
         // previous attempt's failure.
         self.photo_retry_at = None;
         let active = rt.map(|r| r.active.clone()).unwrap_or_default();
-        self.awaiting_photo = None;
-        self.awaiting_scene_size = None;
-        self.awaiting_photo_cap = None;
-        if let Some(stale) = self.ready_scene.take() {
-            discard(stale);
+        // Decide the keep/resubmit and in-flight preservation *before*
+        // clearing the await markers: this entry used to clear
+        // `awaiting_*`/`ready_scene` unconditionally, so a pass triggered
+        // by a cap (or generation) change discarded the resubmit already
+        // in flight for the new canvas, and the same-scene keep path then
+        // kept the old-canvas scene with `synced_span_size` already
+        // recorded — stranding it permanently. A keep is only a keep when
+        // the installed scene's canvas still matches; a correct
+        // in-flight/ready resubmit (this generation, this size) is
+        // preserved through either a keep or a stale-canvas reload.
+        let keep_scene = matches!(&active, ActiveRuntime::Scene(desc)
+        if matches!(&self.content, Content::Scene(scene) if same_scene(&scene.desc, desc))
+            && !span_size_changed
+            && desired_scene_size.is_some_and(|desired| {
+                !installed_scene_is_stale(self.installed_scene_size, desired)
+            }));
+        let saved_awaiting_photo = self.awaiting_photo;
+        let saved_awaiting_scene_size = self.awaiting_scene_size;
+        let saved_awaiting_photo_cap = self.awaiting_photo_cap;
+        let saved_ready_scene = self.ready_scene.take();
+        let saved_ready_info = saved_ready_scene
+            .as_ref()
+            .map(|done| (done.generation, done.monitor_size));
+        let preserve_inflight_scene_load = matches!(active, ActiveRuntime::Scene(_))
+            && desired_scene_size.is_some_and(|desired| {
+                scene_load_preservable(
+                    saved_awaiting_photo,
+                    saved_awaiting_scene_size,
+                    saved_ready_info,
+                    generation,
+                    desired,
+                )
+            });
+        if preserve_inflight_scene_load {
+            self.awaiting_photo = saved_awaiting_photo;
+            self.awaiting_scene_size = saved_awaiting_scene_size;
+            self.awaiting_photo_cap = saved_awaiting_photo_cap;
+            self.ready_scene = saved_ready_scene;
+        } else {
+            self.awaiting_photo = None;
+            self.awaiting_scene_size = None;
+            self.awaiting_photo_cap = None;
+            if let Some(stale) = saved_ready_scene {
+                discard(stale);
+            }
         }
         scene_worker.note_generation(&self.monitor_id, generation);
         if matches!(self.content, Content::Scene(_)) && !matches!(active, ActiveRuntime::Scene(_)) {
@@ -4524,6 +4659,7 @@ impl MonitorRenderer {
                 // A Web/Video still is a real picture: fade from it instead of from black.
                 let was_preview = matches!(self.content, Content::WebviewPreview);
                 self.content = Content::Photo;
+                self.installed_scene_size = None;
                 if !was_photo {
                     self.from = None;
                     if !was_preview {
@@ -4562,8 +4698,14 @@ impl MonitorRenderer {
                 // is not a keep, though: the running copy was laid out for the
                 // old union canvas, so it must reload at the new one below
                 // (a cap-only change does not affect a scene and still keeps).
+                // `keep_scene` (computed before the entry clear) also
+                // requires the installed canvas to match, so a stale-canvas
+                // scene reloads even when the synced span record already
+                // reads current; its correct in-flight/ready resubmit, if
+                // any, was preserved above and is installed by
+                // `finish_scene` — never discard it here.
                 if let Content::Scene(scene) = &mut self.content {
-                    if same_scene(&scene.desc, &desc) && !span_size_changed {
+                    if keep_scene {
                         if scene.desc.user_properties_json != desc.user_properties_json {
                             // Fresh paused/owner first (the render loop
                             // re-syncs idempotently later in the pass): the
@@ -4590,6 +4732,15 @@ impl MonitorRenderer {
                         return;
                     }
                 }
+                if preserve_inflight_scene_load {
+                    // A resubmit for this generation at this canvas is
+                    // already in flight (or ready): its await markers and
+                    // ready result were preserved at entry above, and
+                    // `finish_scene` installs it this pass or when the
+                    // worker delivers. Submitting again would duplicate
+                    // the load; clearing would strand the installed scene.
+                    return;
+                }
                 if scene_blocked(&desc) {
                     self.fail_scene(device, rt, SCENE_BLOCKED_MESSAGE.into());
                     return;
@@ -4614,6 +4765,7 @@ impl MonitorRenderer {
                 ..
             } => {
                 self.content = Content::None;
+                self.installed_scene_size = None;
                 self.from = None;
                 self.to = None;
                 self.transition_started = None;
@@ -4635,6 +4787,7 @@ impl MonitorRenderer {
             }
             | ActiveRuntime::Application { .. } => {
                 self.content = Content::None;
+                self.installed_scene_size = None;
                 self.from = None;
                 self.to = None;
                 self.transition_started = None;
@@ -4694,6 +4847,7 @@ impl MonitorRenderer {
             self.content = Content::None;
             release_gpu_and_heap(device);
         }
+        let installed_size = done.monitor_size;
         let desc = done.desc;
         with_faults(|l| l.set_current(Some(&scene_key(&desc))));
         let loaded = done.result.and_then(|cpu| {
@@ -4722,6 +4876,10 @@ impl MonitorRenderer {
                     }
                 }
                 self.content = Content::Scene(Box::new(state));
+                // Record the canvas this scene was laid out at: the keep
+                // decision in `sync_content` keys on it, separately from
+                // the submit-time synced span record.
+                self.installed_scene_size = Some(installed_size);
                 // A successful install for the current generation (checked
                 // above) clears an earlier failure flag — e.g. the outgoing
                 // scene fault-blocked via `fail_scene` after this load was
@@ -4745,6 +4903,7 @@ impl MonitorRenderer {
                     self.diag_clear = Some(wallpaper_id);
                 }
                 self.content = Content::None;
+                self.installed_scene_size = None;
                 self.load_failed = true;
                 self.pending_error = Some(WallpaperErrorPayload {
                     monitor_id: self.monitor_id.clone(),
@@ -6932,6 +7091,66 @@ mod tests {
         assert_eq!(super::scene_monitor_size(3456, 2234, 2.0), [1728.0, 1117.0]);
         assert_eq!(super::scene_monitor_size(1920, 1080, 1.0), [1920.0, 1080.0]);
         assert_eq!(super::scene_monitor_size(1920, 1080, 0.0), [1920.0, 1080.0]);
+    }
+
+    #[test]
+    fn installed_scene_staleness_keys_on_the_installed_canvas() {
+        // No scene installed, or installed at another canvas: stale, even
+        // if the synced span record already matches the desired size.
+        assert!(super::installed_scene_is_stale(None, [1920.0, 1080.0]));
+        assert!(super::installed_scene_is_stale(
+            Some([3840.0, 1080.0]),
+            [1920.0, 1080.0]
+        ));
+        assert!(!super::installed_scene_is_stale(
+            Some([1920.0, 1080.0]),
+            [1920.0, 1080.0]
+        ));
+    }
+
+    #[test]
+    fn scene_load_preservable_requires_generation_and_size_match() {
+        let desired = [3840.0, 1080.0];
+        // In flight at this generation/size, nothing ready yet: preserve.
+        assert!(super::scene_load_preservable(
+            Some(7),
+            Some(desired),
+            None,
+            7,
+            desired
+        ));
+        // Ready at this generation/size: preserve.
+        assert!(super::scene_load_preservable(
+            Some(7),
+            Some(desired),
+            Some((7, desired)),
+            7,
+            desired
+        ));
+        // Wrong generation, wrong size, or a stale ready result: do not
+        // preserve (resubmit instead).
+        assert!(!super::scene_load_preservable(
+            Some(6),
+            Some(desired),
+            None,
+            7,
+            desired
+        ));
+        assert!(!super::scene_load_preservable(
+            Some(7),
+            Some([1920.0, 1080.0]),
+            None,
+            7,
+            desired
+        ));
+        assert!(!super::scene_load_preservable(
+            Some(7),
+            Some(desired),
+            Some((7, [1920.0, 1080.0])),
+            7,
+            desired
+        ));
+        assert!(!super::scene_load_preservable(None, None, None, 7, desired));
     }
 
     use super::*;

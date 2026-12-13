@@ -432,52 +432,58 @@ impl Timeline {
         // first playing sample after `play()` baselines at the set frame
         // instead of adding the delta since a pre-jump sample.
         s.last = f32::NAN;
-        let preserved_frame = s.frozen_frame;
-        let (frozen_secs, frozen_frame) = if self.fps.is_finite()
-            && self.fps > 0.0
-            && frame.is_finite()
-        {
-            // No one-year cap: frame/fps in f64, saturated to the f32 range.
-            // The exact integer index (when integral) is kept verbatim:
-            // the seconds roundtrip drifts off large frames.
-            let frame64 = (frame as f64).max(0.0);
-            (
-                Some(((frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64)) as f32),
-                exact_frame_index(frame64, f64::INFINITY),
-            )
-        } else if frame.is_finite() {
-            (Some(0.0), Some(0))
-        } else if s.frozen.is_some() {
-            // Non-finite frame: freeze at the currently shown/frozen frame
-            // (consistent with `pause()`'s fallback), not a reset to 0.
-            (s.frozen, preserved_frame)
-        } else if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0 {
-            // Never sampled and never frozen: leaving `frozen` unset made
-            // the next paused sample read frame 0 (midnight). Fall back
-            // to the current system wall clock exactly like `pause()`'s
-            // never-shown branch, so the invalid set holds *now*.
-            let len64 = self.length.max(f32::EPSILON) as f64;
-            let secs = system_time_of_day_seconds() as f64;
-            let frame64 = (secs / 86_400.0 * len64).clamp(0.0, len64);
-            (
-                Some(
-                    ((frame64 / self.fps as f64).clamp(0.0, len64 / self.fps as f64))
-                        .clamp(0.0, f32::MAX as f64) as f32,
-                ),
-                exact_frame_index(frame64, len64),
-            )
-        } else {
-            // Other modes freeze at the recorded offset like `pause()`
-            // (0 when never sampled), instead of leaving `frozen` unset
-            // for the next sample to read as frame 0 through a stale path.
-            let exact = if self.fps.is_finite() && self.fps > 0.0 {
-                preserved_frame
-                    .or_else(|| exact_frame_index(s.offset as f64 * self.fps as f64, f64::INFINITY))
+        let (frozen_secs, frozen_frame) =
+            if self.fps.is_finite() && self.fps > 0.0 && frame.is_finite() {
+                // No one-year cap: frame/fps in f64, saturated to the f32 range.
+                // The exact integer index (when integral) is kept verbatim:
+                // the seconds roundtrip drifts off large frames.
+                let frame64 = (frame as f64).max(0.0);
+                (
+                    Some(((frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64)) as f32),
+                    exact_frame_index(frame64, f64::INFINITY),
+                )
+            } else if frame.is_finite() {
+                (Some(0.0), Some(0))
+            } else if s.frozen.is_some() {
+                // Non-finite frame: freeze at the currently shown/frozen frame
+                // (consistent with `pause()`'s fallback), not a reset to 0.
+                // The stored exact frame index is cleared, not preserved:
+                // playing samples advance `frozen` seconds without
+                // refreshing it, so the preserved index was stale by
+                // however far playback had advanced since it was recorded.
+                // `pause()` recomputes the exact index from the frozen
+                // seconds on demand.
+                (s.frozen, None)
+            } else if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0
+            {
+                // Never sampled and never frozen: leaving `frozen` unset made
+                // the next paused sample read frame 0 (midnight). Fall back
+                // to the current system wall clock exactly like `pause()`'s
+                // never-shown branch, so the invalid set holds *now*.
+                let len64 = self.length.max(f32::EPSILON) as f64;
+                let secs = system_time_of_day_seconds() as f64;
+                let frame64 = (secs / 86_400.0 * len64).clamp(0.0, len64);
+                (
+                    Some(
+                        ((frame64 / self.fps as f64).clamp(0.0, len64 / self.fps as f64))
+                            .clamp(0.0, f32::MAX as f64) as f32,
+                    ),
+                    exact_frame_index(frame64, len64),
+                )
             } else {
-                None
+                // Other modes freeze at the recorded offset like `pause()`
+                // (0 when never sampled), instead of leaving `frozen` unset
+                // for the next sample to read as frame 0 through a stale path.
+                // Recomputed from the current offset seconds — never the
+                // preserved index, which playing samples may have left
+                // stale (see the non-finite branch above).
+                let exact = if self.fps.is_finite() && self.fps > 0.0 {
+                    exact_frame_index(s.offset as f64 * self.fps as f64, f64::INFINITY)
+                } else {
+                    None
+                };
+                (Some(s.offset), exact)
             };
-            (Some(s.offset), exact)
-        };
         s.frozen = frozen_secs;
         s.frozen_frame = frozen_frame;
         s.offset = s.frozen.unwrap_or(0.0);
@@ -682,7 +688,25 @@ impl Timeline {
                     }
                     TimelineMode::TimeOfDay => unreachable!(),
                 };
-                result.clamp(0.0, f32::MAX as f64) as f32
+                let result = result.clamp(0.0, f32::MAX as f64) as f32;
+                // Refresh the exact stored frame index on PLAYING
+                // samples (when the raw frame is integral): the index
+                // otherwise stayed at its last-pause value while
+                // playback advanced, so a later pause/set_frame froze
+                // at a stale frame instead of the shown one. The raw
+                // (pre-mode-mapping) frame is stored, matching
+                // `pause()`/`set_frame`, so large integral frames keep
+                // their exact index instead of the seconds roundtrip.
+                if state.playing {
+                    if let Some(fi) = exact_frame_index(f, f64::INFINITY) {
+                        let mut s = self.play_state.get();
+                        if s.playing {
+                            s.frozen_frame = Some(fi);
+                            self.play_state.set(s);
+                        }
+                    }
+                }
+                result
             }
         }
     }

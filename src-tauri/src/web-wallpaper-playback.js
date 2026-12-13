@@ -878,7 +878,15 @@
       trackedMedia.add(element);
       for (const event of ['pause', 'ended', 'emptied']) {
         element.addEventListener(event, (ev) => {
-          if (element.paused || element.ended) activeMedia.delete(element);
+          // Per-read guards (round-39): a throwing `paused` (or `ended`)
+          // getter must not skip the other read, the `activeMedia`
+          // cleanup, or the `emptied` leg below — unknown reads count as
+          // false for the delete, and the emptied clear still runs.
+          let pausedNow = false;
+          let endedNow = false;
+          try { pausedNow = element.paused; } catch {}
+          try { endedNow = element.ended; } catch {}
+          if (pausedNow || endedNow) activeMedia.delete(element);
           // A load()/src reset discards the deferred play: resume must
           // not replay the new resource as if it were playing. This is
           // unconditional (not paused-only): a post-thaw detached-resume
@@ -1582,9 +1590,19 @@
         }
         // A context created or resumed while paused must not sound: suspend it now (the
         // pause-time sweep over masterNodes only sees contexts that existed back then).
-        if (paused && context.state === 'running') {
-          addSuspendedContext(context);
-          callHostSuspend(context).catch(() => {});
+        // The `state` read is guarded (round-39): a throwing getter must
+        // not escape `connect` to the page after the native work above.
+        // Unknown state still attempts the (already guarded) host
+        // suspend — a running context mid-pause must not sound, and
+        // suspending a non-running one is a no-op — so the throw is
+        // treated as running for this attempt.
+        if (paused) {
+          let running;
+          try { running = context.state === 'running'; } catch { running = true; }
+          if (running) {
+            addSuspendedContext(context);
+            try { callHostSuspend(context).catch(() => {}); } catch {}
+          }
         }
         connect.call(this, master, ...ports);
         return destination;
@@ -1609,9 +1627,17 @@
         if (!new.target) throw new TypeError("AudioContext constructor requires 'new'");
         const ctx = Reflect.construct(Ctor, args, new.target);
         trackContext(ctx);
-        if (paused && ctx.state === 'running') {
-          addSuspendedContext(ctx);
-          callHostSuspend(ctx).catch(() => {});
+        // Guarded `state` read (round-39, twin of the connect wrap): a
+        // throwing getter must not escape the constructor to the page
+        // after the native construction succeeded. Unknown state still
+        // attempts the guarded host suspend (treated as running).
+        if (paused) {
+          let running;
+          try { running = ctx.state === 'running'; } catch { running = true; }
+          if (running) {
+            addSuspendedContext(ctx);
+            try { callHostSuspend(ctx).catch(() => {}); } catch {}
+          }
         }
         return ctx;
       };
@@ -2180,8 +2206,16 @@
         const setter = function (value) {
           nativeSet.call(this, value);
           if (paused) {
-            syncAnimationRate(animation);
-            if (animation.playState === 'running') {
+            try { syncAnimationRate(animation); } catch {}
+            // Guarded `playState` read (round-39, prototype-twin pattern
+            // below): a throwing getter after the native seek landed must
+            // not escape to the page, and must not skip the re-pause —
+            // unknown state is treated as running so the re-pause is
+            // still attempted (pausing an already-paused animation is a
+            // no-op, while a seek-restarted one must not keep running).
+            let playState;
+            try { playState = animation.playState; } catch { playState = 'running'; }
+            if (playState === 'running') {
               try { hostPauseAnimation(animation); } catch {}
             }
           }
@@ -2605,7 +2639,14 @@
     if (!element) return;
     trackMedia(element);
     syncRate(element);
-    if (paused) pauseMedia(element);
+    // Guarded (round-39): `pauseMedia` reads `element.paused` — a
+    // throwing getter must not escape this listener to the page (the
+    // dispatch would surface it as a listener error and the pause leg
+    // would be the thing that threw). The attempt is contained here so
+    // the listener itself never throws out of the play dispatch.
+    if (paused) {
+      try { pauseMedia(element); } catch {}
+    }
   }
   document.addEventListener('play', onPlay, true);
   document.addEventListener('animationstart', () => { if (paused) pauseAnimations(); }, true);
@@ -3100,8 +3141,16 @@
   let nextTimerId = 0;
   function scheduleTimer(entry) {
     if (entry.handle !== null || paused) return;
-    const remainingReal = Math.max(0, (entry.duePage - pageClock(realPerfNow())) / rate);
-    entry.handle = realSetTimeout(() => fireTimer(entry), remainingReal);
+    // Guarded native arm (round-39): a throwing `realSetTimeout` skips
+    // only this op — the entry stays pending with a null handle (a
+    // later thaw/rearm retries it) instead of aborting the caller's
+    // sweep (thaw, rate change, interval rearm) mid-loop.
+    try {
+      const remainingReal = Math.max(0, (entry.duePage - pageClock(realPerfNow())) / rate);
+      entry.handle = realSetTimeout(() => fireTimer(entry), remainingReal);
+    } catch {
+      entry.handle = null;
+    }
   }
   function fireTimer(entry) {
     entry.handle = null;
@@ -3127,8 +3176,10 @@
         // itself, and `scheduleTimer`'s guard would suppress this rearm
         // behind it, leaving the interval on the mid-handler schedule.
         // Cancel the stale handle before nulling + rearming.
+        // Guarded (round-39): a throwing cancel must not skip the
+        // rearm below (or escape the native timer callback).
         if (entry.handle !== null) {
-          realClearTimeout(entry.handle);
+          try { realClearTimeout(entry.handle); } catch {}
           entry.handle = null;
         }
         scheduleTimer(entry);
@@ -3158,7 +3209,11 @@
   function freezeTimers() {
     for (const entry of pendingTimers.values()) {
       if (entry.handle !== null) {
-        realClearTimeout(entry.handle);
+        // Guarded native cancel (round-39): a throwing
+        // `realClearTimeout` skips only this cancel (the handle is
+        // still nulled so the entry rearms cleanly if it ever fires)
+        // instead of aborting the freeze for every later timer.
+        try { realClearTimeout(entry.handle); } catch {}
         entry.handle = null;
       }
     }
@@ -3227,7 +3282,12 @@
       // (already-scheduled) delay elapses.
       for (const entry of pendingTimers.values()) {
         if (entry.handle !== null) {
-          realClearTimeout(entry.handle);
+          // Guarded native cancel (round-39, twin of `freezeTimers`):
+          // a throwing `realClearTimeout` skips only this cancel (the
+          // handle is still nulled and the entry re-armed below via the
+          // guarded `scheduleTimer`) instead of aborting the remaining
+          // re-arms and the style legs after this loop.
+          try { realClearTimeout(entry.handle); } catch {}
           entry.handle = null;
         }
         scheduleTimer(entry);
@@ -3424,7 +3484,18 @@
       suspendedContexts.clear();
       for (const ref of [...pageSuspendedContexts]) {
         const live = derefMasterContext(ref);
-        if (!live || live.state === 'closed') pageSuspendedContexts.delete(ref);
+        if (!live) {
+          pageSuspendedContexts.delete(ref);
+          continue;
+        }
+        // Per-ref guarded `state` read (round-39): a throwing getter on
+        // one ref must not abort the thaw before the frame/idle/media/
+        // animation replay and the paused-changed notify below. Unknown
+        // state skips only this ref (kept tracked — unreadable is not
+        // closed, mirroring the round-37 collectors above).
+        let closed;
+        try { closed = live.state === 'closed'; } catch { continue; }
+        if (closed) pageSuspendedContexts.delete(ref);
       }
       for (const [id, frame] of frames) schedule(id, frame);
       // Flush queued idle callbacks: reschedule each pending entry

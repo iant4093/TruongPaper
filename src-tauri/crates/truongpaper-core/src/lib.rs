@@ -755,6 +755,40 @@ where
         fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
             Ok(std::collections::BTreeMap::new())
         }
+        // Array/scalar stored forms (a hand-edited or older-build blob)
+        // read as an empty map instead of rejecting the whole
+        // AppSettings: elements are consumed and discarded.
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut access: A,
+        ) -> Result<Self::Value, A::Error> {
+            while access.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn visit_i64<E: serde::de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn visit_u64<E: serde::de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn visit_string<E: serde::de::Error>(self, _v: String) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn visit_bytes<E: serde::de::Error>(self, _v: &[u8]) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn visit_byte_buf<E: serde::de::Error>(self, _v: Vec<u8>) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
         fn visit_map<A: serde::de::MapAccess<'de>>(
             self,
             mut access: A,
@@ -937,7 +971,8 @@ impl Default for AppSettings {
 
 impl AppSettings {
     /// Applies the core-owned bounds that deserialization also enforces, for values built
-    /// as struct literals (which bypass serde): rotation-interval cap, cache-budget clamp,
+    /// as struct literals (which bypass serde): transition-duration clamp (non-finite →
+    /// default), rotation-interval cap, cache-budget clamp,
     /// per-monitor caption caps, and the canonical settings enums the app layer relies on —
     /// legacy spellings map to their canonical names (battery `"continue"` →
     /// `"continue_playing"`, never `"pause_animations"`; transition `"smooth_crossfade"` →
@@ -945,6 +980,18 @@ impl AppSettings {
     /// back to the documented defaults (`"pause_animations"` / `"liquid_glass"`, matching
     /// [`AppSettings::default`]) rather than to a behavior-changing value.
     pub fn sanitize(&mut self) {
+        // Transition duration bounds, mirroring the app layer's renderer
+        // clamp (`truongpaper_renderer::clamp_transition_duration`, which
+        // state.rs applies on top): core has no renderer dependency, so
+        // the same [0.3, 3.0] range and 1.2 default are spelled out here.
+        // Without this bound a struct-literal or salvaged value (e.g. an
+        // overflow literal deserialized as infinity) survived core
+        // sanitize unbounded for core-only consumers.
+        self.transition_duration_seconds = if self.transition_duration_seconds.is_finite() {
+            self.transition_duration_seconds.clamp(0.3, 3.0)
+        } else {
+            1.2
+        };
         self.rotation_interval_seconds =
             clamp_rotation_interval_seconds(self.rotation_interval_seconds);
         self.max_photo_cache_bytes = clamp_max_cache_bytes(self.max_photo_cache_bytes);
@@ -1208,6 +1255,43 @@ mod tests {
         }
         assert!(!path.with_file_name("truongpaper.db.bak-v0").exists());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn sanitize_bounds_transition_duration_and_caption_scalars_read_empty() {
+        // Non-finite durations fall back to the default; finite ones
+        // clamp to the app range [0.3, 3.0].
+        for (input, expected) in [
+            (f32::INFINITY, 1.2),
+            (f32::NAN, 1.2),
+            (f32::NEG_INFINITY, 1.2),
+            (99.0, 3.0),
+            (0.0, 0.3),
+            (1.5, 1.5),
+        ] {
+            let mut s = AppSettings {
+                transition_duration_seconds: input,
+                ..AppSettings::default()
+            };
+            s.sanitize();
+            assert_eq!(s.transition_duration_seconds, expected, "{input}");
+        }
+        // Array/scalar caption blobs read as an empty map instead of
+        // rejecting the whole settings object.
+        for blob in [
+            serde_json::json!(["MONITOR-1"]),
+            serde_json::json!("MONITOR-1"),
+            serde_json::json!(42),
+            serde_json::json!(true),
+        ] {
+            let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+            value
+                .as_object_mut()
+                .unwrap()
+                .insert("photoCaptionByMonitor".into(), blob);
+            let settings: AppSettings = serde_json::from_value(value).unwrap();
+            assert!(settings.photo_caption_by_monitor.is_empty());
+        }
     }
 
     #[test]

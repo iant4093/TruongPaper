@@ -8588,6 +8588,17 @@ it('round-38 #21: throwing state poisoned AFTER pause (during suspended) — THA
   // (per-ref continue, never pruned-as-closed), so a fresh pause with a
   // readable running state suspends it again.
   Object.defineProperty(bad, 'state', { configurable: true, writable: true, value: 'running' });
+  // Round-39 #25: masterContexts RETENTION + post-heal volume resync —
+  // bad's master gain is still the paused 0 from the skipped thaw sync.
+  // A post-heal volume sync must reach it (liveMasterContexts still
+  // carries it because no throwing sweep pruned it): a per-ref-guard
+  // mutant that DROPPED the poisoned context from masterContexts would
+  // leave its gain at 0 here while the goods resync to 0.6.
+  win.__truongpaper_set_volume(0.6);
+  expect(bad.master.gain.value).toBe(0.6);
+  expect(good1.master.gain.value).toBe(0.6);
+  expect(good2.master.gain.value).toBe(0.6);
+  expect(late.master.gain.value).toBe(0.6);
   win.__truongpaper_set_paused(true);
   expect(bad.suspend).toHaveBeenCalledTimes(2);
   win.__truongpaper_set_paused(false);

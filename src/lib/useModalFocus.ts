@@ -340,7 +340,7 @@ function readingOrderOf(el: Element | null): number {
  *  even with no declaration at all — treating that default as explicit
  *  stopped the effective-order ancestor walk at the element itself and a
  *  wrapper's order never positioned its descendants. */
-function hasAuthorRuleForProperty(el: Element, property: string): boolean {
+function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolean {
   try {
     const sheets: unknown[] = [];
     const seenSheets = new Set<unknown>();
@@ -716,6 +716,63 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
     }
     return false;
   } catch { return false; }
+}
+
+/** Memoized author-rule scan: the full CSSOM walk used to re-run for
+ *  every element on every sort comparison (Tab in a dialog with many
+ *  CSSOM sheets froze), even though the same (element, property) answer
+ *  was recomputed O(n log n) times per tabbableIn. Results are cached
+ *  per element + property in a WeakMap, keyed by a stylesheet-list
+ *  signature (sheet counts + cssRules lengths for the owner document
+ *  and the element's tree root) — adding a sheet or a rule changes the
+ *  signature and invalidates the entry, while the per-check cost drops
+ *  to enumerating the sheet LISTS (never the rules). */
+const authorRulePropertyCache = new WeakMap<Element, Map<string, { signature: string; value: boolean }>>();
+function authorRuleSignature(el: Element): string {
+  const parts: string[] = [];
+  const addList = (list: unknown): void => {
+    try {
+      if (!list || typeof list !== 'object') { parts.push('0/0'); return; }
+      let count = 0;
+      let ruleTotal = 0;
+      for (const sheet of list as Iterable<unknown>) {
+        count += 1;
+        try {
+          const rules = (sheet as { cssRules?: unknown } | null)?.cssRules;
+          const len = rules && typeof rules === 'object' ? (rules as { length?: unknown }).length : undefined;
+          ruleTotal += typeof len === 'number' && Number.isFinite(len) ? len : -1;
+        } catch { ruleTotal += -1; }
+      }
+      parts.push(`${count}/${ruleTotal}`);
+    } catch { parts.push('?'); }
+  };
+  try { addList(el.ownerDocument?.styleSheets); } catch { parts.push('?'); }
+  try {
+    const root = el.getRootNode?.() as (Node & { adoptedStyleSheets?: unknown; styleSheets?: unknown }) | null;
+    if (root) {
+      addList(root.adoptedStyleSheets);
+      addList(root.styleSheets);
+    }
+  } catch { /* no tree-root sheets */ }
+  return parts.join('|');
+}
+function hasAuthorRuleForProperty(el: Element, property: string): boolean {
+  let signature = '';
+  try { signature = authorRuleSignature(el); } catch { signature = ''; }
+  try {
+    const hit = authorRulePropertyCache.get(el)?.get(property);
+    if (hit && hit.signature === signature) return hit.value;
+  } catch { /* cache unreadable: rescan */ }
+  const value = hasAuthorRuleForPropertyUncached(el, property);
+  try {
+    let byProperty = authorRulePropertyCache.get(el);
+    if (!byProperty) {
+      byProperty = new Map();
+      authorRulePropertyCache.set(el, byProperty);
+    }
+    byProperty.set(property, { signature, value });
+  } catch { /* cache write best-effort */ }
+  return value;
 }
 
 /** Explicit reading-order of ONE element: inline declaration, else the
@@ -2292,6 +2349,14 @@ let pendingEscapeLayers: PendingEscapeLayer[] = [];
 let pendingEscapeSeq = 0;
 let escapeFlushScheduled = false;
 let escapeFlushRunning = false;
+let escapeFlushFailures = 0;
+/** Guarded dialog-ref read for the escape batch machinery: a throwing
+ *  `current` getter (foreign ref object) reads as null (the null group /
+ *  no anchor) instead of aborting the comparator or the flush and
+ *  losing the whole batch. */
+const safeDialogRefElement = (ref: RefObject<HTMLElement | null>): HTMLElement | null => {
+  try { return ref?.current ?? null; } catch { return null; }
+};
 /** Tree-order comparison of two elements (negative = `a` sorts first /
  *  below `b`). Disconnected pairs (different trees) have no document
  *  position — reported as 0 ("no opinion") so seq/group keys decide. */
@@ -2353,7 +2418,7 @@ function escapeBatchComparator(batch: PendingEscapeLayer[]): (a: PendingEscapeLa
   const rootOf = new Map<PendingEscapeLayer, Node | null>();
   const groupFirstSeq = new Map<Node | null, number>();
   for (const entry of batch) {
-    const el = entry.dialogRef.current;
+    const el = safeDialogRefElement(entry.dialogRef);
     let root: Node | null = null;
     if (el) {
       try { root = el.getRootNode(); } catch { root = null; }
@@ -2371,7 +2436,7 @@ function escapeBatchComparator(batch: PendingEscapeLayer[]): (a: PendingEscapeLa
   // the child group strictly deeper); ties fall back to first seq.
   const membersByGroup = new Map<Node | null, Element[]>();
   for (const entry of batch) {
-    const el = entry.dialogRef.current;
+    const el = safeDialogRefElement(entry.dialogRef);
     if (!el) continue;
     const r = rootOf.get(entry) ?? null;
     const arr = membersByGroup.get(r) ?? [];
@@ -2417,7 +2482,7 @@ function escapeBatchComparator(batch: PendingEscapeLayer[]): (a: PendingEscapeLa
     flatPosByGroup.set(root, groupPos);
   }
   for (const entry of batch) {
-    const el = entry.dialogRef.current;
+    const el = safeDialogRefElement(entry.dialogRef);
     posOf.set(entry, el ? (flatPosByGroup.get(rootOf.get(entry) ?? null)?.get(el) ?? INF) : INF);
   }
   return (a, b) => {
@@ -2435,12 +2500,13 @@ function flushPendingEscapeLayers(): Array<{ entry: PendingEscapeLayer; token: s
   escapeFlushScheduled = false;
   if (pendingEscapeLayers.length === 0) return [];
   escapeFlushRunning = true;
+  const batch = pendingEscapeLayers;
+  pendingEscapeLayers = [];
+  const flushed: Array<{ entry: PendingEscapeLayer; token: symbol }> = [];
+  const placedEntries = new Set<PendingEscapeLayer>();
   try {
-    const batch = pendingEscapeLayers;
-    pendingEscapeLayers = [];
     const live = batch.filter((entry) => !entry.cancelled);
     live.sort(escapeBatchComparator(live));
-    const flushed: Array<{ entry: PendingEscapeLayer; token: symbol }> = [];
     const placed = new Set<symbol>();
     for (const entry of live) {
       // Slot against same-batch direct layers pushed after this batch
@@ -2448,10 +2514,33 @@ function flushPendingEscapeLayers(): Array<{ entry: PendingEscapeLayer; token: s
       // commit owns Escape before this ancestor modal, but a direct layer
       // preceding this modal in tree order stays below it) instead of
       // appending above every pre-existing layer.
-      const token = pushEscapeLayerBelowNewerThan(entry.batchStartSeq, placed, entry.dialogRef.current ?? null, entry.queuedSeq);
+      const token = pushEscapeLayerBelowNewerThan(entry.batchStartSeq, placed, safeDialogRefElement(entry.dialogRef), entry.queuedSeq);
       placed.add(token);
       entry.assign(token);
+      placedEntries.add(entry);
       flushed.push({ entry, token });
+    }
+    escapeFlushFailures = 0;
+    return flushed;
+  } catch {
+    // Flush failure (a throwing comparator/push/assign path) must not
+    // LOSE the batch: entries not yet placed are retained at the FRONT
+    // of the pending queue in their original (fallback) order, ahead of
+    // anything queued during the failed flush, and a bounded retry is
+    // scheduled (a persistent failure retires to "next external flush
+    // trigger" instead of spinning microtasks forever). Already-placed
+    // entries keep their tokens and are never re-pushed.
+    const remaining = batch.filter((entry) => !entry.cancelled && !placedEntries.has(entry));
+    if (remaining.length > 0) {
+      pendingEscapeLayers = [...remaining, ...pendingEscapeLayers];
+      escapeFlushFailures += 1;
+      if (escapeFlushFailures < 3 && !escapeFlushScheduled) {
+        escapeFlushScheduled = true;
+        try {
+          if (typeof queueMicrotask === 'function') queueMicrotask(flushPendingEscapeLayers);
+          else void Promise.resolve().then(flushPendingEscapeLayers);
+        } catch { escapeFlushScheduled = false; }
+      }
     }
     return flushed;
   } finally {
@@ -2469,7 +2558,7 @@ setEscapeLayerPrePushFlush((directToken, anchor) => {
   const flushed = flushPendingEscapeLayers();
   if (!anchor || flushed.length === 0) return;
   for (const { entry, token } of flushed) {
-    const el = entry.dialogRef.current;
+    const el = safeDialogRefElement(entry.dialogRef);
     if (!el || el === anchor) continue;
     if (compareElementsTreeOrder(anchor, el) < 0) {
       insertEscapeLayerBefore(directToken, token);
@@ -2585,6 +2674,15 @@ export function useModalFocus(
   // ref, so Escape could invoke a callback that never committed.
   const closeRef = useRef(onClose);
   useLayoutEffect(() => { closeRef.current = onClose; });
+  // Mounted-ness for the cleanup tracker restore: layout cleanups run
+  // before passive cleanups in a commit, so a REAL unmount reads false
+  // in the passive cleanup below while an active-flip (exit animation
+  // still mounted) reads true.
+  const modalMountedRef = useRef(true);
+  useLayoutEffect(() => {
+    modalMountedRef.current = true;
+    return () => { modalMountedRef.current = false; };
+  }, []);
   // The escape layer registers in a LAYOUT effect (during the commit,
   // before any passive-effect layers of same-commit descendants), but the
   // push itself is batched and tree-ordered (see queueEscapeLayer above):
@@ -2706,7 +2804,13 @@ export function useModalFocus(
     const focusable = (): HTMLElement[] => {
       try { return dialogRef.current ? tabbableIn(dialogRef.current) : []; } catch { return []; }
     };
-    const initial = initialFocusRef?.current;
+    // Guarded read: a throwing initialFocusRef getter must not abort
+    // this passive effect between the scope push above and the keydown
+    // registration below (the abort leaked the scope record + escape
+    // token and left the modal untrapped). Unreadable reads undefined.
+    const initial = ((): HTMLElement | null | undefined => {
+      try { return initialFocusRef?.current ?? undefined; } catch { return undefined; }
+    })();
     // The initial-focus path applies the same grouping/visibility rules as Tab
     // navigation (a non-representative radio, for instance, is not a stop):
     // a SEQUENTIAL tabbable survives `tabbableIn`. A programmatically
@@ -2795,6 +2899,12 @@ export function useModalFocus(
       // navigation: never trap (or preventDefault) them. Shift+Tab is
       // reverse navigation and stays trapped below.
       if (event.key !== 'Tab' || !dialogRef.current || event.ctrlKey || event.metaKey || event.altKey) return;
+      // Late-attach rescan at the trap entry point: an iframe inside a
+      // shadow tree attached AFTER the last scan (async custom-element
+      // upgrade — no childList mutation crosses the shadow boundary for
+      // the observers) is invisible until discovered; rescanning on
+      // Tab entry attaches it before this press routes through it.
+      try { scanIframes(); } catch { /* rescan is best-effort */ }
       if (!isTopEscapeLayer(layer)) {
         // A DIRECT layer (dropdown / color picker / context menu pushed via
         // pushEscapeLayer, not a useModalFocus scope) is on top: it owns
@@ -3413,12 +3523,19 @@ export function useModalFocus(
     // still registers its observers and returns its cleanup.
     try { scanIframes(); } catch { /* initial iframe scan is best-effort */ }
     let iframeObserver: MutationObserver | null = null;
-    if (typeof MutationObserver !== 'undefined' && dialogRef.current) {
-      iframeObserver = new MutationObserver((mutations) => {
-        if (mutationAddsIframeOrPopover(mutations) || mutationRemovesIframeOrPopover(mutations)) scanIframes();
-      });
-      iframeObserver.observe(dialogRef.current, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
-    }
+    // Guarded construction + observe (shadow/doc observer parity): an
+    // unguarded throw here aborted the passive effect BEFORE its cleanup
+    // was returned, leaking the already-registered escape token, scope
+    // record and document listeners. A throwing dialogRef read or a
+    // foreign MutationObserver degrades to no dialog-root observer.
+    try {
+      if (typeof MutationObserver !== 'undefined' && dialogRef.current) {
+        iframeObserver = new MutationObserver((mutations) => {
+          if (mutationAddsIframeOrPopover(mutations) || mutationRemovesIframeOrPopover(mutations)) scanIframes();
+        });
+        iframeObserver.observe(dialogRef.current, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
+      }
+    } catch { iframeObserver = null; }
     // Document-level trigger: a body-portaled popover (moved to <body>)
     // is outside the dialog-root observer's subtree, so insertions into
     // it — an iframe added later, a shadow host obtaining a shadow
@@ -3458,6 +3575,11 @@ export function useModalFocus(
     // the last item), a forward exit to its successor (wrapping to the first).
     let enteredInaccessibleFrame: HTMLIFrameElement | null = null;
     const onFocusInBoundary = (event: FocusEvent) => {
+      // Late-attach rescan at the focusin trap entry (Tab-entry twin
+      // above): a shadow iframe attached after the last scan (async
+      // upgrade) must be discovered before this focusin is judged
+      // against the frame set.
+      try { if (isTopEscapeLayer(layer)) scanIframes(); } catch { /* rescan is best-effort */ }
       if (!isTopEscapeLayer(layer) || !dialogRef.current) return;
       const target = event.target as HTMLElement | null;
       if (!target) return;
@@ -3782,8 +3904,55 @@ export function useModalFocus(
               } catch { /* keep trying */ }
             }
           }
-        } else if (!prevLanded && prev?.isConnected) {
-          prev.focus();
+        } else if (!prevLanded && !topRemaining) {
+          // Final restore, reached only when NO scope remains open (a
+          // remaining top scope owns focus even when its dialog element
+          // read null above — focusing prev then would escape its trap).
+          // The tracker fallback defers only while the component is
+          // still mounted with its dialog present (an active-flip exit
+          // animation defers to its exit-complete owner instead of
+          // stealing focus mid-exit; a real unmount restores now).
+          const focusTrackerIfDialogGone = (): void => {
+            try {
+              const closingDialog = safeDialogRefElement(dialogRef);
+              // Defer ONLY while still mounted with the dialog present
+              // (an active-flip exit animation — its exit-complete
+              // owner restores focus): a real unmount (layout cleanup
+              // already marked unmounted, dialog element may still be
+              // connected at passive-cleanup time) or a disconnected
+              // dialog restores to the tracker now.
+              if (modalMountedRef.current && closingDialog && closingDialog.isConnected) return;
+              focusOutsideDialogFallback(closingDialog)?.focus();
+            } catch { /* stranded: best-effort tracker */ }
+          };
+          if (!prev || prev === document.body || prev === document.documentElement) {
+            // Body capture must not shadow the tracker: the captured
+            // previous is <body> (opener click landed on body / focus
+            // dropped there before mount), so restoring to it strands
+            // focus — prefer the tracker's last real opener instead.
+            focusTrackerIfDialogGone();
+          } else if (prev.isConnected) {
+            // Guarded + landed-verified like every candidate above, and
+            // gated on prev still being outside the closing dialog and
+            // programmatically focusable NOW; a prev that fails either
+            // check (or whose focus() silently no-ops) falls back to
+            // the tracked pre-mount opener instead of stranding focus
+            // on <body>.
+            let prevFinalOk = false;
+            try {
+              const closingDialog = safeDialogRefElement(dialogRef);
+              const outsideClosing = !closingDialog || !composedContains(closingDialog, prev);
+              prevFinalOk = outsideClosing && focusableNow(prev);
+            } catch { prevFinalOk = false; }
+            if (prevFinalOk) {
+              try { prev.focus(); } catch { /* fall through to the tracker */ }
+              let landedFinal = false;
+              try { landedFinal = deepActiveElement(document) === prev || document.activeElement === prev; } catch { landedFinal = false; }
+              if (!landedFinal) focusTrackerIfDialogGone();
+            } else {
+              focusTrackerIfDialogGone();
+            }
+          }
         }
       }
     };

@@ -207,24 +207,28 @@ pub fn serve(
         return plain_response(StatusCode::NOT_FOUND, b"No active wallpaper", include_body);
     }
     // Belt-and-braces: percent-decode before the reserved-name predicate too (the
-    // predicate decodes itself, but a doubly-encoded reserved name must never reach the
-    // VFS layer that decodes again).
-    let decoded_path = percent_decode(uri.path());
+    // predicate decodes itself, but a multiply-encoded reserved name must never
+    // reach the VFS layer that decodes again). Decode until stable (bounded:
+    // 8 levels) instead of a fixed three: a quintuple-encoded NUL
+    // (`%2525252500`) evaded a 3-level cap — still the literal `%00` at
+    // level 3 while the predicate/downstream layers decode on to the real
+    // NUL. Each level is retained for the NUL sweep below.
+    let mut decode_levels: Vec<String> = vec![uri.path().to_string()];
+    for _ in 0..8 {
+        let next = percent_decode(decode_levels.last().unwrap_or(&String::new()));
+        if next == *decode_levels.last().unwrap_or(&String::new()) {
+            break;
+        }
+        decode_levels.push(next);
+    }
+    let fully_decoded = decode_levels.last().cloned().unwrap_or_default();
     // A decoded NUL truncates the path at the C/NTFS layers downstream
     // (`__video_host__.html%00.png` would open the loose wallpaper file of that name
     // on Windows), and the renderer predicate deliberately returns false for
     // NUL-bearing paths. Judge the pre-NUL prefix here instead: a reserved name in
     // front of the NUL still gets the built-in page; any other NUL-bearing path is
     // refused outright rather than handed to a truncating layer.
-    let decoded_twice = percent_decode(&decoded_path);
-    // A third decode level too: the reserved-name predicate below
-    // decodes its input again, so a *triple*-encoded NUL
-    // (`%252500` → `%2500` → `%00` literal here) becomes a real NUL for
-    // the predicate and for any layer decoding after us. Judging only
-    // the twice-decoded string let it through as a literal `%00` while
-    // the predicate/layers saw the truncation.
-    let decoded_thrice = percent_decode(&decoded_twice);
-    let up_to_nul = decoded_thrice.split('\0').next().unwrap_or("");
+    let up_to_nul = fully_decoded.split('\0').next().unwrap_or("");
     // Mirror the renderer's Unicode folding locally as well: a dotless `ı` folds to
     // `i` the way case-insensitive filesystems compare it, so it must not slip a
     // differently-spelled reserved name past this check even if the predicate's own
@@ -233,11 +237,13 @@ pub fn serve(
     if truongpaper_renderer::is_reserved_video_host_path(&folded) {
         return serve_video_host_builtin(&request);
     }
-    // NUL at *every* decode level is refused: a real NUL in any of
-    // once/twice/thrice-decoded strings, or a still-literal `%00` in
-    // any of them (the next decode by the predicate or a downstream
-    // layer yields the real NUL — quadruple-encoded inputs included).
-    let has_nul_at_any_level = [&decoded_path, &decoded_twice, &decoded_thrice]
+    // NUL at *every* decode level is refused: a real NUL in any decoded
+    // string, or a still-literal `%00` in any of them (a further decode
+    // by the predicate or a downstream layer yields the real NUL —
+    // quintuple-encoded inputs included). The reserved predicate above
+    // runs on the fully-decoded form, so only a reserved name in front
+    // of the NUL is answered (with the built-in page) before this.
+    let has_nul_at_any_level = decode_levels
         .iter()
         .any(|level| level.contains('\0') || level.contains("%00"));
     if has_nul_at_any_level {
@@ -364,6 +370,8 @@ mod tests {
             "__video_host__.html%00.png",
             "__video_host__.html%2500.png",
             "__video_host__.html%252500.png",
+            "__video_host__.html%25252500.png",
+            "__video_host__.html%2525252500.png",
             "__v\u{0131}deo_host__.html",
         ] {
             let res = serve(Some(&host), "main", req(encoded, None));
@@ -379,7 +387,12 @@ mod tests {
         // Doubly- and triply-encoded NULs are refused at every decode
         // level too (the predicate/platform decode beyond our twice
         // check would otherwise see the real NUL).
-        for encoded in ["clip.mp4%2500.png", "clip.mp4%252500.png"] {
+        for encoded in [
+            "clip.mp4%2500.png",
+            "clip.mp4%252500.png",
+            "clip.mp4%25252500.png",
+            "clip.mp4%2525252500.png",
+        ] {
             let res = serve(Some(&host), "main", req(encoded, None));
             assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{encoded}");
         }

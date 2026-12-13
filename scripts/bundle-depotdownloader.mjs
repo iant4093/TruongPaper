@@ -170,19 +170,43 @@ if (windows) {
   ];
   const failures = [];
   let extracted = false;
+  // A stale extracted exe that cannot be unlinked (Windows: the file is
+  // locked by a running DepotDownloader) must not be silently treated
+  // as "absent" by the per-attempt checks below — every extractor then
+  // fails in misleading ways. Track it explicitly: a digest-matching
+  // leftover IS the pinned exe (success without removal); a mismatching
+  // or unreadable locked leftover gets its own specific error at the end.
+  let lockedStalePath = null;
+  const removeStaleExtracted = () => {
+    if (!existsSync(extractedPath)) return;
+    try {
+      unlinkSync(extractedPath);
+      lockedStalePath = null;
+    } catch {
+      let matches = false;
+      try { matches = sha256Bytes(readFileSync(extractedPath)) === exeSha256; } catch { matches = false; }
+      if (matches) {
+        extracted = true;
+      } else {
+        lockedStalePath = extractedPath;
+      }
+    }
+  };
   // Remove any stale executable BEFORE the loop: an existsSync-only success
   // check would accept a leftover from a prior run when every extractor
   // errors, skipping the remaining fallbacks and failing later with a
   // misleading SHA mismatch instead of naming the extractor failures.
-  try { if (existsSync(extractedPath)) unlinkSync(extractedPath); } catch { /* per-attempt removal below retries */ }
+  removeStaleExtracted();
   for (const extractor of extractors) {
+    if (extracted) break;
     // Record absence before EACH attempt (a failed attempt may leave a
     // partial file behind): success counts only when the executable
     // APPEARS during this attempt — present afterwards with a nonzero
     // size, having been absent immediately before the run. (An mtime
     // comparison against attempt-start would be wrong here: tar/7z
     // restore the zip member's stored timestamp, not the extraction time.)
-    try { if (existsSync(extractedPath)) unlinkSync(extractedPath); } catch { /* absence check below gates success */ }
+    removeStaleExtracted();
+    if (extracted) break;
     const existedBeforeAttempt = existsSync(extractedPath);
     let producedSize = 0;
     try {
@@ -198,6 +222,15 @@ if (windows) {
     failures.push(`${extractor.label}: ran but did not produce ${extractedPath}`);
   }
   if (!extracted) {
+    // Locked-stale is a DIFFERENT failure from extraction: no tool can
+    // overwrite the locked leftover, and retrying extractors only
+    // obscures that. Name it specifically (and keep the per-tool
+    // failures for context) instead of a generic extraction error.
+    if (lockedStalePath) {
+      throw new Error(
+        `[depotdownloader] Stale extracted DepotDownloader ${lockedStalePath} is locked (could not be removed or overwritten, and its digest does not match the pinned ${exeName}): close any running DepotDownloader process, delete that file, and re-run. (Extractor attempts: ${failures.join('; ') || 'none'}.)`,
+      );
+    }
     throw new Error(
       `[depotdownloader] Could not extract ${zipName} on Windows with any available tool (${failures.join('; ')}). ` +
         'Install 7-Zip (https://www.7-zip.org/), or use a Windows install with tar.exe (Windows 10 1803+) / Windows PowerShell 5.1+, then re-run.',
@@ -213,6 +246,15 @@ const extractedExe = join(downloadsDir, exeName);
 assertFileSha256(extractedExe, exeSha256, 'extracted DepotDownloader executable');
 copyFileSync(extractedExe, destBinary);
 chmodSync(destBinary, 0o755);
+// Mirror the already-bundled check above: a chmod that silently did not
+// take effect (exotic filesystem) must fail here, not at app runtime
+// when the packaged sidecar cannot spawn.
+if (!windows) {
+  const mode = statSync(destBinary).mode;
+  if ((mode & 0o111) === 0) {
+    throw new Error(`[depotdownloader] Bundled DepotDownloader sidecar ${destBinary} is not executable (mode ${(mode & 0o777).toString(8).padStart(3, '0')}) after chmod 0755 on the fresh copy; refusing to bundle it.`);
+  }
+}
 const digest = assertFileSha256(destBinary, exeSha256, 'bundled DepotDownloader sidecar');
 console.log(`[depotdownloader] Bundled DepotDownloader ${version} for ${target} (sha256: ${digest})`);
 }

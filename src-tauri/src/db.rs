@@ -107,25 +107,112 @@ impl WallpaperRow {
 /// Largest accepted `project.json` (the local importer enforces the same cap).
 pub const MAX_PROJECT_JSON_BYTES: u64 = 1024 * 1024;
 
+/// Whether two metadata values prove the same filesystem object (Unix
+/// `(dev, ino)`; Windows volume/file-index where exposed; length+mtime
+/// elsewhere). Mirrors the Steam scanner's identity checks.
+fn same_project_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        match (a.file_index(), b.file_index()) {
+            (Some(x), Some(y)) => a.volume_serial_number() == b.volume_serial_number() && x == y,
+            _ => a.len() == b.len() && a.modified().ok() == b.modified().ok(),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    }
+}
+
+/// Opens `<install_dir>/project.json` only as a regular, non-symlink file
+/// directly inside a non-symlink install dir, proved on the open side
+/// (mirroring the scanner's `read_regular_file_capped_in`): a pre-open
+/// `symlink_metadata` gate rejects a symlink/FIFO without opening it,
+/// Unix opens `O_NOFOLLOW | O_NONBLOCK` (a swapped-in final symlink
+/// fails the open; a FIFO opens non-blocking and is then refused by the
+/// handle check), the opened handle plus post-open stat must be the
+/// same regular file, and canonical-parent containment must hold across
+/// the open. A plain metadata-then-`File::open` followed symlinks and
+/// could block on (or read through) a swapped-in link/FIFO.
+fn open_project_json_no_follow(path: &Path, install_dir: &Path) -> Option<std::fs::File> {
+    let dir_pre = std::fs::symlink_metadata(install_dir).ok()?;
+    if dir_pre.file_type().is_symlink() || !dir_pre.is_dir() {
+        return None;
+    }
+    let pre_meta = std::fs::symlink_metadata(path).ok()?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+        return None;
+    }
+    let canon_dir_before = install_dir.canonicalize().ok()?;
+    #[cfg(unix)]
+    let file = {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "macos")]
+            let (nofollow, nonblock, cloexec) = (0x0100, 0x0004, 0x0100_0000);
+            #[cfg(target_os = "linux")]
+            let (nofollow, nonblock, cloexec) = (0x2_0000, 0x0800, 0x8_0000);
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nofollow | nonblock | cloexec)
+                .open(path)
+                .ok()?
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            std::fs::File::open(path).ok()?
+        }
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).ok()?;
+    let handle_meta = file.metadata().ok()?;
+    if !handle_meta.is_file() || handle_meta.file_type().is_symlink() {
+        return None;
+    }
+    let post_meta = std::fs::symlink_metadata(path).ok()?;
+    if post_meta.file_type().is_symlink() || !post_meta.is_file() {
+        return None;
+    }
+    if !same_project_file_identity(&pre_meta, &post_meta)
+        || !same_project_file_identity(&handle_meta, &post_meta)
+    {
+        return None;
+    }
+    let dir_post = std::fs::symlink_metadata(install_dir).ok()?;
+    if dir_post.file_type().is_symlink()
+        || !dir_post.is_dir()
+        || !same_project_file_identity(&dir_pre, &dir_post)
+    {
+        return None;
+    }
+    if install_dir.canonicalize().ok()? != canon_dir_before {
+        return None;
+    }
+    let canon_path = path.canonicalize().ok()?;
+    if canon_path.parent() != Some(canon_dir_before.as_path()) {
+        return None;
+    }
+    Some(file)
+}
+
 /// Parses `project.json` (tolerating a UTF-8 BOM). Oversized files are refused before reading,
 /// and a non-object document (e.g. JSON `null`) becomes an empty object so callers that index
 /// `general`/`file` never dereference null.
 pub fn read_project_json(install_dir: &Path) -> Option<Value> {
     let path = install_dir.join("project.json");
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_PROJECT_JSON_BYTES {
-        tracing::warn!(
-            "refusing oversized or non-file project.json at {} ({} bytes)",
-            path.display(),
-            meta.len()
-        );
-        return None;
-    }
-    // Bounded read: the metadata check above is only a fast path. The file could grow
-    // between `metadata` and the read (TOCTOU), so never pull more than the cap + 1 byte
-    // into memory and refuse if that extra byte is present.
+    // Bounded, confined read: the file is opened no-follow inside its
+    // install dir (see `open_project_json_no_follow`) and never more
+    // than the cap + 1 byte is pulled into memory, so a file growing
+    // between checks (TOCTOU) cannot exceed the cap either.
     use std::io::Read as _;
-    let file = std::fs::File::open(&path).ok()?;
+    let file = open_project_json_no_follow(&path, install_dir)?;
     let mut raw = String::new();
     file.take(MAX_PROJECT_JSON_BYTES + 1)
         .read_to_string(&mut raw)
@@ -206,8 +293,37 @@ fn wallpaper_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WallpaperRow> {
     })
 }
 
+/// Largest accepted playlist name (characters), mirroring `save_playlist`.
+pub const MAX_PLAYLIST_NAME_CHARS: usize = 128;
+
+/// Sanitizes a scanned wallpaper title for storage: trimmed and capped at
+/// the playlist-name bound, with an empty/whitespace title falling back
+/// to the install folder name (the scanner's own title fallback), then
+/// "Untitled". Storing the discovered title verbatim let a padded,
+/// blank, or unbounded `project.json` title reach the library UI (and
+/// every later re-save) unchecked.
+fn sanitize_discovered_title(title: &str, install_dir: &str) -> String {
+    let capped: String = title.trim().chars().take(MAX_PLAYLIST_NAME_CHARS).collect();
+    if !capped.is_empty() {
+        return capped;
+    }
+    let folder: String = Path::new(install_dir)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(MAX_PLAYLIST_NAME_CHARS).collect())
+        .unwrap_or_else(|| "Untitled".to_string());
+    if folder.is_empty() {
+        "Untitled".to_string()
+    } else {
+        folder
+    }
+}
+
 /// Inserts or refreshes a scanned wallpaper. User properties and adjustments are preserved.
 pub fn upsert_discovered(conn: &Connection, w: &DiscoveredWorkshopWallpaper) -> DbResult<()> {
+    let title = sanitize_discovered_title(&w.title, &w.install_dir);
     conn.execute(
         "INSERT INTO wallpaper_configs (
             wallpaper_id, workshop_id, title, wallpaper_type, install_dir, preview_path,
@@ -225,7 +341,7 @@ pub fn upsert_discovered(conn: &Connection, w: &DiscoveredWorkshopWallpaper) -> 
         params![
             w.wallpaper_id,
             w.workshop_id,
-            w.title,
+            title,
             w.r#type,
             w.install_dir,
             w.preview_path,
@@ -488,6 +604,21 @@ fn playlist_from_row(
     items: String,
     transition: String,
 ) -> Playlist {
+    // Read-sanitize the id/name exactly like `save_playlist` (trim; name
+    // capped at the save bound with an "Untitled" fallback for a blank
+    // stored name) so a row handed to the editor is always one a re-save
+    // accepts unchanged — verbatim padded/overlong/blank values broke
+    // that invariant (the re-save either rejected the row or silently
+    // persisted different values than the ones shown).
+    let playlist_id = playlist_id.trim().to_string();
+    let name: String = {
+        let capped: String = name.trim().chars().take(MAX_PLAYLIST_NAME_CHARS).collect();
+        if capped.is_empty() {
+            "Untitled".to_string()
+        } else {
+            capped
+        }
+    };
     // Corrupt rows are logged with their id instead of silently degrading: a
     // re-save from the editor would otherwise permanently overwrite the original
     // items/mode with the empty fallback.
@@ -1069,6 +1200,84 @@ mod tests {
         // Missing project.json hides the row from the library listing.
         std::fs::remove_file(dir.0.join("project.json")).unwrap();
         assert!(rows[0].to_item(IpcFitMode::FitBlur).is_none());
+    }
+
+    #[test]
+    fn discovered_title_is_trimmed_capped_and_falls_back_to_folder() {
+        let conn = test_db();
+        let dir = TempDir::new("title");
+        let mut w = discovered("t1", &dir.0);
+        w.title = "  Padded Title  ".into();
+        upsert_discovered(&conn, &w).unwrap();
+        assert_eq!(
+            get_wallpaper(&conn, "workshop:t1").unwrap().unwrap().title,
+            "Padded Title"
+        );
+        // Blank title falls back to the install folder name (the
+        // scanner's fallback), capped at the playlist-name bound.
+        let mut blank = discovered("t2", &dir.0);
+        blank.title = "   ".into();
+        upsert_discovered(&conn, &blank).unwrap();
+        let fallback = get_wallpaper(&conn, "workshop:t2").unwrap().unwrap().title;
+        assert!(!fallback.is_empty() && fallback.chars().count() <= 128);
+        let mut long = discovered("t3", &dir.0);
+        long.title = "x".repeat(500);
+        upsert_discovered(&conn, &long).unwrap();
+        assert_eq!(
+            get_wallpaper(&conn, "workshop:t3")
+                .unwrap()
+                .unwrap()
+                .title
+                .chars()
+                .count(),
+            128
+        );
+    }
+
+    #[test]
+    fn playlist_read_sanitizes_name_and_id_like_save() {
+        let conn = test_db();
+        conn.execute(
+            "INSERT INTO playlists (playlist_id, name, mode, interval_seconds, items_json, updated_at, transition_json)
+             VALUES (?1, ?2, 'mixed', 60, '[{\"kind\":\"photo_api_draw\"}]', 1, '')",
+            params!["  padded-id  ", format!("  {}  ", "n".repeat(200))],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO playlists (playlist_id, name, mode, interval_seconds, items_json, updated_at, transition_json)
+             VALUES ('blank-name', '   ', 'mixed', 60, '[{\"kind\":\"photo_api_draw\"}]', 1, '')",
+            [],
+        )
+        .unwrap();
+        let all = list_playlists(&conn).unwrap();
+        let padded = all.iter().find(|p| p.playlist_id == "padded-id").unwrap();
+        assert_eq!(padded.name.chars().count(), 128);
+        let blank = all.iter().find(|p| p.playlist_id == "blank-name").unwrap();
+        assert_eq!(blank.name, "Untitled");
+        // Both rows re-save cleanly now (the read values are save-valid).
+        for p in [&padded, &blank] {
+            let mut again = (*p).clone();
+            again.items = vec![PlaylistItem::PhotoApiDraw];
+            save_playlist(&conn, again).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_json_symlink_is_refused() {
+        let dir = TempDir::new("projsymlink");
+        let outside = TempDir::new("projsymlink-out");
+        std::fs::write(outside.0.join("project.json"), "{\"title\":\"evil\"}").unwrap();
+        std::os::unix::fs::symlink(outside.0.join("project.json"), dir.0.join("project.json"))
+            .unwrap();
+        assert!(read_project_json(&dir.0).is_none());
+        // A plain regular file still reads.
+        std::fs::remove_file(dir.0.join("project.json")).unwrap();
+        std::fs::write(dir.0.join("project.json"), "{\"title\":\"ok\"}").unwrap();
+        assert_eq!(
+            read_project_json(&dir.0).unwrap()["title"],
+            serde_json::json!("ok")
+        );
     }
 
     #[test]

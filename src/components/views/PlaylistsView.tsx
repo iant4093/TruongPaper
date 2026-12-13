@@ -9,7 +9,7 @@ import { Download, Pencil, Plus, Save, Trash2, Upload } from 'lucide-react';
 import { parseCanonicalAlbumSlug, useAppStore } from '../../store/useAppStore';
 import { PLAYLIST_MODE_LABEL, ROTATION_INTERVALS, plural, rustTrim } from '../../lib/format';
 import { CancelledError, confirmAction, toast } from '../../store/feedback';
-import type { Playlist, WallpaperPreset } from '../../types/ipc';
+import type { Playlist, PlaylistTransition, WallpaperPreset } from '../../types/ipc';
 import { SectionTitle, ViewHeader } from '../ui';
 import { PlaylistEditor, playlistIsValid, type PlaylistModeStash } from '../PlaylistEditor';
 
@@ -100,29 +100,133 @@ const isValidPropertyValue = (key: string, v: unknown): boolean => {
 const isValidIntervalSeconds = (v: unknown): boolean =>
   typeof v === 'number' && Number.isInteger(v) && v >= 0 && BigInt(v) < (1n << 64n);
 
-const isValidPlaylist = (p: unknown): p is Playlist =>
-  isPlainRecord(p) &&
-  typeof p.playlistId === 'string' && rustTrim(p.playlistId) !== '' && charCount(rustTrim(p.playlistId)) <= MAX_ID_CHARS &&
-  typeof p.name === 'string' && rustTrim(p.name) !== '' && charCount(rustTrim(p.name)) <= MAX_NAME_CHARS &&
-  ['photos_only', 'workshop_only', 'mixed'].includes(p.mode as string) &&
-  isValidIntervalSeconds(p.intervalSeconds) &&
-  Array.isArray(p.items) && p.items.length > 0 && p.items.length <= MAX_PLAYLIST_ITEMS &&
-  p.items.every((i) =>
-    isPlainRecord(i) &&
-    (i.kind === 'photo_api_draw' || (i.kind === 'workshop' && typeof i.wallpaperId === 'string' && rustTrim(i.wallpaperId as string) !== '' && charCount(rustTrim(i.wallpaperId as string)) <= MAX_ID_CHARS)),
-  ) &&
-  // Mirror `save_playlist`: at least one item the mode actually allows
-  // (photos_only needs a photo draw; workshop_only needs a workshop item).
-  p.items.some((i) =>
-    p.mode === 'mixed'
-      ? isPlainRecord(i)
-      : p.mode === 'photos_only'
-        ? isPlainRecord(i) && i.kind === 'photo_api_draw'
-        : isPlainRecord(i) && i.kind === 'workshop',
-  ) &&
-  (p.transition === undefined || (isPlainRecord(p.transition) &&
-    ['crossfade', 'blur_dissolve', 'liquid_glass'].includes(p.transition.type as string) &&
-    typeof p.transition.durationSeconds === 'number' && Number.isFinite(p.transition.durationSeconds)));
+/** Backend transition canonicalization (`IpcTransitionType::from_setting`):
+ *  legacy spellings alias to their canonical names, and any other string
+ *  falls back to the `liquid_glass` default — the save/read sanitize paths
+ *  accept all of these instead of rejecting the whole playlist. */
+const canonicalTransitionType = (t: string): PlaylistTransition['type'] => {
+  const mapped = t === 'smooth_crossfade' ? 'crossfade' : t === 'liquid_glass_morph' ? 'liquid_glass' : t;
+  return mapped === 'crossfade' || mapped === 'blur_dissolve' || mapped === 'liquid_glass' ? mapped : 'liquid_glass';
+};
+
+/** Playlist mode as the backend deserializes it (`PlaylistMode`): a bare
+ *  variant string or the single-key unit map (`{"mixed": null}`); a MISSING
+ *  mode takes the serde default (`mixed`) instead of invalidating the entry. */
+const canonicalPlaylistMode = (m: unknown): Playlist['mode'] | null => {
+  if (m === undefined) return 'mixed';
+  if (typeof m === 'string') return m === 'photos_only' || m === 'workshop_only' || m === 'mixed' ? m : null;
+  if (m && typeof m === 'object' && !Array.isArray(m)) {
+    const entries = Object.entries(m as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined && typeof v !== 'function' && typeof v !== 'symbol');
+    if (entries.length === 1 && entries[0]?.[1] === null) {
+      const variant = entries[0][0];
+      if (variant === 'photos_only' || variant === 'workshop_only' || variant === 'mixed') return variant;
+    }
+  }
+  return null;
+};
+
+/** One playlist item in map form or serde seq form (`[kind]` /
+ *  `[kind, wallpaperId]` — the internally-tagged enum's seq encoding the
+ *  backend accepts), canonicalized with the workshop id Rust-trimmed. */
+const canonicalPlaylistItem = (i: unknown): Playlist['items'][number] | null => {
+  try {
+    if (Array.isArray(i)) {
+      if (i.length === 1 && i[0] === 'photo_api_draw') return { kind: 'photo_api_draw' };
+      if (i.length === 2 && i[0] === 'workshop' && typeof i[1] === 'string') {
+        const wallpaperId = rustTrim(i[1]);
+        if (wallpaperId !== '' && charCount(wallpaperId) <= MAX_ID_CHARS) return { kind: 'workshop', wallpaperId };
+      }
+      return null;
+    }
+    if (!isPlainRecord(i)) return null;
+    if (i.kind === 'photo_api_draw') return { kind: 'photo_api_draw' };
+    if (i.kind === 'workshop' && typeof i.wallpaperId === 'string') {
+      const wallpaperId = rustTrim(i.wallpaperId);
+      if (wallpaperId !== '' && charCount(wallpaperId) <= MAX_ID_CHARS) return { kind: 'workshop', wallpaperId };
+    }
+    return null;
+  } catch { return null; }
+};
+
+/** Canonicalize one imported playlist the way the backend's serde +
+ *  `save_playlist` sanitize accept it: map form or seq form
+ *  (`[playlistId, name, mode, intervalSeconds, items, transition]`, missing
+ *  trailing fields taking their defaults), missing `mode` → `mixed`,
+ *  missing `intervalSeconds` → 900 (its serde default), legacy/unknown
+ *  transition spellings canonicalized via `canonicalTransitionType`, and a
+ *  seq-form transition (`[type, durationSeconds]`) accepted. Anything the
+ *  backend would reject at deserialize/save (blank/over-cap id or name,
+ *  wrong-typed interval, empty/over-cap items, no mode-allowed item,
+ *  malformed transition) reads null instead. */
+const canonicalizePlaylist = (p: unknown): Playlist | null => {
+  try {
+    let rec: Record<string, unknown> | null = null;
+    if (Array.isArray(p)) {
+      if (p.length > 6) return null;
+      rec = {};
+      (['playlistId', 'name', 'mode', 'intervalSeconds', 'items', 'transition'] as const)
+        .forEach((key, index) => { if (index < p.length) rec![key] = p[index]; });
+    } else if (isPlainRecord(p)) {
+      rec = p;
+    } else {
+      return null;
+    }
+    const rawId = rec.playlistId;
+    const rawName = rec.name;
+    if (typeof rawId !== 'string' || typeof rawName !== 'string') return null;
+    const playlistId = rustTrim(rawId);
+    const name = rustTrim(rawName);
+    if (playlistId === '' || charCount(playlistId) > MAX_ID_CHARS) return null;
+    if (name === '' || charCount(name) > MAX_NAME_CHARS) return null;
+    const mode = canonicalPlaylistMode(rec.mode);
+    if (!mode) return null;
+    let intervalSeconds = 900;
+    if (rec.intervalSeconds !== undefined) {
+      if (!isValidIntervalSeconds(rec.intervalSeconds)) return null;
+      intervalSeconds = rec.intervalSeconds as number;
+    }
+    const rawItems = rec.items;
+    if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > MAX_PLAYLIST_ITEMS) return null;
+    const items: Playlist['items'] = [];
+    for (const rawItem of rawItems) {
+      const item = canonicalPlaylistItem(rawItem);
+      if (!item) return null;
+      items.push(item);
+    }
+    // Mirror `save_playlist`: at least one item the mode actually allows
+    // (photos_only needs a photo draw; workshop_only needs a workshop item).
+    if (!items.some((i) => mode === 'mixed' ? true : mode === 'photos_only' ? i.kind === 'photo_api_draw' : i.kind === 'workshop')) return null;
+    let transition: Playlist['transition'];
+    const rawTransition = rec.transition;
+    if (rawTransition !== undefined && rawTransition !== null) {
+      let typeRaw: unknown;
+      let durationRaw: unknown;
+      if (Array.isArray(rawTransition)) {
+        if (rawTransition.length > 2) return null;
+        typeRaw = rawTransition[0];
+        durationRaw = rawTransition[1];
+      } else if (isPlainRecord(rawTransition)) {
+        typeRaw = rawTransition.type;
+        durationRaw = rawTransition.durationSeconds;
+      } else {
+        return null;
+      }
+      if (typeof typeRaw !== 'string' || typeof durationRaw !== 'number' || !Number.isFinite(durationRaw)) return null;
+      transition = { type: canonicalTransitionType(typeRaw), durationSeconds: durationRaw };
+    }
+    return {
+      playlistId,
+      name,
+      mode,
+      intervalSeconds,
+      items,
+      ...(transition ? { transition } : {}),
+    };
+  } catch { return null; }
+};
+
+const isValidPlaylist = (p: unknown): p is Playlist => canonicalizePlaylist(p) !== null;
 
 const isValidPreset = (p: unknown): p is WallpaperPreset =>
   isPlainRecord(p) &&
@@ -171,6 +275,42 @@ const safeStoredAlbumSlug = (entry: unknown): string | null => {
   } catch { return null; }
 };
 
+/** Guarded JSON stringify for draft/store reconciliation: a circular or
+ *  throwing-getter value yields undefined instead of throwing out of the
+ *  save/open handlers (where it would escape as an unhandled rejection). */
+const safeJsonStringify = (value: unknown): string | undefined => {
+  try { return JSON.stringify(value); } catch { return undefined; }
+};
+const cloneViaJson = <T,>(value: T): T => {
+  const text = safeJsonStringify(value);
+  if (text === undefined) return value;
+  try { return JSON.parse(text) as T; } catch { return value; }
+};
+/** Shape-guarded stored-playlist lookup: a non-array list (foreign seeded
+ *  state) reads as "no such playlist" (exists === false), and a
+ *  null/partial/throwing-getter entry is skipped instead of throwing a
+ *  TypeError out of `.find`/`.some` in the draft handlers. */
+const storedPlaylistsList = (): unknown[] | null => {
+  try {
+    const list = useAppStore.getState().playlists;
+    return Array.isArray(list) ? list : null;
+  } catch { return null; }
+};
+const findStoredPlaylist = (playlistId: unknown): unknown => {
+  try {
+    if (typeof playlistId !== 'string' || playlistId === '') return undefined;
+    const list = storedPlaylistsList();
+    if (!list) return undefined;
+    return list.find((entry) => {
+      try {
+        return !!entry && typeof entry === 'object'
+          && (entry as { playlistId?: unknown }).playlistId === playlistId;
+      } catch { return false; }
+    });
+  } catch { return undefined; }
+};
+const storedPlaylistExists = (playlistId: unknown): boolean => findStoredPlaylist(playlistId) !== undefined;
+
 /** Render snapshot for one STORE playlist entry: a null/partial/
  *  throwing-getter entry (foreign seeded state) must never throw the
  *  row render (the error boundary would replace the tab's repair UI).
@@ -201,7 +341,13 @@ const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
             const it = item as { kind?: unknown; wallpaperId?: unknown };
             const kind = it.kind;
             if (kind === 'photo_api_draw') items.push({ kind: 'photo_api_draw' });
-            else if (kind === 'workshop' && typeof it.wallpaperId === 'string') items.push({ kind: 'workshop', wallpaperId: it.wallpaperId });
+            else if (kind === 'workshop' && typeof it.wallpaperId === 'string') {
+              // Mirror the backend read sanitize: blank-after-trim and
+              // over-cap (>512 chars) workshop ids are dropped instead of
+              // being kept as dead items the save path would reject.
+              const trimmedId = rustTrim(it.wallpaperId);
+              if (trimmedId !== '' && charCount(trimmedId) <= MAX_ID_CHARS) items.push({ kind: 'workshop', wallpaperId: it.wallpaperId });
+            }
           } catch { /* skip the malformed item */ }
         }
       }
@@ -233,6 +379,9 @@ const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
  *  bounded so a foreign infinite list cannot freeze the tab. */
 const safePlaylistRows = (list: unknown): Playlist[] => {
   const out: Playlist[] = [];
+  // Dedupe first-wins by trimmed id: duplicate-id store entries rendered
+  // twice with the same key (and duplicate Edit/Delete targets).
+  const seenIds = new Set<string>();
   try {
     if (!Array.isArray(list)) return out;
     let examined = 0;
@@ -240,7 +389,14 @@ const safePlaylistRows = (list: unknown): Playlist[] => {
       examined += 1;
       if (examined > 10_000) break;
       const row = snapshotPlaylistRow(entry);
-      if (row) out.push(row);
+      if (!row) continue;
+      let dedupeKey = '';
+      try { dedupeKey = rustTrim(row.playlistId); } catch { dedupeKey = ''; }
+      if (dedupeKey) {
+        if (seenIds.has(dedupeKey)) continue;
+        seenIds.add(dedupeKey);
+      }
+      out.push(row);
     }
   } catch { /* preserve the yielded prefix */ }
   return out;
@@ -258,7 +414,9 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
   if (Array.isArray(data.presets) && data.presets.length > MAX_IMPORT_PRESETS) throw new Error(`Too many presets in the file (limit ${MAX_IMPORT_PRESETS})`);
   if (Array.isArray(data.albumSlugs) && data.albumSlugs.length > MAX_IMPORT_ALBUMS) throw new Error(`Too many albums in the file (limit ${MAX_IMPORT_ALBUMS})`);
   // Normalize ids/names the way the backend trims them, and dedupe by trimmed playlist id.
-  const validPlaylistsRaw = data.playlists.filter(isValidPlaylist);
+  const validPlaylistsRaw: Playlist[] = data.playlists
+    .map((p) => canonicalizePlaylist(p))
+    .filter((p): p is Playlist => p !== null);
   const seenIds = new Set<string>();
   const playlists: Playlist[] = [];
   for (const p of validPlaylistsRaw) {
@@ -486,7 +644,13 @@ export const PlaylistsView: React.FC<{
   // Whether the draft's playlist already existed in the store when the draft was
   // opened (vs brand-new): a missing store copy at save means "deleted elsewhere"
   // only for the former — a new playlist legitimately has no store copy yet.
-  const [draftExisted, setDraftExisted] = useState<boolean>(() => draftState?.existed ?? (draftState?.original ? useAppStore.getState().playlists.some((p) => p.playlistId === draftState.original?.playlistId) : false));
+  const [draftExisted, setDraftExisted] = useState<boolean>(() => {
+    // Shape-guarded (storedPlaylistExists): a non-array/throwing store
+    // list or a throwing `original.playlistId` getter reads as not-existed
+    // instead of throwing out of the initializer.
+    try { return draftState?.existed ?? (draftState?.original ? storedPlaylistExists(draftState.original.playlistId) : false); }
+    catch { return false; }
+  });
   // Saving/importing flags live in the module registry above, surviving a
   // tab-switch remount mid-flight instead of resetting to false on return.
   const playlistsBusy = usePlaylistsBusy();
@@ -546,11 +710,20 @@ export const PlaylistsView: React.FC<{
     // the match entirely, and two playlists sharing a stored name focused
     // the wrong row. The stored name is only a fallback for a row missing
     // its id (a new playlist has no row at all → heading fallback below).
-    const closingId = livePlaylistsDraftRef.current?.playlistId ?? null;
+    let closingId: string | null = null;
+    try { closingId = livePlaylistsDraftRef.current?.playlistId ?? null; } catch { closingId = null; }
     draftCloseIdRef.current = closingId;
-    draftCloseNameRef.current = closingId
-      ? (useAppStore.getState().playlists.find((p) => p.playlistId === closingId)?.name ?? null)
-      : null;
+    draftCloseNameRef.current = null;
+    if (closingId) {
+      // Shape-guarded lookup: a non-array/throwing store list (or a
+      // throwing `name` getter on the found entry) degrades to no name
+      // fallback instead of throwing out of the close path.
+      try {
+        const stored = findStoredPlaylist(closingId) as { name?: unknown } | undefined;
+        const storedName = stored?.name;
+        draftCloseNameRef.current = typeof storedName === 'string' ? storedName : null;
+      } catch { draftCloseNameRef.current = null; }
+    }
     draftCloseRefocusRef.current = true;
   };
   React.useEffect(() => {
@@ -679,9 +852,10 @@ export const PlaylistsView: React.FC<{
     confirmAction('Discard unsaved changes?', 'Discard changes', 'Your edits to this playlist will be lost.');
   const openDraft = (playlist: Playlist) => {
     setDraft(playlist);
-    setDraftOriginal(JSON.parse(JSON.stringify(playlist)) as Playlist);
+    setDraftOriginal(cloneViaJson(playlist));
     setDraftStash(null);
-    setDraftExisted(useAppStore.getState().playlists.some((p) => p.playlistId === playlist.playlistId));
+    // Shape-guarded existence (non-array store list reads false).
+    try { setDraftExisted(storedPlaylistExists(playlist.playlistId)); } catch { setDraftExisted(false); }
   };
   // Clear through the App-level setter directly as well as local state: an async caller
   // finishing after this view unmounted (tab switch) would otherwise no-op its local
@@ -761,13 +935,26 @@ export const PlaylistsView: React.FC<{
     // details drawer (or elsewhere) since this draft was opened. If the store copy no
     // longer matches the draft's base, refresh the draft from the store and abort —
     // saving the stale draft would silently overwrite those newer edits.
-    const storePlaylist = useAppStore.getState().playlists.find((p) => p.playlistId === draft.playlistId);
-    if (storePlaylist && draftOriginal && JSON.stringify(storePlaylist) !== JSON.stringify(draftOriginal)) {
-      setDraft(JSON.parse(JSON.stringify(storePlaylist)) as Playlist);
-      setDraftOriginal(JSON.parse(JSON.stringify(storePlaylist)) as Playlist);
-      setDraftStash(null);
-      toast.error(new Error('It was changed elsewhere, so this draft was refreshed to the saved version. Your unsaved edits were not saved — edit again and save to apply them.'), 'Playlist changed elsewhere');
-      return;
+    // Shape-guarded lookup + stringify: a non-array store list reads as
+    // no copy (the deleted-elsewhere branch below owns existed drafts),
+    // and an unstringifiable copy/base can never read as "unchanged" —
+    // it aborts the save instead of overwriting blind.
+    const storePlaylist = findStoredPlaylist(draft.playlistId) as Playlist | undefined;
+    if (storePlaylist && draftOriginal) {
+      const storeJson = safeJsonStringify(storePlaylist);
+      const baseJson = safeJsonStringify(draftOriginal);
+      if (storeJson === undefined || baseJson === undefined || storeJson !== baseJson) {
+        const refreshed = storeJson === undefined ? undefined : cloneViaJson(storePlaylist);
+        if (!refreshed || safeJsonStringify(refreshed) === undefined) {
+          toast.error(new Error('It was changed elsewhere, so this draft was not saved. Your unsaved edits were kept — edit again and save to apply them.'), 'Playlist changed elsewhere');
+          return;
+        }
+        setDraft(refreshed);
+        setDraftOriginal(cloneViaJson(storePlaylist));
+        setDraftStash(null);
+        toast.error(new Error('It was changed elsewhere, so this draft was refreshed to the saved version. Your unsaved edits were not saved — edit again and save to apply them.'), 'Playlist changed elsewhere');
+        return;
+      }
     }
     // Deleted elsewhere since this draft was opened: saving would resurrect it.
     // (A brand-new draft legitimately has no store copy — draftExisted is false.)

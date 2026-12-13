@@ -694,7 +694,7 @@ const FOREIGN_HTML_SCOPE_STOP_TAGS: [&str; 9] = [
 // above (integration points + breakouts now cover specials and
 // non-specials alike).
 #[allow(dead_code)]
-const SPECIAL_HTML_TAGS: [&str; 82] = [
+const SPECIAL_HTML_TAGS: [&str; 83] = [
     "address",
     "applet",
     "area",
@@ -713,6 +713,7 @@ const SPECIAL_HTML_TAGS: [&str; 82] = [
     "colgroup",
     "dd",
     "details",
+    "dialog",
     "dir",
     "div",
     "dl",
@@ -844,15 +845,24 @@ struct ForeignHtmlStack {
     /// the first SPECIAL above its match whatever the tag), so every
     /// distinct tag at a depth reuses this one entry instead of
     /// rescanning the segment per tag (M distinct tags × N segment
-    /// entries was quadratic). Valued by the blocker's
-    /// (index, stamp, name) — or `None` when the segment has no SPECIAL
-    /// element — plus the segment's total SPECIAL count at cache time.
-    /// A hit requires the blocker slot to still hold the same entry
-    /// (stamp + name + depth) and the SPECIAL total to be unchanged, so
-    /// trivial push/pop pairs ABOVE the blocker (e.g. interleaved
-    /// `<i></i>` between repeats — which cannot unblock the verdict) do
-    /// NOT invalidate it, while popping/rebuilding the blocker or
-    /// pushing/popping any SPECIAL element does.
+    /// entries was quadratic). Valued by the blocker's STABLE SLOT id
+    /// (see `SlotOrder`) plus its (stamp, name) — or `None` when the
+    /// segment has no SPECIAL element — plus the segment's total
+    /// SPECIAL count at cache time. Keying by slot (never by stack
+    /// index) makes a middle removal (`</form>`) an O(1) non-event for
+    /// every cached entry except one whose blocker slot IS the removed
+    /// entry: a removed entry below/above the blocker only shifts
+    /// ranks, which the Fenwick re-derives from the unchanged slot at
+    /// lookup, so `remove_entry` never rebuilds or re-keys this map.
+    /// A hit requires the slot to still be alive holding the same
+    /// entry (stamp + name + depth), the SPECIAL total to be
+    /// unchanged, and the slot to still be the segment's topmost
+    /// SPECIAL (checked against the per-name slot lists) — so trivial
+    /// push/pop pairs ABOVE the blocker (e.g. interleaved `<i></i>`
+    /// between repeats — which cannot unblock the verdict) do NOT
+    /// invalidate it, while popping/rebuilding the blocker changes
+    /// its stamp/aliveness and pushing a new SPECIAL above it fails
+    /// the topmost check.
     segment_special_top: HashMap<(usize, usize), (Option<(usize, u64, String)>, usize)>,
 }
 
@@ -1085,64 +1095,17 @@ impl ForeignHtmlStack {
         self.stamps.remove(idx);
         self.elem_lens.remove(idx);
         self.seqs.remove(idx);
-        // Update the segment-special cache INCREMENTALLY instead of
-        // clearing it: clearing forced a full segment rescan on the
-        // next any-other end tag after every `</form>` removal, which
-        // is quadratic over repeated form cycles under a deep segment.
-        // Per cached entry (keyed by depth + SPECIAL total):
-        // - blocker slot removed (`bidx == idx`): drop only that entry;
-        //   the next lookup for its depth/total recomputes once.
-        // - blocker above the removal (`bidx > idx`): shift its index
-        //   down one (stamp/name unchanged, still the topmost SPECIAL).
-        //   When the removed entry is itself SPECIAL and sits in this
-        //   entry's depth, its era total included the removed entry
-        //   (the blocker scan passed over it), so re-key the total
-        //   down by one — otherwise a later SPECIAL push restoring the
-        //   old total would hit this stale entry and miss the new
-        //   topmost blocker.
-        // - blocker below the removal (`bidx < idx`): unchanged. A
-        //   SPECIAL removed entry there was pushed AFTER this entry's
-        //   era was cached (as a SPECIAL above the blocker it would
-        //   have been the blocker), so the era total already excludes
-        //   it and becomes correct again now that it is gone.
-        // - `None` entries (no SPECIAL in the segment at cache time)
-        //   stay valid for their total: removal cannot create one.
-        // Entries for OTHER depths only shift indices. Two eras can
-        // collide onto one re-keyed total (a stale pre-push era and a
-        // post-push era); the larger blocker index wins, as it is the
-        // topmost SPECIAL under the merged total.
-        if !self.segment_special_top.is_empty() {
-            let removed_is_special = SPECIAL_HTML_TAGS.contains(&name.as_str());
-            let old = std::mem::take(&mut self.segment_special_top);
-            let mut updated: HashMap<(usize, usize), (Option<(usize, u64, String)>, usize)> =
-                HashMap::with_capacity(old.len());
-            for ((entry_depth, total), (cached, _stored_total)) in old {
-                if matches!(&cached, Some((bidx, _, _)) if *bidx == idx) {
-                    continue;
-                }
-                let new_total = if entry_depth == depth
-                    && removed_is_special
-                    && matches!(&cached, Some((bidx, _, _)) if *bidx > idx)
-                {
-                    total.saturating_sub(1)
-                } else {
-                    total
-                };
-                let new_cached = cached.map(|(bidx, stamp, cached_name)| {
-                    (if bidx > idx { bidx - 1 } else { bidx }, stamp, cached_name)
-                });
-                let rank = |c: &Option<(usize, u64, String)>| {
-                    c.as_ref().map(|(b, _, _)| *b + 1).unwrap_or(0)
-                };
-                match updated.get(&(entry_depth, new_total)) {
-                    Some((existing, _)) if rank(existing) >= rank(&new_cached) => {}
-                    _ => {
-                        updated.insert((entry_depth, new_total), (new_cached, new_total));
-                    }
-                }
-            }
-            self.segment_special_top = updated;
-        }
+        // No segment-special cache update here: entries are keyed by
+        // the blocker's STABLE SLOT id, and a removal changes only
+        // ranks (re-derived from slots by the Fenwick at lookup), never
+        // slot identities. The one entry whose blocker slot IS the
+        // removed slot fails its aliveness/stamp check at the next
+        // lookup and recomputes; every other entry — including `None`
+        // entries, whose total key is re-derived from the live segment
+        // counts — stays valid untouched. (The previous index-keyed
+        // cache rebuilt/re-keyed the WHOLE map on every removal:
+        // O(cache) per `</form>`, quadratic over repeated form cycles
+        // under a deep segment.)
     }
 
     /// Start index of the contiguous suffix segment at `depth` (the
@@ -1181,14 +1144,16 @@ impl ForeignHtmlStack {
 
     /// Index of the segment at `depth`'s topmost SPECIAL element (the
     /// any-other end-tag blocker), or `None` when the segment holds no
-    /// SPECIAL element. Cached PER DEPTH (see `segment_special_top`):
-    /// the walk that finds it runs once per depth/SPECIAL-total, then
-    /// every distinct end-tag name at that depth reuses the position —
-    /// the blocker is the first SPECIAL met scanning down from the
-    /// segment top, independent of the tag being closed. A cached
-    /// entry is exact while the segment's SPECIAL total is unchanged
-    /// and the blocker slot still holds the same entry (stamp + name +
-    /// depth — a pop/rebuild of that slot changes the stamp);
+    /// SPECIAL element. Cached PER DEPTH by stable slot (see
+    /// `segment_special_top`): the per-name slot-list resolution runs
+    /// once per depth/SPECIAL-total, then every distinct end-tag name
+    /// at that depth reuses the position — the blocker is the first
+    /// SPECIAL met scanning down from the segment top, independent of
+    /// the tag being closed. A cached entry is exact while the
+    /// segment's SPECIAL total is unchanged, the blocker slot still
+    /// holds the same entry (stamp + name + depth — a pop/rebuild of
+    /// that slot changes the stamp), and the slot is still the
+    /// segment's topmost SPECIAL slot;
     /// push/pop of non-SPECIAL entries above the blocker leaves both
     /// untouched and keeps hitting. The memo is keyed by
     /// `(depth, special_total)` — MULTIPLE entries per depth — so the
@@ -1204,33 +1169,84 @@ impl ForeignHtmlStack {
             return None;
         }
         let special_total: usize = special.iter().map(|name| self.seg_count(depth, name)).sum();
+        // The segment's topmost SPECIAL by STABLE SLOT, answered from
+        // the per-name slot lists (never a segment walk): for each
+        // SPECIAL name its last alive slot is its topmost entry
+        // overall, and when that slot's rank reaches into this segment
+        // (`rank >= start`) it is also its topmost segment entry — the
+        // segment is the contiguous suffix from `start`. The maximum
+        // rank over the SPECIAL names is the blocker. This doubles as
+        // the cache-validation oracle: a cached slot-keyed blocker is
+        // a hit only while it IS this topmost slot, which is exactly
+        // what a stale era (a SPECIAL removed below the blocker, then
+        // a fresh SPECIAL pushed above it as the total returns to the
+        // cached key) would violate.
+        let topmost_special_slot = |this: &Self| -> Option<(usize, usize)> {
+            let mut best: Option<(usize, usize)> = None; // (rank, slot)
+            for name in special {
+                if let Some(&slot) = this.slot_lists.get(*name).and_then(|list| list.last()) {
+                    let rank = this.order.rank(slot);
+                    if rank >= start && best.is_none_or(|(b, _)| rank > b) {
+                        best = Some((rank, slot));
+                    }
+                }
+            }
+            best.map(|(rank, slot)| (slot, rank))
+        };
         if let Some((cached, total)) = self.segment_special_top.get(&(depth, special_total)) {
             if *total == special_total {
                 match cached {
+                    // A `None` entry is only ever stored under total 0
+                    // (the scan that found nothing ran with a zero
+                    // SPECIAL count), and this lookup's key carries
+                    // that same live total — still no SPECIAL present.
                     None => return None,
-                    Some((idx, stamp, name)) => {
-                        if *idx >= start
-                            && self.open.get(*idx) == Some(name)
-                            && self.depths.get(*idx) == Some(&depth)
-                            && self.stamps.get(*idx) == Some(&stamp)
-                        {
-                            return Some(*idx);
+                    Some((slot, stamp, name)) => {
+                        // Slot-keyed hit: the slot must still be alive
+                        // (a middle removal of the blocker itself —
+                        // the ONLY removal that invalidates — flips
+                        // this), still hold the same entry at its
+                        // re-derived rank (stamp + name + depth), and
+                        // still be the topmost SPECIAL slot.
+                        if self.order.alive.get(*slot).copied() == Some(true) {
+                            let idx = self.order.rank(*slot);
+                            if idx >= start
+                                && self.open.get(idx) == Some(name)
+                                && self.depths.get(idx) == Some(&depth)
+                                && self.stamps.get(idx) == Some(&stamp)
+                                && topmost_special_slot(self).map(|(s, _)| s) == Some(*slot)
+                            {
+                                return Some(idx);
+                            }
                         }
                     }
                 }
             }
         }
-        // Cache miss: one top-down walk to the first SPECIAL element.
-        let mut found: Option<(usize, u64, String)> = None;
-        let mut i = self.open.len();
-        while i > start {
-            i -= 1;
-            if special.binary_search(&self.open[i].as_str()).is_ok() {
-                found = Some((i, self.stamps[i], self.open[i].clone()));
-                break;
+        // Cache miss/stale: resolve through the per-name slot lists
+        // (no segment walk), falling back to the top-down walk only if
+        // the index somehow disagrees with a nonzero SPECIAL total.
+        let found: Option<(usize, u64, String)> = match topmost_special_slot(self) {
+            Some((slot, idx)) => Some((slot, self.stamps[idx], self.open[idx].clone())),
+            None if special_total == 0 => None,
+            None => {
+                let mut found: Option<(usize, u64, String)> = None;
+                let mut i = self.open.len();
+                while i > start {
+                    i -= 1;
+                    if special.binary_search(&self.open[i].as_str()).is_ok() {
+                        let slot = self
+                            .order
+                            .slot_at_rank(i)
+                            .expect("alive entry at a live rank has a slot");
+                        found = Some((slot, self.stamps[i], self.open[i].clone()));
+                        break;
+                    }
+                }
+                found
             }
-        }
-        let result = found.as_ref().map(|(idx, _, _)| *idx);
+        };
+        let result = found.as_ref().map(|(slot, _, _)| self.order.rank(*slot));
         self.segment_special_top
             .insert((depth, special_total), (found, special_total));
         result
@@ -3071,7 +3087,17 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 let scope_stopped = integration_above
                     || foreign_html_stack.scope_stop_above_for(tag, idx)
                     || ordinary_stop_above;
-                if !foreign_above && !scope_stopped && !special_blocked {
+                // Pop-through stops at an open `select` inserted after
+                // the target (in either HTML stack, by ancestry seq):
+                // an end tag naming an ancestor below a select must not
+                // pop through the select (the select's own end tag is
+                // exempt — it closes the select itself).
+                let select_blocked = tag != "select"
+                    && (foreign_html_stack.has_name_seq_gt("select", target_seq)
+                        || html_ancestor_counts
+                            .rposition("select")
+                            .is_some_and(|p| html_ancestor_seqs[p] > target_seq));
+                if !foreign_above && !scope_stopped && !special_blocked && !select_blocked {
                     if tag == "form" {
                         // `</form>` removes the form node only: foreign
                         // content (and everything above the form) stays
@@ -3152,7 +3178,17 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     || SPECIAL_HTML_TAGS
                         .iter()
                         .any(|name| html_ancestor_counts.rposition_from(name, pos + 1).is_some()));
-            if special_blocked
+            // Pop-through stops at an open `select` above the target
+            // (ordinary stack above it, or a foreign-stack select
+            // inserted after it by ancestry seq); `</select>` itself
+            // is exempt.
+            let select_blocked = tag != "select"
+                && (html_ancestor_counts
+                    .rposition_from("select", pos + 1)
+                    .is_some()
+                    || foreign_html_stack.has_name_seq_gt("select", target_seq));
+            if select_blocked
+                || special_blocked
                 || (!matches!(tag, "table" | "td" | "th") && !foreign_elem_integration.is_empty())
                 || foreign_html_stack.has_scope_stop_seq_gt_for(tag, target_seq)
                 || scope_stop_tags_for(tag)
@@ -4127,13 +4163,27 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // main scanner).
                                         let anc_base =
                                             template_html_base.min(html_ancestor_stack.len());
-                                        let should_push = html_ancestor_auto_close(
-                                            &mut html_ancestor_stack,
-                                            &mut html_ancestor_counts,
-                                            &mut html_ancestor_seqs,
-                                            anc_base,
-                                            eff_name,
-                                        );
+                                        // In-select mode inside the
+                                        // template (mirror of the main
+                                        // scanner's ordinary gate): start
+                                        // tags other than the select-content
+                                        // tags are ignored while a `select`
+                                        // opened inside this template is open.
+                                        let in_select_ignored = html_ancestor_counts
+                                            .rposition_from("select", anc_base)
+                                            .is_some()
+                                            && !matches!(
+                                                eff_name,
+                                                "option" | "optgroup" | "select"
+                                            );
+                                        let should_push = !in_select_ignored
+                                            && html_ancestor_auto_close(
+                                                &mut html_ancestor_stack,
+                                                &mut html_ancestor_counts,
+                                                &mut html_ancestor_seqs,
+                                                anc_base,
+                                                eff_name,
+                                            );
                                         if should_push && !VOID_HTML_TAGS.contains(&eff_name) {
                                             html_ancestor_push(
                                                 &mut html_ancestor_stack,
@@ -4383,14 +4433,30 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // erase a later blocker.
                                         let anc_base =
                                             template_html_base.min(html_ancestor_stack.len());
-                                        handle_ordinary_html_end_tag(
-                                            &mut html_ancestor_stack,
-                                            &mut html_ancestor_counts,
-                                            &mut html_ancestor_seqs,
-                                            anc_base,
-                                            &tname,
-                                            &SPECIAL_HTML_TAGS,
-                                        );
+                                        // In-select mode inside the
+                                        // template (mirror of the main
+                                        // scanner): select-content end
+                                        // tags only while a `select`
+                                        // opened inside this template is open.
+                                        if html_ancestor_counts
+                                            .rposition_from("select", anc_base)
+                                            .is_some()
+                                            && !matches!(
+                                                tname.as_str(),
+                                                "option" | "optgroup" | "select"
+                                            )
+                                        {
+                                            // ignored in-select end tag
+                                        } else {
+                                            handle_ordinary_html_end_tag(
+                                                &mut html_ancestor_stack,
+                                                &mut html_ancestor_counts,
+                                                &mut html_ancestor_seqs,
+                                                anc_base,
+                                                &tname,
+                                                &SPECIAL_HTML_TAGS,
+                                            );
+                                        }
                                     }
                                 }
                                 continue;
@@ -4800,6 +4866,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         pos,
                                     );
                                 }
+                            } else if html_ancestor_counts.contains_key("select")
+                                && !matches!(tag_name.as_str(), "option" | "optgroup" | "select")
+                            {
+                                // In-select mode (ordinary stack,
+                                // simplified): end tags other than the
+                                // select-content tags are ignored while a
+                                // `select` is open — they must not pop
+                                // through (or truncate) the select or an
+                                // ancestor below it.
                             } else {
                                 handle_ordinary_html_end_tag(
                                     &mut html_ancestor_stack,
@@ -5015,35 +5090,52 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         } else {
                             &tag_name
                         };
-                        // Start-tag auto-close (p/li/dd/dt/headings/…)
-                        // runs even for voids (`hr` closes an open `p`);
-                        // only the push is void-gated.
-                        let should_push = html_ancestor_auto_close(
-                            &mut html_ancestor_stack,
-                            &mut html_ancestor_counts,
-                            &mut html_ancestor_seqs,
-                            0,
-                            eff_name,
-                        );
-                        // Table-part starts are ignored outside a
-                        // table/template context: with no table/template
-                        // open in either HTML stack (and no template
-                        // being scanned), the token inserts nothing.
-                        let table_part_ignored = TABLE_PART_TAGS.contains(&eff_name)
-                            && template_depth == 0
-                            && !html_ancestor_counts.contains_key("table")
-                            && !html_ancestor_counts.contains_key("template")
-                            && !foreign_html_stack.contains_name("table")
-                            && !foreign_html_stack.contains_name("template");
-                        if should_push && !table_part_ignored && !VOID_HTML_TAGS.contains(&eff_name)
-                        {
-                            html_ancestor_push(
+                        // In-select mode (ordinary stack, simplified):
+                        // while a `select` is open here, start tags other
+                        // than the select-content tags are ignored — no
+                        // auto-close, no push — so they cannot become
+                        // pop-through targets or close ancestors from
+                        // inside the select. `option`/`optgroup` insert
+                        // (auto-closing a previous option/optgroup) and
+                        // a fresh `select` runs the auto-close below,
+                        // which pops the open select and inserts nothing
+                        // for the new token.
+                        let ordinary_in_select_ignored = html_ancestor_counts
+                            .contains_key("select")
+                            && !matches!(eff_name, "option" | "optgroup" | "select");
+                        if !ordinary_in_select_ignored {
+                            // Start-tag auto-close (p/li/dd/dt/headings/…)
+                            // runs even for voids (`hr` closes an open `p`);
+                            // only the push is void-gated.
+                            let should_push = html_ancestor_auto_close(
                                 &mut html_ancestor_stack,
                                 &mut html_ancestor_counts,
                                 &mut html_ancestor_seqs,
-                                &mut ancestry_seq,
-                                eff_name.to_string(),
+                                0,
+                                eff_name,
                             );
+                            // Table-part starts are ignored outside a
+                            // table/template context: with no table/template
+                            // open in either HTML stack (and no template
+                            // being scanned), the token inserts nothing.
+                            let table_part_ignored = TABLE_PART_TAGS.contains(&eff_name)
+                                && template_depth == 0
+                                && !html_ancestor_counts.contains_key("table")
+                                && !html_ancestor_counts.contains_key("template")
+                                && !foreign_html_stack.contains_name("table")
+                                && !foreign_html_stack.contains_name("template");
+                            if should_push
+                                && !table_part_ignored
+                                && !VOID_HTML_TAGS.contains(&eff_name)
+                            {
+                                html_ancestor_push(
+                                    &mut html_ancestor_stack,
+                                    &mut html_ancestor_counts,
+                                    &mut html_ancestor_seqs,
+                                    &mut ancestry_seq,
+                                    eff_name.to_string(),
+                                );
+                            }
                         }
                     }
                     // Current-node check: an HTML element opened inside
@@ -6140,6 +6232,43 @@ mod tests {
                 "</{tag}> must not pop through the foreign root"
             );
         }
+    }
+
+    #[test]
+    fn ordinary_select_blocks_pop_through_and_ignores_contents() {
+        // In-select (ordinary stack): a start tag inside an open
+        // `select` is ignored (no ancestor push), and an end tag naming
+        // an ancestor BELOW the select stops at the select instead of
+        // popping through it — so a marker script still inside the svg
+        // below stays foreign/inert, and only the real marker after the
+        // select closes counts.
+        let decoy = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Decoy"}
+        ]));
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        // `</div>` names the div BELOW the select: pop-through stops at
+        // the select, the svg stays open, the decoy stays inert.
+        let page = parse_browse_page(&format!(
+            "<div><select><svg><g></div>{decoy}</g></svg></select></div>{real}"
+        ))
+        .unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // The `<div>` inside the select is ignored outright: with no
+        // div ancestor to pop through, `</div>` inside the svg matches
+        // nothing and the decoy stays inert.
+        let page = parse_browse_page(&format!(
+            "<select><div><svg><g></div>{decoy}</g></svg></select>{real}"
+        ))
+        .unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Select-content tags still process: options insert/auto-close
+        // and `</select>` closes the select, after which the real
+        // marker counts.
+        let page =
+            parse_browse_page(&format!("<select><option>one<option>two</select>{real}")).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
     }
 
     #[test]

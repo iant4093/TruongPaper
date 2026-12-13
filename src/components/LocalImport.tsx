@@ -71,6 +71,25 @@ export const LocalImport: React.FC<{
     try { if (err instanceof CancelledError) return true; } catch { /* fall through to the name check */ }
     try { return (err as { name?: unknown } | null)?.name === 'CancelledError'; } catch { return false; }
   };
+  // Guarded error text: a throwing `message` getter or throwing
+  // toString/String() must never escape the catch (skipping the error
+  // report entirely) — try the message, then String(err), then a
+  // generic fallback so a toast/status ALWAYS lands.
+  const safeErrorText = (err: unknown): string => {
+    try {
+      if (err instanceof Error) {
+        try {
+          const message: unknown = err.message;
+          if (typeof message === 'string') return message;
+        } catch { /* fall through to String(err) */ }
+      }
+    } catch { /* fall through to String(err) */ }
+    try {
+      const text = String(err);
+      if (typeof text === 'string') return text;
+    } catch { /* generic fallback below */ }
+    return 'Unknown error';
+  };
   // A throwing parent callback must never escape the import flow (it would
   // strand the busy mark / skip the refocus): report guarded.
   const reportError = (message: string) => {
@@ -476,7 +495,7 @@ export const LocalImport: React.FC<{
           ? await open({ directory: true, multiple: false, title: 'Choose a Wallpaper Engine item folder' })
           : await open({ directory: false, multiple: false, filters: VIDEO_FILTER, title: 'Choose a video' });
       } catch (err) {
-        if (!isCancelled(err)) reportError(err instanceof Error ? err.message : String(err));
+        if (!isCancelled(err)) reportError(safeErrorText(err));
         hadTriggerFocusAtStart = true;
         return;
       }
@@ -490,7 +509,7 @@ export const LocalImport: React.FC<{
         try { onStatus?.('Copying into your library…'); } catch { /* status only */ }
         importedItem = await importLocalWallpaper(path);
       } catch (err) {
-        if (!isCancelled(err)) reportError(err instanceof Error ? err.message : String(err));
+        if (!isCancelled(err)) reportError(safeErrorText(err));
       }
       // Success callbacks OUTSIDE the import try/catch, each in its own
       // try: the import succeeded, so a throwing onImported must not be

@@ -4,7 +4,7 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { MonitorSmartphone, X } from 'lucide-react';
-import { errorMessage, isCancelMessage, useAppStore } from '../store/useAppStore';
+import { errorMessage, isApplicationWallpaperType, isCancelMessage, useAppStore } from '../store/useAppStore';
 import { formatBytes, workshopTypeFromTags } from '../lib/format';
 import { Badge, Thumb } from './ui';
 import { useModalFocus } from '../lib/useModalFocus';
@@ -757,6 +757,11 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
 
   const open = !!preview && !authModalOpen;
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  // Backdrop press origin (Feedback parity): a press that started IN the
+  // panel and straddles onto the backdrop must not close — only a press
+  // that started on the backdrop itself closes (no recorded press = a
+  // bare/synthetic mousedown, which keeps closing as before).
+  const backdropPressRef = useRef<boolean | null>(null);
   useModalFocus(open, dialogRef, closeWorkshopPreview);
   // Settle refocus for Apply/Download/Cancel: disabling the clicked button
   // drops its focus to <body>. When the action settles without closing the
@@ -918,7 +923,15 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
           role="dialog"
           aria-modal="true"
           aria-label="Workshop Preview"
-          onMouseDown={(event) => { if (event.target === event.currentTarget) closeWorkshopPreview(); }}
+          onPointerDown={(event) => { backdropPressRef.current = event.target === event.currentTarget; }}
+          onMouseDown={(event) => {
+            // Left button only: a middle/right mousedown on the backdrop
+            // must not close the preview.
+            if (event.button !== 0) return;
+            const onBackdropPress = backdropPressRef.current;
+            backdropPressRef.current = null;
+            if (event.target === event.currentTarget && onBackdropPress !== false) closeWorkshopPreview();
+          }}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -1033,7 +1046,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                         const attempt = nextAttemptToken(applyingFor, 'apply');
                         setApplyingEntry(applyingFor, true);
                         void (async () => {
-                          if (installed.type === 'application' && !await ensureApplicationTrusted(installed)) {
+                          if (isApplicationWallpaperType(installed.type) && !await ensureApplicationTrusted(installed)) {
                             if (isCurrentAttempt(applyingFor, 'apply', attempt)
                               && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) {
                               toast.info(`“${installed.title}” was not run — it needs your trust first.`);

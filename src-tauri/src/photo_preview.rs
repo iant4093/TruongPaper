@@ -35,6 +35,69 @@ static DECODE_FAILURES: std::sync::LazyLock<
 const DECODE_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_DECODE_FAILURE_ENTRIES: usize = 256;
 
+/// Process/session start, captured at first use: preview `.part` temps
+/// older than this belong to a previous (possibly crashed) session and
+/// are swept by [`sweep_stale_preview_temps`].
+static SESSION_START: std::sync::LazyLock<SystemTime> = std::sync::LazyLock::new(SystemTime::now);
+/// Preview directories already swept this session (one listing per
+/// photo directory per process is enough for the stale-temp sweep).
+static SWEPT_PREVIEW_DIRS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Whether `name` matches this module's atomic-write temp pattern
+/// (`{target}.part{pid}-{counter}` from `write_atomic_excl`).
+fn is_preview_temp_name(name: &str) -> bool {
+    let Some((_, suffix)) = name.rsplit_once(".part") else {
+        return false;
+    };
+    let Some((pid, counter)) = suffix.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !counter.is_empty()
+        && counter.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Sweeps stale preview temp files (`.part{pid}-{counter}`) older than
+/// this session's start from `dir` (a confined preview directory under
+/// the pinned photos root), once per directory per process. Temps leak
+/// when a generation is interrupted between create and rename (crash,
+/// kill); without the sweep they accumulate beside every previewed
+/// photo forever. Only regular non-symlink files matching the temp
+/// pattern are removed; anything newer (possibly a live concurrent
+/// generation's temp) is left alone.
+fn sweep_stale_preview_temps(dir: &Path) {
+    {
+        let mut swept = SWEPT_PREVIEW_DIRS.lock();
+        if !swept.insert(dir.to_path_buf()) {
+            return;
+        }
+    }
+    let session_start = *SESSION_START;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_preview_temp_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if meta.modified().is_ok_and(|mtime| mtime < session_start) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 fn decode_failure_fresh(key: &(PathBuf, u64, u128)) -> bool {
     DECODE_FAILURES
         .lock()
@@ -977,6 +1040,11 @@ async fn load_preview(
     anyhow::ensure!(original.starts_with(&root), "photo is outside its cache");
     let fingerprint = fingerprint_open(&original).await?;
     let preview = photo_preview_path(&original);
+    // Sweep this photo directory's stale `.part` temps from previous
+    // sessions once (confined listing, our temp pattern only).
+    if let Some(parent) = preview.parent() {
+        sweep_stale_preview_temps(parent);
+    }
     if let Some(bytes) = cached_preview(&preview, &fingerprint).await {
         return Ok(LoadedPreview {
             bytes,
@@ -1096,6 +1164,23 @@ async fn load_preview(
                 == fingerprint_for_encode,
             "original changed while generating its preview"
         );
+        // Post-decode source revalidation (mirroring the pre-decode check
+        // above): the source may have been deleted while decoding — the
+        // opened fd still hashes identically, so the fd checks pass —
+        // and saving now would resurrect an orphan preview (plus its
+        // sidecar) for a photo that no longer exists. Re-canonicalize
+        // and re-confine the path, and require the path inode to still
+        // be the decoded file's before any cache write.
+        let canon_after = std::fs::canonicalize(&original_for_encode)?;
+        anyhow::ensure!(canon_after.starts_with(&root), "photo is outside its cache");
+        if opened_inode != 0 {
+            let path_meta = std::fs::metadata(&canon_after)?;
+            anyhow::ensure!(path_meta.is_file(), "photo is not a regular file");
+            anyhow::ensure!(
+                file_inode(&path_meta) == opened_inode,
+                "original changed while generating its preview"
+            );
+        }
         // A cache-write failure is a generation failure (negative-
         // cached by the caller like a decode failure): swallowing it
         // as a success cleared any recorded failure and rehashed +
@@ -1551,6 +1636,18 @@ fn save_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_temp_name_matches_only_our_atomic_temp_pattern() {
+        assert!(is_preview_temp_name("a.preview-v1.jpg.part1234-7"));
+        assert!(is_preview_temp_name("a.preview-v1.jpg.fp.part42-0"));
+        assert!(!is_preview_temp_name("a.preview-v1.jpg"));
+        assert!(!is_preview_temp_name("a.part"));
+        assert!(!is_preview_temp_name("a.part-1"));
+        assert!(!is_preview_temp_name("a.part12-x"));
+        assert!(!is_preview_temp_name("a.part12-3.bak"));
+        assert!(!is_preview_temp_name("notes.txt"));
+    }
 
     #[test]
     fn decode_failure_negative_cache_keys_on_the_stat_fingerprint() {

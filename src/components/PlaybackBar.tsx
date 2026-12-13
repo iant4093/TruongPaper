@@ -7,12 +7,58 @@ import { photoAlbumTitle, photoPreviewSrc, wallpaperPreviewSrc } from '../lib/fo
 import { LoadErrorCard } from './LoadErrorCard';
 import { Thumb } from './ui';
 import { endPlaybackNext, isPlaybackNextPending, tryBeginPlaybackNext, usePlaybackNextPending } from './SourceDetails';
+import { isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
+
+type PlaybackState = ReturnType<typeof useAppStore.getState>;
+
+/** The entry a display actually DRAWS, for the now-playing line: itself,
+ *  or — in span mode, when the routed span source is span-eligible and
+ *  this display is not pinned to its own video/web/application runtime —
+ *  the span source's entry. A routed photo/playlist apply lands its
+ *  runtime on the span source but keys its `photoStatus` entry by the
+ *  apply-target carrier, so the span source's own lookup misses a photo
+ *  plainly on screen (the PhotosApiView/MonitorsView routed resolution):
+ *  fall back to that routed carrier entry. The span source itself is
+ *  routed-group derived (`spanSourceMonitor`), not bare primary. */
+function drawnPlaybackFor(state: PlaybackState, monitorId: string | undefined) {
+  const monitor = monitorId ? state.monitors.find((m) => m.monitorId === monitorId) : undefined;
+  if (!monitor) return { monitor: undefined, wallpaper: undefined, photo: null as ReturnType<typeof currentWallpaperForMonitor>['photo'] };
+  let drawn = monitor;
+  let drawsSpan = false;
+  if (state.settings?.multiMonitorMode === 'span') {
+    const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus);
+    if (spanSource) {
+      if (spanSource.monitorId === monitor.monitorId) {
+        drawn = spanSource;
+        drawsSpan = true;
+      } else {
+        const ownItem = currentWallpaperForMonitor(monitor, state.wallpapers, state.photoStatus).wallpaper;
+        const pinnedNative = !!ownItem && (ownItem.type === 'video' || ownItem.type === 'web' || ownItem.type === 'application');
+        if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) {
+          drawn = spanSource;
+          drawsSpan = true;
+        }
+      }
+    }
+  }
+  const resolved = currentWallpaperForMonitor(drawn, state.wallpapers, state.photoStatus);
+  let photo = resolved.photo ?? null;
+  if (drawsSpan && !photo && !resolved.wallpaper) {
+    photo = routedSpanPhoto(drawn, state.monitors, state.wallpapers, state.photoStatus);
+  }
+  return { monitor: drawn, wallpaper: resolved.wallpaper, photo };
+}
 
 /** Everything the bar shows, derived to primitives so unrelated store updates do not re-render it. */
 function usePlaybackInfo() {
   return useAppStore(useShallow((s) => {
     const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
-    const { wallpaper, photo } = currentWallpaperForMonitor(monitor, s.wallpapers, s.photoStatus);
+    // Now-playing follows the DRAWN entry (span-routed when spanning), not
+    // only this display's own assignment: a spanned secondary draws the
+    // span source, and a routed photo may be keyed by its carrier.
+    const drawn = drawnPlaybackFor(s, monitor?.monitorId);
+    const drawnMonitor = drawn.monitor;
+    const { wallpaper, photo } = drawn;
     const policy = monitor ? s.policyStateByMonitor[monitor.monitorId] : undefined;
     const autoPaused = s.systemPowerReasons.length > 0 || (!!monitor && !!policy && policy !== 'playing');
     return {
@@ -20,18 +66,20 @@ function usePlaybackInfo() {
       monitorName: monitor?.name,
       paused: monitor?.userPaused ?? false,
       autoPaused,
-      kind: monitor?.activeSource.kind,
-      activeWallpaperId: monitor?.activeWallpaperId ?? null,
+      kind: drawnMonitor?.activeSource.kind,
+      activeWallpaperId: drawnMonitor?.activeWallpaperId ?? null,
       // Item identity (not title/preview metadata): what "next" actually
-      // changes. The monitor's own activeWallpaperId is the identity the
+      // changes. The drawn entry's activeWallpaperId is the identity the
       // backend reports — a library lookup miss must not fall through to a
-      // photo id (or null) and misdetect the change.
-      itemId: monitor?.activeWallpaperId ?? photo?.id ?? null,
-      canRotate: monitor?.activeSource.kind === 'photo_api' || monitor?.activeSource.kind === 'playlist',
-      playlistName: monitor?.activeSource.kind === 'playlist'
-        ? s.playlists.find((p) => monitor.activeSource.kind === 'playlist' && p.playlistId === monitor.activeSource.playlistId)?.name
+      // photo id (or null) and misdetect the change. When no entry is
+      // drawn from the span (independent/pinned), drawnMonitor IS this
+      // display, so its own identity is used exactly as before.
+      itemId: drawnMonitor?.activeWallpaperId ?? photo?.id ?? null,
+      canRotate: drawnMonitor?.activeSource.kind === 'photo_api' || drawnMonitor?.activeSource.kind === 'playlist',
+      playlistName: drawnMonitor?.activeSource.kind === 'playlist'
+        ? s.playlists.find((p) => drawnMonitor.activeSource.kind === 'playlist' && p.playlistId === drawnMonitor.activeSource.playlistId)?.name
         : undefined,
-      title: monitor?.activeSource.kind === 'none' ? 'No wallpaper'
+      title: drawnMonitor?.activeSource.kind === 'none' ? 'No wallpaper'
         : wallpaper?.title ?? (photo ? photoAlbumTitle(photo, s.photoStatus?.albumTitles) : 'No wallpaper selected'),
       preview: wallpaperPreviewSrc(wallpaper) ?? photoPreviewSrc(photo),
     };
@@ -207,7 +255,11 @@ export const PlaybackBar: React.FC = () => {
       releaseNextClaim();
       return;
     }
-    const itemId = m.activeWallpaperId ?? currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).photo?.id ?? null;
+    // Drawn-entry identity (span-routed when spanning): the snapshot
+    // monitor's own assignment alone misses a routed photo keyed by its
+    // carrier, stranding this clearance until the failsafe.
+    const drawnSnap = drawnPlaybackFor(state, snap.monitorId);
+    const itemId = drawnSnap.monitor?.activeWallpaperId ?? drawnSnap.photo?.id ?? null;
     if (itemId !== snap.itemId) {
       nextSnapshotRef.current = null;
       setNextPending(false);
@@ -251,8 +303,8 @@ export const PlaybackBar: React.FC = () => {
             if (landed) { clearIfSnap(); return; }
             continue;
           }
-          const freshItem = freshMonitor.activeWallpaperId
-            ?? currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo?.id ?? null;
+          const drawnFresh = drawnPlaybackFor(fresh, snap.monitorId);
+          const freshItem = drawnFresh.monitor?.activeWallpaperId ?? drawnFresh.photo?.id ?? null;
           if (freshItem !== snap.itemId) {
             console.warn('Advanced but the next-item report failed', err);
             clearIfSnap();

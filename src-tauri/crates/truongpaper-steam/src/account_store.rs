@@ -262,9 +262,11 @@ fn deflate(raw: &[u8]) -> std::io::Result<Vec<u8>> {
 
 /// Home-directory candidates for the Unix IsolatedStorage roots, std-only
 /// (no libc `getpwuid`, no `dirs` dependency):
-/// 1. `$HOME` when set, non-empty and absolute (an empty or relative HOME
-///    would make the roots CWD-relative and scan the process working
-///    directory — never acceptable for a credential-store scan).
+/// 1. `$HOME` when set, non-empty and absolute. A relative (non-empty)
+///    HOME yields NO candidates at all (fail closed, like a UID
+///    mismatch): .NET would use it verbatim as a CWD-relative root,
+///    so a passwd/conventional home could be the wrong user's store.
+///    An EMPTY HOME falls through to the candidates below.
 /// 2. Otherwise the passwd entry: `/etc/passwd` is parsed for the entry
 ///    whose UID matches `$UID` (when set) or whose name matches `$USER`,
 ///    and its home field (field 6) is used when absolute.
@@ -279,8 +281,14 @@ fn home_dir_candidates() -> Vec<PathBuf> {
             out.push(home);
             return out;
         }
-        // Empty/relative HOME: fall through to the passwd/conventional
-        // candidates instead of ever treating "" as a relative root.
+        // Relative (non-empty) HOME: fail closed with NO candidates,
+        // exactly like a UID mismatch below. .NET uses a relative HOME
+        // verbatim (a CWD-relative root this scan must never adopt),
+        // while the passwd/conventional fallbacks would resolve some
+        // OTHER home and could miss (or worse, rewrite) the store
+        // under the relative root .NET actually uses — so no candidate
+        // is proven, and callers treat the scan as incomplete.
+        return out;
     }
     #[cfg(unix)]
     {
@@ -411,24 +419,33 @@ fn home_dir_candidates() -> Vec<PathBuf> {
 
 /// Folders .NET may use as the per-user IsolatedStorage root. Empty or
 /// relative env values never produce a root (they would be CWD-relative):
-/// on Windows an empty/unset `LOCALAPPDATA` falls back to
-/// `%USERPROFILE%\AppData\Local`; on Unix an unset/empty/relative `HOME`
-/// falls back per [`home_dir_candidates`].
+/// on Windows BOTH the `LOCALAPPDATA` root and the
+/// `%USERPROFILE%\AppData\Local` root are scanned (`.NET`'s
+/// known-folder resolution, SHGetKnownFolderPath, can disagree with a
+/// redirected/stale `LOCALAPPDATA` env value, and a store under either
+/// root must be found — duplicates collapse canonically below); on
+/// Unix an unset/empty `HOME` falls back per [`home_dir_candidates`]
+/// and a relative `HOME` yields no HOME-derived root at all.
 fn isolated_storage_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if cfg!(windows) {
-        let local = std::env::var_os("LOCALAPPDATA")
+        let mut locals: Vec<PathBuf> = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-                    .map(|profile| profile.join("AppData").join("Local"))
-            });
-        if let Some(local) = local {
+        {
+            locals.push(local);
+        }
+        if let Some(profile_local) = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|profile| profile.join("AppData").join("Local"))
+        {
+            locals.push(profile_local);
+        }
+        for local in locals {
             roots.push(local.join("IsolatedStorage"));
         }
     } else {
@@ -447,8 +464,14 @@ fn isolated_storage_roots() -> Vec<PathBuf> {
             roots.push(home.join(".local/share/IsolatedStorage"));
         }
     }
+    // Dedupe by canonical identity (falling back to the literal path
+    // when the root does not exist yet): the two Windows roots above
+    // routinely resolve to the same folder through different spellings
+    // (env override vs profile-derived), and scanning it twice would
+    // only duplicate work.
     let mut seen = std::collections::HashSet::new();
-    roots.retain(|r| r.is_absolute() && seen.insert(r.clone()));
+    roots
+        .retain(|r| r.is_absolute() && seen.insert(r.canonicalize().unwrap_or_else(|_| r.clone())));
     roots
 }
 
@@ -491,15 +514,25 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
     if canonical_root.is_none() && existence_unproven(root) {
         complete = false;
     }
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    // Breadth-first (queue by depth): directories are POPPED in
+    // nondecreasing depth order, so the first visit to any canonical
+    // directory is its SHALLOWEST visit. That makes the visited set
+    // depth-safe: a directory first reached through a deep symlink
+    // chain (whose subtree the depth cap would truncate) is still
+    // scanned again via its shallow path, because the shallow entry
+    // is queued and popped before any deeper revisit. (The old LIFO
+    // stack with a depth-blind visited set let a deep first visit
+    // suppress the shallow one and silently truncate the subtree.)
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
     // Canonical identities of directories already scanned: an in-root
     // symlinked dir is pushed by its canonical target, and a self-link
     // (`a/self -> a`) or any link cycle would otherwise rescan the same
     // tree at every depth (branching^depth — a hang on sign-in/out, with
     // duplicate found paths). A revisit is NOT an incomplete scan: the
-    // tree under it was already scanned once.
+    // tree under it was already scanned once (at a depth <= this one).
     let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    while let Some((dir, depth)) = stack.pop() {
+    while let Some((dir, depth)) = queue.pop_front() {
         if let Ok(canon_dir) = dir.canonicalize() {
             if !visited_dirs.insert(canon_dir) {
                 continue;
@@ -575,7 +608,7 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
                 if is_link {
                     match (path.canonicalize(), &canonical_root) {
                         (Ok(canon_dir), Some(canon_root)) if canon_dir.starts_with(canon_root) => {
-                            stack.push((canon_dir, depth + 1));
+                            queue.push_back((canon_dir, depth + 1));
                         }
                         _ => {
                             complete = false;
@@ -586,7 +619,7 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
                         }
                     }
                 } else {
-                    stack.push((path, depth + 1));
+                    queue.push_back((path, depth + 1));
                 }
             } else if is_file
                 && file_name
@@ -786,9 +819,10 @@ pub struct ForgetOutcome {
 /// (`~/Library/Application Support/IsolatedStorage` etc.): an XDG-only root
 /// list (absolute `XDG_DATA_HOME` set, but no HOME-derived candidate at all)
 /// is NOT sufficient on its own — the token may sit in the Library location
-/// under a home this process failed to resolve. (On Windows the roots are
-/// built only from the known folder itself, so the plain empty-roots guard
-/// already covers it; on other Unix the XDG root is authoritative when set.)
+/// under a home this process failed to resolve. (On Windows both
+/// known-folder-derived roots are scanned whenever either env source
+/// resolves, so the plain empty-roots guard already covers it; on
+/// other Unix the XDG root is authoritative when set.)
 fn missing_required_known_folder_root() -> bool {
     cfg!(target_os = "macos") && home_dir_candidates().is_empty()
 }
@@ -1175,6 +1209,31 @@ mod tests {
         // with the store found exactly once.
         std::os::unix::fs::symlink(&sub, sub.join("self")).unwrap();
         std::os::unix::fs::symlink(root, sub.join("up")).unwrap();
+        let (found, complete) = store_files_scan(root);
+        assert!(complete);
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_bfs_finds_store_under_shallow_path_despite_deep_link() {
+        // The same canonical dir is reachable shallowly (`target/sub`)
+        // and through a deep symlink chain (`a/b/c/d/e/link` at the
+        // depth cap). Breadth-first popping visits it at its shallow
+        // depth first, so the store two levels under it is found and
+        // the scan stays complete; a depth-first walk that visited it
+        // via the deep link first would truncate the subtree at the
+        // cap and miss the store.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("target");
+        let sub = target.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let store_path = sub.join("account.config");
+        std::fs::write(&store_path, deflate(&store()).unwrap()).unwrap();
+        let deep = root.join("a/b/c/d/e");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::os::unix::fs::symlink(&target, deep.join("link")).unwrap();
         let (found, complete) = store_files_scan(root);
         assert!(complete);
         assert_eq!(found.len(), 1, "{found:?}");

@@ -72,8 +72,29 @@ impl SpriteSheet {
                 // Zero-area frames (dropped/out-of-range rects) collapse
                 // to a single texel point at the origin instead of
                 // mapping the whole quad onto their authored texel.
+                // A rect WHOLLY outside the texture (every corner past
+                // one edge, like `AtlasPacker`'s slot test) collapses
+                // the same way: clamping it to the boundary left a
+                // degenerate rect on the texture edge — a one-texel
+                // streak sampled along the whole quad edge.
+                let corners_x = [
+                    origin_raw.x,
+                    (origin_raw + v_axis_raw).x,
+                    (origin_raw + u_axis_raw).x,
+                    (origin_raw + v_axis_raw + u_axis_raw).x,
+                ];
+                let corners_y = [
+                    origin_raw.y,
+                    (origin_raw + v_axis_raw).y,
+                    (origin_raw + u_axis_raw).y,
+                    (origin_raw + v_axis_raw + u_axis_raw).y,
+                ];
+                let wholly_outside = corners_x.iter().copied().fold(f32::MIN, f32::max) <= 0.0
+                    || corners_x.iter().copied().fold(f32::MAX, f32::min) >= bounds.x
+                    || corners_y.iter().copied().fold(f32::MIN, f32::max) <= 0.0
+                    || corners_y.iter().copied().fold(f32::MAX, f32::min) >= bounds.y;
                 let (origin, u_axis, v_axis) =
-                    if u_axis_raw == Vec2::ZERO && v_axis_raw == Vec2::ZERO {
+                    if wholly_outside || (u_axis_raw == Vec2::ZERO && v_axis_raw == Vec2::ZERO) {
                         (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO)
                     } else {
                         (origin, u_axis, v_axis)

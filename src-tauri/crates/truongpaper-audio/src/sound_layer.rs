@@ -689,7 +689,19 @@ fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
                     // 1 byte/channel regardless of the bits field
                     // (even a lying 16-bit declaration, which would
                     // otherwise halve the frame count / bound).
-                    let alaw_mulaw = matches!(audio_format, 0x0006 | 0x0007);
+                    // WAVE_FORMAT_EXTENSIBLE (0xFFFE) with an A-law/µ-law
+                    // SubFormat GUID (the GUID's first field, at fmt-data
+                    // offset 24, is the subtype tag 6/7) decodes the same
+                    // way in symphonia — 1 byte/channel — so the subtype
+                    // must be consulted here too, not just the outer tag.
+                    // (The remaining GUID tail bytes are not re-validated:
+                    // honouring a claimed 6/7 subtype only ever RAISES
+                    // the frame count, the safe direction for a bound.)
+                    let extensible_alaw_mulaw = audio_format == 0xFFFE
+                        && chunk_len >= 40
+                        && matches!(data.get(24..28).map(le32), Some(6 | 7));
+                    let alaw_mulaw =
+                        matches!(audio_format, 0x0006 | 0x0007) || extensible_alaw_mulaw;
                     if channels > 0 && (bits_per_sample > 0 || alaw_mulaw) {
                         // Coded sample width in whole bytes (a multiple
                         // of 8 for every PCM/float format symphonia
@@ -3121,6 +3133,15 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     let mut packet_count: u64 = 0;
     let mut channels: u64 = 0;
     let mut is_opus = false;
+    // Vorbis ident blocksize exponents (byte 28: low nibble bs0, high
+    // nibble bs1): the smallest decodable block determines the
+    // per-packet output floor below. 0 = not (validly) seen.
+    let mut vorbis_min_block_frames: u64 = 0;
+    // OggFLAC (`fLaC` native mapping or the legacy 0x7F+"FLAC" mapping):
+    // frame headers inside the packets declare their block samples
+    // exactly like a native FLAC stream, including constant-subframe
+    // frames whose tiny payloads still emit the declared samples.
+    let mut is_flac = false;
     let mut scan_budget = OggScanBudget::new(bytes.len());
     while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
         let granule = i64::from_le_bytes(
@@ -3139,11 +3160,30 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
                 .filter(|&&seg| seg < 255)
                 .count() as u64,
         );
+        if bytes[body_start..].starts_with(b"fLaC") || bytes[body_start..].starts_with(b"\x7FFLAC")
+        {
+            is_flac = true;
+        }
         if sample_rate == 0 {
             let body = &bytes[body_start..];
             if body.starts_with(b"\x01vorbis") && body.len() >= 16 {
                 sample_rate = u64::from(le32(&body[12..16]));
                 channels = u64::from(body[11]);
+                if body.len() >= 29 {
+                    // Blocksize byte: exps 6..=13 are the valid ident
+                    // range (bs0 <= bs1), so the smallest block is
+                    // `1 << min_exp` samples and yields half that many
+                    // output frames (50% window overlap) — the same
+                    // `(1 << bs0_exp) >> 1` minimum the Vorbis setup
+                    // validation derives. Outside the valid range the
+                    // historical 32-frame floor below stands.
+                    let bs0_exp = u32::from(body[28] & 0x0F);
+                    let bs1_exp = u32::from(body[28] >> 4);
+                    let min_exp = bs0_exp.min(bs1_exp);
+                    if (6..=13).contains(&min_exp) {
+                        vorbis_min_block_frames = 1u64 << (min_exp - 1);
+                    }
+                }
             } else if body.starts_with(b"OpusHead") && body.len() >= 16 {
                 let sr = u64::from(le32(&body[12..16]));
                 sample_rate = if sr == 0 { 48_000 } else { sr };
@@ -3168,11 +3208,35 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     // Packet-count floor: the 100x ratio charge is not conservative
     // for crafted silent blocks (many tiny packets, forged low
     // granules): each packet still decodes to at least the format's
-    // minimum block output — Vorbis short block 64 samples (32
-    // output frames), Opus 2.5 ms (120 frames at 48 kHz) — times the
-    // channel count at 4 B/sample. Header packets (ident/comment/
-    // setup) are counted too; there are only a handful per stream.
-    let min_block_frames: u64 = if is_opus { 120 } else { 32 };
+    // minimum block output — Vorbis: half the ident's smallest block
+    // (`(1 << min_bs_exp) >> 1` frames, 32 for the classic 64-sample
+    // short block up to 4096 for a 8192-sample minimum block, instead
+    // of the old flat 32 that undercharged streams whose ident
+    // declares only long blocks), Opus 2.5 ms (120 frames at 48 kHz) —
+    // times the channel count at 4 B/sample. Header packets
+    // (ident/comment/setup) are counted too; there are only a handful
+    // per stream.
+    let min_block_frames: u64 = if is_opus {
+        120
+    } else if vorbis_min_block_frames > 0 {
+        vorbis_min_block_frames
+    } else {
+        32
+    };
+    // OggFLAC frame scan (mirrors the native FLAC bound): sum the
+    // block samples declared by every plausible FLAC frame header in
+    // the stream. A constant-subframe frame declares its full block
+    // size in its header while carrying a handful of payload bytes,
+    // so neither the ratio charge nor the 32-frame packet floor can
+    // bound it — the declared samples can. False syncs inside packet
+    // data only over-count (the safe direction), as in the native scan.
+    let flac_bound: u64 = if is_flac {
+        flac_scanned_samples(bytes)
+            .0
+            .saturating_mul(DECODED_FRAME_BYTES)
+    } else {
+        0
+    };
     let packet_floor = packet_count
         .saturating_mul(min_block_frames)
         .saturating_mul(channels.max(1))
@@ -3182,7 +3246,12 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     if scan_budget.exhausted {
         return None;
     }
-    Some(ratio_bound.max(granule_bound).max(packet_floor))
+    Some(
+        ratio_bound
+            .max(granule_bound)
+            .max(packet_floor)
+            .max(flac_bound),
+    )
 }
 
 /// Parses one MPEG Layer I/II/III frame header at `pos`: returns
@@ -3243,6 +3312,24 @@ fn mp3_frame_header(bytes: &[u8], pos: usize) -> Option<(usize, u64)> {
     } else {
         [11025, 12000, 8000, 0][sr_idx]
     };
+    // Layer II bitrate/mode combinations (mirroring symphonia's
+    // `parse_frame_header` rejection): mono may not use 224/256/320/384
+    // kbps, and non-mono may not use 32/48/56/80 kbps. Accepting such a
+    // header here made the bound walk JUMP `frame_len` bytes past real
+    // frame boundaries (symphonia rejects the header and rescans
+    // byte-by-byte instead), skipping frames the decoder would emit
+    // after resyncing. Returning `None` puts this walk in the same
+    // byte-scan resync mode.
+    if layer == 2 {
+        let mode = (h[3] >> 6) & 0x03; // 0 stereo, 1 joint, 2 dual, 3 mono
+        if mode == 3 {
+            if matches!(bitrate_kbps, 224 | 256 | 320 | 384) {
+                return None;
+            }
+        } else if matches!(bitrate_kbps, 32 | 48 | 56 | 80) {
+            return None;
+        }
+    }
     let samples: u64 = match layer {
         3 => 384,
         // Layer II is 1152 samples in every MPEG version (only Layer
@@ -5156,6 +5243,40 @@ mod tests {
                 "tag {tag:#x} must use 1 byte/sample"
             );
         }
+        // WAVE_FORMAT_EXTENSIBLE with an A-law SubFormat GUID: the
+        // OUTER tag is 0xFFFE, but symphonia decodes the GUID subtype
+        // (6 = A-law) at 1 byte/sample like the bare tag, so 8000 data
+        // bytes at 2 channels are 4000 frames — not 2000 at the
+        // declared 16 bits/sample. The same file with a PCM GUID (1)
+        // keeps the declared 2 bytes/sample.
+        for (subtype, expected_frames) in [(6u32, 4000u64), (7, 4000), (1, 2000)] {
+            let mut ext = Vec::new();
+            ext.extend_from_slice(b"RIFF");
+            ext.extend((4 + 8 + 40 + 8 + 8000u32).to_le_bytes());
+            ext.extend_from_slice(b"WAVEfmt ");
+            ext.extend(40u32.to_le_bytes());
+            ext.extend(0xFFFEu16.to_le_bytes()); // extensible
+            ext.extend(2u16.to_le_bytes()); // channels
+            ext.extend(8000u32.to_le_bytes());
+            ext.extend(16000u32.to_le_bytes());
+            ext.extend(4u16.to_le_bytes()); // block align (not governing)
+            ext.extend(16u16.to_le_bytes()); // bits (ignored for A/µ-law subtype)
+            ext.extend(22u16.to_le_bytes()); // cbSize
+            ext.extend(16u16.to_le_bytes()); // valid bits
+            ext.extend(3u32.to_le_bytes()); // channel mask (2ch)
+                                            // SubFormat GUID: Data1 = subtype tag, then the fixed
+                                            // KSDATAFORMAT tail.
+            ext.extend(subtype.to_le_bytes());
+            ext.extend_from_slice(&[0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]);
+            ext.extend_from_slice(b"data");
+            ext.extend(8000u32.to_le_bytes());
+            ext.extend_from_slice(&vec![0u8; 8000]);
+            assert_eq!(
+                wav_decoded_bound(&ext),
+                Some(expected_frames * DECODED_FRAME_BYTES),
+                "extensible subtype {subtype} spec frame"
+            );
+        }
         // MP3: MPEG1 Layer III 128 kbps @48 kHz frames are 384 B / 1152
         // samples; 100 frames -> 115200 samples * 8.
         let mut mp3 = Vec::new();
@@ -5493,6 +5614,86 @@ mod tests {
         // Encoded size whose ratio charge busts the decoded cap rejects.
         let huge = ogg_page(1, 3_000_000);
         assert!(decoded_size_bound(&huge) > MAX_DECODED_SOUND_BYTES);
+    }
+
+    #[test]
+    fn ogg_bound_charges_ident_blocksize_packet_floor_and_flac_frames() {
+        fn ogg_page_with_segments(segments: &[u8], body: &[u8], granule: i64) -> Vec<u8> {
+            let mut page = Vec::new();
+            page.extend_from_slice(b"OggS");
+            page.push(0);
+            page.push(0);
+            page.extend_from_slice(&granule.to_le_bytes());
+            page.extend_from_slice(&[0u8; 12]);
+            page.push(segments.len() as u8);
+            page.extend_from_slice(segments);
+            page.extend_from_slice(body);
+            let crc = ogg_page_crc(&page, 0, page.len());
+            page[22..26].copy_from_slice(&crc.to_le_bytes());
+            page
+        }
+        // Vorbis ident declaring 8192-sample minimum blocks
+        // (bs0_exp = bs1_exp = 13): every packet — including the 100
+        // crafted 1-byte packets behind forged granule 0 — decodes to
+        // at least (1 << 13) >> 1 = 4096 frames. The old flat 32-frame
+        // floor undercharged this by 128x.
+        let mut ident = b"\x01vorbis".to_vec();
+        ident.extend_from_slice(&[0u8; 4]); // version
+        ident.push(2); // channels @11
+        ident.extend_from_slice(&44_100u32.to_le_bytes()); // sample rate @12
+        ident.extend_from_slice(&[0u8; 12]); // bitrates @16..28
+        ident.push(0xDD); // bs0_exp = bs1_exp = 13 @28
+        assert_eq!(ident.len(), 29);
+        let mut segments = vec![29u8];
+        segments.extend(std::iter::repeat_n(1u8, 100));
+        let mut body = ident.clone();
+        body.extend_from_slice(&vec![0u8; 100]);
+        let page = ogg_page_with_segments(&segments, &body, 0);
+        // 101 packets * 4096 frames * 2ch * 4 B/sample.
+        assert_eq!(ogg_decoded_bound(&page), Some(101 * 4096 * 2 * 4));
+
+        // OggFLAC: three constant-subframe-style frames whose headers
+        // declare 4096 samples each (tiny payloads) must charge the
+        // declared samples like a native FLAC stream, even under a
+        // forged granule of 0 and a small compressed size.
+        fn crc8(bytes: &[u8]) -> u8 {
+            let mut crc: u8 = 0;
+            for &b in bytes {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if crc & 0x80 != 0 {
+                        (crc << 1) ^ 0x07
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+        fn flac_frame(sequence: u8) -> Vec<u8> {
+            // sync FF F8, blocksize enc 0xC (4096), sr enc 9, crc.
+            let mut f = vec![0xFF, 0xF8, 0xC9, 0x08, sequence];
+            let crc = crc8(&f);
+            f.push(crc);
+            f.extend_from_slice(&[0xAA; 4]); // tiny constant payload
+            f
+        }
+        let mut header_packet = b"fLaC".to_vec();
+        header_packet.extend_from_slice(&[0x80, 0, 0, 34]);
+        header_packet.extend_from_slice(&vec![0u8; 34]);
+        let mut segments = vec![header_packet.len() as u8];
+        let mut body = header_packet;
+        for i in 0..3u8 {
+            let frame = flac_frame(i);
+            segments.push(frame.len() as u8);
+            body.extend_from_slice(&frame);
+        }
+        let page = ogg_page_with_segments(&segments, &body, 0);
+        assert_eq!(
+            ogg_decoded_bound(&page),
+            Some(3 * 4096 * DECODED_FRAME_BYTES),
+            "OggFLAC frames charge their declared block samples"
+        );
     }
 
     #[test]
@@ -6181,14 +6382,52 @@ mod tests {
         assert!(declared_zero_sample_rate(&wav_adpcm(4, u16::MAX)));
         assert!(declared_zero_sample_rate(&wav_adpcm(0, 256)));
         // MPEG2 Layer II: factor 144 and 1152 samples in all versions.
-        let mp2_mpeg2 = [0xFFu8, 0xF5, 0x94, 0x00]; // MPEG2 L2, 80 kbps @ 24000
-        assert_eq!(mp3_frame_header(&mp2_mpeg2, 0), Some((480, 1152)));
+        // (128 kbps idx 12 @ 24000: 144*128000/24000 = 768. The 80 kbps
+        // stereo combination this used to assert is one symphonia's
+        // Layer II bitrate/mode table rejects — see below.)
+        let mp2_mpeg2 = [0xFFu8, 0xF5, 0xC4, 0x00]; // MPEG2 L2, 128 kbps @ 24000
+        assert_eq!(mp3_frame_header(&mp2_mpeg2, 0), Some((768, 1152)));
+        // Layer II bitrate/mode rejections (symphonia's table): MPEG1
+        // mono at 224 kbps (idx 12) and MPEG1 stereo at 32 kbps (idx 1)
+        // are not frames — the walk must rescan, not jump.
+        let mp2_mono_224 = [0xFFu8, 0xFD, 0xC0, 0xC0]; // MPEG1 L2, mono, 224 kbps @44100
+        assert_eq!(mp3_frame_header(&mp2_mono_224, 0), None);
+        let mp2_stereo_32 = [0xFFu8, 0xFD, 0x10, 0x00]; // MPEG1 L2, stereo, 32 kbps @44100
+        assert_eq!(mp3_frame_header(&mp2_stereo_32, 0), None);
+        // The valid neighbours stay accepted: MPEG1 mono 192 kbps
+        // (idx 10) and MPEG1 stereo 64 kbps (idx 4).
+        let mp2_mono_192 = [0xFFu8, 0xFD, 0xA0, 0xC0];
+        assert!(mp3_frame_header(&mp2_mono_192, 0).is_some());
+        let mp2_stereo_64 = [0xFFu8, 0xFD, 0x40, 0x00];
+        assert!(mp3_frame_header(&mp2_stereo_64, 0).is_some());
         // MPEG1 Layer III unchanged: 144 / 1152. (128 kbps @48000: 144*128000/48000=384)
         let mp3_mpeg1 = [0xFFu8, 0xFB, 0x94, 0x00];
         assert_eq!(mp3_frame_header(&mp3_mpeg1, 0), Some((384, 1152)));
         // MPEG2 Layer III unchanged: 72 / 576. (128 kbps idx 12 @24000: 72*128000/24000=384)
         let mp3_mpeg2 = [0xFFu8, 0xF3, 0xC4, 0x00];
         assert_eq!(mp3_frame_header(&mp3_mpeg2, 0), Some((384, 576)));
+    }
+
+    #[test]
+    fn mp2_invalid_bitrate_mode_header_rescans_instead_of_jumping() {
+        // MPEG1 Layer II stereo 64 kbps @44100: 144*64000/44100 = 208 B.
+        fn valid_frame() -> Vec<u8> {
+            let mut f = vec![0u8; 208];
+            f[..4].copy_from_slice(&[0xFF, 0xFD, 0x40, 0x00]);
+            f
+        }
+        // One valid frame, then an invalid mono-224 kbps Layer II
+        // header (its claimed 731 B frame would jump over the valid
+        // frames behind it), then four more valid frames. Rejecting
+        // the invalid header puts the walk in byte-scan resync mode:
+        // all five valid frames are counted.
+        let mut stream = valid_frame();
+        stream.extend_from_slice(&[0xFF, 0xFD, 0xC0, 0xC0]);
+        stream.extend_from_slice(&[0u8; 16]);
+        for _ in 0..4 {
+            stream.extend(valid_frame());
+        }
+        assert_eq!(mp3_decoded_bound(&stream), Some(5 * 1152 * 8));
     }
 
     #[test]

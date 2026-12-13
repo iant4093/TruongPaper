@@ -207,6 +207,16 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       const escaped = id.replace(/["\\]/g, '\\$&');
       return document.querySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
     };
+    // Remount seeding for shared in-flight ids: a flight begun on a
+    // previous mount lives in the shared in-flight set, but this instance's
+    // card map starts empty — seed each one's captured card from the live
+    // DOM so away tracking keys on its real card instead of ever falling
+    // back to "any card is inside".
+    for (const id of downloadInFlightRef.current) {
+      if (downloadCardElRef.current.get(id) != null) continue;
+      const live = liveCardForId(id);
+      if (live) downloadCardElRef.current.set(id, live);
+    }
     // Reveal-scroll exemption (mirroring AllWallpapersView): tabbing to a
     // below-fold Cancel makes the browser scroll its scroller (the event
     // target, never inside the card) to reveal the button while focus
@@ -287,8 +297,22 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       if (card) {
         const cid = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-download-id');
         if (cid === id) { downloadCardElRef.current.set(id, card); return true; }
-        // A different card: inside only under the null-initiation fallback
-        // (no card was captured for this flight).
+        // A different IDENTIFIED card is outside this flight — resolved
+        // event-target-first, before any capture fallback: for a shared
+        // flight begun on a previous mount this instance captured no card
+        // (its per-instance maps start empty), so the null fallback would
+        // read EVERY other card as inside this flight and poison its away
+        // record/recovery. Live-resolve this flight's own card now
+        // (seeding the capture for later events): present here, the event
+        // is in another card; absent, this flight's card is not on this
+        // surface at all — either way it is not inside this flight's card.
+        if (cid !== null) {
+          const live = liveCardForId(id);
+          if (live) downloadCardElRef.current.set(id, live);
+          return false;
+        }
+        // An ID-LESS card cannot be attributed to a flight: inside only
+        // under the null-initiation fallback (no card captured).
         return downloadCardElRef.current.get(id) == null;
       }
       let cardEl = downloadCardElRef.current.get(id);

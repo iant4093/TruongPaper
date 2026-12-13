@@ -319,9 +319,28 @@ it('round-27: a throwing getComputedStyle at reveal does not remove the cover; t
   // Round-38 #22: the heal RETAINS element-awareness — only the root
   // carries the custom opacity; any other element still reads '1', so a
   // reveal reading the wrong element keeps failing this leg.
-  p.getComputedStyle.mockImplementation((el: unknown) => ({ opacity: el === p.root ? '0.42' : '1' }));
+  // Round-39 #26: the heal fake ALSO retains the page()'s covered-state
+  // semantics + disabledDuringReads recording, instead of returning
+  // '0.42' unconditionally for the root: covered = cover still appended
+  // (remove never called) AND its sheet ENABLED (cover.disabled false)
+  // reads '0' — exactly the real cascade. The retry reveal neutralizes
+  // via `disabled = true` BEFORE its live read, so the healed read must
+  // record disabled=true and yield '0.42'; a display-only neutralization
+  // mutant would read covered here ('0') and fail the fade pin below.
+  // (The throwing first attempt recorded nothing: the fake throws at
+  // entry, before the recording line.)
+  expect(p.disabledDuringReads).toEqual([]);
+  p.getComputedStyle.mockImplementation((el: unknown) => {
+    const covered = p.cover.remove.mock.calls.length === 0 && !p.cover.disabled;
+    const isRoot = el === p.document.documentElement;
+    if (isRoot) p.disabledDuringReads.push(p.cover.disabled);
+    return { opacity: isRoot ? (covered ? '0' : '0.42') : '1' };
+  });
   expect(p.getComputedStyle(p.cover)).toEqual({ opacity: '1' });
   p.reveal();
+  // Round-39 #26: the healed live read recorded the sheet DISABLED during
+  // the read (the load-bearing neutralization), exactly once.
+  expect(p.disabledDuringReads).toEqual([true]);
   expect(p.root.animate).toHaveBeenCalledTimes(1);
   expect(p.root.animate).toHaveBeenCalledWith(
     [{ opacity: 0 }, { opacity: '0.42' }],

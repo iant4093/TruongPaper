@@ -277,13 +277,18 @@ fn hoist_sampler_declarations(source: &str) -> String {
             depth -= 1;
         }
         let code = t.split("//").next().unwrap_or(t).trim();
+        // Masked starter test: a block-comment-led declaration
+        // (`/*c*/ uniform sampler2D …`) read `/*c*/` as the first token
+        // under the `//`-only strip and never hoisted.
+        let masked_code = strip_comments(code);
+        let masked_code = masked_code.trim();
         // A wrapped sampler declaration (`uniform sampler2D\n g_Texture0;`
         // or split after a comma) hoists as one block: moving only its
         // first physical line above the `#include` let the include
         // expansion land mid-declaration. The starter test accepts a
         // sampler type with no declarators yet on the first line.
         let is_sampler_start = depth == 0
-            && (uniform_decl_rest(code).is_some_and(|rest| {
+            && (uniform_decl_rest(masked_code).is_some_and(|rest| {
                 let ty = rest.split_whitespace().next().unwrap_or("");
                 (ty.starts_with("sampler") && ty != "sampler")
                     || ty.starts_with("isampler")
@@ -294,9 +299,9 @@ fn hoist_sampler_declarations(source: &str) -> String {
             // the lone-keyword line, so probe with a trailing space — a
             // rest that is then empty is the newline-split starter the
             // block join below completes (like `joined_uniform_lines`).
-            || uniform_decl_rest(&format!("{code} "))
+            || uniform_decl_rest(&format!("{masked_code} "))
                 .is_some_and(|rest| rest.trim().is_empty()));
-        if is_sampler_start && !code.contains(';') {
+        if is_sampler_start && !masked_code.contains(';') {
             let mut block: Vec<&str> = vec![line];
             let mut joined_code = code.to_string();
             let mut j = idx + 1;
@@ -533,14 +538,30 @@ fn expand_includes_recursive(
 /// old literal single-space prefixes missed entirely. Returns
 /// `(kind, width, declarators)` with declarators as the remaining text.
 fn parse_varying_decl(core: &str) -> Option<(&str, usize, &str)> {
-    fn take_token<'a>(s: &'a str) -> Option<(&'a str, &'a str)> {
-        let s = s.trim_start();
-        let end = s.find(char::is_whitespace).unwrap_or(s.len());
-        if end == 0 {
-            None
-        } else {
-            Some((&s[..end], &s[end..]))
+    // Tokenise the comment-masked twin (`strip_comments` preserves byte
+    // length, so offsets index `core` directly): a block/line comment in
+    // ANY position — leading (`/*c*/ varying …`), between the storage
+    // qualifier and the type (`varying /*c*/ vec4 …`), between qualifiers,
+    // or between the type and the declarators (`vec4 /*c*/ v_X;`) — is a
+    // token separator, and previously read as the token itself at every
+    // position the leading-comment strip did not cover.
+    let masked = strip_comments(core);
+    fn take_token(masked: &str, mut pos: usize) -> Option<(usize, usize, usize)> {
+        let bytes = masked.as_bytes();
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
         }
+        let start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        (pos > start).then_some((start, pos, pos))
+    }
+    fn skip_layout_at(masked: &str, pos: usize) -> usize {
+        // The preprocessor's `skip_layout_prefix` returns the text after
+        // any balanced `layout(…)` prefixes (trimmed when there is none).
+        let after = skip_layout_prefix(&masked[pos..]);
+        masked.len() - after.len()
     }
     let is_qualifier = |tok: &str| {
         matches!(
@@ -558,34 +579,43 @@ fn parse_varying_decl(core: &str) -> Option<(&str, usize, &str)> {
     // A balanced `layout(…)` prefix may lead the declaration
     // (`layout(location = 0) varying vec4 …`) or sit between the storage
     // qualifier and the type: skip it like `uniform_decl_rest` does.
-    let (mut tok, mut rest) = take_token(skip_layout_prefix(core.trim()))?;
+    let (mut tok_s, mut tok_e, mut next) = take_token(&masked, skip_layout_at(&masked, 0))?;
     // Precision/interpolation qualifiers may precede the storage qualifier
     // (`highp varying vec4 …`, `flat varying vec4 …`, `flat highp out vec4 …`)
     // and sit between it and the type (`varying highp vec4 …`,
     // `varying flat vec4 …`); skip any run in either position.
-    while is_qualifier(tok) {
-        let (k, r) = take_token(skip_layout_prefix(rest))?;
-        tok = k;
-        rest = r;
+    while is_qualifier(&masked[tok_s..tok_e]) {
+        let (k_s, k_e, k_n) = take_token(&masked, skip_layout_at(&masked, next))?;
+        tok_s = k_s;
+        tok_e = k_e;
+        next = k_n;
     }
-    let kind = tok;
+    let kind = &core[tok_s..tok_e];
     if !matches!(kind, "varying" | "in" | "out") {
         return None;
     }
-    let (mut tok, mut rest2) = take_token(skip_layout_prefix(rest))?;
-    while is_qualifier(tok) {
-        let (k, r) = take_token(skip_layout_prefix(rest2))?;
-        tok = k;
-        rest2 = r;
+    let (mut tok_s, mut tok_e, mut next2) = take_token(&masked, skip_layout_at(&masked, next))?;
+    while is_qualifier(&masked[tok_s..tok_e]) {
+        let (k_s, k_e, k_n) = take_token(&masked, skip_layout_at(&masked, next2))?;
+        tok_s = k_s;
+        tok_e = k_e;
+        next2 = k_n;
     }
-    let (ty, rest) = (tok, rest2);
+    let ty = &masked[tok_s..tok_e];
     let width = match ty {
         "vec2" | "float2" | "ivec2" | "uvec2" | "bvec2" => 2,
         "vec3" | "float3" | "ivec3" | "uvec3" | "bvec3" => 3,
         "vec4" | "float4" | "ivec4" | "uvec4" | "bvec4" => 4,
         _ => return None,
     };
-    Some((kind, width, rest.trim_start()))
+    // Declarators start at the first masked non-whitespace after the type
+    // (skipping any comment between the type and the first declarator).
+    let mut rest_start = next2;
+    let mbytes = masked.as_bytes();
+    while rest_start < mbytes.len() && mbytes[rest_start].is_ascii_whitespace() {
+        rest_start += 1;
+    }
+    Some((kind, width, &core[rest_start..]))
 }
 
 /// Physical lines with wrapped `varying`/`in` declarations joined onto
@@ -1604,7 +1634,7 @@ fn declared_int_function_names(src: &str) -> HashSet<String> {
     let cleaned: String = strip_comments(src);
     let bytes = cleaned.as_bytes();
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut map: HashMap<String, bool> = HashMap::new();
+    let mut map: HashMap<String, String> = HashMap::new();
     let mut ambiguous: HashSet<String> = HashSet::new();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1656,10 +1686,16 @@ fn declared_int_function_names(src: &str) -> HashSet<String> {
         }
         match map.entry(name.to_string()) {
             std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(true);
+                e.insert(ty_tok.to_string());
             }
-            std::collections::hash_map::Entry::Occupied(_) => {
-                ambiguous.insert(name.to_string());
+            std::collections::hash_map::Entry::Occupied(e) => {
+                // A second declaration with the SAME return type is the
+                // same function (a prototype plus its definition, or a
+                // sibling declaration in a mutually exclusive branch):
+                // only a differing return type makes the name ambiguous.
+                if e.get() != ty_tok {
+                    ambiguous.insert(name.to_string());
+                }
             }
         }
         i += 1;
@@ -6431,6 +6467,14 @@ fn convert_one_scalar_decl(
     widths: &HashMap<String, usize>,
     array_dims: &HashMap<String, usize>,
 ) -> Option<String> {
+    // Tokenise the comment-masked twin first (block comments blanked to
+    // spaces, byte length and string literals preserved): an unspaced
+    // block comment is a token separator everywhere in the declaration
+    // head — `float/*c*/x = …`, `const/*c*/float x`, and the declarator
+    // name in `x/*c*/= …` (the `name_raw` `is_ident` check below) — and
+    // whitespace splitting on the raw text glued such tokens together.
+    let masked_owned = strip_comments(t);
+    let t = masked_owned.as_str();
     // Leading qualifiers (`const`/`highp`/`mediump`/`lowp`, any order) are
     // preserved verbatim and skipped: `const float x = …` and
     // `highp vec3 c = …` are the same declaration shape as the plain form
@@ -9281,11 +9325,14 @@ pub(crate) fn joined_uniform_lines(src: &str) -> Vec<String> {
         let first_code = first.split("//").next().unwrap_or(first).trim();
         // Mid-line starters count too (`float g = 1.0; uniform vec4
         // g_A,`): the segment after the last `;` is the starter, and
-        // joining runs until that segment terminates.
-        if unterminated_uniform_start(first_code) {
+        // joining runs until that segment terminates. The starter test
+        // runs on the comment-masked text so a block-comment-led starter
+        // (`/*c*/ uniform vec4 …`) still joins; the joined output keeps
+        // the raw first line.
+        if unterminated_uniform_start(&strip_comments(first_code)) {
             let mut acc = first_code.to_string();
             let mut j = i + 1;
-            while j < lines.len() && unterminated_uniform_start(&acc) {
+            while j < lines.len() && unterminated_uniform_start(&strip_comments(&acc)) {
                 // A `#directive` line breaks the join (it is emitted as
                 // its own line next, then joining resumes): appending
                 // it folded the directive into the declarator list.
@@ -9322,7 +9369,10 @@ fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
             Some((code, comment)) => (code.trim(), Some(comment.trim())),
             None => (first, None),
         };
-        if unterminated_uniform_start(first_code) {
+        // Masked starter test (see `joined_uniform_lines`): a
+        // block-comment-led starter joins too; trailing `//` metadata
+        // comments are still carried onto the joined line below.
+        if unterminated_uniform_start(&strip_comments(first_code)) {
             let mut acc = first_code.to_string();
             let mut comments: Vec<&str> = Vec::new();
             if let Some(c) = first_comment {
@@ -9331,7 +9381,7 @@ fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
                 }
             }
             let mut j = i + 1;
-            while j < lines.len() && unterminated_uniform_start(&acc) {
+            while j < lines.len() && unterminated_uniform_start(&strip_comments(&acc)) {
                 if lines[j].trim().starts_with('#') {
                     break;
                 }
@@ -9440,13 +9490,21 @@ fn collect_global_const_ints(
         let mut li = 0usize;
         while li < physical.len() {
             let code_i = physical[li].split("//").next().unwrap_or(physical[li]);
-            let seg = code_i.rsplit([';', '}']).next().unwrap_or(code_i).trim();
+            // Masked starter segment: a block-comment-led wrapped `const`
+            // (`/*c*/ const int A = 1,`) read `/*c*/` as the first token
+            // under the `//`-only strip and never joined.
+            let masked_i = strip_comments(code_i);
+            let seg = masked_i
+                .rsplit([';', '}'])
+                .next()
+                .unwrap_or(&masked_i)
+                .trim();
             if wrapped_decl_starter(seg, &["const"]) {
                 let mut acc = code_i.to_string();
                 let mut j = li + 1;
                 while j < physical.len() {
                     let cont_code = physical[j].split("//").next().unwrap_or(physical[j]);
-                    let terminated = cont_code.contains(';');
+                    let terminated = strip_comments(cont_code).contains(';');
                     acc.push(' ');
                     acc.push_str(cont_code.trim());
                     j += 1;
@@ -10347,6 +10405,12 @@ fn upgrade_to_naga_glsl450(
             let line_owned: String = {
                 let first = first_text.trim();
                 let first_code = first.split("//").next().unwrap_or(first).trim();
+                // Masked first line for the starter tests below: a
+                // block-comment-led line (`/*c*/ varying vec4 a,`) read
+                // `/*c*/` as the first token under the `//`-only strip, so
+                // `wrapped_decl_starter`/`unterminated_uniform_start`
+                // missed the wrap and orphaned the continuation declarator.
+                let masked_first_code = strip_comments(first_code).trim().to_string();
                 // ALL wrapped attribute/varying/in/out declarations join
                 // (after comma, type, keyword, or qualifiers-only), by
                 // the shared rule `attribute_declarations` reflects
@@ -10355,7 +10419,8 @@ fn upgrade_to_naga_glsl450(
                 // `in mat4\n m;` advanced 1 location here vs 4 in
                 // reflection (location collision). `flat …` prefixes
                 // count too (precision-only stripping missed them).
-                let is_varying_start = wrapped_decl_starter(first_code, &["varying", "in", "out"]);
+                let is_varying_start =
+                    wrapped_decl_starter(&masked_first_code, &["varying", "in", "out"]);
                 // Wrapped `uniform` declarations join the same way
                 // (`uniform vec4 g_A,\n g_B;`): the first line is
                 // dropped with the UBO uniforms below, so without
@@ -10365,9 +10430,10 @@ fn upgrade_to_naga_glsl450(
                 // line (`float g = 1.0; uniform vec4 g_A,`) joins too:
                 // scan the segment after the last `;` like the other
                 // passes, and run until that segment terminates.
-                let is_uniform_start = unterminated_uniform_start(first_code);
-                let is_attribute_start = wrapped_decl_starter(first_code, &["attribute", "in"]);
-                if ((is_varying_start || is_attribute_start) && !first_code.contains(';'))
+                let is_uniform_start = unterminated_uniform_start(&masked_first_code);
+                let is_attribute_start =
+                    wrapped_decl_starter(&masked_first_code, &["attribute", "in"]);
+                if ((is_varying_start || is_attribute_start) && !masked_first_code.contains(';'))
                     || is_uniform_start
                 {
                     let uniform_only = is_uniform_start && !is_varying_start && !is_attribute_start;
@@ -10375,9 +10441,9 @@ fn upgrade_to_naga_glsl450(
                     let mut j = line_idx;
                     while j < src_lines.len()
                         && if uniform_only {
-                            unterminated_uniform_start(&acc)
+                            unterminated_uniform_start(&strip_comments(&acc))
                         } else {
-                            !acc.contains(';')
+                            !strip_comments(&acc).contains(';')
                         }
                     {
                         let cont = src_lines[j].trim();
@@ -11511,18 +11577,24 @@ pub struct UniformCommentMetadata {
 /// The JSON object embedded in a `//` comment, if any: joined wrapped
 /// declarations concatenate several physical-line comments with spaces
 /// (`plain {"default":1} {"combo":"X"}`), which no longer parses as one
-/// JSON value — extracting the last balanced `{…}` object (string-aware
-/// matching backwards from the last `{`) recovers the metadata the
-/// execution-side parsers read, with the last comment block winning
-/// when several objects are present.
+/// JSON value — extracting a balanced `{…}` object (string-aware
+/// matching from each candidate `{`) recovers the metadata the
+/// execution-side parsers read. Candidates are tried outermost-first:
+/// a complete object contained inside another complete object never
+/// wins, so a nested object (`{"material":"x","default":{…}}`)
+/// returns the outer object instead of the innermost `{…}` the
+/// last-`{` scan used to return; among disjoint objects the largest
+/// wins, with the last winning an equal-size tie (the joined-comment
+/// semantics existing parsers rely on).
 fn extract_comment_json_object(comment: &str) -> Option<Value> {
     let bytes = comment.as_bytes();
-    let mut starts: Vec<usize> = bytes
+    let starts: Vec<usize> = bytes
         .iter()
         .enumerate()
         .filter_map(|(i, &b)| (b == b'{').then_some(i))
         .collect();
-    while let Some(start) = starts.pop() {
+    let mut candidates: Vec<(usize, usize, Value)> = Vec::new();
+    for start in starts {
         let (mut depth, mut in_str, mut esc, mut end) = (0i32, false, false, None);
         for (off, &ch) in bytes[start..].iter().enumerate() {
             if in_str {
@@ -11544,6 +11616,9 @@ fn extract_comment_json_object(comment: &str) -> Option<Value> {
                         end = Some(start + off);
                         break;
                     }
+                    if depth < 0 {
+                        break;
+                    }
                 }
                 _ => {}
             }
@@ -11551,12 +11626,28 @@ fn extract_comment_json_object(comment: &str) -> Option<Value> {
         if let Some(end) = end {
             if let Ok(v) = Value::parse(&comment[start..=end]) {
                 if matches!(v, Value::Object(_)) {
-                    return Some(v);
+                    candidates.push((start, end, v));
                 }
             }
         }
     }
-    None
+    // Outermost-first: drop every candidate contained inside another
+    // complete object, then take the largest remaining span (the last
+    // one on an equal-size tie, preserving joined-comment last-wins).
+    let mut best: Option<(usize, Value)> = None;
+    for (idx, &(start, end, _)) in candidates.iter().enumerate() {
+        let contained = candidates.iter().enumerate().any(|(j, &(s2, e2, _))| {
+            j != idx && s2 <= start && e2 >= end && (s2 < start || e2 > end)
+        });
+        if contained {
+            continue;
+        }
+        let len = end + 1 - start;
+        if best.as_ref().is_none_or(|(blen, _)| len >= *blen) {
+            best = Some((len, candidates[idx].2.clone()));
+        }
+    }
+    best.map(|(_, v)| v)
 }
 
 /// Parses every `uniform <type> <name>; // {json}` line in `source`. Lines whose comment is not a

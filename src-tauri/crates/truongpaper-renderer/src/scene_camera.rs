@@ -57,6 +57,84 @@ fn unwrap_sole_value(mut v: &Value) -> &Value {
     }
 }
 
+/// A positive cumulative scale factor tracked as `mantissa × 10^exp`
+/// (mantissa in `[1, 10)`): repeated extreme rescale factors
+/// (each >1e150 or <1e-150) overflow/underflow a plain f64 product
+/// long before opposite-huge factors can cancel them back, while the
+/// exponent pair keeps every factor exact enough to re-apply at the
+/// final clamp/inverse.
+#[derive(Debug, Clone, Copy)]
+struct CumScale {
+    mantissa: f64,
+    exp: i32,
+}
+
+impl CumScale {
+    fn unit() -> Self {
+        Self {
+            mantissa: 1.0,
+            exp: 0,
+        }
+    }
+
+    /// Folds one positive finite factor into the cumulative product.
+    fn mul_factor(&mut self, factor: f64) {
+        if !(factor > 0.0 && factor.is_finite()) {
+            return;
+        }
+        let (mut m, mut e) = (factor, 0i32);
+        while m >= 1e100 {
+            m /= 1e100;
+            e += 100;
+        }
+        while m < 1e-100 {
+            m *= 1e100;
+            e -= 100;
+        }
+        while m >= 10.0 {
+            m /= 10.0;
+            e += 1;
+        }
+        while m < 1.0 {
+            m *= 10.0;
+            e -= 1;
+        }
+        self.mantissa *= m;
+        self.exp += e;
+        if self.mantissa >= 10.0 {
+            self.mantissa /= 10.0;
+            self.exp += 1;
+        } else if self.mantissa > 0.0 && self.mantissa < 1.0 {
+            self.mantissa *= 10.0;
+            self.exp -= 1;
+        }
+    }
+
+    /// `v * self` with the power-of-ten applied through `powi`
+    /// (overflow saturates to ±inf / underflow to 0, which the final
+    /// f32 clamp then bounds); zero stays zero through any exponent.
+    fn scale_value(&self, v: f64) -> f64 {
+        if v == 0.0 {
+            0.0
+        } else if !v.is_finite() {
+            v
+        } else {
+            v * self.mantissa * 10f64.powi(self.exp)
+        }
+    }
+
+    /// `v / self`, for expressing a true-units value in scaled units.
+    fn divide_value(&self, v: f64) -> f64 {
+        if v == 0.0 {
+            0.0
+        } else if !v.is_finite() {
+            v
+        } else {
+            v / self.mantissa * 10f64.powi(-self.exp)
+        }
+    }
+}
+
 /// Collects every object with a `camera` key from the raw scene JSON, in scene order.
 /// The scene, its `objects` array and each entry may sit behind
 /// sole-`value` wrappers; unwrapping all three levels keeps the
@@ -636,7 +714,12 @@ fn active_camera_inner(
         // underflow to zero) mid-composition before the final rescale
         // below ever sees them. A positive global scale preserves every
         // column direction and the determinant sign.
-        let rescale_extreme = |m: &Mat3x3| -> Mat3x3 {
+        // Returns the rescaled matrix and the factor it was divided by
+        // (1.0 when not extreme): the caller folds every factor into a
+        // cumulative `CumScale` so the true orientation magnitude is
+        // recoverable at the end (the mirrored inverse divides by the
+        // TOTAL cumulative factor, not just the final rescale).
+        let rescale_extreme = |m: &Mat3x3| -> (Mat3x3, f64) {
             let max_mag = m.iter().flatten().fold(0.0f64, |a, v| a.max(v.abs()));
             if max_mag > 0.0 && max_mag.is_finite() && (max_mag > 1e150 || max_mag < 1e-150) {
                 let mut scaled = *m;
@@ -645,9 +728,9 @@ fn active_camera_inner(
                         *v /= max_mag;
                     }
                 }
-                scaled
+                (scaled, max_mag)
             } else {
-                *m
+                (*m, 1.0)
             }
         };
         let apply_mat3 = |m: &Mat3x3, v: [f64; 3]| -> [f64; 3] {
@@ -667,31 +750,87 @@ fn active_camera_inner(
             origin0.z as f64 + att0.z as f64,
         ];
         let mut orient = rot_scale(local_quat, local_scale);
+        // Cumulative rescale factors: `orient_cum` for the orientation
+        // composition (every `rescale_extreme` division), `eye_cum` for
+        // the eye below (true eye = eye64 × eye_cum). Tracked as
+        // exponent pairs so repeated extreme factors neither overflow
+        // nor underflow before opposite-huge factors cancel them.
+        let mut orient_cum = CumScale::unit();
+        let mut eye_cum = CumScale::unit();
         for &anc in &chain[1..] {
             let (a_origin, a_quat, a_scale) = local_trs(anc);
             let a_att = attachment_of(anc);
             let a_mat = rot_scale(a_quat, a_scale);
             // `a_mat` is already R*S: apply it ONCE to the eye (scaling
-            // first and multiplying again applied S twice).
-            let rotated = apply_mat3(&a_mat, eye64);
+            // first and multiplying again applied S twice). `eye64` is
+            // in scaled units (true = eye64 × eye_cum); the linear map
+            // applies unchanged in scaled units.
+            let mut rotated = apply_mat3(&a_mat, eye64);
+            let origin_true = [
+                a_origin.x as f64 + a_att.x as f64,
+                a_origin.y as f64 + a_att.y as f64,
+                a_origin.z as f64 + a_att.z as f64,
+            ];
+            if rotated == [0.0, 0.0, 0.0] {
+                // A zero ancestor matrix erases the scaled eye entirely:
+                // the new true eye is exactly this ancestor's origin, so
+                // reset the representation instead of dividing the
+                // origin by a cumulative factor it no longer carries.
+                eye64 = origin_true;
+                eye_cum = CumScale::unit();
+            } else {
+                // Bring a very negative eye exponent back into range
+                // before dividing the origin by it (the scaled rotated
+                // eye is divided by the same power of ten, preserving
+                // the representation): `origin / eye_cum` otherwise
+                // overflows to inf for eye_cum < ~1e-300.
+                if eye_cum.exp < -100 {
+                    let mut shift = -100 - eye_cum.exp;
+                    eye_cum.exp += shift;
+                    while shift > 0 {
+                        let step = shift.min(100);
+                        let d = 10f64.powi(step);
+                        for v in &mut rotated {
+                            *v /= d;
+                        }
+                        shift -= step;
+                    }
+                }
+                eye64 = [
+                    eye_cum.divide_value(origin_true[0]) + rotated[0],
+                    eye_cum.divide_value(origin_true[1]) + rotated[1],
+                    eye_cum.divide_value(origin_true[2]) + rotated[2],
+                ];
+            }
+            // Rescale the eye per ancestor when extreme (>1e150 or
+            // <1e-150 in magnitude — the unscaled composition overflowed
+            // f64 to inf/NaN, or underflowed to zero, mid-chain before a
+            // later opposite-huge ancestor could cancel it back): scale
+            // down/up preserving ratios and fold the factor into
+            // `eye_cum`, re-applied only at the final clamp below.
+            let eye_mag = eye64.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+            if eye_mag > 0.0 && eye_mag.is_finite() && (eye_mag > 1e150 || eye_mag < 1e-150) {
+                for v in &mut eye64 {
+                    *v /= eye_mag;
+                }
+                eye_cum.mul_factor(eye_mag);
+            }
             // Unclamped through the composition: clamping each ancestor
             // step to the f32 range destroys opposite-huge cancellation
             // (a huge rotated eye brought back into range by the next
             // ancestor's origin). Only the final eye casts/clamps.
-            eye64 = [
-                a_origin.x as f64 + a_att.x as f64 + rotated[0],
-                a_origin.y as f64 + a_att.y as f64 + rotated[1],
-                a_origin.z as f64 + a_att.z as f64 + rotated[2],
-            ];
-            orient = rescale_extreme(&mul_mat3(
-                &rescale_extreme(&a_mat),
-                &rescale_extreme(&orient),
-            ));
+            let (a_scaled, a_factor) = rescale_extreme(&a_mat);
+            let (o_scaled, o_factor) = rescale_extreme(&orient);
+            orient_cum.mul_factor(a_factor);
+            orient_cum.mul_factor(o_factor);
+            let (product, prod_factor) = rescale_extreme(&mul_mat3(&a_scaled, &o_scaled));
+            orient_cum.mul_factor(prod_factor);
+            orient = product;
         }
         let eye = Vec3::new(
-            clamp64(eye64[0]) as f32,
-            clamp64(eye64[1]) as f32,
-            clamp64(eye64[2]) as f32,
+            clamp64(eye_cum.scale_value(eye64[0])) as f32,
+            clamp64(eye_cum.scale_value(eye64[1])) as f32,
+            clamp64(eye_cum.scale_value(eye64[2])) as f32,
         );
         // Basis axes and determinant from the f64 composed orientation:
         // casting each entry to f32 first clamps opposite-huge columns
@@ -770,9 +909,13 @@ fn active_camera_inner(
         // basis triple. The world is built from the magnitude-rescaled
         // orientation (entries ≤ 1), not the unscaled f64 orientation
         // clamped to f32::MAX (which destroyed column ratios at huge
-        // scales); the inverse is then divided by the same positive
-        // scale — linear part and translation alike — which is exactly
-        // the inverse of the unscaled world matrix.
+        // scales); the inverse is then divided by the TOTAL positive
+        // scale — the final magnitude rescale (`orient_scale`) times
+        // every cumulative `rescale_extreme` factor folded into
+        // `orient_cum` during composition — linear part and translation
+        // alike, which is exactly the inverse of the unscaled world
+        // matrix. (Dividing by `orient_scale` alone under-divided by
+        // the cumulative factor on chains that rescaled mid-composition.)
         let view_matrix = if det64 < 0.0 {
             let cast_col = |col: [f64; 3]| {
                 Vec3::new(
@@ -795,7 +938,8 @@ fn active_camera_inner(
                 // rescale, the bottom row is untouched.
                 for entry in inv_arr.iter_mut().enumerate() {
                     if entry.0 % 4 < 3 {
-                        *entry.1 = clamp64((*entry.1 as f64) / orient_scale) as f32;
+                        *entry.1 =
+                            clamp64(orient_cum.divide_value(*entry.1 as f64) / orient_scale) as f32;
                     }
                 }
             }

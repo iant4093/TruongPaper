@@ -2740,6 +2740,67 @@ globalThis.__WEColor = {
     };
     __objDefineProperty(globalThis, 'Map', { value: __wrapMapSetCtor34(__Map, 'Map'), writable: true, configurable: true, enumerable: false });
     __objDefineProperty(globalThis, 'Set', { value: __wrapMapSetCtor34(__Set, 'Set'), writable: true, configurable: true, enumerable: false });
+    // Round-39 #1: WeakMap/WeakSet constructors were frozen unwrapped
+    // (runtime lockdown), so `new WeakMap(infiniteIterable)` /
+    // `new WeakSet(infiniteIterable)` consumed unbounded items in
+    // native code. Both are now replaced with wrappers (identity
+    // preserved exactly like the Map/Set wrappers above: the wrapper's
+    // `prototype` IS the original prototype, statics such as
+    // @@species are copied from the original, the original
+    // prototype's `constructor` slot is repointed at the wrapper, and
+    // construction delegates through the captured Reflect.construct
+    // with the caller's new.target — plain calls delegate to the
+    // native call so the native TypeError for a missing new.target
+    // fires without touching the iterable, and subclass
+    // super()/Reflect.construct new.targets are forwarded). Unlike
+    // Map/Set, the iterable is MATERIALIZED FIRST through the
+    // round-37 counted loop (huge length-known iterables rejected up
+    // front, cap 1<<20, the @@iterator method and `next` captured
+    // once, the (cap+1)-th item's value never read, the iterator
+    // closed exactly once on abrupt completion) and only the capped
+    // list is delegated: WeakMap keys and WeakSet entries must be
+    // objects, and that validation stays native, so the intrinsic
+    // TypeErrors surface from the delegation after bounded
+    // consumption instead of a reimplemented check here (and entry
+    // `0`/`1` reads stay exactly-once on the original entry objects).
+    const __wrapWeakCtor39 = (origCtor, ctorName) => {
+        const wrapper = function (...args) {
+            if (new.target === undefined) return __applyVia(origCtor, undefined, args);
+            const nt = new.target;
+            const iterable = args.length > 0 ? args[0] : undefined;
+            if (iterable === undefined || iterable === null) return __reflectConstruct(origCtor, [iterable], nt);
+            const method = iterable[__symIteratorCap34];
+            if (method === undefined || method === null) throw new TypeError(ctorName + ' value is not iterable');
+            if (typeof method !== 'function') throw new TypeError(ctorName + ' value is not iterable');
+            if (__hugeArrayIterable34(iterable, method)) throw new RangeError('Iterable too large');
+            const capped39 = __materializeCappedIterable37(iterable, method);
+            return __reflectConstruct(origCtor, [capped39], nt);
+        };
+        try { __objDefineProperty(wrapper, 'name', { value: ctorName }); } catch {}
+        try { __objDefineProperty(wrapper, 'length', { value: origCtor.length }); } catch {}
+        try { __objDefineProperty(wrapper, 'prototype', { value: origCtor.prototype, writable: false, configurable: false, enumerable: false }); } catch {}
+        try {
+            for (const k of [...__objGetOwnPropertyNames(origCtor), ...__objGetOwnPropertySymbols(origCtor)]) {
+                if (k === 'prototype' || k === 'name' || k === 'length') continue;
+                const d = __objGetOwnPropertyDescriptor(origCtor, k);
+                if (d) { try { __objDefineProperty(wrapper, k, d); } catch {} }
+            }
+            const __spGet39 = __objGetOwnPropertyDescriptor(wrapper, Symbol.species)?.get;
+            if (__spGet39) { try { __objFreeze(__spGet39); } catch {} }
+        } catch {}
+        try { __objDefineProperty(origCtor.prototype, 'constructor', { value: wrapper, writable: true, configurable: true, enumerable: false }); } catch {}
+        return wrapper;
+    };
+    {
+        const __origWeakMap39 = (() => { try { return globalThis.WeakMap; } catch { return undefined; } })();
+        if (typeof __origWeakMap39 === 'function') {
+            try { __objDefineProperty(globalThis, 'WeakMap', { value: __wrapWeakCtor39(__origWeakMap39, 'WeakMap'), writable: true, configurable: true, enumerable: false }); } catch {}
+        }
+        const __origWeakSet39 = (() => { try { return globalThis.WeakSet; } catch { return undefined; } })();
+        if (typeof __origWeakSet39 === 'function') {
+            try { __objDefineProperty(globalThis, 'WeakSet', { value: __wrapWeakCtor39(__origWeakSet39, 'WeakSet'), writable: true, configurable: true, enumerable: false }); } catch {}
+        }
+    }
     const __origArrayFrom34 = __Arr.from;
     if (typeof __origArrayFrom34 === 'function') {
         const __ArrayFromWrapper34 = function (items, mapFn, thisArg) {
@@ -17268,6 +17329,99 @@ export function update(v) { return v; }",
         assert_eq!(
             out,
             "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|1048577:true|2|b|2|2|0:0:0|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|true:true|true:true|true|true|a-b-c|x-y|1,2|2,4|7|true:1,2|XTypeError|XTypeError|1,2:g1m1g2m2|XTypeError|from:1:Map:Set|XTypeError|2|true:1,2:2|true|3,4"
+        );
+    }
+
+    #[test]
+    fn weak_map_set_cap_huge_iterables_and_preserve_identities() {
+        // Round-39 #1: WeakMap/WeakSet constructors were frozen
+        // unwrapped, so an infinite iterable was consumed unbounded
+        // in native code. They are now wrapped like Map/Set (shared
+        // prototype, copied statics, plain-call delegation,
+        // new.target forwarded), but the iterable is materialized
+        // first through the counted loop (cap 1<<20, iterator closed
+        // once on abrupt completion) and only the capped list is
+        // delegated, so object-key validation stays native and its
+        // TypeErrors surface after bounded consumption.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const huge = []; huge.length = 4294967295;
+                 parts.push(att(() => String(new WeakSet(huge).has({}))));
+                 parts.push(att(() => String(new WeakMap(huge).has({}))));
+                 parts.push(att(() => String(new WeakSet('a'.repeat(3000000)).has({}))));
+                 parts.push(att(() => String(new WeakMap('a'.repeat(3000000)).has({}))));
+                 parts.push(att(() => String(new WeakSet(new Uint8Array(1048577)).has({}))));
+                 parts.push(att(() => String(new WeakMap(new Uint8Array(1048577)).has({}))));
+                 const k = {}; const k2 = {};
+                 try {
+                 const wm = new WeakMap([[k, 42], [k2, 'x']]);
+                 parts.push(String(wm.get(k)) + ':' + String(wm.get(k2)) + ':' + String(wm.has(k)) + ':' + String(wm.delete(k)) + ':' + String(wm.has(k)));
+                 wm.set(k, 7); parts.push(String(wm.get(k)));
+                 const ws = new WeakSet([k, k, {}]);
+                 parts.push(String(ws.has(k)) + ':' + String(ws.has({})) + ':' + String(ws.delete(k)) + ':' + String(ws.has(k)));
+                 parts.push(String(new WeakMap() instanceof WeakMap) + ':' + String(new WeakSet(null) instanceof WeakSet) + ':' + String(new WeakMap(undefined).has(k)));
+                 parts.push(att(() => String(new WeakMap(123).has(k))));
+                 parts.push(att(() => String(new WeakSet(123).has(k))));
+                 parts.push(att(() => String(new WeakMap({}).has(k))));
+                 parts.push(att(() => String(new WeakSet({}).has(k))));
+                 parts.push(att(() => String(new WeakSet({ [Symbol.iterator]: 123 }).has(k))));
+                 parts.push(att(() => String(WeakMap().has(k))));
+                 parts.push(att(() => String(WeakSet().has(k))));
+                 parts.push(String(new WeakMap([[k, 1]]) instanceof WeakMap) + ':' + String(new WeakSet([k]) instanceof WeakSet));
+                 parts.push(String(Object.getPrototypeOf(new WeakMap()) === WeakMap.prototype) + ':' + String(new WeakSet().constructor === WeakSet) + ':' + String(Object.getPrototypeOf(new WeakSet()) === WeakSet.prototype) + ':' + String(new WeakMap().constructor === WeakMap));
+                 parts.push(WeakMap.name + ':' + WeakMap.length + ':' + WeakSet.name + ':' + WeakSet.length);
+                 parts.push(String(WeakMap[Symbol.species] === WeakMap) + ':' + String(WeakSet[Symbol.species] === WeakSet));
+                 class MyWeakMap extends WeakMap {}
+                 const mwm = new MyWeakMap([[k, 'sub']]);
+                 parts.push(String(mwm instanceof MyWeakMap && mwm instanceof WeakMap && mwm.get(k) === 'sub' && Object.getPrototypeOf(mwm) === MyWeakMap.prototype));
+                 class MyWeakSet extends WeakSet {}
+                 const mws = new MyWeakSet([k, {}]);
+                 parts.push(String(mws instanceof MyWeakSet && mws instanceof WeakSet && mws.has(k) && Object.getPrototypeOf(mws) === MyWeakSet.prototype));
+                 parts.push(String(MyWeakMap[Symbol.species] === MyWeakMap) + ':' + String(MyWeakSet[Symbol.species] === MyWeakSet));
+                 function NT() {}
+                 NT.prototype = Object.create(WeakMap.prototype);
+                 const rwm = Reflect.construct(WeakMap, [[[k, 'rc']]], NT);
+                 parts.push(String(Object.getPrototypeOf(rwm) === NT.prototype) + ':' + String(rwm.get(k)));
+                 function NT2() {}
+                 NT2.prototype = Object.create(WeakSet.prototype);
+                 const rws = Reflect.construct(WeakSet, [[k]], NT2);
+                 parts.push(String(Object.getPrototypeOf(rws) === NT2.prototype) + ':' + String(rws.has(k)));
+                 const fnKey = function () {};
+                 parts.push(String(new WeakSet([fnKey]).has(fnKey)) + ':' + String(new WeakMap([[fnKey, 5]]).get(fnKey)));
+                 parts.push(att(() => String(new WeakSet([Symbol.for('tp39')]).has(k))));
+                 parts.push(att(() => String(new WeakMap([[Symbol.for('tp39'), 1]]).has(k))));
+                 parts.push(att(() => String(new WeakSet('ab').has(k))));
+                 } catch (err) { parts.push('Xuncaught:' + err.name + ':' + err.message); }
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return { done: false, value: k }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(new WeakSet(it).has(k))) + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0; const entry = [k, 1]; const it = { [Symbol.iterator]() { return { next() { nx++; return { done: false, value: entry }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(new WeakMap(it).has(k))) + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return { done: false, value: k }; } }; } }; parts.push(att(() => String(WeakSet(it).has(k))) + ':nx=' + nx); }
+                 { let nx = 0, ret = 0; const vals = [k2, 1, k]; const it = { [Symbol.iterator]() { return { next() { nx++; return nx <= vals.length ? { done: false, value: vals[nx - 1] } : { done: true }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(new WeakSet(it).has(k))) + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0; const vals = [[k2, 1], [1, 2], [k, 3]]; const it = { [Symbol.iterator]() { return { next() { nx++; return nx <= vals.length ? { done: false, value: vals[nx - 1] } : { done: true }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(new WeakMap(it).has(k))) + ':nx=' + nx + ':ret=' + ret); }
+                 parts.push(att(() => String(new WeakMap([5]).has(k))));
+                 parts.push(att(() => String(new WeakMap([null]).has(k))));
+                 { const log = []; let nx = 0; const entry = { get 0() { log.push('key'); return k; }, get 1() { log.push('val'); return 9; } }; const it = { [Symbol.iterator]() { return { next() { nx++; log.push('next' + nx); return nx === 1 ? { done: false, value: entry } : { done: true }; } }; } }; const wm2 = new WeakMap(it); parts.push(log.join(',') + ':' + String(wm2.get(k)) + ':nx=' + nx); }
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; if (nx === 2) throw new Error('boom'); return { done: false, value: k }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(new WeakSet(it).has(k))) + ':nx=' + nx + ':ret=' + ret); }
+                 { let ret = 0; const it = { [Symbol.iterator]() { return { next() { return 123; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(new WeakSet(it).has(k))) + ':ret=' + ret); }
+                 { let ret = 0; const it = { [Symbol.iterator]() { return { next: 123, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(new WeakMap(it).has(k))) + ':ret=' + ret); }
+                 { let ret = 0; const it = { [Symbol.iterator]() { return { next() { return { done: false, get value() { throw new Error('valget'); } }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(new WeakSet(it).has(k))) + ':ret=' + ret); }
+                 { let nx = 0, ret = 0, vc = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return { done: false, get value() { vc++; return k; } }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(new WeakSet(it).has(k))) + ':nx=' + nx + ':ret=' + ret + ':vc=' + vc); }
+                 { let vc = 0, nx = 0, ret = 0; const o = { [Symbol.iterator]() { return this; }, next() { nx++; if (nx === 1) return { done: false, value: k }; return { done: true, get value() { vc++; return k; } }; }, 'return'() { ret++; return { done: true }; } }; parts.push(String(new WeakSet(o).has(k)) + ':nx=' + nx + ':ret=' + ret + ':vc=' + vc); }
+                 { let gc = 0; let idx = 0; const vals = [k, k2]; const it = { [Symbol.iterator]() { const o = {}; Object.defineProperty(o, 'next', { configurable: true, get() { gc++; return () => idx < vals.length ? { done: false, value: vals[idx++] } : { done: true }; } }); o.return = () => ({ done: true }); return o; } }; parts.push(String(new WeakSet(it).has(k2)) + ':gc=' + gc); }
+                 { let gc = 0; const it = {}; Object.defineProperty(it, Symbol.iterator, { configurable: true, get() { gc++; return function* () { yield k; yield k2; }; } }); parts.push(String(new WeakSet(it).has(k2)) + ':gc=' + gc); }
+                 { const it = { [Symbol.iterator]() { return { next() { throw new Error('nxorig'); }, 'return'() { throw new Error('retthrow'); } }; } }; parts.push(att(() => String(new WeakMap(it).has(k)))); }
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|42:x:true:true:false|7|true:false:true:false|true:true:false|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|true:true|true:true:true:true|WeakMap:0:WeakSet:0|false:false|true|true|false:false|true:rc|true:true|true:5|XTypeError|XTypeError|XTypeError|XRangeError:nx=1048577:ret=1|XRangeError:nx=1048577:ret=1|XTypeError:nx=0|XTypeError:nx=4:ret=0|XTypeError:nx=4:ret=0|XTypeError|XTypeError|next1,next2,key,val:9:nx=2|XError:nx=2:ret=1|XTypeError:ret=1|XTypeError:ret=1|XError:ret=1|XRangeError:nx=1048577:ret=1:vc=1048576|true:nx=2:ret=0:vc=0|true:gc=1|true:gc=1|XError"
         );
     }
 

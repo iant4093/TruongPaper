@@ -532,11 +532,13 @@ export function createMockBackend(
     rateLimitTimestamps.push(now);
   };
   /** Assert budget for a command the backend runs through the limiter:
-   *  rejects with the backend `photo_add_album` budget message at zero
-   *  (recording nothing); the caller records on success. */
-  const assertRateLimitBudget = (): void => {
+   *  rejects at zero (recording nothing) with the caller's message — the
+   *  `photo_add_album` budget text by default, the PhotoApiError catalog
+   *  text (`rate limited by server (HTTP 429)`) for the catalog walk,
+   *  mirroring which Rust error each path surfaces. */
+  const assertRateLimitBudget = (message = 'Photo API request budget reached; try again in a few minutes'): void => {
     if (!rateLimitBudgetAvailable()) {
-      throw new Error('Photo API request budget reached; try again in a few minutes');
+      throw new Error(message);
     }
   };
   // Seeded cached bytes are exactly the bytes of the photos present at
@@ -2253,17 +2255,29 @@ export function createMockBackend(
     };
   };
 
+  /** The mock's catalog walk through the limiter, like the Rust
+   *  `fetch_full_catalog_limited`: every PAGE acquires budget
+   *  (`try_acquire` per page) before its fetch, so this single-page mock
+   *  catalog spends exactly 1 request — and a zero-budget refusal surfaces
+   *  the catalog error (`PhotoApiError::RateLimited`, HTTP 429), NOT the
+   *  `photo_add_album` budget message. The acquire is recorded when the
+   *  page fetch is issued, like Rust's per-page accounting. */
+  const fetchMockCatalogLimited = (): PublicCatalogAlbum[] => {
+    assertRateLimitBudget('rate limited by server (HTTP 429)');
+    recordRateLimitRequest();
+    return catalog;
+  };
+
   const handlers: Record<Exclude<IpcCommand, ExtraCommand>, (args: Args) => unknown> = {
     // --- Photo API & Cache ---
     photo_get_status: () => photoStatus(),
     photo_fetch_public_catalog: () => {
       // Backend parity: the catalog walk runs through the limiter (one
       // `try_acquire` per page; this mock's catalog is a single page =
-      // 1 request) and rejects at zero budget. Recorded on success,
-      // before the status emit below (the backend records before
-      // `remember_album_titles`/emit too).
-      assertRateLimitBudget();
-      recordRateLimitRequest();
+      // 1 request) and rejects at zero budget with the catalog error.
+      // Recorded per page inside the walk, before the status emit below
+      // (the backend records before `remember_album_titles`/emit too).
+      const albums = fetchMockCatalogLimited();
       // Backend parity: `photo_fetch_public_catalog` runs
       // `remember_album_titles`, which stores the catalog titles and then
       // UNCONDITIONALLY emits status (`photo.emit_status`) so the frontend's
@@ -2272,7 +2286,7 @@ export function createMockBackend(
       // those titles from the start, so the payload is unchanged; the emit
       // itself is the observable backend behavior.)
       emitEvent('photo-queue://updated', photoStatus());
-      return catalog;
+      return albums;
     },
     photo_rotate_next: (args) => {
       // `monitor_id: Option<String>`: a function/symbol value JSON-drops to
@@ -2340,22 +2354,43 @@ export function createMockBackend(
       const slug = parseAlbumSlug(args.urlOrSlug);
       if (!slug) throw new Error('Invalid album URL or slug');
       // Backend parity: `photo_add_album` acquires 1 budget unit for its
-      // sample-photo fetch (after slug parsing, before the fetch) and
-      // rejects at zero with the budget message. Recorded on success
-      // (the sample fetch found the album), like the refill decrement.
+      // sample-photo fetch (after slug parsing, BEFORE the fetch) and
+      // rejects at zero with the budget message. The acquire is recorded
+      // up front — the Rust limiter accounts the attempt before the fetch
+      // runs, so a FAILED sample (an unknown slug) still spends its unit.
       assertRateLimitBudget();
-      const known = catalog.find((c) => c.slug === slug);
-      // The backend proves the album exists (a sample photo for the slug) before saving.
-      if (!known) throw new Error(`Album '${slug}' not found or has no public photos`);
       recordRateLimitRequest();
+      // The backend proves the album exists (a sample photo for the slug) before saving.
+      const known = catalog.find((c) => c.slug === slug);
+      if (!known) throw new Error(`Album '${slug}' not found or has no public photos`);
+      // Backend parity: after the sample, Rust fetches the catalog through
+      // `fetch_full_catalog_limited` (each page acquires budget) and
+      // `.ok()`s the result — a zero-budget catalog refusal is a catalog
+      // MISS (stored metadata is preserved / slug fallbacks apply), never
+      // a failed add. This mock's catalog is a single page, so a
+      // successful lookup spends 1 more unit.
+      let catalogEntry: PublicCatalogAlbum | undefined;
+      try {
+        catalogEntry = fetchMockCatalogLimited().find((c) => c.slug === slug);
+      } catch {
+        catalogEntry = undefined;
+      }
+      const existingForFallback = savedAlbums.find((a) => a.albumSlug === slug);
       const wantedName = typeof displayName === 'string' ? rustTrim(displayName) : '';
       const created: SavedAlbum = {
         albumSlug: slug,
-        displayName: wantedName || known?.title || slug.replace(/-/g, ' '),
+        // Catalog hit: its title/cover/count. Catalog miss (budget):
+        // Rust preserves a re-added album's stored fields, else the
+        // slug-pretty title and no cover/count.
+        displayName: wantedName || catalogEntry?.title
+          || (catalogEntry === undefined && existingForFallback?.displayName ? existingForFallback.displayName : undefined)
+          || slug.replace(/-/g, ' '),
         albumUrl: `https://iantruongphotography.com/album/${slug}`,
         isEnabled: true,
-        coverThumbnailUrl: known?.coverThumbnailUrl,
-        imageCount: known?.imageCount,
+        coverThumbnailUrl: catalogEntry?.coverThumbnailUrl
+          ?? (catalogEntry === undefined ? existingForFallback?.coverThumbnailUrl : undefined),
+        imageCount: catalogEntry?.imageCount
+          ?? (catalogEntry === undefined ? existingForFallback?.imageCount : undefined),
         addedAt: Date.now(),
       };
       // Backend upsert `ON CONFLICT(album_slug) DO UPDATE` never touches
@@ -4486,10 +4521,17 @@ export function installBrowserPreviewMocksIfNeeded(): void {
   // leaves stale handler ids behind and logs "Couldn't find callback id").
   const eventHandlers = new Map<string, number[]>();
   const dispatch = (event: string, payload: unknown) => {
-    const internals = (window as unknown as { __TAURI_INTERNALS__: { runCallback: (id: number, data: unknown) => void } })
-      .__TAURI_INTERNALS__;
+    // Per-handler isolation: one listener throwing (including a hostile
+    // `runCallback`) must not abort delivery to the remaining listeners —
+    // and must never reject back into the emitting command (a
+    // `settings_update` that already persisted would otherwise reject its
+    // invoke because a listener threw on the emit that follows it).
     for (const id of [...(eventHandlers.get(event) ?? [])]) {
-      internals.runCallback(id, { event, id, payload });
+      try {
+        const internals = (window as unknown as { __TAURI_INTERNALS__: { runCallback: (id: number, data: unknown) => void } })
+          .__TAURI_INTERNALS__;
+        internals.runCallback(id, { event, id, payload });
+      } catch { /* one bad listener never blocks the rest or the emitter */ }
     }
   };
 

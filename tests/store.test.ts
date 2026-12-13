@@ -1,5 +1,8 @@
 // @vitest-environment jsdom
 // tests/store.test.ts — Zustand store actions must call the commands with the exact arg keys.
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const invokeMock = vi.fn();
@@ -186,6 +189,42 @@ describe('store → invoke() contract', () => {
     delete responses.wallpaper_list_presets;
     delete responses.steam_account;
     delete responses.playlist_list;
+  });
+
+  it('round-39 #4: successful full load clears seeded-true loadFailed + albumsLoadFailed + presetsLoadFailed (each seeded true, each lands false with its slice)', async () => {
+    const landedAlbum = { albumSlug: 'clear-flags-album-39', displayName: 'Clear Flags Album', albumUrl: '', isEnabled: true, addedAt: 39 };
+    const landedPreset = { presetId: 'p-clear-flags-39', wallpaperId: 'workshop:1', name: 'ClearFlags39', properties: {}, adjustments: {} };
+    responses.photo_get_status = { ...status, cachedBytes: 987001 };
+    responses.photo_list_albums = [landedAlbum];
+    responses.wallpaper_list_presets = { 'workshop:1': [landedPreset] };
+    responses.steam_account = 'clear-flags-user-39';
+    responses.playlist_list = [{ playlistId: 'pl-clear-39', name: 'Clear39', mode: 'mixed', intervalSeconds: 60, items: [] }];
+    // Seed EVERY failed flag true (the round-37 legs seeded false, so their
+    // false-after asserts pass even if the clear were deleted).
+    useAppStore.setState({
+      loaded: false, loadFailed: true,
+      savedAlbums: [], savedAlbumsLoaded: false, albumsLoadFailed: true,
+      presetsByWallpaper: {}, presetsLoaded: false, presetsLoadFailed: true,
+      steamAccount: 'prior-account-39', playlistsLoaded: false,
+    });
+    await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+    const s = useAppStore.getState();
+    // All three seeded-true flags cleared by the successful reads, and each
+    // slice landed its DISTINCT backend value (not the seeded empty state).
+    expect(s.loadFailed).toBe(false);
+    expect(s.albumsLoadFailed).toBe(false);
+    expect(s.presetsLoadFailed).toBe(false);
+    expect(s.loaded).toBe(true);
+    expect(s.savedAlbumsLoaded).toBe(true);
+    expect(s.savedAlbums).toEqual([landedAlbum]);
+    expect(s.presetsLoaded).toBe(true);
+    expect(s.presetsByWallpaper['workshop:1']).toEqual([landedPreset]);
+    expect(s.steamAccount).toBe('clear-flags-user-39');
+    expect(s.photoStatus?.cachedBytes).toBe(987001);
+    expect(s.playlistsLoaded).toBe(true);
+    delete responses.photo_list_albums;
+    delete responses.wallpaper_list_presets;
+    delete responses.steam_account;
   });
 
   it('round-37 #1: refreshAll soft-fails wallpaper_list_presets alone — presets flag settles failed, prior presets survive, every other slice lands', async () => {
@@ -582,6 +621,183 @@ describe('store → invoke() contract', () => {
     ]);
     useAppStore.getState().dismissUntrustedApplication();
     expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
+  it('round-39 #5: canonical classifier U+0085 (NEL) padded Application parks for trust (Rust trim removes NEL; JS trim would miss it and blind-apply)', async () => {
+    const appId = 'workshop:trust-nel-39';
+    const mon = 'M-NEL-39';
+    useAppStore.setState({
+      monitors: [{ monitorId: mon, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: appId, title: 'NEL Type App', type: '\u0085APPLICATION\u0085', userProperties: {}, adjustments: {} } as never],
+    });
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string };
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') return `fp-${a.wallpaperId}`;
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource(mon, { kind: 'workshop', wallpaperId: appId }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appId,
+      monitorId: mon,
+      fingerprint: `fp-${appId}`,
+      expectedFingerprint: `fp-${appId}`,
+    });
+    expect(calls()).toEqual([
+      ['application_is_trusted', { wallpaperId: appId }],
+      ['application_fingerprint', { wallpaperId: appId }],
+    ]);
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
+  it('round-39 #5: canonical classifier U+FEFF padded application does NOT park (Rust trim keeps FEFF; JS trim would wrongly park) — direct apply, zero trust/probe invokes', async () => {
+    const appId = 'workshop:trust-feff-39';
+    const mon = 'M-FEFF-39';
+    useAppStore.setState({
+      monitors: [{ monitorId: mon, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: appId, title: 'FEFF Type App', type: '\uFEFFapplication\uFEFF', userProperties: {}, adjustments: {} } as never],
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'monitors_list') return [{ monitorId: mon, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource(mon, { kind: 'workshop', wallpaperId: appId })).resolves.toBeUndefined();
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    // Direct backend apply + the post-apply monitor list refresh — and NOT
+    // ONE trust/probe/library invoke (a JS-trim classifier would park here).
+    expect(calls()).toEqual([
+      ['monitor_apply_wallpaper', { monitorId: mon, source: { kind: 'workshop', wallpaperId: appId } }],
+      ['monitors_list', undefined],
+    ]);
+  });
+
+  it('round-39 #6: KNOWN non-Application (local type "video") applies directly — zero trust checks, zero fingerprint probes, zero library fetches', async () => {
+    const videoId = 'workshop:known-video-39';
+    const mon = 'M-VIDEO-39';
+    useAppStore.setState({
+      monitors: [{ monitorId: mon, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: videoId, title: 'Known Video', type: 'video', userProperties: {}, adjustments: {} } as never],
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'monitors_list') return [{ monitorId: mon, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: videoId }, activeWallpaperId: videoId }];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource(mon, { kind: 'workshop', wallpaperId: videoId })).resolves.toBeUndefined();
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    // Exactly the direct apply (+ monitors refresh): the known-local
+    // non-Application shape must never enter the trust gate or the
+    // unknown-id probe path (no list fetch, no fingerprint, no trust read).
+    expect(calls()).toEqual([
+      ['monitor_apply_wallpaper', { monitorId: mon, source: { kind: 'workshop', wallpaperId: videoId } }],
+      ['monitors_list', undefined],
+    ]);
+    expect(calls().filter(([cmd]) => cmd === 'application_is_trusted' || cmd === 'application_fingerprint' || cmd === 'library_list_wallpapers')).toEqual([]);
+  });
+
+  it('round-39 #5: savePreset seq key is Rust-trimmed — U+0085-padded name SHARES the plain counter (older save superseded), U+FEFF-padded name is DISTINCT (older lands)', async () => {
+    // Leg A — NEL-padded vs plain: ONE seq space. The plain save lands
+    // first (seq 2); the older NEL save (seq 1, released after) must be
+    // supersededByLanded and NOT append. A JS-trim (or verbatim) key would
+    // give the NEL save its own counter and it would append here.
+    const wpA = 'workshop:preset-nel-39';
+    const presetOldA = { presetId: 'p-nel-old-39', wallpaperId: wpA, name: 'Night39', properties: { old: 1 }, adjustments: {} };
+    const presetNewA = { presetId: 'p-nel-new-39', wallpaperId: wpA, name: 'Night39', properties: { fresh: 2 }, adjustments: {} };
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_save_preset') {
+        const presetName = (args as { presetName: string }).presetName;
+        if (presetName.includes('\u0085')) { await gateA; return presetOldA; }
+        return presetNewA;
+      }
+      return responses[cmd] ?? null;
+    });
+    const firstA = useAppStore.getState().savePreset(wpA, '\u0085Night39\u0085');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'wallpaper_save_preset')).toHaveLength(1));
+    await useAppStore.getState().savePreset(wpA, 'Night39');
+    expect(useAppStore.getState().presetsByWallpaper[wpA]).toEqual([presetNewA]);
+    releaseA();
+    await expect(firstA).resolves.toEqual(presetOldA); // returns its preset, but must not LAND it
+    expect(useAppStore.getState().presetsByWallpaper[wpA]).toEqual([presetNewA]);
+    // Leg B — FEFF-padded vs plain: DISTINCT seq spaces (Rust trim keeps
+    // FEFF). The plain save lands first; the older FEFF save then LANDS
+    // alongside it. A JS-trim key would share the counter and suppress it.
+    const wpB = 'workshop:preset-feff-39';
+    const presetOldB = { presetId: 'p-feff-old-39', wallpaperId: wpB, name: 'Night39', properties: { old: 1 }, adjustments: {} };
+    const presetNewB = { presetId: 'p-feff-new-39', wallpaperId: wpB, name: 'Night39', properties: { fresh: 2 }, adjustments: {} };
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((resolve) => { releaseB = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_save_preset') {
+        const presetName = (args as { presetName: string }).presetName;
+        if (presetName.includes('\uFEFF')) { await gateB; return presetOldB; }
+        return presetNewB;
+      }
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    const firstB = useAppStore.getState().savePreset(wpB, '\uFEFFNight39\uFEFF');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'wallpaper_save_preset')).toHaveLength(1));
+    await useAppStore.getState().savePreset(wpB, 'Night39');
+    expect(useAppStore.getState().presetsByWallpaper[wpB]).toEqual([presetNewB]);
+    releaseB();
+    await expect(firstB).resolves.toEqual(presetOldB);
+    expect(useAppStore.getState().presetsByWallpaper[wpB]).toEqual([presetNewB, presetOldB]);
+  });
+
+  it('round-39 #5: savePlaylist seq key is Rust-trimmed — U+0085-padded id SHARES the plain counter (older superseded), U+FEFF-padded id is DISTINCT (older lands)', async () => {
+    // Leg A — NEL-padded id vs plain id: ONE seq space (the backend trims
+    // ids, so the padded save's ack carries the plain saved id). The plain
+    // save lands first; the older padded save must not upsert over it.
+    const savedOldA = { playlistId: 'pl-nel-39', name: 'Nel Old39', mode: 'mixed', intervalSeconds: 60, items: [] };
+    const savedNewA = { playlistId: 'pl-nel-39', name: 'Nel New39', mode: 'mixed', intervalSeconds: 60, items: [] };
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'playlist_save') {
+        const pid = (args as { playlist: { playlistId: string } }).playlist.playlistId;
+        if (pid.includes('\u0085')) { await gateA; return savedOldA; }
+        return savedNewA;
+      }
+      return responses[cmd] ?? null;
+    });
+    useAppStore.setState({ playlists: [] });
+    const firstA = useAppStore.getState().savePlaylist({ playlistId: '\u0085pl-nel-39\u0085', name: 'Nel Old39', mode: 'mixed', intervalSeconds: 60, items: [] } as never);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'playlist_save')).toHaveLength(1));
+    await useAppStore.getState().savePlaylist({ playlistId: 'pl-nel-39', name: 'Nel New39', mode: 'mixed', intervalSeconds: 60, items: [] } as never);
+    expect(useAppStore.getState().playlists).toEqual([savedNewA]);
+    releaseA();
+    await expect(firstA).resolves.toEqual(savedOldA);
+    // Superseded by the landed newer save: the stale padded ack must not
+    // overwrite the newer playlist row.
+    expect(useAppStore.getState().playlists).toEqual([savedNewA]);
+    // Leg B — FEFF-padded id vs plain id: DISTINCT seq spaces (the backend
+    // keeps FEFF, so the saved id carries it verbatim). Both saves land.
+    const savedOldB = { playlistId: '\uFEFFpl-feff-39\uFEFF', name: 'Feff Old39', mode: 'mixed', intervalSeconds: 60, items: [] };
+    const savedNewB = { playlistId: 'pl-feff-39', name: 'Feff New39', mode: 'mixed', intervalSeconds: 60, items: [] };
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((resolve) => { releaseB = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'playlist_save') {
+        const pid = (args as { playlist: { playlistId: string } }).playlist.playlistId;
+        if (pid.includes('\uFEFF')) { await gateB; return savedOldB; }
+        return savedNewB;
+      }
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    useAppStore.setState({ playlists: [] });
+    const firstB = useAppStore.getState().savePlaylist({ playlistId: '\uFEFFpl-feff-39\uFEFF', name: 'Feff Old39', mode: 'mixed', intervalSeconds: 60, items: [] } as never);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'playlist_save')).toHaveLength(1));
+    await useAppStore.getState().savePlaylist({ playlistId: 'pl-feff-39', name: 'Feff New39', mode: 'mixed', intervalSeconds: 60, items: [] } as never);
+    expect(useAppStore.getState().playlists).toEqual([savedNewB]);
+    releaseB();
+    await expect(firstB).resolves.toEqual(savedOldB);
+    const landedIds = useAppStore.getState().playlists.map((p) => p.playlistId).sort();
+    expect(useAppStore.getState().playlists).toHaveLength(2);
+    expect(landedIds).toEqual(['pl-feff-39', '\uFEFFpl-feff-39\uFEFF'].sort());
   });
 
   it('round-36 #8: dismissUntrustedApplication PROMOTES the queued prompt (occupant dismissed → queued surfaces; second dismiss clears)', async () => {
@@ -1921,6 +2137,80 @@ describe('store → invoke() contract', () => {
     // Status refreshed after the toggle (not just the invoke).
     expect(calls().map(([cmd]) => cmd)).toEqual(['photo_toggle_album', 'photo_get_status']);
     expect(useAppStore.getState().photoStatus?.historyCount).toBe(777);
+  });
+
+  it('round-39 #1: addAlbum lands the refreshed photo status (sentinel) after its command — the updater-window refill emit cannot be relied on', async () => {
+    const staleStatus = { ...status, cachedBytes: 111001, historyCount: 111002 };
+    const landedStatus = { ...status, cachedBytes: 222001, historyCount: 222002 };
+    const freshAlbum = { albumSlug: 'fresh-album-39', displayName: 'Fresh Album 39', albumUrl: '', isEnabled: true, addedAt: 39 };
+    responses.photo_add_album = freshAlbum;
+    responses.photo_get_status = landedStatus;
+    useAppStore.setState({ photoStatus: staleStatus as never, savedAlbums: [] });
+    await useAppStore.getState().addAlbum('fresh-album-39', 'Fresh Album 39');
+    // Command first, then the status refresh — and the DISTINCT landed
+    // counters replaced the stale seed (no refill event was delivered).
+    expect(calls()).toEqual([
+      ['photo_add_album', { urlOrSlug: 'fresh-album-39', displayName: 'Fresh Album 39' }],
+      ['photo_get_status', undefined],
+    ]);
+    expect(useAppStore.getState().photoStatus).toEqual(landedStatus);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).toBe(222001);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).not.toBe(staleStatus.cachedBytes);
+    expect(useAppStore.getState().photoStatus?.historyCount).toBe(222002);
+    expect(useAppStore.getState().savedAlbums).toEqual([freshAlbum]);
+  });
+
+  it('round-39 #1: removeAlbum lands the refreshed photo status (sentinel) after its command', async () => {
+    const staleStatus = { ...status, cachedBytes: 111101, historyCount: 111102 };
+    const landedStatus = { ...status, cachedBytes: 222101, historyCount: 222102 };
+    const doomed = { albumSlug: 'remove-album-39', displayName: 'Remove Album 39', albumUrl: '', isEnabled: true, addedAt: 40 };
+    responses.photo_get_status = landedStatus;
+    useAppStore.setState({ photoStatus: staleStatus as never, savedAlbums: [doomed] as never });
+    await useAppStore.getState().removeAlbum('remove-album-39');
+    expect(calls()).toEqual([
+      ['photo_remove_album', { albumSlug: 'remove-album-39' }],
+      ['photo_get_status', undefined],
+    ]);
+    expect(useAppStore.getState().photoStatus).toEqual(landedStatus);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).toBe(222101);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).not.toBe(staleStatus.cachedBytes);
+    expect(useAppStore.getState().photoStatus?.historyCount).toBe(222102);
+    expect(useAppStore.getState().savedAlbums).toEqual([]);
+  });
+
+  it('round-39 #1: addAlbum refresh STALE-window guard — a fresher live status landing during the refresh flight is not overwritten by the stale snapshot', async () => {
+    const staleSeed = { ...status, cachedBytes: 333001 };
+    const staleRefresh = { ...status, cachedBytes: 333002 };
+    const fresherStatus = { ...status, cachedBytes: 333003 };
+    const windowAlbum = { albumSlug: 'window-album-39', displayName: 'Window Album 39', albumUrl: '', isEnabled: true, addedAt: 41 };
+    useAppStore.setState({ photoStatus: staleSeed as never, savedAlbums: [] });
+    let releaseStale!: (value: unknown) => void;
+    const staleGate = new Promise<unknown>((resolve) => { releaseStale = resolve; });
+    let statusReads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_add_album') return windowAlbum;
+      if (cmd === 'photo_get_status') {
+        statusReads += 1;
+        if (statusReads === 1) return staleGate; // addAlbum's own refresh, held
+        return fresherStatus; // refreshLive's read
+      }
+      return responses[cmd] ?? null;
+    });
+    const adding = useAppStore.getState().addAlbum('window-album-39', 'Window Album 39');
+    await vi.waitFor(() => expect(statusReads).toBe(1));
+    // A fresher live status LANDS during the refresh flight (the updater
+    // window: no refill emit for the add itself, but a live landing owns
+    // the slice): refreshLive bumps the landed epoch + photo seq.
+    await useAppStore.getState().refreshLive();
+    expect(useAppStore.getState().photoStatus).toEqual(fresherStatus);
+    // The stale refresh snapshot now resolves: its seq is no longer the
+    // latest photoStatusSeq, so it must be discarded wholesale.
+    releaseStale(staleRefresh);
+    await adding;
+    expect(useAppStore.getState().photoStatus).toEqual(fresherStatus);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).toBe(333003);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).not.toBe(staleRefresh.cachedBytes);
+    expect(useAppStore.getState().savedAlbums).toEqual([windowAlbum]);
   });
 
   it('round-31 #29: setCacheLimit success mirrors the limit into local settings + refreshes status (in order)', async () => {
@@ -5569,6 +5859,99 @@ describe('round-9 landing/tombstone race pins', () => {
     expect(useAppStore.getState().settings).toMatchObject(canonical);
   });
 
+  it('round-39 #3: stray (non-KNOWN) settings keys are filtered at all three canonical sites — rollback intended-check, both-reads-fail synthesis, and the earlier-landed-patches merge', async () => {
+    // Leg 1 — rollback INTENDED-check: the patch carries a stray key the
+    // backend merge ignores (its re-read can never carry it) plus a known
+    // field whose canonical form differs verbatim. First verify read
+    // fails transiently; the re-read resolves the landed write ONLY if
+    // the intended-check skips the stray key (comparing it against the
+    // re-read's absent key would false-reject forever).
+    {
+      useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low' } as never });
+      let reads = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null; // write LANDS
+        if (cmd === 'settings_get') {
+          reads += 1;
+          if (reads === 1) throw new Error('verify read transiently down');
+          return { fpsCap: 60, qualityPreset: 'low' }; // canonical fpsCap, NO stray key
+        }
+        return null;
+      });
+      await expect(useAppStore.getState().updateSettings({ fpsCap: 999, bogusStrayKey: 'stray-leg1' } as never)).resolves.toBeUndefined();
+      expect(reads).toBe(2);
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'low' });
+      expect(Object.hasOwn(useAppStore.getState().settings as unknown as Record<string, unknown>, 'bogusStrayKey')).toBe(false);
+    }
+    // Leg 2 — SYNTHESIS (both verification reads fail, update landed):
+    // the synthesized settings are built from the confirmed base + the
+    // patch's KNOWN keys only. A stray key synthesized into the published
+    // (and noted-confirmed) settings would poison the rollback target.
+    {
+      useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low', transitionType: 'crossfade' } as never });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null; // write LANDS
+        if (cmd === 'settings_get') throw new Error('all reads down');
+        return null;
+      });
+      await expect(useAppStore.getState().updateSettings({ fpsCap: 120, qualityPreset: 'ultra', bogusStrayKey: 'stray-leg2' } as never)).resolves.toBeUndefined();
+      const s = useAppStore.getState().settings as unknown as Record<string, unknown>;
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 120, qualityPreset: 'ultra', transitionType: 'crossfade' });
+      expect(Object.hasOwn(s, 'bogusStrayKey')).toBe(false);
+    }
+    // Leg 3 — EARLIER-PATCHES MERGE: write1 (known fpsCap + stray) lands
+    // but its verify read is held; write2 (known quality + its own stray)
+    // lands and BOTH its reads fail FAST, so it synthesizes FIRST over
+    // the pre-write1 confirmed base — merging write1's tracked landed
+    // patch through the earlier-patches filter. Neither write's stray
+    // key may reach the published settings NOR the noted-confirmed
+    // target (proven by the refused write3 rollback publish below).
+    {
+      useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low', transitionType: 'crossfade' } as never });
+      let rejectFirstVerify!: (error: Error) => void;
+      const firstVerifyGate = new Promise<unknown>((_resolve, reject) => { rejectFirstVerify = reject; });
+      let updates = 0;
+      let reads = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') {
+          updates += 1;
+          if (updates === 3) throw new Error('third write refused');
+          return null; // writes 1+2 LAND
+        }
+        if (cmd === 'settings_get') {
+          reads += 1;
+          if (reads === 1) return firstVerifyGate; // write1 verify, held
+          throw new Error('read down');
+        }
+        return null;
+      });
+      const first = useAppStore.getState().updateSettings({ fpsCap: 120, bogusStrayFromEarlier: 'stray-leg3a' } as never);
+      await vi.waitFor(() => expect(reads).toBe(1));
+      const second = useAppStore.getState().updateSettings({ qualityPreset: 'high', bogusStrayFromLater: 'stray-leg3b' } as never);
+      await second; // synthesizes first, merging write1's tracked patch
+      expect(reads).toBe(3);
+      let s = useAppStore.getState().settings as unknown as Record<string, unknown>;
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 120, qualityPreset: 'high', transitionType: 'crossfade' });
+      expect(Object.hasOwn(s, 'bogusStrayFromEarlier')).toBe(false);
+      expect(Object.hasOwn(s, 'bogusStrayFromLater')).toBe(false);
+      // Write1's held verify now fails (+ its rollback read): it
+      // synthesizes gated without publishing over write2's merged value.
+      rejectFirstVerify(new Error('write1 verify down'));
+      await first;
+      expect(reads).toBe(4);
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 120, qualityPreset: 'high' });
+      // Confirmed-target poison check: a later REFUSED write with a
+      // failing rollback read publishes the CONFIRMED settings — both
+      // chained known fields survive, neither stray key is present.
+      await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow('third write refused');
+      expect(reads).toBe(5);
+      s = useAppStore.getState().settings as unknown as Record<string, unknown>;
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 120, qualityPreset: 'high', transitionType: 'crossfade' });
+      expect(Object.hasOwn(s, 'bogusStrayFromEarlier')).toBe(false);
+      expect(Object.hasOwn(s, 'bogusStrayFromLater')).toBe(false);
+    }
+  });
+
   it('round-37 #4: rollback canonical nextHotkey/pauseHotkey/renderGpu/photoCaptionByMonitor — landed update + failing verify read showing canonical backend values resolves (not rejects)', async () => {
     useAppStore.setState({
       settings: {
@@ -5682,6 +6065,43 @@ describe('round-9 landing/tombstone race pins', () => {
       valid64,
     );
     expect(Object.keys(useAppStore.getState().settings!.photoCaptionByMonitor!).length).toBe(64);
+    // Leg D — PART-level `toJSON`: the part reaches the backend as its
+    // JSON form, so the canonical intended must be decided by the WIRE
+    // values. Reading the part's own (false) fields pre-round-trip would
+    // falsely reject this landed write.
+    await runLeg(
+      { M1: { time: false, album: false, exif: false, toJSON: () => ({ time: true, album: true, exif: false }) } },
+      { M1: { time: true, album: true, exif: false } },
+    );
+    // Leg E — FIELD-level `toJSON`: each field value's `toJSON` is honored
+    // with its property key on the wire (`time`/`exif` serialize to true,
+    // `album` stays false). Pre-round-trip `=== true` reads would miss both.
+    await runLeg(
+      { M1: { time: { toJSON: () => true }, album: false, exif: { toJSON: () => true } } },
+      { M1: { time: true, album: false, exif: true } },
+    );
+    // Leg F — BOXED primitives: `new Boolean(true)` serializes to `true`
+    // on the wire (and unwraps to false for `new Boolean(false)`), while
+    // pre-round-trip `=== true` reads the boxed `true` as false. Only the
+    // JSON round-trip decides this correctly.
+    await runLeg(
+      { M1: { time: new Boolean(true), album: new Boolean(false), exif: false } },
+      { M1: { time: true, album: false, exif: false } },
+    );
+    // Leg G — UNSERIALIZABLE fallback (circular): JSON.stringify throws,
+    // so the canonicalizer falls back to the PRE-round-trip entries —
+    // the part's real boolean fields still decide (extra `self` ignored),
+    // and the landed write resolves instead of throwing false-failure.
+    const circularPart: Record<string, unknown> = { time: true, album: true, exif: false };
+    circularPart.self = circularPart;
+    await runLeg({ M1: circularPart }, { M1: { time: true, album: true, exif: false } });
+    // Leg H — UNSERIALIZABLE fallback (throwing `toJSON` on an EXTRA
+    // field): stringify throws, the fallback reads the part's real
+    // fields verbatim, and the landed write resolves.
+    await runLeg(
+      { M1: { time: true, album: false, exif: true, bogus: { toJSON: () => { throw new Error('toJSON boom'); } } } },
+      { M1: { time: true, album: false, exif: true } },
+    );
   });
 
   it('migration invalid-slug skip + "Invalid album" wording: flag written, legacy keys removed, no retry next launch', async () => {
@@ -5966,4 +6386,142 @@ describe('round-9 landing/tombstone race pins', () => {
     expect([album(emoji, 5), album('\uE000', 5)].sort(compareSavedAlbums).map((a) => a.albumSlug))
       .toEqual(['\uE000', emoji]);
   });
+});
+
+it('round-39 #27 (slice96): settings.rs caption-refresh STRUCTURAL pin — gate at line start, next statement is the refresh, refresh NOT inside a settings-lock block (brace-depth aware; comments/strings stripped)', () => {
+  // The Rust-side bare-text pin is escapable: the gate text in a comment,
+  // an `else` arm, or a refresh moved inside the settings-lock closure
+  // all satisfy a substring search. This pin reads the production source
+  // (relative to THIS test file, never cwd), blanks comments/strings
+  // (offsets/newlines preserved), and asserts the actual structure:
+  //  1. exactly one refresh call in production code;
+  //  2. exactly one gate line whose TRIMMED line STARTS with
+  //     `if overlay_applied && !updater_shutdown()` (not `} else if`,
+  //     not a comment — comments are blanked before this check);
+  //  3. the next non-empty statement line after the gate IS the refresh
+  //     call (comments between gate and call don't count as statements);
+  //  4. brace-depth: the innermost block enclosing the refresh call is
+  //     the gate's own block (its `{` sits on the gate line and its
+  //     header carries the latch recheck) — never a `.lock()` header,
+  //     so an in-lock move fails here; and the refresh sits AFTER the
+  //     lock closure that publishes `*guard = after.clone()`.
+  // jsdom makes import.meta.url an http URL (unusable for fs): the
+  // vite-node filesystem dirname is the reliable anchor (uiFeatures pin).
+  const testDir = (import.meta as unknown as { dirname?: string }).dirname
+    ?? dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(join(testDir, '../src-tauri/src/commands/settings.rs'), 'utf8');
+  const prod = src.split('#[cfg(test)]')[0];
+  // Blank line/block comments, string literals, and char literals,
+  // preserving offsets and newlines so line/brace math stays aligned.
+  const chars = prod.split('');
+  const blank = (from: number, to: number) => {
+    for (let i = from; i < to && i < chars.length; i += 1) {
+      if (chars[i] !== '\n') chars[i] = ' ';
+    }
+  };
+  let i = 0;
+  while (i < chars.length) {
+    const ch = chars[i];
+    const next = chars[i + 1] ?? '';
+    if (ch === '/' && next === '/') {
+      let j = i;
+      while (j < chars.length && chars[j] !== '\n') j += 1;
+      blank(i, j);
+      i = j;
+    } else if (ch === '/' && next === '*') {
+      let j = i + 2;
+      while (j < chars.length && !(chars[j] === '*' && chars[j + 1] === '/')) j += 1;
+      j = Math.min(j + 2, chars.length);
+      blank(i, j);
+      i = j;
+    } else if (ch === '"') {
+      let j = i + 1;
+      while (j < chars.length && chars[j] !== '"') {
+        if (chars[j] === '\\') j += 1;
+        j += 1;
+      }
+      j = Math.min(j + 1, chars.length);
+      blank(i, j);
+      i = j;
+    } else if (ch === "'") {
+      // Char literal ('x' / '\n' / '{') vs lifetime ('a): only a closed
+      // char literal on this segment is blanked; a lifetime is code.
+      const m = /^'(\\.|[^'\\\n])'/.exec(prod.slice(i, i + 8));
+      if (m) {
+        blank(i, i + m[0].length);
+        i += m[0].length;
+      } else {
+        i += 1;
+      }
+    } else {
+      i += 1;
+    }
+  }
+  const stripped = chars.join('');
+  const lines = stripped.split('\n');
+  const lineStartOffsets: number[] = [];
+  {
+    let off = 0;
+    for (const line of lines) {
+      lineStartOffsets.push(off);
+      off += line.length + 1;
+    }
+  }
+  // (1) Exactly one refresh call in production (stripped) code.
+  const refreshRe = /crate::commands::photo::refresh_photo_captions\(&app\);/g;
+  const refreshHits = [...stripped.matchAll(refreshRe)];
+  expect(refreshHits).toHaveLength(1);
+  const refreshOffset = refreshHits[0].index;
+  // (2) Exactly one gate line BEGINNING (trimmed) with the latch recheck.
+  const gateLineIdxs = lines
+    .map((line, idx) => ({ line: line.trim(), idx }))
+    .filter(({ line }) => line.startsWith('if overlay_applied && !updater_shutdown()'))
+    .map(({ idx }) => idx);
+  expect(gateLineIdxs).toHaveLength(1);
+  const gateLineIdx = gateLineIdxs[0];
+  expect(refreshOffset).toBeGreaterThan(lineStartOffsets[gateLineIdx]);
+  // (3) The next non-empty statement line after the gate IS the refresh.
+  let nextStmtIdx = gateLineIdx + 1;
+  while (nextStmtIdx < lines.length && lines[nextStmtIdx].trim() === '') nextStmtIdx += 1;
+  expect(lines[nextStmtIdx].trim().startsWith('crate::commands::photo::refresh_photo_captions(&app);')).toBe(true);
+  // (4) Brace-depth: innermost enclosing block of the refresh is the gate block.
+  const pairs: Array<{ open: number; close: number }> = [];
+  {
+    const stack: number[] = [];
+    for (let k = 0; k < stripped.length; k += 1) {
+      if (stripped[k] === '{') stack.push(k);
+      else if (stripped[k] === '}') {
+        const open = stack.pop();
+        if (open !== undefined) pairs.push({ open, close: k });
+      }
+    }
+    expect(stack).toEqual([]); // production source is brace-balanced
+  }
+  const enclosing = pairs
+    .filter(({ open, close }) => open < refreshOffset && refreshOffset < close)
+    .sort((a, b) => (a.close - a.open) - (b.close - b.open));
+  expect(enclosing.length).toBeGreaterThan(0);
+  const innermost = enclosing[0];
+  // Its `{` sits on the gate line itself.
+  const gateLineEnd = lineStartOffsets[gateLineIdx] + lines[gateLineIdx].length;
+  expect(innermost.open).toBeGreaterThanOrEqual(lineStartOffsets[gateLineIdx]);
+  expect(innermost.open).toBeLessThanOrEqual(gateLineEnd);
+  // Its header (statement text since the last `;`/`{`/`}` before the
+  // `{`) is the latch-gated `if` — and crucially NOT a settings-lock
+  // acquisition: an in-lock move would put the refresh inside a
+  // `.lock()`-headed block and fail here.
+  const headerStart = Math.max(
+    stripped.lastIndexOf(';', innermost.open - 1),
+    stripped.lastIndexOf('{', innermost.open - 1),
+    stripped.lastIndexOf('}', innermost.open - 1),
+  ) + 1;
+  const header = stripped.slice(headerStart, innermost.open).trim();
+  expect(header.startsWith('if overlay_applied && !updater_shutdown()')).toBe(true);
+  expect(header).not.toContain('settings.lock()');
+  expect(header).not.toContain('.lock()');
+  // And the refresh is AFTER the settings-lock closure that publishes
+  // the new settings (the lock release the recheck exists for).
+  const lockPublish = stripped.indexOf('*guard = after.clone();');
+  expect(lockPublish).toBeGreaterThan(-1);
+  expect(refreshOffset).toBeGreaterThan(lockPublish);
 });

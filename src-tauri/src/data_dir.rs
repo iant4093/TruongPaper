@@ -584,14 +584,90 @@ fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
     // `rewrite_moved_paths`) call `rewrite_dir_prefix_expanded`
     // directly with the variants computed once, instead of
     // re-expanding (canonicalize + symlink scans) per row per call.
+    // No pre-move link snapshot is available on this cold path; the
+    // canonical/physical passes below handle still-present links.
     let expanded_olds = expanded_dir_variants(olds);
-    rewrite_dir_prefix_expanded(value, &expanded_olds, new)
+    rewrite_dir_prefix_expanded(value, &expanded_olds, new, &[])
+}
+
+/// Segments of a dir spelling split on either separator (empty segments
+/// from leading/duplicate separators are kept, so a root variant and a
+/// stored value spelled the same way segment identically).
+fn dir_segments(value: &str) -> Vec<&str> {
+    value.split(['\\', '/']).collect()
+}
+
+fn segments_start_with(segments: &[&str], prefix: &[&str]) -> bool {
+    segments.len() >= prefix.len()
+        && segments
+            .iter()
+            .zip(prefix.iter())
+            .all(|(a, b)| fold_case(a) == fold_case(b))
+}
+
+/// When `value` runs through a *moved interior link* followed by `..`
+/// under one of `root_variants` (`<root>\link\..\w`): the number of
+/// leading segments `value` shares with that root variant. `link_rels`
+/// are the folded segments of each interior link relative to the data
+/// root (see `capture_interior_links`). The `..` after a link component
+/// must never be collapsed lexically — physically it is the link
+/// target's parent, not the data root — and after the move the link is
+/// gone from the old root, so the canonical candidates collapse
+/// `link\..` to the old root and misrewrite to `<new>\w`. The rewrite
+/// instead preserves the tail verbatim under the new root (the moved
+/// link resolves identically there).
+fn moved_link_old_prefix_len(
+    value: &str,
+    root_variants: &[String],
+    link_rels: &[Vec<String>],
+) -> Option<usize> {
+    if link_rels.is_empty() {
+        return None;
+    }
+    let segments = dir_segments(value);
+    for variant in root_variants {
+        let mut vsegs = dir_segments(variant);
+        while vsegs.len() > 1 && vsegs.last().is_some_and(|s| s.is_empty()) {
+            vsegs.pop();
+        }
+        if vsegs.is_empty() || !segments_start_with(&segments, &vsegs) {
+            continue;
+        }
+        let rest = &segments[vsegs.len()..];
+        for rel in link_rels {
+            if rel.len() < rest.len()
+                && segments_start_with(rest, &rel.iter().map(String::as_str).collect::<Vec<_>>())
+                && rest[rel.len()] == ".."
+            {
+                return Some(vsegs.len());
+            }
+        }
+    }
+    None
 }
 
 /// [`rewrite_dir_prefix`] with the old-root variants already expanded
 /// (frozen) by the caller: `expanded_olds` is used as-is, never
 /// re-expanded per call.
-fn rewrite_dir_prefix_expanded(value: &str, expanded_olds: &[String], new: &str) -> String {
+fn rewrite_dir_prefix_expanded(
+    value: &str,
+    expanded_olds: &[String],
+    new: &str,
+    link_rels: &[Vec<String>],
+) -> String {
+    // Moved-link `..\` tails first (see `moved_link_old_prefix_len`):
+    // preserve the tail verbatim under the new root instead of letting
+    // any candidate collapse `link\..` against the old root.
+    if let Some(old_seg_count) = moved_link_old_prefix_len(value, expanded_olds, link_rels) {
+        let segments = dir_segments(value);
+        let tail = segments[old_seg_count..].join("\\");
+        let new_trimmed = new.trim_end_matches(['\\', '/']);
+        return if tail.is_empty() {
+            new.to_string()
+        } else {
+            format!("{new_trimmed}\\{tail}")
+        };
+    }
     // Try a candidate spelling: rewrite it iff its lexically-normalized
     // form sits under an expanded old root (the `..`-escape guard above).
     let try_rewrite = |candidate: &str| -> Option<String> {
@@ -748,13 +824,29 @@ fn marker_suffix_after_rewrite(
     old_variants: &[String],
     new_variants: &[String],
     new_root: &str,
+    link_rels: &[Vec<String>],
 ) -> String {
-    let rewritten = rewrite_dir_prefix_expanded(suffix, old_variants, new_root);
+    // Already under the new root with a preserved moved-link `\..\`
+    // tail: verbatim is this suffix's canonical form — lexically
+    // normalizing it would collapse `link\..` to the new root and
+    // strand the marker away from the folder it names.
+    if moved_link_old_prefix_len(suffix, new_variants, link_rels).is_some()
+        && moved_link_old_prefix_len(suffix, old_variants, link_rels).is_none()
+    {
+        return suffix.to_string();
+    }
+    let rewritten = rewrite_dir_prefix_expanded(suffix, old_variants, new_root, link_rels);
     if rewritten != suffix {
+        if moved_link_old_prefix_len(&rewritten, new_variants, link_rels).is_some() {
+            return rewritten;
+        }
         return lexical_normalize_dir(&rewritten);
     }
-    let rewritten = rewrite_dir_prefix_expanded(suffix, new_variants, new_root);
+    let rewritten = rewrite_dir_prefix_expanded(suffix, new_variants, new_root, link_rels);
     if rewritten != suffix {
+        if moved_link_old_prefix_len(&rewritten, new_variants, link_rels).is_some() {
+            return rewritten;
+        }
         return lexical_normalize_dir(&rewritten);
     }
     // Already under the new root in a non-plain spelling: normalize the
@@ -770,6 +862,7 @@ fn marker_suffix_after_rewrite(
             &lexical,
             new_variants,
             new_root,
+            link_rels,
         ));
     }
     suffix.to_string()
@@ -1633,6 +1726,106 @@ fn entry_rank(kind: EntryKind) -> u8 {
     }
 }
 
+/// Every interior symlink/junction under `root` (with its pre-move
+/// canonical target, or its `read_link` target resolved when the
+/// canonicalization fails on a dangling link), walking real directories
+/// only — symlinked dirs are recorded, never descended into (the move
+/// itself treats them as leaves). Bounded (4,096 directories): the
+/// result feeds only the rewrite's `link\..\` preservation check.
+fn capture_interior_links(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        if visited >= 4096 {
+            break;
+        }
+        visited += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let target = path.canonicalize().ok().or_else(|| {
+                    let raw = std::fs::read_link(&path).ok()?;
+                    Some(if raw.is_absolute() {
+                        raw
+                    } else {
+                        dir.join(raw)
+                    })
+                });
+                if let Some(target) = target {
+                    out.push((path, target));
+                }
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// The folded segments of `link` relative to `root` (the rewrite's
+/// link-relative identity, independent of the root's own spelling).
+fn link_rel_segments(root: &Path, link: &Path) -> Option<Vec<String>> {
+    let rel = link.strip_prefix(root).ok()?;
+    let mut segments = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(name) => segments.push(fold_case(&name.to_string_lossy())),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+/// Pre-move interior-link snapshot (relative segments only), captured by
+/// [`move_contents`] *before* any entry is renamed and consumed by
+/// [`rewrite_moved_paths`] after the database lands in its new home.
+/// After the move the links live under the new root, so a stored
+/// `<old>\link\..\w` path canonicalizes against the old root's missing
+/// `link` component and collapses to `<old>\w`; the snapshot lets the
+/// rewrite preserve the `\link\..` tail verbatim instead (the moved
+/// link resolves identically under the new root).
+static PREMOVE_LINK_RELS: std::sync::LazyLock<std::sync::Mutex<Vec<Vec<String>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+fn snapshot_premove_links(root: &Path) {
+    let rels: Vec<Vec<String>> = capture_interior_links(root)
+        .iter()
+        .filter_map(|(link, _)| link_rel_segments(root, link))
+        .collect();
+    if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
+        *guard = rels;
+    }
+}
+
+/// The rewrite's link-relative context: the pre-move snapshot, plus
+/// interior links captured live from both roots (the new-side capture
+/// covers a crash-resume launch whose in-process snapshot is gone —
+/// the moved links are still under the new root then).
+fn rewrite_link_rels(old_dir: &Path, new_dir: &Path) -> Vec<Vec<String>> {
+    let mut rels: Vec<Vec<String>> = PREMOVE_LINK_RELS
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    for (root, captured_root) in [(old_dir, old_dir), (new_dir, new_dir)] {
+        for (link, _) in capture_interior_links(captured_root) {
+            if let Some(rel) = link_rel_segments(root, &link) {
+                if !rels.contains(&rel) {
+                    rels.push(rel);
+                }
+            }
+        }
+    }
+    rels
+}
+
 /// Renames every entry of `old_dir` into `new_dir` in a resumable order: ordinary entries,
 /// then database sidecars/backup files, then (deleted) WAL sidecars, then the database file
 /// last so its rename commits the move. Entries that already exist in `new_dir` (Tauri's own
@@ -1647,6 +1840,11 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
     if same_canonical_dir(old_dir, new_dir) {
         return Ok(());
     }
+    // Snapshot interior link targets BEFORE anything is renamed: after
+    // the move the old root no longer has these components, and the
+    // post-move rewrite (see `rewrite_link_rels`) needs their relative
+    // paths to preserve `link\..\` tails verbatim.
+    snapshot_premove_links(old_dir);
     std::fs::create_dir_all(new_dir)?;
     // Fold the WAL into the main file while it is still in the old folder, so the database
     // rename below moves a complete file and the (now empty) sidecars can be dropped. A
@@ -1859,6 +2057,10 @@ pub fn rewrite_moved_paths(
     // count in the coverage check below.
     let old_variants: Vec<String> = expanded_dir_variants(std::slice::from_ref(&old));
     let new_variants: Vec<String> = expanded_dir_variants(std::slice::from_ref(&new));
+    // Interior-link context for `link\..\` tails (see
+    // `moved_link_old_prefix_len`): the pre-move snapshot captured by
+    // `move_contents`, topped up from both roots as they now stand.
+    let link_rels: Vec<Vec<String>> = rewrite_link_rels(old_dir, new_dir);
     // Leftover check BEFORE committing any path: when the leftover move
     // rolled back (entries back in the old folder), rewriting the pending
     // deletes / stored paths to the new root now would point them at
@@ -1904,7 +2106,7 @@ pub fn rewrite_moved_paths(
             if let Ok(dirs) = serde_json::from_str::<Vec<String>>(&raw) {
                 let rewritten: Vec<String> = dirs
                     .iter()
-                    .map(|dir| rewrite_dir_prefix_expanded(dir, &old_variants, &new))
+                    .map(|dir| rewrite_dir_prefix_expanded(dir, &old_variants, &new, &link_rels))
                     .collect();
                 if rewritten != dirs {
                     tx.execute(
@@ -2020,7 +2222,13 @@ pub fn rewrite_moved_paths(
                 let new_suffix = rewritten_suffix_cache
                     .entry(suffix.to_string())
                     .or_insert_with(|| {
-                        marker_suffix_after_rewrite(suffix, &old_variants, &new_variants, &new)
+                        marker_suffix_after_rewrite(
+                            suffix,
+                            &old_variants,
+                            &new_variants,
+                            &new,
+                            &link_rels,
+                        )
                     })
                     .clone();
                 // Canonical head: readers look up markers by the canonical
@@ -2197,10 +2405,10 @@ pub fn rewrite_moved_paths(
         for (rowid, install_dir, preview_path) in rows {
             let new_install = install_dir
                 .as_deref()
-                .map(|v| rewrite_dir_prefix_expanded(v, &old_variants, &new));
+                .map(|v| rewrite_dir_prefix_expanded(v, &old_variants, &new, &link_rels));
             let new_preview = preview_path
                 .as_deref()
-                .map(|v| rewrite_dir_prefix_expanded(v, &old_variants, &new));
+                .map(|v| rewrite_dir_prefix_expanded(v, &old_variants, &new, &link_rels));
             if new_install != install_dir || new_preview != preview_path {
                 tx.execute(
                     "UPDATE wallpaper_configs SET install_dir = ?1, preview_path = ?2 WHERE rowid = ?3",
@@ -2250,7 +2458,7 @@ pub fn rewrite_moved_paths(
         for row in mapped {
             let (install_dir, preview_path) = row?;
             for value in [install_dir, preview_path].into_iter().flatten() {
-                if rewrite_dir_prefix_expanded(&value, &old_variants, &new) != value {
+                if rewrite_dir_prefix_expanded(&value, &old_variants, &new, &link_rels) != value {
                     remaining += 1;
                 }
             }
@@ -2270,7 +2478,8 @@ pub fn rewrite_moved_paths(
                 remaining += dirs
                     .iter()
                     .filter(|dir| {
-                        rewrite_dir_prefix_expanded(dir, &old_variants, &new) != dir.as_str()
+                        rewrite_dir_prefix_expanded(dir, &old_variants, &new, &link_rels)
+                            != dir.as_str()
                     })
                     .count();
             }
@@ -2294,8 +2503,13 @@ pub fn rewrite_moved_paths(
             for row in mapped {
                 let key = row?;
                 if let Some((_, suffix)) = marker_key_suffix(&key, marker) {
-                    if marker_suffix_after_rewrite(suffix, &old_variants, &new_variants, &new)
-                        != suffix
+                    if marker_suffix_after_rewrite(
+                        suffix,
+                        &old_variants,
+                        &new_variants,
+                        &new,
+                        &link_rels,
+                    ) != suffix
                     {
                         // Terminal canonical form: a merged row now keys
                         // at the canonical spelling (see the rename
@@ -3413,6 +3627,64 @@ mod tests {
                 .replace('\\', "/"),
             format!("{new_s}/other")
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moved_link_dotdot_tail_survives_the_move_verbatim() {
+        // Regression: `<old>\link\..\w` with `link` an interior junction
+        // to elsewhere. After `move_contents` the link is gone from the
+        // old root, so the post-move rewrite used to collapse `link\..`
+        // lexically to `<old>\w` and rewrite to `<new>\w` — a different
+        // folder than the stored path ever named (physically it is the
+        // link target's parent). The pre-move snapshot (plus the
+        // new-side capture) must preserve the tail verbatim.
+        let root = temp("moved-link-dotdot");
+        let old = root.join("old");
+        let new = root.join("new");
+        let physical = root.join("physical");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&physical).unwrap();
+        std::fs::create_dir_all(root.join("w")).unwrap();
+        std::os::unix::fs::symlink(&physical, old.join("link")).unwrap();
+        let conn = crate::state::test_db();
+        let stored = format!(r"{}\link\..\w", old.display());
+        conn.execute(
+            "INSERT INTO wallpaper_configs
+                 (wallpaper_id, title, wallpaper_type, install_dir, preview_path, updated_at)
+             VALUES ('m', 't', 'scene', ?1, NULL, 0)",
+            params![stored],
+        )
+        .unwrap();
+        // Move for real (captures the pre-move snapshot, relocates the
+        // link under the new root), then rewrite against the moved DB.
+        move_contents(&old, &new, "truongpaper.db").unwrap();
+        assert!(std::fs::symlink_metadata(new.join("link")).is_ok());
+        rewrite_moved_paths(&conn, &old, &new).unwrap();
+        let rewritten: String = conn
+            .query_row(
+                "SELECT install_dir FROM wallpaper_configs WHERE wallpaper_id = 'm'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rewritten.replace('\\', "/"),
+            format!("{}/link/../w", new.display()),
+            "the moved-link tail is preserved verbatim under the new root"
+        );
+        // Idempotent: a second rewrite leaves the preserved tail alone
+        // (coverage counts it as covered, not as a stranded old path).
+        assert_eq!(rewrite_moved_paths(&conn, &old, &new).unwrap(), 0);
+        let again: String = conn
+            .query_row(
+                "SELECT install_dir FROM wallpaper_configs WHERE wallpaper_id = 'm'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(again, rewritten);
         let _ = std::fs::remove_dir_all(&root);
     }
 

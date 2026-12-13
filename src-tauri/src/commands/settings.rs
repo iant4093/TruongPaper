@@ -208,7 +208,14 @@ pub async fn settings_update(
             }
             return Err(messages.join("; "));
         }
-        if launch_changed {
+        // During the updater install window the OS login-item write (and
+        // its rollback below) is deferred like the sibling effects: the
+        // setting is already persisted above, so skipping the OS write
+        // here only defers it to the next launch's startup sync, instead
+        // of writing a login item while the installer is tearing the app
+        // down (and possibly rolling the persisted setting back around
+        // an OS state that was never applied).
+        if launch_changed && !crate::commands::updater::updater_shutdown_requested() {
             if let Err(err) = apply_launch_at_login(&app, after.launch_at_login) {
                 // Roll the persisted setting back to its old value (and make
                 // a best-effort OS restore), so a failed OS apply rejects
@@ -225,8 +232,15 @@ pub async fn settings_update(
                 if let Err(rollback_err) = restore_hotkeys(&app) {
                     messages.push(rollback_err);
                 }
-                if let Err(rollback_err) = apply_launch_at_login(&app, before.launch_at_login) {
-                    messages.push(format!("could not restore launch-at-login: {rollback_err}"));
+                // The OS restore is likewise gated on the install window
+                // (re-read now: it may have opened during the failed
+                // apply above): when it is open the rollback OS write is
+                // skipped and the next launch's startup sync reconciles
+                // the login item with the rolled-back persisted setting.
+                if !crate::commands::updater::updater_shutdown_requested() {
+                    if let Err(rollback_err) = apply_launch_at_login(&app, before.launch_at_login) {
+                        messages.push(format!("could not restore launch-at-login: {rollback_err}"));
+                    }
                 }
                 return Err(messages.join("; "));
             }

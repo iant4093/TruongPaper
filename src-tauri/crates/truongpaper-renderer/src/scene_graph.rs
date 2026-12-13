@@ -1082,6 +1082,14 @@ pub struct SceneGraph {
     /// inner binding's later live value applies instead of the
     /// load-time resolution baked in here.
     raw_object_bounds: HashMap<usize, (Option<Value>, Option<Value>)>,
+    /// Raw bound forms of `alignment` / `font` / `horizontalalign` /
+    /// `verticalalign` per object index (the schema's `unbound`
+    /// deserializers strip bindings to their `value` defaults, so a
+    /// user-bound alignment/font never resolved): stored unresolved
+    /// like `raw_object_bounds` and rebuilt through `raw_bound` at
+    /// every resolve, so property changes move them live.
+    raw_object_string_bounds:
+        HashMap<usize, (Option<Value>, Option<Value>, Option<Value>, Option<Value>)>,
     /// Whether any scene object carries a script (precomputed once at
     /// load): `layer_tint_may_change` reads this instead of rescanning
     /// every object (including every effect/pass) on each call.
@@ -1258,6 +1266,100 @@ fn build_object_bounds(
             raw_bound::<i32>(c.as_ref(), value_to_i32, props, 0),
         ),
         None => (None, None),
+    }
+}
+
+/// Rebuilds one object's raw alignment/font/align bounds against the
+/// *current* user properties (see `raw_object_string_bounds`).
+fn build_object_string_bounds(
+    raw: &HashMap<usize, (Option<Value>, Option<Value>, Option<Value>, Option<Value>)>,
+    i: usize,
+    props: &UserPropertyMap,
+) -> (
+    Option<UserBoundValue<String>>,
+    Option<UserBoundValue<String>>,
+    Option<UserBoundValue<String>>,
+    Option<UserBoundValue<String>>,
+) {
+    match raw.get(&i) {
+        Some((a, f, h, v)) => (
+            raw_bound::<String>(a.as_ref(), value_to_string, props, String::new()),
+            raw_bound::<String>(f.as_ref(), value_to_string, props, String::new()),
+            raw_bound::<String>(h.as_ref(), value_to_string, props, String::new()),
+            raw_bound::<String>(v.as_ref(), value_to_string, props, String::new()),
+        ),
+        None => (None, None, None, None),
+    }
+}
+
+/// Live string field: a raw bound form resolves against user
+/// properties; otherwise the schema value.
+fn resolve_raw_string_bound(
+    bound: Option<&UserBoundValue<String>>,
+    schema: &Option<String>,
+    props: &UserPropertyMap,
+) -> Option<String> {
+    bound
+        .map(|bound| resolve_bound_value(bound, props))
+        .or_else(|| schema.clone())
+}
+
+/// Effective `alignment`/`font`/`horizontalalign`/`verticalalign` for
+/// one object: raw bound forms (when the scene object carried them)
+/// resolved live, schema values otherwise.
+#[derive(Clone, Default)]
+struct EffectiveObjectStrings {
+    alignment: Option<String>,
+    font: Option<String>,
+    horizontalalign: Option<String>,
+    verticalalign: Option<String>,
+}
+
+impl EffectiveObjectStrings {
+    fn from_schema(obj: &SceneObject) -> Self {
+        Self {
+            alignment: obj.alignment.clone(),
+            font: obj.font.clone(),
+            horizontalalign: obj.horizontalalign.clone(),
+            verticalalign: obj.verticalalign.clone(),
+        }
+    }
+
+    fn for_object(
+        raw: &HashMap<usize, (Option<Value>, Option<Value>, Option<Value>, Option<Value>)>,
+        i: usize,
+        obj: &SceneObject,
+        props: &UserPropertyMap,
+    ) -> Self {
+        let (a, f, h, v) = build_object_string_bounds(raw, i, props);
+        Self {
+            alignment: resolve_raw_string_bound(a.as_ref(), &obj.alignment, props),
+            font: resolve_raw_string_bound(f.as_ref(), &obj.font, props),
+            horizontalalign: resolve_raw_string_bound(h.as_ref(), &obj.horizontalalign, props),
+            verticalalign: resolve_raw_string_bound(v.as_ref(), &obj.verticalalign, props),
+        }
+    }
+}
+
+/// Repeated sole-`value` wrappers stripped (`{"value": …}`, all keys
+/// `value`, last duplicate wins): the raw-access entry points
+/// (`general_raw`, the animated/raw-bound object scans,
+/// `apply_attachments`, `collect_animations`) read whole subtrees
+/// (`general`, `objects`, each object entry) that project files wrap
+/// this way, and an unwrapped read missed the subtree entirely.
+fn sole_value_unwrapped<'a>(mut v: &'a Value) -> &'a Value {
+    loop {
+        match v {
+            Value::Object(entries)
+                if !entries.is_empty() && entries.iter().all(|(k, _)| k == "value") =>
+            {
+                match entries.last() {
+                    Some((_, inner)) => v = inner,
+                    None => return v,
+                }
+            }
+            _ => return v,
+        }
     }
 }
 
@@ -1500,7 +1602,19 @@ fn opt_vec2_x(
 }
 
 /// Text-layer style from the scene object (bound values resolved).
+#[allow(dead_code)]
 fn text_style(obj: &SceneObject, props: &UserPropertyMap) -> TextStyle {
+    text_style_with(obj, props, &EffectiveObjectStrings::from_schema(obj))
+}
+
+/// [`text_style`] with live-resolved alignment/font/align strings (raw
+/// bound forms resolved against user properties, schema values
+/// otherwise — see `raw_object_string_bounds`).
+fn text_style_with(
+    obj: &SceneObject,
+    props: &UserPropertyMap,
+    strings: &EffectiveObjectStrings,
+) -> TextStyle {
     let pointsize = opt_f32(&obj.pointsize, props, DEFAULT_POINT_SIZE);
     TextStyle {
         pointsize: if pointsize.is_finite() && pointsize > 0.0 {
@@ -1508,9 +1622,9 @@ fn text_style(obj: &SceneObject, props: &UserPropertyMap) -> TextStyle {
         } else {
             DEFAULT_POINT_SIZE
         },
-        font: obj.font.clone().filter(|f| !f.trim().is_empty()),
-        halign: HAlign::parse(obj.horizontalalign.as_deref()),
-        valign: VAlign::parse(obj.verticalalign.as_deref()),
+        font: strings.font.clone().filter(|f| !f.trim().is_empty()),
+        halign: HAlign::parse(strings.horizontalalign.as_deref()),
+        valign: VAlign::parse(strings.verticalalign.as_deref()),
         padding: {
             let p = opt_vec2_x(&obj.padding, props, 0.0);
             if p.is_finite() && p > 0.0 {
@@ -1522,17 +1636,23 @@ fn text_style(obj: &SceneObject, props: &UserPropertyMap) -> TextStyle {
         // A box hung from its origin by the text alignment (`anchor` none) keeps the text edge
         // on the origin (2134765860's bottom-right date sits just under its clock); only a box
         // anchored explicitly (`anchor: center`, its clock) insets its text by the padding.
-        inset_padding: !text_anchored_by_alignment(obj),
+        inset_padding: !text_anchored_by_alignment_values(
+            strings.alignment.as_deref(),
+            obj.anchor.as_deref(),
+        ),
     }
 }
 
+#[allow(dead_code)]
 fn text_anchored_by_alignment(obj: &SceneObject) -> bool {
+    text_anchored_by_alignment_values(obj.alignment.as_deref(), obj.anchor.as_deref())
+}
+
+fn text_anchored_by_alignment_values(alignment: Option<&str>, anchor: Option<&str>) -> bool {
     // An empty/whitespace alignment counts as absent (it derives from
     // the text alignment in `resolve_transform`, not an explicit anchor).
-    obj.alignment.as_deref().is_none_or(|a| a.trim().is_empty())
-        && obj
-            .anchor
-            .as_deref()
+    alignment.is_none_or(|a| a.trim().is_empty())
+        && anchor
             .map(|a| a.trim().to_ascii_lowercase())
             .is_none_or(|a| a.is_empty() || a == "none")
 }
@@ -1670,10 +1790,28 @@ fn object_has_script(obj: &SceneObject) -> bool {
         })
 }
 
+#[allow(dead_code)]
 fn resolve_transform(
     obj: &SceneObject,
     props: &UserPropertyMap,
     fallback_size: Vec2,
+) -> LayerTransform {
+    resolve_transform_with(
+        obj,
+        props,
+        fallback_size,
+        &EffectiveObjectStrings::from_schema(obj),
+    )
+}
+
+/// [`resolve_transform`] with live-resolved alignment strings (raw
+/// bound forms resolved against user properties — see
+/// `raw_object_string_bounds`).
+fn resolve_transform_with(
+    obj: &SceneObject,
+    props: &UserPropertyMap,
+    fallback_size: Vec2,
+    strings: &EffectiveObjectStrings,
 ) -> LayerTransform {
     let fallback_size = finite_or_vec2(fallback_size, Vec2::ZERO);
     LayerTransform {
@@ -1696,12 +1834,20 @@ fn resolve_transform(
                 .unwrap_or(fallback_size),
             fallback_size,
         ),
-        alignment: obj
+        alignment: strings
             .alignment
             .as_ref()
             .filter(|a| !a.trim().is_empty())
             .cloned()
-            .or_else(|| obj.text.as_ref().map(|_| text_box_alignment(obj)))
+            .or_else(|| {
+                obj.text.as_ref().map(|_| {
+                    text_box_alignment_values(
+                        obj.anchor.as_deref(),
+                        strings.verticalalign.as_deref(),
+                        strings.horizontalalign.as_deref(),
+                    )
+                })
+            })
             .unwrap_or_else(|| "center".into()),
     }
 }
@@ -1710,17 +1856,30 @@ fn resolve_transform(
 /// follows the text alignment, so left-aligned text starts at the origin and top-aligned text
 /// hangs below it (3122339805's window headers sit just right of their `origin`); any other
 /// `anchor` value names the anchor directly.
+#[allow(dead_code)]
 fn text_box_alignment(obj: &SceneObject) -> String {
-    let norm = |s: &Option<String>| s.as_deref().map(|v| v.trim().to_ascii_lowercase());
-    if let Some(anchor) = norm(&obj.anchor).filter(|a| !a.is_empty() && a != "none") {
+    text_box_alignment_values(
+        obj.anchor.as_deref(),
+        obj.verticalalign.as_deref(),
+        obj.horizontalalign.as_deref(),
+    )
+}
+
+fn text_box_alignment_values(
+    anchor: Option<&str>,
+    verticalalign: Option<&str>,
+    horizontalalign: Option<&str>,
+) -> String {
+    let norm = |s: Option<&str>| s.map(|v| v.trim().to_ascii_lowercase());
+    if let Some(anchor) = norm(anchor).filter(|a| !a.is_empty() && a != "none") {
         return anchor;
     }
-    let v = match norm(&obj.verticalalign).as_deref() {
+    let v = match norm(verticalalign).as_deref() {
         Some("top") => "top",
         Some("bottom") => "bottom",
         _ => "",
     };
-    let h = match norm(&obj.horizontalalign).as_deref() {
+    let h = match norm(horizontalalign).as_deref() {
         Some("left") => "left",
         Some("right") => "right",
         _ => "",
@@ -1803,18 +1962,19 @@ impl SceneGraph {
         };
         let general_raw = raw
             .as_ref()
-            .and_then(|r| r.get("general"))
-            .cloned()
+            .and_then(|r| sole_value_unwrapped(r).get("general"))
+            .map(|g| sole_value_unwrapped(g).clone())
             .unwrap_or_default();
         let animated_objects: HashSet<usize> = raw
             .as_ref()
-            .and_then(|r| r.get("objects"))
-            .and_then(Value::as_array)
+            .and_then(|r| sole_value_unwrapped(r).get("objects"))
+            .and_then(|o| sole_value_unwrapped(o).as_array())
             .map(|objects| {
                 objects
                     .iter()
                     .enumerate()
                     .filter(|(_, o)| {
+                        let o = sole_value_unwrapped(o);
                         ScriptProperty::ALL.iter().any(|p| {
                             // `visible` keyframes apply through
                             // `apply_property_value` like scripts do;
@@ -1822,7 +1982,9 @@ impl SceneGraph {
                             // with only a visible track from promoting to
                             // a group layer (its track then never ran).
                             !matches!(p, ScriptProperty::Text)
-                                && o.get(p.as_str()).and_then(|v| v.get("animation")).is_some()
+                                && o.get(p.as_str())
+                                    .and_then(|v| sole_value_unwrapped(v).get("animation"))
+                                    .is_some()
                         })
                     })
                     .map(|(i, _)| i)
@@ -1835,16 +1997,48 @@ impl SceneGraph {
         // inner bindings) against current user properties.
         let raw_object_bounds: HashMap<usize, (Option<Value>, Option<Value>)> = raw
             .as_ref()
-            .and_then(|r| r.get("objects"))
-            .and_then(Value::as_array)
+            .and_then(|r| sole_value_unwrapped(r).get("objects"))
+            .and_then(|o| sole_value_unwrapped(o).as_array())
             .map(|objects| {
                 objects
                     .iter()
                     .enumerate()
                     .filter_map(|(i, o)| {
+                        let o = sole_value_unwrapped(o);
                         let parallax = o.get("parallaxDepth").cloned();
                         let blend = o.get("colorBlendMode").cloned();
                         (parallax.is_some() || blend.is_some()).then_some((i, (parallax, blend)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Raw bound `alignment`/`font`/`horizontalalign`/`verticalalign`
+        // forms per object (the schema strips bindings to their `value`
+        // defaults via `unbound`): stored unresolved like
+        // `raw_object_bounds` above so all four re-resolve live against
+        // current user properties (see `build_object_string_bounds`).
+        let raw_object_string_bounds: HashMap<
+            usize,
+            (Option<Value>, Option<Value>, Option<Value>, Option<Value>),
+        > = raw
+            .as_ref()
+            .and_then(|r| sole_value_unwrapped(r).get("objects"))
+            .and_then(|o| sole_value_unwrapped(o).as_array())
+            .map(|objects| {
+                objects
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, o)| {
+                        let o = sole_value_unwrapped(o);
+                        let alignment = o.get("alignment").cloned();
+                        let font = o.get("font").cloned();
+                        let horizontalalign = o.get("horizontalalign").cloned();
+                        let verticalalign = o.get("verticalalign").cloned();
+                        (alignment.is_some()
+                            || font.is_some()
+                            || horizontalalign.is_some()
+                            || verticalalign.is_some())
+                        .then_some((i, (alignment, font, horizontalalign, verticalalign)))
                     })
                     .collect()
             })
@@ -1874,6 +2068,7 @@ impl SceneGraph {
             camera_objects: raw.as_ref().map(collect_camera_objects).unwrap_or_default(),
             animated_objects,
             raw_object_bounds,
+            raw_object_string_bounds,
             any_object_has_script,
             attachment_rigs: Vec::new(),
             last_animation_seconds: 0.0,
@@ -1895,8 +2090,12 @@ impl SceneGraph {
         if gif_scene && !perspective && graph.scene.general.orthogonalprojection.auto {
             graph.fit_gif_scene();
         }
-        graph.render_bound_keys =
-            collect_render_bound_keys(&graph.scene, vfs, &graph.raw_object_bounds);
+        graph.render_bound_keys = collect_render_bound_keys(
+            &graph.scene,
+            vfs,
+            &graph.raw_object_bounds,
+            &graph.raw_object_string_bounds,
+        );
         graph.resolve_particle_overrides();
         if let Some(raw) = &raw {
             graph.collect_animations(raw);
@@ -2234,7 +2433,7 @@ impl SceneGraph {
         }
 
         for (i, obj) in objects.iter().enumerate() {
-            let loaded = self.load_layer_kind(vfs, obj).or_else(|| {
+            let loaded = self.load_layer_kind(vfs, obj, i).or_else(|| {
                 // A payload-free (or failed-to-load) object with keyframes or scripts
                 // still has to be a layer, or neither reaches it / its children. The
                 // scripted check must happen here too: `load_layer_kind` returns `None`
@@ -2243,7 +2442,17 @@ impl SceneGraph {
                     .then_some((SceneLayerKind::Group, Vec2::ZERO))
             });
             let fallback_size = loaded.as_ref().map(|l| l.1).unwrap_or(Vec2::ZERO);
-            let transform = resolve_transform(obj, &self.user_props, fallback_size);
+            let transform = resolve_transform_with(
+                obj,
+                &self.user_props,
+                fallback_size,
+                &EffectiveObjectStrings::for_object(
+                    &self.raw_object_string_bounds,
+                    i,
+                    obj,
+                    &self.user_props,
+                ),
+            );
             let mut node = SceneNode {
                 transform: transform.clone(),
                 parent: parents[i],
@@ -2336,13 +2545,17 @@ impl SceneGraph {
     /// node so `refresh_attachment_points` can re-evaluate the point at the
     /// puppet's animated pose every frame instead of only at load.
     fn apply_attachments(&mut self, vfs: &WeVirtualFileSystem, raw: &Value) {
-        let Some(objects) = raw.get("objects").and_then(Value::as_array) else {
+        let Some(objects) = sole_value_unwrapped(raw)
+            .get("objects")
+            .and_then(|o| sole_value_unwrapped(o).as_array())
+        else {
             return;
         };
         // Collect (node, attachment name, puppet path) first so rig
         // loading can mutate `self.attachment_rigs` freely.
         let mut wanted: Vec<(usize, String, String)> = Vec::new();
         for (i, obj) in objects.iter().enumerate().take(self.nodes.len()) {
+            let obj = sole_value_unwrapped(obj);
             let Some(name) = obj.get("attachment").and_then(Value::as_str) else {
                 continue;
             };
@@ -2492,6 +2705,7 @@ impl SceneGraph {
         &mut self,
         vfs: &WeVirtualFileSystem,
         obj: &SceneObject,
+        object_index: usize,
     ) -> Option<LoadedKind> {
         let label = if obj.name.is_empty() {
             obj.id.map(|i| i.to_string()).unwrap_or_default()
@@ -2569,9 +2783,15 @@ impl SceneGraph {
                 }
             };
         }
-        // An empty sound array is no payload: it must not create a
+        // An empty sound array (or one holding only empty/whitespace/
+        // `"None"` placeholders) is no payload: it must not create a
         // sound layer (or block a text payload behind it).
-        if let Some(paths) = obj.sound.as_ref().filter(|p| !p.is_empty()) {
+        if let Some(paths) = obj.sound.as_ref().filter(|p| {
+            p.iter().any(|s| {
+                let s = s.trim();
+                !s.is_empty() && s != "None"
+            })
+        }) {
             return Some((
                 SceneLayerKind::Sound {
                     paths: paths.clone(),
@@ -2587,7 +2807,16 @@ impl SceneGraph {
             return Some((
                 SceneLayerKind::Text {
                     text: resolve_bound_value(text, &self.user_props),
-                    style: text_style(obj, &self.user_props),
+                    style: text_style_with(
+                        obj,
+                        &self.user_props,
+                        &EffectiveObjectStrings::for_object(
+                            &self.raw_object_string_bounds,
+                            object_index,
+                            obj,
+                            &self.user_props,
+                        ),
+                    ),
                 },
                 Vec2::ZERO,
             ));
@@ -2660,13 +2889,21 @@ impl SceneGraph {
                 p.textures
                     .iter()
                     .map(|t| {
-                        t.as_deref().filter(|s| !s.is_empty()).map(|name| {
-                            if name.starts_with("_rt_") {
-                                name.to_string()
-                            } else {
-                                material_texture_path(name)
-                            }
-                        })
+                        // Slots are trimmed (empty-after-trim is no
+                        // texture, position preserved): a padded slot
+                        // (`" _rt_FullFrameBuffer "`, `" bg "`) otherwise
+                        // missed the `_rt_` prefix test and became a
+                        // bogus `materials/_rt_*.tex` asset path.
+                        t.as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|name| {
+                                if name.starts_with("_rt_") {
+                                    name.to_string()
+                                } else {
+                                    material_texture_path(name)
+                                }
+                            })
                     })
                     .collect()
             })
@@ -2730,12 +2967,18 @@ impl SceneGraph {
         // Bound parallax/blend modes resolve before the mutable layer
         // borrow (they read the object + raw bounds, both immutable).
         let object_index = self.layers[li].object_index;
-        let (parallax_depth, color_blend_mode) = {
+        let (parallax_depth, color_blend_mode, object_strings) = {
             let obj = &self.scene.objects[object_index];
             let (pb, cb) = build_object_bounds(&self.raw_object_bounds, object_index, props);
             (
                 resolve_parallax_depth(obj, pb.as_ref(), props),
                 resolve_color_blend_mode(obj, cb.as_ref(), props),
+                EffectiveObjectStrings::for_object(
+                    &self.raw_object_string_bounds,
+                    object_index,
+                    obj,
+                    props,
+                ),
             )
         };
         let layer = &mut self.layers[li];
@@ -2756,7 +2999,7 @@ impl SceneGraph {
                 if let Some(t) = &obj.text {
                     *text = resolve_bound_value(t, props);
                 }
-                *style = text_style(obj, props);
+                *style = text_style_with(obj, props, &object_strings);
             }
             _ => {}
         }
@@ -2764,18 +3007,23 @@ impl SceneGraph {
 
     /// Collects every keyframe animation on a layer property and on `general.zoom`.
     fn collect_animations(&mut self, raw: &Value) {
-        self.zoom_timeline = raw
+        self.zoom_timeline = sole_value_unwrapped(raw)
             .get("general")
+            .map(sole_value_unwrapped)
             .and_then(|g| g.get("zoom"))
-            .and_then(|z| z.get("animation"))
+            .and_then(|z| sole_value_unwrapped(z).get("animation"))
             .and_then(Timeline::parse);
-        let Some(objects) = raw.get("objects").and_then(Value::as_array) else {
+        let Some(objects) = sole_value_unwrapped(raw)
+            .get("objects")
+            .and_then(|o| sole_value_unwrapped(o).as_array())
+        else {
             return;
         };
         for (li, layer) in self.layers.iter().enumerate() {
             let Some(obj) = objects.get(layer.object_index) else {
                 continue;
             };
+            let obj = sole_value_unwrapped(obj);
             for prop in ScriptProperty::ALL {
                 // `visible` keyframes are collected too (applied as
                 // 0/1 by `apply_property_value`); only `text` has no
@@ -2785,7 +3033,7 @@ impl SceneGraph {
                 }
                 if let Some(tl) = obj
                     .get(prop.as_str())
-                    .and_then(|v| v.get("animation"))
+                    .and_then(|v| sole_value_unwrapped(v).get("animation"))
                     .and_then(Timeline::parse)
                 {
                     self.animations.push((li, prop, tl));
@@ -2809,23 +3057,37 @@ impl SceneGraph {
             return Vec::new();
         };
         let props = &self.user_props;
+        let object_strings = EffectiveObjectStrings::for_object(
+            &self.raw_object_string_bounds,
+            layer.object_index,
+            obj,
+            props,
+        );
         match prop {
-            ScriptProperty::Origin => resolve_transform(obj, props, layer.fallback_size)
-                .origin
-                .to_array()
-                .to_vec(),
-            ScriptProperty::Scale => resolve_transform(obj, props, layer.fallback_size)
-                .scale
-                .to_array()
-                .to_vec(),
-            ScriptProperty::Angles => resolve_transform(obj, props, layer.fallback_size)
-                .angles
-                .to_array()
-                .to_vec(),
-            ScriptProperty::Size => resolve_transform(obj, props, layer.fallback_size)
-                .size
-                .to_array()
-                .to_vec(),
+            ScriptProperty::Origin => {
+                resolve_transform_with(obj, props, layer.fallback_size, &object_strings)
+                    .origin
+                    .to_array()
+                    .to_vec()
+            }
+            ScriptProperty::Scale => {
+                resolve_transform_with(obj, props, layer.fallback_size, &object_strings)
+                    .scale
+                    .to_array()
+                    .to_vec()
+            }
+            ScriptProperty::Angles => {
+                resolve_transform_with(obj, props, layer.fallback_size, &object_strings)
+                    .angles
+                    .to_array()
+                    .to_vec()
+            }
+            ScriptProperty::Size => {
+                resolve_transform_with(obj, props, layer.fallback_size, &object_strings)
+                    .size
+                    .to_array()
+                    .to_vec()
+            }
             ScriptProperty::Color => {
                 parse_vec3_or(&resolve_bound_value(&obj.color, props), Vec3::ONE)
                     .to_array()
@@ -3774,7 +4036,18 @@ impl SceneGraph {
         // transform instead of being clobbered by the authored one.
         for i in 0..self.nodes.len() {
             let fallback = self.nodes[i].fallback_size;
-            let t = resolve_transform(&self.scene.objects[i], &self.user_props, fallback);
+            let object_strings = EffectiveObjectStrings::for_object(
+                &self.raw_object_string_bounds,
+                i,
+                &self.scene.objects[i],
+                &self.user_props,
+            );
+            let t = resolve_transform_with(
+                &self.scene.objects[i],
+                &self.user_props,
+                fallback,
+                &object_strings,
+            );
             let preserve_script = self.nodes[i].script_driven && self.nodes[i].layer.is_none();
             let script_origin = self.nodes[i].transform.origin;
             let script_scale = self.nodes[i].transform.scale;
@@ -3980,6 +4253,10 @@ fn collect_render_bound_keys(
     scene: &SceneFile,
     vfs: &WeVirtualFileSystem,
     raw_object_bounds: &HashMap<usize, (Option<Value>, Option<Value>)>,
+    raw_object_string_bounds: &HashMap<
+        usize,
+        (Option<Value>, Option<Value>, Option<Value>, Option<Value>),
+    >,
 ) -> HashSet<String> {
     let mut keys = HashSet::new();
     // User-bound `colorBlendMode` (live-resolved per object, but baked
@@ -3991,6 +4268,16 @@ fn collect_render_bound_keys(
     for (_, (_, blend)) in raw_object_bounds {
         if let Some(raw_blend) = blend {
             collect_raw_bound_user_names(raw_blend, &mut keys, 0);
+        }
+    }
+    // User-bound alignment/font/align strings (live-resolved per
+    // object; font/alignment changes re-plan text/uploads): collect
+    // their names from the raw forms the same way.
+    for (_, (alignment, font, halign, valign)) in raw_object_string_bounds {
+        for raw_string in [alignment, font, halign, valign] {
+            if let Some(raw_string) = raw_string {
+                collect_raw_bound_user_names(raw_string, &mut keys, 0);
+            }
         }
     }
     let mut add = |name: Option<&str>| {
@@ -4506,6 +4793,7 @@ mod round2_tests {
             camera_objects: Vec::new(),
             animated_objects: HashSet::new(),
             raw_object_bounds: HashMap::new(),
+            raw_object_string_bounds: HashMap::new(),
             any_object_has_script: false,
             attachment_rigs: vec![PuppetAttachmentRig {
                 skeleton,

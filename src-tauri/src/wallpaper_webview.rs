@@ -185,20 +185,33 @@ fn next_ready_token() -> String {
 /// tied to this window's build, so a stale document's leftover signal cannot complete a
 /// later load.
 fn ready_token_script() -> String {
+    // Mirrors the hardened stage-script twin (`wallpaper-stage.js`):
+    // each scheduling leg (fallback timer / double-rAF) is attempted
+    // independently under try/catch so one throwing leg cannot skip the
+    // other, `scheduled` latches only after both legs were attempted and
+    // at least one armed (neither armed throws for the host's retry), and
+    // `sent` latches only AFTER the href assignment succeeds (a throwing
+    // setter must not consume the one send behind the latch).
     "(() => { let scheduled = false, sent = false, token = null, locked = false; \
      const setToken = (t) => { if (!locked && typeof t === 'string' && t) { token = t; locked = true; } }; \
      try { Object.defineProperty(window, '__truongpaper_set_ready_token', \
        { configurable: false, writable: false, enumerable: false, value: setToken }); } \
      catch { window.__truongpaper_set_ready_token = setToken; } \
      window.__truongpaper_signal_ready = () => { \
-       if (scheduled) return; scheduled = true; let tries = 0; \
+       if (scheduled) return; let tries = 0; \
        const send = () => { \
          if (sent) return; \
          if (!token) { if (++tries < 240) setTimeout(send, 50); return; } \
-         sent = true; \
          window.location.href = 'wpe://localhost/__truongpaper_ready__?t=' + token; \
+         sent = true; \
        }; \
-       requestAnimationFrame(() => requestAnimationFrame(send)); setTimeout(send, 200); \
+       let firstError; let hasError = false; let armed = false; \
+       try { setTimeout(send, 200); armed = true; } \
+       catch (err) { if (!hasError) { firstError = err; hasError = true; } } \
+       try { requestAnimationFrame(() => requestAnimationFrame(send)); armed = true; } \
+       catch (err) { if (!hasError) { firstError = err; hasError = true; } } \
+       if (!armed) throw firstError; \
+       scheduled = true; \
      }; })();"
         .to_string()
 }
@@ -2401,6 +2414,126 @@ fn follow_display_changes(app: &AppHandle) {
     keep_windows_over_monitors(app, &monitors);
 }
 
+/// Whether `hwnd`'s class is `expected` (read-only class query).
+#[cfg(target_os = "windows")]
+fn window_class_is(hwnd: windows::Win32::Foundation::HWND, expected: &str) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    // SAFETY: read-only query accepting any handle value.
+    let len = (unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buf) })
+        .max(0) as usize;
+    let len = len.min(buf.len());
+    len > 0 && String::from_utf16_lossy(&buf[..len]) == expected
+}
+
+/// A window's extended style, or `None` when the read itself failed (a
+/// zero return is a legitimate style only when no error was set).
+#[cfg(target_os = "windows")]
+fn window_exstyle(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
+    use windows::Win32::Foundation::{GetLastError, SetLastError, ERROR_SUCCESS};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE};
+    // SAFETY: plain accessors accepting any handle value.
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+    if style == 0 && unsafe { GetLastError() } != ERROR_SUCCESS {
+        return None;
+    }
+    Some(style)
+}
+
+/// The *true* parent of `hwnd`: only a `WS_CHILD` window has one.
+/// `GetParent` on an owned top-level (`WS_POPUP`) window returns its
+/// *owner*, which must never count as a desktop parent.
+#[cfg(target_os = "windows")]
+fn true_window_parent(
+    hwnd: windows::Win32::Foundation::HWND,
+) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetParent, GetWindowLongPtrW, GWLP_HWNDPARENT, GWL_STYLE, WS_CHILD,
+    };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // SAFETY: read-only queries accepting any handle value.
+    unsafe {
+        if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD.0 == 0 {
+            return None;
+        }
+        let parent_ptr = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT);
+        if parent_ptr != 0 {
+            return Some(windows::Win32::Foundation::HWND(
+                parent_ptr as *mut std::ffi::c_void,
+            ));
+        }
+        GetParent(hwnd).ok().filter(|p| !p.0.is_null())
+    }
+}
+
+/// Whether `hwnd` is genuinely attached to the Explorer desktop: a
+/// `WS_CHILD` whose true parent is the desktop parent — `WorkerW` on a
+/// proven-classic desktop (Progman without the raised-layered bit), or
+/// `Progman` on the raised (24H2) desktop with correct sibling order
+/// (`SHELLDLL_DefView` before `hwnd`, a `WorkerW` after it) and the
+/// layered style the attach sets there. Any other parent (an owner
+/// reached past a top-level window, a foreign parent) is *not* attached:
+/// counting it would skip the desktop lookup/reattach forever.
+#[cfg(target_os = "windows")]
+fn attached_to_desktop(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindow, GetWindowLongPtrW, GWL_EXSTYLE, GW_CHILD, GW_HWNDNEXT,
+        WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    };
+    let Some(parent) = true_window_parent(hwnd) else {
+        return false;
+    };
+    if window_class_is(parent, "WorkerW") {
+        // A WorkerW parent is the desktop only on a proven-classic
+        // desktop: on the raised (24H2) desktop the required parent is
+        // Progman and WorkerW is its child. A missing/unreadable Progman
+        // proves nothing — treat as unattached so the caller looks the
+        // desktop up (and retries next pass if that also fails).
+        use windows::core::w;
+        let progman = unsafe { FindWindowW(w!("Progman"), windows::core::PCWSTR::null()) };
+        let Ok(progman) = progman else {
+            return false;
+        };
+        return !progman.0.is_null()
+            && window_exstyle(progman)
+                .is_some_and(|style| style & WS_EX_NOREDIRECTIONBITMAP.0 == 0);
+    }
+    if !window_class_is(parent, "Progman") {
+        return false;
+    }
+    // Raised desktop: the layered style the attach sets, plus sibling
+    // order DefView -> hwnd -> WorkerW (both neighbours required).
+    // SAFETY: read-only style query accepting any handle value.
+    if unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 } == 0 {
+        return false;
+    }
+    let mut seen_defview = false;
+    let mut seen_self = false;
+    // SAFETY: read-only sibling walk accepting any handle value.
+    let mut cur = unsafe { GetWindow(parent, GW_CHILD).ok() };
+    let mut hops = 0;
+    while let Some(h) = cur {
+        if h.0.is_null() || hops > 64 {
+            return false;
+        }
+        if h == hwnd {
+            seen_self = true;
+        } else if window_class_is(h, "SHELLDLL_DefView") && !seen_self {
+            seen_defview = true;
+        } else if window_class_is(h, "WorkerW") && seen_self {
+            return seen_defview;
+        }
+        hops += 1;
+        cur = unsafe { GetWindow(h, GW_HWNDNEXT).ok() };
+    }
+    false
+}
+
 /// Puts back windows that Explorer moved off their display along with its desktop window
 /// (see [`truongpaper_platform::win_desktop::keep_over_monitor`]).
 #[cfg(target_os = "windows")]
@@ -2422,11 +2555,11 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
     if placed.is_empty() {
         return;
     }
-    use windows::Win32::UI::WindowsAndMessaging::{GetParent, IsWindow};
-    let attached = |hwnd: windows::Win32::Foundation::HWND| {
-        // SAFETY: read-only queries; they accept any handle value.
-        unsafe { GetParent(hwnd).is_ok_and(|parent| IsWindow(Some(parent)).as_bool()) }
-    };
+    // Genuine desktop attachment only (see `attached_to_desktop`): any
+    // live parent — an owner past a top-level window, a foreign parent —
+    // counted as attached before, so a window that lost its desktop
+    // layer was never looked up or re-attached.
+    let attached = attached_to_desktop;
     // Looked up here on the bridge thread, not on the UI thread: it messages Explorer, which
     // may be starting or hung exactly when windows lost their desktop.
     let any_unattached = placed.iter().any(|(label, _)| {
@@ -3370,6 +3503,22 @@ mod tests {
         let script = ready_token_script();
         assert!(!script.contains("__truongpaper_ready__?t=") || script.contains("?t=' + token"));
         assert!(script.contains("__truongpaper_set_ready_token"));
+        // Hardened like the stage twin: `sent` latches only after the href
+        // assignment, and `scheduled` only after both legs armed (or the
+        // first leg's error propagates for a host retry).
+        let href_at = script.find("window.location.href").unwrap();
+        let sent_at = script.find("sent = true").unwrap();
+        assert!(
+            href_at < sent_at,
+            "sent must latch after the assignment: {script}"
+        );
+        assert!(script.contains("if (!armed) throw firstError"), "{script}");
+        let armed_at = script.find("if (!armed) throw firstError").unwrap();
+        let scheduled_at = script.find("scheduled = true").unwrap();
+        assert!(
+            armed_at < scheduled_at,
+            "scheduled must latch last: {script}"
+        );
     }
 
     #[test]

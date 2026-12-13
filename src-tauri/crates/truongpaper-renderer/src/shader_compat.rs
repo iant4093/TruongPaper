@@ -114,16 +114,11 @@ pub(crate) fn skip_layout_prefix(s: &str) -> Option<&str> {
     Some(&t[close + 1..])
 }
 
-/// `prefix` with every `location = …` entry removed from its
-/// `layout(…)` qualifiers (other layout entries and all other
-/// qualifiers kept; a layout left empty is dropped). Used when a
-/// grouped declaration carrying `layout(location = N)` is split into
-/// per-declarator lines: only the first line may keep the location,
-/// continuators would duplicate it.
-fn strip_location_layout_prefix(prefix: &str) -> String {
-    let bytes = prefix.as_bytes();
-    let mut out = String::with_capacity(prefix.len());
+/// The `N` of the first `location = N` entry in `prefix`'s
+/// `layout(…)` qualifiers, if any.
+fn layout_location_value(prefix: &str) -> Option<i64> {
     let mut i = 0usize;
+    let bytes = prefix.as_bytes();
     while i < bytes.len() {
         let at_word = prefix[i..].starts_with("layout")
             && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
@@ -134,15 +129,69 @@ fn strip_location_layout_prefix(prefix: &str) -> String {
             if prefix[paren_at..].starts_with('(') {
                 if let Some(close) = matching_close_paren(prefix, paren_at) {
                     let inner = &prefix[paren_at + 1..close];
-                    let kept: Vec<&str> = split_top_level(inner)
-                        .into_iter()
-                        .map(|e| e.trim())
-                        .filter(|e| {
-                            !e.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                                .next()
-                                .is_some_and(|w| w == "location")
-                        })
-                        .collect();
+                    for entry in split_top_level(inner) {
+                        let entry = entry.trim();
+                        let mut words =
+                            entry.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+                        if words.next() == Some("location") {
+                            let value = entry.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
+                            let digits: String = value
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                                .collect();
+                            if let Ok(n) = digits.parse::<i64>() {
+                                return Some(n);
+                            }
+                        }
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        i += prefix[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    None
+}
+
+/// `prefix` with its `layout(location = …)` entry renumbered to
+/// `new_location` (other layout entries and all other qualifiers kept;
+/// any further location entries are dropped so continuator lines never
+/// duplicate a location). Used when a grouped declaration carrying
+/// `layout(location = N)` is split into per-declarator lines: the first
+/// line keeps `N`, continuators get `N+1`, `N+2`, … instead of losing
+/// their location entirely.
+fn renumber_location_layout_prefix(prefix: &str, new_location: i64) -> String {
+    let bytes = prefix.as_bytes();
+    let mut out = String::with_capacity(prefix.len());
+    let mut i = 0usize;
+    let mut renumbered = false;
+    while i < bytes.len() {
+        let at_word = prefix[i..].starts_with("layout")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
+        if at_word {
+            let after_kw = &prefix[i + 6..];
+            let skipped = after_kw.len() - after_kw.trim_start().len();
+            let paren_at = i + 6 + skipped;
+            if prefix[paren_at..].starts_with('(') {
+                if let Some(close) = matching_close_paren(prefix, paren_at) {
+                    let inner = &prefix[paren_at + 1..close];
+                    let mut kept: Vec<String> = Vec::new();
+                    for entry in split_top_level(inner) {
+                        let entry = entry.trim();
+                        let is_location = entry
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .next()
+                            .is_some_and(|w| w == "location");
+                        if is_location {
+                            if !renumbered {
+                                kept.push(format!("location = {new_location}"));
+                                renumbered = true;
+                            }
+                        } else {
+                            kept.push(entry.to_string());
+                        }
+                    }
                     if !kept.is_empty() {
                         out.push_str(&format!("layout({})", kept.join(", ")));
                     }
@@ -156,6 +205,32 @@ fn strip_location_layout_prefix(prefix: &str) -> String {
         i += ch_len;
     }
     out
+}
+
+/// Locations one declarator of `ty` occupies: matrix types take one
+/// location per column, everything else one.
+fn type_location_columns(ty: &str) -> i64 {
+    for prefix_name in ["mat", "imat", "umat", "bmat"] {
+        if let Some(rest) = ty.strip_prefix(prefix_name) {
+            if let Some(d) = rest.chars().next().and_then(|c| c.to_digit(10)) {
+                return d as i64;
+            }
+        }
+    }
+    for prefix_name in ["float", "int", "uint", "bool"] {
+        if let Some(rest) = ty.strip_prefix(prefix_name) {
+            let b = rest.as_bytes();
+            if b.len() == 3
+                && b[0].is_ascii_digit()
+                && (1..=4).contains(&(b[0] - b'0'))
+                && b[1] == b'x'
+                && b[2].is_ascii_digit()
+            {
+                return (b[0] - b'0') as i64;
+            }
+        }
+    }
+    1
 }
 
 /// Strips `//` and `/* */` comments (string-aware: comment markers
@@ -946,6 +1021,14 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     {
         fn strip_q<'a>(mut rest: &'a str) -> &'a str {
             loop {
+                // A `layout(…)` prefix may lead the declaration or sit
+                // between qualifiers (`layout(location = 0) S s;`,
+                // `in layout(…) S s;`): skip it so the type token the
+                // caller reads next is the real type, not `layout`.
+                if let Some(after) = skip_layout_prefix(rest) {
+                    rest = after;
+                    continue;
+                }
                 let trimmed = rest.trim_start();
                 let word_end = trimmed
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -1297,6 +1380,13 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             for segment in joined_nc.split([';', '{', '}']) {
                 let mut rest = strip_braceless_prefix(segment).trim();
                 loop {
+                    // `layout(…)` prefixes between qualifiers are skipped
+                    // (`layout(location = 0) in S s;`) so the type token
+                    // below is the real type.
+                    if let Some(after) = skip_layout_prefix(rest) {
+                        rest = after.trim_start();
+                        continue;
+                    }
                     let first = rest.split_whitespace().next().unwrap_or("");
                     if matches!(
                         first,
@@ -1485,7 +1575,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         ];
         let mut const_pairs: Vec<(String, String)> = Vec::new();
         for c in re!(r"(?m)(?:^|[;{}])\s*(?:(?:static|highp|mediump|lowp)\s+)*const\s+(?:(?:static|highp|mediump|lowp)\s+)*\w+\s+([^;]+);")
-            .captures_iter(body)
+            .captures_iter(&comment_stripped_body)
         {
             let decls = c[1].split("//").next().unwrap_or(&c[1]);
             for declarator in split_top_level(decls.trim()) {
@@ -2549,6 +2639,37 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     // commented declaration (`// vec2 v;` cancelling a real `vec4 v;`
     // as an ambiguous width, a `/* … */` parameter list) is not code.
     let stripped_body = strip_comments(body);
+    // Struct-body spans (`struct S { … }` fields) in the stripped body:
+    // field declarations are not variable declarations, so every scan
+    // below excludes them — a field `float v;` otherwise recorded a
+    // width that conflict-cancelled a real `vec4 v;` variable
+    // (mirroring the `decl_types` exclusion in `fixup_hlsl_source`).
+    let struct_body_ranges: Vec<(usize, usize)> = {
+        let mut ranges = Vec::new();
+        for c in re!(r"\bstruct\s+(\w+)\s*\{").captures_iter(&stripped_body) {
+            let open = c.get(0).map(|m| m.end()).unwrap_or(0).saturating_sub(1);
+            let mut depth = 0i32;
+            let mut close = None;
+            for (i, ch) in stripped_body[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(close) = close {
+                ranges.push((open + 1, close));
+            }
+        }
+        ranges
+    };
+    let in_struct_body = |pos: usize| struct_body_ranges.iter().any(|&(a, b)| pos >= a && pos < b);
     let decl = re!(
         r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool|mat[234])\s+(\w+)\s*[;=,]"
     );
@@ -2564,6 +2685,9 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
             .or_insert(Some(width));
     };
     for c in decl.captures_iter(&stripped_body) {
+        if c.get(2).is_some_and(|m| in_struct_body(m.start())) {
+            continue;
+        }
         // Scalars and matrices are recorded too so a shadowing declaration cancels the entry.
         // Every `*vecN`/`floatN` type takes its width from the trailing digit; the previous
         // match only recognised float vectors, leaving ivec/bvec/uvec at width 0.
@@ -2575,6 +2699,11 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
         r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool)\s+(.+?);\s*(?://.*)?$"
     );
     for c in grouped.captures_iter(&stripped_body) {
+        if c.get(2).is_some_and(|m| in_struct_body(m.start()))
+            || c.get(1).is_some_and(|m| in_struct_body(m.start()))
+        {
+            continue;
+        }
         let width = type_width(&c[1]);
         for declarator in split_top_level(&c[2]) {
             let declarator = declarator.trim();
@@ -2606,7 +2735,10 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     let joined_body: String = strip_comments(body);
     for line in [&joined_body] {
         let code = line.as_str();
+        let mut seg_start = 0usize;
         for segment in code.split([';', '{', '}']) {
+            let cur_seg_start = seg_start;
+            seg_start += segment.len() + 1;
             // `case …:`/`default:` labels (and brace-less headers) are
             // statement boundaries: strip them so a declaration after a
             // same-line label (`case 1: vec2 d = w;`) records its width.
@@ -2730,6 +2862,13 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
             ) {
                 continue;
             }
+            // Struct fields (`struct S { vec4 v; }`) are not variables:
+            // the segment's type token sits inside the struct body span.
+            let ty_pos =
+                cur_seg_start + (rest.as_ptr() as usize).saturating_sub(segment.as_ptr() as usize);
+            if in_struct_body(ty_pos) {
+                continue;
+            }
             let width = type_width(ty);
             for declarator in split_top_level(declarators) {
                 let cut = declarator.find(['=', '[', '(']).unwrap_or(declarator.len());
@@ -2760,7 +2899,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
         let bytes = stripped_body.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
-            if bytes[i] != b'(' {
+            if bytes[i] != b'(' || in_struct_body(i) {
                 i += 1;
                 continue;
             }
@@ -9963,16 +10102,27 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                 } else {
                     let mut emitted: Vec<String> = Vec::new();
                     let mut group: Vec<&str> = Vec::new();
-                    // Only the first emitted line keeps a
-                    // `layout(location = N)` prefix: continuators would
-                    // duplicate the location (non-location layout
-                    // entries and other qualifiers stay).
-                    let cont_prefix = strip_location_layout_prefix(prefix);
-                    let line_prefix = |emitted: &Vec<String>| -> &str {
+                    // The first emitted line keeps the
+                    // `layout(location = N)` prefix verbatim; continuator
+                    // lines are renumbered N+1, N+2, … (advancing by the
+                    // locations each emitted declarator occupies) instead
+                    // of losing their location — stripping it left the
+                    // continuator to auto-assignment, which could collide
+                    // with the next declaration's explicit location.
+                    let next_location = std::cell::Cell::new(layout_location_value(prefix));
+                    let line_prefix = |emitted: &Vec<String>| -> String {
                         if emitted.is_empty() {
-                            prefix
+                            prefix.to_string()
                         } else {
-                            &cont_prefix
+                            match next_location.get() {
+                                Some(n) => renumber_location_layout_prefix(prefix, n),
+                                None => prefix.to_string(),
+                            }
+                        }
+                    };
+                    let advance_location = |ty: &str, count: i64| {
+                        if let Some(n) = next_location.get() {
+                            next_location.set(Some(n + count * type_location_columns(ty)));
                         }
                     };
                     for seg in &segments {
@@ -9982,18 +10132,21 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                         match diff_ty {
                             Some(it) => {
                                 if !group.is_empty() {
-                                    let pfx = line_prefix(&emitted).to_string();
+                                    let pfx = line_prefix(&emitted);
+                                    let group_len = group.len() as i64;
                                     emitted.push(format!("{pfx}{line_ty} {};", group.join(", ")));
                                     group.clear();
+                                    advance_location(line_ty, group_len);
                                 }
-                                let pfx = line_prefix(&emitted).to_string();
+                                let pfx = line_prefix(&emitted);
                                 emitted.push(format!("{pfx}{it} {seg};"));
+                                advance_location(&it, 1);
                             }
                             None => group.push(seg),
                         }
                     }
                     if !group.is_empty() {
-                        let pfx = line_prefix(&emitted).to_string();
+                        let pfx = line_prefix(&emitted);
                         emitted.push(format!("{pfx}{line_ty} {};", group.join(", ")));
                     }
                     emitted.join("\n")

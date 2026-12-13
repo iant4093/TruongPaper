@@ -1136,7 +1136,11 @@ fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
     // 24/32-bit entries retain their raw byte count. The retained
     // Vec's capacity is the next power of two at/above its length
     // (the doubling-growth capacity model used for the PNG Vecs).
-    let color_map_bytes = if info.map_type == 1 {
+    // Charged only when the map is actually consumed (a colour-mapped
+    // image with a map present): a non-colour-mapped Rgb5x1 header that
+    // merely declares `map_type == 1` never reads/retains a map in the
+    // vendored decoder, so charging it overstated the bound.
+    let color_map_bytes = if color_map_present {
         let retained_entry_bytes = if info.map_entry_size <= 16 {
             info.map_entry_size.div_ceil(8).max(3)
         } else {
@@ -2411,7 +2415,15 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                 0xED => payload_len.min(IPTC_PREFIX.len() as u64) as usize,
                 // APP14: "Adobe" identifier plus the transform byte(s)
                 // zune/spec read (payload offsets 11/12) for validation.
-                0xEE => payload_len.min(13) as usize,
+                // Peek the WHOLE input from the payload start (13 bytes
+                // regardless of the declared segment length), mirroring
+                // zune's stream `peek_at(0, 5)` Adobe check: a short
+                // declared segment whose following input bytes spell
+                // "Adobe" across the segment boundary is still an Adobe
+                // APP14 to zune, and its `seg_len < 14` rejection (and
+                // post-SOF colour overwrite) applies. Capping the peek
+                // at the declared payload missed exactly those.
+                0xEE => 13,
                 _ => 0,
             };
             let mut peek = vec![0u8; peek_len];
@@ -2619,11 +2631,20 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     // charged at finalize), never cumulatively — repeated
                     // singleton segments retain only the latest copy.
                     // Extended-XMP below is push-accumulated instead.
+                    // Prefix-only segments charge nothing and must NOT
+                    // observe(0): zune assigns nothing for a segment
+                    // carrying exactly its prefix, and observe(0) would
+                    // reset `latest` to 0, undercharging the next
+                    // segment's old+new transient peak.
                     if peek.starts_with(b"Exif\0\0") {
-                        acc.exif_charge.observe(payload_len.saturating_sub(6));
+                        if payload_len > 6 {
+                            acc.exif_charge.observe(payload_len.saturating_sub(6));
+                        }
                     } else if peek.starts_with(XMP_PREFIX) {
-                        acc.xmp_charge
-                            .observe(payload_len.saturating_sub(XMP_PREFIX.len() as u64));
+                        if payload_len > XMP_PREFIX.len() as u64 {
+                            acc.xmp_charge
+                                .observe(payload_len.saturating_sub(XMP_PREFIX.len() as u64));
+                        }
                     }
                     // zune's ExtXMP arm requires payload STRICTLY longer
                     // than the prefix (`length > EXTENDED_XMP...len()`):
@@ -2673,14 +2694,23 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     } else if peek.starts_with(HDR_META_PREFIX) {
                         let extra = payload_len.saturating_sub(HDR_META_PREFIX.len() as u64);
                         // zune pushes a GainMapInfo only for a 4-byte
-                        // versions-only remainder or longer.
+                        // versions-only remainder or longer, and copies
+                        // only the bytes AFTER those 4 version bytes:
+                        // charge 0 for a remainder under 4, and
+                        // `remainder - 4` data bytes otherwise (the
+                        // versions-only remainder charges nothing, and a
+                        // 1–3 byte remainder is not copied at all).
                         if extra >= 4 {
                             acc.gainmap_entries = acc.gainmap_entries.saturating_add(1);
                         }
-                        acc.info.header_metadata_bytes =
-                            acc.info.header_metadata_bytes.saturating_add(extra);
+                        acc.info.header_metadata_bytes = acc
+                            .info
+                            .header_metadata_bytes
+                            .saturating_add(extra.saturating_sub(4));
                     } else if peek.starts_with(b"MPF\0") {
-                        acc.mpf_charge.observe(payload_len.saturating_sub(4));
+                        if payload_len > 4 {
+                            acc.mpf_charge.observe(payload_len.saturating_sub(4));
+                        }
                     }
                 }
                 0xED => {
@@ -2690,7 +2720,7 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     // overwritten singleton, so observe into the IPTC
                     // overwritten charge (latest + transient peak), never
                     // cumulatively across repeated segments.
-                    if peek.starts_with(IPTC_PREFIX) {
+                    if peek.starts_with(IPTC_PREFIX) && payload_len > IPTC_PREFIX.len() as u64 {
                         acc.iptc_charge
                             .observe(payload_len.saturating_sub(IPTC_PREFIX.len() as u64));
                     }
@@ -3959,6 +3989,18 @@ mod tests {
             tga_expansion_bound(&mut Cursor::new(&hdr), 0),
             100 * 50 + png_capacity_bound(256 * 3)
         );
+        // Non-colour-mapped Rgb5x1 (true-colour type 2, 16-bit) that
+        // merely DECLARES a colour map (`map_type == 1`): the vendored
+        // decoder never consumes/retains a map for a non-colour-mapped
+        // image, so only the raw expansion copy is charged — no map
+        // bytes on top.
+        let mut hdr = tga_header(2, 1, 24, 100, 50, 16);
+        hdr[5..7].copy_from_slice(&256u16.to_le_bytes());
+        assert_eq!(
+            tga_expansion_bound(&mut Cursor::new(&hdr), 0),
+            100 * 50 * 2,
+            "non-colour-mapped Rgb5x1 must not charge the declared map"
+        );
         // 24-bit true-colour reads straight into the output: no copy.
         let hdr = tga_header(2, 0, 0, 100, 50, 24);
         assert_eq!(tga_expansion_bound(&mut Cursor::new(&hdr), 0), 0);
@@ -4396,6 +4438,72 @@ mod tests {
         let plain = build(&[gray_sof()]);
         let info = jpeg_prescan(&mut Cursor::new(&plain), 0);
         assert!(!info.app14_after_sof);
+        // Cross-boundary Adobe: a short declared APP14 segment (payload
+        // "Ad") whose FOLLOWING input bytes complete "Adobe" — zune's
+        // whole-stream peek sees the Adobe identifier (and rejects on
+        // seg_len < 14), so no dims may be answered.
+        let short_app14 = vec![0xFFu8, 0xEE, 0x00, 0x04, b'A', b'd'];
+        let continuation = b"obe\0\x00\x00".to_vec();
+        let crossed = build(&[short_app14, continuation, gray_sof()]);
+        let info = jpeg_prescan(&mut Cursor::new(&crossed), 0);
+        assert_eq!(info.dims, None, "cross-boundary Adobe APP14 rejects");
+        assert!(!info.app14_after_sof);
+    }
+
+    #[test]
+    fn jpeg_prescan_prefix_only_singletons_and_gainmap_remainder_charges() {
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn prefixed(prefix: &[u8], n: usize) -> Vec<u8> {
+            let mut p = prefix.to_vec();
+            p.extend_from_slice(&vec![b'x'; n]);
+            p
+        }
+        const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+        const HDR: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+        let mut jpeg = vec![0xFF, 0xD8];
+        // Exif 1000, prefix-only, Exif 300: peak must stay 1000+300.
+        jpeg.extend(seg(0xE1, &prefixed(b"Exif\0\0", 1000)));
+        jpeg.extend(seg(0xE1, b"Exif\0\0"));
+        jpeg.extend(seg(0xE1, &prefixed(b"Exif\0\0", 300)));
+        // XMP 400, prefix-only, XMP 200: peak 400+200.
+        jpeg.extend(seg(0xE1, &prefixed(XMP, 400)));
+        jpeg.extend(seg(0xE1, XMP));
+        jpeg.extend(seg(0xE1, &prefixed(XMP, 200)));
+        // MPF 300, prefix-only, MPF 300: peak 300+300.
+        jpeg.extend(seg(0xE2, &prefixed(b"MPF\0", 300)));
+        jpeg.extend(seg(0xE2, b"MPF\0"));
+        jpeg.extend(seg(0xE2, &prefixed(b"MPF\0", 300)));
+        // IPTC 700, prefix-only, IPTC 700: peak 700+700.
+        jpeg.extend(seg(0xED, &prefixed(b"Photoshop 3.0\0", 700)));
+        jpeg.extend(seg(0xED, b"Photoshop 3.0\0"));
+        jpeg.extend(seg(0xED, &prefixed(b"Photoshop 3.0\0", 700)));
+        // Gain-map: remainder 2 (no entry, no charge), remainder 4
+        // (versions only: entry, no data charge), remainder 4+100
+        // (entry + 100 data bytes).
+        jpeg.extend(seg(0xE2, &prefixed(HDR, 2)));
+        jpeg.extend(seg(0xE2, &prefixed(HDR, 4)));
+        jpeg.extend(seg(0xE2, &prefixed(HDR, 104)));
+        jpeg.extend(seg(
+            0xC2,
+            &[
+                8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+            ],
+        ));
+        jpeg.extend(seg(0xDA, &[3u8, 1, 0, 2, 0, 3, 0, 0, 0, 0]));
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let info = jpeg_prescan(&mut Cursor::new(&jpeg), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        let gainmap_entries_charge = png_capacity_bound(2).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES);
+        assert_eq!(
+            info.header_metadata_bytes,
+            1300 + 600 + 600 + 1400 + 100 + gainmap_entries_charge,
+            "prefix-only segments observe nothing; gain-map charges remainder-4 data bytes"
+        );
     }
 
     #[test]

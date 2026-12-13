@@ -1297,6 +1297,13 @@ impl ParticleSystemInstance {
             // in one step, and each on-period re-arms the instantaneous
             // burst. `active_dt` becomes the total on-time in the step.
             let mut period_burst_due = 0usize;
+            // Unspent instantaneous remainder banked at an on->off
+            // transition this step, before a later off->on transition
+            // re-arms (overwrites) `instantaneous_remaining`: the due
+            // selection below spends this remainder first, ahead of the
+            // re-armed period burst, instead of losing it.
+            let mut banked_instantaneous_due = 0usize;
+            let mut saw_off_transition = false;
             let mut period_transitions = 0usize;
             let mut completed_allowance: u64 = 0;
             let mut current_allowance: u64 = 0;
@@ -1320,8 +1327,17 @@ impl ParticleSystemInstance {
                 // every step. Treat it as continuous-on instead: the
                 // whole active step is on-time in the (single,
                 // continuing) period, with no transitions at all.
-                let zero_period =
-                    emitter.maxperiodicdelay <= 0.0 && emitter.maxperiodicduration <= 0.0;
+                // Zero only when BOTH endpoints of EACH phase range are
+                // <= 0: testing the max endpoints alone forced
+                // continuous-on for reversed authored ranges
+                // (`minperiodicdelay: 5, maxperiodicdelay: -1`) whose
+                // draws (via `rand_range`, which interpolates a
+                // reversed range with the same endpoint set, then the
+                // transition clamps at 0) are plainly non-degenerate.
+                let zero_period = emitter.minperiodicdelay <= 0.0
+                    && emitter.maxperiodicdelay <= 0.0
+                    && emitter.minperiodicduration <= 0.0
+                    && emitter.maxperiodicduration <= 0.0;
                 if zero_period {
                     if !st.emitting {
                         st.emitted_this_period = 0;
@@ -1425,6 +1441,23 @@ impl ParticleSystemInstance {
                         st.emitting = false;
                         st.timer = 0.0;
                         transitions += 1;
+                        // Bank the still-unspent remainder of the period
+                        // that just ended (first off-transition of the
+                        // step only: later periods' bursts are already
+                        // counted in `period_burst_due` at their
+                        // off->on transition). A following off->on
+                        // transition overwrites the stored remainder
+                        // with the fresh burst — without banking, the
+                        // old remainder was silently dropped and the due
+                        // selection chose the period burst alone.
+                        if period_transitions == 0 && !saw_off_transition {
+                            banked_instantaneous_due = self
+                                .instantaneous_remaining
+                                .get(e_idx)
+                                .copied()
+                                .unwrap_or(0);
+                        }
+                        saw_off_transition = true;
                         if per_cap > 0 {
                             completed_allowance += current_allowance;
                             current_allowance = 0;
@@ -1454,9 +1487,15 @@ impl ParticleSystemInstance {
             if active_dt > 0.0 {
                 // Bursts re-armed by on-period transitions during this
                 // step accumulate (one per period elapsed); with no
-                // transition, the still-unspent remainder is due.
+                // transition, the still-unspent remainder is due. When
+                // an on->off transition banked a remainder earlier in
+                // the step, it is spent FIRST and the re-armed period
+                // burst(s) are added on top — selecting the period
+                // burst alone skipped the banked remainder entirely.
                 instantaneous_due = if period_transitions > 0 {
-                    period_burst_due.min(max_count.max(1))
+                    banked_instantaneous_due
+                        .saturating_add(period_burst_due)
+                        .min(max_count.max(1))
                 } else {
                     self.instantaneous_remaining
                         .get(e_idx)
@@ -1549,9 +1588,18 @@ impl ParticleSystemInstance {
             // step capped at max_count (or at 0) must not burn the rest of its burst,
             // so it can still fire after older particles die.
             let spent = spawned_this.min(instantaneous_due);
-            if spent > 0 {
+            // Spawns spend the banked pre-transition remainder first:
+            // after an off->on re-arm the stored remainder holds only
+            // the fresh burst, so the banked portion of this step's
+            // spawns must not be subtracted from it again.
+            let spent_from_stored = if period_transitions > 0 {
+                spent.saturating_sub(banked_instantaneous_due.min(spent))
+            } else {
+                spent
+            };
+            if spent_from_stored > 0 {
                 if let Some(remaining) = self.instantaneous_remaining.get_mut(e_idx) {
-                    *remaining = remaining.saturating_sub(spent);
+                    *remaining = remaining.saturating_sub(spent_from_stored);
                 }
             }
             // Per-period accounting: spawns fill completed periods'
@@ -1733,12 +1781,17 @@ impl ParticleSystemInstance {
                         || eligible(mz, axis_abs[2]))
                 {
                     // Push the component closest to its inner face (as a
-                    // fraction of the inner half-extent) out to that face.
+                    // fraction of the inner half-extent) out to that face:
+                    // the LARGEST fraction is closest to (or past) its
+                    // face — the previous smallest-fraction choice pushed
+                    // the component nearest the centre instead. Only
+                    // eligible axes compete (ineligible axes read as
+                    // −infinity, never the largest).
                     let frac = |c: f32, m: f64, ax: f64| {
                         if eligible(m, ax) {
                             (c as f64).abs() / m
                         } else {
-                            f64::INFINITY
+                            f64::NEG_INFINITY
                         }
                     };
                     let (fx, fy, fz) = (
@@ -1746,9 +1799,9 @@ impl ParticleSystemInstance {
                         frac(ry, my, axis_abs[1]),
                         frac(rz, mz, axis_abs[2]),
                     );
-                    if fx <= fy && fx <= fz {
+                    if fx >= fy && fx >= fz {
                         rx = if rx < 0.0 { -mx as f32 } else { mx as f32 };
-                    } else if fy <= fz {
+                    } else if fy >= fz {
                         ry = if ry < 0.0 { -my as f32 } else { my as f32 };
                     } else {
                         rz = if rz < 0.0 { -mz as f32 } else { mz as f32 };

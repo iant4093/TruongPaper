@@ -365,13 +365,33 @@ pub fn poll_desktop_cursor_macos(
     Some((norm_x, norm_y, left_pressed))
 }
 
+/// The collected bounds are `Some` (known) only when no on-screen,
+/// layer-0, opaque window was skipped for missing bounds
+/// (round-39): such a window could cover the cursor point, so an
+/// incomplete list is UNKNOWN (`None`) — consumers hold their
+/// previous decision/sample (Smart Pause holds) instead of reporting
+/// "nothing covers" from a partial list.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_window_list_or_unknown(
+    rects: Vec<ScreenRect>,
+    skipped_missing_bounds: usize,
+) -> Option<Vec<ScreenRect>> {
+    if skipped_missing_bounds > 0 {
+        None
+    } else {
+        Some(rects)
+    }
+}
+
 /// Bounds (Quartz, top-left origin) of every on-screen normal window (`kCGWindowLayer == 0`).
 /// Uses `CGWindowListCopyWindowInfo`, never `NSWindow.occlusionState`.
 ///
 /// `None` is UNKNOWN: a NULL return from `CGWindowListCopyWindowInfo`
 /// (round-38) must never be conflated with an empty window list —
 /// consumers hold their previous decision/sample instead of flapping
-/// to "nothing covers" (Playing / unpressed).
+/// to "nothing covers" (Playing / unpressed). Likewise (round-39) a
+/// list that skipped an on-screen layer-0 opaque window for missing
+/// bounds is incomplete and returns `None`.
 #[cfg(target_os = "macos")]
 pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
     use core_foundation::array::CFArray;
@@ -386,6 +406,10 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
     };
 
     let mut rects = Vec::new();
+    // On-screen layer-0 opaque windows skipped because their bounds were
+    // missing/unreadable (round-39): any such window makes the whole
+    // list incomplete (unknown), never "known, nothing covers".
+    let mut skipped_missing_bounds = 0usize;
     let arr_ptr = unsafe {
         CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
@@ -448,6 +472,10 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
             }
         }
         let Some(bounds_ref) = dict.find(&k_bounds) else {
+            // Reached only for an on-screen, layer-0, opaque window (the
+            // filters above already passed): skipping it silently would
+            // report a known list that may miss the covering window.
+            skipped_missing_bounds += 1;
             continue;
         };
         let bounds_dict: CFDictionary<CFString, CFType> =
@@ -461,9 +489,13 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
             if w > 1.0 && h > 1.0 {
                 rects.push(ScreenRect::new(x, y, w, h));
             }
+        } else {
+            // Bounds present but a component is missing/non-numeric:
+            // the same incomplete-list case as a missing bounds entry.
+            skipped_missing_bounds += 1;
         }
     }
-    Some(rects)
+    macos_window_list_or_unknown(rects, skipped_missing_bounds)
 }
 
 /// `Some(covered)` when the window list is known, `None` when it is
@@ -560,6 +592,20 @@ mod tests {
         assert_eq!(macos_desktop_left_pressed(false, Some(true)), Some(false));
         assert_eq!(macos_desktop_left_pressed(false, Some(false)), Some(false));
         assert_eq!(macos_desktop_left_pressed(false, None), Some(false));
+    }
+
+    #[test]
+    fn macos_window_list_with_skipped_missing_bounds_is_unknown() {
+        let rects = vec![ScreenRect::new(0.0, 0.0, 100.0, 100.0)];
+        // Complete list: known, rects handed through unchanged.
+        assert_eq!(macos_window_list_or_unknown(rects.clone(), 0), Some(rects));
+        assert_eq!(macos_window_list_or_unknown(vec![], 0), Some(vec![]));
+        // Any on-screen layer-0 opaque window skipped for missing
+        // bounds: the list is incomplete — unknown, never "nothing
+        // covers" (round-39), even when other rects were collected.
+        assert_eq!(macos_window_list_or_unknown(vec![], 1), None);
+        let some_rects = vec![ScreenRect::new(0.0, 0.0, 100.0, 100.0)];
+        assert_eq!(macos_window_list_or_unknown(some_rects, 2), None);
     }
 
     #[test]

@@ -2347,15 +2347,39 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
               if (typeof value === 'number') return Number.isFinite(value) && Math.abs(value) <= 3.4028234663852886e38;
               return false;
             });
+            // Typed identity for combo values: `1` and `'1'` stringify
+            // identically, so keying the Dropdown by String(value)
+            // collapsed them (duplicate keys, the later one unreachable,
+            // selection mapping back to the first). Encode each option
+            // value as `${typeof}:${String(value)}` internally and map
+            // back to the original typed value on select. Exact typed
+            // duplicates dedupe first-position-wins with the LATER
+            // option's data, keeping it reachable under the unique key.
+            const typedComboKey = (v: unknown): string => `${typeof v}:${String(v)}`;
+            const dedupedComboOptions: typeof comboOptions = [];
+            const comboKeyIndex = new Map<string, number>();
+            for (const option of comboOptions) {
+              const key = typedComboKey(option.value);
+              const existingIndex = comboKeyIndex.get(key);
+              if (existingIndex === undefined) {
+                comboKeyIndex.set(key, dedupedComboOptions.length);
+                dedupedComboOptions.push(option);
+              } else {
+                dedupedComboOptions[existingIndex] = option;
+              }
+            }
+            const currentTypedKey = typedComboKey(currentVal ?? '');
+            const typedCurrentOption = dedupedComboOptions.find((o) => typedComboKey(o.value) === currentTypedKey);
+            const stringCurrentOption = typedCurrentOption ?? dedupedComboOptions.find((o) => String(o.value) === String(currentVal ?? ''));
             return (
               <div key={prop.key} className="property-field">
                 <span>{renderMarkdownLite(label)}</span>
-                <Dropdown label={plainLabel} value={String(currentVal ?? '')}
-                  options={comboOptions.map((option) => [String(option.value), markdownPlainText(resolveLocalizedText(option.label, project) || String(option.value)) || String(option.value)])}
+                <Dropdown label={plainLabel} value={stringCurrentOption ? typedComboKey(stringCurrentOption.value) : currentTypedKey}
+                  options={dedupedComboOptions.map((option) => [typedComboKey(option.value), markdownPlainText(resolveLocalizedText(option.label, project) || String(option.value)) || String(option.value)])}
                   onChange={(value) => {
                     // Send the option's original (often numeric) value: the backend's
                     // enum encoding is numeric for combos, not the picker's string form.
-                    const option = comboOptions.find((o) => String(o.value) === value);
+                    const option = dedupedComboOptions.find((o) => typedComboKey(o.value) === value);
                     handleChange(prop.key, option ? option.value : value);
                   }} />
               </div>

@@ -216,6 +216,57 @@ describe('store', () => {
     ]);
   });
 
+  it('round-39 #21: rollback publishes CONFIRMED (not the pending predecessor optimistic) and throws the ORIGINAL update error (not the re-read error) — distinct errors, predecessor still pending', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30 } as never });
+    // Write1 (fpsCap 99) starts and its update invoke is HELD: its
+    // optimistic 99 is showing but NEVER confirmed.
+    let rejectFirstUpdate!: (err: Error) => void;
+    const firstUpdateGate = new Promise<unknown>((_resolve, reject) => { rejectFirstUpdate = reject; });
+    let updates = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') {
+        updates += 1;
+        if (updates === 1) return firstUpdateGate;
+        throw new Error('write2 update refused DISTINCT');
+      }
+      if (cmd === 'settings_get') throw new Error('write2 re-read down DISTINCT');
+      return null;
+    });
+    const first = useAppStore.getState().updateSettings({ fpsCap: 99 } as never);
+    const firstAssert = expect(first).rejects.toThrow('write1 update refused DISTINCT');
+    await vi.waitFor(() => expect(updates).toBe(1));
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 99 }); // write1 optimistic, unconfirmed
+    // Write2 starts behind write1: its `before` snapshot is write1's
+    // optimistic 99, but the CONFIRMED base (seeded at write1's start,
+    // inFlight was 0 then) is still 30 — write2 must NOT reseed it.
+    const second = useAppStore.getState().updateSettings({ fpsCap: 55 } as never);
+    const secondAssert = expect(second).rejects.toThrow('write2 update refused DISTINCT');
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 55 }); // write2 optimistic
+    // Write1's update now refuses: superseded + never landed → it
+    // rejects with its ORIGINAL error, issues NO re-read, and publishes
+    // nothing over write2's optimistic value.
+    rejectFirstUpdate(new Error('write1 update refused DISTINCT'));
+    await firstAssert;
+    // (No intermediate settings pin here: unblocking write1 also
+    // unblocks write2's chained update, which settles on microtasks
+    // before this continuation runs — the final pins below cover the
+    // rollback value.)
+    // Write2's chained update refuses too; its rollback re-read fails
+    // with a DISTINCT error. Two pins the same-message leg above cannot
+    // make: (a) the thrown error is write2's ORIGINAL update error, not
+    // the re-read's; (b) the published rollback is the CONFIRMED base
+    // (30) — not write2's `before` (write1's still-unconfirmed
+    // optimistic 99) and not its own optimistic 55.
+    await secondAssert;
+    await expect(second).rejects.not.toThrow('re-read down DISTINCT');
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 30 });
+    expect(invokeMock.mock.calls).toEqual([
+      ['settings_update', { settings: { fpsCap: 99 } }],
+      ['settings_update', { settings: { fpsCap: 55 } }],
+      ['settings_get', undefined],
+    ]);
+  });
+
   it('cancelWorkshopDownload reports whether a download was found', async () => {
     invokeMock.mockResolvedValueOnce(false);
     await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(false);
